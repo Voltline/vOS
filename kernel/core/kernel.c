@@ -7,8 +7,11 @@
 #include "mm.h"
 #include "proc.h"
 #include "trap.h"
+#include "vfs.h"
 
 extern char __bss[], __bss_end[], __stack_top[];
+extern const uint8_t _binary_user_init_elf_start[];
+extern const uint8_t _binary_user_init_elf_end[];
 extern const uint8_t _binary_user_hello_elf_start[];
 extern const uint8_t _binary_user_hello_elf_end[];
 
@@ -66,43 +69,19 @@ static void mm_self_test(void)
     if (vmm_translate(root_pt, test_va, NULL, NULL)) {
         PANIC("mm_self_test: page still mapped after vmm_unmap_page");
     }
-
     free_page(backing_pa);
+
+    // Quick kheap allocation, coalescing, and zero-fill check.
+    char *h1 = (char *)kzalloc(128);
+    char *h2 = (char *)kzalloc(256);
+    if (!h1 || !h2 || h1[0] != 0 || h2[255] != 0) {
+        PANIC("mm_self_test: kheap allocation failed");
+    }
+    kfree(h1);
+    kfree(h2);
 
     printf("[TEST] mm: PASS (free=%lu/%lu pages, satp=%lx)\n",
            pmm_free_pages(), pmm_total_pages(), READ_CSR(satp));
-}
-
-static void phase2_self_test(void)
-{
-    size_t elf_size = (size_t)(_binary_user_hello_elf_end - _binary_user_hello_elf_start);
-    struct process *p1 = proc_spawn_elf(_binary_user_hello_elf_start, elf_size);
-    struct process *p2 = proc_spawn_elf(_binary_user_hello_elf_start, elf_size);
-
-    printf("[INIT] Spawned user ELF64 processes: pid=%d, pid=%d (%lu bytes)\n",
-           p1->pid, p2->pid, elf_size);
-
-    // Run until all spawned user processes exit and at least one timer IRQ has fired.
-    while (proc_has_runnable_user() || timer_ticks() == 0) {
-        if (proc_has_runnable_user()) {
-            proc_yield();
-        } else {
-            // Re-enable S-mode interrupts (a trap-driven switch back from U-mode
-            // leaves sstatus.SIE cleared) so the pending timer IRQ is delivered.
-            WRITE_CSR(sstatus, READ_CSR(sstatus) | SSTATUS_SIE);
-            __asm__ __volatile__("wfi");
-        }
-    }
-
-    int code1 = -1;
-    int code2 = -1;
-    if (proc_get_exit_code(p1->pid, &code1) != 0 || code1 != 0 ||
-        proc_get_exit_code(p2->pid, &code2) != 0 || code2 != 0) {
-        PANIC("phase2_self_test: unexpected exit codes p1=%d p2=%d", code1, code2);
-    }
-
-    printf("[TEST] phase2: PASS (p1=%d, p2=%d, timer_ticks=%lu)\n",
-           code1, code2, timer_ticks());
 }
 
 void kernel_main(void)
@@ -120,13 +99,44 @@ void kernel_main(void)
     printf("[INIT] Sv39 VMM enabled: root_pt=%lx, satp=%lx\n",
            vmm_kernel_root(), READ_CSR(satp));
 
+    kheap_init();
     mm_self_test();
+
+    vfs_init();
+    size_t init_size = (size_t)(_binary_user_init_elf_end - _binary_user_init_elf_start);
+    size_t hello_size = (size_t)(_binary_user_hello_elf_end - _binary_user_hello_elf_start);
+    if (vfs_register_ro_file("/bin/init", _binary_user_init_elf_start, init_size) != 0 ||
+        vfs_register_ro_file("/bin/hello", _binary_user_hello_elf_start, hello_size) != 0) {
+        PANIC("kernel_main: failed to register /bin images in VFS");
+    }
+    printf("[INIT] VFS ready (/dev/console, /dev/null, /tmp, /bin/init, /bin/hello)\n");
 
     proc_init();
     timer_init();
-    phase2_self_test();
+
+    int init_pid = proc_spawn_path("/bin/init");
+    if (init_pid <= 0) {
+        PANIC("kernel_main: failed to spawn /bin/init (err=%d)", init_pid);
+    }
+
+    while (proc_has_runnable_user() || timer_ticks() == 0) {
+        if (proc_has_runnable_user()) {
+            proc_yield();
+        } else {
+            WRITE_CSR(sstatus, READ_CSR(sstatus) | SSTATUS_SIE);
+            __asm__ __volatile__("wfi");
+        }
+    }
+
+    int init_exit = -1;
+    if (proc_get_exit_code(init_pid, &init_exit) != 0 || init_exit != 0) {
+        PANIC("kernel_main: /bin/init exited abnormally (code=%d)", init_exit);
+    }
+
+    printf("[TEST] kernel: PASS (init=%d, timer_ticks=%lu)\n", init_exit, timer_ticks());
 
     for (;;) {
+        WRITE_CSR(sstatus, READ_CSR(sstatus) | SSTATUS_SIE);
         __asm__ __volatile__("wfi");
     }
 }

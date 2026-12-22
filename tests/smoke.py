@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Headless QEMU boot and kernel self-test smoke runner for vOS (RV64)."""
+"""Headless QEMU boot and kernel/userland self-test smoke runner for vOS (RV64)."""
 
 import subprocess
 import sys
@@ -10,15 +10,19 @@ REQUIRED_MARKERS = [
     "[INIT] PMM ready:",
     "[INIT] Sv39 VMM enabled:",
     "[TEST] mm: PASS",
-    "[USER] pid=1 step=1",
+    "[INIT] VFS ready",
+    "[INIT] user init started (Phase 3 verification)",
     "[USER] pid=2 step=1",
-    "[USER] pid=1 step=3",
+    "[USER] pid=3 step=1",
     "[USER] pid=2 step=3",
-    "[TEST] phase2: PASS",
+    "[USER] pid=3 step=3",
+    "[TEST] phase3: PASS",
+    "[TEST] kernel: PASS",
 ]
 
 FORBIDDEN_MARKERS = [
     "PANIC:",
+    "FAIL",
 ]
 
 

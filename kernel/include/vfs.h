@@ -1,0 +1,97 @@
+// FILE: kernel/vfs.h
+// Abstract Virtual File System (VFS), tmpfs, and character device interfaces
+
+#pragma once
+
+#include "common.h"
+
+// Open flags (Linux asm-generic/fcntl.h)
+#define O_RDONLY 00000000
+#define O_WRONLY 00000001
+#define O_RDWR   00000002
+#define O_ACCMODE 00000003
+#define O_CREAT  00000100
+#define O_TRUNC  00001000
+#define O_APPEND 00002000
+
+#define AT_FDCWD (-100)
+
+// lseek whence
+#define SEEK_SET 0
+#define SEEK_CUR 1
+#define SEEK_END 2
+
+// File mode bits (POSIX)
+#define S_IFMT   0170000
+#define S_IFCHR  0020000
+#define S_IFDIR  0040000
+#define S_IFREG  0100000
+
+// Linux RV64 (asm-generic/stat.h) 128-byte struct stat layout
+struct linux_stat {
+    uint64_t st_dev;
+    uint64_t st_ino;
+    uint32_t st_mode;
+    uint32_t st_nlink;
+    uint32_t st_uid;
+    uint32_t st_gid;
+    uint64_t st_rdev;
+    uint64_t __pad1;
+    int64_t  st_size;
+    int32_t  st_blksize;
+    int32_t  __pad2;
+    int64_t  st_blocks;
+    int64_t  st_atime;
+    int64_t  st_atime_nsec;
+    int64_t  st_mtime;
+    int64_t  st_mtime_nsec;
+    int64_t  st_ctime;
+    int64_t  st_ctime_nsec;
+    uint32_t __unused[2];
+};
+
+enum vnode_type {
+    VNODE_FILE = 1,
+    VNODE_DIR,
+    VNODE_CHARDEV,
+};
+
+struct vnode;
+
+struct vnode_ops {
+    ssize_t (*read)(struct vnode *vn, size_t offset, void *buf, size_t len);
+    ssize_t (*write)(struct vnode *vn, size_t offset, const void *buf, size_t len);
+    int (*truncate)(struct vnode *vn, size_t new_size);
+    struct vnode *(*lookup)(struct vnode *dir, const char *name);
+    struct vnode *(*create)(struct vnode *dir, const char *name, enum vnode_type type);
+};
+
+struct vnode {
+    enum vnode_type type;
+    uint64_t ino;
+    uint32_t mode;
+    size_t size;
+    const struct vnode_ops *ops;
+    void *priv;
+    int refcount;
+};
+
+struct file {
+    struct vnode *vnode;
+    size_t offset;
+    int flags;
+    int refcount;
+};
+
+void vfs_init(void);
+int vfs_mkdir(const char *path);
+int vfs_register_ro_file(const char *path, const void *data, size_t size);
+
+struct file *vfs_open(const char *path, int flags, int *out_err);
+void vfs_close(struct file *f);
+struct file *vfs_dup(struct file *f);
+ssize_t vfs_read(struct file *f, void *buf, size_t len);
+ssize_t vfs_write(struct file *f, const void *buf, size_t len);
+int64_t vfs_lseek(struct file *f, int64_t offset, int whence);
+int vfs_fstat(struct file *f, struct linux_stat *st);
+int vfs_read_file_all(const char *path, void **out_buf, size_t *out_size);

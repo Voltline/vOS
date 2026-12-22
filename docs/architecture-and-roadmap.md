@@ -133,11 +133,11 @@ The following foundational design choices have been formally ratified to guide P
 - Removed tracked build outputs (`kernel.elf`, `kernel.map`) and legacy `old_kernel.c`; updated `.gitignore` for `build/` and `sysroot/`.
 - Replaced the hardcoded `run.sh` compilation step with a `Makefile` supporting separate `build/` artifacts.
 
-### Phase 1: Memory Management (In Progress — PMM & Sv39 VMM Completed)
-- Implemented a bitmap-based 4 KiB physical page frame allocator (`kernel/pmm.c`) managing 64 MiB of contiguous RAM (`__free_ram..__free_ram_end`) with single/multi-page allocation, zero-fill, bounds checking, and double-free detection.
-- Implemented RISC-V Sv39 three-level page tables (`kernel/vmm.c`) with W^X kernel section mapping (`.text` R+X, `.rodata` R, `.data`/stack/RAM R+W, UART0 MMIO R+W), dynamic mapping/unmapping, and page-table walk translation.
-- Added headless QEMU boot and memory self-test runner (`tests/smoke.py`, `make test`).
-- Remaining for Phase 1: kernel heap allocator (`kmalloc`/`kfree`) for variable-size dynamic kernel structures (to be introduced alongside Phase 2 PCB/VFS allocations).
+### Phase 1: Memory Management (Completed)
+- Implemented a bitmap-based 4 KiB physical page frame allocator (`kernel/mm/pmm.c`) managing 64 MiB of contiguous RAM (`__free_ram..__free_ram_end`) with single/multi-page allocation, zero-fill, bounds checking, and double-free detection.
+- Implemented RISC-V Sv39 three-level page tables (`kernel/mm/vmm.c`) with W^X kernel section mapping, dynamic mapping/unmapping, page-table walk translation, and validated user-memory copy helpers (`copy_from_user`, `copy_to_user`, `copy_str_from_user`).
+- Implemented a coalescing free-list kernel heap allocator (`kernel/mm/kheap.c`: `kmalloc`, `kzalloc`, `kfree`).
+- Added headless QEMU boot and self-test runner (`tests/smoke.py`, `make test`).
 
 ### Phase 2: Traps, Timers, Processes, and User Mode (Completed)
 - Upgraded `kernel/trap.c` with the `sscratch` U-mode/S-mode kernel stack swap protocol, full `sepc`/`sstatus` preservation across context switches, and interrupt/exception dispatch.
@@ -146,14 +146,12 @@ The following foundational design choices have been formally ratified to guide P
 - Implemented a static ELF64 RISC-V loader (`kernel/elf.c`) with boundary-page permission merging and W^X segment mapping.
 - Added initial Linux-aligned RISC-V user syscalls (`SYS_write`, `SYS_exit`, `SYS_exit_group`, `SYS_sched_yield`, `SYS_getpid`) with page-table-validated user memory reads, verified via two concurrent U-mode ELF64 processes (`user/hello.c`) in `make test`.
 
-### Phase 3: Syscall ABI, Device Drivers, and VFS
-- Define the Linux-aligned RISC-V syscall dispatch layer (`scause == 8`, U-mode `ecall`).
-- Implement an initial minimal syscall set:
-  - Process: `exit`, `exit_group`, `getpid`, `brk`, `mmap`, `munmap`, `execve`, `fork`/`clone`, `wait4`.
-  - I/O & Files: `read`, `write`, `writev`, `openat`, `close`, `lseek`, `fstat`, `ioctl` (minimal stub for TTY).
-  - Time & System: `clock_gettime`, `nanosleep`, `uname`, `set_tid_address`.
-- Implement a VirtIO-blk driver over QEMU MMIO transport.
-- Implement a Virtual File System (VFS) layer with a device filesystem (`/dev/console`, `/dev/null`), an in-memory tmpfs, and a persistent disk filesystem (e.g., ext2 or tarfs-to-ext2 progression).
+### Phase 3: Syscall ABI, Abstract VFS, and Process Spawning (Core Completed)
+- Implemented an abstract VFS (`kernel/fs/vfs.c`) with `vnode`/`vnode_ops`, in-memory `tmpfs`, `/dev/console`, `/dev/null`, and read-only embedded executable registration (`/bin/init`, `/bin/hello`).
+- Added per-process file descriptor tables (`fds[32]` with stdio pre-opened on `/dev/console`), `brk` user heap management, anonymous `mmap`/`munmap`, and `SYS_vos_spawn` + `SYS_wait4` child reaping (ADR-04).
+- Expanded the Linux-RISC-V syscall dispatcher (`kernel/core/syscall.c`): `ioctl`, `openat`, `close`, `lseek`, `read`, `write`, `writev`, `fstat`, `exit`, `exit_group`, `set_tid_address`, `clock_gettime`, `sched_yield`, `getpid`, `brk`, `munmap`, `mmap`, `wait4`, and `vos_spawn`.
+- Reorganized repository into modular directories (`kernel/{include,arch/riscv,core,mm,proc,fs}`, `user/{include,linker,apps}`) and verified end-to-end via `user/apps/init.c` in `make test`.
+- Deferred (per ADR-05): VirtIO-blk driver and persistent on-disk filesystem (`vFS` vs. `ext2`).
 
 ### Phase 4: `musl` C Library Bring-Up
 - Build `musl` out-of-tree against the `vOS` target architecture with static linking enabled (`--disable-shared`).
@@ -212,6 +210,6 @@ vOS/
 
 ## 7. Immediate Next Steps
 
-1. **Begin Phase 3 (Syscall ABI Expansion, Kernel Heap, and Abstract VFS):** Implement `kmalloc`/`kfree`, per-process file descriptor tables, an abstract VFS (`vnode`/`fs_ops`) with `/dev/console` and in-memory `tmpfs`, plus `brk`/`mmap`/`openat`/`read`/`close`/`fstat` syscalls.
-2. **Design `spawn` Process Creation Path (ADR-04):** Add a user-callable spawn syscall and `wait4` reaping path so user processes can launch other ELF64 binaries without `fork()+COW`.
-3. **Prepare Phase 4 (`musl` Bring-Up):** Set up process entry stack layout (`argc`/`argv`/`envp`/`auxv`) and RISC-V TLS (`tp`) support for static `musl` binaries.
+1. **Begin Phase 4 (`musl` C Library Bring-Up):** Populate the initial user stack with Linux ABI `argc`/`argv`/`envp`/`auxv` and RISC-V TLS (`tp`), cross-compile static `musl` (`libc.a`, `crt*.o`) into `sysroot/`, and run the first C userland binary linked against `musl`.
+2. **Prepare Phase 5 (LLVM & L25 Target Integration):** Cross-compile `compiler-rt` builtins into `sysroot/` and add `--target`/`--sysroot` support to `L25-Compiler` so L25 programs compile and run natively on `vOS`.
+3. **Evaluate Persistent Storage (ADR-05):** Decide between a custom `vFS` and `ext2` over VirtIO-blk once `musl` userland is running.

@@ -5,11 +5,13 @@
 #include "kernel.h"
 #include "mm.h"
 
-vaddr_t elf64_load(paddr_t root_pt, const void *elf_data, size_t elf_size)
+vaddr_t elf64_load(paddr_t root_pt, const void *elf_data, size_t elf_size, vaddr_t *out_brk_base)
 {
     if (!elf_data || elf_size < sizeof(struct elf64_ehdr)) {
         PANIC("elf64_load: image too small (%lu bytes)", elf_size);
     }
+
+    vaddr_t max_end = 0;
 
     const uint8_t *bytes = (const uint8_t *)elf_data;
     const struct elf64_ehdr *ehdr = (const struct elf64_ehdr *)bytes;
@@ -51,6 +53,9 @@ vaddr_t elf64_load(paddr_t root_pt, const void *elf_data, size_t elf_size)
         vaddr_t seg_end = phdr->p_vaddr + phdr->p_memsz;
         vaddr_t page_start = seg_start & ~(PAGE_SIZE - 1);
         vaddr_t page_end = align_up(seg_end, PAGE_SIZE);
+        if (page_end > max_end) {
+            max_end = page_end;
+        }
 
         for (vaddr_t va = page_start; va < page_end; va += PAGE_SIZE) {
             paddr_t pa = 0;
@@ -78,5 +83,8 @@ vaddr_t elf64_load(paddr_t root_pt, const void *elf_data, size_t elf_size)
         }
     }
 
+    if (out_brk_base) {
+        *out_brk_base = max_end;
+    }
     return ehdr->e_entry;
 }

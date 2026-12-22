@@ -171,6 +171,65 @@ paddr_t vmm_kernel_root(void)
     return kernel_root_pt;
 }
 
+bool copy_from_user(paddr_t root_pt, void *dst, vaddr_t src_va, size_t len)
+{
+    uint8_t *out = (uint8_t *)dst;
+    size_t copied = 0;
+    while (copied < len) {
+        vaddr_t va = src_va + copied;
+        paddr_t pa = 0;
+        uint64_t flags = 0;
+        if (!vmm_translate(root_pt, va, &pa, &flags) ||
+            (flags & (PTE_U | PTE_R)) != (PTE_U | PTE_R)) {
+            return false;
+        }
+        size_t page_rem = PAGE_SIZE - (size_t)(va & (PAGE_SIZE - 1));
+        size_t chunk = (len - copied < page_rem) ? (len - copied) : page_rem;
+        memcpy(out + copied, (const void *)(uintptr_t)pa, chunk);
+        copied += chunk;
+    }
+    return true;
+}
+
+bool copy_to_user(paddr_t root_pt, vaddr_t dst_va, const void *src, size_t len)
+{
+    const uint8_t *in = (const uint8_t *)src;
+    size_t copied = 0;
+    while (copied < len) {
+        vaddr_t va = dst_va + copied;
+        paddr_t pa = 0;
+        uint64_t flags = 0;
+        if (!vmm_translate(root_pt, va, &pa, &flags) ||
+            (flags & (PTE_U | PTE_W)) != (PTE_U | PTE_W)) {
+            return false;
+        }
+        size_t page_rem = PAGE_SIZE - (size_t)(va & (PAGE_SIZE - 1));
+        size_t chunk = (len - copied < page_rem) ? (len - copied) : page_rem;
+        memcpy((void *)(uintptr_t)pa, in + copied, chunk);
+        copied += chunk;
+    }
+    return true;
+}
+
+bool copy_str_from_user(paddr_t root_pt, char *dst, vaddr_t src_va, size_t max_len)
+{
+    if (max_len == 0) {
+        return false;
+    }
+    for (size_t i = 0; i < max_len; i++) {
+        char ch = 0;
+        if (!copy_from_user(root_pt, &ch, src_va + i, 1)) {
+            return false;
+        }
+        dst[i] = ch;
+        if (ch == '\0') {
+            return true;
+        }
+    }
+    dst[max_len - 1] = '\0';
+    return false;
+}
+
 void vmm_init(void)
 {
     kernel_root_pt = vmm_create_table();

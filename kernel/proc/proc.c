@@ -1,10 +1,11 @@
 // FILE: kernel/proc.c
-// Process management, RV64 context switching, and round-robin scheduling
+// Process management, FD tables, RV64 context switching, and round-robin scheduling
 
 #include "proc.h"
 #include "elf.h"
 #include "kernel.h"
 #include "mm.h"
+#include "syscall.h"
 
 static struct process procs[PROC_MAX];
 static struct process *current_proc = NULL;
@@ -48,7 +49,6 @@ static void switch_context(struct cpu_context *prev, struct cpu_context *next)
     );
 }
 
-// First-time entry trampoline for a newly spawned user process.
 static void user_proc_trampoline(void)
 {
     trap_return(current_proc->initial_tf);
@@ -58,7 +58,6 @@ void proc_init(void)
 {
     memset(procs, 0, sizeof(procs));
 
-    // Slot 0 is the boot/idle kernel context.
     idle_proc = &procs[0];
     idle_proc->pid = 0;
     idle_proc->state = PROC_RUNNING;
@@ -71,7 +70,48 @@ struct process *proc_current(void)
     return current_proc;
 }
 
-struct process *proc_spawn_elf(const void *elf_data, size_t elf_size)
+int proc_fd_alloc(struct process *p, struct file *f)
+{
+    for (int fd = 0; fd < PROC_MAX_FDS; fd++) {
+        if (!p->fds[fd]) {
+            p->fds[fd] = f;
+            return fd;
+        }
+    }
+    return -EMFILE;
+}
+
+struct file *proc_fd_get(struct process *p, int fd)
+{
+    if (fd < 0 || fd >= PROC_MAX_FDS) {
+        return NULL;
+    }
+    return p->fds[fd];
+}
+
+int proc_fd_close(struct process *p, int fd)
+{
+    if (fd < 0 || fd >= PROC_MAX_FDS || !p->fds[fd]) {
+        return -EBADF;
+    }
+    vfs_close(p->fds[fd]);
+    p->fds[fd] = NULL;
+    return 0;
+}
+
+static void proc_init_stdio(struct process *p)
+{
+    int err = 0;
+    struct file *console = vfs_open("/dev/console", O_RDWR, &err);
+    if (!console) {
+        PANIC("proc_init_stdio: failed to open /dev/console (err=%d)", err);
+    }
+    p->fds[0] = console;
+    p->fds[1] = vfs_dup(console);
+    p->fds[2] = vfs_dup(console);
+}
+
+struct process *proc_spawn_elf(const void *elf_data, size_t elf_size, int parent_pid)
 {
     struct process *p = NULL;
     for (int i = 1; i < PROC_MAX; i++) {
@@ -81,31 +121,34 @@ struct process *proc_spawn_elf(const void *elf_data, size_t elf_size)
         }
     }
     if (!p) {
-        PANIC("proc_spawn_elf: no free process slots");
+        return NULL;
     }
 
     memset(p, 0, sizeof(*p));
     p->pid = next_pid++;
+    p->parent_pid = parent_pid;
     p->root_pt = vmm_create_user_table();
     p->kstack = alloc_pages(PROC_KSTACK_PAGES);
 
-    vaddr_t entry = elf64_load(p->root_pt, elf_data, elf_size);
+    vaddr_t brk_base = 0;
+    vaddr_t entry = elf64_load(p->root_pt, elf_data, elf_size, &brk_base);
+    p->brk_base = brk_base;
+    p->brk_cur = brk_base;
+    p->mmap_next = USER_MMAP_BASE;
 
-    // Map user stack at [USER_STACK_TOP - USER_STACK_SIZE, USER_STACK_TOP).
     for (size_t i = 0; i < USER_STACK_PAGES; i++) {
         paddr_t page = alloc_page();
         vaddr_t va = USER_STACK_TOP - USER_STACK_SIZE + i * PAGE_SIZE;
         vmm_map_page(p->root_pt, va, page, PTE_R | PTE_W | PTE_U);
     }
 
-    // Place initial trap_frame at the top of the process kernel stack so that
-    // trap_return() sets sscratch = kstack_top automatically on U-mode entry.
+    proc_init_stdio(p);
+
     uintptr_t kstack_top = (uintptr_t)p->kstack + PROC_KSTACK_SIZE;
     struct trap_frame *tf = (struct trap_frame *)(kstack_top - sizeof(struct trap_frame));
     memset(tf, 0, sizeof(*tf));
     tf->sp = USER_STACK_TOP;
     tf->sepc = entry;
-    // SPP = 0 (return to U-mode), SPIE = 1 (enable interrupts upon sret).
     tf->sstatus = SSTATUS_SPIE;
 
     p->initial_tf = tf;
@@ -114,6 +157,61 @@ struct process *proc_spawn_elf(const void *elf_data, size_t elf_size)
     p->state = PROC_RUNNABLE;
 
     return p;
+}
+
+int proc_spawn_path(const char *path)
+{
+    void *elf_buf = NULL;
+    size_t elf_size = 0;
+    int err = vfs_read_file_all(path, &elf_buf, &elf_size);
+    if (err != 0) {
+        return err;
+    }
+
+    int parent_pid = current_proc ? current_proc->pid : 0;
+    struct process *child = proc_spawn_elf(elf_buf, elf_size, parent_pid);
+    kfree(elf_buf);
+
+    if (!child) {
+        return -EAGAIN;
+    }
+    return child->pid;
+}
+
+int proc_wait(int target_pid, int *out_exit_code)
+{
+    int my_pid = current_proc->pid;
+
+    for (;;) {
+        bool has_matching_child = false;
+        for (int i = 1; i < PROC_MAX; i++) {
+            struct process *p = &procs[i];
+            if (p->state == PROC_UNUSED || p->parent_pid != my_pid) {
+                continue;
+            }
+            if (target_pid > 0 && p->pid != target_pid) {
+                continue;
+            }
+            has_matching_child = true;
+            if (p->state == PROC_EXITED) {
+                int pid = p->pid;
+                if (out_exit_code) {
+                    *out_exit_code = p->exit_code;
+                }
+                if (p->kstack) {
+                    free_pages(p->kstack, PROC_KSTACK_PAGES);
+                }
+                memset(p, 0, sizeof(*p));
+                p->state = PROC_UNUSED;
+                return pid;
+            }
+        }
+
+        if (!has_matching_child) {
+            return -ECHILD;
+        }
+        proc_yield();
+    }
 }
 
 void proc_yield(void)
@@ -125,7 +223,6 @@ void proc_yield(void)
     int cur_idx = (int)(current_proc - procs);
     struct process *next = NULL;
 
-    // Round-robin search over user processes first (slots 1..PROC_MAX-1).
     for (int offset = 1; offset <= PROC_MAX; offset++) {
         int idx = (cur_idx + offset) % PROC_MAX;
         if (idx == 0) {
@@ -161,6 +258,12 @@ void proc_yield(void)
 
 void proc_exit(int exit_code)
 {
+    for (int fd = 0; fd < PROC_MAX_FDS; fd++) {
+        if (current_proc->fds[fd]) {
+            vfs_close(current_proc->fds[fd]);
+            current_proc->fds[fd] = NULL;
+        }
+    }
     current_proc->exit_code = exit_code;
     current_proc->state = PROC_EXITED;
     proc_yield();

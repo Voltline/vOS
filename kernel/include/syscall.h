@@ -1,0 +1,83 @@
+// FILE: kernel/syscall.h
+// OpenSBI firmware calls and Linux-aligned RISC-V user syscall definitions
+
+#pragma once
+
+#include "common.h"
+
+struct trap_frame;
+
+// OpenSBI extension IDs
+#define SBI_EID_LEGACY_PUTCHAR 0x01L
+#define SBI_EID_TIME           0x54494D45L // "TIME"
+
+struct sbiret {
+    long error;
+    long value;
+};
+
+struct sbiret sbi_call(
+    long arg0, long arg1, long arg2, long arg3,
+    long arg4, long arg5, long fid, long eid);
+
+void sbi_set_timer(uint64_t stime_value);
+uint64_t read_time(void);
+
+// Linux RISC-V (asm-generic/unistd.h) syscall numbers (ADR-03)
+#define SYS_ioctl           29
+#define SYS_openat          56
+#define SYS_close           57
+#define SYS_lseek           62
+#define SYS_read            63
+#define SYS_write           64
+#define SYS_writev          66
+#define SYS_fstat           80
+#define SYS_exit            93
+#define SYS_exit_group      94
+#define SYS_set_tid_address 96
+#define SYS_clock_gettime   113
+#define SYS_sched_yield     124
+#define SYS_getpid          172
+#define SYS_brk             214
+#define SYS_munmap          215
+#define SYS_mmap            222
+#define SYS_wait4           260
+
+// vOS native spawn extension (ADR-04)
+#define SYS_vos_spawn       400
+
+// mmap flags & protection bits (Linux asm-generic/mman-common.h)
+#define PROT_READ     0x1
+#define PROT_WRITE    0x2
+#define PROT_EXEC     0x4
+#define MAP_PRIVATE   0x02
+#define MAP_ANONYMOUS 0x20
+
+// POSIX errno values
+#define ENOENT  2
+#define EIO     5
+#define EBADF   9
+#define ECHILD  10
+#define EAGAIN  11
+#define ENOMEM  12
+#define EACCES  13
+#define EFAULT  14
+#define EEXIST  17
+#define ENOTDIR 20
+#define EINVAL  22
+#define EMFILE  24
+#define ENOTTY  25
+#define ESPIPE  29
+#define ENOSYS  38
+
+struct iovec {
+    uint64_t iov_base;
+    uint64_t iov_len;
+};
+
+struct timespec {
+    int64_t tv_sec;
+    int64_t tv_nsec;
+};
+
+void syscall_dispatch(struct trap_frame *f);

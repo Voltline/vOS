@@ -39,3 +39,14 @@ void vmm_map_range(paddr_t root_pt, vaddr_t va, paddr_t pa, size_t size, uint64_
 void vmm_unmap_page(paddr_t root_pt, vaddr_t va);
 bool vmm_translate(paddr_t root_pt, vaddr_t va, paddr_t *out_pa, uint64_t *out_flags);
 void vmm_switch(paddr_t root_pt);
+
+// Safe user/kernel memory transfer helpers (validated via Sv39 page tables)
+bool copy_from_user(paddr_t root_pt, void *dst, vaddr_t src_va, size_t len);
+bool copy_to_user(paddr_t root_pt, vaddr_t dst_va, const void *src, size_t len);
+bool copy_str_from_user(paddr_t root_pt, char *dst, vaddr_t src_va, size_t max_len);
+
+// Kernel Heap Allocator
+void kheap_init(void);
+void *kmalloc(size_t size);
+void *kzalloc(size_t size);
+void kfree(void *ptr);
