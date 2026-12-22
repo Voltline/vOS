@@ -24,12 +24,14 @@ void sbi_set_timer(uint64_t stime_value);
 uint64_t read_time(void);
 
 // Linux RISC-V (asm-generic/unistd.h) syscall numbers (ADR-03)
+#define SYS_fcntl           25
 #define SYS_ioctl           29
 #define SYS_openat          56
 #define SYS_close           57
 #define SYS_lseek           62
 #define SYS_read            63
 #define SYS_write           64
+#define SYS_readv           65
 #define SYS_writev          66
 #define SYS_fstat           80
 #define SYS_exit            93
@@ -37,20 +39,33 @@ uint64_t read_time(void);
 #define SYS_set_tid_address 96
 #define SYS_clock_gettime   113
 #define SYS_sched_yield     124
+#define SYS_rt_sigaction    134
+#define SYS_rt_sigprocmask  135
+#define SYS_uname           160
 #define SYS_getpid          172
+#define SYS_getppid         173
+#define SYS_getuid          174
+#define SYS_geteuid         175
+#define SYS_getgid          176
+#define SYS_getegid         177
+#define SYS_gettid          178
 #define SYS_brk             214
 #define SYS_munmap          215
 #define SYS_mmap            222
+#define SYS_mprotect        226
+#define SYS_madvise         233
 #define SYS_wait4           260
 
 // vOS native spawn extension (ADR-04)
 #define SYS_vos_spawn       400
 
 // mmap flags & protection bits (Linux asm-generic/mman-common.h)
+#define PROT_NONE     0x0
 #define PROT_READ     0x1
 #define PROT_WRITE    0x2
 #define PROT_EXEC     0x4
 #define MAP_PRIVATE   0x02
+#define MAP_FIXED     0x10
 #define MAP_ANONYMOUS 0x20
 
 // POSIX errno values

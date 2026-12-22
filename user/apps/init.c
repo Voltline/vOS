@@ -115,5 +115,16 @@ void _start(void)
     }
 
     write_str("[TEST] phase3: PASS\n");
+
+    // 7. Phase 4: Spawn musl-linked standard C executable (/bin/musl_test).
+    long cm = sys_vos_spawn("/bin/musl_test");
+    if (cm <= 0) {
+        fail("vos_spawn /bin/musl_test failed");
+    }
+    int32_t stm = -1;
+    if (sys_wait4((int)cm, &stm) != cm || stm != 0) {
+        fail("wait4 /bin/musl_test failed");
+    }
+
     sys_exit(0);
 }

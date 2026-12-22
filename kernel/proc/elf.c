@@ -5,13 +5,15 @@
 #include "kernel.h"
 #include "mm.h"
 
-vaddr_t elf64_load(paddr_t root_pt, const void *elf_data, size_t elf_size, vaddr_t *out_brk_base)
+void elf64_load(paddr_t root_pt, const void *elf_data, size_t elf_size,
+                struct elf64_load_info *out_info)
 {
     if (!elf_data || elf_size < sizeof(struct elf64_ehdr)) {
         PANIC("elf64_load: image too small (%lu bytes)", elf_size);
     }
 
     vaddr_t max_end = 0;
+    vaddr_t phdr_va = 0;
 
     const uint8_t *bytes = (const uint8_t *)elf_data;
     const struct elf64_ehdr *ehdr = (const struct elf64_ehdr *)bytes;
@@ -36,6 +38,10 @@ vaddr_t elf64_load(paddr_t root_pt, const void *elf_data, size_t elf_size, vaddr
 
         if (phdr->p_type != PT_LOAD || phdr->p_memsz == 0) {
             continue;
+        }
+        if (phdr_va == 0 && ehdr->e_phoff >= phdr->p_offset &&
+            ehdr->e_phoff < phdr->p_offset + phdr->p_filesz) {
+            phdr_va = phdr->p_vaddr + (ehdr->e_phoff - phdr->p_offset);
         }
         if (phdr->p_filesz > phdr->p_memsz || phdr->p_offset + phdr->p_filesz > elf_size) {
             PANIC("elf64_load: invalid PT_LOAD segment %u", i);
@@ -83,8 +89,11 @@ vaddr_t elf64_load(paddr_t root_pt, const void *elf_data, size_t elf_size, vaddr
         }
     }
 
-    if (out_brk_base) {
-        *out_brk_base = max_end;
+    if (out_info) {
+        out_info->entry = ehdr->e_entry;
+        out_info->brk_base = max_end;
+        out_info->phdr_va = phdr_va;
+        out_info->phent = ehdr->e_phentsize;
+        out_info->phnum = ehdr->e_phnum;
     }
-    return ehdr->e_entry;
 }

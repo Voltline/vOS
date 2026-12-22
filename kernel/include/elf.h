@@ -49,6 +49,14 @@ struct elf64_phdr {
     uint64_t p_align;
 } __attribute__((packed));
 
-// Load a static ELF64 RISC-V executable into root_pt and return its entry VA.
-// If out_brk_base is non-NULL, stores the page-aligned end of the highest PT_LOAD segment.
-vaddr_t elf64_load(paddr_t root_pt, const void *elf_data, size_t elf_size, vaddr_t *out_brk_base);
+struct elf64_load_info {
+    vaddr_t entry;
+    vaddr_t brk_base;
+    vaddr_t phdr_va;
+    uint16_t phent;
+    uint16_t phnum;
+};
+
+// Load a static ELF64 RISC-V executable into root_pt and populate out_info.
+void elf64_load(paddr_t root_pt, const void *elf_data, size_t elf_size,
+                struct elf64_load_info *out_info);

@@ -150,6 +150,33 @@ static long sys_write(int fd, vaddr_t buf_va, size_t count)
     return (long)total;
 }
 
+static long sys_readv(int fd, vaddr_t iov_va, int iovcnt)
+{
+    if (iovcnt < 0 || iovcnt > 128) {
+        return -EINVAL;
+    }
+    struct process *p = proc_current();
+    long total = 0;
+    for (int i = 0; i < iovcnt; i++) {
+        struct iovec iov;
+        if (!copy_from_user(p->root_pt, &iov, iov_va + (uint64_t)i * sizeof(iov), sizeof(iov))) {
+            return total > 0 ? total : -EFAULT;
+        }
+        if (iov.iov_len == 0) {
+            continue;
+        }
+        long n = sys_read(fd, (vaddr_t)iov.iov_base, (size_t)iov.iov_len);
+        if (n < 0) {
+            return total > 0 ? total : n;
+        }
+        total += n;
+        if ((size_t)n < iov.iov_len) {
+            break;
+        }
+    }
+    return total;
+}
+
 static long sys_writev(int fd, vaddr_t iov_va, int iovcnt)
 {
     if (iovcnt < 0 || iovcnt > 128) {
@@ -238,16 +265,56 @@ static long sys_brk(vaddr_t new_brk)
 
 static long sys_mmap(vaddr_t addr, size_t len, int prot, int flags, int fd)
 {
-    (void)addr;
     if (len == 0 || !(flags & MAP_ANONYMOUS) || fd != -1) {
         return -EINVAL;
     }
 
     struct process *p = proc_current();
     size_t aligned_len = align_up(len, PAGE_SIZE);
-    if (p->mmap_next + aligned_len >= USER_STACK_TOP - USER_STACK_SIZE) {
-        return -ENOMEM;
+
+    uint64_t pte_flags = PTE_U;
+    if (prot & PROT_READ)  pte_flags |= PTE_R;
+    if (prot & PROT_WRITE) pte_flags |= PTE_W;
+    if (prot & PROT_EXEC)  pte_flags |= PTE_X;
+    // Sv39 leaf PTEs must have at least one of R/W/X; for PROT_NONE guard
+    // reservations (e.g. musl mallocng), map R/W until mprotect updates it.
+    if ((pte_flags & (PTE_R | PTE_W | PTE_X)) == 0) {
+        pte_flags |= PTE_R | PTE_W;
     }
+
+    vaddr_t base;
+    if ((flags & MAP_FIXED) && addr != 0) {
+        if (!is_aligned(addr, PAGE_SIZE)) {
+            return -EINVAL;
+        }
+        base = addr;
+    } else {
+        if (p->mmap_next + aligned_len >= USER_STACK_TOP - USER_STACK_SIZE) {
+            return -ENOMEM;
+        }
+        base = p->mmap_next;
+        p->mmap_next += aligned_len;
+    }
+
+    for (size_t off = 0; off < aligned_len; off += PAGE_SIZE) {
+        paddr_t existing_pa = 0;
+        if (vmm_translate(p->root_pt, base + off, &existing_pa, NULL)) {
+            vmm_map_page(p->root_pt, base + off, existing_pa, pte_flags);
+        } else {
+            paddr_t pa = alloc_page();
+            vmm_map_page(p->root_pt, base + off, pa, pte_flags);
+        }
+    }
+    return (long)base;
+}
+
+static long sys_mprotect(vaddr_t addr, size_t len, int prot)
+{
+    if (!is_aligned(addr, PAGE_SIZE)) {
+        return -EINVAL;
+    }
+    struct process *p = proc_current();
+    size_t aligned_len = align_up(len, PAGE_SIZE);
 
     uint64_t pte_flags = PTE_U;
     if (prot & PROT_READ)  pte_flags |= PTE_R;
@@ -257,13 +324,37 @@ static long sys_mmap(vaddr_t addr, size_t len, int prot, int flags, int fd)
         pte_flags |= PTE_R;
     }
 
-    vaddr_t base = p->mmap_next;
     for (size_t off = 0; off < aligned_len; off += PAGE_SIZE) {
-        paddr_t pa = alloc_page();
-        vmm_map_page(p->root_pt, base + off, pa, pte_flags);
+        paddr_t pa = 0;
+        uint64_t old_flags = 0;
+        if (vmm_translate(p->root_pt, addr + off, &pa, &old_flags) && (old_flags & PTE_U)) {
+            vmm_map_page(p->root_pt, addr + off, pa, pte_flags);
+        }
     }
-    p->mmap_next += aligned_len;
-    return (long)base;
+    return 0;
+}
+
+static long sys_uname(vaddr_t buf_va)
+{
+    struct {
+        char sysname[65];
+        char nodename[65];
+        char release[65];
+        char version[65];
+        char machine[65];
+        char domainname[65];
+    } uts;
+    memset(&uts, 0, sizeof(uts));
+    strcpy(uts.sysname, "vOS");
+    strcpy(uts.nodename, "vos-rv64");
+    strcpy(uts.release, "0.4.0");
+    strcpy(uts.version, "vOS RV64 Sv39");
+    strcpy(uts.machine, "riscv64");
+    strcpy(uts.domainname, "local");
+    if (!copy_to_user(proc_current()->root_pt, buf_va, &uts, sizeof(uts))) {
+        return -EFAULT;
+    }
+    return 0;
 }
 
 static long sys_munmap(vaddr_t addr, size_t len)
@@ -329,6 +420,9 @@ void syscall_dispatch(struct trap_frame *f)
     long ret = -ENOSYS;
 
     switch (sysno) {
+    case SYS_fcntl:
+        ret = 0;
+        break;
     case SYS_ioctl:
         ret = sys_ioctl((int)f->a0);
         break;
@@ -346,6 +440,9 @@ void syscall_dispatch(struct trap_frame *f)
         break;
     case SYS_write:
         ret = sys_write((int)f->a0, (vaddr_t)f->a1, (size_t)f->a2);
+        break;
+    case SYS_readv:
+        ret = sys_readv((int)f->a0, (vaddr_t)f->a1, (int)f->a2);
         break;
     case SYS_writev:
         ret = sys_writev((int)f->a0, (vaddr_t)f->a1, (int)f->a2);
@@ -367,8 +464,25 @@ void syscall_dispatch(struct trap_frame *f)
         proc_yield();
         ret = 0;
         break;
+    case SYS_rt_sigaction:
+    case SYS_rt_sigprocmask:
+        ret = 0;
+        break;
+    case SYS_uname:
+        ret = sys_uname((vaddr_t)f->a0);
+        break;
     case SYS_getpid:
+    case SYS_gettid:
         ret = (long)proc_current()->pid;
+        break;
+    case SYS_getppid:
+        ret = (long)proc_current()->parent_pid;
+        break;
+    case SYS_getuid:
+    case SYS_geteuid:
+    case SYS_getgid:
+    case SYS_getegid:
+        ret = 0;
         break;
     case SYS_brk:
         ret = sys_brk((vaddr_t)f->a0);
@@ -378,6 +492,12 @@ void syscall_dispatch(struct trap_frame *f)
         break;
     case SYS_mmap:
         ret = sys_mmap((vaddr_t)f->a0, (size_t)f->a1, (int)f->a2, (int)f->a3, (int)f->a4);
+        break;
+    case SYS_mprotect:
+        ret = sys_mprotect((vaddr_t)f->a0, (size_t)f->a1, (int)f->a2);
+        break;
+    case SYS_madvise:
+        ret = 0;
         break;
     case SYS_wait4:
         ret = sys_wait4((int)f->a0, (vaddr_t)f->a1);

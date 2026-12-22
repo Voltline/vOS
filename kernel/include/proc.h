@@ -15,9 +15,9 @@
 // User virtual address layout (Sv39 low canonical half):
 //   0x00010000 .. brk_cur      : ELF segments + brk heap
 //   0x20000000 ..              : anonymous mmap region
-//   0x3FFFC000 .. 0x40000000   : user stack (16 KiB)
+//   0x3FFF0000 .. 0x40000000   : user stack (64 KiB)
 #define USER_MMAP_BASE    0x20000000UL
-#define USER_STACK_PAGES  4
+#define USER_STACK_PAGES  16
 #define USER_STACK_SIZE   (USER_STACK_PAGES * 4096UL)
 #define USER_STACK_TOP    0x40000000UL
 
@@ -62,7 +62,8 @@ struct process {
 
 void proc_init(void);
 struct process *proc_current(void);
-struct process *proc_spawn_elf(const void *elf_data, size_t elf_size, int parent_pid);
+struct process *proc_spawn_elf(const void *elf_data, size_t elf_size,
+                               int parent_pid, const char *argv0);
 int proc_spawn_path(const char *path);
 int proc_wait(int target_pid, int *out_exit_code);
 void proc_yield(void);

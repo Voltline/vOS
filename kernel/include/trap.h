@@ -6,10 +6,11 @@
 #include "common.h"
 
 // sstatus bitmasks
-#define SSTATUS_SIE  (1UL << 1)
-#define SSTATUS_SPIE (1UL << 5)
-#define SSTATUS_SPP  (1UL << 8)
-#define SSTATUS_SUM  (1UL << 18) // Allow S-mode access to U-mode pages when needed
+#define SSTATUS_SIE        (1UL << 1)
+#define SSTATUS_SPIE       (1UL << 5)
+#define SSTATUS_SPP        (1UL << 8)
+#define SSTATUS_FS_INITIAL (1UL << 13) // Enable user-mode FPU (rv64gc / lp64d)
+#define SSTATUS_SUM        (1UL << 18) // Allow S-mode access to U-mode pages when needed
 
 // sie bitmasks
 #define SIE_SSIE (1UL << 1)

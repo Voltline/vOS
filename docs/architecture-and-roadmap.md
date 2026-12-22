@@ -153,11 +153,10 @@ The following foundational design choices have been formally ratified to guide P
 - Reorganized repository into modular directories (`kernel/{include,arch/riscv,core,mm,proc,fs}`, `user/{include,linker,apps}`) and verified end-to-end via `user/apps/init.c` in `make test`.
 - Deferred (per ADR-05): VirtIO-blk driver and persistent on-disk filesystem (`vFS` vs. `ext2`).
 
-### Phase 4: `musl` C Library Bring-Up
-- Build `musl` out-of-tree against the `vOS` target architecture with static linking enabled (`--disable-shared`).
-- Validate ELF auxiliary vectors (`auxv`), `argc`/`argv`/`envp` stack layout at process entry, and RISC-V TLS (`tp`) setup required by `musl`'s `__libc_start_main`.
-- Build and package a `vOS` sysroot (`sysroot/usr/include`, `sysroot/usr/lib/libc.a`, `crt*.o`).
-- Verify with a suite of C integration tests (heap allocation via `malloc`/`free`, buffered `stdio`, file I/O, argument parsing, and process spawning).
+### Phase 4: `musl` C Library Bring-Up (Completed)
+- Added Linux RISC-V psABI initial user stack setup (`argc`, `argv`, `envp`, `AT_PHDR`, `AT_PHENT`, `AT_PHNUM`, `AT_PAGESZ`, `AT_RANDOM`), enabled user-mode FPU (`SSTATUS_FS_INITIAL` for `rv64gc` / `lp64d`), and expanded kernel syscalls (`fcntl`, `readv`, `uname`, `mprotect`, `madvise`, `getppid`, `getuid`/`geteuid`/`getgid`/`getegid`, `gettid`, `rt_sig*`).
+- Added reproducible cross-compilation scripts (`toolchain/build_musl.sh` and `toolchain/build_builtins.sh`) building static RV64 `musl 1.2.5` (`libc.a`, `crt*.o`) and LLVM `compiler-rt` builtins (`libclang_rt.builtins.a`) into `sysroot/usr/`.
+- Verified end-to-end via a standard C userland test binary (`user/apps/musl_test.c`, `/bin/musl_test`) exercising `printf`, `uname`, `malloc`/`realloc`/`free`, `fopen`/`fprintf`/`fseek`/`fread`/`fclose` on `tmpfs`, hardware double-precision floating-point formatting (`snprintf`), and `clock_gettime` in `make test`.
 
 ### Phase 5: LLVM Target Support and L25 First-Party Integration
 - Cross-compile `compiler-rt` builtins into the `vOS` sysroot.
@@ -210,6 +209,6 @@ vOS/
 
 ## 7. Immediate Next Steps
 
-1. **Begin Phase 4 (`musl` C Library Bring-Up):** Populate the initial user stack with Linux ABI `argc`/`argv`/`envp`/`auxv` and RISC-V TLS (`tp`), cross-compile static `musl` (`libc.a`, `crt*.o`) into `sysroot/`, and run the first C userland binary linked against `musl`.
-2. **Prepare Phase 5 (LLVM & L25 Target Integration):** Cross-compile `compiler-rt` builtins into `sysroot/` and add `--target`/`--sysroot` support to `L25-Compiler` so L25 programs compile and run natively on `vOS`.
-3. **Evaluate Persistent Storage (ADR-05):** Decide between a custom `vFS` and `ext2` over VirtIO-blk once `musl` userland is running.
+1. **Begin Phase 5 (LLVM Target Wrapper & L25 First-Party Integration):** Add a clean `vos-cc` / `vos-ld` driver wrapper targeting `sysroot/`, add `--target` / `--sysroot` cross-compilation support and single-threaded runtime build options (`L25_NO_THREADS`, `L25_NO_NET`) to `L25-Compiler`, and run the first L25 program natively on `vOS`.
+2. **Add Interactive UART RX & Basic Shell:** Wire UART RX (or SBI console getchar) so `vOS` can run an interactive shell spawned from `/bin/init`.
+3. **Evaluate Persistent Storage (ADR-05):** Decide between a custom `vFS` and `ext2` over VirtIO-blk once the L25 userland workflow is validated.

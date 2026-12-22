@@ -111,7 +111,74 @@ static void proc_init_stdio(struct process *p)
     p->fds[2] = vfs_dup(console);
 }
 
-struct process *proc_spawn_elf(const void *elf_data, size_t elf_size, int parent_pid)
+// ELF auxiliary vector types (Linux ABI)
+#define AT_NULL   0
+#define AT_PHDR   3
+#define AT_PHENT  4
+#define AT_PHNUM  5
+#define AT_PAGESZ 6
+#define AT_RANDOM 25
+
+static vaddr_t setup_user_stack(paddr_t root_pt, const char *argv0,
+                                const struct elf64_load_info *info)
+{
+    for (size_t i = 0; i < USER_STACK_PAGES; i++) {
+        paddr_t page = alloc_page();
+        vaddr_t va = USER_STACK_TOP - USER_STACK_SIZE + i * PAGE_SIZE;
+        vmm_map_page(root_pt, va, page, PTE_R | PTE_W | PTE_U);
+    }
+
+    vaddr_t sp = USER_STACK_TOP;
+
+    // 1. Place 16 bytes of pseudo-random seed for AT_RANDOM (used by musl SSP/malloc).
+    uint8_t rand_bytes[16] = {
+        0x76, 0x4f, 0x53, 0x36, 0x34, 0xde, 0xad, 0xbe,
+        0xef, 0xca, 0xfe, 0xba, 0xbe, 0x12, 0x34, 0x56,
+    };
+    sp -= sizeof(rand_bytes);
+    vaddr_t random_va = sp;
+    copy_to_user(root_pt, random_va, rand_bytes, sizeof(rand_bytes));
+
+    // 2. Place argv[0] string.
+    const char *prog = argv0 ? argv0 : "/bin/init";
+    size_t prog_len = 0;
+    while (prog[prog_len]) {
+        prog_len++;
+    }
+    prog_len++; // include NUL terminator
+    sp -= prog_len;
+    vaddr_t argv0_va = sp;
+    copy_to_user(root_pt, argv0_va, prog, prog_len);
+
+    // 3. Build initial Linux/musl stack frame: argc, argv[], NULL, envp[], NULL, auxv[].
+    // Total entries: 1 (argc) + 2 (argv0, NULL) + 1 (envp NULL) + 12 (6 auxv pairs) = 16 qwords (128 bytes).
+    uint64_t frame[16];
+    int idx = 0;
+    frame[idx++] = 1;           // argc
+    frame[idx++] = argv0_va;    // argv[0]
+    frame[idx++] = 0;           // argv[1] = NULL
+    frame[idx++] = 0;           // envp[0] = NULL
+    frame[idx++] = AT_PHDR;
+    frame[idx++] = info->phdr_va;
+    frame[idx++] = AT_PHENT;
+    frame[idx++] = info->phent;
+    frame[idx++] = AT_PHNUM;
+    frame[idx++] = info->phnum;
+    frame[idx++] = AT_PAGESZ;
+    frame[idx++] = PAGE_SIZE;
+    frame[idx++] = AT_RANDOM;
+    frame[idx++] = random_va;
+    frame[idx++] = AT_NULL;
+    frame[idx++] = 0;
+
+    // Align down to 16 bytes for RV64 psABI.
+    sp = (sp - sizeof(frame)) & ~15UL;
+    copy_to_user(root_pt, sp, frame, sizeof(frame));
+    return sp;
+}
+
+struct process *proc_spawn_elf(const void *elf_data, size_t elf_size,
+                               int parent_pid, const char *argv0)
 {
     struct process *p = NULL;
     for (int i = 1; i < PROC_MAX; i++) {
@@ -130,26 +197,22 @@ struct process *proc_spawn_elf(const void *elf_data, size_t elf_size, int parent
     p->root_pt = vmm_create_user_table();
     p->kstack = alloc_pages(PROC_KSTACK_PAGES);
 
-    vaddr_t brk_base = 0;
-    vaddr_t entry = elf64_load(p->root_pt, elf_data, elf_size, &brk_base);
-    p->brk_base = brk_base;
-    p->brk_cur = brk_base;
+    struct elf64_load_info info;
+    elf64_load(p->root_pt, elf_data, elf_size, &info);
+    p->brk_base = info.brk_base;
+    p->brk_cur = info.brk_base;
     p->mmap_next = USER_MMAP_BASE;
 
-    for (size_t i = 0; i < USER_STACK_PAGES; i++) {
-        paddr_t page = alloc_page();
-        vaddr_t va = USER_STACK_TOP - USER_STACK_SIZE + i * PAGE_SIZE;
-        vmm_map_page(p->root_pt, va, page, PTE_R | PTE_W | PTE_U);
-    }
+    vaddr_t user_sp = setup_user_stack(p->root_pt, argv0, &info);
 
     proc_init_stdio(p);
 
     uintptr_t kstack_top = (uintptr_t)p->kstack + PROC_KSTACK_SIZE;
     struct trap_frame *tf = (struct trap_frame *)(kstack_top - sizeof(struct trap_frame));
     memset(tf, 0, sizeof(*tf));
-    tf->sp = USER_STACK_TOP;
-    tf->sepc = entry;
-    tf->sstatus = SSTATUS_SPIE;
+    tf->sp = user_sp;
+    tf->sepc = info.entry;
+    tf->sstatus = SSTATUS_SPIE | SSTATUS_FS_INITIAL;
 
     p->initial_tf = tf;
     p->ctx.ra = (uint64_t)(uintptr_t)user_proc_trampoline;
@@ -169,7 +232,7 @@ int proc_spawn_path(const char *path)
     }
 
     int parent_pid = current_proc ? current_proc->pid : 0;
-    struct process *child = proc_spawn_elf(elf_buf, elf_size, parent_pid);
+    struct process *child = proc_spawn_elf(elf_buf, elf_size, parent_pid, path);
     kfree(elf_buf);
 
     if (!child) {

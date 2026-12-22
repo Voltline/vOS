@@ -17,6 +17,9 @@ REQUIRED_MARKERS = [
     "[USER] pid=2 step=3",
     "[USER] pid=3 step=3",
     "[TEST] phase3: PASS",
+    "[MUSL] hello from musl libc!",
+    "[MUSL] uname: vOS 0.4.0 (riscv64)",
+    "[TEST] musl: PASS",
     "[TEST] kernel: PASS",
 ]
 
@@ -64,7 +67,7 @@ def main() -> int:
         return 1
 
     for line in output.splitlines():
-        if any(tag in line for tag in ("Welcome to vOS", "[INIT]", "[USER]", "[TEST]", "[SYSCALL]")):
+        if any(tag in line for tag in ("Welcome to vOS", "[INIT]", "[USER]", "[MUSL]", "[TEST]", "[SYSCALL]")):
             print(line)
     print("SMOKE TEST PASSED")
     return 0

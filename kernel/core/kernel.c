@@ -14,6 +14,8 @@ extern const uint8_t _binary_user_init_elf_start[];
 extern const uint8_t _binary_user_init_elf_end[];
 extern const uint8_t _binary_user_hello_elf_start[];
 extern const uint8_t _binary_user_hello_elf_end[];
+extern const uint8_t _binary_user_musl_test_elf_start[];
+extern const uint8_t _binary_user_musl_test_elf_end[];
 
 static void mm_self_test(void)
 {
@@ -105,11 +107,13 @@ void kernel_main(void)
     vfs_init();
     size_t init_size = (size_t)(_binary_user_init_elf_end - _binary_user_init_elf_start);
     size_t hello_size = (size_t)(_binary_user_hello_elf_end - _binary_user_hello_elf_start);
+    size_t musl_size = (size_t)(_binary_user_musl_test_elf_end - _binary_user_musl_test_elf_start);
     if (vfs_register_ro_file("/bin/init", _binary_user_init_elf_start, init_size) != 0 ||
-        vfs_register_ro_file("/bin/hello", _binary_user_hello_elf_start, hello_size) != 0) {
+        vfs_register_ro_file("/bin/hello", _binary_user_hello_elf_start, hello_size) != 0 ||
+        vfs_register_ro_file("/bin/musl_test", _binary_user_musl_test_elf_start, musl_size) != 0) {
         PANIC("kernel_main: failed to register /bin images in VFS");
     }
-    printf("[INIT] VFS ready (/dev/console, /dev/null, /tmp, /bin/init, /bin/hello)\n");
+    printf("[INIT] VFS ready (/dev/console, /dev/null, /tmp, /bin/init, /bin/hello, /bin/musl_test)\n");
 
     proc_init();
     timer_init();
