@@ -139,12 +139,12 @@ The following foundational design choices have been formally ratified to guide P
 - Added headless QEMU boot and memory self-test runner (`tests/smoke.py`, `make test`).
 - Remaining for Phase 1: kernel heap allocator (`kmalloc`/`kfree`) for variable-size dynamic kernel structures (to be introduced alongside Phase 2 PCB/VFS allocations).
 
-### Phase 2: Traps, Timers, Processes, and User Mode
-- Extend `handle_trap()` to distinguish asynchronous interrupts from synchronous exceptions (`scause` MSB).
-- Enable supervisor timer interrupts via OpenSBI `sbi_set_timer` for preemptive scheduling.
-- Implement Process Control Blocks (PCB), kernel-to-kernel context switching, and a round-robin scheduler.
-- Implement `U-mode` entry (`sstatus.SPP = 0`, `sepc`, `sret`) and separate per-process kernel stacks (`sscratch` swap on trap entry/exit).
-- Implement an **ELF loader** (`ELF64`/`ELF32`) capable of parsing `PT_LOAD` segments and mapping user binaries into fresh address spaces.
+### Phase 2: Traps, Timers, Processes, and User Mode (Completed)
+- Upgraded `kernel/trap.c` with the `sscratch` U-mode/S-mode kernel stack swap protocol, full `sepc`/`sstatus` preservation across context switches, and interrupt/exception dispatch.
+- Enabled supervisor timer interrupts via OpenSBI `TIME` extension (`sbi_set_timer`, 10 ms timeslice on QEMU `virt` 10 MHz clock).
+- Implemented Process Control Blocks, RV64 callee-saved context switching, isolated per-process Sv39 address spaces (`vmm_create_user_table`), and round-robin scheduling (`kernel/proc.c`).
+- Implemented a static ELF64 RISC-V loader (`kernel/elf.c`) with boundary-page permission merging and W^X segment mapping.
+- Added initial Linux-aligned RISC-V user syscalls (`SYS_write`, `SYS_exit`, `SYS_exit_group`, `SYS_sched_yield`, `SYS_getpid`) with page-table-validated user memory reads, verified via two concurrent U-mode ELF64 processes (`user/hello.c`) in `make test`.
 
 ### Phase 3: Syscall ABI, Device Drivers, and VFS
 - Define the Linux-aligned RISC-V syscall dispatch layer (`scause == 8`, U-mode `ecall`).
@@ -212,6 +212,6 @@ vOS/
 
 ## 7. Immediate Next Steps
 
-1. **Begin Phase 2 (Traps, Timer Interrupts, Processes, and User Mode):** Enable SBI timer interrupts, implement Process Control Blocks (PCB) and kernel context switching, and build `U-mode` entry with an ELF64 loader.
-2. **Add Kernel Heap Allocator (`kmalloc`/`kfree`):** Layer a slab or freelist sub-page allocator over `pmm` as dynamic process/file-descriptor structures are introduced.
-3. **Expand `make test` Coverage:** Add trap/timer and process scheduling assertions to `tests/smoke.py`.
+1. **Begin Phase 3 (Syscall ABI Expansion, Kernel Heap, and Abstract VFS):** Implement `kmalloc`/`kfree`, per-process file descriptor tables, an abstract VFS (`vnode`/`fs_ops`) with `/dev/console` and in-memory `tmpfs`, plus `brk`/`mmap`/`openat`/`read`/`close`/`fstat` syscalls.
+2. **Design `spawn` Process Creation Path (ADR-04):** Add a user-callable spawn syscall and `wait4` reaping path so user processes can launch other ELF64 binaries without `fork()+COW`.
+3. **Prepare Phase 4 (`musl` Bring-Up):** Set up process entry stack layout (`argc`/`argv`/`envp`/`auxv`) and RISC-V TLS (`tp`) support for static `musl` binaries.

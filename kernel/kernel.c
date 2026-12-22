@@ -5,15 +5,17 @@
 #include "format.h"
 #include "kernel.h"
 #include "mm.h"
+#include "proc.h"
 #include "trap.h"
 
 extern char __bss[], __bss_end[], __stack_top[];
+extern const uint8_t _binary_user_hello_elf_start[];
+extern const uint8_t _binary_user_hello_elf_end[];
 
 static void mm_self_test(void)
 {
     size_t free_before = pmm_free_pages();
 
-    // 1. Single-page allocation, zero-fill check, and reuse on free.
     paddr_t p1 = alloc_page();
     paddr_t p2 = alloc_page();
     if (p1 == p2 || !is_aligned(p1, PAGE_SIZE) || !is_aligned(p2, PAGE_SIZE)) {
@@ -26,7 +28,6 @@ static void mm_self_test(void)
     free_page(p1);
     free_page(p2);
 
-    // 2. Contiguous multi-page allocation and release.
     paddr_t block = alloc_pages(4);
     if (!is_aligned(block, PAGE_SIZE)) {
         PANIC("mm_self_test: unaligned multi-page block %lx", block);
@@ -38,9 +39,8 @@ static void mm_self_test(void)
               free_before, pmm_free_pages());
     }
 
-    // 3. Sv39 dynamic mapping above 4 GiB (canonical RV64 user/high VA test).
     paddr_t backing_pa = alloc_page();
-    vaddr_t test_va = 0x100000000UL; // 4 GiB mark, exercises Sv39 VPN[2] = 4
+    vaddr_t test_va = 0x100000000UL;
     paddr_t root_pt = vmm_kernel_root();
 
     vmm_map_page(root_pt, test_va, backing_pa, PTE_R | PTE_W);
@@ -73,12 +73,44 @@ static void mm_self_test(void)
            pmm_free_pages(), pmm_total_pages(), READ_CSR(satp));
 }
 
+static void phase2_self_test(void)
+{
+    size_t elf_size = (size_t)(_binary_user_hello_elf_end - _binary_user_hello_elf_start);
+    struct process *p1 = proc_spawn_elf(_binary_user_hello_elf_start, elf_size);
+    struct process *p2 = proc_spawn_elf(_binary_user_hello_elf_start, elf_size);
+
+    printf("[INIT] Spawned user ELF64 processes: pid=%d, pid=%d (%lu bytes)\n",
+           p1->pid, p2->pid, elf_size);
+
+    // Run until all spawned user processes exit and at least one timer IRQ has fired.
+    while (proc_has_runnable_user() || timer_ticks() == 0) {
+        if (proc_has_runnable_user()) {
+            proc_yield();
+        } else {
+            // Re-enable S-mode interrupts (a trap-driven switch back from U-mode
+            // leaves sstatus.SIE cleared) so the pending timer IRQ is delivered.
+            WRITE_CSR(sstatus, READ_CSR(sstatus) | SSTATUS_SIE);
+            __asm__ __volatile__("wfi");
+        }
+    }
+
+    int code1 = -1;
+    int code2 = -1;
+    if (proc_get_exit_code(p1->pid, &code1) != 0 || code1 != 0 ||
+        proc_get_exit_code(p2->pid, &code2) != 0 || code2 != 0) {
+        PANIC("phase2_self_test: unexpected exit codes p1=%d p2=%d", code1, code2);
+    }
+
+    printf("[TEST] phase2: PASS (p1=%d, p2=%d, timer_ticks=%lu)\n",
+           code1, code2, timer_ticks());
+}
+
 void kernel_main(void)
 {
     memset(__bss, 0, (size_t)(__bss_end - __bss));
     printf("%s\n\nWelcome to vOS (RV64)!\n%s", GREEN, CLEAR);
 
-    WRITE_CSR(stvec, (uintptr_t)kernel_entry);
+    trap_init();
 
     pmm_init();
     printf("[INIT] PMM ready: %lu pages (%lu MiB)\n",
@@ -89,6 +121,10 @@ void kernel_main(void)
            vmm_kernel_root(), READ_CSR(satp));
 
     mm_self_test();
+
+    proc_init();
+    timer_init();
+    phase2_self_test();
 
     for (;;) {
         __asm__ __volatile__("wfi");

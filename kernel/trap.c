@@ -1,16 +1,27 @@
 // FILE: kernel/trap.c
-// Supervisor-mode trap entry and handler (RV64)
+// Supervisor-mode trap entry, U/S-mode stack swap, timer IRQ, and exception dispatch (RV64)
 
 #include "trap.h"
 #include "kernel.h"
+#include "proc.h"
+#include "syscall.h"
 
+static volatile uint64_t ticks = 0;
+
+// sscratch protocol:
+//   - In U-mode: sscratch holds the current process's kernel stack top.
+//   - In S-mode: sscratch holds 0.
 __attribute__((naked))
 __attribute__((aligned(4)))
 void kernel_entry(void)
 {
     __asm__ __volatile__(
-        "csrw sscratch, sp\n"
-        "addi sp, sp, -8 * 32\n"
+        "csrrw sp, sscratch, sp\n"
+        "bnez sp, 1f\n"
+        // Came from S-mode: swap back to the active kernel stack.
+        "csrrw sp, sscratch, sp\n"
+        "1:\n"
+        "addi sp, sp, -272\n"
         "sd ra, 0(sp)\n"
         "sd gp, 8(sp)\n"
         "sd tp, 16(sp)\n"
@@ -42,11 +53,50 @@ void kernel_entry(void)
         "sd s10, 224(sp)\n"
         "sd s11, 232(sp)\n"
 
-        "csrr a0, sscratch\n"
-        "sd a0, 240(sp)\n"
+        // Save original sp: if from U-mode it is in sscratch; if from S-mode sscratch is 0.
+        "csrr t0, sscratch\n"
+        "bnez t0, 2f\n"
+        "addi t0, sp, 272\n"
+        "2:\n"
+        "sd t0, 240(sp)\n"
+        // Mark that we are now executing in S-mode.
+        "csrw sscratch, zero\n"
+
+        "csrr t0, sepc\n"
+        "sd t0, 248(sp)\n"
+        "csrr t0, sstatus\n"
+        "sd t0, 256(sp)\n"
 
         "mv a0, sp\n"
         "call handle_trap\n"
+
+        "mv a0, sp\n"
+        "tail trap_return\n"
+    );
+}
+
+// Restore full trap_frame pointed to by a0 and return via sret (used both for
+// normal trap exit and initial entry into a newly spawned U-mode process).
+__attribute__((naked))
+void trap_return(struct trap_frame *f)
+{
+    __asm__ __volatile__(
+        "mv sp, a0\n"
+        "ld t0, 248(sp)\n"
+        "csrw sepc, t0\n"
+        "ld t0, 256(sp)\n"
+        "csrw sstatus, t0\n"
+
+        // If returning to U-mode (SPP == 0), set sscratch = kernel stack top (sp + 272).
+        // If returning to S-mode (SPP == 1), keep sscratch = 0.
+        "andi t1, t0, 0x100\n"
+        "bnez t1, 1f\n"
+        "addi t2, sp, 272\n"
+        "csrw sscratch, t2\n"
+        "j 2f\n"
+        "1:\n"
+        "csrw sscratch, zero\n"
+        "2:\n"
 
         "ld ra, 0(sp)\n"
         "ld gp, 8(sp)\n"
@@ -83,12 +133,47 @@ void kernel_entry(void)
     );
 }
 
+void trap_init(void)
+{
+    WRITE_CSR(sscratch, 0);
+    WRITE_CSR(stvec, (uintptr_t)kernel_entry);
+}
+
+void timer_init(void)
+{
+    sbi_set_timer(read_time() + TIMER_INTERVAL);
+    WRITE_CSR(sie, READ_CSR(sie) | SIE_STIE);
+    WRITE_CSR(sstatus, READ_CSR(sstatus) | SSTATUS_SIE);
+}
+
+uint64_t timer_ticks(void)
+{
+    return ticks;
+}
+
 void handle_trap(struct trap_frame *f)
 {
     uint64_t scause = READ_CSR(scause);
     uint64_t stval = READ_CSR(stval);
-    uint64_t sepc = READ_CSR(sepc);
 
-    (void)f;
-    PANIC("unexpected trap scause=%lx, stval=%lx, sepc=%lx", scause, stval, sepc);
+    if (scause & SCAUSE_INTERRUPT_BIT) {
+        uint64_t irq = scause & ~SCAUSE_INTERRUPT_BIT;
+        if (irq == SCAUSE_IRQ_S_TIMER) {
+            ticks++;
+            sbi_set_timer(read_time() + TIMER_INTERVAL);
+            proc_yield();
+            return;
+        }
+        PANIC("unexpected interrupt irq=%lu, sepc=%lx, sstatus=%lx",
+              irq, f->sepc, f->sstatus);
+    }
+
+    if (scause == SCAUSE_EXC_ECALL_U) {
+        f->sepc += 4; // Advance past the 4-byte ecall instruction.
+        syscall_dispatch(f);
+        return;
+    }
+
+    PANIC("unexpected exception scause=%lx, stval=%lx, sepc=%lx, sstatus=%lx",
+          scause, stval, f->sepc, f->sstatus);
 }

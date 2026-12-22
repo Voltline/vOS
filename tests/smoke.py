@@ -10,6 +10,11 @@ REQUIRED_MARKERS = [
     "[INIT] PMM ready:",
     "[INIT] Sv39 VMM enabled:",
     "[TEST] mm: PASS",
+    "[USER] pid=1 step=1",
+    "[USER] pid=2 step=1",
+    "[USER] pid=1 step=3",
+    "[USER] pid=2 step=3",
+    "[TEST] phase2: PASS",
 ]
 
 FORBIDDEN_MARKERS = [
@@ -37,7 +42,7 @@ def main() -> int:
     )
 
     try:
-        output, _ = proc.communicate(timeout=3)
+        output, _ = proc.communicate(timeout=4)
     except subprocess.TimeoutExpired:
         proc.kill()
         output, _ = proc.communicate()
@@ -55,7 +60,7 @@ def main() -> int:
         return 1
 
     for line in output.splitlines():
-        if any(tag in line for tag in ("Welcome to vOS", "[INIT]", "[TEST]")):
+        if any(tag in line for tag in ("Welcome to vOS", "[INIT]", "[USER]", "[TEST]", "[SYSCALL]")):
             print(line)
     print("SMOKE TEST PASSED")
     return 0

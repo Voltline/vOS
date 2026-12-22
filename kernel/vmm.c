@@ -49,6 +49,24 @@ paddr_t vmm_create_table(void)
     return alloc_page();
 }
 
+// Create an isolated Sv39 root page table for a user process while keeping
+// supervisor-only kernel mappings accessible across trap boundaries.
+paddr_t vmm_create_user_table(void)
+{
+    paddr_t user_root = alloc_page();
+    uint64_t *kpt = (uint64_t *)(uintptr_t)kernel_root_pt;
+    uint64_t *upt = (uint64_t *)(uintptr_t)user_root;
+
+    // Share L2 entry 2 (0x80000000..0xBFFFFFFF: kernel text/rodata/data/stack/RAM).
+    // All entries under L2[2] lack PTE_U, so U-mode cannot access them.
+    upt[2] = kpt[2];
+
+    // Map UART0 MMIO privately under L2[0] so user processes never share L1 tables
+    // for low user virtual addresses (0x00000000..0x3FFFFFFF).
+    vmm_map_page(user_root, VIRT_UART0_BASE, VIRT_UART0_BASE, PTE_R | PTE_W | PTE_G);
+    return user_root;
+}
+
 void vmm_map_page(paddr_t root_pt, vaddr_t va, paddr_t pa, uint64_t flags)
 {
     if (!is_aligned(va, PAGE_SIZE) || !is_aligned(pa, PAGE_SIZE)) {
