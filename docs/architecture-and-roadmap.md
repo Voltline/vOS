@@ -1,9 +1,9 @@
 # vOS Technical Report: Current Architecture Assessment and Long-Term System Roadmap
 
-**Document Version:** 1.1  
+**Document Version:** 1.2  
 **Date:** 2026-12-22  
 **Target Architecture:** RISC-V 64-bit (`RV64`, `rv64imac` kernel / `lp64` ABI)  
-**Scope:** System Baseline Audit, C Standard Library (`musl`) Integration, and LLVM / L25 Language Platform Architecture
+**Scope:** System Baseline Audit, Architecture Decision Records (ADRs), `musl` Integration, and LLVM / L25 Platform Roadmap
 
 ---
 
@@ -107,6 +107,21 @@ In this tier, the L25 compiler and LLVM libraries execute directly inside `vOS` 
 - **64-Bit Virtual Memory & Demand Paging:** RV64 (Sv39) with `mmap`/`munmap`, copy-on-write `fork` (or `posix_spawn`), and reliable physical page reclamation.
 - **C++ Runtime Stack:** Because LLVM is written in modern C++, hosting it requires cross-compiling `libunwind`, `libc++abi`, and `libc++` on top of `musl`.
 - **POSIX Process & File System Completeness:** Hierarchical VFS, persistent writable file system (e.g., ext2 or FAT32 over VirtIO-blk), pipes, `execve`, `waitpid`, environment variables, and basic `pthread` support (or single-threaded LLVM builds with `LLVM_ENABLE_THREADS=OFF` as an intermediate milestone).
+
+---
+
+## 3.5 Adopted Architecture Decision Records (ADRs)
+
+The following foundational design choices have been formally ratified to guide Phase 2 and beyond:
+
+| ID | Topic | Decision | Engineering Rationale & Implications |
+| :--- | :--- | :--- | :--- |
+| **ADR-01** | **Target ISA** | **RV64 (`Sv39`, `rv64imac` kernel)** | Eliminates 32-bit virtual address space ceilings early and aligns with upstream `musl`, LLVM, and QEMU testing. |
+| **ADR-02** | **Kernel Architecture** | **Monolithic Kernel** | Memory management, scheduling, VFS, and core drivers reside in supervisor mode (`S-mode`), minimizing IPC overhead and accelerating bring-up toward `musl` and LLVM. |
+| **ADR-03** | **POSIX & Syscall ABI** | **Pragmatic POSIX / Linux-RISC-V ABI** | Kernel syscall numbers, `errno` semantics, and core structs align with Linux `asm-generic/unistd.h` so `musl` and LLVM cross-compilation integrate with minimal patching. |
+| **ADR-04** | **Process Creation Model** | **Spawn-First (`posix_spawn` / native `spawn`)** | Processes are created directly from executables without requiring full `fork()` + copy-on-write (COW) page duplication. In `musl`, `posix_spawn` can either map to a dedicated `vOS` spawn syscall or a minimal `vfork`+`execve` path, avoiding `fork()` complexity and multithreaded fork hazards. |
+| **ADR-05** | **Storage & Filesystem** | **Deferred (VFS-First; Evaluating Custom `vFS`)** | Decouple the syscall layer from on-disk formats via an abstract VFS (`vnode`/`fs_ops`). Start with an in-memory `tmpfs` and `/dev` nodes in Phase 3, keeping the disk filesystem choice (custom `vFS` vs. `ext2`) open until VFS semantics stabilize. |
+| **ADR-06** | **L25 Language Role** | **C Kernel + Co-Designed L25 First-Party Userland** | The kernel remains compact, freestanding C. User space is brought up with C + `musl` + LLVM first, while `L25-Compiler` is co-evolved in parallel (adding systems-level ABI, FFI, pointer/memory primitives, and runtime bindings) to become the primary user-space language for `vOS`. |
 
 ---
 
