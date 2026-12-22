@@ -1,25 +1,29 @@
-// FILE: kernel.h
-// 2025/01/28 Voltline
+// FILE: kernel/kernel.h
+// Core kernel macros and RISC-V CSR helpers (RV64)
 
 #pragma once
 
-#define PANIC(fmt, ...)                                                         \
-    do {                                                                        \
-        printf("\e[31m");                                                            \
-        printf("PANIC: %s:%d: " fmt "\n", __FILE__, __LINE__, ##__VA_ARGS__);   \
-        printf("\e[0m");                                                          \
-        while (1) {}                                                            \
-    } while (0)        
+#include "common.h"
+#include "format.h"
 
-#define READ_CSR(reg)                                       \
-    ({                                                      \
-        unsigned long __tmp;                                \
-        __asm__ __volatile("csrr %0, " #reg : "=r"(__tmp)); \
-        __tmp;                                              \
+#define PANIC(fmt, ...)                                                       \
+    do {                                                                      \
+        printf("%sPANIC: %s:%d: " fmt "\n%s", RED, __FILE__, __LINE__,        \
+               ##__VA_ARGS__, CLEAR);                                         \
+        for (;;) {                                                            \
+            __asm__ __volatile__("wfi");                                      \
+        }                                                                     \
+    } while (0)
+
+#define READ_CSR(reg)                                                         \
+    ({                                                                        \
+        uint64_t __tmp;                                                       \
+        __asm__ __volatile__("csrr %0, " #reg : "=r"(__tmp));                 \
+        __tmp;                                                                \
     })
 
-#define WRITE_CSR(reg, value)                                   \
-    do {                                                        \
-        uint32_t __tmp = (value);                               \
-        __asm__ __volatile__("csrw " #reg ", %0" :: "r"(__tmp));\
-    } while (0)  
+#define WRITE_CSR(reg, value)                                                 \
+    do {                                                                      \
+        uint64_t __tmp = (uint64_t)(value);                                   \
+        __asm__ __volatile__("csrw " #reg ", %0" ::"r"(__tmp));               \
+    } while (0)

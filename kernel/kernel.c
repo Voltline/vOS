@@ -1,36 +1,36 @@
-// FILE: kernel.c
-// 2025/01/28 Voltline
+// FILE: kernel/kernel.c
+// vOS RV64 kernel entry point
 
-#include "kernel.h"
 #include "common.h"
 #include "format.h"
+#include "kernel.h"
 #include "trap.h"
 
 extern char __bss[], __bss_end[], __stack_top[];
 
 void kernel_main(void)
 {
-    memset(__bss, 0, (size_t)__bss_end - (size_t)__bss);
-    printf("%s\n\nWelcome to vOS!\n%s", GREEN, CLEAR);
+    memset(__bss, 0, (size_t)(__bss_end - __bss));
+    printf("%s\n\nWelcome to vOS (RV64)!\n%s", GREEN, CLEAR);
 
-    WRITE_CSR(stvec, (uint32_t)kernel_entry);
-    //__asm__ __volatile__("unimp");
+    WRITE_CSR(stvec, (uintptr_t)kernel_entry);
 
-    printf("1 + 2 = %d, %x\n", 1 + 2, 0x1234abcd);
+    printf("stack_top=%p, bss=%p..%p\n", __stack_top, __bss, __bss_end);
+    printf("1 + 2 = %d, hex32=%x, hex64=%lx\n", 1 + 2, 0x1234abcdU, 0x123456789abcdef0UL);
 
-	for (;;) {
-		__asm__ __volatile__("wfi");
-	}
+    for (;;) {
+        __asm__ __volatile__("wfi");
+    }
 }
 
 __attribute__((section(".text.boot")))
 __attribute__((naked))
-void boot(void) 
+void boot(void)
 {
     __asm__ __volatile__(
-        "mv sp, %[stack_top]\n"			// 设置栈指针
-        "j kernel_main\n"				// 跳转到内核主函数
+        "mv sp, %[stack_top]\n"
+        "j kernel_main\n"
         :
-        : [stack_top] "r" (__stack_top) // 将栈顶地址作为 %[stack_top] 传递
+        : [stack_top] "r"(__stack_top)
     );
 }

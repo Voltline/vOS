@@ -1,13 +1,13 @@
-// FILE: format.h
-// 2025/01/28 Voltline
+// FILE: kernel/format.h
+// ANSI terminal escape sequences
 
 #pragma once
 
-#define GREEN		"\e[32m"
-#define RED			"\e[31m"
-#define YELLOW		"\e[33m"
-#define GRAY		"\e[30m"
-#define BLUE		"\e[34m"
-#define PURPLE		"\e[35m"
-#define WHITE		"\e[37m"
-#define CLEAR		"\e[0m"
+#define GREEN  "\x1b[32m"
+#define RED    "\x1b[31m"
+#define YELLOW "\x1b[33m"
+#define GRAY   "\x1b[30m"
+#define BLUE   "\x1b[34m"
+#define PURPLE "\x1b[35m"
+#define WHITE  "\x1b[37m"
+#define CLEAR  "\x1b[0m"

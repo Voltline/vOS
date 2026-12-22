@@ -1,3 +1,7 @@
+# Build and toolchain outputs
+build/
+sysroot/
+
 # Prerequisites
 *.d
 

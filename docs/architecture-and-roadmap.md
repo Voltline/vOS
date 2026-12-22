@@ -1,0 +1,202 @@
+# vOS Technical Report: Current Architecture Assessment and Long-Term System Roadmap
+
+**Document Version:** 1.1  
+**Date:** 2026-12-22  
+**Target Architecture:** RISC-V 64-bit (`RV64`, `rv64imac` kernel / `lp64` ABI)  
+**Scope:** System Baseline Audit, C Standard Library (`musl`) Integration, and LLVM / L25 Language Platform Architecture
+
+---
+
+## 1. Executive Summary
+
+`vOS` is an experimental operating system kernel targeting the 64-bit RISC-V (`RV64`) architecture. Following an initial RV32 prototype, the baseline kernel has been migrated to RV64 (`rv64imac`, `lp64`, `-mcmodel=medany`) under QEMU (`virt` machine) via OpenSBI, initializing its `.bss` segment and 16-byte-aligned kernel stack, outputting 64-bit formatted diagnostics through SBI console calls, and catching supervisor-mode traps.
+
+This document consolidates the current technical state of the project and establishes a structured engineering roadmap toward two primary long-term objectives:
+
+1. **Standard C Library Support (`musl`):** Evolving the kernel ABI, memory subsystem, process model, and virtual file system to support a clean, statically linked `musl` C runtime for user-space programs.
+2. **LLVM Toolchain and L25 First-Party Language Support:** Establishing `vOS` as a first-class LLVM compilation target and execution environment so that the **L25** programming language can serve as the primary system and user-space development language, with a staged path toward native toolchain hosting.
+
+---
+
+## 2. Current System Baseline
+
+### 2.1 Build and Execution Environment
+
+The build pipeline is orchestrated via `Makefile` (with `run.sh` as a convenience wrapper) using the following configuration:
+
+- **Compiler & Linker:** LLVM `clang` (`-std=c11 -O2 -g3 -Wall -Wextra -Werror --target=riscv64 -march=rv64imac -mabi=lp64 -mcmodel=medany -ffreestanding -nostdlib`) and `ld.lld`.
+- **Linker Script:** `kernel/kernel.ld`, placing the kernel image at physical address `0x80200000` (the standard OpenSBI payload entry point) with a 128 KiB statically allocated, 16-byte-aligned kernel stack (`__stack_top`).
+- **Runtime Platform:** `qemu-system-riscv64 -machine virt -bios default -nographic -serial mon:stdio --no-reboot`.
+
+### 2.2 Implemented Subsystems
+
+| Module | Files | Current Capabilities |
+| :--- | :--- | :--- |
+| **Bootstrap & Core** | `kernel/kernel.c`, `kernel/kernel.h`, `kernel/kernel.ld` | Naked `boot()` entry in `.text.boot` sets `sp` to `__stack_top` and jumps to `kernel_main()`. Clears `.bss`, installs `stvec`, prints startup diagnostics, and halts in a `wfi` loop. Provides `PANIC`, `READ_CSR`, and `WRITE_CSR` macros. |
+| **SBI Interface** | `kernel/syscall.c`, `kernel/syscall.h` | Implements `sbi_call()` wrapping RISC-V `ecall` register conventions (`a0`–`a7`) and returning `struct sbiret`. |
+| **Freestanding Utilities** | `kernel/common.c`, `kernel/common.h`, `kernel/format.h` | Fixed-width integer types (`uint8_t`–`uint64_t`, `paddr_t`, `vaddr_t`), alignment and variadic macros, basic memory/string routines (`memcpy`, `memset`, `strcpy`, `strcmp`), SBI console output (`putchar`, `puts`), and a minimal `printf` (`%s`, `%d`, `%x`, `%%`). |
+| **Trap Handling** | `kernel/trap.c`, `kernel/trap.h` | Defines a 31-register `struct trap_frame`. `kernel_entry()` saves registers onto the stack, delegates to `handle_trap()`, restores state, and executes `sret`. `handle_trap()` currently reads `scause`, `stval`, and `sepc`, then halts via `PANIC`. |
+
+### 2.3 Remaining Baseline Gaps
+
+With Phase 0 cleanup and the RV64 migration complete, the primary remaining gaps are core OS subsystems:
+
+- **Missing Core OS Primitives:** No physical page allocator, virtual memory/paging (Sv39), process/thread abstraction, scheduler, timer interrupt handling, user-mode (`U-mode`) execution, ELF64 loader, device drivers, or file system exist yet.
+- **Automated Verification:** Headless QEMU smoke tests and CI checks are not yet wired up (pending `ld.lld` and `qemu-system-riscv64` availability in the build environment).
+
+---
+
+## 3. Strategic Architectural Decisions
+
+### 3.1 ISA Word Size: RV32 vs. RV64 Evaluation
+
+A critical architectural decision must be made early, as it directly affects paging, ABI layout, `musl` integration, and LLVM support:
+
+- **RV32 (Sv32, 32-bit virtual address space):**
+  - *Advantages:* Lower complexity for initial page table bring-up; `musl` (v1.2+) officially supports `riscv32` (using 64-bit `time_t`); LLVM supports `riscv32` code generation cleanly.
+  - *Constraints:* A 4 GiB total virtual address space (typically 2–3 GiB available to user space) severely constrains memory-intensive workloads. While cross-compiled L25 programs will run comfortably on RV32, **natively hosting LLVM (compilation, optimization passes, and `lld` linking) inside a 32-bit address space is impractical** due to memory exhaustion and limited upstream testing of 32-bit LLVM hosts.
+- **RV64 (Sv39, 64-bit virtual address space):**
+  - *Advantages:* Ample virtual address space (512 GiB under Sv39) for memory-mapped files, dynamic allocators, and native compiler toolchains; first-class upstream testing across QEMU, OpenSBI, `musl`, `compiler-rt`, `libc++`, and LLVM.
+- **Decision (Adopted):** `vOS` targets **RV64 (Sv39)** exclusively from Phase 0 onward. The kernel compiles with `-march=rv64imac -mabi=lp64 -mcmodel=medany` to keep kernel-mode execution free of floating-point register state while providing a clean 64-bit foundation for `musl`, LLVM, and L25.
+
+### 3.2 C Standard Library Strategy: Adopting `musl`
+
+`musl` is well-suited for `vOS` due to its compact architecture, permissive MIT license, clean static-linking model, and well-defined RISC-V port. However, `musl` assumes a Linux-compatible RISC-V system call ABI (`ecall` with syscall number in `a7`, arguments in `a0`–`a5`, negative `errno` return in `a0`).
+
+To avoid premature complexity, `musl` integration should proceed in three stages:
+
+1. **Stage A (Bootstrap Runtime):** Implement a minimal internal user-space runtime (`libvos`) with thin `ecall` wrappers to validate `U-mode` transitions, ELF loading, and basic I/O.
+2. **Stage B (Linux-Aligned Syscall ABI & Static `musl` Subset):** Align `vOS` system call numbers, structures (`struct stat`, `struct timespec`, `struct iovec`), and `errno` conventions with Linux's generic RISC-V (`asm-generic/unistd.h`) ABI. This allows `musl` to be compiled for `vOS` with minimal or zero patching of `musl` internals.
+3. **Stage C (Full Static `musl` Userland):** Support thread-local storage (`tp` register initialization), `brk`/`mmap` heap backing, standard streams (`stdio`), signals (minimal subset), and POSIX file descriptors, producing standard `libc.a`, `crt1.o`, `crti.o`, and `crtn.o` artifacts in a dedicated `vOS` sysroot.
+
+### 3.3 LLVM and L25 First-Party Language Architecture
+
+Supporting LLVM and making L25 the first-party language of `vOS` encompasses two distinct engineering tiers that must be decoupled in planning:
+
+#### Tier 1: `vOS` as a First-Class LLVM Compilation Target (Cross-Compilation)
+
+In this tier, the L25 compiler and LLVM toolchain run on the host machine (macOS/Linux) and emit native `vOS` ELF executables:
+
+```
+  [L25 Source]
+       |
+       v
+  [L25 Compiler Frontend] ---> Emits LLVM IR (targeting riscv{32,64}-unknown-vos)
+       |
+       v
+  [LLVM Optimizer & RISC-V Backend] ---> Generates RISC-V ELF Object Files (.o)
+       |
+       v
+  [LLD Linker] + [vOS Sysroot: crt*.o, musl libc.a, libclang_rt.builtins.a, libl25rt.a]
+       |
+       v
+  [Native vOS ELF Executable] ---> Loaded and executed by vOS Kernel
+```
+
+**Requirements for Tier 1:**
+- **ABI & Target Triple:** Define a stable target configuration (initially leveraging `riscv64-unknown-linux-musl` or `riscv32-unknown-linux-musl` with a custom `vOS` sysroot, and later registering a dedicated `vos` OS enum in LLVM/Clang if custom conventions diverge from Linux).
+- **Compiler Support Libraries:** Cross-compile LLVM `compiler-rt` builtins (`libclang_rt.builtins.a`) so LLVM-generated code has soft-float, 128-bit arithmetic, and atomic helpers.
+- **L25 Runtime (`libl25rt`):** Bind L25's standard library (memory allocation, I/O, process control, error handling) against `musl`'s POSIX/C interfaces and `vOS`-specific extensions.
+- **Kernel-Side L25 Adoption (Optional):** Because LLVM can emit freestanding RISC-V object files (`-ffreestanding`), L25 can also be used for kernel modules or core kernel subsystems once the L25 compiler supports freestanding/no-runtime code generation and inline assembly or FFI.
+
+#### Tier 2: Native Hosting of LLVM and the L25 Compiler on `vOS`
+
+In this tier, the L25 compiler and LLVM libraries execute directly inside `vOS` user space (self-hosting):
+
+**Additional Requirements for Tier 2:**
+- **64-Bit Virtual Memory & Demand Paging:** RV64 (Sv39) with `mmap`/`munmap`, copy-on-write `fork` (or `posix_spawn`), and reliable physical page reclamation.
+- **C++ Runtime Stack:** Because LLVM is written in modern C++, hosting it requires cross-compiling `libunwind`, `libc++abi`, and `libc++` on top of `musl`.
+- **POSIX Process & File System Completeness:** Hierarchical VFS, persistent writable file system (e.g., ext2 or FAT32 over VirtIO-blk), pipes, `execve`, `waitpid`, environment variables, and basic `pthread` support (or single-threaded LLVM builds with `LLVM_ENABLE_THREADS=OFF` as an intermediate milestone).
+
+---
+
+## 4. Phased Development Roadmap
+
+### Phase 0: Baseline Hardening, RV64 Migration, and Build Modernization (Completed)
+- Migrated core types, CSR helpers, 32-slot 16-byte-aligned `trap_frame`, trap entry (`sd`/`ld`), linker script alignment, and `printf` (`%ld`/`%lu`/`%lx`/`%p`) to RV64 (`lp64`).
+- Resolved baseline defects in `kernel/common.c` (`printf` `case 'x'` `break`, `INT64_MIN` handling) and `kernel/trap.c`.
+- Removed tracked build outputs (`kernel.elf`, `kernel.map`) and legacy `old_kernel.c`; updated `.gitignore` for `build/` and `sysroot/`.
+- Replaced the hardcoded `run.sh` compilation step with a `Makefile` supporting separate `build/` artifacts.
+
+### Phase 1: Memory Management
+- Parse or define physical RAM bounds (QEMU `virt` RAM starts at `0x80000000`, typically 128 MiB+ configurable via `-m`).
+- Implement a physical page frame allocator (4 KiB pages, bitmap or buddy allocator) with allocation/free accounting.
+- Implement RISC-V virtual memory (Sv39 for RV64, or Sv32 for RV32): page table construction, identity/higher-half kernel mapping, and per-process address spaces.
+- Add kernel heap allocator (`kmalloc`/`kfree`) for dynamic kernel structures.
+
+### Phase 2: Traps, Timers, Processes, and User Mode
+- Extend `handle_trap()` to distinguish asynchronous interrupts from synchronous exceptions (`scause` MSB).
+- Enable supervisor timer interrupts via OpenSBI `sbi_set_timer` for preemptive scheduling.
+- Implement Process Control Blocks (PCB), kernel-to-kernel context switching, and a round-robin scheduler.
+- Implement `U-mode` entry (`sstatus.SPP = 0`, `sepc`, `sret`) and separate per-process kernel stacks (`sscratch` swap on trap entry/exit).
+- Implement an **ELF loader** (`ELF64`/`ELF32`) capable of parsing `PT_LOAD` segments and mapping user binaries into fresh address spaces.
+
+### Phase 3: Syscall ABI, Device Drivers, and VFS
+- Define the Linux-aligned RISC-V syscall dispatch layer (`scause == 8`, U-mode `ecall`).
+- Implement an initial minimal syscall set:
+  - Process: `exit`, `exit_group`, `getpid`, `brk`, `mmap`, `munmap`, `execve`, `fork`/`clone`, `wait4`.
+  - I/O & Files: `read`, `write`, `writev`, `openat`, `close`, `lseek`, `fstat`, `ioctl` (minimal stub for TTY).
+  - Time & System: `clock_gettime`, `nanosleep`, `uname`, `set_tid_address`.
+- Implement a VirtIO-blk driver over QEMU MMIO transport.
+- Implement a Virtual File System (VFS) layer with a device filesystem (`/dev/console`, `/dev/null`), an in-memory tmpfs, and a persistent disk filesystem (e.g., ext2 or tarfs-to-ext2 progression).
+
+### Phase 4: `musl` C Library Bring-Up
+- Build `musl` out-of-tree against the `vOS` target architecture with static linking enabled (`--disable-shared`).
+- Validate ELF auxiliary vectors (`auxv`), `argc`/`argv`/`envp` stack layout at process entry, and RISC-V TLS (`tp`) setup required by `musl`'s `__libc_start_main`.
+- Build and package a `vOS` sysroot (`sysroot/usr/include`, `sysroot/usr/lib/libc.a`, `crt*.o`).
+- Verify with a suite of C integration tests (heap allocation via `malloc`/`free`, buffered `stdio`, file I/O, argument parsing, and process spawning).
+
+### Phase 5: LLVM Target Support and L25 First-Party Integration
+- Cross-compile `compiler-rt` builtins into the `vOS` sysroot.
+- Configure the host Clang/LLVM + `lld` driver invocation (via `--sysroot` and target flags, or a custom target wrapper) to compile and link C/LLVM-IR programs cleanly for `vOS`.
+- Integrate the **L25 compiler** with the `vOS` sysroot:
+  - Define the L25 target specification for `vOS`.
+  - Implement `libl25rt` (runtime startup, allocator, I/O, OS bindings) over `musl` / `vOS` syscalls.
+  - Build the first native `vOS` user-space utilities (e.g., interactive shell, coreutils) in L25.
+
+### Phase 6 (Long-Term): Native Toolchain and Self-Hosting
+- Cross-compile `libunwind`, `libc++abi`, and `libc++` against `musl` and install into the `vOS` sysroot.
+- Verify multi-process pipelines, signals, and large file I/O under sustained memory pressure.
+- Cross-compile a minimal single-threaded LLVM (`LLVM_ENABLE_THREADS=OFF`, RISC-V backend only) and `lld` for `vOS`.
+- Port the L25 compiler itself to execute natively inside `vOS`, achieving end-to-end self-hosting.
+
+---
+
+## 5. Proposed Repository and Sysroot Layout
+
+To maintain clear separation between kernel internals, user space, third-party runtimes, and toolchain artifacts, the repository should evolve toward the following layout:
+
+```
+vOS/
+├── docs/                  # Architecture specs, ABI docs, and roadmaps
+├── kernel/                # Kernel source (arch/riscv, mm, proc, fs, drivers, syscall)
+├── user/                  # Native user-space programs (init, shell, L25 utilities)
+├── libs/                  # Internal libraries (libvos, L25 runtime bindings)
+├── third_party/           # Submodules or build recipes (musl, compiler-rt, etc.)
+├── toolchain/             # Cross-compilation configs, linker scripts, LLVM target wrappers
+├── tests/                 # Automated QEMU integration and syscall tests
+├── build/                 # Generated objects, kernel.elf, disk images (gitignored)
+└── sysroot/               # Target headers and libraries for LLVM/L25 (gitignored)
+    └── usr/
+        ├── include/       # musl & vOS public headers
+        └── lib/           # crt1.o, crti.o, crtn.o, libc.a, libclang_rt.builtins.a, libl25rt.a
+```
+
+---
+
+## 6. Key Technical Risks and Mitigations
+
+| Risk | Impact | Mitigation |
+| :--- | :--- | :--- |
+| **RV32 Address Space Ceiling** | Prevents native hosting of LLVM and limits memory-mapped workloads. | Migrate the kernel to RV64 (Sv39) in Phase 0/1 while the codebase is still small. |
+| **`musl` Syscall Surface Creep** | Subtle crashes when `musl` invokes unimplemented Linux syscalls (e.g., `writev`, `set_tid_address`, `rt_sigprocmask`). | Log every unimplemented syscall with its number and caller `sepc`; return `-ENOSYS` cleanly rather than panicking so `musl` fallback paths can execute. |
+| **C++ Runtime Complexity for Native LLVM** | `libc++`, `libc++abi`, and `libunwind` introduce significant porting overhead. | Strictly separate Tier 1 (cross-compiled L25 apps on `vOS`) from Tier 2 (native LLVM hosting); validate Tier 1 completely before tackling C++ runtimes. |
+| **Regression Risk Without Automated Testing** | Kernel changes silently break boot, traps, or user-space ABI. | Establish headless QEMU smoke tests with timeout and serial output assertions in Phase 0, expanding into syscall test suites in Phase 3–4. |
+
+---
+
+## 7. Immediate Next Steps
+
+1. **Verify Full Link and Boot on Host:** Ensure `lld` (`ld.lld`) and `qemu-system-riscv64` are installed in the development environment, run `make run`, and confirm the RV64 boot banner and trap vector initialization under OpenSBI.
+2. **Begin Phase 1 (Memory Management):** Implement physical page allocation (4 KiB frames) and Sv39 page tables, setting the foundation for isolated user processes and ELF64 execution.
+3. **Add Automated QEMU Smoke Testing:** Wire a headless QEMU boot assertion target into `Makefile` to guard against regressions as memory and process subsystems are added.
