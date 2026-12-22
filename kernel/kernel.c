@@ -4,9 +4,74 @@
 #include "common.h"
 #include "format.h"
 #include "kernel.h"
+#include "mm.h"
 #include "trap.h"
 
 extern char __bss[], __bss_end[], __stack_top[];
+
+static void mm_self_test(void)
+{
+    size_t free_before = pmm_free_pages();
+
+    // 1. Single-page allocation, zero-fill check, and reuse on free.
+    paddr_t p1 = alloc_page();
+    paddr_t p2 = alloc_page();
+    if (p1 == p2 || !is_aligned(p1, PAGE_SIZE) || !is_aligned(p2, PAGE_SIZE)) {
+        PANIC("mm_self_test: invalid single-page allocations p1=%lx p2=%lx", p1, p2);
+    }
+    uint64_t *p1_words = (uint64_t *)(uintptr_t)p1;
+    if (p1_words[0] != 0 || p1_words[511] != 0) {
+        PANIC("mm_self_test: newly allocated page not zeroed");
+    }
+    free_page(p1);
+    free_page(p2);
+
+    // 2. Contiguous multi-page allocation and release.
+    paddr_t block = alloc_pages(4);
+    if (!is_aligned(block, PAGE_SIZE)) {
+        PANIC("mm_self_test: unaligned multi-page block %lx", block);
+    }
+    free_pages(block, 4);
+
+    if (pmm_free_pages() != free_before) {
+        PANIC("mm_self_test: PMM leak detected (before=%lu after=%lu)",
+              free_before, pmm_free_pages());
+    }
+
+    // 3. Sv39 dynamic mapping above 4 GiB (canonical RV64 user/high VA test).
+    paddr_t backing_pa = alloc_page();
+    vaddr_t test_va = 0x100000000UL; // 4 GiB mark, exercises Sv39 VPN[2] = 4
+    paddr_t root_pt = vmm_kernel_root();
+
+    vmm_map_page(root_pt, test_va, backing_pa, PTE_R | PTE_W);
+
+    paddr_t translated_pa = 0;
+    uint64_t translated_flags = 0;
+    if (!vmm_translate(root_pt, test_va + 0x128, &translated_pa, &translated_flags) ||
+        translated_pa != backing_pa + 0x128 ||
+        (translated_flags & (PTE_V | PTE_R | PTE_W)) != (PTE_V | PTE_R | PTE_W)) {
+        PANIC("mm_self_test: vmm_translate mismatch pa=%lx flags=%lx",
+              translated_pa, translated_flags);
+    }
+
+    volatile uint64_t *va_ptr = (volatile uint64_t *)(uintptr_t)test_va;
+    volatile uint64_t *pa_ptr = (volatile uint64_t *)(uintptr_t)backing_pa;
+    const uint64_t magic = 0xdeadbeefcafebabeUL;
+    *va_ptr = magic;
+    if (*pa_ptr != magic) {
+        PANIC("mm_self_test: Sv39 write/read mismatch got=%lx expected=%lx", *pa_ptr, magic);
+    }
+
+    vmm_unmap_page(root_pt, test_va);
+    if (vmm_translate(root_pt, test_va, NULL, NULL)) {
+        PANIC("mm_self_test: page still mapped after vmm_unmap_page");
+    }
+
+    free_page(backing_pa);
+
+    printf("[TEST] mm: PASS (free=%lu/%lu pages, satp=%lx)\n",
+           pmm_free_pages(), pmm_total_pages(), READ_CSR(satp));
+}
 
 void kernel_main(void)
 {
@@ -15,8 +80,15 @@ void kernel_main(void)
 
     WRITE_CSR(stvec, (uintptr_t)kernel_entry);
 
-    printf("stack_top=%p, bss=%p..%p\n", __stack_top, __bss, __bss_end);
-    printf("1 + 2 = %d, hex32=%x, hex64=%lx\n", 1 + 2, 0x1234abcdU, 0x123456789abcdef0UL);
+    pmm_init();
+    printf("[INIT] PMM ready: %lu pages (%lu MiB)\n",
+           pmm_total_pages(), (pmm_total_pages() * PAGE_SIZE) / (1024 * 1024));
+
+    vmm_init();
+    printf("[INIT] Sv39 VMM enabled: root_pt=%lx, satp=%lx\n",
+           vmm_kernel_root(), READ_CSR(satp));
+
+    mm_self_test();
 
     for (;;) {
         __asm__ __volatile__("wfi");

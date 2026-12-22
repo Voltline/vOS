@@ -118,11 +118,11 @@ In this tier, the L25 compiler and LLVM libraries execute directly inside `vOS` 
 - Removed tracked build outputs (`kernel.elf`, `kernel.map`) and legacy `old_kernel.c`; updated `.gitignore` for `build/` and `sysroot/`.
 - Replaced the hardcoded `run.sh` compilation step with a `Makefile` supporting separate `build/` artifacts.
 
-### Phase 1: Memory Management
-- Parse or define physical RAM bounds (QEMU `virt` RAM starts at `0x80000000`, typically 128 MiB+ configurable via `-m`).
-- Implement a physical page frame allocator (4 KiB pages, bitmap or buddy allocator) with allocation/free accounting.
-- Implement RISC-V virtual memory (Sv39 for RV64, or Sv32 for RV32): page table construction, identity/higher-half kernel mapping, and per-process address spaces.
-- Add kernel heap allocator (`kmalloc`/`kfree`) for dynamic kernel structures.
+### Phase 1: Memory Management (In Progress — PMM & Sv39 VMM Completed)
+- Implemented a bitmap-based 4 KiB physical page frame allocator (`kernel/pmm.c`) managing 64 MiB of contiguous RAM (`__free_ram..__free_ram_end`) with single/multi-page allocation, zero-fill, bounds checking, and double-free detection.
+- Implemented RISC-V Sv39 three-level page tables (`kernel/vmm.c`) with W^X kernel section mapping (`.text` R+X, `.rodata` R, `.data`/stack/RAM R+W, UART0 MMIO R+W), dynamic mapping/unmapping, and page-table walk translation.
+- Added headless QEMU boot and memory self-test runner (`tests/smoke.py`, `make test`).
+- Remaining for Phase 1: kernel heap allocator (`kmalloc`/`kfree`) for variable-size dynamic kernel structures (to be introduced alongside Phase 2 PCB/VFS allocations).
 
 ### Phase 2: Traps, Timers, Processes, and User Mode
 - Extend `handle_trap()` to distinguish asynchronous interrupts from synchronous exceptions (`scause` MSB).
@@ -197,6 +197,6 @@ vOS/
 
 ## 7. Immediate Next Steps
 
-1. **Verify Full Link and Boot on Host:** Ensure `lld` (`ld.lld`) and `qemu-system-riscv64` are installed in the development environment, run `make run`, and confirm the RV64 boot banner and trap vector initialization under OpenSBI.
-2. **Begin Phase 1 (Memory Management):** Implement physical page allocation (4 KiB frames) and Sv39 page tables, setting the foundation for isolated user processes and ELF64 execution.
-3. **Add Automated QEMU Smoke Testing:** Wire a headless QEMU boot assertion target into `Makefile` to guard against regressions as memory and process subsystems are added.
+1. **Begin Phase 2 (Traps, Timer Interrupts, Processes, and User Mode):** Enable SBI timer interrupts, implement Process Control Blocks (PCB) and kernel context switching, and build `U-mode` entry with an ELF64 loader.
+2. **Add Kernel Heap Allocator (`kmalloc`/`kfree`):** Layer a slab or freelist sub-page allocator over `pmm` as dynamic process/file-descriptor structures are introduced.
+3. **Expand `make test` Coverage:** Add trap/timer and process scheduling assertions to `tests/smoke.py`.

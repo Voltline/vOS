@@ -25,11 +25,13 @@ KERNEL_SRCS := \
 	$(KERNEL_DIR)/kernel.c \
 	$(KERNEL_DIR)/common.c \
 	$(KERNEL_DIR)/syscall.c \
-	$(KERNEL_DIR)/trap.c
+	$(KERNEL_DIR)/trap.c \
+	$(KERNEL_DIR)/pmm.c \
+	$(KERNEL_DIR)/vmm.c
 
 KERNEL_OBJS := $(patsubst $(KERNEL_DIR)/%.c,$(BUILD_DIR)/%.o,$(KERNEL_SRCS))
 
-.PHONY: all kernel objs run clean
+.PHONY: all kernel objs run test clean
 
 all: kernel
 
@@ -48,6 +50,9 @@ $(KERNEL_ELF): $(KERNEL_OBJS) $(LINKER_LD)
 run: $(KERNEL_ELF)
 	$(QEMU) -machine virt -bios default -nographic -serial mon:stdio --no-reboot \
 		-kernel $(KERNEL_ELF)
+
+test: $(KERNEL_ELF)
+	python3 tests/smoke.py $(KERNEL_ELF)
 
 clean:
 	rm -rf $(BUILD_DIR)
