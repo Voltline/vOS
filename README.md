@@ -7,7 +7,7 @@ Operating system kernel targeting the 64-bit RISC-V (`RV64`) architecture.
 Requires LLVM (`clang` + `ld.lld`) and `qemu-system-riscv64`:
 
 ```bash
-make build   # Compile and link build/kernel.elf
+make         # Compile and link build/kernel.elf
 make run     # Boot vOS in QEMU (OpenSBI + virt)
 ```
 

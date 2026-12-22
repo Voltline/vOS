@@ -6,8 +6,12 @@ KERNEL_ELF := $(BUILD_DIR)/kernel.elf
 KERNEL_MAP := $(BUILD_DIR)/kernel.map
 LINKER_LD  := $(KERNEL_DIR)/kernel.ld
 
-# Toolchain discovery (prefers Homebrew LLVM on macOS)
-CC ?= $(shell if [ -x /opt/homebrew/opt/llvm/bin/clang ]; then echo /opt/homebrew/opt/llvm/bin/clang; else echo clang; fi)
+# Override GNU Make's built-in default `CC = cc` (Apple Clang lacks RISC-V target),
+# while still allowing explicit `make CC=...` overrides from the command line or environment.
+ifeq ($(origin CC),default)
+CC := $(shell if [ -x /opt/homebrew/opt/llvm/bin/clang ]; then echo /opt/homebrew/opt/llvm/bin/clang; else echo clang; fi)
+endif
+
 LD_LLD ?= $(shell if [ -x /opt/homebrew/opt/lld/bin/ld.lld ]; then echo /opt/homebrew/opt/lld/bin/ld.lld; elif [ -x /opt/homebrew/opt/llvm/bin/ld.lld ]; then echo /opt/homebrew/opt/llvm/bin/ld.lld; else echo ld.lld; fi)
 QEMU ?= qemu-system-riscv64
 
@@ -25,21 +29,20 @@ KERNEL_SRCS := \
 
 KERNEL_OBJS := $(patsubst $(KERNEL_DIR)/%.c,$(BUILD_DIR)/%.o,$(KERNEL_SRCS))
 
-.PHONY: all build objs run clean
+.PHONY: all kernel objs run clean
 
-all: build
+all: kernel
 
-build: $(KERNEL_ELF)
+kernel: $(KERNEL_ELF)
 
 objs: $(KERNEL_OBJS)
 
-$(BUILD_DIR):
-	mkdir -p $(BUILD_DIR)
-
-$(BUILD_DIR)/%.o: $(KERNEL_DIR)/%.c | $(BUILD_DIR)
+$(BUILD_DIR)/%.o: $(KERNEL_DIR)/%.c
+	@mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(KERNEL_ELF): $(KERNEL_OBJS) $(LINKER_LD)
+	@mkdir -p $(BUILD_DIR)
 	$(LD_LLD) $(LDFLAGS) -o $@ $(KERNEL_OBJS)
 
 run: $(KERNEL_ELF)
