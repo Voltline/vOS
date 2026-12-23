@@ -310,13 +310,60 @@ vOS/
 
 ---
 
-## 7. Next Horizons (Post-Phase 17)
+### Phase 18: Closing the Kernel Gaps (Planned)
+
+An audit after Phase 17 compared vOS with a general-purpose kernel. The items below are ordered by what they unblock; each lands with smoke tests and, where it helps, a ported program that depends on it. Work items within a step are independent unless noted.
+
+**Step 1: capacity.** Small fixed tables are the first wall users hit.
+- Read the memory size from the device tree (`/memory` in the DTB that OpenSBI passes in `a1`) instead of assuming 256 MiB; QEMU is started with 512 MiB.
+- Allocate processes and threads dynamically instead of `procs[PROC_MAX]` (64, threads included). Look processes up through a pid hash table, and keep iteration (signals to groups, `/proc`, reaping) on a list. Make `RLIMIT_NPROC` the per-user limit.
+- Grow descriptor tables on demand, as Linux does, up to `RLIMIT_NOFILE` (default 1024, hard limit 4096) instead of `PROC_MAX_FDS` (64). `dup2`, `fcntl(F_DUPFD)`, `poll`, and `select` must handle large descriptors.
+- Allocate network sockets dynamically instead of `sockets[32]`, with a hash table for TCP connections keyed by address and ports, and a separate list of listeners.
+- Raise `PROC_MAX_GROUPS` to `NGROUPS_MAX` (65536 on Linux; 256 is enough here) and the SMP limit beyond 4 harts, tested with `-smp 4`.
+
+**Step 2: `epoll`.** `epoll_create1`, `epoll_ctl`, `epoll_pwait`, and `epoll_pwait2`, with level- and edge-triggered modes, `EPOLLONESHOT`, and `EPOLLEXCLUSIVE`. An epoll instance is a vnode whose interest list holds (file, descriptor) pairs, with a ready list that each vnode's wakeup path fills, so waiting does not scan every descriptor. Removal on last close follows Linux. Tests: the libevent test suite with the epoll backend, and tmux switched to it.
+
+**Step 3: TCP.**
+- Retransmission with RFC 6298 timers (SRTT, RTTVAR, RTO with exponential backoff) for data, SYN, SYN|ACK, and FIN.
+- Out-of-order segments kept instead of dropped, fast retransmit after three duplicate ACKs, and NewReno congestion control (RFC 5681/6582).
+- Real states for closing: FIN_WAIT, CLOSE_WAIT, LAST_ACK, and TIME_WAIT with 2MSL. Also `SO_REUSEADDR`, `SO_LINGER`, a window-scale option, and MSS from the route.
+- DHCP (a BusyBox `udhcpc` client in `/etc/rc`) instead of the fixed 10.0.2.15, with `SIOCSIFADDR`/`SIOCADDRT` ioctls and `/proc/net/route`.
+- Tests: transfers through a lossy link (QEMU `filter-*` objects, or a guestfwd proxy that drops segments), and `wget` of large files.
+
+**Step 4: `ptrace`.**
+- `PTRACE_TRACEME`, `ATTACH`/`SEIZE`, `PEEKDATA`/`POKEDATA`, `GETREGSET` for RISC-V general and FP registers, `SETREGSET`, `CONT`, `SYSCALL`, `SINGLESTEP` (emulated with a temporary breakpoint, since RISC-V has no single-step trap), `INTERRUPT`, `KILL`, and `DETACH`.
+- Ptrace stops and their `waitpid` statuses, and event options (`TRACEFORK`, `TRACECLONE`, `TRACEEXEC`, `TRACESYSGOOD`).
+- Access checks: same user and not set-user-ID, or root.
+- Port strace and gdb (gdb also needs `/proc/PID/maps` and `/proc/PID/mem`).
+
+**Step 5: dynamic linking.**
+- The ELF loader honours `PT_INTERP` and maps musl's `ld-musl-riscv64.so.1` with an auxiliary vector (`AT_BASE`, `AT_PHDR`, `AT_ENTRY`).
+- File-backed private mappings share clean pages through the page cache, so shared libraries cost memory once.
+- Build musl, libc++, and ncurses as shared libraries as well. Static binaries keep working.
+- ASLR: randomise the stack, `mmap` base, and PIE load address from `getrandom`'s source; `personality(ADDR_NO_RANDOMIZE)` turns it off.
+
+**Step 6: file systems and devices.**
+- `mount` and `umount2` for tmpfs, procfs, devfs, and vFS images on additional VirtIO disks. A mount table backs `/proc/mounts` and `/etc/mtab`. `chroot`, then `pivot_root`.
+- Device nodes: `mknod` of character and block devices by root, through a device-number registry that devfs and vFS share.
+- `inotify` (`inotify_init1`, `add_watch`, `rm_watch`) on the VFS change paths; `sendfile`, `splice`, and `copy_file_range`.
+
+**Step 7: IPC and scheduling.**
+- POSIX message queues (`mq_open` and friends, on an mqueue file system) and System V IPC (`shmget`/`shmat`, `msgget`, `semget`/`semop` with `SEM_UNDO`), with permission checks and `ipcs`/`ipcrm`.
+- `sched_setaffinity`/`sched_getaffinity`, and `SCHED_FIFO`/`SCHED_RR` with priorities for root.
+- `getrusage` with real per-process counts, and utmp/wtmp written by `login` (the kernel part is none; musl needs its utmpx functions filled in).
+
+**Deliberately later:** capabilities, namespaces, cgroups, and seccomp (containers); loadable modules; `io_uring`, `bpf`, and `perf_event_open`; drivers for real hardware (PCI, NVMe, USB) and booting outside QEMU; suspend.
+
+---
+
+## 7. Next Horizons (Post-Phase 18)
 
 The target is the mandatory part of **POSIX.1-2024** plus threads, `mmap`, and job control, measured with musl `libc-test` and the Open POSIX Test Suite. The user-facing goals, a complete Bash environment and **fish**, are reached.
 
-1. **Faster native compiling:** a terminfo database, precompiled headers or modules for libc++, and threads in clang once vOS has more harts.
-2. **fish 4:** it is written in Rust and needs a Rust target for vOS first.
-3. **Later:** full TCP (retransmission, congestion control), an SSH server, utmp/wtmp for `who` and `last` (musl leaves them empty), DNS, dynamic linking, and ASLR.
+1. **Phase 18** above.
+2. **Faster native compiling:** a terminfo database, precompiled headers or modules for libc++, and threads in clang once vOS has more harts.
+3. **fish 4:** it is written in Rust and needs a Rust target for vOS first.
+4. **Later:** an SSH server (it needs Step 3's TCP), `sudo` or OpenDoas, and DNS configuration from DHCP.
 
 In parallel, first-party vLang tools keep replacing BusyBox applets, next `cp`, `mv`, `rm`, `sort`, and `find`.
 
