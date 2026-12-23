@@ -27,6 +27,8 @@ USER_UNIX_TEST_ELF  := $(BUILD_DIR)/user_unix_test.elf
 USER_BASH_ELF       := $(BUILD_DIR)/user_bash.elf
 USER_FISH_ELF       := $(BUILD_DIR)/fish-bin/fish
 USER_VIM_ELF        := $(BUILD_DIR)/vim-bin/vim
+USER_TOOLS_STAMP    := $(BUILD_DIR)/tools-bin/htop
+CLANG_STAMP         := $(BUILD_DIR)/clang-root/bin/clang
 USER_VLANG_HELLO_ELF  := $(BUILD_DIR)/user_vlang_hello.elf
 USER_VLANG_TOOL_ELF := $(BUILD_DIR)/user_vlang_tool.elf
 USER_TOUCH_ELF      := $(BUILD_DIR)/user_touch.elf
@@ -119,6 +121,8 @@ USER_ELFS := \
 	$(USER_INIT_ELF) \
 	$(USER_FISH_ELF) \
 	$(USER_VIM_ELF) \
+	$(USER_TOOLS_STAMP) \
+	$(CLANG_STAMP) \
 	$(USER_BOOT_TEST_ELF) \
 	$(USER_HELLO_ELF) \
 	$(USER_MUSL_TEST_ELF) \
@@ -256,11 +260,19 @@ $(USER_UNIX_TEST_ELF): $(USER_DIR)/apps/unix_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=c11 -O2 -Wall -Wextra -Werror $< -o $@
 
-$(USER_BASH_ELF): $(MUSL_LIBC) $(BUILTINS_LIB)
+$(USER_BASH_ELF): toolchain/build_bash.sh $(MUSL_LIBC) $(BUILTINS_LIB)
 	./toolchain/build_bash.sh $@
 
 # Also builds fish_indent and fish_key_reader, and stages the runtime files in build/fish-root.
 # Needs the ncurses that the Bash build installs.
+# GNU make, tmux, and htop
+$(USER_TOOLS_STAMP): toolchain/build_tools.sh $(USER_BASH_ELF)
+	./toolchain/build_tools.sh
+
+# clang and clang++ that run on vOS, with the C++ headers and libraries for /usr
+$(CLANG_STAMP): toolchain/build_clang_target.sh $(LIBCXX_LIB)
+	./toolchain/build_clang_target.sh
+
 # Vim takes the vLang syntax plugin from the vLang repository.
 $(USER_VIM_ELF): toolchain/build_vim.sh user/vim/vimrc $(wildcard $(VLANG_DIR)/editors/vim/*/*.vim) $(USER_BASH_ELF)
 	./toolchain/build_vim.sh
@@ -292,7 +304,7 @@ $(USER_LLC_ELF) $(USER_LLD_ELF): $(LLVM_CORE_LIB)
 	./toolchain/build_llc_lld_target.sh $(USER_LLC_ELF) $(USER_LLD_ELF)
 
 $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
-	python3 toolchain/mkvfs.py -o $@ --size-mb 256 \
+	python3 toolchain/mkvfs.py -o $@ --size-mb 512 \
 		--file /sbin/init=$(USER_INIT_ELF) \
 		--file /bin/bash=$(USER_BASH_ELF) \
 		--symlink /bin/sh=bash \
@@ -307,6 +319,14 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--symlink /bin/vimdiff=vim \
 		--file /bin/xxd=$(dir $(USER_VIM_ELF))xxd \
 		--tree /usr/share/vim=$(BUILD_DIR)/vim-root \
+		--file /usr/bin/make=$(BUILD_DIR)/tools-bin/make \
+		--file /usr/bin/tmux=$(BUILD_DIR)/tools-bin/tmux \
+		--file /usr/bin/htop=$(BUILD_DIR)/tools-bin/htop \
+		--tree /usr=$(BUILD_DIR)/clang-root \
+		--symlink /usr/bin/clang++=clang \
+		--symlink /usr/bin/cc=clang \
+		--symlink /usr/bin/c++=clang \
+		--tree /usr/include=$(SYSROOT)/usr/include \
 		--file /bin/vsh=$(USER_VSH_ELF) \
 		$(foreach c,$(VLANG_COMMANDS),--file /bin/$(c)=$(BUILD_DIR)/user_$(c).elf) \
 		--file /bin/busybox=$(USER_BUSYBOX_ELF) \

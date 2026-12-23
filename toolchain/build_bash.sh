@@ -5,6 +5,10 @@
 
 set -euo pipefail
 
+# Flags meant for the host compiler or the kernel (the Makefile exports its own) must not reach
+# the cross builds.
+unset CPPFLAGS LDFLAGS CFLAGS CXXFLAGS MAKEFLAGS MFLAGS
+
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 THIRD_PARTY="${ROOT_DIR}/build/third_party"
 SYSROOT_USR="${ROOT_DIR}/sysroot/usr"
@@ -25,7 +29,7 @@ fi
 
 mkdir -p "${THIRD_PARTY}" "$(dirname "${OUT_ELF}")"
 
-# ===== 1. Cross-compile ncurses 6.5 (static libncurses.a with vt100/xterm fallbacks) =====
+# ===== 1. Cross-compile ncurses 6.5 (static libncurses.a with built-in entries for the terminal types vOS uses) =====
 NCURSES_VER="6.5"
 NCURSES_TAR="${THIRD_PARTY}/ncurses-${NCURSES_VER}.tar.gz"
 NCURSES_SRC="${THIRD_PARTY}/ncurses-${NCURSES_VER}"
@@ -60,14 +64,14 @@ if [ ! -f "${SYSROOT_USR}/lib/libncurses.a" ]; then
             --without-dmalloc \
             --with-abi-version=5 \
             --enable-termcap \
-            --with-fallbacks=vt100,xterm,linux,dumb \
+            --with-fallbacks=vt100,xterm,xterm-256color,linux,dumb,screen,screen-256color,tmux,tmux-256color \
             --disable-stripping \
             CC="${VOS_CC}" \
             AR="${AR}" \
             RANLIB="${RANLIB}" \
             CFLAGS="-O2"
         make -j"${JOBS}" libs
-        make install.libs install.includes
+        make -j1 install.libs install.includes # Both install the same headers
     )
 fi
 

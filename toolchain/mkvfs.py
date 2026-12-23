@@ -204,7 +204,8 @@ def main() -> int:
                     continue
                 host = os.path.join(root, name)
                 with open(host, "rb") as f:
-                    builder.add_file(os.path.join(dst, os.path.relpath(host, src)), f.read(), 0o644)
+                    mode = 0o755 if os.access(host, os.X_OK) else 0o644 # Programs stay executable
+                    builder.add_file(os.path.join(dst, os.path.relpath(host, src)), f.read(), mode)
     for spec in args.symlink:
         builder.add_symlink(*spec.split("=", 1))
     for spec in args.links:

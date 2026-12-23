@@ -353,6 +353,23 @@ FISH_REQUIRED = [
     "R14=42", "echo R1=(math 6",
 ]
 
+# clang and clang++ on vOS. Compiling C++ with the standard library takes about 20 s in QEMU.
+CLANG_COMMANDS = [
+    (PROMPT, "printf '#include <stdio.h>\\n#include <math.h>\\nint main(void) { printf(\"K1=%%d\\\\n\", (int)sqrt(1764.0)); }\\n' > /tmp/k1.c"
+             " && clang -O2 -Wall -Werror /tmp/k1.c -o /tmp/k1 -lm && /tmp/k1\n"),
+    (PROMPT, "printf '%s\\n' '#include <iostream>' '#include <map>' '#include <stdexcept>' '#include <string>' "
+             "'int main() { std::map<std::string, int> m{{\"a\", 1}};' "
+             "'  try { throw std::runtime_error(\"thrown\"); } catch (const std::exception &e) { m[e.what()] = 2; }' "
+             "'  std::cout << \"K2=\" << m.size() << m[\"thrown\"] << std::endl; }' > /tmp/k2.cpp"
+             " && clang++ -std=c++20 -O1 /tmp/k2.cpp -o /tmp/k2 && /tmp/k2\n"),
+    (PROMPT, "mkdir -p /tmp/k3 && cd /tmp/k3 && printf 'int add(int a, int b) { return a + b; }\\n' > add.c && "
+             "printf 'int add(int, int);\\nint printf(const char *, ...);\\nint main(void) { printf(\"K3=%%d\\\\n\", add(40, 2)); }\\n' > main.c && "
+             "printf 'k3: main.o add.o\\n\\t$(CC) -o $@ $^\\n%%.o: %%.c\\n\\t$(CC) -c -O2 $<\\n' > Makefile && make -s && ./k3; cd\n"),
+    (PROMPT, "exit\n"),
+]
+CLANG_REQUIRED = ["K1=42", "K2=22", "K3=42"]
+SLOW_GROUPS = {"clang": (300.0, 120.0)}  # Boot and idle limits in seconds
+
 # Everyday tools. Vim edits a vLang file on the console: the plugin indents it and highlights it.
 TOOLS_COMMANDS = [
     (PROMPT, "vim -N /tmp/edit.vl\n"),
@@ -384,6 +401,7 @@ GROUPS = {
     "jobs": [(JOBS_COMMANDS, JOBS_REQUIRED)],
     "fish": [(FISH_COMMANDS, FISH_REQUIRED)],
     "tools": [(TOOLS_COMMANDS, TOOLS_REQUIRED)],
+    "clang": [(CLANG_COMMANDS, CLANG_REQUIRED)],
     "toolchain": [(in_vsh(TOOLCHAIN_COMMANDS), TOOLCHAIN_REQUIRED)],
 }
 
@@ -392,7 +410,7 @@ BOOT_TIMEOUT = 60.0
 IDLE_TIMEOUT = 20.0  # Longest silent stretch in a healthy run is a few seconds
 
 
-def run_boot(kernel_elf: str, disk_img: str, commands: list) -> str:
+def run_boot(kernel_elf: str, disk_img: str, commands: list, timeouts: tuple = (BOOT_TIMEOUT, IDLE_TIMEOUT)) -> str:
     proc = subprocess.Popen(
         [
             "qemu-system-riscv64",
@@ -417,11 +435,12 @@ def run_boot(kernel_elf: str, disk_img: str, commands: list) -> str:
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")  # Characters may span reads
     steps = [c if isinstance(c, tuple) else ("", c + "\n") for c in commands]
     seen = 0  # Output before this offset has been matched already
-    deadline = time.monotonic() + BOOT_TIMEOUT
+    boot_timeout, idle_timeout = timeouts
+    deadline = time.monotonic() + boot_timeout
     last_output = time.monotonic()
     fd = proc.stdout.fileno()
     try:
-        while time.monotonic() < min(deadline, last_output + IDLE_TIMEOUT):
+        while time.monotonic() < min(deadline, last_output + idle_timeout):
             ready, _, _ = select.select([fd], [], [], 0.1)
             if not ready:
                 continue
@@ -459,7 +478,7 @@ def run_group(name: str, kernel_elf: str, disk_img: str) -> tuple[bool, str]:
         disk = os.path.join(tmp, "disk.img")
         copy_image(disk_img, disk)
         for boot, (commands, required) in enumerate(GROUPS[name], 1):
-            output = run_boot(kernel_elf, disk, commands)
+            output = run_boot(kernel_elf, disk, commands, SLOW_GROUPS.get(name, (BOOT_TIMEOUT, IDLE_TIMEOUT)))
             bad = [m for m in FORBIDDEN_MARKERS if m in output]
             missing = [m for m in BOOT_REQUIRED + required if m not in output]
             if name == "jobs":  # Ends by powering off instead of leaving the shell
