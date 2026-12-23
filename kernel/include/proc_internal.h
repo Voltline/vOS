@@ -25,3 +25,6 @@ void signal_notify_parent_locked(struct process *p, int code, int status);
 
 struct process *proc_find_locked(int tgid);
 void proc_reap_locked(void);
+uint64_t signal_stopped_groups_locked(int sid);
+void signal_orphaned_groups_locked(uint64_t stopped);
+bool pgrp_in_session_locked(int pgid, int sid);

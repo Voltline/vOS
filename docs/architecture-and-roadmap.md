@@ -264,6 +264,14 @@ vOS/
 - `/usr/vos/bin/os_test` runs vLang's own `os` module test on vOS.
 - Files and directories created on the disk file system start with the current time instead of 1970.
 
+### Phase 13: Terminals, IPC, and Timers (In Progress)
+
+- **Terminals:** the line discipline (`kernel/drivers/tty.c`) now serves any number of terminals. It gained `VMIN`/`VTIME`, Ctrl-S/Ctrl-Q flow control, literal input (Ctrl-V), reprint (Ctrl-R), `tcflow`, and `tcflush` in both directions.
+- **Pseudo-terminals:** `/dev/ptmx` and `/dev/pts/N` (`kernel/drivers/pty.c`), up to 64 pairs, with hang-up in both directions and `poll`.
+- **Sessions:** each session can have its own controlling terminal. A session leader acquires one by opening it (unless `O_NOCTTY`) or with `TIOCSCTTY`; `/dev/tty` opens it, or fails with `ENXIO`. The foreground group gets `SIGHUP` when the leader exits, and stopped groups that become orphaned get `SIGHUP` and `SIGCONT`. `setpgid` checks its arguments as POSIX requires.
+- `/proc/PID/fd` lists the open descriptors, which `ttyname` and `tty` need.
+- Verified by `/usr/vos/bin/pty_test`, which also drives an interactive Bash.
+
 ---
 
 ## 7. Next Horizons (Post-Phase 12)
@@ -276,4 +284,4 @@ The target is the mandatory part of **POSIX.1-2024** plus threads, `mmap`, and j
 
 In parallel, first-party vLang tools keep replacing BusyBox applets, next `cp`, `mv`, `rm`, `sort`, and `find`.
 
-Known simplifications to remove along the way: `setsockopt` and `membarrier` report success without doing anything, and only one global console terminal exists.
+Known simplifications to remove along the way: `setsockopt` and `membarrier` report success without doing anything, and `TIOCNOTTY` works only for session leaders.

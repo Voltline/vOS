@@ -277,6 +277,7 @@ BASH_CHECKS = [
     ("for i in {1..3}; do echo $i; done | tee t | tac; wc -c <t", "3 2 1 6"),
     ("shopt -s globstar; cd /etc; echo **/pass*; cd - >/dev/null; pwd", "passwd /root"),
     ("stty size; stty -a | grep -c icanon", "24 80 1"),
+    ("tty; tty </dev/tty; readlink /proc/self/fd/2; ls /proc/self/fd | head -3 | tr -d '\\n'", "/dev/console /dev/console /dev/console 012"),
     ("dd if=/dev/zero of=z bs=1k count=100 2>/dev/null; du -k z | cut -f1; stat -c %s z; rm z", "100 102400"),
     ("printf 'x\\ny\\n' >p; printf 'x\\nz\\n' >q; diff -u p q >pq; patch p pq >/dev/null; cat p", "x z"),
     ("command time -f %e sleep 0.2 2>&1 | awk '{print ($1 >= 0.2 && $1 < 1)}'", "1"),
@@ -303,11 +304,15 @@ BASH_REQUIRED = [f"<{i}:{want}:{i}>" for i, (_, want) in enumerate(BASH_CHECKS)]
 MM_COMMANDS = ["mm_test", "exit"]
 MM_REQUIRED = ["[TEST] mm_test: PASS"]
 
+PTY_COMMANDS = ["pty_test", "exit"]
+PTY_REQUIRED = ["[TEST] pty_test: PASS"]
+
 GROUPS = {
     "core": [(in_vsh(CORE_COMMANDS), CORE_REQUIRED), (in_vsh(PERSIST_COMMANDS), PERSIST_REQUIRED)],
     "posix": [(in_vsh(POSIX_COMMANDS), POSIX_REQUIRED)],
     "fs": [(in_vsh(FS_COMMANDS), FS_REQUIRED), FS_REBOOT],
     "mm": [(in_vsh(MM_COMMANDS), MM_REQUIRED)],
+    "pty": [(in_vsh(PTY_COMMANDS), PTY_REQUIRED)],
     "kernel": [(in_vsh(KERNEL_COMMANDS), KERNEL_REQUIRED)],
     "bash": [(BASH_COMMANDS, BASH_REQUIRED)],
     "jobs": [(JOBS_COMMANDS, JOBS_REQUIRED)],

@@ -298,7 +298,7 @@ void vnode_put(struct vnode *vn)
 {
     if (vn && drop_ref(vn)) {
         // Only unlinked vnodes get here, so nobody can look this one up again.
-        bool fs = vn->dev == DEV_DISK || vn->dev == DEV_TMPFS;
+        bool fs = vn->dev == DEV_DISK || vn->dev == DEV_TMPFS || vn->dev == DEV_PTS;
         if (fs) {
             mutex_lock(&fs_mutex);
         }
@@ -1052,7 +1052,7 @@ struct file *vfs_file_from_vnode(struct vnode *vn, int flags)
 {
     struct file *f = (struct file *)kzalloc(sizeof(struct file));
     f->vnode = vn;
-    f->flags = flags & ~(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC);
+    f->flags = flags & ~(O_CREAT | O_EXCL | O_NOCTTY | O_TRUNC | O_CLOEXEC);
     f->refcount = 1;
     return f;
 }
@@ -1076,6 +1076,8 @@ void vfs_close(struct file *f)
     }
     if (vn->type == VNODE_PIPE && !(f->flags & O_PATH)) {
         pipe_close_end(vn, f->flags);
+    } else if (vn->ops && vn->ops->close && !(f->flags & O_PATH)) {
+        vn->ops->close(vn);
     }
     vnode_put(vn);
     kfree(f);
@@ -1172,6 +1174,13 @@ int vfs_openat(struct vnode *at, const char *path, int flags, uint32_t mode, str
     }
     if (vn->type == VNODE_PIPE && !(flags & O_PATH)) {
         err = pipe_open_fifo(vn, flags);
+        if (err != 0) {
+            vnode_put(vn);
+            return err;
+        }
+    }
+    if (vn->ops->open && !(flags & O_PATH)) {
+        err = vn->ops->open(&vn, flags);
         if (err != 0) {
             vnode_put(vn);
             return err;

@@ -8,6 +8,7 @@
 #include "random.h"
 #include "smp.h"
 #include "syscall.h"
+#include "tty.h"
 
 struct process procs[PROC_MAX];
 int proc_last_pid = 0;
@@ -291,7 +292,7 @@ static void proc_init_stdio(struct proc_group *g)
                 g->fds[fd] = vfs_dup(cur->group->fds[fd]);
             } else {
                 if (!fallback) {
-                    int err = vfs_openat(NULL, "/dev/console", O_RDWR, 0, &fallback);
+                    int err = vfs_openat(NULL, "/dev/console", O_RDWR | O_NOCTTY, 0, &fallback);
                     if (!fallback) {
                         PANIC("proc_init_stdio: failed to open /dev/console (err=%d)", err);
                     }
@@ -305,7 +306,7 @@ static void proc_init_stdio(struct proc_group *g)
     }
 
     struct file *console = NULL;
-    int err = vfs_openat(NULL, "/dev/console", O_RDWR, 0, &console);
+    int err = vfs_openat(NULL, "/dev/console", O_RDWR | O_NOCTTY, 0, &console);
     if (!console) {
         PANIC("proc_init_stdio: failed to open /dev/console (err=%d)", err);
     }
@@ -905,6 +906,7 @@ static int execve_depth(struct trap_frame *tf, const char *path, int argc, const
     }
 
     // Nothing can fail from here on.
+    g->execed = true;
     g->euid = g->suid = ids.euid;
     g->egid = g->sgid = ids.egid;
     set_program(g, comm ? comm : path, exe_path, argc, argv);
@@ -1040,9 +1042,19 @@ int proc_setpgid(int pid, int pgid)
     for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
         struct process *p = &procs[i];
         if (p->state != PROC_UNUSED && !p->is_thread && p->tgid == target && p->group) {
-            p->group->pgid = new_pgid;
+            const struct proc_group *g = p->group;
+            int err = p != cur && p->tgid != cur->tgid && p->parent_pid != cur->tgid ? -ESRCH
+                    : g->sid != cur->group->sid || g->sid == g->tgid                  ? -EPERM
+                    : p->tgid != cur->tgid && g->execed                               ? -EACCES
+                                                                                      : 0;
+            if (err == 0 && new_pgid != target && !pgrp_in_session_locked(new_pgid, g->sid)) {
+                err = -EPERM;
+            }
+            if (err == 0) {
+                p->group->pgid = new_pgid;
+            }
             spin_unlock(&proc_lock);
-            return 0;
+            return err;
         }
     }
     spin_unlock(&proc_lock);
@@ -1190,6 +1202,9 @@ void proc_exit_thread(int wstatus)
     spin_unlock(&proc_lock);
 
     if (last) {
+        if (g->sid == g->tgid) {
+            tty_session_exit(g->sid);
+        }
         for (int fd = 0; fd < PROC_MAX_FDS; fd++) {
             if (g->fds[fd]) {
                 struct file *f = g->fds[fd];
@@ -1214,9 +1229,11 @@ void proc_exit_thread(int wstatus)
     spin_lock(&proc_lock);
     p->state = p->is_thread ? PROC_ZOMBIE_THREAD : PROC_EXITED;
     if (last) {
+        uint64_t stopped = signal_stopped_groups_locked(g->sid);
         g->dead = true;
         g->stopped = false;
         reparent_children_locked(p->tgid);
+        signal_orphaned_groups_locked(stopped);
         int status = g->exit_status;
         bool killed = (status & 0x7f) != 0;
         signal_notify_parent_locked(proc_find_locked(g->tgid), killed ? CLD_KILLED : CLD_EXITED,

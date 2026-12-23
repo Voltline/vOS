@@ -939,6 +939,7 @@ static long sys_ioctl(int fd, unsigned long req, vaddr_t arg_va)
     if (!f) {
         return -EBADF;
     }
+    req = (uint32_t)req; // C libraries pass an int, which arrives sign-extended
     switch (req) {
     case FIOCLEX:
     case FIONCLEX:

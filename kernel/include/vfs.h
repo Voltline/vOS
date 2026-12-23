@@ -12,6 +12,7 @@
 #define O_ACCMODE   00000003
 #define O_CREAT     00000100
 #define O_EXCL      00000200
+#define O_NOCTTY    00000400
 #define O_TRUNC     00001000
 #define O_APPEND    00002000
 #define O_NONBLOCK  00004000
@@ -41,17 +42,26 @@
 #define TIOCSPGRP   0x5410UL
 #define TIOCGWINSZ  0x5413UL
 #define TIOCSWINSZ  0x5414UL
+#define TIOCOUTQ    0x5411UL
+#define TIOCNOTTY   0x5422UL
+#define TIOCGPTN    0x80045430UL
+#define TIOCSPTLCK  0x40045431UL
+#define TIOCGPTLCK  0x80045439UL
 #define FIONREAD    0x541BUL
 #define FIONBIO     0x5421UL
 #define FIONCLEX    0x5450UL
 #define FIOCLEX     0x5451UL
 
 // termios flags
+#define TERMIOS_ISTRIP 0000040U
 #define TERMIOS_INLCR  0000100U
 #define TERMIOS_IGNCR  0000200U
 #define TERMIOS_ICRNL  0000400U
+#define TERMIOS_IXON   0002000U
+#define TERMIOS_IXANY  0004000U
 #define TERMIOS_OPOST  0000001U
 #define TERMIOS_ONLCR  0000004U
+#define TERMIOS_OCRNL  0000010U
 #define TERMIOS_ISIG   0000001U
 #define TERMIOS_ICANON 0000002U
 #define TERMIOS_ECHO   0000010U
@@ -167,6 +177,7 @@ enum vnode_type {
 #define DEV_PIPE   4
 #define DEV_SOCKET 5
 #define DEV_PROC   6
+#define DEV_PTS    7
 
 struct vnode;
 
@@ -190,6 +201,10 @@ struct linux_dirent64 {
 // pipes, sockets, and devices. The VFS layer performs permission and type checks, and keeps
 // link counts, timestamps, and directory parents up to date.
 struct vnode_ops {
+    // Devices only: called for each open file and its last close, without the VFS mutex.
+    // open() may replace the vnode, dropping its reference.
+    int (*open)(struct vnode **vn, int flags);
+    void (*close)(struct vnode *vn);
     // Pipes, sockets, devices, and other files that are not plain data. Both run without the VFS
     // mutex. Without poll() a file is always ready; without ioctl() requests fail with -ENOTTY.
     // Whatever makes a file ready calls proc_wakeup_io().

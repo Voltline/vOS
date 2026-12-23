@@ -152,8 +152,15 @@ struct vnode *devfs_create_root(void)
     add_device(root, "full", MKDEV(1, 7), 0666, &full_ops);
     add_device(root, "random", MKDEV(1, 8), 0666, &random_ops);
     add_device(root, "urandom", MKDEV(1, 9), 0666, &random_ops);
-    add_device(root, "tty", MKDEV(5, 0), 0666, &tty_ops);
-    add_device(root, "console", MKDEV(5, 1), 0600, &tty_ops);
+    add_device(root, "tty", MKDEV(5, 0), 0666, &ctty_ops);
+    add_device(root, "ptmx", MKDEV(5, 2), 0666, &ptmx_ops);
+
+    struct vnode *console = tty_console_node();
+    console->ino = 900;
+    add_node(root, "console", console, &tty_ops);
+
+    struct vnode *pts_dir = root->ops->alloc(root, S_IFDIR | 0755);
+    add_node(root, "pts", pts_dir, &pts_dir_ops);
 
     struct vnode *fd_dir = root->ops->alloc(root, S_IFDIR | 0555);
     add_node(root, "fd", fd_dir, &fd_dir_ops);

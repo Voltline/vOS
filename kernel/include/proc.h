@@ -168,6 +168,7 @@ struct proc_group {
     int pgid;
     int sid;
     uint32_t umask;
+    bool execed;     // Has called execve(), so its parent can no longer move it
     int refcount;    // Process table slots referencing this group
     int live;        // Threads that have not exited yet
     bool dead;       // All threads exited; waitable by the parent
@@ -313,6 +314,7 @@ void signal_force(int sig, int code, vaddr_t addr);
 void signal_deliver(struct trap_frame *f);
 void signal_return(struct trap_frame *f);
 bool signal_blocked_or_ignored(int sig);
+void proc_signal_hangup(int sid, int pgid); // To a session leader (0: none) and a group
 bool proc_pgrp_orphaned(int pgid);
 bool proc_pgrp_in_session(int pgid, int sid);
 long proc_sigtimedwait(uint64_t set, uint64_t deadline, struct ksiginfo *info);

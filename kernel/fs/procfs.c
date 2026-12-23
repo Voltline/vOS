@@ -201,9 +201,11 @@ static void show_pid_stat(struct text *t, struct process *p)
     put_field(t, " ", (uint64_t)p->parent_pid, " ");
     put_field(t, "", (uint64_t)g->pgid, " ");
     put_field(t, "", (uint64_t)g->sid, " ");
-    bool on_tty = g->sid == tty_session();
-    put_field(t, "", on_tty ? (5U << 8 | 1U) : 0, " ");
-    put_field(t, "", on_tty ? (uint64_t)tty_foreground() : 0, " 0 0 0 0 0 ");
+    uint64_t rdev = 0;
+    int fg_pgid = 0;
+    tty_of_session(g->sid, &rdev, &fg_pgid);
+    put_field(t, "", rdev, " ");
+    put_field(t, "", (uint64_t)fg_pgid, " 0 0 0 0 0 ");
     put_field(t, "", to_ticks(g->utime), " ");
     put_field(t, "", to_ticks(g->stime), " ");
     put_field(t, "", to_ticks(g->cutime), " ");
@@ -303,6 +305,7 @@ static const struct proc_file pid_files[] = {
     {"mounts", S_IFREG | 0444, show_mounts, NULL},
     {"exe", S_IFLNK | 0777, NULL, show_pid_exe},
     {"cwd", S_IFLNK | 0777, NULL, NULL},
+    {"fd", S_IFDIR | 0500, NULL, NULL},
 };
 
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
@@ -311,6 +314,7 @@ static const struct proc_file pid_files[] = {
 // are recycled once nobody has them open, so an open file never changes identity.
 #define FILE_DIR  0xffU // The directory of a process
 #define FILE_SELF 0xfeU // The "self" symlink
+#define FILE_FD0  0x80U // Link of descriptor 0 in the "fd" directory; others follow
 #define NODE_MAX  1024
 
 struct proc_node {
@@ -326,6 +330,7 @@ static struct vnode *proc_root;
 
 static const struct vnode_ops proc_file_ops;
 static const struct vnode_ops proc_root_ops;
+static const struct vnode_ops proc_fd_ops;
 static const struct vnode_ops proc_pid_ops;
 
 static struct proc_node *node_of(struct vnode *vn)
@@ -357,8 +362,8 @@ static struct vnode *get_node(int pid, uint32_t file, uint32_t mode)
             c->vn.priv = c;
             c->vn.dev = DEV_PROC;
             c->vn.ino = node_ino(pid, file);
-            c->vn.nlink = file == FILE_DIR ? 2 : 1;
-            c->vn.ops = file == FILE_DIR ? &proc_pid_ops : &proc_file_ops;
+            c->vn.nlink = c->vn.type == VNODE_DIR ? 2 : 1;
+            c->vn.ops = c->vn.type != VNODE_DIR ? &proc_file_ops : file == FILE_DIR ? &proc_pid_ops : &proc_fd_ops;
             n = c;
         }
     }
@@ -382,6 +387,39 @@ static bool process_exists(int pid)
     return found;
 }
 
+// The vnode behind a descriptor of a process, referenced, or NULL
+static struct vnode *get_fd_vnode(int pid, int fd)
+{
+    struct vnode *vn = NULL;
+    spin_lock(&proc_lock);
+    struct process *p = proc_find_locked(pid);
+    if (p) {
+        spin_lock(&p->group->lock);
+        vn = p->group->fds[fd] ? vnode_get(p->group->fds[fd]->vnode) : NULL;
+        spin_unlock(&p->group->lock);
+    }
+    spin_unlock(&proc_lock);
+    return vn;
+}
+
+// Terminals and directories show their path, which ttyname() relies on. Anything else refers to
+// /dev/fd, so that opening the link works.
+static void show_fd(struct text *t, struct vnode *vn, int fd)
+{
+    char *path = (char *)kmalloc(VFS_PATH_MAX);
+    size_t len = tty_name(vn, path);
+    path[len] = '\0';
+    if (len == 0 && vn->type == VNODE_DIR && vfs_dir_path_locked(vn, path, VFS_PATH_MAX) <= 0) {
+        path[0] = '\0';
+    }
+    if (path[0]) {
+        put_str(t, path);
+    } else {
+        put_field(t, "/dev/fd/", (uint64_t)fd, "");
+    }
+    kfree(path);
+}
+
 static ssize_t proc_read(struct vnode *vn, size_t offset, void *buf, size_t len, int flags)
 {
     (void)flags;
@@ -390,6 +428,15 @@ static ssize_t proc_read(struct vnode *vn, size_t offset, void *buf, size_t len,
     ssize_t err = 0;
     if (n->file == FILE_SELF) {
         put_num(&t, (uint64_t)proc_current()->tgid);
+    } else if (n->file >= FILE_FD0) {
+        int fd = (int)(n->file - FILE_FD0);
+        struct vnode *target = get_fd_vnode(n->pid, fd);
+        if (target) {
+            show_fd(&t, target, fd);
+            vnode_put_locked(target);
+        } else {
+            err = -ENOENT;
+        }
     } else {
         const struct proc_file *pf = n->pid ? &pid_files[n->file] : &system_files[n->file];
         struct vnode *cwd = NULL;
@@ -450,6 +497,47 @@ static ssize_t pid_getdents64(struct vnode *dir, size_t *offset, void *buf, size
         }
         if (!vfs_emit_dirent(buf, len, &used, node_ino(pid, (uint32_t)*offset), (int64_t)*offset + 1,
                              f->mode, f->name, n)) {
+            break;
+        }
+    }
+    return (ssize_t)used;
+}
+
+static struct vnode *fd_lookup(struct vnode *dir, const char *name)
+{
+    int pid = node_of(dir)->pid;
+    int fd = 0;
+    const char *p = name;
+    while (*p >= '0' && *p <= '9' && fd < PROC_MAX_FDS) {
+        fd = fd * 10 + (*p++ - '0');
+    }
+    if (*p || p == name || (name[0] == '0' && name[1]) || fd >= PROC_MAX_FDS) {
+        return NULL;
+    }
+    struct vnode *target = get_fd_vnode(pid, fd);
+    if (!target) {
+        return NULL;
+    }
+    vnode_put_locked(target);
+    return get_node(pid, FILE_FD0 + (uint32_t)fd, S_IFLNK | 0700);
+}
+
+static ssize_t fd_getdents64(struct vnode *dir, size_t *offset, void *buf, size_t len)
+{
+    size_t used = 0;
+    int pid = node_of(dir)->pid;
+    for (; *offset < PROC_MAX_FDS; (*offset)++) {
+        int fd = (int)*offset;
+        struct vnode *target = get_fd_vnode(pid, fd);
+        if (!target) {
+            continue;
+        }
+        vnode_put_locked(target);
+        char digits[12];
+        struct text t = {.buf = digits};
+        put_num(&t, (uint64_t)fd);
+        if (!vfs_emit_dirent(buf, len, &used, node_ino(pid, FILE_FD0 + (uint32_t)fd), fd + 1, S_IFLNK,
+                             digits, t.len)) {
             break;
         }
     }
@@ -542,6 +630,7 @@ static bool root_name_of(struct vnode *dir, const struct vnode *child, char name
 
 static const struct vnode_ops proc_file_ops = {.read = proc_read};
 static const struct vnode_ops proc_pid_ops = {.lookup = pid_lookup, .getdents64 = pid_getdents64};
+static const struct vnode_ops proc_fd_ops = {.lookup = fd_lookup, .getdents64 = fd_getdents64};
 static const struct vnode_ops proc_root_ops = {
     .lookup = root_lookup,
     .getdents64 = root_getdents64,

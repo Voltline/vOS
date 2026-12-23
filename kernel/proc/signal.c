@@ -194,7 +194,7 @@ static bool may_signal(const struct proc_group *target, int sig)
            g->uid == target->uid || g->uid == target->suid || (sig == SIGCONT && g->sid == target->sid);
 }
 
-static int send_matching(int tgid, int pgid, int sig)
+static int send_matching(int tgid, int pgid, int sig, bool privileged)
 {
     if (sig < 0 || sig >= NSIG) {
         return -EINVAL;
@@ -202,7 +202,6 @@ static int send_matching(int tgid, int pgid, int sig)
     struct ksiginfo info = user_info(SI_USER);
     int self = proc_current()->tgid;
     int ret = -ESRCH;
-    bool checked = !proc_current()->in_syscall; // The TTY sends signals from interrupts
     spin_lock(&proc_lock);
     for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
         struct process *p = &procs[i];
@@ -215,7 +214,7 @@ static int send_matching(int tgid, int pgid, int sig)
         if (!match) {
             continue;
         }
-        if (checked || may_signal(p->group, sig)) {
+        if (privileged || may_signal(p->group, sig)) {
             send_locked(NULL, p->group, sig, &info);
             ret = 0;
         } else if (ret != 0) {
@@ -226,20 +225,36 @@ static int send_matching(int tgid, int pgid, int sig)
     return ret;
 }
 
+// Signals from a terminal need no permission.
 int proc_send_pgrp_signal(int pgid, int sig)
 {
-    return pgid > 0 ? send_matching(0, pgid, sig) : -EINVAL;
+    return pgid > 0 ? send_matching(0, pgid, sig, true) : -EINVAL;
+}
+
+void proc_signal_hangup(int sid, int pgid)
+{
+    struct ksiginfo info = {.code = SI_KERNEL};
+    spin_lock(&proc_lock);
+    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
+        struct process *p = &procs[i];
+        if (p->state != PROC_UNUSED && !p->is_thread && p->group && !p->group->dead &&
+            (p->tgid == sid || (pgid > 0 && p->group->pgid == pgid))) {
+            send_locked(NULL, p->group, SIGHUP, &info);
+            send_locked(NULL, p->group, SIGCONT, &info);
+        }
+    }
+    spin_unlock(&proc_lock);
 }
 
 int proc_send_signal(int target_pid, int sig)
 {
     if (target_pid > 0) {
-        return send_matching(target_pid, 0, sig);
+        return send_matching(target_pid, 0, sig, false);
     }
     if (target_pid == 0) {
-        return send_matching(0, proc_current()->group->pgid, sig);
+        return send_matching(0, proc_current()->group->pgid, sig, false);
     }
-    return send_matching(0, target_pid == -1 ? 0 : -target_pid, sig);
+    return send_matching(0, target_pid == -1 ? 0 : -target_pid, sig, false);
 }
 
 int proc_send_thread_signal(int tgid, int tid, int sig)
@@ -312,15 +327,50 @@ bool proc_pgrp_orphaned(int pgid)
     return ret;
 }
 
+// Processes in stopped groups of the session that are not orphaned, as a bit mask of slots.
+uint64_t signal_stopped_groups_locked(int sid)
+{
+    uint64_t mask = 0;
+    _Static_assert(PROC_MAX <= 64, "one bit per slot");
+    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
+        const struct process *p = &procs[i];
+        if (p->state != PROC_UNUSED && !p->is_thread && p->group && p->group->stopped &&
+            p->group->sid == sid && !pgrp_orphaned_locked(p->group->pgid)) {
+            mask |= 1UL << i;
+        }
+    }
+    return mask;
+}
+
+// Nobody can continue a stopped group once it is orphaned, so wake it with SIGHUP.
+void signal_orphaned_groups_locked(uint64_t stopped)
+{
+    struct ksiginfo info = {.code = SI_KERNEL};
+    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
+        struct proc_group *g = (stopped >> i & 1) ? procs[i].group : NULL;
+        if (g && !g->dead && pgrp_orphaned_locked(g->pgid)) {
+            send_locked(NULL, g, SIGHUP, &info);
+            send_locked(NULL, g, SIGCONT, &info);
+        }
+    }
+}
+
+bool pgrp_in_session_locked(int pgid, int sid)
+{
+    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
+        const struct process *p = &procs[i];
+        if (p->state != PROC_UNUSED && !p->is_thread && p->group && p->group->pgid == pgid &&
+            p->group->sid == sid) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool proc_pgrp_in_session(int pgid, int sid)
 {
-    bool ret = false;
     spin_lock(&proc_lock);
-    for (int i = SMP_MAX_HARTS; i < PROC_MAX && !ret; i++) {
-        struct process *p = &procs[i];
-        ret = p->state != PROC_UNUSED && !p->is_thread && p->group &&
-              p->group->pgid == pgid && p->group->sid == sid;
-    }
+    bool ret = pgrp_in_session_locked(pgid, sid);
     spin_unlock(&proc_lock);
     return ret;
 }
