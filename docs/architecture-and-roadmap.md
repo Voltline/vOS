@@ -207,8 +207,15 @@ vOS/
 
 ---
 
-## 7. Next Horizons (Post-Phase 6)
+### Phase 7: One-Command Self-Hosting, Multi-Core SMP/Threads/Signals, and Networking (Completed)
+- **One-Command Native `vlangc` Driver:** Added `VOS_NATIVE_DRIVER` support to `vLang` (`src/main.cpp`, enabled in `toolchain/build_vlangc_target.sh`) so running `vlangc /home/calc.vl -o /tmp/my_calc_1cmd` inside `vOS` automatically spawns `/bin/llc` + `/bin/ld.lld` against `/usr/lib` and cleans up temporary IR/object files. Added `SYS_readlinkat` and `SYS_sched_getaffinity` for `vLang` PR #3 multi-file module loading and runtime CPU detection.
+- **Multi-Core SMP, POSIX Threads, and Signals:** Implemented OpenSBI HSM secondary hart bring-up (`kernel/core/smp.c`, per-CPU state, interrupt-safe spinlocks, S-mode `tp` hartid save/restore across U-mode traps), shared `struct proc_group` address-space/FD/signal tables, `SYS_clone` + `SYS_futex` + `SYS_nanosleep`/`SYS_clock_nanosleep`, and W^X `USER_SIGTRAMP_VA` POSIX signal delivery (`SYS_kill`/`SYS_tkill`/`SYS_tgkill`/`SYS_rt_sigaction`/`SYS_rt_sigprocmask`/`SYS_rt_sigreturn`). Verified under QEMU `-smp 2` via `/bin/smp_test` (4 concurrent `pthread` workers with `pthread_mutex` contention + `SIGUSR1` handler/sigreturn).
+- **VirtIO-Net, TCP/IP Stack, and vLang `import net;`:** Implemented VirtIO-net MMIO driver (`kernel/drivers/virtio_net.c`), lightweight Ethernet/ARP/IPv4/ICMP/UDP/TCP protocol stack (`kernel/net/net.c`) with both VirtIO-net and loopback (`127.0.0.1`) paths, VFS `VNODE_SOCKET` integration, and POSIX socket syscalls (`socket`, `bind`, `listen`, `accept`/`accept4`, `connect`, `getsockname`, `getpeername`, `sendto`, `recvfrom`, `setsockopt`/`getsockopt`, `shutdown`). Enabled `l25_thread.c`, `l25_channel.c`, and `l25_net.c` in `sysroot/usr/lib/libl25rt.a` and verified VirtIO-net gateway ICMP ping (`10.0.2.2`) plus native vLang `import net;` + `spawn` + `defer` UDP & TCP round-trips (`/bin/net_test`) in `make test`.
 
-1. **One-Command Native `vlangc` Driver on `vOS`:** Teach native `/bin/vlangc` to invoke `/bin/llc` + `/bin/ld.lld` directly (using `SYS_vos_spawn` + `/usr/lib`) so `vlangc hello.vl -o hello` produces a runnable ELF binary in one step inside `vOS`.
-2. **Multi-Core / Preemptive Threads & Signals:** Add SMP hart bring-up, `clone`/`futex` for real `pthread` support, and POSIX signal delivery.
-3. **Networking & VirtIO-Net:** Add VirtIO-net driver + lightweight TCP/IP stack so vLang's `import net;` works natively inside `vOS`.
+---
+
+## 7. Next Horizons (Post-Phase 7)
+
+1. **Dynamic Linking & Shared Libraries / ELF PIE:** Add `ld-musl` dynamic loader or PIE/ASLR support.
+2. **Interrupt-Driven I/O (PLIC):** Wire QEMU `virt` PLIC external interrupts for UART0, VirtIO-blk, and VirtIO-net to replace polling loops.
+3. **DNS Resolver & External TLS/HTTP Client:** Add UDP DNS resolution and external TCP/HTTP client utilities written in vLang.

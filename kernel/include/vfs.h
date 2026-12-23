@@ -33,6 +33,7 @@
 #define S_IFCHR  0020000
 #define S_IFDIR  0040000
 #define S_IFREG  0100000
+#define S_IFSOCK 0140000
 
 // Linux RV64 (asm-generic/stat.h) 128-byte struct stat layout
 struct linux_stat {
@@ -62,6 +63,7 @@ enum vnode_type {
     VNODE_DIR,
     VNODE_CHARDEV,
     VNODE_PIPE,
+    VNODE_SOCKET,
 };
 
 struct vnode;
@@ -119,6 +121,7 @@ int vfs_mount_vnode(const char *path, struct vnode *target);
 int vfs_register_ro_file(const char *path, const void *data, size_t size);
 
 struct file *vfs_open(const char *path, int flags, int *out_err);
+struct file *vfs_file_from_vnode(struct vnode *vn, int flags);
 int vfs_pipe(struct file **out_r, struct file **out_w);
 void vfs_close(struct file *f);
 struct file *vfs_dup(struct file *f);

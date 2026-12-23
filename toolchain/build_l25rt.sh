@@ -31,7 +31,7 @@ fi
 
 mkdir -p "${OBJ_DIR}" "${SYSROOT_LIB}"
 
-# Core single-process runtime modules compatible with vOS RV64 musl
+# Full vLang/L25 runtime modules for vOS RV64 musl (including SMP threads, channels, and networking)
 SRCS=(
     l25_vector.c
     l25_map.c
@@ -42,6 +42,9 @@ SRCS=(
     l25_stdlib.c
     l25_string.c
     l25_os.c
+    l25_thread.c
+    l25_channel.c
+    l25_net.c
 )
 
 echo "==> Cross-compiling ${#SRCS[@]} L25 runtime modules for vOS RV64"
@@ -51,10 +54,6 @@ for src in "${SRCS[@]}"; do
     "${VOS_CC}" -O2 -D_POSIX_C_SOURCE=200809L -I"${RUNTIME_DIR}" -c "${RUNTIME_DIR}/${src}" -o "${obj}"
     OBJS+=("${obj}")
 done
-
-STUB_OBJ="${OBJ_DIR}/l25_vos_stubs.o"
-"${VOS_CC}" -O2 -c "${ROOT_DIR}/toolchain/l25_vos_stubs.c" -o "${STUB_OBJ}"
-OBJS+=("${STUB_OBJ}")
 
 OUT_LIB="${SYSROOT_LIB}/libl25rt.a"
 rm -f "${OUT_LIB}"

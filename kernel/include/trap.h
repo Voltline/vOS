@@ -58,9 +58,9 @@ struct trap_frame {
     uint64_t s10;     // 224
     uint64_t s11;     // 232
     uint64_t sp;      // 240
-    uint64_t sepc;    // 248
-    uint64_t sstatus; // 256
-    uint64_t _pad;    // 264
+    uint64_t sepc;      // 248
+    uint64_t sstatus;   // 256
+    uint64_t kernel_tp; // 264 (saved S-mode hartid while running in U-mode)
 } __attribute__((packed));
 
 __attribute__((naked))

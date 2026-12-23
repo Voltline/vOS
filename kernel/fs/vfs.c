@@ -965,6 +965,19 @@ struct file *vfs_dup(struct file *f)
     return f;
 }
 
+struct file *vfs_file_from_vnode(struct vnode *vn, int flags)
+{
+    if (!vn) {
+        return NULL;
+    }
+    struct file *f = (struct file *)kzalloc(sizeof(struct file));
+    f->vnode = vn;
+    f->offset = 0;
+    f->flags = flags;
+    f->refcount = 1;
+    return f;
+}
+
 void vfs_close(struct file *f)
 {
     if (!f) {

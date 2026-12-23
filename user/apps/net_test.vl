@@ -1,0 +1,69 @@
+// FILE: user/apps/net_test.vl
+// End-to-end vLang (import net; + spawn + defer) UDP & TCP verification on vOS
+
+import net;
+
+func main() -> int {
+    // 1. UDP loopback round-trip
+    let u_srv = net.udp_socket();
+    if (u_srv < 0 || net.udp_bind(u_srv, 19001) != 0) {
+        printf("[TEST] net: FAIL (udp bind)\n");
+        return 1;
+    }
+    defer net.close(u_srv);
+
+    let u_cli = net.udp_socket();
+    if (u_cli < 0) {
+        printf("[TEST] net: FAIL (udp client)\n");
+        return 1;
+    }
+    defer net.close(u_cli);
+
+    let sent = net.udp_sendto(u_cli, "127.0.0.1", 19001, "hello-udp-vOS");
+    let u_msg = net.udp_recvfrom(u_srv, 64);
+    if (sent != 13 || u_msg != "hello-udp-vOS") {
+        printf("[TEST] net: FAIL (udp mismatch: %s)\n", u_msg);
+        return 1;
+    }
+
+    // 2. TCP listen/accept/connect/send/recv via vLang spawn + channel synchronization
+    let srv_fd = net.tcp_listen(19002);
+    if (srv_fd < 0) {
+        printf("[TEST] net: FAIL (tcp listen)\n");
+        return 1;
+    }
+    defer net.close(srv_fd);
+
+    let done: channel<string, 1>;
+    spawn {
+        let conn = net.tcp_accept(srv_fd);
+        if (conn >= 0) {
+            let req = net.tcp_recv(conn, 64);
+            net.tcp_send(conn, "echo:" + req);
+            net.close(conn);
+            done.send(req);
+        } else {
+            done.send("accept-err");
+        }
+    }
+
+    let cli_fd = net.tcp_connect("127.0.0.1", 19002);
+    if (cli_fd < 0) {
+        printf("[TEST] net: FAIL (tcp connect)\n");
+        return 1;
+    }
+    defer net.close(cli_fd);
+
+    net.tcp_send(cli_fd, "vLang-TCP");
+    let resp = net.tcp_recv(cli_fd, 64);
+    let srv_got = done.recv();
+
+    if (resp != "echo:vLang-TCP" || srv_got != "vLang-TCP") {
+        printf("[TEST] net: FAIL (tcp resp=%s srv_got=%s)\n", resp, srv_got);
+        return 1;
+    }
+
+    printf("[NET] udp='%s' tcp='%s'\n", u_msg, resp);
+    printf("[TEST] net: PASS\n");
+    return 0;
+}

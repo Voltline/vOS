@@ -48,12 +48,16 @@ BOOT1_COMMANDS = (
     "hexdump /home/renamed.txt\n"
     "calc 6 x 7\n"
     "cpp_test\n"
+    "smp_test\n"
+    "net_test\n"
     "vlangc /home/calc.vl -emit-ir -o /tmp/calc.ll\n"
     "grep target /tmp/calc.ll\n"
     "grep __vlang_user_main /tmp/calc.ll | head -n 1\n"
     "llc -mtriple=riscv64-unknown-linux-musl -march=riscv64 -mattr=+m,+a,+f,+d,+c -filetype=obj /tmp/calc.ll -o /tmp/calc.o\n"
     "ld.lld -static --gc-sections /usr/lib/crt1.o /usr/lib/crti.o /tmp/calc.o /usr/lib/libl25rt.a /usr/lib/libc.a /usr/lib/libclang_rt.builtins.a /usr/lib/crtn.o -o /tmp/my_calc\n"
     "/tmp/my_calc 100 + 234\n"
+    "vlangc /home/calc.vl -o /tmp/my_calc_1cmd\n"
+    "/tmp/my_calc_1cmd 500 + 277\n"
     "vlang_tool hello-vlang\n"
     "l25_hello\n"
     "exit\n"
@@ -75,6 +79,9 @@ BOOT1_REQUIRED = [
     "[TEST] mm: PASS",
     "[INIT] VirtIO-blk ready:",
     "[INIT] VFS ready (/dev, /tmp, /disk, /bin, /home mounted on vFS v2)",
+    "[INIT] SMP ready: 2 hart(s) online",
+    "[INIT] VirtIO-net ready:",
+    "[TEST] net-icmp: PASS (ping 10.0.2.2 reply ok)",
     "[INIT] user init started (Phase 3 verification)",
     "[TEST] phase3: PASS",
     "[MUSL] hello from musl libc!",
@@ -104,9 +111,14 @@ BOOT1_REQUIRED = [
     "42",
     "[CPP] hello from C++20 libc++ on vOS RV64!",
     "[TEST] cpp: PASS",
+    "[SMP] pthreads=4 counter=10000 signals=2",
+    "[TEST] smp: PASS",
+    "[NET] udp='hello-udp-vOS' tcp='echo:vLang-TCP'",
+    "[TEST] net: PASS",
     'target triple = "riscv64-unknown-linux-musl"',
     "define i32 @__vlang_user_main()",
     "334",
+    "777",
     "[VLANG] hello from vLang (.vl) on vOS RV64!",
     "env=vos-env-ok even_sum=30 cls=pos",
     "[VLANG] arg1=hello-vlang",
@@ -136,12 +148,15 @@ def run_boot(kernel_elf: str, disk_img: str, commands: str, wait_idle: float) ->
     cmd = [
         "qemu-system-riscv64",
         "-machine", "virt",
+        "-smp", "2",
         "-m", "512M",
         "-bios", "default",
         "-nographic",
         "--no-reboot",
         "-drive", f"file={disk_img},format=raw,if=none,id=hd0",
         "-device", "virtio-blk-device,drive=hd0",
+        "-netdev", "user,id=net0",
+        "-device", "virtio-net-device,netdev=net0",
         "-kernel", kernel_elf,
     ]
 

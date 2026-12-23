@@ -15,6 +15,8 @@ USER_INIT_ELF      := $(BUILD_DIR)/user_init.elf
 USER_HELLO_ELF     := $(BUILD_DIR)/user_hello.elf
 USER_MUSL_TEST_ELF  := $(BUILD_DIR)/user_musl_test.elf
 USER_CPP_TEST_ELF   := $(BUILD_DIR)/user_cpp_test.elf
+USER_SMP_TEST_ELF   := $(BUILD_DIR)/user_smp_test.elf
+USER_NET_TEST_ELF   := $(BUILD_DIR)/user_net_test.elf
 USER_L25_HELLO_ELF  := $(BUILD_DIR)/user_l25_hello.elf
 USER_VLANG_TOOL_ELF := $(BUILD_DIR)/user_vlang_tool.elf
 USER_TOUCH_ELF      := $(BUILD_DIR)/user_touch.elf
@@ -67,6 +69,7 @@ KERNEL_C_SRCS := \
 	$(KERNEL_DIR)/arch/riscv/trap.c \
 	$(KERNEL_DIR)/core/kernel.c \
 	$(KERNEL_DIR)/core/common.c \
+	$(KERNEL_DIR)/core/smp.c \
 	$(KERNEL_DIR)/core/syscall.c \
 	$(KERNEL_DIR)/mm/pmm.c \
 	$(KERNEL_DIR)/mm/vmm.c \
@@ -75,7 +78,9 @@ KERNEL_C_SRCS := \
 	$(KERNEL_DIR)/proc/elf.c \
 	$(KERNEL_DIR)/fs/vfs.c \
 	$(KERNEL_DIR)/fs/vfs_disk.c \
-	$(KERNEL_DIR)/drivers/virtio_blk.c
+	$(KERNEL_DIR)/drivers/virtio_blk.c \
+	$(KERNEL_DIR)/drivers/virtio_net.c \
+	$(KERNEL_DIR)/net/net.c
 
 KERNEL_OBJS := $(patsubst $(KERNEL_DIR)/%.c,$(BUILD_DIR)/kernel/%.o,$(KERNEL_C_SRCS))
 
@@ -84,6 +89,8 @@ USER_ELFS := \
 	$(USER_HELLO_ELF) \
 	$(USER_MUSL_TEST_ELF) \
 	$(USER_CPP_TEST_ELF) \
+	$(USER_SMP_TEST_ELF) \
+	$(USER_NET_TEST_ELF) \
 	$(USER_L25_HELLO_ELF) \
 	$(USER_VLANG_TOOL_ELF) \
 	$(USER_TOUCH_ELF) \
@@ -104,9 +111,11 @@ USER_ELFS := \
 	$(USER_WC_ELF) \
 	$(USER_GREP_ELF)
 
-QEMU_FLAGS := -machine virt -m 512M -bios default -nographic --no-reboot \
+QEMU_FLAGS := -machine virt -smp 2 -m 512M -bios default -nographic --no-reboot \
               -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
               -device virtio-blk-device,drive=hd0 \
+              -netdev user,id=net0 \
+              -device virtio-net-device,netdev=net0 \
               -kernel $(KERNEL_ELF)
 
 .PHONY: all kernel disk musl libcxx llvm l25rt objs run test clean distclean
@@ -166,6 +175,10 @@ $(USER_CPP_TEST_ELF): $(USER_DIR)/apps/cpp_test.cpp $(LIBCXX_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CXX) -std=c++20 -O2 -Wall -Wextra -Werror $< -o $@
 
+$(USER_SMP_TEST_ELF): $(USER_DIR)/apps/smp_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) -std=c11 -O2 -Wall -Wextra -Werror $< -o $@
+
 $(USER_SH_ELF): $(USER_DIR)/apps/sh.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=c11 -O2 -Wall -Wextra -Werror $< -o $@
@@ -202,6 +215,8 @@ $(DISK_IMG): $(USER_ELFS) toolchain/mkvfs.py
 		--file /bin/hello=$(USER_HELLO_ELF) \
 		--file /bin/musl_test=$(USER_MUSL_TEST_ELF) \
 		--file /bin/cpp_test=$(USER_CPP_TEST_ELF) \
+		--file /bin/smp_test=$(USER_SMP_TEST_ELF) \
+		--file /bin/net_test=$(USER_NET_TEST_ELF) \
 		--file /bin/l25_hello=$(USER_L25_HELLO_ELF) \
 		--file /bin/vlang_tool=$(USER_VLANG_TOOL_ELF) \
 		--file /bin/touch=$(USER_TOUCH_ELF) \

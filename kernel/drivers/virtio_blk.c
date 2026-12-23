@@ -4,6 +4,7 @@
 #include "virtio.h"
 #include "kernel.h"
 #include "mm.h"
+#include "smp.h"
 
 // QEMU virt VirtIO MMIO bus slots: 8 slots of 4 KiB starting at 0x10001000.
 #define VIRTIO_MMIO_SLOT_BASE  0x10001000UL
@@ -89,6 +90,7 @@ struct virtio_blk_req_hdr {
 static uintptr_t blk_base = 0;
 static uint64_t blk_sectors = 0;
 static bool blk_ready = false;
+static struct spinlock blk_lock = SPINLOCK_INIT("virtio_blk");
 
 static struct virtq_desc *vq_desc = NULL;
 static struct virtq_avail *vq_avail = NULL;
@@ -207,6 +209,8 @@ static int virtio_blk_rw(uint64_t sector, void *buf, bool is_write)
         return -1;
     }
 
+    spin_lock(&blk_lock);
+
     req_hdr.type = is_write ? VIRTIO_BLK_T_OUT : VIRTIO_BLK_T_IN;
     req_hdr.reserved = 0;
     req_hdr.sector = sector;
@@ -253,12 +257,14 @@ static int virtio_blk_rw(uint64_t sector, void *buf, bool is_write)
     }
 
     if (req_status != 0) {
+        spin_unlock(&blk_lock);
         return -1;
     }
 
     if (!is_write) {
         memcpy(buf, req_bounce, VIRTIO_BLK_SECTOR_SIZE);
     }
+    spin_unlock(&blk_lock);
     return 0;
 }
 

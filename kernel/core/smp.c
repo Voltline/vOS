@@ -1,0 +1,152 @@
+// FILE: kernel/core/smp.c
+// SMP per-CPU management, interrupt-safe spinlocks, and OpenSBI HSM secondary hart bring-up
+
+#include "smp.h"
+#include "kernel.h"
+#include "mm.h"
+#include "proc.h"
+#include "syscall.h"
+#include "trap.h"
+
+static struct cpu cpus[SMP_MAX_HARTS];
+static uint64_t g_boot_hartid = 0;
+
+// Dedicated 8 KiB boot/idle stack per secondary hart
+static uint8_t secondary_stacks[SMP_MAX_HARTS][8192] __attribute__((aligned(16)));
+
+void smp_init_boot_hart(uint64_t hartid)
+{
+    if (hartid >= SMP_MAX_HARTS) {
+        hartid = 0;
+    }
+    g_boot_hartid = hartid;
+    memset(cpus, 0, sizeof(cpus));
+    for (uint64_t i = 0; i < SMP_MAX_HARTS; i++) {
+        cpus[i].hartid = i;
+    }
+    cpus[hartid].online = true;
+    __asm__ __volatile__("mv tp, %0" :: "r"(hartid));
+}
+
+struct cpu *smp_cpu(void)
+{
+    return &cpus[smp_hartid()];
+}
+
+struct cpu *smp_cpu_by_id(uint64_t hartid)
+{
+    if (hartid >= SMP_MAX_HARTS) {
+        hartid = 0;
+    }
+    return &cpus[hartid];
+}
+
+uint64_t smp_boot_hartid(void)
+{
+    return g_boot_hartid;
+}
+
+int smp_online_count(void)
+{
+    int count = 0;
+    for (int i = 0; i < SMP_MAX_HARTS; i++) {
+        if (cpus[i].online) {
+            count++;
+        }
+    }
+    return count;
+}
+
+void push_off(void)
+{
+    uint64_t sstatus = READ_CSR(sstatus);
+    WRITE_CSR(sstatus, sstatus & ~SSTATUS_SIE);
+    struct cpu *c = smp_cpu();
+    if (c->noff == 0) {
+        c->intena = (sstatus & SSTATUS_SIE) != 0;
+    }
+    c->noff++;
+}
+
+void pop_off(void)
+{
+    struct cpu *c = smp_cpu();
+    if (c->noff <= 0) {
+        PANIC("pop_off: underflow on hart %lu", c->hartid);
+    }
+    c->noff--;
+    if (c->noff == 0 && c->intena) {
+        WRITE_CSR(sstatus, READ_CSR(sstatus) | SSTATUS_SIE);
+    }
+}
+
+void spin_init(struct spinlock *lk, const char *name)
+{
+    lk->locked = 0;
+    lk->name = name;
+}
+
+void spin_lock(struct spinlock *lk)
+{
+    push_off();
+    while (__atomic_exchange_n(&lk->locked, 1U, __ATOMIC_ACQUIRE) != 0) {
+        __asm__ __volatile__("" ::: "memory");
+    }
+}
+
+void spin_unlock(struct spinlock *lk)
+{
+    __atomic_store_n(&lk->locked, 0U, __ATOMIC_RELEASE);
+    pop_off();
+}
+
+__attribute__((used))
+static void secondary_main(uint64_t hartid)
+{
+    __asm__ __volatile__("mv tp, %0" :: "r"(hartid));
+    trap_init();
+    vmm_switch(vmm_kernel_root());
+    proc_init_secondary(hartid);
+    timer_init();
+
+    __atomic_store_n(&cpus[hartid].online, true, __ATOMIC_RELEASE);
+
+    for (;;) {
+        if (proc_has_runnable_user()) {
+            proc_yield();
+        } else {
+            WRITE_CSR(sstatus, READ_CSR(sstatus) | SSTATUS_SIE);
+            __asm__ __volatile__("wfi");
+        }
+    }
+}
+
+__attribute__((naked))
+static void secondary_boot(void)
+{
+    // OpenSBI HSM enters with a0 = hartid, a1 = opaque (top of secondary stack).
+    __asm__ __volatile__(
+        "mv tp, a0\n"
+        "mv sp, a1\n"
+        "j secondary_main\n"
+    );
+}
+
+void smp_start_secondary_harts(uint64_t boot_hartid)
+{
+    for (uint64_t h = 0; h < SMP_MAX_HARTS; h++) {
+        if (h == boot_hartid) {
+            continue;
+        }
+        uint64_t stack_top = (uint64_t)(uintptr_t)&secondary_stacks[h][sizeof(secondary_stacks[h])];
+        struct sbiret r = sbi_hart_start(h, (paddr_t)(uintptr_t)secondary_boot, stack_top);
+        if (r.error == 0) {
+            // Wait briefly for secondary hart to come online
+            for (volatile uint64_t spin = 0; spin < 5000000UL; spin++) {
+                if (__atomic_load_n(&cpus[h].online, __ATOMIC_ACQUIRE)) {
+                    break;
+                }
+            }
+        }
+    }
+}

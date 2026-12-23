@@ -4,6 +4,7 @@
 #include "trap.h"
 #include "kernel.h"
 #include "proc.h"
+#include "smp.h"
 #include "syscall.h"
 
 static volatile uint64_t ticks = 0;
@@ -57,7 +58,11 @@ void kernel_entry(void)
         "csrr t0, sscratch\n"
         "bnez t0, 2f\n"
         "addi t0, sp, 272\n"
+        "j 3f\n"
         "2:\n"
+        // Came from U-mode: restore S-mode hartid into tp from trap_frame.kernel_tp.
+        "ld tp, 264(sp)\n"
+        "3:\n"
         "sd t0, 240(sp)\n"
         // Mark that we are now executing in S-mode.
         "csrw sscratch, zero\n"
@@ -91,12 +96,15 @@ void trap_return(struct trap_frame *f)
         "andi t1, t0, ~2\n"
         "csrw sstatus, t1\n"
 
-        // If returning to U-mode (SPP == 0), set sscratch = kernel stack top (sp + 272).
-        // If returning to S-mode (SPP == 1), keep sscratch = 0.
+        // If returning to U-mode (SPP == 0), save S-mode tp (hartid) into
+        // trap_frame.kernel_tp and set sscratch = kernel stack top (sp + 272).
+        // If returning to S-mode (SPP == 1), keep sscratch = 0 and preserve S-mode tp.
         "andi t1, t0, 0x100\n"
         "bnez t1, 1f\n"
+        "sd tp, 264(sp)\n"
         "addi t2, sp, 272\n"
         "csrw sscratch, t2\n"
+        "ld tp, 16(sp)\n"
         "j 2f\n"
         "1:\n"
         "csrw sscratch, zero\n"
@@ -104,7 +112,6 @@ void trap_return(struct trap_frame *f)
 
         "ld ra, 0(sp)\n"
         "ld gp, 8(sp)\n"
-        "ld tp, 16(sp)\n"
         "ld t0, 24(sp)\n"
         "ld t1, 32(sp)\n"
         "ld t2, 40(sp)\n"
@@ -163,9 +170,15 @@ void handle_trap(struct trap_frame *f)
     if (scause & SCAUSE_INTERRUPT_BIT) {
         uint64_t irq = scause & ~SCAUSE_INTERRUPT_BIT;
         if (irq == SCAUSE_IRQ_S_TIMER) {
-            ticks++;
+            if (smp_hartid() == smp_boot_hartid()) {
+                __atomic_fetch_add(&ticks, 1, __ATOMIC_RELAXED);
+                proc_tick(ticks);
+            }
             sbi_set_timer(read_time() + TIMER_INTERVAL);
             proc_yield();
+            if ((f->sstatus & SSTATUS_SPP) == 0) {
+                signal_deliver(f);
+            }
             return;
         }
         PANIC("unexpected interrupt irq=%lu, sepc=%lx, sstatus=%lx",
@@ -175,9 +188,12 @@ void handle_trap(struct trap_frame *f)
     if (scause == SCAUSE_EXC_ECALL_U) {
         f->sepc += 4; // Advance past the 4-byte ecall instruction.
         syscall_dispatch(f);
+        if ((f->sstatus & SSTATUS_SPP) == 0) {
+            signal_deliver(f);
+        }
         return;
     }
 
-    PANIC("unexpected exception scause=%lx, stval=%lx, sepc=%lx, sstatus=%lx",
-          scause, stval, f->sepc, f->sstatus);
+    PANIC("unexpected exception scause=%lx, stval=%lx, sepc=%lx, sstatus=%lx (hart=%lu)",
+          scause, stval, f->sepc, f->sstatus, smp_hartid());
 }

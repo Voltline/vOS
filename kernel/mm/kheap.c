@@ -3,6 +3,7 @@
 
 #include "kernel.h"
 #include "mm.h"
+#include "smp.h"
 
 #define KHEAP_MAGIC       0x764f534845415021UL // "vOSHEAP!"
 #define KHEAP_INIT_PAGES  16UL                 // 64 KiB initial pool
@@ -17,6 +18,7 @@ struct heap_block {
 };
 
 static struct heap_block *heap_head = NULL;
+static struct spinlock kheap_lock = SPINLOCK_INIT("kheap");
 
 static struct heap_block *heap_grow(size_t min_bytes)
 {
@@ -60,10 +62,12 @@ void *kmalloc(size_t size)
     }
     size = align_up(size, 16);
 
+    spin_lock(&kheap_lock);
     for (int attempt = 0; attempt < 2; attempt++) {
         struct heap_block *cur = heap_head;
         while (cur) {
             if (cur->magic != KHEAP_MAGIC) {
+                spin_unlock(&kheap_lock);
                 PANIC("kmalloc: heap corruption at %p", cur);
             }
             if (cur->free && cur->size >= size) {
@@ -82,13 +86,16 @@ void *kmalloc(size_t size)
                     cur->size = size;
                 }
                 cur->free = false;
-                return (void *)(cur + 1);
+                void *ret = (void *)(cur + 1);
+                spin_unlock(&kheap_lock);
+                return ret;
             }
             cur = cur->next;
         }
         heap_grow(size);
     }
 
+    spin_unlock(&kheap_lock);
     PANIC("kmalloc: failed to allocate %lu bytes", size);
 }
 
@@ -112,11 +119,14 @@ void kfree(void *ptr)
         return;
     }
 
+    spin_lock(&kheap_lock);
     struct heap_block *blk = ((struct heap_block *)ptr) - 1;
     if (blk->magic != KHEAP_MAGIC) {
+        spin_unlock(&kheap_lock);
         PANIC("kfree: invalid pointer or corrupted block %p", ptr);
     }
     if (blk->free) {
+        spin_unlock(&kheap_lock);
         PANIC("kfree: double free at %p", ptr);
     }
 
@@ -141,4 +151,5 @@ void kfree(void *ptr)
             blk->next->prev = prev;
         }
     }
+    spin_unlock(&kheap_lock);
 }

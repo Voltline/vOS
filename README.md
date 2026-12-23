@@ -1,6 +1,6 @@
 # vOS
 
-Operating system kernel targeting the 64-bit RISC-V (`RV64`, `Sv39`) architecture with persistent **vFS v2** storage over VirtIO-blk, 256 MiB physical RAM, POSIX IPC (`pipe2`, `dup`/`dup3`, `envp`), static `musl` libc + LLVM C++20 runtime (`libc++`/`libc++abi`/`libunwind`), first-party **vLang** (`.vl` / `vlangc`) coreutils, interactive shell (`/bin/sh`), and **end-to-end native self-hosting** (`/bin/vlangc` + `/bin/llc` + `/bin/ld.lld`).
+Operating system kernel targeting the 64-bit RISC-V (`RV64`, `Sv39`) architecture with **2-hart SMP**, preemptive POSIX threads (`clone`/`futex`) & signals (`rt_sigaction`/`rt_sigreturn`), **VirtIO-net** + lightweight Ethernet/ARP/IPv4/ICMP/UDP/TCP stack & POSIX sockets, persistent **vFS v2** storage over VirtIO-blk, 256 MiB physical RAM, POSIX IPC (`pipe2`, `dup`/`dup3`, `envp`), static `musl` libc + LLVM C++20 runtime (`libc++`/`libc++abi`/`libunwind`), first-party **vLang** (`.vl` / `vlangc`, `import os;`, `import net;`, `spawn`) coreutils, interactive shell (`/bin/sh`), and **one-command native self-hosting** (`vlangc src.vl -o out` via `/bin/llc` + `/bin/ld.lld`).
 
 ## Build and Run
 

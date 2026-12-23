@@ -3,6 +3,7 @@
 
 #include "kernel.h"
 #include "mm.h"
+#include "smp.h"
 
 extern char __free_ram[], __free_ram_end[];
 
@@ -13,6 +14,7 @@ static uint8_t page_bitmap[PMM_MAX_PAGES / 8];
 static paddr_t ram_base = 0;
 static size_t total_pages = 0;
 static size_t free_pages_count = 0;
+static struct spinlock pmm_lock = SPINLOCK_INIT("pmm");
 
 static inline bool bitmap_test(size_t idx)
 {
@@ -54,9 +56,13 @@ paddr_t alloc_pages(size_t count)
     if (count == 0) {
         PANIC("alloc_pages: count must be non-zero");
     }
+
+    spin_lock(&pmm_lock);
     if (count > free_pages_count) {
+        size_t avail = free_pages_count;
+        spin_unlock(&pmm_lock);
         PANIC("alloc_pages: out of memory (requested=%lu, free=%lu)",
-              count, free_pages_count);
+              count, avail);
     }
 
     size_t run_start = 0;
@@ -74,6 +80,7 @@ paddr_t alloc_pages(size_t count)
                 }
                 free_pages_count -= count;
                 paddr_t paddr = ram_base + run_start * PAGE_SIZE;
+                spin_unlock(&pmm_lock);
                 memset((void *)(uintptr_t)paddr, 0, count * PAGE_SIZE);
                 return paddr;
             }
@@ -82,6 +89,7 @@ paddr_t alloc_pages(size_t count)
         }
     }
 
+    spin_unlock(&pmm_lock);
     PANIC("alloc_pages: no contiguous region of %lu pages available", count);
 }
 
@@ -108,14 +116,17 @@ void free_pages(paddr_t paddr, size_t count)
               start_idx, start_idx + count, total_pages);
     }
 
+    spin_lock(&pmm_lock);
     for (size_t i = start_idx; i < start_idx + count; i++) {
         if (!bitmap_test(i)) {
+            spin_unlock(&pmm_lock);
             PANIC("free_pages: double free at paddr=%lx (page %lu)",
                   ram_base + i * PAGE_SIZE, i);
         }
         bitmap_clear(i);
     }
     free_pages_count += count;
+    spin_unlock(&pmm_lock);
 }
 
 void free_page(paddr_t paddr)

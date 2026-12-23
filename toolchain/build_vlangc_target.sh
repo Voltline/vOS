@@ -40,6 +40,7 @@ done
 CXXFLAGS=(
     -std=c++20 -Os
     -fno-exceptions
+    -DVOS_NATIVE_DRIVER
     -D__STDC_CONSTANT_MACROS -D__STDC_FORMAT_MACROS -D__STDC_LIMIT_MACROS
     -I"${LLVM_PREFIX}/include"
     -I"${VLANG_DIR}/include"

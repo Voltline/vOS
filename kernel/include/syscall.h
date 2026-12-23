@@ -10,6 +10,8 @@ struct trap_frame;
 // OpenSBI extension IDs
 #define SBI_EID_LEGACY_PUTCHAR 0x01L
 #define SBI_EID_TIME           0x54494D45L // "TIME"
+#define SBI_EID_HSM            0x48534DL   // "HSM"
+#define SBI_FID_HSM_HART_START 0L
 
 struct sbiret {
     long error;
@@ -21,6 +23,7 @@ struct sbiret sbi_call(
     long arg4, long arg5, long fid, long eid);
 
 void sbi_set_timer(uint64_t stime_value);
+struct sbiret sbi_hart_start(uint64_t hartid, paddr_t start_addr, uint64_t opaque);
 uint64_t read_time(void);
 
 // Linux RISC-V (asm-generic/unistd.h) syscall numbers (ADR-03)
@@ -48,6 +51,7 @@ uint64_t read_time(void);
 #define SYS_writev          66
 #define SYS_pread64         67
 #define SYS_pwrite64        68
+#define SYS_readlinkat      78
 #define SYS_newfstatat      79
 #define SYS_fstat           80
 #define SYS_fsync           82
@@ -55,11 +59,19 @@ uint64_t read_time(void);
 #define SYS_exit            93
 #define SYS_exit_group      94
 #define SYS_set_tid_address 96
+#define SYS_futex           98
+#define SYS_nanosleep       101
 #define SYS_clock_gettime   113
+#define SYS_clock_nanosleep 115
+#define SYS_sched_getaffinity 123
 #define SYS_sched_yield     124
+#define SYS_kill            129
+#define SYS_tkill           130
+#define SYS_tgkill          131
 #define SYS_sigaltstack     132
 #define SYS_rt_sigaction    134
 #define SYS_rt_sigprocmask  135
+#define SYS_rt_sigreturn    139
 #define SYS_uname           160
 #define SYS_getpid          172
 #define SYS_getppid         173
@@ -68,13 +80,29 @@ uint64_t read_time(void);
 #define SYS_getgid          176
 #define SYS_getegid         177
 #define SYS_gettid          178
+#define SYS_socket          198
+#define SYS_bind            200
+#define SYS_listen          201
+#define SYS_accept          202
+#define SYS_connect         203
+#define SYS_getsockname     204
+#define SYS_getpeername     205
+#define SYS_sendto          206
+#define SYS_recvfrom        207
+#define SYS_setsockopt      208
+#define SYS_getsockopt      209
+#define SYS_shutdown        210
 #define SYS_brk             214
 #define SYS_munmap          215
+#define SYS_clone           220
 #define SYS_mmap            222
 #define SYS_mprotect        226
 #define SYS_madvise         233
+#define SYS_accept4         242
 #define SYS_wait4           260
+#define SYS_prlimit64       261
 #define SYS_renameat2       276
+#define SYS_membarrier      283
 
 // vOS native spawn extension (ADR-04)
 #define SYS_vos_spawn       400
@@ -92,6 +120,8 @@ uint64_t read_time(void);
 
 // POSIX errno values
 #define ENOENT    2
+#define ESRCH     3
+#define EINTR     4
 #define EIO       5
 #define EBADF     9
 #define ECHILD    10
@@ -113,6 +143,15 @@ uint64_t read_time(void);
 #define ERANGE    34
 #define ENOSYS    38
 #define ENOTEMPTY 39
+#define ENFILE    23
+#define ENOTSOCK     88
+#define EDESTADDRREQ 89
+#define EOPNOTSUPP   95
+#define EAFNOSUPPORT 97
+#define EADDRINUSE   98
+#define ENOTCONN     107
+#define ETIMEDOUT    110
+#define ECONNREFUSED 111
 
 struct iovec {
     uint64_t iov_base;

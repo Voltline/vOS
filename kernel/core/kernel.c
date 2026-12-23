@@ -5,7 +5,9 @@
 #include "format.h"
 #include "kernel.h"
 #include "mm.h"
+#include "net.h"
 #include "proc.h"
+#include "smp.h"
 #include "trap.h"
 #include "vfs.h"
 #include "vfs_disk.h"
@@ -81,9 +83,10 @@ static void mm_self_test(void)
            pmm_free_pages(), pmm_total_pages(), READ_CSR(satp));
 }
 
-void kernel_main(void)
+void kernel_main(uint64_t boot_hartid)
 {
     memset(__bss, 0, (size_t)(__bss_end - __bss));
+    smp_init_boot_hart(boot_hartid);
     printf("%s\n\nWelcome to vOS (RV64)!\n%s", GREEN, CLEAR);
 
     trap_init();
@@ -132,6 +135,14 @@ void kernel_main(void)
 
     proc_init();
     timer_init();
+    smp_start_secondary_harts(smp_boot_hartid());
+    printf("[INIT] SMP ready: %d hart(s) online (boot hart=%lu)\n",
+           smp_online_count(), smp_boot_hartid());
+
+    net_init();
+    if (net_ping_gateway()) {
+        printf("[TEST] net-icmp: PASS (ping 10.0.2.2 reply ok)\n");
+    }
 
     size_t pages_before_init = pmm_free_pages();
     int init_pid = proc_spawn_path("/bin/init", 0, NULL);
@@ -166,10 +177,10 @@ __attribute__((section(".text.boot")))
 __attribute__((naked))
 void boot(void)
 {
+    // OpenSBI enters with a0 = hartid, a1 = dtb. Keep a0 intact for kernel_main(boot_hartid).
     __asm__ __volatile__(
-        "mv sp, %[stack_top]\n"
+        "mv tp, a0\n"
+        "la sp, __stack_top\n"
         "j kernel_main\n"
-        :
-        : [stack_top] "r"(__stack_top)
     );
 }
