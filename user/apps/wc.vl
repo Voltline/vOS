@@ -1,0 +1,90 @@
+// wc - Count lines, words, characters, and bytes
+import os;
+import cli;
+
+class Counts {
+    let lines: i64;
+    let words: i64;
+    let chars: i64;
+    let bytes: i64;
+    let longest: i64;
+}
+
+func count(path: string, bytes_only: bool) -> (*Counts, error) {
+    let file = try cli.open_input(path);
+    defer file.close();
+    let total = new Counts();
+    let in_word = false;
+    let width: i64 = 0;
+    while (true) {
+        let data = try file.read(65536);
+        if (data.len() == 0) { break; }
+        total.bytes += data.len();
+        if (bytes_only) { continue; }
+        for c in data {
+            if ((c & 192) != 128) {
+                total.chars += 1;
+                if (c == '\t') { width += 8 - width % 8; }
+                else if (c != '\n' && c != '\r') { width += 1; }
+            }
+            if (c == '\n' || c == '\r') {
+                if (width > total.longest) { total.longest = width; }
+                width = 0;
+                if (c == '\n') { total.lines += 1; }
+            }
+            let space = c == ' ' || (c >= '\t' && c <= '\r');
+            if (!space && !in_word) { total.words += 1; }
+            in_word = !space;
+        }
+    }
+    if (width > total.longest) { total.longest = width; }
+    return total, nil;
+}
+
+func show(counts: *Counts, columns: string, name: string) {
+    let line = "";
+    for column in columns {
+        let value = counts.bytes;
+        if (column == 'l') { value = counts.lines; }
+        else if (column == 'w') { value = counts.words; }
+        else if (column == 'm') { value = counts.chars; }
+        else if (column == 'L') { value = counts.longest; }
+        if (columns.len() == 1) { line = f"{value}"; }
+        else if (line == "") { line = f"{value:9}"; }
+        else { line += f" {value:9}"; }
+    }
+    if (name != "") { line += " " + name; }
+    println(line);
+}
+
+func main() -> int {
+    let options = cli.parse("wc", "[-lwmcL] [file...]", "lwmcL");
+    let columns = "";
+    for name in ["l", "w", "m", "c", "L"] {
+        if (options.has(name)) { columns += name; }
+    }
+    if (columns == "") { columns = "lwc"; }
+
+    let paths = options.args;
+    if (paths.len() == 0) { paths = ["-"]; }
+    let total = new Counts();
+    let status = 0;
+    for path in paths {
+        let counts, err = count(path, columns == "c");
+        if (err != nil) {
+            eprintln(f"wc: {err}");
+            status = 1;
+            continue;
+        }
+        let name = path;
+        if (options.args.len() == 0) { name = ""; }
+        show(counts, columns, name);
+        total.lines += counts.lines;
+        total.words += counts.words;
+        total.chars += counts.chars;
+        total.bytes += counts.bytes;
+        if (counts.longest > total.longest) { total.longest = counts.longest; }
+    }
+    if (paths.len() > 1) { show(total, columns, "total"); }
+    return status;
+}

@@ -1,0 +1,48 @@
+// mkdir - Create directories
+import os;
+import cli;
+
+func make(path: string, parents: bool, verbose: bool) -> error {
+    if (parents) {
+        if (os.is_dir(path)) { return nil; }
+        let end = path.len();
+        while (end > 0 && path[end - 1] == '/') { end -= 1; }
+        while (end > 0 && path[end - 1] != '/') { end -= 1; }
+        while (end > 1 && path[end - 1] == '/') { end -= 1; }
+        if (end > 0) { try make(path.substr(0, end), true, verbose); }
+    }
+    let err = os.mkdir(path);
+    if (err != nil && parents && err.kind() == os.EXISTS && os.is_dir(path)) { return nil; }
+    if (err == nil && verbose) { println(f"created directory: '{path}'"); }
+    return err;
+}
+
+func parse_mode(text: string) -> (int, error) {
+    let mode = 0;
+    for c in text {
+        if (c < '0' || c > '7') { return 0, error(f"invalid mode '{text}'"); }
+        mode = mode * 8 + (c - '0');
+    }
+    return mode, nil;
+}
+
+func main() -> int {
+    let options = cli.parse("mkdir", "[-pv] [-m mode] dir...", "pvm:");
+    if (options.args.len() == 0) { cli.fail("mkdir", "missing operand"); }
+    let mode = -1;
+    if (options.has("m")) {
+        let value, err = parse_mode(options.values["m"]);
+        if (err != nil) { cli.fail("mkdir", err.message()); }
+        mode = value;
+    }
+    let status = 0;
+    for path in options.args {
+        let err = make(path, options.has("p"), options.has("v"));
+        if (err == nil && mode >= 0) { err = os.chmod(path, mode); }
+        if (err != nil) {
+            eprintln(f"mkdir: {err}");
+            status = 1;
+        }
+    }
+    return status;
+}

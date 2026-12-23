@@ -1,27 +1,28 @@
 /*
- * touch.vl - Create empty file(s) if they do not exist (/bin/touch)
+ * touch.vl - Create files, or set the modification time of existing ones to now
  */
 
 import os;
+import std;
+
+func touch(path: string) -> error {
+    if (os.exists(path)) { return os.set_times(path, std.time(), std.time()); }
+    return os.write_file(path, "");
+}
 
 func main() -> int {
-    let argc = os.argc();
-    if (argc < 2) {
+    let args = os.args();
+    if (args.len() < 2) {
         eprintln("usage: touch <file...>");
         return 1;
     }
-
-    let i = 1;
     let status = 0;
-    while (i < argc) {
-        let path = os.argv(i);
-        if (os.exists(path) == 0) {
-            if (os.write_file(path, "") < 0) {
-                eprintln(f"touch: cannot create '{path}'");
-                status = 1;
-            }
+    for (let i = 1; i < args.len(); i += 1) {
+        let err = touch(args[i]);
+        if (err != nil) {
+            eprintln(f"touch: {err}");
+            status = 1;
         }
-        i += 1;
     }
     return status;
 }

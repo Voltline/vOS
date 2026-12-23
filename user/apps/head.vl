@@ -1,59 +1,80 @@
-/*
- * head.vl - Print the first N lines of a file or stdin (/bin/head)
- * Usage: head [-n NUM] [file]
- */
-
+// head - Print the first lines or bytes of files
 import os;
+import cli;
 
-func print_head(content: string, max_lines: int) -> void {
-    let total = content.len();
-    let lines = 0;
-    let end = 0;
-
-    while (end < total && lines < max_lines) {
-        if (content.char_at(end) == 10) { // '\n'
-            lines += 1;
+// The length of the first count lines of data
+func lines_length(data: string, count: i64) -> int {
+    if (count <= 0) { return 0; }
+    for (let i = 0; i < data.len(); i += 1) {
+        if (data[i] == '\n') {
+            count -= 1;
+            if (count == 0) { return i + 1; }
         }
-        end += 1;
     }
+    return data.len();
+}
 
-    if (end > 0) {
-        let out = content.substr(0, end);
-        print(out);
+func count_lines(data: string) -> i64 {
+    let count: i64 = 0;
+    for c in data {
+        if (c == '\n') { count += 1; }
     }
-    return;
+    if (data.len() > 0 && data[data.len() - 1] != '\n') { count += 1; }
+    return count;
+}
+
+func show(path: string, count: i64, bytes: bool, title: string) -> error {
+    let file = try cli.open_input(path);
+    defer file.close();
+    let out = os.stdout();
+    print(title);
+    if (count < 0) { // all but the last -count
+        let data = try file.read_all();
+        let keep: int = 0;
+        if (bytes) { keep = data.len() + count; }
+        else { keep = lines_length(data, count_lines(data) + count); }
+        if (keep > 0) { try out.write(data.substr(0, keep)); }
+        return nil;
+    }
+    while (count > 0) {
+        let data = try file.read(8192);
+        if (data.len() == 0) { break; }
+        let keep = data.len();
+        if (bytes) {
+            if (count < keep) { keep = count; }
+            count -= keep;
+        } else {
+            keep = lines_length(data, count);
+            for (let i = 0; i < keep; i += 1) {
+                if (data[i] == '\n') { count -= 1; }
+            }
+        }
+        try out.write(data.substr(0, keep));
+        try out.flush();
+    }
+    return nil;
 }
 
 func main() -> int {
-    let argc = os.argc();
-    let max_lines = 10;
-    let file_idx = 1;
+    let options = cli.parse("head", "[-n lines | -c bytes] [-qv] [file...]", "n:c:qv#");
+    let bytes = options.last("nc") == "c";
+    let count = options.number("n", 10);
+    if (bytes) { count = options.number("c", 0); }
 
-    if (argc >= 3 && os.argv(1) == "-n") {
-        let count, err = parse_int(os.argv(2));
+    if (options.args.len() == 0) { options.args.push("-"); }
+    let titles = options.has("v") || (options.args.len() > 1 && !options.has("q"));
+    let separator = "";
+    let status = 0;
+    for path in options.args {
+        let title = "";
+        if (titles) { title = f"{separator}==> {cli.title(path)} <==\n"; }
+        let err = show(path, count, bytes, title);
         if (err != nil) {
-            eprintln(f"head: invalid number of lines: '{os.argv(2)}'");
-            return 1;
+            eprintln(f"head: {err}");
+            status = 1;
+        } else {
+            separator = "\n";
         }
-        max_lines = count;
-        if (max_lines < 0) {
-            max_lines = 0;
-        }
-        file_idx = 3;
     }
-
-    if (file_idx >= argc) {
-        let content = os.read_stdin();
-        print_head(content, max_lines);
-        return 0;
-    }
-
-    let path = os.argv(file_idx);
-    if (os.exists(path) == 0) {
-        eprintln(f"head: cannot open '{path}'");
-        return 1;
-    }
-    let content = os.read_file(path);
-    print_head(content, max_lines);
-    return 0;
+    return status;
 }

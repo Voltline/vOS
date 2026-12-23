@@ -1,79 +1,59 @@
 /*
- * sort.vl - Sort lines of text files or stdin (/bin/sort)
+ * sort.vl - Sort the lines of a file or of the standard input
  * Usage: sort [-r] [file]
  */
 
 import os;
+import cli;
 
-extern "C" func strcmp(a: string, b: string) -> int;
-
-func main() -> int {
-    let argc = os.argc();
-    let reverse: bool = false;
-    let file_idx = 1;
-
-    if (argc >= 2 && os.argv(1) == "-r") {
-        reverse = true;
-        file_idx = 2;
+func merge_sort(lines: vector<string>, reverse: bool) -> vector<string> {
+    if (lines.len() < 2) { return lines; }
+    let left: vector<string> = [];
+    let right: vector<string> = [];
+    for (let i = 0; i < lines.len(); i += 1) {
+        if (i < lines.len() / 2) { left.push(lines[i]); } else { right.push(lines[i]); }
     }
-
-    let content = "";
-    if (file_idx >= argc) {
-        content = os.read_stdin();
-    } else {
-        let path = os.argv(file_idx);
-        if (os.exists(path) == 0) {
-            eprintln(f"sort: cannot open '{path}'");
-            return 1;
-        }
-        content = os.read_file(path);
-    }
-
-    let lines: vector<string>;
-    let total = content.len();
-    let start = 0;
+    left = merge_sort(left, reverse);
+    right = merge_sort(right, reverse);
+    let merged: vector<string> = [];
     let i = 0;
-    while (i <= total) {
-        if (i == total || content.char_at(i) == 10) {
-            let len = i - start;
-            if (len > 0 || i < total) {
-                lines.push(content.substr(start, len));
-            }
-            start = i + 1;
+    let j = 0;
+    while (i < left.len() && j < right.len()) {
+        let order = cli.compare(left[i], right[j]);
+        if (reverse) { order = -order; }
+        if (order <= 0) {
+            merged.push(left[i]);
+            i += 1;
+        } else {
+            merged.push(right[j]);
+            j += 1;
         }
+    }
+    while (i < left.len()) {
+        merged.push(left[i]);
         i += 1;
     }
-
-    let n = lines.len();
-    let a = 0;
-    while (a < n) {
-        let b = a + 1;
-        while (b < n) {
-            let cmp = strcmp(lines[a], lines[b]);
-            let need_swap: bool = false;
-            if (reverse) {
-                if (cmp < 0) {
-                    need_swap = true;
-                }
-            } else {
-                if (cmp > 0) {
-                    need_swap = true;
-                }
-            }
-            if (need_swap) {
-                let tmp = lines[a];
-                lines[a] = lines[b];
-                lines[b] = tmp;
-            }
-            b += 1;
-        }
-        a += 1;
+    while (j < right.len()) {
+        merged.push(right[j]);
+        j += 1;
     }
+    return merged;
+}
 
-    let k = 0;
-    while (k < n) {
-        println(lines[k]);
-        k += 1;
+func main() -> int {
+    let options = cli.parse("sort", "[-r] [file]", "r");
+    if (options.args.len() == 0) { options.args.push("-"); }
+    let input, err = cli.open_input(options.args[0]);
+    if (err != nil) {
+        eprintln(f"sort: {err}");
+        return 1;
     }
+    let lines: vector<string> = [];
+    let line, more = input.readln();
+    while (more) {
+        lines.push(line);
+        line, more = input.readln();
+    }
+    for sorted in merge_sort(lines, options.has("r")) { println(sorted); }
     return 0;
 }

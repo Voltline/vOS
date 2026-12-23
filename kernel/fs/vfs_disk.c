@@ -287,7 +287,9 @@ static struct vnode *disk_alloc(struct vnode *dir, uint32_t mode)
         if (inode_table[ino].mode == 0) {
             memset(&inode_table[ino], 0, sizeof(struct vfs_disk_inode));
             inode_table[ino].mode = (uint16_t)mode;
-            return get_vnode(ino);
+            struct vnode *vn = get_vnode(ino);
+            vn->atime = vn->mtime = vn->ctime = realtime_ns();
+            return vn;
         }
     }
     return NULL;

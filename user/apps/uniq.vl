@@ -1,72 +1,79 @@
-/*
- * uniq.vl - Filter adjacent duplicate lines from file or stdin (/bin/uniq)
- * Usage: uniq [-c] [file]
- */
-
+// uniq - Filter or count adjacent duplicate lines
 import os;
+import cli;
 
-func emit_line(line: string, count: int, show_count: bool) -> void {
-    if (show_count) {
-        println(f"{count:4} {line}");
-    } else {
-        println(line);
+class Filter {
+    let options: *cli.Options;
+    let fields: i64;
+    let chars: i64;
+    let width: i64;
+    let out: *os.File;
+
+    // The part of the line that is compared
+    func key(line: string) -> string {
+        let start = 0;
+        for (let i = 0; i < this.fields; i += 1) {
+            while (start < line.len() && (line[start] == ' ' || line[start] == '\t')) { start += 1; }
+            while (start < line.len() && line[start] != ' ' && line[start] != '\t') { start += 1; }
+        }
+        start += this.chars;
+        if (start >= line.len()) { return ""; }
+        let length: i64 = line.len() - start;
+        if (this.width >= 0 && this.width < length) { length = this.width; }
+        let key = line.substr(start, length);
+        if (this.options.has("i")) { key = key.to_lower(); }
+        return key;
     }
-    return;
+
+    func emit(line: string, count: int) -> error {
+        if (this.options.has("d") && count == 1) { return nil; }
+        if (this.options.has("u") && count > 1) { return nil; }
+        if (this.options.has("c")) { return this.out.write(f"{count:7} {line}\n"); }
+        return this.out.write(line + "\n");
+    }
+
+    func run(input: *os.File) -> error {
+        let previous, more = input.readln();
+        if (!more) { return nil; }
+        let previous_key = this.key(previous);
+        let count = 1;
+        let line = "";
+        line, more = input.readln();
+        while (more) {
+            let key = this.key(line);
+            if (key == previous_key) {
+                count += 1;
+            } else {
+                try this.emit(previous, count);
+                previous = line;
+                previous_key = key;
+                count = 1;
+            }
+            line, more = input.readln();
+        }
+        return this.emit(previous, count);
+    }
+}
+
+func run(options: *cli.Options) -> error {
+    let filter = new Filter();
+    filter.options = options;
+    filter.fields = options.number("f", 0);
+    filter.chars = options.number("s", 0);
+    filter.width = options.number("w", -1);
+    filter.out = os.stdout();
+    if (options.args.len() == 0) { options.args.push("-"); }
+    let input = try cli.open_input(options.args[0]);
+    if (options.args.len() > 1 && options.args[1] != "-") { filter.out = try os.open(options.args[1], "w"); }
+    return filter.run(input);
 }
 
 func main() -> int {
-    let argc = os.argc();
-    let show_count: bool = false;
-    let file_idx = 1;
-
-    if (argc >= 2 && os.argv(1) == "-c") {
-        show_count = true;
-        file_idx = 2;
-    }
-
-    let content = "";
-    if (file_idx >= argc) {
-        content = os.read_stdin();
-    } else {
-        let path = os.argv(file_idx);
-        if (os.exists(path) == 0) {
-            eprintln(f"uniq: cannot open '{path}'");
-            return 1;
-        }
-        content = os.read_file(path);
-    }
-
-    let total = content.len();
-    let start = 0;
-    let i = 0;
-    let has_prev: bool = false;
-    let prev = "";
-    let count = 0;
-
-    while (i <= total) {
-        if (i == total || content.char_at(i) == 10) {
-            let len = i - start;
-            if (len > 0 || i < total) {
-                let cur = content.substr(start, len);
-                if (!has_prev) {
-                    prev = cur;
-                    count = 1;
-                    has_prev = true;
-                } else if (cur == prev) {
-                    count += 1;
-                } else {
-                    emit_line(prev, count, show_count);
-                    prev = cur;
-                    count = 1;
-                }
-            }
-            start = i + 1;
-        }
-        i += 1;
-    }
-
-    if (has_prev) {
-        emit_line(prev, count, show_count);
+    let options = cli.parse("uniq", "[-cdui] [-f fields] [-s chars] [-w chars] [input [output]]", "cduif:s:w:");
+    let err = run(options);
+    if (err != nil) {
+        eprintln(f"uniq: {err}");
+        return 1;
     }
     return 0;
 }

@@ -1,0 +1,84 @@
+// cat - Concatenate files to the standard output
+import os;
+import cli;
+
+class Printer {
+    let options: *cli.Options;
+    let out: *os.File;
+    let number: int;
+    let blank_lines: int;
+    let line_start: bool;
+    let numbered: bool;     // -n or -b
+    let ends: bool;
+    let tabs: bool;
+    let visible: bool;
+
+    Printer(options: *cli.Options) {
+        this.options = options;
+        this.out = os.stdout();
+        this.line_start = true;
+        this.numbered = options.has("n") || options.has("b");
+        this.ends = options.has("e") || options.has("E") || options.has("A");
+        this.tabs = options.has("t") || options.has("T") || options.has("A");
+        this.visible = options.has("v") || options.has("e") || options.has("t") || options.has("A");
+    }
+
+    func put(c: byte) -> void {
+        let code: int = c;
+        code = code & 255;
+        if (c == '\t') {
+            if (this.tabs) { print("^I"); } else { print("\t"); }
+            return;
+        }
+        if (!this.visible) { print(f"{c:c}"); return; }
+        if (code >= 128) { print("M-"); code -= 128; }
+        if (code < 32) { print(f"^{code + 64:c}"); }
+        else if (code == 127) { print("^?"); }
+        else { print(f"{code:c}"); }
+    }
+
+    func write(data: string) -> void {
+        for c in data {
+            if (this.line_start) {
+                if (c == '\n') { this.blank_lines += 1; } else { this.blank_lines = 0; }
+                if (this.blank_lines > 1 && this.options.has("s")) { continue; }
+                if (this.numbered && (c != '\n' || !this.options.has("b"))) {
+                    this.number += 1;
+                    print(f"{this.number:6}\t");
+                }
+            }
+            this.line_start = c == '\n';
+            if (c != '\n') { this.put(c); continue; }
+            if (this.ends) { print("$"); }
+            print("\n");
+        }
+    }
+}
+
+func copy(path: string, printer: *Printer, plain: bool) -> error {
+    let file = try cli.open_input(path);
+    defer file.close();
+    while (true) {
+        let data = try file.read(65536);
+        if (data.len() == 0) { return nil; }
+        if (plain) { try printer.out.write(data); } else { printer.write(data); }
+        try printer.out.flush();
+    }
+    return nil;
+}
+
+func main() -> int {
+    let options = cli.parse("cat", "[-nbsvetETA] [file...]", "nbsvetETAu");
+    let plain = options.flags == "" || options.flags == "u";
+    let printer = new Printer(options);
+    if (options.args.len() == 0) { options.args.push("-"); }
+    let status = 0;
+    for path in options.args {
+        let err = copy(path, printer, plain);
+        if (err != nil) {
+            eprintln(f"cat: {err}");
+            status = 1;
+        }
+    }
+    return status;
+}

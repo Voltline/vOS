@@ -1,0 +1,291 @@
+// ls - List directories and files
+import os;
+import std;
+import cli;
+
+class Entry {
+    let name: string;
+    let path: string;
+    let info: *os.Stat;
+
+    Entry(name: string, path: string, info: *os.Stat) {
+        this.name = name;
+        this.path = path;
+        this.info = info;
+    }
+}
+
+class Lister {
+    let options: *cli.Options;
+    let long: bool;
+    let columns: bool;
+    let color: bool;
+    let width: int;
+    let status: int;
+    let printed: bool;                  // something was listed, so separate the next directory
+    let users: map<int, string>;        // names looked up so far
+    let groups: map<int, string>;
+
+    func has(flag: string) -> bool { return this.options.has(flag); }
+
+    func report(err: error) -> void {
+        eprintln(f"ls: {err}");
+        this.status = 1;
+    }
+
+    // follow: list what a symbolic link points to, if it exists
+    func load(name: string, path: string, follow: bool) -> (*Entry, error) {
+        if (follow) {
+            let target, broken = os.stat(path);
+            if (broken == nil) { return new Entry(name, path, target), nil; }
+        }
+        let info = try os.lstat(path);
+        return new Entry(name, path, info), nil;
+    }
+
+    func time(entry: *Entry) -> i64 {
+        let which = this.options.last("uc");
+        if (which == "u") { return entry.info.atime; }
+        if (which == "c") { return entry.info.ctime; }
+        return entry.info.mtime;
+    }
+
+    // Whether a comes before b
+    func before(a: *Entry, b: *Entry) -> bool {
+        let order: i64 = 0;
+        let key = this.options.last("tS");
+        if (key == "t") { order = this.time(b) - this.time(a); }
+        else if (key == "S") { order = b.info.size - a.info.size; }
+        if (order == 0) { order = cli.compare(a.name, b.name); }
+        if (this.has("r")) { return order > 0; }
+        return order < 0;
+    }
+
+    // Merge sort, so that large directories stay fast
+    func sort(list: vector<*Entry>) -> vector<*Entry> {
+        if (list.len() < 2 || this.has("U")) { return list; }
+        let left: vector<*Entry> = [];
+        let right: vector<*Entry> = [];
+        for (let i = 0; i < list.len(); i += 1) {
+            if (i < list.len() / 2) { left.push(list[i]); } else { right.push(list[i]); }
+        }
+        left = this.sort(left);
+        right = this.sort(right);
+        let merged: vector<*Entry> = [];
+        let i = 0;
+        let j = 0;
+        while (i < left.len() || j < right.len()) {
+            if (j == right.len() || (i < left.len() && !this.before(right[j], left[i]))) {
+                merged.push(left[i]);
+                i += 1;
+            } else {
+                merged.push(right[j]);
+                j += 1;
+            }
+        }
+        return merged;
+    }
+
+    func suffix(info: *os.Stat) -> string {
+        if (info.is_dir() && (this.has("F") || this.has("p"))) { return "/"; }
+        if (!this.has("F")) { return ""; }
+        if (info.type == 'l') { return "@"; }
+        if (info.type == 'p') { return "|"; }
+        if (info.type == 's') { return "="; }
+        if (info.is_file() && (info.mode & 73) != 0) { return "*"; } // 0111
+        return "";
+    }
+
+    func paint(entry: *Entry) -> string {
+        if (!this.color) { return entry.name; }
+        let code = "";
+        let info = entry.info;
+        if (info.is_dir()) { code = "1;34"; }
+        else if (info.type == 'l') { code = "1;36"; }
+        else if (info.type == 'p') { code = "33"; }
+        else if (info.type == 's') { code = "1;35"; }
+        else if (!info.is_file()) { code = "1;33"; }
+        else if ((info.mode & 73) != 0) { code = "1;32"; }
+        if (code == "") { return entry.name; }
+        return f"{27:c}[{code}m{entry.name}{27:c}[0m"; // 27 is ESC
+    }
+
+    func size(value: i64) -> string {
+        if (!this.has("h") || value < 1024) { return f"{value}"; }
+        let units = "KMGTP";
+        let unit = -1;
+        let tenths = value * 10;
+        while (tenths >= 10240 && unit + 1 < units.len()) {
+            tenths = (tenths + 1023) / 1024;
+            unit += 1;
+        }
+        return f"{tenths / 10}.{tenths % 10}{units[unit]:c}";
+    }
+
+    func prefix(entry: *Entry) -> string {
+        let text = "";
+        if (this.has("i")) { text += f"{entry.info.inode:7} "; }
+        if (this.has("s")) { text += f"{entry.info.blocks / 2:6} "; }
+        return text;
+    }
+
+    func user(uid: int) -> string {
+        if (this.has("n")) { return f"{uid}"; }
+        if (!this.users.contains(uid)) { this.users[uid] = os.user_name(uid); }
+        return this.users[uid];
+    }
+
+    func group(gid: int) -> string {
+        if (this.has("n")) { return f"{gid}"; }
+        if (!this.groups.contains(gid)) { this.groups[gid] = os.group_name(gid); }
+        return this.groups[gid];
+    }
+
+    func long_line(entry: *Entry) -> string {
+        let info = entry.info;
+        let line = this.prefix(entry) + mode_text(info) + f" {info.links:4} ";
+        if (!this.has("g")) { line += cli.pad(this.user(info.uid), 8) + " "; }
+        if (!this.has("o")) { line += cli.pad(this.group(info.gid), 8) + " "; }
+        if (info.type == 'c' || info.type == 'b') {
+            line += f"{(info.rdevice >> 8) & 4095:4}, {(info.rdevice & 255) | ((info.rdevice >> 12) & 1048320):3} ";
+        } else {
+            line += f"{this.size(info.size):>9} ";
+        }
+        let when = this.time(entry);
+        let age = std.time() - when;
+        let format = "%b %e %H:%M";
+        if (age > 15552000 || age < -900) { format = "%b %e  %Y"; } // half a year, 15 minutes ahead
+        line += std.format_time(when, format) + " " + this.paint(entry);
+        if (info.is_symlink()) {
+            let target, err = os.readlink(entry.path);
+            return f"{line} -> {target}";
+        }
+        return line + this.suffix(info);
+    }
+
+    func show_columns(list: vector<*Entry>) -> void {
+        let widest = 0;
+        for entry in list {
+            let width = cli.text_width(this.prefix(entry) + entry.name + this.suffix(entry.info));
+            if (width > widest) { widest = width; }
+        }
+        widest += 2;
+        let count = this.width / widest;
+        if (count < 1) { count = 1; }
+        let rows = (list.len() + count - 1) / count;
+        for (let row = 0; row < rows; row += 1) {
+            for (let i = row; i < list.len(); i += rows) {
+                let entry = list[i];
+                let mark = this.suffix(entry.info);
+                print(this.prefix(entry) + this.paint(entry) + mark);
+                if (i + rows < list.len()) {
+                    let used = cli.text_width(this.prefix(entry) + entry.name + mark);
+                    print(cli.pad("", widest - used));
+                }
+            }
+            println();
+        }
+    }
+
+    func show(list: vector<*Entry>) -> void {
+        if (list.len() == 0) { return; }
+        if (this.columns) { this.show_columns(list); return; }
+        for entry in list {
+            if (this.long) { println(this.long_line(entry)); }
+            else { println(this.prefix(entry) + this.paint(entry) + this.suffix(entry.info)); }
+        }
+    }
+
+    func list_dir(path: string, titles: bool) -> void {
+        let names, err = os.list_dir(path);
+        if (err != nil) { this.report(err); return; }
+        if (this.has("a")) { names = with_dots(names); }
+        let list: vector<*Entry> = [];
+        let blocks: i64 = 0;
+        for name in names {
+            if (name[0] == '.' && !this.has("a") && !this.has("A")) { continue; }
+            let entry, failed = this.load(name, cli.join(path, name), this.has("L"));
+            if (failed != nil) {
+                if (failed.kind() != os.NOT_FOUND) { this.report(failed); } // removed in the meantime
+                continue;
+            }
+            blocks += entry.info.blocks;
+            list.push(entry);
+        }
+        if (titles) {
+            if (this.printed) { println(); }
+            println(f"{path}:");
+        }
+        this.printed = true;
+        if (this.long || this.has("s")) { println(f"total {blocks / 2}"); }
+        list = this.sort(list);
+        this.show(list);
+        if (!this.has("R")) { return; }
+        for entry in list {
+            if (entry.info.is_dir() && entry.name != "." && entry.name != "..") { this.list_dir(entry.path, true); }
+        }
+    }
+
+    func run() -> void {
+        let files: vector<*Entry> = [];
+        let dirs: vector<*Entry> = [];
+        for path in this.options.args {
+            let follow = this.has("L") || this.has("H") || (!this.long && !this.has("d") && !this.has("F"));
+            let entry, err = this.load(path, path, follow);
+            if (err != nil) { this.report(err); continue; }
+            if (entry.info.is_dir() && !this.has("d")) { dirs.push(entry); } else { files.push(entry); }
+        }
+        this.show(this.sort(files));
+        this.printed = files.len() > 0;
+        let titles = this.options.args.len() > 1 || this.has("R");
+        for entry in this.sort(dirs) { this.list_dir(entry.path, titles); }
+    }
+}
+
+func with_dots(names: vector<string>) -> vector<string> {
+    let all = [".", ".."];
+    for name in names { all.push(name); }
+    return all;
+}
+
+func mode_text(info: *os.Stat) -> string {
+    let text = f"{info.type:c}";
+    if (info.is_file()) { text = "-"; }
+    let letters = "rwxrwxrwx";
+    for (let i = 0; i < 9; i += 1) {
+        let set = (info.mode >> (8 - i)) & 1;
+        let special = (info.mode >> (11 - i / 3)) & 1;
+        if (i % 3 == 2 && special == 1) {
+            let marks = ["S", "s"];
+            if (i == 8) { marks = ["T", "t"]; }
+            text += marks[set];
+        } else if (set == 1) {
+            text += letters.substr(i, 1);
+        } else {
+            text += "-";
+        }
+    }
+    return text;
+}
+
+func main() -> int {
+    // --color[=always|auto|never] is the only long option
+    let color = "never";
+    let options = cli.parse_long("ls", "[-1AaCcdFgHhiLlnopRrSstUux] [--color[=when]] [file...]", "1AaCcdFgHhiLlnopRrSstUux", ["color"]);
+    if (options.values.contains("color")) { color = options.values["color"]; }
+    let terminal = os.stdout().is_terminal();
+
+    let lister = new Lister();
+    lister.options = options;
+    lister.long = options.has("l") || options.has("n") || options.has("g") || options.has("o");
+    lister.color = color == "always" || color == "" || (color == "auto" && terminal);
+    let layout = options.last("1Cx");
+    lister.columns = !lister.long && (layout == "C" || layout == "x" || (terminal && layout == ""));
+    lister.width = 80;
+    let width, height, err = os.terminal_size();
+    if (err == nil) { lister.width = width; }
+
+    if (options.args.len() == 0) { options.args.push("."); }
+    lister.run();
+    return lister.status;
+}

@@ -1,67 +1,112 @@
-/*
- * tail.vl - Print the last N lines of a file or stdin (/bin/tail)
- * Usage: tail [-n NUM] [file]
- */
-
+// tail - Print the last lines or bytes of files, and follow them as they grow
 import os;
+import std;
+import cli;
 
-func print_tail(content: string, max_lines: int) -> void {
-    let total = content.len();
-    if (total == 0 || max_lines <= 0) {
-        return;
+// Where the last count lines (or bytes) of data start
+func tail_start(data: string, count: i64, bytes: bool) -> int {
+    if (count <= 0) { return data.len(); }
+    if (bytes) {
+        if (count >= data.len()) { return 0; }
+        return data.len() - count;
     }
-
-    let pos = total - 1;
-    // Ignore a single trailing newline when counting lines
-    if (content.char_at(pos) == 10) {
-        pos -= 1;
+    for (let i = data.len() - 2; i >= 0; i -= 1) { // the final newline ends the last line
+        if (data[i] == '\n') {
+            count -= 1;
+            if (count == 0) { return i + 1; }
+        }
     }
+    return 0;
+}
 
-    let lines = 0;
-    let start = 0;
-    while (pos >= 0) {
-        if (content.char_at(pos) == 10) {
-            lines += 1;
-            if (lines >= max_lines) {
-                start = pos + 1;
-                break;
+func rest(data: string, start: int) -> string { return data.substr(start, data.len() - start); }
+
+// "+N": everything from line (or byte) N on
+func show_from(file: *os.File, first: i64, bytes: bool) -> error {
+    let out = os.stdout();
+    let skip = first - 1;
+    while (true) {
+        let data = try file.read(65536);
+        if (data.len() == 0) { return nil; }
+        let start = 0;
+        while (skip > 0 && start < data.len()) {
+            if (bytes || data[start] == '\n') { skip -= 1; }
+            start += 1;
+        }
+        if (start < data.len()) { try out.write(rest(data, start)); }
+        try out.flush();
+    }
+    return nil;
+}
+
+func show_last(file: *os.File, count: i64, bytes: bool) -> error {
+    let kept = "";
+    while (true) {
+        let data = try file.read(65536);
+        if (data.len() == 0) { break; }
+        kept += data;
+        kept = rest(kept, tail_start(kept, count, bytes));
+    }
+    try os.stdout().write(kept);
+    return os.stdout().flush();
+}
+
+func follow(files: vector<*os.File>, interval: int, titles: bool) -> error {
+    let out = os.stdout();
+    let current = files.len() - 1;
+    while (true) {
+        for (let i = 0; i < files.len(); i += 1) {
+            let data = try files[i].read(65536);
+            while (data.len() > 0) {
+                if (titles && i != current) { print(f"\n==> {cli.title(files[i].name)} <==\n"); }
+                current = i;
+                try out.write(data);
+                data = try files[i].read(65536);
             }
         }
-        pos -= 1;
+        try out.flush();
+        std.sleep_ms(interval);
     }
-
-    let out = content.substr(start, total - start);
-    print(out);
-    return;
+    return nil;
 }
 
 func main() -> int {
-    let argc = os.argc();
-    let max_lines = 10;
-    let file_idx = 1;
+    let options = cli.parse("tail", "[-n [+]lines | -c [+]bytes] [-f] [-s seconds] [-qv] [file...]", "n:c:fs:qv#");
+    let unit = options.last("nc");
+    let bytes = unit == "c";
+    let from_start = false;
+    let count: i64 = 10;
+    if (unit != "") {
+        let text = options.values[unit];
+        from_start = text.len() > 0 && text[0] == '+';
+        if (from_start || (text.len() > 0 && text[0] == '-')) { options.values[unit] = rest(text, 1); }
+        count = options.number(unit, 10);
+    }
 
-    if (argc >= 3 && os.argv(1) == "-n") {
-        let count, err = parse_int(os.argv(2));
-        if (err != nil) {
-            eprintln(f"tail: invalid number of lines: '{os.argv(2)}'");
-            return 1;
+    if (options.args.len() == 0) { options.args.push("-"); }
+    let titles = options.has("v") || (options.args.len() > 1 && !options.has("q"));
+    let open_files: vector<*os.File> = [];
+    let status = 0;
+    for path in options.args {
+        let file, err = cli.open_input(path);
+        if (err == nil) {
+            if (titles) {
+                if (open_files.len() > 0) { println(); }
+                println(f"==> {cli.title(path)} <==");
+            }
+            open_files.push(file);
+            if (from_start) { err = show_from(file, count, bytes); }
+            else { err = show_last(file, count, bytes); }
         }
-        max_lines = count;
-        file_idx = 3;
+        if (err != nil) {
+            eprintln(f"tail: {err}");
+            status = 1;
+        }
     }
-
-    if (file_idx >= argc) {
-        let content = os.read_stdin();
-        print_tail(content, max_lines);
-        return 0;
-    }
-
-    let path = os.argv(file_idx);
-    if (os.exists(path) == 0) {
-        eprintln(f"tail: cannot open '{path}'");
+    if (options.has("f") && open_files.len() > 0) {
+        let interval: int = options.number("s", 1) * 1000;
+        eprintln(f"tail: {follow(open_files, interval, titles)}");
         return 1;
     }
-    let content = os.read_file(path);
-    print_tail(content, max_lines);
-    return 0;
+    return status;
 }

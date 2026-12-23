@@ -1,23 +1,23 @@
 /*
- * hexdump.vl - Display file contents in canonical hex + ASCII format (/bin/hexdump)
+ * hexdump.vl - Display file contents in canonical hex + ASCII format
  * Usage: hexdump <file>
  */
 
 import os;
 
 func main() -> int {
-    if (os.argc() < 2) {
+    let args = os.args();
+    if (args.len() < 2) {
         eprintln("usage: hexdump <file>");
         return 1;
     }
 
-    let path = os.argv(1);
-    if (os.exists(path) == 0) {
-        eprintln(f"hexdump: cannot open '{path}'");
+    let data, err = os.read_file(args[1]);
+    if (err != nil) {
+        eprintln(f"hexdump: {err}");
         return 1;
     }
 
-    let data = os.read_file(path);
     let total = data.len();
     let off = 0;
 

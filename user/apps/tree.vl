@@ -1,66 +1,57 @@
-/*
- * tree.vl - Recursively display directory tree (/bin/tree)
- * Usage: tree [path]
- */
-
+// tree - Show a directory and everything below it
 import os;
+import cli;
 
-func print_indent(depth: int) -> void {
-    let i = 0;
-    while (i < depth) {
-        print("  ");
-        i += 1;
-    }
-    return;
+class Totals {
+    let dirs: int;
+    let files: int;
 }
 
-func walk_dir(path: string, depth: int) -> void {
-    let listing = os.list_dir(path);
-    let total = listing.len();
-    let start = 0;
-    let i = 0;
-
-    while (i <= total) {
-        if (i == total || listing.char_at(i) == 10) {
-            let elen = i - start;
-            if (elen > 0) {
-                let entry = listing.substr(start, elen);
-                print_indent(depth);
-                println(f"|- {entry}");
-
-                // Directory entries end with '/'
-                if (entry.char_at(elen - 1) == 47) {
-                    let clean_name = entry.substr(0, elen - 1);
-                    let child_path = "";
-                    if (path == "/") {
-                        child_path = "/" + clean_name;
-                    } else {
-                        child_path = path + "/" + clean_name;
-                    }
-                    if (depth < 6) {
-                        walk_dir(child_path, depth + 1);
-                    }
-                }
-            }
-            start = i + 1;
-        }
-        i += 1;
+func walk(path: string, prefix: string, all: bool, totals: *Totals) -> error {
+    let names: vector<string> = [];
+    for name in try os.list_dir(path) {
+        if (all || name[0] != '.') { names.push(name); }
     }
-    return;
+    for (let i = 0; i < names.len(); i += 1) {
+        let child = cli.join(path, names[i]);
+        let last = i + 1 == names.len();
+        let branch = "|-- ";
+        let below = prefix + "|   ";
+        if (last) {
+            branch = "`-- ";
+            below = prefix + "    ";
+        }
+        let info, err = os.lstat(child);
+        if (err == nil && info.is_symlink()) {
+            let target, unreadable = os.readlink(child);
+            println(f"{prefix}{branch}{names[i]} -> {target}");
+        } else {
+            println(f"{prefix}{branch}{names[i]}");
+        }
+        if (err == nil && info.is_dir()) {
+            totals.dirs += 1;
+            let failed = walk(child, below, all, totals);
+            if (failed != nil) { eprintln(f"tree: {failed}"); }
+        } else {
+            totals.files += 1;
+        }
+    }
+    return nil;
 }
 
 func main() -> int {
-    let target = ".";
-    if (os.argc() >= 2) {
-        target = os.argv(1);
+    let options = cli.parse("tree", "[-a] [dir...]", "a");
+    if (options.args.len() == 0) { options.args.push("."); }
+    let totals = new Totals();
+    let status = 0;
+    for path in options.args {
+        println(path);
+        let err = walk(path, "", options.has("a"), totals);
+        if (err != nil) {
+            eprintln(f"tree: {err}");
+            status = 1;
+        }
     }
-    if (os.exists(target) == 0) {
-        eprintln(f"tree: cannot open '{target}'");
-        return 1;
-    }
-    println(target);
-    if (os.is_dir(target) != 0) {
-        walk_dir(target, 0);
-    }
-    return 0;
+    println(f"\n{totals.dirs} directories, {totals.files} files");
+    return status;
 }

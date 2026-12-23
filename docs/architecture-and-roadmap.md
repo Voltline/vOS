@@ -240,7 +240,7 @@ vOS/
 
 ### Phase 11: BusyBox Userland and Login Environment (Completed)
 - **BusyBox 1.37.0:** `toolchain/build_busybox.sh` cross-compiles about 150 utilities selected in `toolchain/busybox.config` into one 490 KiB static binary: core utilities, `sed`, `awk`, `grep`, `find`, `vi`, `less`, `diff`, `patch`, `tar` and compressors, `bc`, `ps`, `top`, `su`, and more. The source is downloaded and checked against a pinned SHA-256; it is GPL-2.0 software and is not part of this repository.
-- **System layout:** `/bin` holds Bash (also `/bin/sh`), BusyBox, and the compiler; `/usr/vos/bin` holds first-party vLang tools and test programs and comes last in `PATH`. A vLang tool that supports the standard options can replace its BusyBox counterpart by moving to `/bin`. The original shell is now `/bin/vsh`.
+- **System layout:** `/bin` holds Bash (also `/bin/sh`), BusyBox, and the compiler; `/usr/vos/bin` holds first-party vLang tools and test programs and comes last in `PATH`. The original shell is now `/bin/vsh`.
 - **Boot:** `/sbin/init` detects the terminal size, sets the host name, starts a login Bash on the controlling terminal, and reaps orphans. Leaving the shell, or running `poweroff`, shuts the machine down through the SBI SRST extension. The old boot-time checks moved to the `boot_test` command.
 - **Configuration:** `user/etc` and `user/root` are copied into the image: accounts (`root` and an unprivileged `vos`), profile, prompt, aliases, and Readline settings.
 - **Kernel:** procfs with system and per-process files, exact user/system/idle time accounting, load averages, `sysinfo`, `sethostname`, `clock_settime`, `reboot`, and process priorities (recorded, but not yet used by the scheduler).
@@ -257,6 +257,13 @@ vOS/
 - Verified by `/usr/vos/bin/mm_test`.
 - The vLang runtime is now `libvlangrt.a` with `vlang_*` symbols, and all sources use `.vl`; earlier sections of this document mention its former `l25` names. The Makefile rebuilds the vLang compiler and runtime when their sources change.
 
+### First-Party Commands in vLang (Completed)
+
+- vLang gained a simpler syntax (`print`/`println`, f-strings, list literals, `for x in list`) and an `os` module that covers files, metadata, links, processes with pipes, signals delivered through channels, and terminal control. Failures are `error` values.
+- `cat`, `head`, `ls`, `mkdir`, `tail`, `tee`, `tree`, `uniq`, and `wc` in `/bin` are now vLang programs (`user/apps/*.vl`, with option parsing in `cli.vl`). To replace another BusyBox applet, add the program to `VLANG_COMMANDS` in the Makefile; the applet stays reachable as `busybox NAME`.
+- `/usr/vos/bin/os_test` runs vLang's own `os` module test on vOS.
+- Files and directories created on the disk file system start with the current time instead of 1970.
+
 ---
 
 ## 7. Next Horizons (Post-Phase 12)
@@ -267,6 +274,6 @@ The target is the mandatory part of **POSIX.1-2024** plus threads, `mmap`, and j
 2. **Phase 14, fish:** port fish on top of phase 13. fish 3.7 is C++ and fits the existing `libc++` toolchain; fish 4 is written in Rust and needs a Rust target for vOS first.
 3. **Later:** full TCP (retransmission, congestion control, passive open over VirtIO-net), DNS, dynamic linking, and ASLR.
 
-In parallel, first-party vLang tools gradually replace BusyBox applets. That needs a broader `os` module in vLang: `spawn` with arguments and pipes, `stat` metadata, permissions and links, file descriptors, signals, and terminal control.
+In parallel, first-party vLang tools keep replacing BusyBox applets, next `cp`, `mv`, `rm`, `sort`, and `find`.
 
 Known simplifications to remove along the way: `setsockopt` and `membarrier` report success without doing anything, and only one global console terminal exists.

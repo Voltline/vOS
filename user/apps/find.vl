@@ -1,77 +1,38 @@
 /*
- * find.vl - Recursively search for files/directories (/bin/find)
- * Usage: find [path] [-name substring]
+ * find.vl - Search a directory tree for names that contain a text
+ * Usage: find [path] [-name text]
  */
 
 import os;
+import cli;
 
-func search_dir(path: string, pattern: string, depth: int) -> void {
-    let listing = os.list_dir(path);
-    let total = listing.len();
-    let start = 0;
-    let i = 0;
-
-    while (i <= total) {
-        if (i == total || listing.char_at(i) == 10) {
-            let elen = i - start;
-            if (elen > 0) {
-                let entry = listing.substr(start, elen);
-                let is_d: bool = false;
-                if (entry.char_at(elen - 1) == 47) {
-                    is_d = true;
-                }
-                let clean = entry;
-                if (is_d) {
-                    clean = entry.substr(0, elen - 1);
-                }
-                let full = "";
-                if (path == "/") {
-                    full = "/" + clean;
-                } else {
-                    full = path + "/" + clean;
-                }
-
-                if (pattern.len() == 0 || clean.contains(pattern) != 0) {
-                    println(full);
-                }
-
-                if (is_d && depth < 6) {
-                    search_dir(full, pattern, depth + 1);
-                }
-            }
-            start = i + 1;
-        }
-        i += 1;
+func search(path: string, pattern: string) -> int {
+    if (cli.base_name(path).contains(pattern)) { println(path); }
+    let info, err = os.lstat(path);
+    let names: vector<string> = [];
+    if (err == nil && info.is_dir()) { names, err = os.list_dir(path); }
+    if (err != nil) {
+        eprintln(f"find: {err}");
+        return 1;
     }
-    return;
+    let status = 0;
+    for name in names {
+        if (search(cli.join(path, name), pattern) != 0) { status = 1; }
+    }
+    return status;
 }
 
 func main() -> int {
-    let argc = os.argc();
+    let args = os.args();
     let root = ".";
     let pattern = "";
-    let i = 1;
-
-    while (i < argc) {
-        let arg = os.argv(i);
-        if (arg == "-name" && i + 1 < argc) {
-            pattern = os.argv(i + 1);
-            i += 2;
-        } else {
-            root = arg;
+    for (let i = 1; i < args.len(); i += 1) {
+        if (args[i] == "-name" && i + 1 < args.len()) {
             i += 1;
+            pattern = args[i];
+        } else {
+            root = args[i];
         }
     }
-
-    if (os.exists(root) == 0) {
-        eprintln(f"find: '{root}': No such file or directory");
-        return 1;
-    }
-    if (pattern.len() == 0 || root.contains(pattern) != 0) {
-        println(root);
-    }
-    if (os.is_dir(root) != 0) {
-        search_dir(root, pattern, 0);
-    }
-    return 0;
+    return search(root, pattern);
 }

@@ -1,0 +1,41 @@
+// tee - Copy the standard input to the standard output and to files
+import os;
+import cli;
+
+func main() -> int {
+    let options = cli.parse("tee", "[-ai] [file...]", "ai");
+    if (options.has("i")) { os.signals([os.SIGINT]); }
+    let mode = "w";
+    if (options.has("a")) { mode = "a"; }
+
+    let outputs = [os.stdout()];
+    let status = 0;
+    for path in options.args {
+        let file, err = os.open(path, mode);
+        if (err != nil) {
+            eprintln(f"tee: {err}");
+            status = 1;
+            continue;
+        }
+        outputs.push(file);
+    }
+
+    let input = os.stdin();
+    while (true) {
+        let data, err = input.read(65536);
+        if (err != nil) {
+            eprintln(f"tee: {err}");
+            return 1;
+        }
+        if (data.len() == 0) { return status; }
+        for file in outputs {
+            let failed = file.write(data);
+            if (failed == nil) { failed = file.flush(); }
+            if (failed != nil) {
+                eprintln(f"tee: {failed}");
+                status = 1;
+            }
+        }
+    }
+    return status;
+}

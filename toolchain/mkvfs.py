@@ -176,7 +176,8 @@ def main() -> int:
     parser.add_argument("--tree", action="append", default=[], metavar="DST=DIR",
                         help="add the files below host directory DIR to DST")
     parser.add_argument("--links", action="append", default=[], metavar="PATH=LIST",
-                        help="link every name in the host file LIST, next to PATH, to PATH")
+                        help="link every name in the host file LIST, next to PATH, to PATH; "
+                             "names that exist already are left alone")
     parser.add_argument("--symlink", action="append", default=[], metavar="DST=TARGET",
                         help="add a symbolic link")
     args = parser.parse_args()
@@ -208,9 +209,11 @@ def main() -> int:
         builder.add_symlink(*spec.split("=", 1))
     for spec in args.links:
         path, _, list_file = spec.partition("=")
+        names = builder.inodes[builder.ensure_dir(os.path.dirname(path))].entries
         with open(list_file) as f:
             for name in f.read().split():
-                builder.add_symlink(os.path.join(os.path.dirname(path), name), os.path.basename(path))
+                if name not in names:
+                    builder.add_symlink(os.path.join(os.path.dirname(path), name), os.path.basename(path))
 
     builder.finalize(args.output)
     used_mb = builder.next_block * BLOCK_SIZE / (1024 * 1024)

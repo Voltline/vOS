@@ -104,10 +104,10 @@ CORE_REQUIRED = [
     "        1         1         9",
     "   1  kept-in-dir",
     "   2  line-two",
-    "|- keep/",
-    "  |- empty.txt",
-    "   1 alpha",
-    "   2 beta",
+    "|-- keep",
+    "|   |-- empty.txt",
+    "      1 alpha",
+    "      2 beta",
     "/home/keep/empty.txt",
     "70 65 72 73 69 73 74 2d",
     "42",
@@ -119,6 +119,7 @@ CORE_REQUIRED = [
 ]
 
 POSIX_COMMANDS = [
+    "os_test",
     "cpp_test",
     "smp_test",
     "net_test",
@@ -137,6 +138,12 @@ POSIX_COMMANDS = [
 ]
 
 POSIX_REQUIRED = [
+    "files nil",
+    "0 7 137",
+    "A PIPE 0 0 0",
+    "processes nil",
+    "signals nil",
+    "before after",
     "[CPP] hello from C++20 libc++ on vOS RV64!",
     "[TEST] cpp: PASS",
     "[SMP] pthreads=4 counter=10000 signals=2",
@@ -274,6 +281,16 @@ BASH_CHECKS = [
     ("printf 'x\\ny\\n' >p; printf 'x\\nz\\n' >q; diff -u p q >pq; patch p pq >/dev/null; cat p", "x z"),
     ("command time -f %e sleep 0.2 2>&1 | awk '{print ($1 >= 0.2 && $1 < 1)}'", "1"),
     ("od -An -tx1 /bin/busybox | head -1 | cut -c1-12", " 7f 45 4c 46"),
+    ("mkdir now; echo $(($(date +%s) - $(stat -c %Y now) < 60)); rmdir now", "1"),
+    # Commands written in vLang
+    ("for c in cat head ls mkdir tail tee tree uniq wc; do readlink /bin/$c; done; type -P ls; readlink /bin/cut", "/bin/ls busybox"),
+    ("printf 'a\\n\\n\\nb' >c1; cat -n c1; cat -sE c1; cat - c1 </dev/null | wc -c", " 1 a 2 3 4 ba$ $ b5"),
+    ("seq 20 | tail -n +19; seq 9 | head -n -7; seq 9 | tail -c 4; head -c 3 /etc/hostname | wc -c", "19 20 1 2 8 9 3"),
+    ("(seq 2 >f1; sleep 0.3; echo 3 >>f1) & sleep 0.1; timeout 2 tail -n 1 -f f1; echo $?", "2 3 143"),
+    ("cat nofile 2>&1; echo $?; ls -z 2>&1 | head -1; mkdir /etc 2>&1", "cat: nofile: No such file or directory 1 ls: unknown option '-z' mkdir: /etc: File exists"),
+    ("mkdir -p -m 700 m/n; ls -ld m/n | cut -c1-10; touch -d '2001-02-03 04:05' m/f; ls -l m/f | awk '{print $6, $7, $8}'", "drwx------ Feb 3 2001"),
+    ("ls -l /dev/null | cut -c1-10; ls -1t m; ls -C /etc/host* | wc -l; ls -R m | tr '\\n' ,", "crw-rw-rw- n f 1 m:,f,n,,m/n:,"),
+    ("echo t | tee t1 | tee -a t1; cat t1; printf 'a\\nA\\nb\\n' | uniq -ic; tree m | tail -1", "t t t 2 a 1 b 1 directories, 1 files"),
     ("type -t complete compgen; compgen -c vlang | sort -u", "builtin builtin vlang_hello vlang_tool vlangc"),
 ]
 BASH_COMMANDS = [(PROMPT, "stty -echo; bind 'set enable-bracketed-paste off'; set +o history\n"), (PROMPT, "")] + [

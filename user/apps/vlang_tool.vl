@@ -2,7 +2,7 @@
  * vlang_tool.vl - First-party vLang system utility running natively on vOS RV64
  * Exercises modern vLang syntax: free top-level, no block semicolons, else-if,
  * continue, compound assignment (+=), type inference, bool/i64/void, f-strings,
- * and `import os;` (argc/argv, getenv, getcwd, file & directory I/O).
+ * and `import os;` (args, env, cwd, file & directory I/O).
  */
 
 import os;
@@ -38,26 +38,32 @@ func log_banner(msg: string) -> void {
 func main() -> int {
     log_banner("[VLANG] hello from vLang (.vl) on vOS RV64!");
 
-    let pid = os.getpid();
-    let cwd = os.getcwd();
-    let argc = os.argc();
-    let env_val = os.getenv("TEST_VAR");
+    let pid = os.pid();
+    let cwd, lost = os.cwd();
+    let argc = os.args().len();
+    let env_val = os.env("TEST_VAR");
     let even_sum = sum_even_up_to(10); // 2+4+6+8+10 = 30
     let ok: bool = true;
 
     println(f"[VLANG] pid={pid} cwd={cwd} argc={argc} env={env_val} even_sum={even_sum} cls={classify(5)}");
 
     if (argc >= 2) {
-        let arg1 = os.argv(1);
+        let arg1 = os.args()[1];
         println(f"[VLANG] arg1={arg1}");
     }
 
     // Exercise os.* file I/O on /tmp
     let tmp_path = "/tmp/vlang_check.txt";
-    os.write_file(tmp_path, "vLang-on-vOS!");
-    let body = os.read_file(tmp_path);
-    let fsz = os.file_size(tmp_path);
-    os.remove(tmp_path);
+    let err = os.write_file(tmp_path, "vLang-on-vOS!");
+    let body = "";
+    let fsz: i64 = 0;
+    if (err == nil) { body, err = os.read_file(tmp_path); }
+    if (err == nil) {
+        let info, missing = os.stat(tmp_path);
+        if (missing == nil) { fsz = info.size; }
+        err = os.remove(tmp_path);
+    }
+    if (err != nil) { eprintln(err); }
 
     println(f"[VLANG] file='{body}' size={fsz}");
 

@@ -1,19 +1,20 @@
 /*
- * calc.vl - Command-line integer arithmetic calculator (/bin/calc)
+ * calc.vl - Command-line integer arithmetic calculator
  * Usage: calc <lhs> <op: +|-|x|/|%> <rhs>
  */
 
 import os;
 
 func main() -> int {
-    if (os.argc() < 4) {
+    let args = os.args();
+    if (args.len() < 4) {
         eprintln("usage: calc <a> <+|-|x|/|%> <b>");
         return 1;
     }
 
-    let a, err_a = parse_int(os.argv(1));
-    let op = os.argv(2);
-    let b, err_b = parse_int(os.argv(3));
+    let a, err_a = parse_int(args[1]);
+    let op = args[2];
+    let b, err_b = parse_int(args[3]);
     if (err_a != nil || err_b != nil) {
         eprintln("calc: operands must be integers");
         return 1;

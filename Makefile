@@ -26,15 +26,14 @@ USER_VLANG_HELLO_ELF  := $(BUILD_DIR)/user_vlang_hello.elf
 USER_VLANG_TOOL_ELF := $(BUILD_DIR)/user_vlang_tool.elf
 USER_TOUCH_ELF      := $(BUILD_DIR)/user_touch.elf
 USER_CP_ELF         := $(BUILD_DIR)/user_cp.elf
-USER_HEAD_ELF       := $(BUILD_DIR)/user_head.elf
-USER_TAIL_ELF       := $(BUILD_DIR)/user_tail.elf
-USER_TREE_ELF       := $(BUILD_DIR)/user_tree.elf
 USER_NL_ELF         := $(BUILD_DIR)/user_nl.elf
 USER_SORT_ELF       := $(BUILD_DIR)/user_sort.elf
-USER_UNIQ_ELF       := $(BUILD_DIR)/user_uniq.elf
 USER_FIND_ELF       := $(BUILD_DIR)/user_find.elf
 USER_HEXDUMP_ELF    := $(BUILD_DIR)/user_hexdump.elf
 USER_CALC_ELF       := $(BUILD_DIR)/user_calc.elf
+# vLang commands that replace their BusyBox counterparts in /bin
+VLANG_COMMANDS      := cat head ls mkdir tail tee tree uniq wc
+VLANG_COMMAND_ELFS  := $(VLANG_COMMANDS:%=$(BUILD_DIR)/user_%.elf)
 USER_VLANGC_ELF     := $(BUILD_DIR)/user_vlangc.elf
 USER_LLC_ELF        := $(BUILD_DIR)/user_llc.elf
 USER_LLD_ELF        := $(BUILD_DIR)/user_lld.elf
@@ -123,12 +122,10 @@ USER_ELFS := \
 	$(USER_VLANG_TOOL_ELF) \
 	$(USER_TOUCH_ELF) \
 	$(USER_CP_ELF) \
-	$(USER_HEAD_ELF) \
-	$(USER_TAIL_ELF) \
-	$(USER_TREE_ELF) \
 	$(USER_NL_ELF) \
 	$(USER_SORT_ELF) \
-	$(USER_UNIQ_ELF) \
+	$(VLANG_COMMAND_ELFS) \
+	$(BUILD_DIR)/user_os_test.elf \
 	$(USER_FIND_ELF) \
 	$(USER_HEXDUMP_ELF) \
 	$(USER_CALC_ELF) \
@@ -243,7 +240,12 @@ $(USER_VLANG_TOOL_ELF): $(USER_DIR)/apps/vlang_tool.vl $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
 	$(VLANG_VOS) $< -o $@
 
-$(BUILD_DIR)/user_%.elf: $(USER_DIR)/apps/%.vl $(VLANGRT_LIB) $(VLANGC)
+# vLang's own test of its os module
+$(BUILD_DIR)/user_os_test.elf: $(VLANG_DIR)/test/test_os.vl $(VLANGRT_LIB) $(VLANGC)
+	@mkdir -p $(dir $@)
+	$(VLANG_VOS) $< -o $@
+
+$(BUILD_DIR)/user_%.elf: $(USER_DIR)/apps/%.vl $(USER_DIR)/apps/cli.vl $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
 	$(VLANG_VOS) $< -o $@
 
@@ -259,6 +261,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /bin/bash=$(USER_BASH_ELF) \
 		--symlink /bin/sh=bash \
 		--file /bin/vsh=$(USER_VSH_ELF) \
+		$(foreach c,$(VLANG_COMMANDS),--file /bin/$(c)=$(BUILD_DIR)/user_$(c).elf) \
 		--file /bin/busybox=$(USER_BUSYBOX_ELF) \
 		--links /bin/busybox=$(USER_BUSYBOX_ELF:.elf=.links) \
 		--file /bin/vlangc=$(USER_VLANGC_ELF) \
@@ -269,6 +272,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /usr/vos/bin/cpp_test=$(USER_CPP_TEST_ELF) \
 		--file /usr/vos/bin/smp_test=$(USER_SMP_TEST_ELF) \
 		--file /usr/vos/bin/net_test=$(USER_NET_TEST_ELF) \
+		--file /usr/vos/bin/os_test=$(BUILD_DIR)/user_os_test.elf \
 		--file /usr/vos/bin/posix_test=$(USER_POSIX_TEST_ELF) \
 		--file /usr/vos/bin/kernel_test=$(USER_KERNEL_TEST_ELF) \
 		--file /usr/vos/bin/fs_test=$(USER_FS_TEST_ELF) \
@@ -278,12 +282,8 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /usr/vos/bin/vlang_tool=$(USER_VLANG_TOOL_ELF) \
 		--file /usr/vos/bin/touch=$(USER_TOUCH_ELF) \
 		--file /usr/vos/bin/cp=$(USER_CP_ELF) \
-		--file /usr/vos/bin/head=$(USER_HEAD_ELF) \
-		--file /usr/vos/bin/tail=$(USER_TAIL_ELF) \
-		--file /usr/vos/bin/tree=$(USER_TREE_ELF) \
 		--file /usr/vos/bin/nl=$(USER_NL_ELF) \
 		--file /usr/vos/bin/sort=$(USER_SORT_ELF) \
-		--file /usr/vos/bin/uniq=$(USER_UNIQ_ELF) \
 		--file /usr/vos/bin/find=$(USER_FIND_ELF) \
 		--file /usr/vos/bin/hexdump=$(USER_HEXDUMP_ELF) \
 		--file /usr/vos/bin/calc=$(USER_CALC_ELF) \

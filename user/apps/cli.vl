@@ -1,0 +1,145 @@
+// Shared by the command-line tools: option parsing and error reporting
+
+import os;
+
+class Options {
+    let program: string;
+    let flags: string;                  // letters of the options given, in order
+    let values: map<string, string>;    // argument of each option that takes one
+    let args: vector<string>;           // operands
+
+    func has(flag: string) -> bool { return this.flags.contains(flag); }
+
+    // Of the given letters, the one that appears last on the command line, or ""
+    func last(letters: string) -> string {
+        for (let i = this.flags.len() - 1; i >= 0; i -= 1) {
+            let flag = this.flags.substr(i, 1);
+            if (letters.contains(flag)) { return flag; }
+        }
+        return "";
+    }
+
+    func number(flag: string, fallback: i64) -> i64 {
+        if (!this.has(flag)) { return fallback; }
+        let value, err = parse_int(this.values[flag]);
+        if (err != nil) { fail(this.program, f"invalid number '{this.values[flag]}'"); }
+        return value;
+    }
+}
+
+func fail(program: string, message: string) -> void {
+    eprintln(f"{program}: {message}");
+    os.exit(1);
+}
+
+// spec lists the accepted letters; ':' after a letter means that it takes an argument.
+// '#' accepts a number as in "head -5", stored as the value of 'n'.
+// Options and operands may be mixed; "--" ends the options.
+func parse(program: string, usage: string, spec: string) -> *Options {
+    return parse_long(program, usage, spec, []);
+}
+
+// Also accepts --name and --name=value for the given names, stored in values
+func parse_long(program: string, usage: string, spec: string, names: vector<string>) -> *Options {
+    let result = new Options();
+    result.program = program;
+    let args = os.args();
+    let only_operands = false;
+    for (let i = 1; i < args.len(); i += 1) {
+        let arg = args[i];
+        if (only_operands || arg.len() < 2 || arg[0] != '-') {
+            result.args.push(arg);
+            continue;
+        }
+        if (arg == "--") {
+            only_operands = true;
+            continue;
+        }
+        if (arg == "--help") {
+            println(f"usage: {program} {usage}");
+            os.exit(0);
+        }
+        let long_option = false;
+        for name in names {
+            if (arg == "--" + name) {
+                result.values[name] = "";
+                long_option = true;
+            } else if (arg.find("--" + name + "=") == 0) {
+                result.values[name] = arg.substr(name.len() + 3, arg.len() - name.len() - 3);
+                long_option = true;
+            }
+        }
+        if (long_option) { continue; }
+        if (spec.contains("#") && arg[1] >= '0' && arg[1] <= '9') {
+            result.flags += "n";
+            result.values["n"] = arg.substr(1, arg.len() - 1);
+            continue;
+        }
+        for (let k = 1; k < arg.len(); k += 1) {
+            let flag = arg.substr(k, 1);
+            let position = spec.find(flag);
+            if (position < 0 || flag == ":" || flag == "#") {
+                eprintln(f"{program}: unknown option '{arg}'");
+                eprintln(f"usage: {program} {usage}");
+                os.exit(1);
+            }
+            result.flags += flag;
+            if (position + 1 < spec.len() && spec[position + 1] == ':') {
+                let value = arg.substr(k + 1, arg.len() - k - 1);
+                if (value == "") {
+                    i += 1;
+                    if (i == args.len()) { fail(program, f"option '-{flag}' needs an argument"); }
+                    value = args[i];
+                }
+                result.values[flag] = value;
+                break;
+            }
+        }
+    }
+    return result;
+}
+
+// Opens an operand for reading; "-" is the standard input
+func open_input(path: string) -> (*os.File, error) {
+    if (path == "-") { return os.stdin(), nil; }
+    if (os.is_dir(path)) { return nil, error(f"{path}: Is a directory"); }
+    return os.open(path, "r");
+}
+
+func join(dir: string, name: string) -> string {
+    if (dir.len() > 0 && dir[dir.len() - 1] == '/') { return dir + name; }
+    return dir + "/" + name;
+}
+
+// The part after the last '/'
+func base_name(path: string) -> string {
+    let start = 0;
+    for (let i = 0; i + 1 < path.len(); i += 1) {
+        if (path[i] == '/') { start = i + 1; }
+    }
+    return path.substr(start, path.len() - start);
+}
+
+// The name shown in the "==> name <==" headers of head and tail
+func title(path: string) -> string {
+    if (path == "-") { return "standard input"; }
+    return path;
+}
+
+// Compares like strcmp: negative, zero, or positive
+extern "C" func strcmp(a: string, b: string) -> int;
+func compare(a: string, b: string) -> int { return strcmp(a, b); }
+
+// The number of characters in UTF-8 text
+func text_width(text: string) -> int {
+    let width = 0;
+    for c in text {
+        if ((c & 192) != 128) { width += 1; }
+    }
+    return width;
+}
+
+func pad(text: string, width: int) -> string {
+    for (let i = text_width(text); i < width; i += 1) { text += " "; }
+    return text;
+}
