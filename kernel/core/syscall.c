@@ -1504,6 +1504,61 @@ static long sys_reboot(uint32_t magic, uint32_t cmd)
     }
 }
 
+// membarrier(2) commands (Linux values). There is no rseq, so its commands are not offered.
+enum {
+    MEMBARRIER_CMD_QUERY = 0,
+    MEMBARRIER_CMD_GLOBAL = 1 << 0,
+    MEMBARRIER_CMD_GLOBAL_EXPEDITED = 1 << 1,
+    MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED = 1 << 2,
+    MEMBARRIER_CMD_PRIVATE_EXPEDITED = 1 << 3,
+    MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED = 1 << 4,
+    MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE = 1 << 5,
+    MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE = 1 << 6,
+    MEMBARRIER_CMD_GET_REGISTRATIONS = 1 << 9,
+};
+
+#define MEMBARRIER_SUPPORTED                                                                      \
+    (MEMBARRIER_CMD_GLOBAL | MEMBARRIER_CMD_GLOBAL_EXPEDITED | MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED | \
+     MEMBARRIER_CMD_PRIVATE_EXPEDITED | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED |                 \
+     MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE | \
+     MEMBARRIER_CMD_GET_REGISTRATIONS)
+
+// Every barrier interrupts all other harts, which covers what each command promises: the
+// private ones (threads of this process), the global ones (all processes), and SYNC_CORE (the
+// interrupted harts also execute fence.i).
+static long sys_membarrier(int cmd, unsigned flags)
+{
+    struct proc_group *g = proc_current()->group;
+    if (flags != 0) {
+        return -EINVAL;
+    }
+    switch (cmd) {
+    case MEMBARRIER_CMD_QUERY:
+        return MEMBARRIER_SUPPORTED;
+    case MEMBARRIER_CMD_GET_REGISTRATIONS:
+        return __atomic_load_n(&g->membarrier_registered, __ATOMIC_RELAXED);
+    case MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED:
+    case MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED:
+    case MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE:
+        __atomic_fetch_or(&g->membarrier_registered, (uint32_t)cmd, __ATOMIC_RELAXED);
+        return 0;
+    case MEMBARRIER_CMD_PRIVATE_EXPEDITED:
+    case MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE:
+        // The matching registration comes right after each command.
+        if (!(__atomic_load_n(&g->membarrier_registered, __ATOMIC_RELAXED) & ((uint32_t)cmd << 1))) {
+            return -EPERM;
+        }
+        smp_barrier_all();
+        return 0;
+    case MEMBARRIER_CMD_GLOBAL:
+    case MEMBARRIER_CMD_GLOBAL_EXPEDITED:
+        smp_barrier_all();
+        return 0;
+    default:
+        return -EINVAL;
+    }
+}
+
 static long sys_getrlimit(int resource, vaddr_t old_va)
 {
     uint64_t lim[2] = {~0UL, ~0UL};
@@ -2013,7 +2068,7 @@ void syscall_dispatch(struct trap_frame *f)
         ret = mm_madvise(proc_current()->group->mm, (vaddr_t)f->a0, (size_t)f->a1, (int)f->a2);
         break;
     case SYS_membarrier:
-        ret = 0;
+        ret = sys_membarrier((int)f->a0, (unsigned)f->a1);
         break;
     case SYS_prlimit64:
         ret = sys_getrlimit((int)f->a1, (vaddr_t)f->a3);

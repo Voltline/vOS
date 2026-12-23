@@ -677,6 +677,7 @@ static int proc_fork_impl(struct trap_frame *parent_tf, uint64_t flags, vaddr_t 
     spin_lock(&pg->lock);
     cg->pgid = pg->pgid;
     cg->sid = pg->sid;
+    cg->no_ctty = pg->no_ctty;
     memcpy(cg->sigactions, pg->sigactions, sizeof(cg->sigactions));
     for (int fd = 0; fd < PROC_MAX_FDS; fd++) {
         if (pg->fds[fd]) {
@@ -921,6 +922,7 @@ static int execve_depth(struct trap_frame *tf, const char *path, int argc, const
 
     // Nothing can fail from here on.
     g->execed = true;
+    g->membarrier_registered = 0;
     timers_release(g, false);
     g->euid = g->suid = ids.euid;
     g->egid = g->sgid = ids.egid;
@@ -1123,6 +1125,7 @@ int proc_setsid(void)
     }
     spin_lock(&proc_lock);
     cur->group->sid = cur->tgid;
+    cur->group->no_ctty = false;
     cur->group->pgid = cur->tgid;
     int sid = cur->group->sid;
     spin_unlock(&proc_lock);

@@ -203,7 +203,9 @@ static void show_pid_stat(struct text *t, struct process *p)
     put_field(t, "", (uint64_t)g->sid, " ");
     uint64_t rdev = 0;
     int fg_pgid = 0;
-    tty_of_session(g->sid, &rdev, &fg_pgid);
+    if (!g->no_ctty) {
+        tty_of_session(g->sid, &rdev, &fg_pgid);
+    }
     put_field(t, "", rdev, " ");
     put_field(t, "", (uint64_t)fg_pgid, " 0 0 0 0 0 ");
     put_field(t, "", to_ticks(g->utime), " ");

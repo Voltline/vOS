@@ -225,8 +225,10 @@ void handle_trap(struct trap_frame *f)
             }
             break;
         case SCAUSE_IRQ_S_SOFT:
-            // Sent to make this hart re-check for runnable processes or pending signals.
+            // Sent to make this hart re-check for runnable processes or pending signals, or to
+            // request a memory barrier.
             __asm__ __volatile__("csrc sip, %0" ::"r"(SIE_SSIE));
+            smp_barrier_ack();
             break;
         case SCAUSE_IRQ_S_EXT:
             plic_handle_irq();

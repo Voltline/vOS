@@ -18,6 +18,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -435,10 +436,64 @@ static int t_protect(void)
     return 0;
 }
 
+// membarrier(2): commands and their registration rules, and two threads issuing barriers at the
+// same time while a third one runs, which must not deadlock.
+static long membarrier(int cmd, unsigned flags) { return syscall(SYS_membarrier, cmd, flags, 0); }
+
+static volatile int barrier_stop;
+
+static void *barrier_spin(void *arg)
+{
+    (void)arg;
+    while (!barrier_stop) {}
+    return NULL;
+}
+
+static void *barrier_loop(void *arg)
+{
+    long failures = 0;
+    for (int i = 0; i < 2000; i++) failures += membarrier(arg ? 1 << 3 : 1 << 0, 0) != 0;
+    return (void *)failures;
+}
+
+static int t_membarrier(void)
+{
+    long mask = membarrier(0, 0);
+    CHECK(mask > 0 && (mask & 0x7f) == 0x7f && !(mask & (1 << 7)));
+    CHECK(membarrier(1 << 0, 0) == 0 && membarrier(1 << 1, 0) == 0);
+    errno = 0;
+    CHECK(membarrier(1 << 3, 0) == -1 && errno == EPERM);
+    CHECK(membarrier(1 << 9, 0) == 0);
+    CHECK(membarrier(1 << 4, 0) == 0 && membarrier(1 << 3, 0) == 0);
+    CHECK(membarrier(1 << 9, 0) == 1 << 4);
+    errno = 0;
+    CHECK(membarrier(1 << 5, 0) == -1 && errno == EPERM);
+    CHECK(membarrier(1 << 6, 0) == 0 && membarrier(1 << 5, 0) == 0);
+    errno = 0;
+    CHECK(membarrier(1 << 0, 1) == -1 && errno == EINVAL);
+    errno = 0;
+    CHECK(membarrier(1 << 7, 0) == -1 && errno == EINVAL); // No rseq
+    errno = 0;
+    CHECK(membarrier(3, 0) == -1 && errno == EINVAL);
+
+    pthread_t spin, a, b;
+    void *fa, *fb;
+    barrier_stop = 0;
+    CHECK(pthread_create(&spin, NULL, barrier_spin, NULL) == 0);
+    CHECK(pthread_create(&a, NULL, barrier_loop, NULL) == 0);
+    CHECK(pthread_create(&b, NULL, barrier_loop, (void *)1) == 0);
+    CHECK(pthread_join(a, &fa) == 0 && pthread_join(b, &fb) == 0);
+    barrier_stop = 1;
+    CHECK(pthread_join(spin, NULL) == 0);
+    CHECK(fa == NULL && fb == NULL);
+    return 0;
+}
+
 static const struct { const char *name; int (*fn)(void); } tests[] = {
     {"mask", t_mask}, {"fpu", t_fpu}, {"fault", t_fault}, {"status", t_status},
     {"interrupt", t_interrupt}, {"pipe", t_pipe}, {"jobs", t_jobs}, {"threads", t_threads},
     {"spawn", t_spawn}, {"tcp", t_tcp}, {"time", t_time}, {"protect", t_protect},
+    {"membarrier", t_membarrier},
 };
 
 int main(int argc, char **argv)

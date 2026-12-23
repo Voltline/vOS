@@ -315,8 +315,19 @@ static int session_child(void)
     FAILS(setpgid(0, 0), EPERM);
     FAILS(tcsetpgrp(0, 1), EPERM);
 
-    // Give the terminal up, then get it back by opening it.
+    // A process other than the leader gives up the terminal only for itself and its children.
     catch(SIGHUP);
+    pid_t child = fork();
+    if (child == 0) {
+        if (ioctl(0, TIOCNOTTY) != 0 || open("/dev/tty", O_RDWR) != -1 || errno != ENXIO) _exit(1);
+        if (tcgetpgrp(0) != -1 || errno != ENOTTY || ioctl(0, TIOCNOTTY) != -1) _exit(2);
+        pid_t grandchild = fork();
+        if (grandchild == 0) _exit(open("/dev/tty", O_RDWR) == -1 && errno == ENXIO ? 0 : 3);
+        _exit(exit_code(grandchild));
+    }
+    CHECK(exit_code(child) == 0 && got[SIGHUP] == 0 && tcgetpgrp(0) == getpid());
+
+    // The leader gives the terminal up for the whole session, then gets it back by opening it.
     CHECK(ioctl(0, TIOCNOTTY) == 0 && got[SIGHUP] == 1);
     FAILS(open("/dev/tty", O_RDWR), ENXIO);
     FAILS(tcgetpgrp(0), ENOTTY);

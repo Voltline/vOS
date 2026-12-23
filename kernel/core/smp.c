@@ -101,6 +101,34 @@ void smp_sync_instructions(void)
     }
 }
 
+static volatile uint64_t barrier_gen;
+
+// Carry out every barrier requested so far. The software interrupt flag is cleared before this
+// runs, so a request made after the generation is read here interrupts the hart again.
+void smp_barrier_ack(void)
+{
+    uint64_t gen = __atomic_load_n(&barrier_gen, __ATOMIC_ACQUIRE);
+    __asm__ __volatile__("fence rw, rw\n\tfence.i" ::: "memory");
+    __atomic_store_n(&smp_cpu()->barrier_seen, gen, __ATOMIC_RELEASE);
+}
+
+// Used by membarrier(). Interrupting each hart orders whatever its current thread did before
+// against what the caller does afterwards; a hart that switches threads meanwhile passes through
+// the scheduler's locks, which order memory as well.
+void smp_barrier_all(void)
+{
+    __asm__ __volatile__("fence rw, rw" ::: "memory");
+    uint64_t gen = __atomic_add_fetch(&barrier_gen, 1, __ATOMIC_ACQ_REL);
+    uint64_t mask = other_harts();
+    smp_send_ipi(mask);
+    for (uint64_t h = 0; h < SMP_MAX_HARTS; h++) {
+        while ((mask >> h & 1) && cpus[h].online && __atomic_load_n(&cpus[h].barrier_seen, __ATOMIC_ACQUIRE) < gen) {
+            smp_barrier_ack(); // Two harts doing this at once must not wait for each other
+        }
+    }
+    __asm__ __volatile__("fence rw, rw\n\tfence.i" ::: "memory");
+}
+
 void push_off(void)
 {
     uint64_t sstatus = READ_CSR(sstatus);

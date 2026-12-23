@@ -348,6 +348,12 @@ static struct tty *find_session_locked(int sid)
     return console.session == sid ? &console : pty_find_session(sid);
 }
 
+// Whether `t` is the controlling terminal of processes in `g`
+static bool is_ctty(const struct tty *t, const struct proc_group *g)
+{
+    return t->session != 0 && t->session == g->sid && !g->no_ctty;
+}
+
 bool tty_of_session(int sid, uint64_t *rdev, int *fg_pgid)
 {
     spin_lock(&list_lock);
@@ -425,7 +431,7 @@ void tty_hangup(struct tty *t)
 static int check_foreground(const struct tty *t, int sig)
 {
     struct proc_group *g = proc_current()->group;
-    if (g->sid != t->session || g->pgid == t->fg_pgid) {
+    if (!is_ctty(t, g) || g->pgid == t->fg_pgid) {
         return 0;
     }
     if (signal_blocked_or_ignored(sig)) {
@@ -473,7 +479,7 @@ static int ctty_open(struct vnode **vn, int flags)
 {
     struct process *p = proc_current();
     spin_lock(&list_lock);
-    struct tty *t = p && p->group ? find_session_locked(p->group->sid) : NULL;
+    struct tty *t = p && p->group && !p->group->no_ctty ? find_session_locked(p->group->sid) : NULL;
     struct vnode *node = t ? vnode_get(&t->node) : NULL;
     spin_unlock(&list_lock);
     if (!node) {
@@ -694,7 +700,7 @@ static void set_termios(struct tty *t, const struct linux_termios *nt, bool flus
 static int set_foreground(struct tty *t, bool master, int pgid)
 {
     struct proc_group *g = proc_current()->group;
-    if (master || g->sid != t->session) {
+    if (master || !is_ctty(t, g)) {
         return -ENOTTY;
     }
     if (pgid <= 0) {
@@ -786,7 +792,7 @@ int tty_do_ioctl(struct tty *t, bool master, unsigned long req, vaddr_t arg_va)
         spin_unlock(&t->lock);
         return 0;
     case TIOCGPGRP:
-        if (!master && p->group->sid != t->session) {
+        if (!master && !is_ctty(t, p->group)) {
             return -ENOTTY;
         }
         value = t->fg_pgid;
@@ -797,7 +803,7 @@ int tty_do_ioctl(struct tty *t, bool master, unsigned long req, vaddr_t arg_va)
         }
         return set_foreground(t, master, value);
     case TIOCGSID:
-        if (t->session == 0 || (!master && p->group->sid != t->session)) {
+        if (t->session == 0 || (!master && !is_ctty(t, p->group))) {
             return -ENOTTY;
         }
         value = t->session;
@@ -805,13 +811,14 @@ int tty_do_ioctl(struct tty *t, bool master, unsigned long req, vaddr_t arg_va)
     case TIOCSCTTY:
         return master ? -EIO : acquire_ctty(t, arg_va == 1 && p->group->euid == 0);
     case TIOCNOTTY:
-        if (master || p->group->sid != t->session) {
+        if (master || !is_ctty(t, p->group)) {
             return -ENOTTY;
         }
-        if (p->group->sid != p->tgid) {
-            return -EPERM; // The terminal belongs to the session, not to single processes
+        if (p->group->sid == p->tgid) {
+            tty_session_exit(p->group->sid); // The leader takes the terminal from the whole session
+        } else {
+            p->group->no_ctty = true; // Only this process lets go of it
         }
-        tty_session_exit(p->group->sid);
         return 0;
     case TIOCGWINSZ:
         return copy_to_user(p->root_pt, arg_va, &t->winsize, sizeof(t->winsize)) ? 0 : -EFAULT;

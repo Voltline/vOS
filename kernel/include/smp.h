@@ -24,6 +24,7 @@ struct cpu {
     bool in_irq; // Handling a device interrupt; must not sleep
     volatile bool online;
     volatile bool idle_waiting; // Parked in wfi; needs an IPI to notice new work
+    volatile uint64_t barrier_seen; // Last memory barrier request this hart has carried out
 };
 
 struct spinlock {
@@ -51,6 +52,9 @@ void smp_idle(void);
 void smp_kick_others(void);
 void smp_tlb_shootdown(void);
 void smp_sync_instructions(void); // After writing code that any hart may execute
+// Make every other hart execute a full memory fence and fence.i, and wait until all have.
+void smp_barrier_all(void);
+void smp_barrier_ack(void); // From the software interrupt handler
 
 void push_off(void);
 void pop_off(void);

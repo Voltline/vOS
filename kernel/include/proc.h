@@ -198,6 +198,8 @@ struct proc_group {
     int sid;
     uint32_t umask;
     bool execed;     // Has called execve(), so its parent can no longer move it
+    bool no_ctty;    // Gave up its controlling terminal with TIOCNOTTY; inherited by fork()
+    uint32_t membarrier_registered; // MEMBARRIER_CMD_REGISTER_* commands; cleared by execve()
     int refcount;    // Process table slots referencing this group
     int live;        // Threads that have not exited yet
     bool dead;       // All threads exited; waitable by the parent
