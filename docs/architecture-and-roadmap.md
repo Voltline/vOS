@@ -361,7 +361,12 @@ An audit after Phase 17 compared vOS with a general-purpose kernel. The items be
 The target is the mandatory part of **POSIX.1-2024** plus threads, `mmap`, and job control, measured with musl `libc-test` and the Open POSIX Test Suite. The user-facing goals, a complete Bash environment and **fish**, are reached.
 
 1. **Phase 18** above.
-2. **Faster native compiling:** a terminfo database, precompiled headers or modules for libc++, and threads in clang once vOS has more harts.
+2. **Faster native compiling.** Measured on 2026-12-23 under QEMU on an Apple Silicon host, for a program that includes `<iostream>`, `<vector>`, and `<string>` (80,431 lines after preprocessing): `clang++ --version` 1.5 s (1.2 s of it in the kernel), preprocessing 8.3 s, a full compile 20.6 s at `-O0` and 20.8 s at `-O2`, and linking 1.0 s. Parsing the headers costs nearly all of it. A precompiled header of the three headers takes 31 s and 16 MiB to build once, and brings the compile down to about 5 s. Most of the rest is TCG emulation, which only real RISC-V hardware removes. What vOS can do:
+   - Rebuild clang at `-O2` with ThinLTO instead of `MinSizeRel`, and link a faster allocator (mimalloc) instead of musl's, accepting a larger binary.
+   - Ship precompiled headers or a libc++ module for the standard library, and document `-include-pch`.
+   - Share clean executable pages in the page cache between runs (Phase 18, Step 5), so starting the 49 MiB clang no longer faults it all in from disk again.
+   - `make -j` over more harts (Phase 18, Step 1), and threads in clang.
+   - A terminfo database.
 3. **fish 4:** it is written in Rust and needs a Rust target for vOS first.
 4. **Later:** an SSH server (it needs Step 3's TCP), `sudo` or OpenDoas, and DNS configuration from DHCP.
 
