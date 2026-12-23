@@ -64,6 +64,63 @@ static void free_disk_block(uint32_t b)
     }
 }
 
+static void free_disk_inode_blocks(uint32_t ino)
+{
+    struct vfs_disk_inode *di = &inode_table[ino];
+    for (uint32_t i = 0; i < VFS_DISK_DIRECT_BLOCKS; i++) {
+        if (di->direct[i]) {
+            free_disk_block(di->direct[i]);
+            di->direct[i] = 0;
+        }
+    }
+    if (di->indirect) {
+        uint32_t *ind_buf = (uint32_t *)kmalloc(VFS_DISK_BLOCK_SIZE);
+        if (virtio_blk_read_block(di->indirect, ind_buf) == 0) {
+            uint32_t ptrs = VFS_DISK_BLOCK_SIZE / sizeof(uint32_t);
+            for (uint32_t i = 0; i < ptrs; i++) {
+                if (ind_buf[i]) {
+                    free_disk_block(ind_buf[i]);
+                }
+            }
+        }
+        kfree(ind_buf);
+        free_disk_block(di->indirect);
+        di->indirect = 0;
+    }
+}
+
+static void free_disk_inode(uint32_t ino)
+{
+    if (ino < 2 || ino >= sb.inode_count) {
+        return;
+    }
+    free_disk_inode_blocks(ino);
+    memset(&inode_table[ino], 0, sizeof(struct vfs_disk_inode));
+    flush_inode(ino);
+
+    struct vnode *vn = vnode_cache[ino];
+    if (vn) {
+        vnode_cache[ino] = NULL;
+        vn->refcount--;
+        if (vn->refcount <= 0) {
+            kfree(vn);
+        }
+    }
+}
+
+static void disk_vnode_release(struct vnode *vn)
+{
+    if (!vn) {
+        return;
+    }
+    uint32_t ino = (uint32_t)(uintptr_t)vn->priv;
+    if (ino < sb.inode_count && vnode_cache[ino] == vn) {
+        // Still cached; do not free while live on disk.
+        return;
+    }
+    kfree(vn);
+}
+
 static uint32_t alloc_disk_inode(uint16_t type, uint16_t mode)
 {
     for (uint32_t ino = 2; ino < sb.inode_count; ino++) {
@@ -251,36 +308,129 @@ static ssize_t disk_file_write(struct vnode *vn, size_t offset, const void *buf,
 
 static int disk_file_truncate(struct vnode *vn, size_t new_size)
 {
-    if (new_size != 0) {
+    uint32_t ptrs_per_blk = VFS_DISK_BLOCK_SIZE / sizeof(uint32_t);
+    size_t max_size = (size_t)(VFS_DISK_DIRECT_BLOCKS + ptrs_per_blk) * VFS_DISK_BLOCK_SIZE;
+    if (new_size > max_size) {
         return -EINVAL;
     }
+
     uint32_t ino = (uint32_t)(uintptr_t)vn->priv;
     struct vfs_disk_inode *di = &inode_table[ino];
-
-    for (uint32_t i = 0; i < VFS_DISK_DIRECT_BLOCKS; i++) {
-        if (di->direct[i]) {
-            free_disk_block(di->direct[i]);
-            di->direct[i] = 0;
-        }
+    if (new_size == di->size) {
+        return 0;
     }
-    if (di->indirect) {
-        uint32_t *ind_buf = (uint32_t *)kmalloc(VFS_DISK_BLOCK_SIZE);
-        if (virtio_blk_read_block(di->indirect, ind_buf) == 0) {
-            uint32_t ptrs = VFS_DISK_BLOCK_SIZE / sizeof(uint32_t);
-            for (uint32_t i = 0; i < ptrs; i++) {
-                if (ind_buf[i]) {
-                    free_disk_block(ind_buf[i]);
+
+    if (new_size == 0) {
+        free_disk_inode_blocks(ino);
+        di->size = 0;
+        vn->size = 0;
+        flush_inode(ino);
+        return 0;
+    }
+
+    if (new_size < di->size) {
+        uint32_t keep_blocks = (uint32_t)((new_size + VFS_DISK_BLOCK_SIZE - 1) / VFS_DISK_BLOCK_SIZE);
+        size_t tail_off = new_size % VFS_DISK_BLOCK_SIZE;
+        if (tail_off != 0) {
+            uint32_t last_lbn = keep_blocks - 1;
+            uint32_t pbn = inode_get_block(ino, last_lbn, false);
+            if (pbn != 0) {
+                uint8_t *blk_buf = (uint8_t *)kmalloc(VFS_DISK_BLOCK_SIZE);
+                if (virtio_blk_read_block(pbn, blk_buf) == 0) {
+                    memset(blk_buf + tail_off, 0, VFS_DISK_BLOCK_SIZE - tail_off);
+                    virtio_blk_write_block(pbn, blk_buf);
                 }
+                kfree(blk_buf);
             }
         }
-        kfree(ind_buf);
-        free_disk_block(di->indirect);
-        di->indirect = 0;
+
+        for (uint32_t i = keep_blocks; i < VFS_DISK_DIRECT_BLOCKS; i++) {
+            if (di->direct[i]) {
+                free_disk_block(di->direct[i]);
+                di->direct[i] = 0;
+            }
+        }
+
+        if (di->indirect) {
+            uint32_t *ind_buf = (uint32_t *)kmalloc(VFS_DISK_BLOCK_SIZE);
+            if (virtio_blk_read_block(di->indirect, ind_buf) == 0) {
+                uint32_t start_ind = (keep_blocks > VFS_DISK_DIRECT_BLOCKS)
+                                         ? (keep_blocks - VFS_DISK_DIRECT_BLOCKS)
+                                         : 0;
+                bool modified = false;
+                for (uint32_t i = start_ind; i < ptrs_per_blk; i++) {
+                    if (ind_buf[i]) {
+                        free_disk_block(ind_buf[i]);
+                        ind_buf[i] = 0;
+                        modified = true;
+                    }
+                }
+                if (start_ind == 0) {
+                    free_disk_block(di->indirect);
+                    di->indirect = 0;
+                } else if (modified) {
+                    virtio_blk_write_block(di->indirect, ind_buf);
+                }
+            }
+            kfree(ind_buf);
+        }
     }
 
-    di->size = 0;
-    vn->size = 0;
+    di->size = (uint32_t)new_size;
+    vn->size = new_size;
     flush_inode(ino);
+    return 0;
+}
+
+static bool disk_dir_is_empty(struct vnode *dir)
+{
+    uint32_t dir_ino = (uint32_t)(uintptr_t)dir->priv;
+    struct vfs_disk_inode *di = &inode_table[dir_ino];
+    size_t count = di->size / sizeof(struct vfs_disk_dirent);
+
+    struct vfs_disk_dirent de;
+    for (size_t i = 0; i < count; i++) {
+        if (disk_file_read(dir, i * sizeof(de), &de, sizeof(de)) != (ssize_t)sizeof(de)) {
+            break;
+        }
+        if (de.ino != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static int disk_dir_add_entry(struct vnode *dir, uint32_t child_ino, const char *name)
+{
+    struct vfs_disk_dirent de;
+    memset(&de, 0, sizeof(de));
+    de.ino = child_ino;
+    size_t nlen = disk_strlen(name);
+    if (nlen >= VFS_DISK_NAME_MAX) {
+        nlen = VFS_DISK_NAME_MAX - 1;
+    }
+    memcpy(de.name, name, nlen);
+    de.name[nlen] = '\0';
+
+    uint32_t dir_ino = (uint32_t)(uintptr_t)dir->priv;
+    size_t count = inode_table[dir_ino].size / sizeof(struct vfs_disk_dirent);
+    struct vfs_disk_dirent existing;
+    size_t target_off = inode_table[dir_ino].size;
+
+    for (size_t i = 0; i < count; i++) {
+        if (disk_file_read(dir, i * sizeof(existing), &existing, sizeof(existing)) !=
+            (ssize_t)sizeof(existing)) {
+            break;
+        }
+        if (existing.ino == 0) {
+            target_off = i * sizeof(existing);
+            break;
+        }
+    }
+
+    if (disk_file_write(dir, target_off, &de, sizeof(de)) != (ssize_t)sizeof(de)) {
+        return -ENOSPC;
+    }
     return 0;
 }
 
@@ -314,22 +464,165 @@ static struct vnode *disk_dir_create(struct vnode *dir, const char *name, enum v
         return NULL;
     }
 
-    struct vfs_disk_dirent de;
-    memset(&de, 0, sizeof(de));
-    de.ino = child_ino;
-    size_t nlen = disk_strlen(name);
-    if (nlen >= VFS_DISK_NAME_MAX) {
-        nlen = VFS_DISK_NAME_MAX - 1;
-    }
-    memcpy(de.name, name, nlen);
-    de.name[nlen] = '\0';
-
-    uint32_t dir_ino = (uint32_t)(uintptr_t)dir->priv;
-    size_t append_off = inode_table[dir_ino].size;
-    if (disk_file_write(dir, append_off, &de, sizeof(de)) != (ssize_t)sizeof(de)) {
+    if (disk_dir_add_entry(dir, child_ino, name) != 0) {
+        free_disk_inode(child_ino);
         return NULL;
     }
     return get_disk_vnode(child_ino);
+}
+
+static int disk_dir_unlink(struct vnode *dir, const char *name, bool is_dir)
+{
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+        return -EINVAL;
+    }
+    uint32_t dir_ino = (uint32_t)(uintptr_t)dir->priv;
+    struct vfs_disk_inode *di = &inode_table[dir_ino];
+    size_t count = di->size / sizeof(struct vfs_disk_dirent);
+
+    struct vfs_disk_dirent de;
+    for (size_t i = 0; i < count; i++) {
+        if (disk_file_read(dir, i * sizeof(de), &de, sizeof(de)) != (ssize_t)sizeof(de)) {
+            break;
+        }
+        if (de.ino == 0 || strcmp(de.name, name) != 0) {
+            continue;
+        }
+
+        uint32_t target_ino = de.ino;
+        if (target_ino == VFS_DISK_ROOT_INO || target_ino >= sb.inode_count) {
+            return -EBUSY;
+        }
+
+        uint16_t ttype = inode_table[target_ino].type;
+        if (is_dir) {
+            if (ttype != VFS_DISK_TYPE_DIR) {
+                return -ENOTDIR;
+            }
+            struct vnode *target_vn = get_disk_vnode(target_ino);
+            if (!target_vn || !disk_dir_is_empty(target_vn)) {
+                return -ENOTEMPTY;
+            }
+        } else {
+            if (ttype == VFS_DISK_TYPE_DIR) {
+                return -EISDIR;
+            }
+        }
+
+        struct vfs_disk_dirent empty;
+        memset(&empty, 0, sizeof(empty));
+        if (disk_file_write(dir, i * sizeof(empty), &empty, sizeof(empty)) != (ssize_t)sizeof(empty)) {
+            return -EIO;
+        }
+
+        free_disk_inode(target_ino);
+        return 0;
+    }
+    return -ENOENT;
+}
+
+static int disk_dir_rename(struct vnode *old_dir, const char *old_name,
+                           struct vnode *new_dir, const char *new_name)
+{
+    if (new_dir->ops != &vfs_disk_dir_ops) {
+        return -EXDEV;
+    }
+    if (strcmp(old_name, ".") == 0 || strcmp(old_name, "..") == 0 ||
+        strcmp(new_name, ".") == 0 || strcmp(new_name, "..") == 0) {
+        return -EINVAL;
+    }
+    if (old_dir == new_dir && strcmp(old_name, new_name) == 0) {
+        return 0;
+    }
+
+    uint32_t old_dir_ino = (uint32_t)(uintptr_t)old_dir->priv;
+    size_t old_count = inode_table[old_dir_ino].size / sizeof(struct vfs_disk_dirent);
+    struct vfs_disk_dirent de;
+    size_t old_slot = 0;
+    uint32_t src_ino = 0;
+
+    for (size_t i = 0; i < old_count; i++) {
+        if (disk_file_read(old_dir, i * sizeof(de), &de, sizeof(de)) != (ssize_t)sizeof(de)) {
+            break;
+        }
+        if (de.ino != 0 && strcmp(de.name, old_name) == 0) {
+            old_slot = i;
+            src_ino = de.ino;
+            break;
+        }
+    }
+    if (src_ino == 0) {
+        return -ENOENT;
+    }
+    if (src_ino == VFS_DISK_ROOT_INO) {
+        return -EBUSY;
+    }
+
+    uint32_t new_dir_ino = (uint32_t)(uintptr_t)new_dir->priv;
+    size_t new_count = inode_table[new_dir_ino].size / sizeof(struct vfs_disk_dirent);
+    bool dst_found = false;
+    size_t dst_slot = 0;
+    uint32_t dst_ino = 0;
+
+    for (size_t i = 0; i < new_count; i++) {
+        if (disk_file_read(new_dir, i * sizeof(de), &de, sizeof(de)) != (ssize_t)sizeof(de)) {
+            break;
+        }
+        if (de.ino != 0 && strcmp(de.name, new_name) == 0) {
+            dst_found = true;
+            dst_slot = i;
+            dst_ino = de.ino;
+            break;
+        }
+    }
+
+    if (dst_found) {
+        if (dst_ino == src_ino) {
+            return 0;
+        }
+        uint16_t src_type = inode_table[src_ino].type;
+        uint16_t dst_type = inode_table[dst_ino].type;
+        if (src_type == VFS_DISK_TYPE_DIR && dst_type != VFS_DISK_TYPE_DIR) {
+            return -ENOTDIR;
+        }
+        if (src_type != VFS_DISK_TYPE_DIR && dst_type == VFS_DISK_TYPE_DIR) {
+            return -EISDIR;
+        }
+        if (dst_type == VFS_DISK_TYPE_DIR) {
+            struct vnode *dst_vn = get_disk_vnode(dst_ino);
+            if (!dst_vn || !disk_dir_is_empty(dst_vn)) {
+                return -ENOTEMPTY;
+            }
+        }
+
+        struct vfs_disk_dirent repl;
+        memset(&repl, 0, sizeof(repl));
+        repl.ino = src_ino;
+        size_t nlen = disk_strlen(new_name);
+        if (nlen >= VFS_DISK_NAME_MAX) {
+            nlen = VFS_DISK_NAME_MAX - 1;
+        }
+        memcpy(repl.name, new_name, nlen);
+        repl.name[nlen] = '\0';
+        if (disk_file_write(new_dir, dst_slot * sizeof(repl), &repl, sizeof(repl)) !=
+            (ssize_t)sizeof(repl)) {
+            return -EIO;
+        }
+        free_disk_inode(dst_ino);
+    } else {
+        int add_err = disk_dir_add_entry(new_dir, src_ino, new_name);
+        if (add_err != 0) {
+            return add_err;
+        }
+    }
+
+    struct vfs_disk_dirent empty;
+    memset(&empty, 0, sizeof(empty));
+    if (disk_file_write(old_dir, old_slot * sizeof(empty), &empty, sizeof(empty)) !=
+        (ssize_t)sizeof(empty)) {
+        return -EIO;
+    }
+    return 0;
 }
 
 static ssize_t disk_dir_getdents64(struct vnode *dir, size_t *offset, void *buf, size_t len)
@@ -372,12 +665,16 @@ static const struct vnode_ops vfs_disk_file_ops = {
     .read = disk_file_read,
     .write = disk_file_write,
     .truncate = disk_file_truncate,
+    .release = disk_vnode_release,
 };
 
 static const struct vnode_ops vfs_disk_dir_ops = {
     .lookup = disk_dir_lookup,
     .create = disk_dir_create,
+    .unlink = disk_dir_unlink,
+    .rename = disk_dir_rename,
     .getdents64 = disk_dir_getdents64,
+    .release = disk_vnode_release,
 };
 
 struct vnode *vfs_disk_mount(void)

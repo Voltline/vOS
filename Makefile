@@ -16,6 +16,8 @@ USER_HELLO_ELF     := $(BUILD_DIR)/user_hello.elf
 USER_MUSL_TEST_ELF := $(BUILD_DIR)/user_musl_test.elf
 USER_L25_HELLO_ELF := $(BUILD_DIR)/user_l25_hello.elf
 USER_SH_ELF        := $(BUILD_DIR)/user_sh.elf
+USER_WC_ELF        := $(BUILD_DIR)/user_wc.elf
+USER_GREP_ELF      := $(BUILD_DIR)/user_grep.elf
 
 MUSL_LIBC    := $(SYSROOT)/usr/lib/libc.a
 BUILTINS_LIB := $(SYSROOT)/usr/lib/libclang_rt.builtins.a
@@ -62,7 +64,9 @@ USER_ELFS := \
 	$(USER_HELLO_ELF) \
 	$(USER_MUSL_TEST_ELF) \
 	$(USER_L25_HELLO_ELF) \
-	$(USER_SH_ELF)
+	$(USER_SH_ELF) \
+	$(USER_WC_ELF) \
+	$(USER_GREP_ELF)
 
 QEMU_FLAGS := -machine virt -bios default -nographic --no-reboot \
               -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
@@ -116,6 +120,14 @@ $(USER_SH_ELF): $(USER_DIR)/apps/sh.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=c11 -O2 -Wall -Wextra -Werror $< -o $@
 
+$(USER_WC_ELF): $(USER_DIR)/apps/wc.c $(MUSL_LIBC) $(BUILTINS_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) -std=c11 -O2 -Wall -Wextra -Werror $< -o $@
+
+$(USER_GREP_ELF): $(USER_DIR)/apps/grep.c $(MUSL_LIBC) $(BUILTINS_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) -std=c11 -O2 -Wall -Wextra -Werror $< -o $@
+
 $(USER_L25_HELLO_ELF): $(USER_DIR)/apps/l25_hello.l25 $(L25RT_LIB)
 	@mkdir -p $(dir $@)
 	$(L25_VOS) $< -o $@
@@ -126,7 +138,9 @@ $(DISK_IMG): $(USER_ELFS) toolchain/mkvfs.py
 		--file /bin/hello=$(USER_HELLO_ELF) \
 		--file /bin/musl_test=$(USER_MUSL_TEST_ELF) \
 		--file /bin/l25_hello=$(USER_L25_HELLO_ELF) \
-		--file /bin/sh=$(USER_SH_ELF)
+		--file /bin/sh=$(USER_SH_ELF) \
+		--file /bin/wc=$(USER_WC_ELF) \
+		--file /bin/grep=$(USER_GREP_ELF)
 
 $(BUILD_DIR)/kernel/%.o: $(KERNEL_DIR)/%.c
 	@mkdir -p $(dir $@)

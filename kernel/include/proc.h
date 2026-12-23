@@ -11,6 +11,8 @@
 #define PROC_MAX_FDS      32
 #define PROC_MAX_ARGS     16
 #define PROC_ARG_MAX_LEN  128
+#define PROC_MAX_ENVS     16
+#define PROC_ENV_MAX_LEN  128
 #define PROC_KSTACK_PAGES 2
 #define PROC_KSTACK_SIZE  (PROC_KSTACK_PAGES * 4096UL)
 
@@ -57,6 +59,7 @@ struct process {
     vaddr_t brk_base;
     vaddr_t brk_cur;
     vaddr_t mmap_next;
+    char cwd[VFS_PATH_MAX];
     struct file *fds[PROC_MAX_FDS];
     struct cpu_context ctx;
     struct trap_frame *initial_tf;
@@ -65,8 +68,11 @@ struct process {
 void proc_init(void);
 struct process *proc_current(void);
 struct process *proc_spawn_elf(const void *elf_data, size_t elf_size,
-                               int parent_pid, int argc, const char *const *argv);
+                               int parent_pid, int argc, const char *const *argv,
+                               int envc, const char *const *envp);
 int proc_spawn_path(const char *path, int argc, const char *const *argv);
+int proc_spawn_path_env(const char *path, int argc, const char *const *argv,
+                        int envc, const char *const *envp);
 int proc_wait(int target_pid, int *out_exit_code);
 void proc_yield(void);
 void proc_exit(int exit_code);
@@ -76,3 +82,5 @@ int proc_get_exit_code(int pid, int *out_code);
 int proc_fd_alloc(struct process *p, struct file *f);
 struct file *proc_fd_get(struct process *p, int fd);
 int proc_fd_close(struct process *p, int fd);
+int proc_fd_dup(struct process *p, int oldfd);
+int proc_fd_dup2(struct process *p, int oldfd, int newfd);

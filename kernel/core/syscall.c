@@ -47,19 +47,169 @@ uint64_t read_time(void)
     return t;
 }
 
-static long sys_openat(int dirfd, vaddr_t path_va, int flags)
+static int resolve_user_path(struct process *p, int dirfd, vaddr_t path_va,
+                             char *out_norm, size_t out_size)
 {
-    if (dirfd != AT_FDCWD) {
+    char raw[SYS_PATH_MAX];
+    if (!copy_str_from_user(p->root_pt, raw, path_va, sizeof(raw))) {
+        return -EFAULT;
+    }
+    if (raw[0] != '/' && dirfd != AT_FDCWD) {
         return -ENOSYS;
     }
+    const char *cwd = (p->cwd[0] != '\0') ? p->cwd : "/";
+    return vfs_normalize_path(cwd, raw, out_norm, out_size);
+}
 
+static long sys_getcwd(vaddr_t buf_va, size_t size)
+{
     struct process *p = proc_current();
-    char path[SYS_PATH_MAX];
-    if (!copy_str_from_user(p->root_pt, path, path_va, sizeof(path))) {
+    const char *cwd = (p->cwd[0] != '\0') ? p->cwd : "/";
+    size_t len = 0;
+    while (cwd[len]) {
+        len++;
+    }
+    if (len + 1 > size) {
+        return -ERANGE;
+    }
+    if (!copy_to_user(p->root_pt, buf_va, cwd, len + 1)) {
+        return -EFAULT;
+    }
+    return (long)(len + 1);
+}
+
+static long sys_chdir(vaddr_t path_va)
+{
+    struct process *p = proc_current();
+    char norm[SYS_PATH_MAX];
+    int err = resolve_user_path(p, AT_FDCWD, path_va, norm, sizeof(norm));
+    if (err != 0) {
+        return err;
+    }
+    struct linux_stat st;
+    err = vfs_stat(norm, &st);
+    if (err != 0) {
+        return err;
+    }
+    if ((st.st_mode & S_IFMT) != S_IFDIR) {
+        return -ENOTDIR;
+    }
+    strcpy(p->cwd, norm);
+    return 0;
+}
+
+static long sys_mkdirat(int dirfd, vaddr_t path_va)
+{
+    struct process *p = proc_current();
+    char norm[SYS_PATH_MAX];
+    int err = resolve_user_path(p, dirfd, path_va, norm, sizeof(norm));
+    if (err != 0) {
+        return err;
+    }
+    return vfs_mkdir(norm);
+}
+
+static long sys_unlinkat(int dirfd, vaddr_t path_va, int flags)
+{
+    struct process *p = proc_current();
+    char norm[SYS_PATH_MAX];
+    int err = resolve_user_path(p, dirfd, path_va, norm, sizeof(norm));
+    if (err != 0) {
+        return err;
+    }
+    bool is_dir = (flags & AT_REMOVEDIR) != 0;
+    return vfs_unlink(norm, is_dir);
+}
+
+static long sys_renameat(int olddirfd, vaddr_t oldpath_va, int newdirfd, vaddr_t newpath_va)
+{
+    struct process *p = proc_current();
+    char old_norm[SYS_PATH_MAX];
+    char new_norm[SYS_PATH_MAX];
+    int err = resolve_user_path(p, olddirfd, oldpath_va, old_norm, sizeof(old_norm));
+    if (err != 0) {
+        return err;
+    }
+    err = resolve_user_path(p, newdirfd, newpath_va, new_norm, sizeof(new_norm));
+    if (err != 0) {
+        return err;
+    }
+    return vfs_rename(old_norm, new_norm);
+}
+
+static long sys_truncate(vaddr_t path_va, int64_t length)
+{
+    if (length < 0) {
+        return -EINVAL;
+    }
+    struct process *p = proc_current();
+    char norm[SYS_PATH_MAX];
+    int err = resolve_user_path(p, AT_FDCWD, path_va, norm, sizeof(norm));
+    if (err != 0) {
+        return err;
+    }
+    return vfs_truncate(norm, (size_t)length);
+}
+
+static long sys_ftruncate(int fd, int64_t length)
+{
+    if (length < 0) {
+        return -EINVAL;
+    }
+    struct file *f = proc_fd_get(proc_current(), fd);
+    if (!f) {
+        return -EBADF;
+    }
+    return vfs_ftruncate(f, (size_t)length);
+}
+
+static long sys_newfstatat(int dirfd, vaddr_t path_va, vaddr_t stat_va, int flags)
+{
+    struct process *p = proc_current();
+    char raw[SYS_PATH_MAX];
+    if (!copy_str_from_user(p->root_pt, raw, path_va, sizeof(raw))) {
         return -EFAULT;
     }
 
+    struct linux_stat st;
     int err = 0;
+    if ((flags & AT_EMPTY_PATH) && raw[0] == '\0') {
+        struct file *f = proc_fd_get(p, dirfd);
+        if (!f) {
+            return -EBADF;
+        }
+        err = vfs_fstat(f, &st);
+    } else {
+        if (raw[0] != '/' && dirfd != AT_FDCWD) {
+            return -ENOSYS;
+        }
+        char norm[SYS_PATH_MAX];
+        const char *cwd = (p->cwd[0] != '\0') ? p->cwd : "/";
+        err = vfs_normalize_path(cwd, raw, norm, sizeof(norm));
+        if (err != 0) {
+            return err;
+        }
+        err = vfs_stat(norm, &st);
+    }
+
+    if (err != 0) {
+        return err;
+    }
+    if (!copy_to_user(p->root_pt, stat_va, &st, sizeof(st))) {
+        return -EFAULT;
+    }
+    return 0;
+}
+
+static long sys_openat(int dirfd, vaddr_t path_va, int flags)
+{
+    struct process *p = proc_current();
+    char path[SYS_PATH_MAX];
+    int err = resolve_user_path(p, dirfd, path_va, path, sizeof(path));
+    if (err != 0) {
+        return err;
+    }
+
     struct file *f = vfs_open(path, flags, &err);
     if (!f) {
         return err;
@@ -76,6 +226,51 @@ static long sys_openat(int dirfd, vaddr_t path_va, int flags)
 static long sys_close(int fd)
 {
     return proc_fd_close(proc_current(), fd);
+}
+
+static long sys_dup(int oldfd)
+{
+    return proc_fd_dup(proc_current(), oldfd);
+}
+
+static long sys_dup3(int oldfd, int newfd)
+{
+    if (oldfd == newfd) {
+        return -EINVAL;
+    }
+    return proc_fd_dup2(proc_current(), oldfd, newfd);
+}
+
+static long sys_pipe2(vaddr_t pipefd_va)
+{
+    struct process *p = proc_current();
+    struct file *rf = NULL;
+    struct file *wf = NULL;
+    int err = vfs_pipe(&rf, &wf);
+    if (err != 0) {
+        return err;
+    }
+
+    int rfd = proc_fd_alloc(p, rf);
+    if (rfd < 0) {
+        vfs_close(rf);
+        vfs_close(wf);
+        return rfd;
+    }
+    int wfd = proc_fd_alloc(p, wf);
+    if (wfd < 0) {
+        proc_fd_close(p, rfd);
+        vfs_close(wf);
+        return wfd;
+    }
+
+    int32_t fds[2] = {rfd, wfd};
+    if (!copy_to_user(p->root_pt, pipefd_va, fds, sizeof(fds))) {
+        proc_fd_close(p, rfd);
+        proc_fd_close(p, wfd);
+        return -EFAULT;
+    }
+    return 0;
 }
 
 static long sys_getdents64(int fd, vaddr_t buf_va, size_t count)
@@ -411,39 +606,61 @@ static long sys_clock_gettime(vaddr_t tp_va)
     return 0;
 }
 
-static long sys_vos_spawn(vaddr_t path_va, vaddr_t argv_va)
+static long sys_vos_spawn_common(vaddr_t path_va, vaddr_t argv_va, vaddr_t envp_va)
 {
     struct process *p = proc_current();
     char path[SYS_PATH_MAX];
-    if (!copy_str_from_user(p->root_pt, path, path_va, sizeof(path))) {
-        return -EFAULT;
-    }
-
-    if (argv_va == 0) {
-        return proc_spawn_path(path, 0, NULL);
+    int err = resolve_user_path(p, AT_FDCWD, path_va, path, sizeof(path));
+    if (err != 0) {
+        return err;
     }
 
     char arg_bufs[PROC_MAX_ARGS][PROC_ARG_MAX_LEN];
     const char *argv_ptrs[PROC_MAX_ARGS];
     int argc = 0;
 
-    while (argc < PROC_MAX_ARGS) {
-        uint64_t user_str_va = 0;
-        if (!copy_from_user(p->root_pt, &user_str_va,
-                            argv_va + (uint64_t)argc * sizeof(uint64_t), sizeof(uint64_t))) {
-            return -EFAULT;
+    if (argv_va != 0) {
+        while (argc < PROC_MAX_ARGS) {
+            uint64_t user_str_va = 0;
+            if (!copy_from_user(p->root_pt, &user_str_va,
+                                argv_va + (uint64_t)argc * sizeof(uint64_t), sizeof(uint64_t))) {
+                return -EFAULT;
+            }
+            if (user_str_va == 0) {
+                break;
+            }
+            if (!copy_str_from_user(p->root_pt, arg_bufs[argc], (vaddr_t)user_str_va, PROC_ARG_MAX_LEN)) {
+                return -EFAULT;
+            }
+            argv_ptrs[argc] = arg_bufs[argc];
+            argc++;
         }
-        if (user_str_va == 0) {
-            break;
-        }
-        if (!copy_str_from_user(p->root_pt, arg_bufs[argc], (vaddr_t)user_str_va, PROC_ARG_MAX_LEN)) {
-            return -EFAULT;
-        }
-        argv_ptrs[argc] = arg_bufs[argc];
-        argc++;
     }
 
-    return proc_spawn_path(path, argc, argv_ptrs);
+    char env_bufs[PROC_MAX_ENVS][PROC_ENV_MAX_LEN];
+    const char *envp_ptrs[PROC_MAX_ENVS];
+    int envc = 0;
+
+    if (envp_va != 0) {
+        while (envc < PROC_MAX_ENVS) {
+            uint64_t user_str_va = 0;
+            if (!copy_from_user(p->root_pt, &user_str_va,
+                                envp_va + (uint64_t)envc * sizeof(uint64_t), sizeof(uint64_t))) {
+                return -EFAULT;
+            }
+            if (user_str_va == 0) {
+                break;
+            }
+            if (!copy_str_from_user(p->root_pt, env_bufs[envc], (vaddr_t)user_str_va, PROC_ENV_MAX_LEN)) {
+                return -EFAULT;
+            }
+            envp_ptrs[envc] = env_bufs[envc];
+            envc++;
+        }
+    }
+
+    return proc_spawn_path_env(path, argc, argc > 0 ? argv_ptrs : NULL,
+                               envc, envc > 0 ? envp_ptrs : NULL);
 }
 
 static long sys_wait4(int pid, vaddr_t wstatus_va)
@@ -468,17 +685,48 @@ void syscall_dispatch(struct trap_frame *f)
     long ret = -ENOSYS;
 
     switch (sysno) {
+    case SYS_getcwd:
+        ret = sys_getcwd((vaddr_t)f->a0, (size_t)f->a1);
+        break;
+    case SYS_dup:
+        ret = sys_dup((int)f->a0);
+        break;
+    case SYS_dup3:
+        ret = sys_dup3((int)f->a0, (int)f->a1);
+        break;
     case SYS_fcntl:
         ret = 0;
         break;
     case SYS_ioctl:
         ret = sys_ioctl((int)f->a0);
         break;
+    case SYS_mkdirat:
+        ret = sys_mkdirat((int)f->a0, (vaddr_t)f->a1);
+        break;
+    case SYS_unlinkat:
+        ret = sys_unlinkat((int)f->a0, (vaddr_t)f->a1, (int)f->a2);
+        break;
+    case SYS_renameat:
+    case SYS_renameat2:
+        ret = sys_renameat((int)f->a0, (vaddr_t)f->a1, (int)f->a2, (vaddr_t)f->a3);
+        break;
+    case SYS_truncate:
+        ret = sys_truncate((vaddr_t)f->a0, (int64_t)f->a1);
+        break;
+    case SYS_ftruncate:
+        ret = sys_ftruncate((int)f->a0, (int64_t)f->a1);
+        break;
+    case SYS_chdir:
+        ret = sys_chdir((vaddr_t)f->a0);
+        break;
     case SYS_openat:
         ret = sys_openat((int)f->a0, (vaddr_t)f->a1, (int)f->a2);
         break;
     case SYS_close:
         ret = sys_close((int)f->a0);
+        break;
+    case SYS_pipe2:
+        ret = sys_pipe2((vaddr_t)f->a0);
         break;
     case SYS_getdents64:
         ret = sys_getdents64((int)f->a0, (vaddr_t)f->a1, (size_t)f->a2);
@@ -497,6 +745,9 @@ void syscall_dispatch(struct trap_frame *f)
         break;
     case SYS_writev:
         ret = sys_writev((int)f->a0, (vaddr_t)f->a1, (int)f->a2);
+        break;
+    case SYS_newfstatat:
+        ret = sys_newfstatat((int)f->a0, (vaddr_t)f->a1, (vaddr_t)f->a2, (int)f->a3);
         break;
     case SYS_fstat:
         ret = sys_fstat((int)f->a0, (vaddr_t)f->a1);
@@ -554,7 +805,10 @@ void syscall_dispatch(struct trap_frame *f)
         ret = sys_wait4((int)f->a0, (vaddr_t)f->a1);
         break;
     case SYS_vos_spawn:
-        ret = sys_vos_spawn((vaddr_t)f->a0, (vaddr_t)f->a1);
+        ret = sys_vos_spawn_common((vaddr_t)f->a0, (vaddr_t)f->a1, 0);
+        break;
+    case SYS_vos_spawn_ex:
+        ret = sys_vos_spawn_common((vaddr_t)f->a0, (vaddr_t)f->a1, (vaddr_t)f->a2);
         break;
     default:
         printf("[SYSCALL] unimplemented sysno=%ld (pid=%d, sepc=%lx)\n",

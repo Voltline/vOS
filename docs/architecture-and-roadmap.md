@@ -163,7 +163,7 @@ The following foundational design choices have been formally ratified to guide P
 - Added `toolchain/build_l25rt.sh` and `toolchain/l25_vos_stubs.c` to cross-compile the L25 C runtime (`l25_vector`, `l25_map`, `l25_gc`, `l25_deque`, `l25_queue`, `l25_clock`, `l25_stdlib`, `l25_string`) into `sysroot/usr/lib/libl25rt.a`.
 - Added `toolchain/l25-vos` (`l25cc --target riscv64-unknown-linux-musl -emit-ir` -> `vos-cc`) and verified the first native L25 application (`user/apps/l25_hello.l25`, `/bin/l25_hello`) running on `vOS`.
 - Implemented QEMU `virt` NS16550A UART0 RX console input and `SYS_getdents64 (61)` directory iteration in `kernel/fs/vfs.c` / `kernel/core/syscall.c`.
-- Implemented an interactive `musl`-linked shell (`user/apps/sh.c`, `/bin/sh`) supporting `help`, `ls`, `cat`, `echo` (with `>` redirection), `uname`, `pid`, `clear`, `exit`, and spawning `/bin/...` binaries (including `l25_hello`), verified end-to-end in `make test`.
+- Implemented an interactive `musl`-linked shell (`user/apps/sh.c`, `/bin/sh`) supporting `help`, `pwd`, `cd`, `ls`, `mkdir`, `rm`, `rmdir`, `mv`, `stat`, `cat`, `echo`, `export`, `env`, `uname`, `pid`, `clear`, `exit`, `PATH`-based executable lookup, `<`/`>`/`>>` redirection, multi-stage pipelines (`|`), and external utilities (`/bin/wc`, `/bin/grep`, `/bin/l25_hello`), backed by `pipe2`, `dup`/`dup3`, `getcwd`/`chdir`, `mkdirat`/`unlinkat`/`renameat`/`renameat2`/`newfstatat`/`truncate`/`ftruncate`, and `SYS_vos_spawn_ex` (`envp` + inherited stdio), verified end-to-end with two-boot persistence in `make test`.
 
 ### Phase 6 (Long-Term): Native Toolchain and Self-Hosting
 - Cross-compile `libunwind`, `libc++abi`, and `libc++` against `musl` and install into the `vOS` sysroot.
@@ -209,5 +209,5 @@ vOS/
 ## 7. Immediate Next Steps
 
 1. **Co-Evolve L25 for System Utilities (ADR-06):** Upstream the LLVM 23 compatibility and `--target` updates in `L25-Compiler`, then add C FFI (`extern`), `main(argc, argv)`, file/directory I/O, and `spawn` bindings so coreutils and the shell itself can be written in L25.
-2. **Expand POSIX Process & IPC Primitives:** Add `pipe`, `dup2`, environment variables (`envp`), and file deletion (`unlinkat`) on `vFS` to support shell pipelines and richer CLI tools.
-3. **Prepare Phase 6 (Long-Term Self-Hosting):** Cross-compile `libunwind`, `libc++abi`, and `libc++` into `sysroot/` to validate standard C++ userland programs on `vOS` ahead of native LLVM / `l25cc` hosting.
+2. **Prepare Phase 6 (Long-Term Self-Hosting):** Cross-compile `libunwind`, `libc++abi`, and `libc++` into `sysroot/` to validate standard C++ userland programs on `vOS` ahead of native LLVM / `l25cc` hosting.
+3. **Scale Storage & Memory for Self-Hosting:** Expand `vFS` file/disk capacity limits (or evolve to `vFS v2` with double-indirect blocks / larger inode tables) and add stress tests for sustained memory pressure and multi-process pipelines.

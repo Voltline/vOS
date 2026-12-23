@@ -6,15 +6,21 @@
 #include "common.h"
 
 // Open flags (Linux asm-generic/fcntl.h)
-#define O_RDONLY 00000000
-#define O_WRONLY 00000001
-#define O_RDWR   00000002
-#define O_ACCMODE 00000003
-#define O_CREAT  00000100
-#define O_TRUNC  00001000
-#define O_APPEND 00002000
+#define O_RDONLY    00000000
+#define O_WRONLY    00000001
+#define O_RDWR      00000002
+#define O_ACCMODE   00000003
+#define O_CREAT     00000100
+#define O_EXCL      00000200
+#define O_TRUNC     00001000
+#define O_APPEND    00002000
+#define O_DIRECTORY 00200000
 
-#define AT_FDCWD (-100)
+#define AT_FDCWD      (-100)
+#define AT_REMOVEDIR  0x200
+#define AT_EMPTY_PATH 0x1000
+
+#define VFS_PATH_MAX  256
 
 // lseek whence
 #define SEEK_SET 0
@@ -23,6 +29,7 @@
 
 // File mode bits (POSIX)
 #define S_IFMT   0170000
+#define S_IFIFO  0010000
 #define S_IFCHR  0020000
 #define S_IFDIR  0040000
 #define S_IFREG  0100000
@@ -54,6 +61,7 @@ enum vnode_type {
     VNODE_FILE = 1,
     VNODE_DIR,
     VNODE_CHARDEV,
+    VNODE_PIPE,
 };
 
 struct vnode;
@@ -78,7 +86,11 @@ struct vnode_ops {
     int (*truncate)(struct vnode *vn, size_t new_size);
     struct vnode *(*lookup)(struct vnode *dir, const char *name);
     struct vnode *(*create)(struct vnode *dir, const char *name, enum vnode_type type);
+    int (*unlink)(struct vnode *dir, const char *name, bool is_dir);
+    int (*rename)(struct vnode *old_dir, const char *old_name,
+                  struct vnode *new_dir, const char *new_name);
     ssize_t (*getdents64)(struct vnode *dir, size_t *offset, void *buf, size_t len);
+    void (*release)(struct vnode *vn);
 };
 
 struct vnode {
@@ -99,16 +111,24 @@ struct file {
 };
 
 void vfs_init(void);
+int vfs_normalize_path(const char *cwd, const char *path, char *out, size_t out_size);
 int vfs_mkdir(const char *path);
+int vfs_unlink(const char *path, bool is_dir);
+int vfs_rename(const char *old_path, const char *new_path);
 int vfs_mount_vnode(const char *path, struct vnode *target);
 int vfs_register_ro_file(const char *path, const void *data, size_t size);
 
 struct file *vfs_open(const char *path, int flags, int *out_err);
+int vfs_pipe(struct file **out_r, struct file **out_w);
 void vfs_close(struct file *f);
 struct file *vfs_dup(struct file *f);
 ssize_t vfs_read(struct file *f, void *buf, size_t len);
 ssize_t vfs_write(struct file *f, const void *buf, size_t len);
 int64_t vfs_lseek(struct file *f, int64_t offset, int whence);
 int vfs_fstat(struct file *f, struct linux_stat *st);
+int vfs_stat(const char *path, struct linux_stat *st);
+int vfs_ftruncate(struct file *f, size_t new_size);
+int vfs_truncate(const char *path, size_t new_size);
+bool vfs_is_dir(const char *path);
 ssize_t vfs_getdents64(struct file *f, void *buf, size_t len);
 int vfs_read_file_all(const char *path, void **out_buf, size_t *out_size);

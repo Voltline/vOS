@@ -12,16 +12,38 @@ import time
 
 BOOT1_COMMANDS = (
     "uname\n"
-    "ls /bin\n"
+    "export TEST_VAR=vos-env-ok\n"
+    "env\n"
+    "ls /bin | grep sh | wc\n"
     "musl_test alpha beta\n"
-    "echo persist-vFS-2026 > /home/note.txt\n"
-    "cat /home/note.txt\n"
+    "mkdir /home/sub\n"
+    "cd /home/sub\n"
+    "pwd\n"
+    "echo persist-vFS-2026 > note.txt\n"
+    "mv note.txt ../renamed.txt\n"
+    "echo temp-del > trash.txt\n"
+    "rm trash.txt\n"
+    "cd ..\n"
+    "pwd\n"
+    "stat renamed.txt\n"
+    "wc < renamed.txt > /tmp/wc.out\n"
+    "cat /tmp/wc.out\n"
+    "cat renamed.txt\n"
+    "rmdir sub\n"
+    "mkdir /home/keep\n"
+    "echo kept-in-dir > /home/keep/info.txt\n"
+    "echo line-two >> /home/keep/info.txt\n"
+    "cat < /home/keep/info.txt | grep line-two | wc\n"
     "l25_hello\n"
     "exit\n"
 )
 
 BOOT2_COMMANDS = (
-    "cat /home/note.txt\n"
+    "cat /home/renamed.txt\n"
+    "cat /home/keep/info.txt\n"
+    "stat /home/sub\n"
+    "cd /home/keep\n"
+    "cat ../renamed.txt\n"
     "exit\n"
 )
 
@@ -40,8 +62,16 @@ BOOT1_REQUIRED = [
     "[TEST] l25: PASS",
     "=== vOS Interactive Shell (/bin/sh) ===",
     "vOS vos-rv64 0.4.0 riscv64",
-    "argv1=alpha argv2=beta",
+    "PATH=/bin",
+    "TEST_VAR=vos-env-ok",
+    "1 1 3",
+    "argv1=alpha argv2=beta env:TEST_VAR=vos-env-ok",
+    "/home/sub",
+    "renamed.txt: type=file",
+    "size=17",
+    "1 1 17",
     "persist-vFS-2026",
+    "1 1 9",
     "[SH] bye",
     "[TEST] kernel: PASS",
 ]
@@ -49,6 +79,9 @@ BOOT1_REQUIRED = [
 BOOT2_REQUIRED = [
     "=== vOS Interactive Shell (/bin/sh) ===",
     "persist-vFS-2026",
+    "kept-in-dir",
+    "line-two",
+    "stat: cannot stat '/home/sub'",
     "[SH] bye",
     "[TEST] kernel: PASS",
 ]

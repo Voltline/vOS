@@ -24,16 +24,27 @@ void sbi_set_timer(uint64_t stime_value);
 uint64_t read_time(void);
 
 // Linux RISC-V (asm-generic/unistd.h) syscall numbers (ADR-03)
+#define SYS_getcwd          17
+#define SYS_dup             23
+#define SYS_dup3            24
 #define SYS_fcntl           25
 #define SYS_ioctl           29
+#define SYS_mkdirat         34
+#define SYS_unlinkat        35
+#define SYS_renameat        38
+#define SYS_truncate        45
+#define SYS_ftruncate       46
+#define SYS_chdir           49
 #define SYS_openat          56
 #define SYS_close           57
+#define SYS_pipe2           59
 #define SYS_getdents64      61
 #define SYS_lseek           62
 #define SYS_read            63
 #define SYS_write           64
 #define SYS_readv           65
 #define SYS_writev          66
+#define SYS_newfstatat      79
 #define SYS_fstat           80
 #define SYS_exit            93
 #define SYS_exit_group      94
@@ -56,9 +67,11 @@ uint64_t read_time(void);
 #define SYS_mprotect        226
 #define SYS_madvise         233
 #define SYS_wait4           260
+#define SYS_renameat2       276
 
 // vOS native spawn extension (ADR-04)
 #define SYS_vos_spawn       400
+#define SYS_vos_spawn_ex    401
 
 // mmap flags & protection bits (Linux asm-generic/mman-common.h)
 #define PROT_NONE     0x0
@@ -70,21 +83,28 @@ uint64_t read_time(void);
 #define MAP_ANONYMOUS 0x20
 
 // POSIX errno values
-#define ENOENT  2
-#define EIO     5
-#define EBADF   9
-#define ECHILD  10
-#define EAGAIN  11
-#define ENOMEM  12
-#define EACCES  13
-#define EFAULT  14
-#define EEXIST  17
-#define ENOTDIR 20
-#define EINVAL  22
-#define EMFILE  24
-#define ENOTTY  25
-#define ESPIPE  29
-#define ENOSYS  38
+#define ENOENT    2
+#define EIO       5
+#define EBADF     9
+#define ECHILD    10
+#define EAGAIN    11
+#define ENOMEM    12
+#define EACCES    13
+#define EFAULT    14
+#define EBUSY     16
+#define EEXIST    17
+#define EXDEV     18
+#define ENOTDIR   20
+#define EISDIR    21
+#define EINVAL    22
+#define EMFILE    24
+#define ENOTTY    25
+#define ENOSPC    28
+#define ESPIPE    29
+#define EPIPE     32
+#define ERANGE    34
+#define ENOSYS    38
+#define ENOTEMPTY 39
 
 struct iovec {
     uint64_t iov_base;
