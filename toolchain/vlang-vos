@@ -1,0 +1,36 @@
+#!/bin/bash
+# FILE: toolchain/vlang-vos
+# Cross-compile a vLang source file (.vl) into a static RV64 ELF64 binary for vOS
+#
+# Usage:
+#   toolchain/vlang-vos <input.vl> -o <output.elf>
+
+set -euo pipefail
+
+if [ "$#" -lt 3 ] || [ "$2" != "-o" ]; then
+    echo "Usage: $0 <input.vl> -o <output.elf>" >&2
+    exit 1
+fi
+
+INPUT="$1"
+OUTPUT="$3"
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+VLANG_DIR="${VLANG_DIR:-${ROOT_DIR}/../vLang}"
+VLANGC="${VLANGC:-${VLANG_DIR}/vlangc}"
+VOS_CC="${ROOT_DIR}/toolchain/vos-cc"
+
+if [ ! -x "${VLANGC}" ]; then
+    echo "Error: vlangc not found at ${VLANGC} (set VLANG_DIR or VLANGC)" >&2
+    exit 1
+fi
+
+if [ ! -f "${ROOT_DIR}/sysroot/usr/lib/libl25rt.a" ]; then
+    "${ROOT_DIR}/toolchain/build_l25rt.sh"
+fi
+
+TMP_LL="$(mktemp "${TMPDIR:-/tmp}/vos_vlang_XXXXXX.ll")"
+trap 'rm -f "${TMP_LL}"' EXIT
+
+"${VLANGC}" "${INPUT}" --target riscv64-unknown-linux-musl -emit-ir -o "${TMP_LL}"
+"${VOS_CC}" -O2 "${TMP_LL}" -o "${OUTPUT}"

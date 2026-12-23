@@ -5,7 +5,13 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-L25_DIR="${L25_DIR:-${ROOT_DIR}/../L25-Compiler}"
+if [ -n "${VLANG_DIR:-}" ]; then
+    L25_DIR="${VLANG_DIR}"
+elif [ -d "${ROOT_DIR}/../vLang/runtime" ]; then
+    L25_DIR="${ROOT_DIR}/../vLang"
+else
+    L25_DIR="${L25_DIR:-${ROOT_DIR}/../L25-Compiler}"
+fi
 RUNTIME_DIR="${L25_DIR}/runtime"
 OBJ_DIR="${ROOT_DIR}/build/third_party/l25rt-obj"
 SYSROOT_LIB="${ROOT_DIR}/sysroot/usr/lib"
@@ -35,6 +41,7 @@ SRCS=(
     l25_clock.c
     l25_stdlib.c
     l25_string.c
+    l25_os.c
 )
 
 echo "==> Cross-compiling ${#SRCS[@]} L25 runtime modules for vOS RV64"

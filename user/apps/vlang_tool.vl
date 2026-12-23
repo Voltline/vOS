@@ -1,0 +1,74 @@
+/*
+ * vlang_tool.vl - First-party vLang system utility running natively on vOS RV64
+ * Exercises modern vLang syntax: free top-level, no block semicolons, else-if,
+ * continue, compound assignment (+=), type inference, bool/i64/void, extern C FFI,
+ * and `import os;` (argc/argv, getenv, getcwd, file & directory I/O).
+ */
+
+import os;
+
+extern func puts(s: string) -> int;
+extern func getpid() -> int;
+
+func classify(n: int) -> string {
+    if (n < 0) {
+        return "neg";
+    } else if (n == 0) {
+        return "zero";
+    } else {
+        return "pos";
+    }
+}
+
+func sum_even_up_to(limit: int) -> i64 {
+    let acc: i64 = 0;
+    let i = 0;
+    while (i < limit) {
+        i += 1;
+        if (i % 2 != 0) {
+            continue;
+        }
+        acc += i;
+    }
+    return acc;
+}
+
+func log_banner(msg: string) -> void {
+    puts(msg);
+    return;
+}
+
+func main() -> int {
+    log_banner("[VLANG] hello from vLang (.vl) on vOS RV64!");
+
+    let pid = getpid();
+    let cwd = os.getcwd();
+    let argc = os.argc();
+    let env_val = os.getenv("TEST_VAR");
+    let even_sum = sum_even_up_to(10); // 2+4+6+8+10 = 30
+    let ok: bool = true;
+
+    printf("[VLANG] pid=%d cwd=%s argc=%d env=%s even_sum=%d cls=%s\n",
+           pid, cwd, argc, env_val, even_sum, classify(5));
+
+    if (argc >= 2) {
+        let arg1 = os.argv(1);
+        printf("[VLANG] arg1=%s\n", arg1);
+    }
+
+    // Exercise os.* file I/O on /tmp
+    let tmp_path = "/tmp/vlang_check.txt";
+    os.write_file(tmp_path, "vLang-on-vOS!");
+    let body = os.read_file(tmp_path);
+    let fsz = os.file_size(tmp_path);
+    os.remove(tmp_path);
+
+    printf("[VLANG] file='%s' size=%d\n", body, fsz);
+
+    if (ok && even_sum == 30 && fsz == 13) {
+        printf("[TEST] vlang: PASS\n");
+        return 0;
+    }
+    printf("[TEST] vlang: FAIL\n");
+    return 1;
+}

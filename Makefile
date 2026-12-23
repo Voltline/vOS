@@ -15,6 +15,7 @@ USER_INIT_ELF      := $(BUILD_DIR)/user_init.elf
 USER_HELLO_ELF     := $(BUILD_DIR)/user_hello.elf
 USER_MUSL_TEST_ELF := $(BUILD_DIR)/user_musl_test.elf
 USER_L25_HELLO_ELF := $(BUILD_DIR)/user_l25_hello.elf
+USER_VLANG_TOOL_ELF := $(BUILD_DIR)/user_vlang_tool.elf
 USER_SH_ELF        := $(BUILD_DIR)/user_sh.elf
 USER_WC_ELF        := $(BUILD_DIR)/user_wc.elf
 USER_GREP_ELF      := $(BUILD_DIR)/user_grep.elf
@@ -23,8 +24,9 @@ MUSL_LIBC    := $(SYSROOT)/usr/lib/libc.a
 BUILTINS_LIB := $(SYSROOT)/usr/lib/libclang_rt.builtins.a
 L25RT_LIB    := $(SYSROOT)/usr/lib/libl25rt.a
 
-VOS_CC  := ./toolchain/vos-cc
-L25_VOS := ./toolchain/l25-vos
+VOS_CC    := ./toolchain/vos-cc
+L25_VOS   := ./toolchain/l25-vos
+VLANG_VOS := ./toolchain/vlang-vos
 
 # Override GNU Make's built-in default `CC = cc` (Apple Clang lacks RISC-V target),
 # while still allowing explicit `make CC=...` overrides from the command line or environment.
@@ -64,6 +66,7 @@ USER_ELFS := \
 	$(USER_HELLO_ELF) \
 	$(USER_MUSL_TEST_ELF) \
 	$(USER_L25_HELLO_ELF) \
+	$(USER_VLANG_TOOL_ELF) \
 	$(USER_SH_ELF) \
 	$(USER_WC_ELF) \
 	$(USER_GREP_ELF)
@@ -132,12 +135,17 @@ $(USER_L25_HELLO_ELF): $(USER_DIR)/apps/l25_hello.l25 $(L25RT_LIB)
 	@mkdir -p $(dir $@)
 	$(L25_VOS) $< -o $@
 
+$(USER_VLANG_TOOL_ELF): $(USER_DIR)/apps/vlang_tool.vl $(L25RT_LIB)
+	@mkdir -p $(dir $@)
+	$(VLANG_VOS) $< -o $@
+
 $(DISK_IMG): $(USER_ELFS) toolchain/mkvfs.py
 	python3 toolchain/mkvfs.py -o $@ --size-mb 4 \
 		--file /bin/init=$(USER_INIT_ELF) \
 		--file /bin/hello=$(USER_HELLO_ELF) \
 		--file /bin/musl_test=$(USER_MUSL_TEST_ELF) \
 		--file /bin/l25_hello=$(USER_L25_HELLO_ELF) \
+		--file /bin/vlang_tool=$(USER_VLANG_TOOL_ELF) \
 		--file /bin/sh=$(USER_SH_ELF) \
 		--file /bin/wc=$(USER_WC_ELF) \
 		--file /bin/grep=$(USER_GREP_ELF)

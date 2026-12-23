@@ -34,6 +34,7 @@ BOOT1_COMMANDS = (
     "echo kept-in-dir > /home/keep/info.txt\n"
     "echo line-two >> /home/keep/info.txt\n"
     "cat < /home/keep/info.txt | grep line-two | wc\n"
+    "vlang_tool hello-vlang\n"
     "l25_hello\n"
     "exit\n"
 )
@@ -72,6 +73,11 @@ BOOT1_REQUIRED = [
     "1 1 17",
     "persist-vFS-2026",
     "1 1 9",
+    "[VLANG] hello from vLang (.vl) on vOS RV64!",
+    "env=vos-env-ok even_sum=30 cls=pos",
+    "[VLANG] arg1=hello-vlang",
+    "[VLANG] file='vLang-on-vOS!' size=13",
+    "[TEST] vlang: PASS",
     "[SH] bye",
     "[TEST] kernel: PASS",
 ]
