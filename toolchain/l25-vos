@@ -1,0 +1,36 @@
+#!/bin/bash
+# FILE: toolchain/l25-vos
+# Cross-compile an L25 source file (.l25) into a static RV64 ELF64 binary for vOS
+#
+# Usage:
+#   toolchain/l25-vos <input.l25> -o <output.elf>
+
+set -euo pipefail
+
+if [ "$#" -lt 3 ] || [ "$2" != "-o" ]; then
+    echo "Usage: $0 <input.l25> -o <output.elf>" >&2
+    exit 1
+fi
+
+INPUT="$1"
+OUTPUT="$3"
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+L25_DIR="${L25_DIR:-${ROOT_DIR}/../L25-Compiler}"
+L25CC="${L25CC:-${L25_DIR}/l25cc}"
+VOS_CC="${ROOT_DIR}/toolchain/vos-cc"
+
+if [ ! -x "${L25CC}" ]; then
+    echo "Error: l25cc not found at ${L25CC} (set L25_DIR or L25CC)" >&2
+    exit 1
+fi
+
+if [ ! -f "${ROOT_DIR}/sysroot/usr/lib/libl25rt.a" ]; then
+    "${ROOT_DIR}/toolchain/build_l25rt.sh"
+fi
+
+TMP_LL="$(mktemp "${TMPDIR:-/tmp}/vos_l25_XXXXXX.ll")"
+trap 'rm -f "${TMP_LL}"' EXIT
+
+"${L25CC}" "${INPUT}" --target riscv64-unknown-linux-musl -emit-ir -o "${TMP_LL}"
+"${VOS_CC}" -O2 "${TMP_LL}" -o "${OUTPUT}"

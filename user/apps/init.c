@@ -126,5 +126,25 @@ void _start(void)
         fail("wait4 /bin/musl_test failed");
     }
 
+    // 8. Phase 5: Spawn native L25 executable (/bin/l25_hello).
+    long cl = sys_vos_spawn("/bin/l25_hello");
+    if (cl <= 0) {
+        fail("vos_spawn /bin/l25_hello failed");
+    }
+    int32_t stl = -1;
+    if (sys_wait4((int)cl, &stl) != cl || stl != 0) {
+        fail("wait4 /bin/l25_hello failed");
+    }
+
+    // 9. Launch interactive shell (/bin/sh).
+    long csh = sys_vos_spawn("/bin/sh");
+    if (csh <= 0) {
+        fail("vos_spawn /bin/sh failed");
+    }
+    int32_t stsh = -1;
+    if (sys_wait4((int)csh, &stsh) != csh || stsh != 0) {
+        fail("wait4 /bin/sh failed");
+    }
+
     sys_exit(0);
 }

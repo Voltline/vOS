@@ -4,9 +4,17 @@
 #include "vfs.h"
 #include "kernel.h"
 #include "mm.h"
+#include "proc.h"
 #include "syscall.h"
+#include "trap.h"
 
 #define VFS_MAX_NAME 64
+
+// QEMU virt NS16550A UART0 MMIO registers
+#define UART0_BASE   0x10000000UL
+#define UART0_RBR    ((volatile uint8_t *)(UART0_BASE + 0))
+#define UART0_LSR    ((volatile uint8_t *)(UART0_BASE + 5))
+#define UART_LSR_DR  0x01U
 
 struct tmpfs_entry {
     char name[VFS_MAX_NAME];
@@ -47,13 +55,51 @@ static void str_ncpy(char *dst, const char *src, size_t max_len)
 
 // ===== Character Devices (/dev/console, /dev/null) =====
 
+static int uart0_getc_blocking(void)
+{
+    for (;;) {
+        if ((*UART0_LSR) & UART_LSR_DR) {
+            return (int)(*UART0_RBR);
+        }
+        // Yield while waiting for serial input so other tasks and timer IRQs run.
+        proc_yield();
+        WRITE_CSR(sstatus, READ_CSR(sstatus) | SSTATUS_SIE);
+    }
+}
+
 static ssize_t console_read(struct vnode *vn, size_t offset, void *buf, size_t len)
 {
     (void)vn;
     (void)offset;
-    (void)buf;
-    (void)len;
-    return 0; // Non-blocking EOF until interactive UART RX driver is added
+    if (len == 0) {
+        return 0;
+    }
+
+    char *out = (char *)buf;
+    size_t pos = 0;
+
+    while (pos < len) {
+        int ch = uart0_getc_blocking();
+        if (ch == 0x04) { // Ctrl-D -> EOF
+            break;
+        }
+        if (ch == '\r') {
+            ch = '\n';
+        }
+        if (ch == 0x7f || ch == '\b') { // Backspace / DEL
+            if (pos > 0) {
+                pos--;
+                puts("\b \b");
+            }
+            continue;
+        }
+        putchar((char)ch);
+        out[pos++] = (char)ch;
+        if (ch == '\n') {
+            break;
+        }
+    }
+    return (ssize_t)pos;
 }
 
 static ssize_t console_write(struct vnode *vn, size_t offset, const void *buf, size_t len)
@@ -209,6 +255,41 @@ static struct vnode *tmpfs_dir_create(struct vnode *dir, const char *name, enum 
     return tmpfs_dir_link(dir, name, child);
 }
 
+static ssize_t tmpfs_dir_getdents64(struct vnode *dir, size_t *offset, void *buf, size_t len)
+{
+    struct tmpfs_node *tn = (struct tmpfs_node *)dir->priv;
+    uint8_t *out = (uint8_t *)buf;
+    size_t written = 0;
+    size_t idx = 0;
+
+    for (struct tmpfs_entry *e = tn->children; e; e = e->next, idx++) {
+        if (idx < *offset) {
+            continue;
+        }
+        size_t name_len = str_len(e->name);
+        size_t reclen = align_up(offsetof(struct linux_dirent64, d_name) + name_len + 1, 8);
+        if (written + reclen > len) {
+            break;
+        }
+        struct linux_dirent64 *de = (struct linux_dirent64 *)(out + written);
+        de->d_ino = e->vnode ? e->vnode->ino : 0;
+        de->d_off = (int64_t)(idx + 1);
+        de->d_reclen = (uint16_t)reclen;
+        if (e->vnode && e->vnode->type == VNODE_DIR) {
+            de->d_type = DT_DIR;
+        } else if (e->vnode && e->vnode->type == VNODE_CHARDEV) {
+            de->d_type = DT_CHR;
+        } else {
+            de->d_type = DT_REG;
+        }
+        memcpy(de->d_name, e->name, name_len + 1);
+        written += reclen;
+        *offset = idx + 1;
+    }
+
+    return (ssize_t)written;
+}
+
 static const struct vnode_ops tmpfs_file_ops = {
     .read = tmpfs_file_read,
     .write = tmpfs_file_write,
@@ -218,6 +299,7 @@ static const struct vnode_ops tmpfs_file_ops = {
 static const struct vnode_ops tmpfs_dir_ops = {
     .lookup = tmpfs_dir_lookup,
     .create = tmpfs_dir_create,
+    .getdents64 = tmpfs_dir_getdents64,
 };
 
 // ===== Path Resolution =====
@@ -493,6 +575,15 @@ int vfs_fstat(struct file *f, struct linux_stat *st)
     st->st_blksize = 4096;
     st->st_blocks = (int64_t)((f->vnode->size + 511) / 512);
     return 0;
+}
+
+ssize_t vfs_getdents64(struct file *f, void *buf, size_t len)
+{
+    if (!f || !f->vnode || f->vnode->type != VNODE_DIR ||
+        !f->vnode->ops || !f->vnode->ops->getdents64) {
+        return -ENOTDIR;
+    }
+    return f->vnode->ops->getdents64(f->vnode, &f->offset, buf, len);
 }
 
 int vfs_read_file_all(const char *path, void **out_buf, size_t *out_size)

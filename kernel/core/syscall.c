@@ -78,6 +78,28 @@ static long sys_close(int fd)
     return proc_fd_close(proc_current(), fd);
 }
 
+static long sys_getdents64(int fd, vaddr_t buf_va, size_t count)
+{
+    struct process *p = proc_current();
+    struct file *f = proc_fd_get(p, fd);
+    if (!f) {
+        return -EBADF;
+    }
+    if (count == 0) {
+        return 0;
+    }
+    size_t cap = (count < SYS_IO_BUF_MAX) ? count : SYS_IO_BUF_MAX;
+    uint8_t kbuf[SYS_IO_BUF_MAX];
+    ssize_t n = vfs_getdents64(f, kbuf, cap);
+    if (n <= 0) {
+        return (long)n;
+    }
+    if (!copy_to_user(p->root_pt, buf_va, kbuf, (size_t)n)) {
+        return -EFAULT;
+    }
+    return (long)n;
+}
+
 static long sys_lseek(int fd, int64_t offset, int whence)
 {
     struct file *f = proc_fd_get(proc_current(), fd);
@@ -431,6 +453,9 @@ void syscall_dispatch(struct trap_frame *f)
         break;
     case SYS_close:
         ret = sys_close((int)f->a0);
+        break;
+    case SYS_getdents64:
+        ret = sys_getdents64((int)f->a0, (vaddr_t)f->a1, (size_t)f->a2);
         break;
     case SYS_lseek:
         ret = sys_lseek((int)f->a0, (int64_t)f->a1, (int)f->a2);

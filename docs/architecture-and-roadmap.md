@@ -158,13 +158,12 @@ The following foundational design choices have been formally ratified to guide P
 - Added reproducible cross-compilation scripts (`toolchain/build_musl.sh` and `toolchain/build_builtins.sh`) building static RV64 `musl 1.2.5` (`libc.a`, `crt*.o`) and LLVM `compiler-rt` builtins (`libclang_rt.builtins.a`) into `sysroot/usr/`.
 - Verified end-to-end via a standard C userland test binary (`user/apps/musl_test.c`, `/bin/musl_test`) exercising `printf`, `uname`, `malloc`/`realloc`/`free`, `fopen`/`fprintf`/`fseek`/`fread`/`fclose` on `tmpfs`, hardware double-precision floating-point formatting (`snprintf`), and `clock_gettime` in `make test`.
 
-### Phase 5: LLVM Target Support and L25 First-Party Integration
-- Cross-compile `compiler-rt` builtins into the `vOS` sysroot.
-- Configure the host Clang/LLVM + `lld` driver invocation (via `--sysroot` and target flags, or a custom target wrapper) to compile and link C/LLVM-IR programs cleanly for `vOS`.
-- Integrate the **L25 compiler** with the `vOS` sysroot:
-  - Define the L25 target specification for `vOS`.
-  - Implement `libl25rt` (runtime startup, allocator, I/O, OS bindings) over `musl` / `vOS` syscalls.
-  - Build the first native `vOS` user-space utilities (e.g., interactive shell, coreutils) in L25.
+### Phase 5: LLVM Target Support, L25 First-Party Integration, and Interactive Shell (Completed)
+- Added `toolchain/vos-cc` (Clang + `ld.lld` cross-compilation wrapper targeting `riscv64-unknown-linux-musl` + `sysroot/` + `libclang_rt.builtins.a` + `libl25rt.a`).
+- Added `toolchain/build_l25rt.sh` and `toolchain/l25_vos_stubs.c` to cross-compile the L25 C runtime (`l25_vector`, `l25_map`, `l25_gc`, `l25_deque`, `l25_queue`, `l25_clock`, `l25_stdlib`, `l25_string`) into `sysroot/usr/lib/libl25rt.a`.
+- Added `toolchain/l25-vos` (`l25cc --target riscv64-unknown-linux-musl -emit-ir` -> `vos-cc`) and verified the first native L25 application (`user/apps/l25_hello.l25`, `/bin/l25_hello`) running on `vOS`.
+- Implemented QEMU `virt` NS16550A UART0 RX console input and `SYS_getdents64 (61)` directory iteration in `kernel/fs/vfs.c` / `kernel/core/syscall.c`.
+- Implemented an interactive `musl`-linked shell (`user/apps/sh.c`, `/bin/sh`) supporting `help`, `ls`, `cat`, `echo` (with `>` redirection), `uname`, `pid`, `clear`, `exit`, and spawning `/bin/...` binaries (including `l25_hello`), verified end-to-end in `make test`.
 
 ### Phase 6 (Long-Term): Native Toolchain and Self-Hosting
 - Cross-compile `libunwind`, `libc++abi`, and `libc++` against `musl` and install into the `vOS` sysroot.
@@ -209,6 +208,6 @@ vOS/
 
 ## 7. Immediate Next Steps
 
-1. **Begin Phase 5 (LLVM Target Wrapper & L25 First-Party Integration):** Add a clean `vos-cc` / `vos-ld` driver wrapper targeting `sysroot/`, add `--target` / `--sysroot` cross-compilation support and single-threaded runtime build options (`L25_NO_THREADS`, `L25_NO_NET`) to `L25-Compiler`, and run the first L25 program natively on `vOS`.
-2. **Add Interactive UART RX & Basic Shell:** Wire UART RX (or SBI console getchar) so `vOS` can run an interactive shell spawned from `/bin/init`.
-3. **Evaluate Persistent Storage (ADR-05):** Decide between a custom `vFS` and `ext2` over VirtIO-blk once the L25 userland workflow is validated.
+1. **Persistent Block Storage & Filesystem (ADR-05):** Implement a VirtIO-blk MMIO driver and decide between a custom `vFS` or `ext2` disk filesystem so files and compiled binaries persist across reboots.
+2. **Co-Evolve L25 for System Utilities (ADR-06):** Add C FFI (`extern`), `main(argc, argv)`, file/directory I/O, and process `spawn` bindings to `L25-Compiler` so coreutils and the shell itself can be authored in L25.
+3. **Prepare Phase 6 (Long-Term Self-Hosting):** Add `libc++`/`libc++abi`/`libunwind` to `sysroot/`, expand POSIX process/pipe/signal support, and evaluate hosting `lld`/LLVM and `l25cc` natively on `vOS`.

@@ -58,12 +58,27 @@ enum vnode_type {
 
 struct vnode;
 
+// Linux getdents64 d_type constants
+#define DT_UNKNOWN 0
+#define DT_CHR     2
+#define DT_DIR     4
+#define DT_REG     8
+
+struct linux_dirent64 {
+    uint64_t d_ino;
+    int64_t  d_off;
+    uint16_t d_reclen;
+    uint8_t  d_type;
+    char     d_name[];
+};
+
 struct vnode_ops {
     ssize_t (*read)(struct vnode *vn, size_t offset, void *buf, size_t len);
     ssize_t (*write)(struct vnode *vn, size_t offset, const void *buf, size_t len);
     int (*truncate)(struct vnode *vn, size_t new_size);
     struct vnode *(*lookup)(struct vnode *dir, const char *name);
     struct vnode *(*create)(struct vnode *dir, const char *name, enum vnode_type type);
+    ssize_t (*getdents64)(struct vnode *dir, size_t *offset, void *buf, size_t len);
 };
 
 struct vnode {
@@ -94,4 +109,5 @@ ssize_t vfs_read(struct file *f, void *buf, size_t len);
 ssize_t vfs_write(struct file *f, const void *buf, size_t len);
 int64_t vfs_lseek(struct file *f, int64_t offset, int whence);
 int vfs_fstat(struct file *f, struct linux_stat *st);
+ssize_t vfs_getdents64(struct file *f, void *buf, size_t len);
 int vfs_read_file_all(const char *path, void **out_buf, size_t *out_size);

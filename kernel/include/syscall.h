@@ -28,6 +28,7 @@ uint64_t read_time(void);
 #define SYS_ioctl           29
 #define SYS_openat          56
 #define SYS_close           57
+#define SYS_getdents64      61
 #define SYS_lseek           62
 #define SYS_read            63
 #define SYS_write           64

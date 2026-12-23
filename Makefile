@@ -13,8 +13,15 @@ USER_LD            := $(USER_DIR)/linker/user.ld
 USER_INIT_ELF      := $(BUILD_DIR)/user_init.elf
 USER_HELLO_ELF     := $(BUILD_DIR)/user_hello.elf
 USER_MUSL_TEST_ELF := $(BUILD_DIR)/user_musl_test.elf
-MUSL_LIBC          := $(SYSROOT)/usr/lib/libc.a
-BUILTINS_LIB       := $(SYSROOT)/usr/lib/libclang_rt.builtins.a
+USER_L25_HELLO_ELF := $(BUILD_DIR)/user_l25_hello.elf
+USER_SH_ELF        := $(BUILD_DIR)/user_sh.elf
+
+MUSL_LIBC    := $(SYSROOT)/usr/lib/libc.a
+BUILTINS_LIB := $(SYSROOT)/usr/lib/libclang_rt.builtins.a
+L25RT_LIB    := $(SYSROOT)/usr/lib/libl25rt.a
+
+VOS_CC  := ./toolchain/vos-cc
+L25_VOS := ./toolchain/l25-vos
 
 # Override GNU Make's built-in default `CC = cc` (Apple Clang lacks RISC-V target),
 # while still allowing explicit `make CC=...` overrides from the command line or environment.
@@ -31,9 +38,6 @@ COMMON_FLAGS := -std=c11 -O2 -g3 -Wall -Wextra -Werror \
 
 KERNEL_CFLAGS := $(COMMON_FLAGS) -I$(KERNEL_DIR)/include
 USER_CFLAGS   := $(COMMON_FLAGS) -I$(USER_DIR)/include
-MUSL_CFLAGS   := -std=c11 -O2 -g3 -Wall -Wextra -Werror \
-                 --target=riscv64-unknown-linux-musl -march=rv64gc -mabi=lp64d -mcmodel=medany \
-                 -fno-stack-protector -nostdinc -isystem $(SYSROOT)/usr/include
 ASFLAGS       := --target=riscv64 -march=rv64imac -mabi=lp64 -mcmodel=medany
 LDFLAGS       := -T $(LINKER_LD) -Map=$(KERNEL_MAP)
 
@@ -53,13 +57,22 @@ KERNEL_C_OBJS  := $(patsubst $(KERNEL_DIR)/%.c,$(BUILD_DIR)/kernel/%.o,$(KERNEL_
 USER_EMBED_OBJ := $(BUILD_DIR)/kernel/arch/riscv/user_embed.o
 KERNEL_OBJS    := $(KERNEL_C_OBJS) $(USER_EMBED_OBJ)
 
-.PHONY: all kernel musl objs run test clean distclean
+USER_ELFS := \
+	$(USER_INIT_ELF) \
+	$(USER_HELLO_ELF) \
+	$(USER_MUSL_TEST_ELF) \
+	$(USER_L25_HELLO_ELF) \
+	$(USER_SH_ELF)
+
+.PHONY: all kernel musl l25rt objs run test clean distclean
 
 all: kernel
 
 kernel: $(KERNEL_ELF)
 
-musl: $(MUSL_LIBC)
+musl: $(MUSL_LIBC) $(BUILTINS_LIB)
+
+l25rt: $(L25RT_LIB)
 
 objs: $(KERNEL_OBJS)
 
@@ -68,6 +81,9 @@ $(MUSL_LIBC):
 
 $(BUILTINS_LIB): $(MUSL_LIBC)
 	./toolchain/build_builtins.sh
+
+$(L25RT_LIB): $(MUSL_LIBC) $(BUILTINS_LIB)
+	./toolchain/build_l25rt.sh
 
 $(BUILD_DIR)/user/init.o: $(USER_DIR)/apps/init.c
 	@mkdir -p $(dir $@)
@@ -85,21 +101,19 @@ $(USER_HELLO_ELF): $(BUILD_DIR)/user/hello.o $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(LD_LLD) -T $(USER_LD) -o $@ $<
 
-$(BUILD_DIR)/user/musl_test.o: $(USER_DIR)/apps/musl_test.c $(MUSL_LIBC)
+$(USER_MUSL_TEST_ELF): $(USER_DIR)/apps/musl_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
-	$(CC) $(MUSL_CFLAGS) -c $< -o $@
+	$(VOS_CC) -std=c11 -O2 -Wall -Wextra -Werror $< -o $@
 
-$(USER_MUSL_TEST_ELF): $(BUILD_DIR)/user/musl_test.o $(MUSL_LIBC) $(BUILTINS_LIB)
+$(USER_SH_ELF): $(USER_DIR)/apps/sh.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
-	$(LD_LLD) -static --gc-sections -o $@ \
-		$(SYSROOT)/usr/lib/crt1.o \
-		$(SYSROOT)/usr/lib/crti.o \
-		$(BUILD_DIR)/user/musl_test.o \
-		$(MUSL_LIBC) \
-		$(BUILTINS_LIB) \
-		$(SYSROOT)/usr/lib/crtn.o
+	$(VOS_CC) -std=c11 -O2 -Wall -Wextra -Werror $< -o $@
 
-$(USER_EMBED_OBJ): $(KERNEL_DIR)/arch/riscv/user_embed.S $(USER_INIT_ELF) $(USER_HELLO_ELF) $(USER_MUSL_TEST_ELF)
+$(USER_L25_HELLO_ELF): $(USER_DIR)/apps/l25_hello.l25 $(L25RT_LIB)
+	@mkdir -p $(dir $@)
+	$(L25_VOS) $< -o $@
+
+$(USER_EMBED_OBJ): $(KERNEL_DIR)/arch/riscv/user_embed.S $(USER_ELFS)
 	@mkdir -p $(dir $@)
 	$(CC) $(ASFLAGS) -c $< -o $@
 
@@ -119,8 +133,7 @@ test: $(KERNEL_ELF)
 	python3 tests/smoke.py $(KERNEL_ELF)
 
 clean:
-	rm -rf $(BUILD_DIR)/kernel $(BUILD_DIR)/user $(KERNEL_ELF) $(KERNEL_MAP) \
-		$(USER_INIT_ELF) $(USER_HELLO_ELF) $(USER_MUSL_TEST_ELF)
+	rm -rf $(BUILD_DIR)/kernel $(BUILD_DIR)/user $(KERNEL_ELF) $(KERNEL_MAP) $(USER_ELFS)
 
 distclean:
 	rm -rf $(BUILD_DIR) $(SYSROOT)
