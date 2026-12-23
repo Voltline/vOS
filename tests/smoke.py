@@ -408,9 +408,19 @@ EXTRAS_COMMANDS = [
              "grep -q /sbin/init /tmp/h.txt && echo X7=ht\"\"op; tmux kill-server\n"),
     # htop on the console itself; it ends on SIGTERM without crashing.
     (PROMPT, "timeout 2 htop; echo X8=rc$?\n"),
-    (PROMPT, "exit\n"),
+    # tmux attached to the console: split the window, detach, attach again, and close both panes.
+    # The right pane hands the last check to the left one, since input typed while a pane closes is lost.
+    (PROMPT, "tmux new-session -s a\n"),
+    ("[a] 0:", "echo X9=$((6*7))\n"),
+    ("X9=42", "tmux split-window -h; tmux list-panes | wc -l | sed 's/^/X10=/'\n"),
+    ("X10=2", "\x02d"),
+    ("[detached (from session a)]", "tmux attach -t a\n"),
+    ("[a] 0:", "tmux send-keys -t :.0 'sleep 1; echo X11=$(tmux list-panes | wc -l)' Enter; exit\n"),
+    ("X11=1", "exit\n"),
+    ("[exited]", "echo X12=rc$?\n"),
+    ("X12=rc0", "exit\n"),
 ]
-EXTRAS_REQUIRED = ["X1=1-clang", "X2=uptodate", "X3=tmux", "X4=list", "X5=killed", "X6=version", "X7=htop", "X8=rc0"]
+EXTRAS_REQUIRED = ["X1=1-clang", "X2=uptodate", "X3=tmux", "X4=list", "X5=killed", "X6=version", "X7=htop", "X8=rc0", "X9=42", "X10=2", "[detached (from session a)]", "X11=1", "[exited]", "X12=rc0"]
 
 GROUPS = {
     "core": [(in_vsh(CORE_COMMANDS), CORE_REQUIRED), (in_vsh(PERSIST_COMMANDS), PERSIST_REQUIRED)],
