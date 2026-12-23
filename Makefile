@@ -22,6 +22,11 @@ USER_HEAD_ELF       := $(BUILD_DIR)/user_head.elf
 USER_TAIL_ELF       := $(BUILD_DIR)/user_tail.elf
 USER_TREE_ELF       := $(BUILD_DIR)/user_tree.elf
 USER_NL_ELF         := $(BUILD_DIR)/user_nl.elf
+USER_SORT_ELF       := $(BUILD_DIR)/user_sort.elf
+USER_UNIQ_ELF       := $(BUILD_DIR)/user_uniq.elf
+USER_FIND_ELF       := $(BUILD_DIR)/user_find.elf
+USER_HEXDUMP_ELF    := $(BUILD_DIR)/user_hexdump.elf
+USER_CALC_ELF       := $(BUILD_DIR)/user_calc.elf
 USER_SH_ELF         := $(BUILD_DIR)/user_sh.elf
 USER_WC_ELF        := $(BUILD_DIR)/user_wc.elf
 USER_GREP_ELF      := $(BUILD_DIR)/user_grep.elf
@@ -79,6 +84,11 @@ USER_ELFS := \
 	$(USER_TAIL_ELF) \
 	$(USER_TREE_ELF) \
 	$(USER_NL_ELF) \
+	$(USER_SORT_ELF) \
+	$(USER_UNIQ_ELF) \
+	$(USER_FIND_ELF) \
+	$(USER_HEXDUMP_ELF) \
+	$(USER_CALC_ELF) \
 	$(USER_SH_ELF) \
 	$(USER_WC_ELF) \
 	$(USER_GREP_ELF)
@@ -168,6 +178,11 @@ $(DISK_IMG): $(USER_ELFS) toolchain/mkvfs.py
 		--file /bin/tail=$(USER_TAIL_ELF) \
 		--file /bin/tree=$(USER_TREE_ELF) \
 		--file /bin/nl=$(USER_NL_ELF) \
+		--file /bin/sort=$(USER_SORT_ELF) \
+		--file /bin/uniq=$(USER_UNIQ_ELF) \
+		--file /bin/find=$(USER_FIND_ELF) \
+		--file /bin/hexdump=$(USER_HEXDUMP_ELF) \
+		--file /bin/calc=$(USER_CALC_ELF) \
 		--file /bin/sh=$(USER_SH_ELF) \
 		--file /bin/wc=$(USER_WC_ELF) \
 		--file /bin/grep=$(USER_GREP_ELF)

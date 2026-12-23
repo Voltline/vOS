@@ -1,0 +1,72 @@
+/*
+ * uniq.vl - Filter adjacent duplicate lines from file or stdin (/bin/uniq)
+ * Usage: uniq [-c] [file]
+ */
+
+import os;
+
+func emit_line(line: string, count: int, show_count: bool) -> void {
+    if (show_count) {
+        printf("%4d %s\n", count, line);
+    } else {
+        printf("%s\n", line);
+    }
+    return;
+}
+
+func main() -> int {
+    let argc = os.argc();
+    let show_count: bool = false;
+    let file_idx = 1;
+
+    if (argc >= 2 && os.argv(1) == "-c") {
+        show_count = true;
+        file_idx = 2;
+    }
+
+    let content = "";
+    if (file_idx >= argc) {
+        content = os.read_stdin();
+    } else {
+        let path = os.argv(file_idx);
+        if (os.exists(path) == 0) {
+            printf("uniq: cannot open '%s'\n", path);
+            return 1;
+        }
+        content = os.read_file(path);
+    }
+
+    let total = strlen(content);
+    let start = 0;
+    let i = 0;
+    let has_prev: bool = false;
+    let prev = "";
+    let count = 0;
+
+    while (i <= total) {
+        if (i == total || content.char_at(i) == 10) {
+            let len = i - start;
+            if (len > 0 || i < total) {
+                let cur = content.substr(start, len);
+                if (!has_prev) {
+                    prev = cur;
+                    count = 1;
+                    has_prev = true;
+                } else if (cur == prev) {
+                    count += 1;
+                } else {
+                    emit_line(prev, count, show_count);
+                    prev = cur;
+                    count = 1;
+                }
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+
+    if (has_prev) {
+        emit_line(prev, count, show_count);
+    }
+    return 0;
+}

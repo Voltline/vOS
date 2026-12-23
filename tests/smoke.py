@@ -40,6 +40,13 @@ BOOT1_COMMANDS = (
     "tail -n 1 /tmp/info_copy.txt\n"
     "cat /tmp/info_copy.txt | nl\n"
     "tree /home\n"
+    "echo beta > /tmp/items.txt\n"
+    "echo alpha >> /tmp/items.txt\n"
+    "echo beta >> /tmp/items.txt\n"
+    "sort /tmp/items.txt | uniq -c\n"
+    "find /home -name empty\n"
+    "hexdump /home/renamed.txt\n"
+    "calc 6 x 7\n"
     "vlang_tool hello-vlang\n"
     "l25_hello\n"
     "exit\n"
@@ -83,6 +90,11 @@ BOOT1_REQUIRED = [
     "   2  line-two",
     "|- keep/",
     "  |- empty.txt",
+    "   1 alpha",
+    "   2 beta",
+    "/home/keep/empty.txt",
+    "70 65 72 73 69 73 74 2d",
+    "42",
     "[VLANG] hello from vLang (.vl) on vOS RV64!",
     "env=vos-env-ok even_sum=30 cls=pos",
     "[VLANG] arg1=hello-vlang",

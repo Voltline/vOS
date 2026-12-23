@@ -1,0 +1,41 @@
+/*
+ * calc.vl - Command-line integer arithmetic calculator (/bin/calc)
+ * Usage: calc <lhs> <op: +|-|x|/|%> <rhs>
+ */
+
+import os;
+
+func main() -> int {
+    if (os.argc() < 4) {
+        printf("usage: calc <a> <+|-|x|/|%%> <b>\n");
+        return 1;
+    }
+
+    let a = os.stoi(os.argv(1));
+    let op = os.argv(2);
+    let b = os.stoi(os.argv(3));
+
+    if (op == "+") {
+        printf("%d\n", a + b);
+    } else if (op == "-") {
+        printf("%d\n", a - b);
+    } else if (op == "x" || op == "*") {
+        printf("%d\n", a * b);
+    } else if (op == "/") {
+        if (b == 0) {
+            printf("calc: division by zero\n");
+            return 1;
+        }
+        printf("%d\n", a / b);
+    } else if (op == "%") {
+        if (b == 0) {
+            printf("calc: modulo by zero\n");
+            return 1;
+        }
+        printf("%d\n", a % b);
+    } else {
+        printf("calc: unknown operator '%s'\n", op);
+        return 1;
+    }
+    return 0;
+}

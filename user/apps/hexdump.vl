@@ -1,0 +1,58 @@
+/*
+ * hexdump.vl - Display file contents in canonical hex + ASCII format (/bin/hexdump)
+ * Usage: hexdump <file>
+ */
+
+import os;
+
+func main() -> int {
+    if (os.argc() < 2) {
+        printf("usage: hexdump <file>\n");
+        return 1;
+    }
+
+    let path = os.argv(1);
+    if (os.exists(path) == 0) {
+        printf("hexdump: cannot open '%s'\n", path);
+        return 1;
+    }
+
+    let data = os.read_file(path);
+    let total = strlen(data);
+    let off = 0;
+
+    while (off < total) {
+        printf("%08x  ", off);
+        let col = 0;
+        while (col < 16) {
+            if (off + col < total) {
+                let b = data.char_at(off + col);
+                if (b < 0) {
+                    b += 256;
+                }
+                printf("%02x ", b);
+            } else {
+                printf("   ");
+            }
+            if (col == 7) {
+                printf(" ");
+            }
+            col += 1;
+        }
+        printf(" |");
+        col = 0;
+        while (col < 16 && off + col < total) {
+            let ch = data.char_at(off + col);
+            if (ch >= 32 && ch <= 126) {
+                printf("%c", ch);
+            } else {
+                printf(".");
+            }
+            col += 1;
+        }
+        printf("|\n");
+        off += 16;
+    }
+    printf("%08x\n", total);
+    return 0;
+}
