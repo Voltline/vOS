@@ -473,6 +473,7 @@ def telnet_login(port: int, user: str, password: str) -> bool:
 USERS_COMMANDS = [
     (PROMPT, "adduser -D alice && echo alice:secret | chpasswd && grep -q '^alice:[$]6[$]' /etc/shadow && "
              "grep '^alice:' /etc/passwd | cut -d: -f6,7 | sed 's/^/U1=/'; stat -c %U /home/alice | sed 's/^/U2=/'\n"),
+    (PROMPT, "id alice | sed 's/^/U14=/'\n"),  # After vos (1000), with a group of her own
     (PROMPT, "stat -c '%A %U' /etc/shadow /bin/busybox | tr '\\n' ' ' | sed 's/^/U3=/'; echo\n"),
     # alice may not read the shadow file, write into vos's home, signal init, or see where init runs.
     (PROMPT, "su -s /bin/sh -c 'cat /etc/shadow 2>/dev/null || echo U4=no\"\"shadow; "
@@ -502,7 +503,8 @@ USERS_COMMANDS = [
 ]
 USERS_REQUIRED = ["U1=/home/alice:/bin/fish", "U2=alice", "U3=-rw------- root -rwsr-xr-x root ", "U4=noshadow",
                   "U5=nowrite", "U6=nokill", "U7=noexe", "U8=/bin/busybox", "U9=alice", "su: incorrect password",
-                  "U12=ok", "U13=refused", "U10=0", "U11=calc.vl vos "]
+                  "U12=ok", "U13=refused", "U10=0", "U11=calc.vl vos ",
+                  "U14=uid=1001(alice) gid=1001(alice) groups=1001(alice)"]
 
 
 GROUPS = {
