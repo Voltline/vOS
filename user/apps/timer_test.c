@@ -761,9 +761,32 @@ static void on_fire(int sig)
     fired = 1;
 }
 
-// CPU-time timers expire within a millisecond of their time, even in user-mode loops.
+static int64_t median5(int64_t v[5])
+{
+    for (int a = 0; a < 5; a++)
+        for (int b = a + 1; b < 5; b++)
+            if (v[b] < v[a]) { int64_t x = v[a]; v[a] = v[b]; v[b] = x; }
+    return v[2];
+}
+
+// How late a 3 ms sleep on the real-time clock ends. Under QEMU this is mostly the host's timer
+// slack (macOS can defer timers by most of a millisecond), which every timer interrupt shares.
+static int64_t sleep_slack(void)
+{
+    int64_t lates[5];
+    for (int i = 0; i < 5; i++) {
+        int64_t start = now_ns(CLOCK_MONOTONIC);
+        clock_nanosleep(CLOCK_MONOTONIC, 0, &(struct timespec){0, 3 * MS}, NULL);
+        lates[i] = now_ns(CLOCK_MONOTONIC) - start - 3 * MS;
+    }
+    return median5(lates);
+}
+
+// CPU-time timers expire within a millisecond of when a real-time timer would, even in user-mode
+// loops.
 static int t_cpu_precision(void)
 {
+    int64_t slack = sleep_slack();
     volatile unsigned long spin = 0;
     for (int kind = 0; kind < 3; kind++) {
         int64_t lates[5];
@@ -789,11 +812,9 @@ static int t_cpu_precision(void)
             if (kind == 0) timer_delete(t);
         }
         // The median, since a busy host can delay any single expiry
-        for (int a = 0; a < 5; a++)
-            for (int b = a + 1; b < 5; b++)
-                if (lates[b] < lates[a]) { int64_t x = lates[a]; lates[a] = lates[b]; lates[b] = x; }
-        if (lates[2] >= 1 * MS) {
-            printf("  kind %d: %lld us late\n", kind, (long long)(lates[2] / 1000));
+        int64_t late = median5(lates);
+        if (late >= slack + 1 * MS) {
+            printf("  kind %d: %lld us late, sleeps %lld us\n", kind, (long long)(late / 1000), (long long)(slack / 1000));
             return 1;
         }
     }
