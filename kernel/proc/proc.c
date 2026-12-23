@@ -1306,3 +1306,18 @@ bool proc_exited(int pid, int *out_wstatus)
     spin_unlock(&proc_lock);
     return dead;
 }
+
+void proc_get_comm(struct process *p, char name[16])
+{
+    spin_lock(&proc_lock);
+    memcpy(name, p->group->comm, sizeof(p->group->comm));
+    spin_unlock(&proc_lock);
+}
+
+void proc_set_comm(struct process *p, const char name[16])
+{
+    spin_lock(&proc_lock);
+    memcpy(p->group->comm, name, sizeof(p->group->comm));
+    p->group->comm[sizeof(p->group->comm) - 1] = '\0';
+    spin_unlock(&proc_lock);
+}

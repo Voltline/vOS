@@ -1583,6 +1583,39 @@ static long sys_getrlimit(int resource, vaddr_t old_va)
     return 0;
 }
 
+// prctl(2): the process name, and a few settings that programs set without depending on them.
+#define PR_SET_PDEATHSIG 1
+#define PR_GET_DUMPABLE 3
+#define PR_SET_DUMPABLE 4
+#define PR_SET_NAME 15
+#define PR_GET_NAME 16
+
+static long sys_prctl(int option, uint64_t arg2)
+{
+    struct process *p = proc_current();
+    char name[16];
+    switch (option) {
+    case PR_SET_NAME:
+        if (!copy_from_user(p->root_pt, name, (vaddr_t)arg2, sizeof(name))) {
+            return -EFAULT; // Linux also reads a fixed 16 bytes
+        }
+        name[sizeof(name) - 1] = '\0';
+        proc_set_comm(p, name);
+        return 0;
+    case PR_GET_NAME:
+        proc_get_comm(p, name);
+        return copy_to_user(p->root_pt, (vaddr_t)arg2, name, sizeof(name)) ? 0 : -EFAULT;
+    case PR_SET_PDEATHSIG: // Accepted but never delivered
+        return arg2 < NSIG ? 0 : -EINVAL;
+    case PR_GET_DUMPABLE:
+        return 1;
+    case PR_SET_DUMPABLE: // There are no core dumps
+        return arg2 <= 1 ? 0 : -EINVAL;
+    default:
+        return -EINVAL;
+    }
+}
+
 static long sys_vos_spawn_common(vaddr_t path_va, vaddr_t argv_va, vaddr_t envp_va)
 {
     struct exec_args a;
@@ -2075,6 +2108,9 @@ void syscall_dispatch(struct trap_frame *f)
         break;
     case SYS_membarrier:
         ret = sys_membarrier((int)f->a0, (unsigned)f->a1);
+        break;
+    case SYS_prctl:
+        ret = sys_prctl((int)f->a0, f->a1);
         break;
     case SYS_prlimit64:
         ret = sys_getrlimit((int)f->a1, (vaddr_t)f->a3);

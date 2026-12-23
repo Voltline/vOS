@@ -100,6 +100,16 @@ mkdir -p "${TMUX_SRC}/rv64"
 HTOP_SRC="${THIRD_PARTY}/htop-${HTOP_VER}"
 fetch "https://github.com/htop-dev/htop/releases/download/${HTOP_VER}/htop-${HTOP_VER}.tar.xz" "${HTOP_SRC}.tar.xz" "${HTOP_SHA256}"
 unpack "${HTOP_SRC}.tar.xz"
+# htop reads a process's main thread from /proc/PID/task/PID/stat. vOS has no task directories, so
+# fall back to /proc/PID/stat; otherwise every process is dropped from the list.
+grep -q 'vOS: no task' "${HTOP_SRC}/linux/LinuxProcessTable.c" || perl -0pi -e \
+    's|(   ssize_t r = xReadfileat\(procFd, path, buf, sizeof\(buf\)\);\n)|$1   if (r < 0 \&\& scanMainThread) /* vOS: no task directories */\n      r = xReadfileat(procFd, "stat", buf, sizeof(buf));\n|' \
+    "${HTOP_SRC}/linux/LinuxProcessTable.c"
+# CPU% is NaN when two scans fall in one clock tick. Its column width is then (uint8_t)NaN, which is
+# 255 on RISC-V (0 on x86), and formatting the column aborts htop. Treat NaN as a narrow value.
+grep -q 'vOS: NaN' "${HTOP_SRC}/Process.c" || perl -0pi -e \
+    's|   if \(percentage < 99\.9F\) \{\n|   if (!(percentage >= 99.9F)) { /* vOS: NaN must not reach the width */\n|' \
+    "${HTOP_SRC}/Process.c"
 mkdir -p "${HTOP_SRC}/rv64"
 (
     cd "${HTOP_SRC}/rv64"

@@ -186,6 +186,7 @@ void system_reset(long type) __attribute__((noreturn));
 #define SYS_renameat2       276
 #define SYS_getrandom       278
 #define SYS_membarrier      283
+#define SYS_prctl           167
 #define SYS_faccessat2      439
 
 // vOS native spawn extension (ADR-04)

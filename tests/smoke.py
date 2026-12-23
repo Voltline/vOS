@@ -369,23 +369,48 @@ CLANG_COMMANDS = [
 CLANG_REQUIRED = ["K1=42", "K2=22", "K3=42"]
 SLOW_GROUPS = {"clang": (300.0, 120.0)}  # Boot and idle limits in seconds
 
-# Everyday tools. Vim edits a vLang file on the console: the plugin indents it and highlights it.
+# Everyday tools; markers are split with "" so the echoed command line cannot match them. Vim edits a vLang file on the console: the plugin indents it and highlights it.
 TOOLS_COMMANDS = [
     (PROMPT, "vim -N /tmp/edit.vl\n"),
     ('"/tmp/edit.vl"', "ifunc main() -> int {\nreturn 0;\n}\x1b:wq\n"),
-    (PROMPT, "[ \"$(sed -n 2p /tmp/edit.vl)\" = '    return 0;' ] && [ \"$(sed -n 3p /tmp/edit.vl)\" = '}' ] && echo T1=indented\n"),
+    (PROMPT, "[ \"$(sed -n 2p /tmp/edit.vl)\" = '    return 0;' ] && [ \"$(sed -n 3p /tmp/edit.vl)\" = '}' ] && echo T1=inden\"\"ted\n"),
     (PROMPT, "vim -N -u /usr/share/vim/vimrc -i NONE -es -c 'edit /tmp/edit.vl' "
              "-c 'call writefile([&ft, synIDattr(synID(1,1,1),\"name\"), synIDattr(synID(1,6,1),\"name\"), "
              "synIDattr(synID(1,16,1),\"name\"), synIDattr(synID(2,5,1),\"name\")], \"/tmp/syn\")' -c 'qa!' </dev/null; "
              "echo T2=$(cat /tmp/syn | tr '\\n' ,)\n"),
-    (PROMPT, "printf 'hi' | xxd | grep -q 6869 && echo T3=xxd; vi --version | grep -q 'VIM - Vi IMproved' && echo T4=vi\n"),
-    (PROMPT, "mkdir -p /tmp/www && echo T5=served > /tmp/www/index.html && httpd -p 127.0.0.1:8080 -h /tmp/www && "
+    (PROMPT, "printf 'hi' | xxd | grep -q 6869 && echo T3=x\"\"xd; vi --version | grep -q 'VIM - Vi IMproved' && echo T4=v\"\"i\n"),
+    (PROMPT, "mkdir -p /tmp/www && echo T5=ser\"\"ved > /tmp/www/index.html && httpd -p 127.0.0.1:8080 -h /tmp/www && "
              "wget -q -O - http://127.0.0.1:8080/index.html; kill $(pidof httpd)\n"),
-    (PROMPT, "lsof -p $$ | grep -q /dev/console && echo T6=lsof; script -qc 'tty' /dev/null | grep -q /dev/pts/ && echo T7=script\n"),
-    (PROMPT, "printf abc | sha3sum | grep -q '^3a985da7' && echo T8=sha3; echo x | ts '%%Y' | grep -q '^20[0-9][0-9] x' && echo T9=ts\n"),
+    (PROMPT, "lsof -p $$ | grep -q /dev/console && echo T6=ls\"\"of; script -qc 'tty' /dev/null | grep -q /dev/pts/ && echo T7=scr\"\"ipt\n"),
+    (PROMPT, "printf abc | sha3sum -a 256 | grep -q '^3a985da7' && echo T8=sh\"\"a3; echo x | ts '%Y' | grep -q '^20[0-9][0-9] x' && echo T9=t\"\"s\n"),
     (PROMPT, "exit\n"),
 ]
 TOOLS_REQUIRED = ["T5=served", "T6=lsof", "T7=script", "T8=sha3", "T9=ts", "T1=indented", "T2=vlang,vlangKeyword,vlangFunction,vlangType,vlangStatement,", "T3=xxd", "T4=vi"]
+
+# GNU make, tmux, and htop. Markers are split with "" so the echoed command line cannot match them.
+EXTRAS_COMMANDS = [
+    # make: variables, a pattern rule whose recipe runs clang, and automatic variables.
+    (PROMPT, "mkdir -p /tmp/mk && cd /tmp/mk && printf 'int seven(void) { return 7; }\\n' > seven.c && "
+             "printf 'CC = clang\\nCFLAGS = -O1\\nOBJS = seven.o\\n%%.o: %%.c\\n\\t$(CC) $(CFLAGS) -c $< -o $@\\n"
+             "all: $(OBJS)\\n\\t@echo X1=$(words $^)-$(CC)\\n' > Makefile && make && "
+             "make -q seven.o && od -An -tx1 -N4 seven.o | grep -q '7f 45 4c 46' && echo X2=up\"\"to\"\"date; cd /\n"),
+    # tmux: a detached session runs a command typed with send-keys; capture-pane shows its output.
+    (PROMPT, "tmux new-session -d -s w -x 80 -y 24 && tmux send-keys -t w 'echo pa\"\"ne-$((6*7))' Enter && "
+             "for i in 1 2 3 4 5 6 7 8 9 10; do tmux capture-pane -p -t w | grep -q pane-42 && break; sleep 1; done; "
+             "tmux capture-pane -p -t w | grep -q '^pane-42$' && echo X3=tm\"\"ux\n"),
+    (PROMPT, "tmux ls | grep -q '^w: 1 windows' && echo X4=li\"\"st; tmux kill-server; sleep 1; "
+             "tmux ls 2>/dev/null || echo X5=ki\"\"lled\n"),
+    # htop: the version, then its screen in a tmux pane, which must list processes from /proc.
+    (PROMPT, "htop --version | grep -q '^htop 3.3.0' && echo X6=ver\"\"sion\n"),
+    (PROMPT, "tmux new-session -d -s h -x 100 -y 30 htop && "
+             "for i in 1 2 3 4 5 6 7 8 9 10; do tmux capture-pane -p -t h > /tmp/h.txt; grep -q /sbin/init /tmp/h.txt && break; sleep 1; done; "
+             "tmux has-session -t h && grep -q 'PID USER' /tmp/h.txt && grep -q 'Tasks: [1-9]' /tmp/h.txt && "
+             "grep -q /sbin/init /tmp/h.txt && echo X7=ht\"\"op; tmux kill-server\n"),
+    # htop on the console itself; it ends on SIGTERM without crashing.
+    (PROMPT, "timeout 2 htop; echo X8=rc$?\n"),
+    (PROMPT, "exit\n"),
+]
+EXTRAS_REQUIRED = ["X1=1-clang", "X2=uptodate", "X3=tmux", "X4=list", "X5=killed", "X6=version", "X7=htop", "X8=rc0"]
 
 GROUPS = {
     "core": [(in_vsh(CORE_COMMANDS), CORE_REQUIRED), (in_vsh(PERSIST_COMMANDS), PERSIST_REQUIRED)],
@@ -402,6 +427,7 @@ GROUPS = {
     "tools": [(TOOLS_COMMANDS, TOOLS_REQUIRED)],
     "clang": [(CLANG_COMMANDS, CLANG_REQUIRED)],
     "toolchain": [(in_vsh(TOOLCHAIN_COMMANDS), TOOLCHAIN_REQUIRED)],
+    "extras": [(EXTRAS_COMMANDS, EXTRAS_REQUIRED)],
 }
 
 FORBIDDEN_MARKERS = ["PANIC:", "FAIL"]
