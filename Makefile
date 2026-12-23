@@ -19,6 +19,7 @@ USER_SMP_TEST_ELF   := $(BUILD_DIR)/user_smp_test.elf
 USER_NET_TEST_ELF   := $(BUILD_DIR)/user_net_test.elf
 USER_POSIX_TEST_ELF := $(BUILD_DIR)/user_posix_test.elf
 USER_KERNEL_TEST_ELF := $(BUILD_DIR)/user_kernel_test.elf
+USER_FS_TEST_ELF    := $(BUILD_DIR)/user_fs_test.elf
 USER_BASH_ELF       := $(BUILD_DIR)/user_bash.elf
 USER_L25_HELLO_ELF  := $(BUILD_DIR)/user_l25_hello.elf
 USER_VLANG_TOOL_ELF := $(BUILD_DIR)/user_vlang_tool.elf
@@ -73,6 +74,7 @@ KERNEL_C_SRCS := \
 	$(KERNEL_DIR)/core/kernel.c \
 	$(KERNEL_DIR)/core/common.c \
 	$(KERNEL_DIR)/core/smp.c \
+	$(KERNEL_DIR)/core/random.c \
 	$(KERNEL_DIR)/core/syscall.c \
 	$(KERNEL_DIR)/mm/pmm.c \
 	$(KERNEL_DIR)/mm/vmm.c \
@@ -83,6 +85,10 @@ KERNEL_C_SRCS := \
 	$(KERNEL_DIR)/proc/elf.c \
 	$(KERNEL_DIR)/fs/vfs.c \
 	$(KERNEL_DIR)/fs/vfs_disk.c \
+	$(KERNEL_DIR)/fs/tmpfs.c \
+	$(KERNEL_DIR)/fs/devfs.c \
+	$(KERNEL_DIR)/fs/pipe.c \
+	$(KERNEL_DIR)/fs/lock.c \
 	$(KERNEL_DIR)/drivers/plic.c \
 	$(KERNEL_DIR)/drivers/tty.c \
 	$(KERNEL_DIR)/drivers/virtio_blk.c \
@@ -100,6 +106,7 @@ USER_ELFS := \
 	$(USER_NET_TEST_ELF) \
 	$(USER_POSIX_TEST_ELF) \
 	$(USER_KERNEL_TEST_ELF) \
+	$(USER_FS_TEST_ELF) \
 	$(USER_BASH_ELF) \
 	$(USER_L25_HELLO_ELF) \
 	$(USER_VLANG_TOOL_ELF) \
@@ -197,6 +204,10 @@ $(USER_KERNEL_TEST_ELF): $(USER_DIR)/apps/kernel_test.c $(MUSL_LIBC) $(BUILTINS_
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=c11 -O2 -Wall -Wextra -Werror $< -o $@
 
+$(USER_FS_TEST_ELF): $(USER_DIR)/apps/fs_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) -std=c11 -O2 -Wall -Wextra -Werror $< -o $@
+
 $(USER_BASH_ELF): $(MUSL_LIBC) $(BUILTINS_LIB)
 	./toolchain/build_bash.sh $@
 
@@ -231,7 +242,7 @@ $(USER_LLC_ELF) $(USER_LLD_ELF): $(LLVM_CORE_LIB)
 	./toolchain/build_llc_lld_target.sh $(USER_LLC_ELF) $(USER_LLD_ELF)
 
 $(DISK_IMG): $(USER_ELFS) toolchain/mkvfs.py
-	python3 toolchain/mkvfs.py -o $@ --size-mb 112 \
+	python3 toolchain/mkvfs.py -o $@ --size-mb 256 \
 		--file /bin/init=$(USER_INIT_ELF) \
 		--file /bin/hello=$(USER_HELLO_ELF) \
 		--file /bin/musl_test=$(USER_MUSL_TEST_ELF) \
@@ -240,6 +251,7 @@ $(DISK_IMG): $(USER_ELFS) toolchain/mkvfs.py
 		--file /bin/net_test=$(USER_NET_TEST_ELF) \
 		--file /bin/posix_test=$(USER_POSIX_TEST_ELF) \
 		--file /bin/kernel_test=$(USER_KERNEL_TEST_ELF) \
+		--file /bin/fs_test=$(USER_FS_TEST_ELF) \
 		--file /bin/bash=$(USER_BASH_ELF) \
 		--file /bin/l25_hello=$(USER_L25_HELLO_ELF) \
 		--file /bin/vlang_tool=$(USER_VLANG_TOOL_ELF) \

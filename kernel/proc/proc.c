@@ -5,6 +5,7 @@
 #include "elf.h"
 #include "kernel.h"
 #include "mm.h"
+#include "random.h"
 #include "smp.h"
 #include "syscall.h"
 
@@ -133,12 +134,42 @@ int proc_fd_alloc(struct process *p, struct file *f)
     return proc_fd_alloc_flags(p, f, 0);
 }
 
-struct file *proc_fd_get(struct process *p, int fd)
+struct file *proc_fd_ref(int fd)
 {
-    if (!p || !p->group || fd < 0 || fd >= PROC_MAX_FDS) {
+    struct proc_group *g = proc_current()->group;
+    if (!g || fd < 0 || fd >= PROC_MAX_FDS) {
         return NULL;
     }
-    return p->group->fds[fd];
+    spin_lock(&g->lock);
+    struct file *f = vfs_dup(g->fds[fd]);
+    spin_unlock(&g->lock);
+    return f;
+}
+
+bool proc_fd_is_open(int fd)
+{
+    struct proc_group *g = proc_current()->group;
+    return g && fd >= 0 && fd < PROC_MAX_FDS && g->fds[fd] != NULL;
+}
+
+struct file *proc_fd_get(struct process *p, int fd)
+{
+    struct file *f = proc_fd_ref(fd);
+    if (f) {
+        if (p->nheld == (int)(sizeof(p->held) / sizeof(p->held[0]))) {
+            PANIC("proc_fd_get: too many descriptors held by one syscall");
+        }
+        p->held[p->nheld++] = f;
+    }
+    return f;
+}
+
+void proc_release_held(void)
+{
+    struct process *p = proc_current();
+    while (p->nheld > 0) {
+        vfs_close(p->held[--p->nheld]);
+    }
 }
 
 int proc_fd_get_flags(struct process *p, int fd)
@@ -180,6 +211,9 @@ int proc_fd_close(struct process *p, int fd)
     g->fds[fd] = NULL;
     g->fd_flags[fd] = 0;
     spin_unlock(&g->lock);
+    if (f->vnode->locks) {
+        lock_release_process(f->vnode, g);
+    }
     vfs_close(f);
     return 0;
 }
@@ -215,20 +249,26 @@ int proc_fd_dup(struct process *p, int oldfd)
 
 int proc_fd_dup3(struct process *p, int oldfd, int newfd, bool cloexec)
 {
-    struct file *f = proc_fd_get(p, oldfd);
-    if (!f || newfd < 0 || newfd >= PROC_MAX_FDS) {
+    struct proc_group *g = p->group;
+    if (newfd < 0 || newfd >= PROC_MAX_FDS || !proc_fd_is_open(oldfd)) {
         return -EBADF;
     }
     if (oldfd == newfd) {
         return newfd;
     }
-    struct proc_group *g = p->group;
+    struct file *f = proc_fd_ref(oldfd);
+    if (!f) {
+        return -EBADF;
+    }
     spin_lock(&g->lock);
     struct file *prev = g->fds[newfd];
-    g->fds[newfd] = vfs_dup(f);
+    g->fds[newfd] = f;
     g->fd_flags[newfd] = cloexec ? FD_CLOEXEC : 0;
     spin_unlock(&g->lock);
     if (prev) {
+        if (prev->vnode->locks) {
+            lock_release_process(prev->vnode, g);
+        }
         vfs_close(prev);
     }
     return newfd;
@@ -249,8 +289,7 @@ static void proc_init_stdio(struct proc_group *g)
                 g->fds[fd] = vfs_dup(cur->group->fds[fd]);
             } else {
                 if (!fallback) {
-                    int err = 0;
-                    fallback = vfs_open("/dev/console", O_RDWR, &err);
+                    int err = vfs_openat(NULL, "/dev/console", O_RDWR, 0, &fallback);
                     if (!fallback) {
                         PANIC("proc_init_stdio: failed to open /dev/console (err=%d)", err);
                     }
@@ -263,8 +302,8 @@ static void proc_init_stdio(struct proc_group *g)
         return;
     }
 
-    int err = 0;
-    struct file *console = vfs_open("/dev/console", O_RDWR, &err);
+    struct file *console = NULL;
+    int err = vfs_openat(NULL, "/dev/console", O_RDWR, 0, &console);
     if (!console) {
         PANIC("proc_init_stdio: failed to open /dev/console (err=%d)", err);
     }
@@ -279,6 +318,11 @@ static void proc_init_stdio(struct proc_group *g)
 #define AT_PHENT  4
 #define AT_PHNUM  5
 #define AT_PAGESZ 6
+#define AT_UID    11
+#define AT_EUID   12
+#define AT_GID    13
+#define AT_EGID   14
+#define AT_SECURE 23
 #define AT_RANDOM 25
 
 static void map_sigreturn_trampoline(paddr_t root_pt)
@@ -305,10 +349,8 @@ static vaddr_t setup_user_stack(paddr_t root_pt, int argc, const char *const *ar
 
     vaddr_t sp = USER_STACK_TOP;
 
-    uint8_t rand_bytes[16] = {
-        0x76, 0x4f, 0x53, 0x36, 0x34, 0xde, 0xad, 0xbe,
-        0xef, 0xca, 0xfe, 0xba, 0xbe, 0x12, 0x34, 0x56,
-    };
+    uint8_t rand_bytes[16];
+    random_bytes(rand_bytes, sizeof(rand_bytes));
     sp -= sizeof(rand_bytes);
     vaddr_t random_va = sp;
     copy_to_user(root_pt, random_va, rand_bytes, sizeof(rand_bytes));
@@ -316,12 +358,8 @@ static vaddr_t setup_user_stack(paddr_t root_pt, int argc, const char *const *ar
     if (envc < 0 || !envp) {
         envc = 0;
     }
-    if (envc > PROC_MAX_ENVS) {
-        envc = PROC_MAX_ENVS;
-    }
 
-    vaddr_t *envp_vas = (vaddr_t *)kmalloc(sizeof(vaddr_t) * PROC_MAX_ENVS);
-    vaddr_t *argv_vas = (vaddr_t *)kmalloc(sizeof(vaddr_t) * PROC_MAX_ARGS);
+    vaddr_t *envp_vas = (vaddr_t *)kmalloc(sizeof(vaddr_t) * ((size_t)envc + 1));
 
     for (int i = envc - 1; i >= 0; i--) {
         const char *env = envp[i] ? envp[i] : "";
@@ -340,9 +378,7 @@ static vaddr_t setup_user_stack(paddr_t root_pt, int argc, const char *const *ar
         argc = 1;
         argv = default_argv;
     }
-    if (argc > PROC_MAX_ARGS) {
-        argc = PROC_MAX_ARGS;
-    }
+    vaddr_t *argv_vas = (vaddr_t *)kmalloc(sizeof(vaddr_t) * (size_t)argc);
 
     for (int i = argc - 1; i >= 0; i--) {
         const char *arg = argv[i] ? argv[i] : "";
@@ -356,7 +392,7 @@ static vaddr_t setup_user_stack(paddr_t root_pt, int argc, const char *const *ar
         copy_to_user(root_pt, sp, arg, len);
     }
 
-    size_t max_slots = (size_t)argc + (size_t)envc + 20;
+    size_t max_slots = (size_t)argc + (size_t)envc + 32;
     uint64_t *frame = (uint64_t *)kmalloc(max_slots * sizeof(uint64_t));
     int idx = 0;
     frame[idx++] = (uint64_t)argc;
@@ -376,6 +412,18 @@ static vaddr_t setup_user_stack(paddr_t root_pt, int argc, const char *const *ar
     frame[idx++] = info->phnum;
     frame[idx++] = AT_PAGESZ;
     frame[idx++] = PAGE_SIZE;
+    const struct proc_group *ids = proc_current()->group;
+    const uint64_t id_aux[][2] = {
+        {AT_UID, ids ? ids->uid : 0},
+        {AT_EUID, ids ? ids->euid : 0},
+        {AT_GID, ids ? ids->gid : 0},
+        {AT_EGID, ids ? ids->egid : 0},
+        {AT_SECURE, ids && (ids->uid != ids->euid || ids->gid != ids->egid)},
+    };
+    for (size_t i = 0; i < sizeof(id_aux) / sizeof(id_aux[0]); i++) {
+        frame[idx++] = id_aux[i][0];
+        frame[idx++] = id_aux[i][1];
+    }
     frame[idx++] = AT_RANDOM;
     frame[idx++] = random_va;
     frame[idx++] = AT_NULL;
@@ -389,6 +437,23 @@ static vaddr_t setup_user_stack(paddr_t root_pt, int argc, const char *const *ar
     kfree(argv_vas);
     kfree(envp_vas);
     return sp;
+}
+
+// Copy the working directory, umask, and credentials to a child process.
+static void inherit_identity(struct proc_group *child, struct proc_group *parent)
+{
+    spin_lock(&parent->lock);
+    child->cwd = parent->cwd ? vnode_get(parent->cwd) : NULL;
+    child->umask = parent->umask;
+    child->uid = parent->uid;
+    child->euid = parent->euid;
+    child->suid = parent->suid;
+    child->gid = parent->gid;
+    child->egid = parent->egid;
+    child->sgid = parent->sgid;
+    child->ngroups = parent->ngroups;
+    memcpy(child->groups, parent->groups, sizeof(child->groups));
+    spin_unlock(&parent->lock);
 }
 
 struct process *proc_spawn_elf(const void *elf_data, size_t elf_size,
@@ -413,11 +478,8 @@ struct process *proc_spawn_elf(const void *elf_data, size_t elf_size,
     g->mmap_next = USER_MMAP_BASE;
 
     struct process *cur = proc_current();
-    if (cur && cur->group && cur->group->cwd[0]) {
-        strcpy(g->cwd, cur->group->cwd);
-        g->umask = cur->group->umask;
-    } else {
-        strcpy(g->cwd, "/");
+    if (cur->group) {
+        inherit_identity(g, cur->group);
     }
 
     vaddr_t user_sp = setup_user_stack(g->root_pt, argc, argv, envc, envp, &info);
@@ -435,6 +497,7 @@ struct process *proc_spawn_elf(const void *elf_data, size_t elf_size,
                 vfs_close(g->fds[fd]);
             }
         }
+        vnode_put(g->cwd);
         vmm_destroy_user_table(g->root_pt);
         kfree(g);
         return NULL;
@@ -472,10 +535,12 @@ int proc_spawn_path_env(const char *path, int argc, const char *const *argv,
 {
     void *elf_buf = NULL;
     size_t elf_size = 0;
-    int err = vfs_read_file_all(path, &elf_buf, &elf_size);
+    struct vnode *vn = NULL;
+    int err = vfs_read_exec(path, &elf_buf, &elf_size, &vn);
     if (err != 0) {
         return err;
     }
+    vnode_put(vn);
 
     const char *fallback_argv[1] = {path};
     if (argc <= 0 || !argv) {
@@ -514,6 +579,7 @@ static int proc_fork_impl(struct trap_frame *parent_tf, uint64_t flags, vaddr_t 
     spin_init(&cg->lock, "proc_group");
     cg->refcount = 1;
     cg->live = 1;
+    inherit_identity(cg, pg);
 
     spin_lock(&pg->lock);
     cg->root_pt = vmm_clone_user_table(pg->root_pt);
@@ -522,8 +588,6 @@ static int proc_fork_impl(struct trap_frame *parent_tf, uint64_t flags, vaddr_t 
     cg->mmap_next = pg->mmap_next;
     cg->pgid = pg->pgid;
     cg->sid = pg->sid;
-    cg->umask = pg->umask;
-    strcpy(cg->cwd, pg->cwd);
     memcpy(cg->sigactions, pg->sigactions, sizeof(cg->sigactions));
     for (int fd = 0; fd < PROC_MAX_FDS; fd++) {
         if (pg->fds[fd]) {
@@ -545,6 +609,7 @@ static int proc_fork_impl(struct trap_frame *parent_tf, uint64_t flags, vaddr_t 
                 vfs_close(cg->fds[fd]);
             }
         }
+        vnode_put(cg->cwd);
         vmm_destroy_user_table(cg->root_pt);
         kfree(cg);
         return -EAGAIN;
@@ -688,15 +753,20 @@ static int stop_other_threads(void)
     return 0;
 }
 
-int proc_execve(struct trap_frame *tf, const char *path, int argc, const char *const *argv,
-                int envc, const char *const *envp)
+static int execve_depth(struct trap_frame *tf, const char *path, int argc, const char *const *argv,
+                        int envc, const char *const *envp, int depth)
 {
     void *file_buf = NULL;
     size_t file_size = 0;
-    int err = vfs_read_file_all(path, &file_buf, &file_size);
+    struct vnode *vn = NULL;
+    int err = vfs_read_exec(path, &file_buf, &file_size, &vn);
     if (err != 0) {
         return err;
     }
+    uint32_t exec_mode = vn->mode;
+    uint32_t exec_uid = vn->uid;
+    uint32_t exec_gid = vn->gid;
+    vnode_put(vn);
 
     // Handle shebang (#!interpreter [optional-arg]) scripts.
     const uint8_t *bytes = (const uint8_t *)file_buf;
@@ -735,19 +805,20 @@ int proc_execve(struct trap_frame *tf, const char *path, int argc, const char *c
             }
         }
 
-        const char **new_argv = (const char **)kmalloc(sizeof(char *) * PROC_MAX_ARGS);
+        if (depth >= 4) {
+            return -ELOOP; // Interpreters that are scripts themselves
+        }
+        const char **new_argv = (const char **)kmalloc(sizeof(char *) * ((size_t)argc + 3));
         int new_argc = 0;
         new_argv[new_argc++] = interp;
-        if (opt_arg && new_argc < PROC_MAX_ARGS) {
+        if (opt_arg) {
             new_argv[new_argc++] = opt_arg;
         }
-        if (new_argc < PROC_MAX_ARGS) {
-            new_argv[new_argc++] = path;
-        }
-        for (int i = 1; i < argc && new_argc < PROC_MAX_ARGS; i++) {
+        new_argv[new_argc++] = path;
+        for (int i = 1; i < argc; i++) {
             new_argv[new_argc++] = argv[i];
         }
-        int r = proc_execve(tf, interp, new_argc, new_argv, envc, envp);
+        int r = execve_depth(tf, interp, new_argc, new_argv, envc, envp, depth + 1);
         kfree(new_argv);
         return r;
     }
@@ -762,6 +833,16 @@ int proc_execve(struct trap_frame *tf, const char *path, int argc, const char *c
         vfs_free_file_buf(file_buf, file_size);
         return thread_err;
     }
+
+    struct proc_group *ids = proc_current()->group;
+    if (exec_mode & S_ISUID) {
+        ids->euid = exec_uid;
+    }
+    if (exec_mode & S_ISGID) {
+        ids->egid = exec_gid;
+    }
+    ids->suid = ids->euid;
+    ids->sgid = ids->egid;
 
     paddr_t new_root_pt = vmm_create_user_table();
     struct elf64_load_info info;
@@ -819,6 +900,12 @@ int proc_execve(struct trap_frame *tf, const char *path, int argc, const char *c
     tf->sstatus = SSTATUS_SPIE | SSTATUS_FS_INITIAL;
     tf->kernel_tp = saved_ktp;
     return 0;
+}
+
+int proc_execve(struct trap_frame *tf, const char *path, int argc, const char *const *argv,
+                int envc, const char *const *envp)
+{
+    return execve_depth(tf, path, argc, argv, envc, envp, 0);
 }
 
 // True if `p` is a child of the caller selected by a wait4()-style pid argument.
@@ -1001,6 +1088,7 @@ void proc_exit_thread(int wstatus)
 {
     struct process *p = proc_current();
     struct proc_group *g = p->group;
+    proc_release_held();
 
     if (p->clear_child_tid != 0) {
         int zero = 0;
@@ -1022,9 +1110,14 @@ void proc_exit_thread(int wstatus)
             if (g->fds[fd]) {
                 struct file *f = g->fds[fd];
                 g->fds[fd] = NULL;
+                if (f->vnode->locks) {
+                    lock_release_process(f->vnode, g);
+                }
                 vfs_close(f);
             }
         }
+        vnode_put(g->cwd);
+        g->cwd = NULL;
         paddr_t root = g->root_pt;
         p->root_pt = vmm_kernel_root();
         g->root_pt = 0;

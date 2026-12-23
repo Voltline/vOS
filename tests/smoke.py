@@ -14,6 +14,9 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "toolchain"))
+import fsckvfs  # noqa: E402
+
 # Markers every boot must print.
 BOOT_REQUIRED = [
     "Welcome to vOS (RV64)!",
@@ -21,7 +24,7 @@ BOOT_REQUIRED = [
     "[INIT] Sv39 VMM enabled:",
     "[TEST] mm: PASS",
     "[INIT] VirtIO-blk ready:",
-    "[INIT] VFS ready (/dev, /tmp, /disk, /bin, /home mounted on vFS v2)",
+    "[INIT] VFS ready (vFS v3 root, tmpfs on /tmp, devfs on /dev)",
     "[INIT] SMP ready: 2 hart(s) online",
     "[INIT] VirtIO-net ready:",
     "[TEST] net-icmp: PASS (ping 10.0.2.2 reply ok)",
@@ -119,7 +122,7 @@ POSIX_COMMANDS = [
     'echo "BASH_OK:$sum:$res"',
     "if (echo vos-bash | grep bash | wc | grep 1 > /dev/null); then echo SUBSHELL_PIPE_OK; fi",
     "printf '#!/bin/bash\\necho SHEBANG_OK:%s\\n' '$1' > /tmp/hi.sh",
-    "/tmp/hi.sh vOS52",
+    "bash /tmp/hi.sh vOS52",
     "exit",
     "exit",
 ]
@@ -202,9 +205,22 @@ JOBS_COMMANDS = [
 ]
 JOBS_REQUIRED = []
 
+FS_COMMANDS = [
+    "fs_test",
+    "fs_test persist-write",
+    "bash --norc",
+    "read x < <(echo procsub); echo \"PS=$x\"",
+    "cat_fd() { while read -r l; do echo \"$1$l\"; done; }; cat_fd CF: < <(echo a; echo b)",
+    "exit",
+    "exit",
+]
+FS_REQUIRED = ["[TEST] fs_test: PASS", "[TEST] fs persist-write: PASS", "PS=procsub", "CF:b"]
+FS_REBOOT = (["fs_test persist-check", "exit"], ["[TEST] fs persist-check: PASS"])
+
 GROUPS = {
     "core": [(CORE_COMMANDS, CORE_REQUIRED), (PERSIST_COMMANDS, PERSIST_REQUIRED)],
     "posix": [(POSIX_COMMANDS, POSIX_REQUIRED)],
+    "fs": [(FS_COMMANDS, FS_REQUIRED), FS_REBOOT],
     "kernel": [(KERNEL_COMMANDS, KERNEL_REQUIRED)],
     "jobs": [(JOBS_COMMANDS, JOBS_REQUIRED)],
     "toolchain": [(TOOLCHAIN_COMMANDS, TOOLCHAIN_REQUIRED)],
@@ -257,7 +273,7 @@ def run_boot(kernel_elf: str, disk_img: str, commands: list) -> str:
                 seen = at + len(marker)
                 proc.stdin.write(text.encode())
                 proc.stdin.flush()
-            if "[TEST] kernel: PASS" in output or "PANIC:" in output:
+            if "\n" in output.partition("[TEST] kernel: PASS")[2] or "\n" in output.partition("PANIC:")[2]:
                 break
         else:
             output += f"\n<waiting for {steps[0][0]!r}>" if steps else ""
@@ -268,11 +284,17 @@ def run_boot(kernel_elf: str, disk_img: str, commands: list) -> str:
     return output
 
 
+def copy_image(src: str, dst: str) -> None:
+    # Clone on APFS, which is instant and uses no space until the guest writes.
+    if sys.platform != "darwin" or subprocess.run(["cp", "-c", src, dst], stderr=subprocess.DEVNULL).returncode:
+        shutil.copyfile(src, dst)
+
+
 def run_group(name: str, kernel_elf: str, disk_img: str) -> tuple[bool, str]:
     start = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="vos_smoke_") as tmp:
         disk = os.path.join(tmp, "disk.img")
-        shutil.copyfile(disk_img, disk)
+        copy_image(disk_img, disk)
         for boot, (commands, required) in enumerate(GROUPS[name], 1):
             output = run_boot(kernel_elf, disk, commands)
             bad = [m for m in FORBIDDEN_MARKERS if m in output]
@@ -280,6 +302,9 @@ def run_group(name: str, kernel_elf: str, disk_img: str) -> tuple[bool, str]:
             if bad or missing:
                 return False, (f"{output}\n{name} (boot {boot}) FAILED: "
                                f"forbidden={bad} missing={missing}")
+        problems = fsckvfs.check(disk)
+        if problems:
+            return False, f"{name} FAILED: the disk image is inconsistent\n" + "\n".join(problems[:20])
     return True, f"{name}: PASS ({time.monotonic() - start:.1f}s)"
 
 

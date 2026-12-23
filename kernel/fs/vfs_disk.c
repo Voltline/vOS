@@ -1,5 +1,5 @@
 // FILE: kernel/fs/vfs_disk.c
-// Persistent vFS v1 filesystem driver over VirtIO-blk (4 KiB blocks)
+// Persistent vFS v3 file system over VirtIO-blk, with a write-through block cache
 
 #include "vfs_disk.h"
 #include "kernel.h"
@@ -8,15 +8,407 @@
 #include "vfs.h"
 #include "virtio.h"
 
+#define BLOCK_SIZE     VFS_DISK_BLOCK_SIZE
+#define PTRS_PER_BLOCK (BLOCK_SIZE / sizeof(uint32_t))
+#define DIND_BASE      (VFS_DISK_DIRECT_BLOCKS + PTRS_PER_BLOCK)
+#define MAX_FILE_SIZE  ((DIND_BASE + (uint64_t)PTRS_PER_BLOCK * PTRS_PER_BLOCK) * BLOCK_SIZE)
+#define INODES_PER_BLOCK (BLOCK_SIZE / sizeof(struct vfs_disk_inode))
+
+_Static_assert(sizeof(struct vfs_disk_inode) == 128, "on-disk inode size");
+
 static struct vfs_superblock sb;
-static uint8_t blk_bitmap[VFS_DISK_BLOCK_SIZE];
-static struct vfs_disk_inode inode_table[VFS_DISK_MAX_INODES];
-static struct vnode *vnode_cache[VFS_DISK_MAX_INODES];
+static uint8_t *bitmap;                     // Whole allocation bitmap
+static struct vfs_disk_inode *inode_table;  // Whole inode table
+static struct vnode **vnode_table;          // In-memory vnode per inode
+static uint32_t free_blocks;
+static uint32_t alloc_hint;
 
-static const struct vnode_ops vfs_disk_file_ops;
-static const struct vnode_ops vfs_disk_dir_ops;
+static const struct vnode_ops disk_file_ops;
+static const struct vnode_ops disk_dir_ops;
+static const struct vnode_ops disk_symlink_ops;
 
-static size_t disk_strlen(const char *s)
+// ===== Block cache =====
+
+#define CACHE_SETS 256U
+#define CACHE_WAYS 4U
+
+struct cache_entry {
+    uint32_t block; // 0 = empty (block 0 is never cached)
+    uint32_t last_used;
+    uint8_t *data;
+};
+static struct cache_entry cache[CACHE_SETS][CACHE_WAYS];
+static uint32_t cache_clock;
+
+// Return the cached contents of `block`, valid until the next cache_get(). If `load` is false
+// the caller will overwrite the whole block. Returns NULL on an I/O error.
+static uint8_t *cache_get(uint32_t block, bool load)
+{
+    struct cache_entry *set = cache[block % CACHE_SETS];
+    struct cache_entry *victim = &set[0];
+    for (uint32_t i = 0; i < CACHE_WAYS; i++) {
+        if (set[i].block == block) {
+            set[i].last_used = ++cache_clock;
+            return set[i].data;
+        }
+        if (set[i].last_used < victim->last_used) {
+            victim = &set[i];
+        }
+    }
+    if (!victim->data) {
+        victim->data = (uint8_t *)(uintptr_t)alloc_page();
+    }
+    victim->block = 0;
+    if (load && virtio_blk_read_block(block, victim->data) != 0) {
+        return NULL;
+    }
+    victim->block = block;
+    victim->last_used = ++cache_clock;
+    return victim->data;
+}
+
+static bool write_block(uint32_t block, const void *data)
+{
+    uint8_t *cached = cache_get(block, false);
+    if (cached != data) {
+        memcpy(cached, data, BLOCK_SIZE);
+    }
+    return virtio_blk_write_block(block, cached) == 0;
+}
+
+// ===== Allocation =====
+
+static void flush_bitmap(uint32_t block)
+{
+    uint32_t idx = block / (BLOCK_SIZE * 8);
+    virtio_blk_write_block(sb.bitmap_start + idx, bitmap + (size_t)idx * BLOCK_SIZE);
+}
+
+static void flush_inode(uint32_t ino)
+{
+    uint32_t idx = ino / INODES_PER_BLOCK;
+    virtio_blk_write_block(sb.inode_start + idx, &inode_table[idx * INODES_PER_BLOCK]);
+}
+
+// Allocate a block for `di` without initializing it on disk. Returns 0 if the disk is full.
+static uint32_t alloc_block(struct vfs_disk_inode *di)
+{
+    uint32_t span = sb.total_blocks - sb.data_start;
+    for (uint32_t i = 0; i < span; i++) {
+        uint32_t b = sb.data_start + (alloc_hint + i) % span;
+        if (!(bitmap[b / 8] & (1U << (b % 8)))) {
+            bitmap[b / 8] |= (uint8_t)(1U << (b % 8));
+            alloc_hint = b - sb.data_start + 1;
+            free_blocks--;
+            di->blocks++;
+            flush_bitmap(b);
+            return b;
+        }
+    }
+    return 0;
+}
+
+static void free_block(struct vfs_disk_inode *di, uint32_t b)
+{
+    if (b >= sb.data_start && b < sb.total_blocks) {
+        bitmap[b / 8] &= (uint8_t)~(1U << (b % 8));
+        free_blocks++;
+        di->blocks--;
+    }
+}
+
+// Read pointer `idx` of the pointer block `*table`. With `create`, allocate the table and the
+// target as needed; `*fresh` is then set if the target block has no valid contents yet.
+static uint32_t table_entry(struct vfs_disk_inode *di, uint32_t *table, uint32_t idx, bool create,
+                            bool *fresh)
+{
+    if (*table == 0) {
+        if (!create || (*table = alloc_block(di)) == 0) {
+            return 0;
+        }
+        uint8_t *t = cache_get(*table, false);
+        memset(t, 0, BLOCK_SIZE);
+        write_block(*table, t);
+    }
+    uint32_t *ptrs = (uint32_t *)(void *)cache_get(*table, true);
+    if (!ptrs) {
+        return 0;
+    }
+    uint32_t block = ptrs[idx];
+    if (block == 0 && create && (block = alloc_block(di)) != 0) {
+        ptrs[idx] = block;
+        write_block(*table, ptrs);
+        *fresh = true;
+    }
+    return block;
+}
+
+// Map a file block to a disk block (0 for a hole, or if allocation failed).
+static uint32_t map_block(struct vfs_disk_inode *di, uint64_t lbn, bool create, bool *fresh)
+{
+    if (lbn < VFS_DISK_DIRECT_BLOCKS) {
+        if (di->direct[lbn] == 0 && create && (di->direct[lbn] = alloc_block(di)) != 0) {
+            *fresh = true;
+        }
+        return di->direct[lbn];
+    }
+    if (lbn < DIND_BASE) {
+        uint32_t table = di->indirect;
+        uint32_t block = table_entry(di, &table, (uint32_t)(lbn - VFS_DISK_DIRECT_BLOCKS), create, fresh);
+        di->indirect = table;
+        return block;
+    }
+    lbn -= DIND_BASE;
+    uint32_t outer = di->double_indirect;
+    bool new_inner = false;
+    uint32_t inner = table_entry(di, &outer, (uint32_t)(lbn / PTRS_PER_BLOCK), create, &new_inner);
+    di->double_indirect = outer;
+    if (inner == 0) {
+        return 0;
+    }
+    if (new_inner) {
+        uint8_t *t = cache_get(inner, false);
+        memset(t, 0, BLOCK_SIZE);
+        write_block(inner, t);
+    }
+    return table_entry(di, &inner, (uint32_t)(lbn % PTRS_PER_BLOCK), create, fresh);
+}
+
+// Free the entries of pointer block `table` from index `from` on, then the table itself if that
+// leaves it empty. `depth` is 1 for an indirect block, 2 for a double-indirect one.
+static uint32_t free_table(struct vfs_disk_inode *di, uint32_t table, uint64_t from, int depth)
+{
+    uint64_t span = depth == 1 ? 1 : PTRS_PER_BLOCK;
+    if (table == 0 || from >= span * PTRS_PER_BLOCK) {
+        return table;
+    }
+    uint8_t *copy = (uint8_t *)kmalloc(BLOCK_SIZE); // Recursion reuses the cache
+    uint8_t *cached = cache_get(table, true);
+    if (!cached) {
+        kfree(copy);
+        return table;
+    }
+    memcpy(copy, cached, BLOCK_SIZE);
+    uint32_t *ptrs = (uint32_t *)(void *)copy;
+    for (uint64_t i = from / span; i < PTRS_PER_BLOCK; i++) {
+        if (ptrs[i] == 0) {
+            continue;
+        }
+        if (depth == 2) {
+            uint64_t start = i * span;
+            ptrs[i] = free_table(di, ptrs[i], from > start ? from - start : 0, 1);
+        } else {
+            free_block(di, ptrs[i]);
+            ptrs[i] = 0;
+        }
+    }
+    if (from == 0) {
+        free_block(di, table);
+        table = 0;
+    } else {
+        write_block(table, copy);
+    }
+    kfree(copy);
+    return table;
+}
+
+static void free_blocks_from(struct vfs_disk_inode *di, uint64_t keep)
+{
+    for (uint64_t i = keep; i < VFS_DISK_DIRECT_BLOCKS; i++) {
+        if (di->direct[i]) {
+            free_block(di, di->direct[i]);
+            di->direct[i] = 0;
+        }
+    }
+    di->indirect = free_table(di, di->indirect,
+                              keep > VFS_DISK_DIRECT_BLOCKS ? keep - VFS_DISK_DIRECT_BLOCKS : 0, 1);
+    di->double_indirect = free_table(di, di->double_indirect, keep > DIND_BASE ? keep - DIND_BASE : 0, 2);
+    for (uint32_t i = 0; i < sb.bitmap_blocks; i++) {
+        flush_bitmap(i * BLOCK_SIZE * 8);
+    }
+}
+
+// ===== Inodes =====
+
+static struct vfs_disk_inode *inode_of(const struct vnode *vn)
+{
+    return &inode_table[vn->ino];
+}
+
+static void disk_sync(struct vnode *vn)
+{
+    struct vfs_disk_inode *di = inode_of(vn);
+    di->mode = (uint16_t)vn->mode;
+    di->nlink = (uint16_t)vn->nlink;
+    di->uid = vn->uid;
+    di->gid = vn->gid;
+    di->size = vn->size;
+    di->atime = vn->atime;
+    di->mtime = vn->mtime;
+    di->ctime = vn->ctime;
+    flush_inode((uint32_t)vn->ino);
+}
+
+static struct vnode *get_vnode(uint32_t ino)
+{
+    if (ino == 0 || ino >= sb.inode_count || inode_table[ino].mode == 0) {
+        return NULL;
+    }
+    if (vnode_table[ino]) {
+        return vnode_table[ino];
+    }
+    const struct vfs_disk_inode *di = &inode_table[ino];
+    struct vnode *vn = (struct vnode *)kzalloc(sizeof(struct vnode));
+    vnode_init(vn, di->mode);
+    vn->dev = DEV_DISK;
+    vn->ino = ino;
+    vn->nlink = di->nlink;
+    vn->uid = di->uid;
+    vn->gid = di->gid;
+    vn->size = di->size;
+    vn->atime = di->atime;
+    vn->mtime = di->mtime;
+    vn->ctime = di->ctime;
+    if (vn->type == VNODE_DIR) {
+        vn->ops = &disk_dir_ops;
+    } else if (vn->type == VNODE_SYMLINK) {
+        vn->ops = &disk_symlink_ops;
+    } else {
+        vn->ops = &disk_file_ops;
+    }
+    vnode_table[ino] = vn;
+    return vn;
+}
+
+static struct vnode *disk_alloc(struct vnode *dir, uint32_t mode)
+{
+    (void)dir;
+    for (uint32_t ino = VFS_DISK_ROOT_INO + 1; ino < sb.inode_count; ino++) {
+        if (inode_table[ino].mode == 0) {
+            memset(&inode_table[ino], 0, sizeof(struct vfs_disk_inode));
+            inode_table[ino].mode = (uint16_t)mode;
+            return get_vnode(ino);
+        }
+    }
+    return NULL;
+}
+
+// The last reference to a deleted inode is gone: reclaim its storage.
+static void disk_release(struct vnode *vn)
+{
+    uint32_t ino = (uint32_t)vn->ino;
+    free_blocks_from(&inode_table[ino], 0);
+    memset(&inode_table[ino], 0, sizeof(struct vfs_disk_inode));
+    flush_inode(ino);
+    vnode_table[ino] = NULL;
+    kfree(vn);
+}
+
+static void disk_statfs(struct vnode *vn, struct linux_statfs *st)
+{
+    (void)vn;
+    st->f_type = VFS_DISK_MAGIC;
+    st->f_blocks = sb.total_blocks - sb.data_start;
+    st->f_bfree = st->f_bavail = free_blocks;
+    st->f_files = sb.inode_count - 1;
+    for (uint32_t ino = 1; ino < sb.inode_count; ino++) {
+        st->f_ffree += inode_table[ino].mode == 0;
+    }
+}
+
+// ===== File data =====
+
+static ssize_t disk_read(struct vnode *vn, size_t offset, void *buf, size_t len, int flags)
+{
+    (void)flags;
+    if (offset >= vn->size) {
+        return 0;
+    }
+    if (len > vn->size - offset) {
+        len = vn->size - offset;
+    }
+    uint8_t *dst = (uint8_t *)buf;
+    size_t done = 0;
+    while (done < len) {
+        size_t off = (offset + done) % BLOCK_SIZE;
+        size_t chunk = BLOCK_SIZE - off < len - done ? BLOCK_SIZE - off : len - done;
+        uint32_t block = map_block(inode_of(vn), (offset + done) / BLOCK_SIZE, false, NULL);
+        const uint8_t *src = block ? cache_get(block, true) : NULL;
+        if (src) {
+            memcpy(dst + done, src + off, chunk);
+        } else if (block == 0) {
+            memset(dst + done, 0, chunk);
+        } else {
+            return done > 0 ? (ssize_t)done : -EIO;
+        }
+        done += chunk;
+    }
+    return (ssize_t)done;
+}
+
+// The caller syncs the inode, whose block pointers may have changed.
+static ssize_t disk_write(struct vnode *vn, size_t offset, const void *buf, size_t len, int flags)
+{
+    (void)flags;
+    if (offset >= MAX_FILE_SIZE || len > MAX_FILE_SIZE - offset) {
+        return -EFBIG;
+    }
+    const uint8_t *src = (const uint8_t *)buf;
+    size_t done = 0;
+    ssize_t err = 0;
+    while (done < len) {
+        size_t off = (offset + done) % BLOCK_SIZE;
+        size_t chunk = BLOCK_SIZE - off < len - done ? BLOCK_SIZE - off : len - done;
+        bool fresh = false;
+        uint32_t block = map_block(inode_of(vn), (offset + done) / BLOCK_SIZE, true, &fresh);
+        if (block == 0) {
+            err = -ENOSPC;
+            break;
+        }
+        uint8_t *data = cache_get(block, !fresh && chunk != BLOCK_SIZE);
+        if (!data) {
+            err = -EIO;
+            break;
+        }
+        if (fresh) {
+            memset(data, 0, BLOCK_SIZE);
+        }
+        memcpy(data + off, src + done, chunk);
+        if (!write_block(block, data)) {
+            err = -EIO;
+            break;
+        }
+        done += chunk;
+    }
+    if (offset + done > vn->size) {
+        vn->size = offset + done;
+    }
+    return done > 0 ? (ssize_t)done : err;
+}
+
+static int disk_truncate(struct vnode *vn, size_t new_size)
+{
+    if (new_size > MAX_FILE_SIZE) {
+        return -EFBIG;
+    }
+    if (new_size < vn->size) {
+        // Clear the tail of the last kept block so that growing again reads zeros.
+        size_t off = new_size % BLOCK_SIZE;
+        uint32_t block = off ? map_block(inode_of(vn), new_size / BLOCK_SIZE, false, NULL) : 0;
+        uint8_t *data = block ? cache_get(block, true) : NULL;
+        if (data) {
+            memset(data + off, 0, BLOCK_SIZE - off);
+            write_block(block, data);
+        }
+        free_blocks_from(inode_of(vn), (new_size + BLOCK_SIZE - 1) / BLOCK_SIZE);
+    }
+    vn->size = new_size;
+    return 0;
+}
+
+// ===== Directories =====
+
+static size_t name_length(const char *s)
 {
     size_t n = 0;
     while (s[n]) {
@@ -25,818 +417,291 @@ static size_t disk_strlen(const char *s)
     return n;
 }
 
-static int flush_bitmap(void)
+static bool name_equals(const struct vfs_disk_dirent *de, const char *name, size_t len)
 {
-    return virtio_blk_write_block(sb.bitmap_block, blk_bitmap);
-}
-
-static int flush_inode(uint32_t ino)
-{
-    if (ino == 0 || ino >= sb.inode_count) {
-        return -EINVAL;
+    if (de->ino == 0 || de->name_len != len) {
+        return false;
     }
-    uint32_t inodes_per_blk = VFS_DISK_BLOCK_SIZE / sizeof(struct vfs_disk_inode);
-    uint32_t blk_idx = ino / inodes_per_blk;
-    return virtio_blk_write_block(sb.inode_start_block + blk_idx,
-                                  &inode_table[blk_idx * inodes_per_blk]);
-}
-
-static uint32_t alloc_disk_block(void)
-{
-    for (uint32_t b = sb.data_start_block; b < sb.total_blocks; b++) {
-        if (!(blk_bitmap[b / 8] & (uint8_t)(1U << (b % 8)))) {
-            blk_bitmap[b / 8] |= (uint8_t)(1U << (b % 8));
-            flush_bitmap();
-            uint8_t *zero = (uint8_t *)kzalloc(VFS_DISK_BLOCK_SIZE);
-            virtio_blk_write_block(b, zero);
-            kfree(zero);
-            return b;
-        }
-    }
-    return 0;
-}
-
-static void free_disk_block(uint32_t b)
-{
-    if (b >= sb.data_start_block && b < sb.total_blocks) {
-        blk_bitmap[b / 8] &= (uint8_t)~(1U << (b % 8));
-        flush_bitmap();
-    }
-}
-
-static void free_disk_inode_blocks(uint32_t ino)
-{
-    struct vfs_disk_inode *di = &inode_table[ino];
-    for (uint32_t i = 0; i < VFS_DISK_DIRECT_BLOCKS; i++) {
-        if (di->direct[i]) {
-            free_disk_block(di->direct[i]);
-            di->direct[i] = 0;
-        }
-    }
-    if (di->indirect) {
-        uint32_t *ind_buf = (uint32_t *)kmalloc(VFS_DISK_BLOCK_SIZE);
-        if (virtio_blk_read_block(di->indirect, ind_buf) == 0) {
-            uint32_t ptrs = VFS_DISK_BLOCK_SIZE / sizeof(uint32_t);
-            for (uint32_t i = 0; i < ptrs; i++) {
-                if (ind_buf[i]) {
-                    free_disk_block(ind_buf[i]);
-                }
-            }
-        }
-        kfree(ind_buf);
-        free_disk_block(di->indirect);
-        di->indirect = 0;
-    }
-    if (di->double_indirect) {
-        uint32_t ptrs = VFS_DISK_BLOCK_SIZE / sizeof(uint32_t);
-        uint32_t *dind_buf = (uint32_t *)kmalloc(VFS_DISK_BLOCK_SIZE);
-        uint32_t *sub_buf = (uint32_t *)kmalloc(VFS_DISK_BLOCK_SIZE);
-        if (virtio_blk_read_block(di->double_indirect, dind_buf) == 0) {
-            for (uint32_t i = 0; i < ptrs; i++) {
-                if (!dind_buf[i]) {
-                    continue;
-                }
-                if (virtio_blk_read_block(dind_buf[i], sub_buf) == 0) {
-                    for (uint32_t j = 0; j < ptrs; j++) {
-                        if (sub_buf[j]) {
-                            free_disk_block(sub_buf[j]);
-                        }
-                    }
-                }
-                free_disk_block(dind_buf[i]);
-            }
-        }
-        kfree(sub_buf);
-        kfree(dind_buf);
-        free_disk_block(di->double_indirect);
-        di->double_indirect = 0;
-    }
-}
-
-static void free_disk_inode(uint32_t ino)
-{
-    if (ino < 2 || ino >= sb.inode_count) {
-        return;
-    }
-    free_disk_inode_blocks(ino);
-    memset(&inode_table[ino], 0, sizeof(struct vfs_disk_inode));
-    flush_inode(ino);
-
-    struct vnode *vn = vnode_cache[ino];
-    if (vn) {
-        vnode_cache[ino] = NULL;
-        vn->refcount--;
-        if (vn->refcount <= 0) {
-            kfree(vn);
-        }
-    }
-}
-
-static void disk_vnode_release(struct vnode *vn)
-{
-    if (!vn) {
-        return;
-    }
-    uint32_t ino = (uint32_t)(uintptr_t)vn->priv;
-    if (ino < sb.inode_count && vnode_cache[ino] == vn) {
-        // Still cached; do not free while live on disk.
-        return;
-    }
-    kfree(vn);
-}
-
-static uint32_t alloc_disk_inode(uint16_t type, uint16_t mode)
-{
-    for (uint32_t ino = 2; ino < sb.inode_count; ino++) {
-        if (inode_table[ino].type == VFS_DISK_TYPE_FREE) {
-            memset(&inode_table[ino], 0, sizeof(struct vfs_disk_inode));
-            inode_table[ino].type = type;
-            inode_table[ino].mode = mode;
-            flush_inode(ino);
-            return ino;
-        }
-    }
-    return 0;
-}
-
-static struct vnode *get_disk_vnode(uint32_t ino)
-{
-    if (ino == 0 || ino >= sb.inode_count) {
-        return NULL;
-    }
-    if (inode_table[ino].type == VFS_DISK_TYPE_FREE) {
-        return NULL;
-    }
-    if (vnode_cache[ino]) {
-        vnode_cache[ino]->size = inode_table[ino].size;
-        return vnode_cache[ino];
-    }
-
-    struct vnode *vn = (struct vnode *)kzalloc(sizeof(struct vnode));
-    vn->ino = ino;
-    vn->size = inode_table[ino].size;
-    vn->priv = (void *)(uintptr_t)ino;
-    vn->refcount = 1;
-
-    if (inode_table[ino].type == VFS_DISK_TYPE_DIR) {
-        vn->type = VNODE_DIR;
-        vn->mode = S_IFDIR | inode_table[ino].mode;
-        vn->ops = &vfs_disk_dir_ops;
-    } else {
-        vn->type = VNODE_FILE;
-        vn->mode = S_IFREG | inode_table[ino].mode;
-        vn->ops = &vfs_disk_file_ops;
-    }
-
-    vnode_cache[ino] = vn;
-    return vn;
-}
-
-// Resolve logical block index `lbn` of inode `ino`. If `create` is true, allocates blocks on demand.
-static uint32_t inode_get_block(uint32_t ino, uint32_t lbn, bool create)
-{
-    struct vfs_disk_inode *di = &inode_table[ino];
-
-    if (lbn < VFS_DISK_DIRECT_BLOCKS) {
-        if (di->direct[lbn] == 0 && create) {
-            di->direct[lbn] = alloc_disk_block();
-            flush_inode(ino);
-        }
-        return di->direct[lbn];
-    }
-
-    uint32_t ind_idx = lbn - VFS_DISK_DIRECT_BLOCKS;
-    uint32_t ptrs_per_blk = VFS_DISK_BLOCK_SIZE / sizeof(uint32_t);
-    if (ind_idx < ptrs_per_blk) {
-        if (di->indirect == 0) {
-            if (!create) {
-                return 0;
-            }
-            di->indirect = alloc_disk_block();
-            if (di->indirect == 0) {
-                return 0;
-            }
-            flush_inode(ino);
-        }
-
-        uint32_t *ind_buf = (uint32_t *)kmalloc(VFS_DISK_BLOCK_SIZE);
-        if (virtio_blk_read_block(di->indirect, ind_buf) != 0) {
-            kfree(ind_buf);
-            return 0;
-        }
-
-        uint32_t phys = ind_buf[ind_idx];
-        if (phys == 0 && create) {
-            phys = alloc_disk_block();
-            if (phys != 0) {
-                ind_buf[ind_idx] = phys;
-                virtio_blk_write_block(di->indirect, ind_buf);
-            }
-        }
-        kfree(ind_buf);
-        return phys;
-    }
-
-    // Double-indirect block lookup (supports files up to 4 GiB)
-    uint32_t dind_off = ind_idx - ptrs_per_blk;
-    uint32_t outer_idx = dind_off / ptrs_per_blk;
-    uint32_t inner_idx = dind_off % ptrs_per_blk;
-    if (outer_idx >= ptrs_per_blk) {
-        return 0;
-    }
-
-    if (di->double_indirect == 0) {
-        if (!create) {
-            return 0;
-        }
-        di->double_indirect = alloc_disk_block();
-        if (di->double_indirect == 0) {
-            return 0;
-        }
-        flush_inode(ino);
-    }
-
-    uint32_t *dind_buf = (uint32_t *)kmalloc(VFS_DISK_BLOCK_SIZE);
-    if (virtio_blk_read_block(di->double_indirect, dind_buf) != 0) {
-        kfree(dind_buf);
-        return 0;
-    }
-
-    uint32_t sub_blk = dind_buf[outer_idx];
-    if (sub_blk == 0) {
-        if (!create) {
-            kfree(dind_buf);
-            return 0;
-        }
-        sub_blk = alloc_disk_block();
-        if (sub_blk == 0) {
-            kfree(dind_buf);
-            return 0;
-        }
-        dind_buf[outer_idx] = sub_blk;
-        virtio_blk_write_block(di->double_indirect, dind_buf);
-    }
-    kfree(dind_buf);
-
-    uint32_t *sub_buf = (uint32_t *)kmalloc(VFS_DISK_BLOCK_SIZE);
-    if (virtio_blk_read_block(sub_blk, sub_buf) != 0) {
-        kfree(sub_buf);
-        return 0;
-    }
-
-    uint32_t phys = sub_buf[inner_idx];
-    if (phys == 0 && create) {
-        phys = alloc_disk_block();
-        if (phys != 0) {
-            sub_buf[inner_idx] = phys;
-            virtio_blk_write_block(sub_blk, sub_buf);
-        }
-    }
-    kfree(sub_buf);
-    return phys;
-}
-
-static ssize_t disk_file_read(struct vnode *vn, size_t offset, void *buf, size_t len, int flags)
-{
-    (void)flags;
-    uint32_t ino = (uint32_t)(uintptr_t)vn->priv;
-    struct vfs_disk_inode *di = &inode_table[ino];
-    if (offset >= di->size) {
-        return 0;
-    }
-
-    size_t avail = di->size - offset;
-    size_t to_read = (len < avail) ? len : avail;
-    uint8_t *dst = (uint8_t *)buf;
-    uint8_t *blk_buf = (uint8_t *)kmalloc(VFS_DISK_BLOCK_SIZE);
-    size_t done = 0;
-
-    while (done < to_read) {
-        size_t pos = offset + done;
-        uint32_t lbn = (uint32_t)(pos / VFS_DISK_BLOCK_SIZE);
-        size_t blk_off = pos % VFS_DISK_BLOCK_SIZE;
-        size_t chunk = VFS_DISK_BLOCK_SIZE - blk_off;
-        if (chunk > to_read - done) {
-            chunk = to_read - done;
-        }
-
-        uint32_t pbn = inode_get_block(ino, lbn, false);
-        if (pbn == 0) {
-            memset(dst + done, 0, chunk);
-        } else {
-            if (virtio_blk_read_block(pbn, blk_buf) != 0) {
-                kfree(blk_buf);
-                return done > 0 ? (ssize_t)done : -EIO;
-            }
-            memcpy(dst + done, blk_buf + blk_off, chunk);
-        }
-        done += chunk;
-    }
-
-    kfree(blk_buf);
-    return (ssize_t)done;
-}
-
-static ssize_t disk_file_write(struct vnode *vn, size_t offset, const void *buf, size_t len, int flags)
-{
-    (void)flags;
-    uint32_t ino = (uint32_t)(uintptr_t)vn->priv;
-    struct vfs_disk_inode *di = &inode_table[ino];
-    if (len == 0) {
-        return 0;
-    }
-
-    const uint8_t *src = (const uint8_t *)buf;
-    uint8_t *blk_buf = (uint8_t *)kmalloc(VFS_DISK_BLOCK_SIZE);
-    size_t done = 0;
-
-    while (done < len) {
-        size_t pos = offset + done;
-        uint32_t lbn = (uint32_t)(pos / VFS_DISK_BLOCK_SIZE);
-        size_t blk_off = pos % VFS_DISK_BLOCK_SIZE;
-        size_t chunk = VFS_DISK_BLOCK_SIZE - blk_off;
-        if (chunk > len - done) {
-            chunk = len - done;
-        }
-
-        uint32_t pbn = inode_get_block(ino, lbn, true);
-        if (pbn == 0) {
-            kfree(blk_buf);
-            return done > 0 ? (ssize_t)done : -ENOMEM;
-        }
-
-        if (blk_off != 0 || chunk < VFS_DISK_BLOCK_SIZE) {
-            if (virtio_blk_read_block(pbn, blk_buf) != 0) {
-                kfree(blk_buf);
-                return done > 0 ? (ssize_t)done : -EIO;
-            }
-        }
-        memcpy(blk_buf + blk_off, src + done, chunk);
-        if (virtio_blk_write_block(pbn, blk_buf) != 0) {
-            kfree(blk_buf);
-            return done > 0 ? (ssize_t)done : -EIO;
-        }
-        done += chunk;
-    }
-
-    kfree(blk_buf);
-    if (offset + done > di->size) {
-        di->size = (uint32_t)(offset + done);
-        vn->size = di->size;
-        flush_inode(ino);
-    }
-    return (ssize_t)done;
-}
-
-static int disk_file_truncate(struct vnode *vn, size_t new_size)
-{
-    uint32_t ptrs_per_blk = VFS_DISK_BLOCK_SIZE / sizeof(uint32_t);
-    if (new_size > 0xffffffffUL) {
-        return -EINVAL;
-    }
-
-    uint32_t ino = (uint32_t)(uintptr_t)vn->priv;
-    struct vfs_disk_inode *di = &inode_table[ino];
-    if (new_size == di->size) {
-        return 0;
-    }
-
-    if (new_size == 0) {
-        free_disk_inode_blocks(ino);
-        di->size = 0;
-        vn->size = 0;
-        flush_inode(ino);
-        return 0;
-    }
-
-    if (new_size < di->size) {
-        uint32_t keep_blocks = (uint32_t)((new_size + VFS_DISK_BLOCK_SIZE - 1) / VFS_DISK_BLOCK_SIZE);
-        size_t tail_off = new_size % VFS_DISK_BLOCK_SIZE;
-        if (tail_off != 0) {
-            uint32_t last_lbn = keep_blocks - 1;
-            uint32_t pbn = inode_get_block(ino, last_lbn, false);
-            if (pbn != 0) {
-                uint8_t *blk_buf = (uint8_t *)kmalloc(VFS_DISK_BLOCK_SIZE);
-                if (virtio_blk_read_block(pbn, blk_buf) == 0) {
-                    memset(blk_buf + tail_off, 0, VFS_DISK_BLOCK_SIZE - tail_off);
-                    virtio_blk_write_block(pbn, blk_buf);
-                }
-                kfree(blk_buf);
-            }
-        }
-
-        for (uint32_t i = keep_blocks; i < VFS_DISK_DIRECT_BLOCKS; i++) {
-            if (di->direct[i]) {
-                free_disk_block(di->direct[i]);
-                di->direct[i] = 0;
-            }
-        }
-
-        if (di->indirect) {
-            uint32_t *ind_buf = (uint32_t *)kmalloc(VFS_DISK_BLOCK_SIZE);
-            if (virtio_blk_read_block(di->indirect, ind_buf) == 0) {
-                uint32_t start_ind = (keep_blocks > VFS_DISK_DIRECT_BLOCKS)
-                                         ? (keep_blocks - VFS_DISK_DIRECT_BLOCKS)
-                                         : 0;
-                bool modified = false;
-                for (uint32_t i = start_ind; i < ptrs_per_blk; i++) {
-                    if (ind_buf[i]) {
-                        free_disk_block(ind_buf[i]);
-                        ind_buf[i] = 0;
-                        modified = true;
-                    }
-                }
-                if (start_ind == 0) {
-                    free_disk_block(di->indirect);
-                    di->indirect = 0;
-                } else if (modified) {
-                    virtio_blk_write_block(di->indirect, ind_buf);
-                }
-            }
-            kfree(ind_buf);
-        }
-
-        if (di->double_indirect) {
-            uint32_t dind_base = VFS_DISK_DIRECT_BLOCKS + ptrs_per_blk;
-            uint32_t *dind_buf = (uint32_t *)kmalloc(VFS_DISK_BLOCK_SIZE);
-            uint32_t *sub_buf = (uint32_t *)kmalloc(VFS_DISK_BLOCK_SIZE);
-            if (virtio_blk_read_block(di->double_indirect, dind_buf) == 0) {
-                bool dind_mod = false;
-                uint32_t start_outer = (keep_blocks > dind_base)
-                                           ? ((keep_blocks - dind_base) / ptrs_per_blk)
-                                           : 0;
-                uint32_t first_inner = (keep_blocks > dind_base)
-                                           ? ((keep_blocks - dind_base) % ptrs_per_blk)
-                                           : 0;
-                for (uint32_t i = start_outer; i < ptrs_per_blk; i++) {
-                    if (!dind_buf[i]) {
-                        continue;
-                    }
-                    uint32_t inner_from = (i == start_outer) ? first_inner : 0;
-                    if (virtio_blk_read_block(dind_buf[i], sub_buf) == 0) {
-                        bool sub_mod = false;
-                        for (uint32_t j = inner_from; j < ptrs_per_blk; j++) {
-                            if (sub_buf[j]) {
-                                free_disk_block(sub_buf[j]);
-                                sub_buf[j] = 0;
-                                sub_mod = true;
-                            }
-                        }
-                        if (inner_from == 0) {
-                            free_disk_block(dind_buf[i]);
-                            dind_buf[i] = 0;
-                            dind_mod = true;
-                        } else if (sub_mod) {
-                            virtio_blk_write_block(dind_buf[i], sub_buf);
-                        }
-                    }
-                }
-                if (keep_blocks <= dind_base) {
-                    free_disk_block(di->double_indirect);
-                    di->double_indirect = 0;
-                } else if (dind_mod) {
-                    virtio_blk_write_block(di->double_indirect, dind_buf);
-                }
-            }
-            kfree(sub_buf);
-            kfree(dind_buf);
-        }
-    }
-
-    di->size = (uint32_t)new_size;
-    vn->size = new_size;
-    flush_inode(ino);
-    return 0;
-}
-
-static bool disk_dir_is_empty(struct vnode *dir)
-{
-    uint32_t dir_ino = (uint32_t)(uintptr_t)dir->priv;
-    struct vfs_disk_inode *di = &inode_table[dir_ino];
-    size_t count = di->size / sizeof(struct vfs_disk_dirent);
-
-    struct vfs_disk_dirent de;
-    for (size_t i = 0; i < count; i++) {
-        if (disk_file_read(dir, i * sizeof(de), &de, sizeof(de), 0) != (ssize_t)sizeof(de)) {
-            break;
-        }
-        if (de.ino != 0) {
+    for (size_t i = 0; i < len; i++) {
+        if (de->name[i] != name[i]) {
             return false;
         }
     }
     return true;
 }
 
-static int disk_dir_add_entry(struct vnode *dir, uint32_t child_ino, const char *name)
+// Cached contents of a directory block; its disk block number is returned in `*out_block`.
+static uint8_t *dir_block(struct vnode *dir, size_t pos, uint32_t *out_block)
 {
-    struct vfs_disk_dirent de;
-    memset(&de, 0, sizeof(de));
-    de.ino = child_ino;
-    size_t nlen = disk_strlen(name);
-    if (nlen >= VFS_DISK_NAME_MAX) {
-        nlen = VFS_DISK_NAME_MAX - 1;
-    }
-    memcpy(de.name, name, nlen);
-    de.name[nlen] = '\0';
-
-    uint32_t dir_ino = (uint32_t)(uintptr_t)dir->priv;
-    size_t count = inode_table[dir_ino].size / sizeof(struct vfs_disk_dirent);
-    struct vfs_disk_dirent existing;
-    size_t target_off = inode_table[dir_ino].size;
-
-    for (size_t i = 0; i < count; i++) {
-        if (disk_file_read(dir, i * sizeof(existing), &existing, sizeof(existing), 0) !=
-            (ssize_t)sizeof(existing)) {
-            break;
-        }
-        if (existing.ino == 0) {
-            target_off = i * sizeof(existing);
-            break;
-        }
-    }
-
-    if (disk_file_write(dir, target_off, &de, sizeof(de), 0) != (ssize_t)sizeof(de)) {
-        return -ENOSPC;
-    }
-    return 0;
+    *out_block = map_block(inode_of(dir), pos / BLOCK_SIZE, false, NULL);
+    return *out_block ? cache_get(*out_block, true) : NULL;
 }
 
-static struct vnode *disk_dir_lookup(struct vnode *dir, const char *name)
+static struct vfs_disk_dirent *entry_at(uint8_t *data, size_t off)
 {
-    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
-        return dir;
-    }
-    uint32_t dir_ino = (uint32_t)(uintptr_t)dir->priv;
-    struct vfs_disk_inode *di = &inode_table[dir_ino];
-    size_t count = di->size / sizeof(struct vfs_disk_dirent);
+    struct vfs_disk_dirent *de = (struct vfs_disk_dirent *)(void *)(data + off);
+    // Stop at corrupted records rather than looping or running past the block.
+    return de->rec_len >= sizeof(*de) && off + de->rec_len <= BLOCK_SIZE ? de : NULL;
+}
 
-    struct vfs_disk_dirent de;
-    for (size_t i = 0; i < count; i++) {
-        if (disk_file_read(dir, i * sizeof(de), &de, sizeof(de), 0) != (ssize_t)sizeof(de)) {
-            break;
-        }
-        if (de.ino != 0 && strcmp(de.name, name) == 0) {
-            return get_disk_vnode(de.ino);
+// Find `name`. `*prev` receives the preceding record in the same block, if any.
+static struct vfs_disk_dirent *dir_find(struct vnode *dir, const char *name, uint32_t *block,
+                                        uint8_t **data, struct vfs_disk_dirent **prev)
+{
+    size_t len = name_length(name);
+    for (size_t base = 0; base < dir->size; base += BLOCK_SIZE) {
+        *data = dir_block(dir, base, block);
+        *prev = NULL;
+        struct vfs_disk_dirent *de;
+        for (size_t off = 0; *data && off < BLOCK_SIZE && (de = entry_at(*data, off)); off += de->rec_len) {
+            if (name_equals(de, name, len)) {
+                return de;
+            }
+            *prev = de;
         }
     }
     return NULL;
 }
 
-static struct vnode *disk_dir_create(struct vnode *dir, const char *name, enum vnode_type type)
+static struct vnode *disk_lookup(struct vnode *dir, const char *name)
 {
-    uint16_t dtype = (type == VNODE_DIR) ? VFS_DISK_TYPE_DIR : VFS_DISK_TYPE_FILE;
-    uint16_t mode = (type == VNODE_DIR) ? 0755 : 0644;
-    uint32_t child_ino = alloc_disk_inode(dtype, mode);
-    if (child_ino == 0) {
-        return NULL;
-    }
-
-    if (disk_dir_add_entry(dir, child_ino, name) != 0) {
-        free_disk_inode(child_ino);
-        return NULL;
-    }
-    return get_disk_vnode(child_ino);
+    uint32_t block;
+    uint8_t *data;
+    struct vfs_disk_dirent *prev;
+    struct vfs_disk_dirent *de = dir_find(dir, name, &block, &data, &prev);
+    return de ? get_vnode(de->ino) : NULL;
 }
 
-static int disk_dir_unlink(struct vnode *dir, const char *name, bool is_dir)
+static void fill_entry(struct vfs_disk_dirent *de, uint32_t ino, const char *name, size_t len)
 {
-    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
-        return -EINVAL;
-    }
-    uint32_t dir_ino = (uint32_t)(uintptr_t)dir->priv;
-    struct vfs_disk_inode *di = &inode_table[dir_ino];
-    size_t count = di->size / sizeof(struct vfs_disk_dirent);
-
-    struct vfs_disk_dirent de;
-    for (size_t i = 0; i < count; i++) {
-        if (disk_file_read(dir, i * sizeof(de), &de, sizeof(de), 0) != (ssize_t)sizeof(de)) {
-            break;
-        }
-        if (de.ino == 0 || strcmp(de.name, name) != 0) {
-            continue;
-        }
-
-        uint32_t target_ino = de.ino;
-        if (target_ino == VFS_DISK_ROOT_INO || target_ino >= sb.inode_count) {
-            return -EBUSY;
-        }
-
-        uint16_t ttype = inode_table[target_ino].type;
-        if (is_dir) {
-            if (ttype != VFS_DISK_TYPE_DIR) {
-                return -ENOTDIR;
-            }
-            struct vnode *target_vn = get_disk_vnode(target_ino);
-            if (!target_vn || !disk_dir_is_empty(target_vn)) {
-                return -ENOTEMPTY;
-            }
-        } else {
-            if (ttype == VFS_DISK_TYPE_DIR) {
-                return -EISDIR;
-            }
-        }
-
-        struct vfs_disk_dirent empty;
-        memset(&empty, 0, sizeof(empty));
-        if (disk_file_write(dir, i * sizeof(empty), &empty, sizeof(empty), 0) != (ssize_t)sizeof(empty)) {
-            return -EIO;
-        }
-
-        free_disk_inode(target_ino);
-        return 0;
-    }
-    return -ENOENT;
+    de->ino = ino;
+    de->name_len = (uint8_t)len;
+    de->reserved = 0;
+    memcpy(de->name, name, len);
 }
 
-static int disk_dir_rename(struct vnode *old_dir, const char *old_name,
-                           struct vnode *new_dir, const char *new_name)
+static int disk_add(struct vnode *dir, const char *name, struct vnode *vn)
 {
-    if (new_dir->ops != &vfs_disk_dir_ops) {
-        return -EXDEV;
-    }
-    if (strcmp(old_name, ".") == 0 || strcmp(old_name, "..") == 0 ||
-        strcmp(new_name, ".") == 0 || strcmp(new_name, "..") == 0) {
-        return -EINVAL;
-    }
-    if (old_dir == new_dir && strcmp(old_name, new_name) == 0) {
-        return 0;
-    }
-
-    uint32_t old_dir_ino = (uint32_t)(uintptr_t)old_dir->priv;
-    size_t old_count = inode_table[old_dir_ino].size / sizeof(struct vfs_disk_dirent);
-    struct vfs_disk_dirent de;
-    size_t old_slot = 0;
-    uint32_t src_ino = 0;
-
-    for (size_t i = 0; i < old_count; i++) {
-        if (disk_file_read(old_dir, i * sizeof(de), &de, sizeof(de), 0) != (ssize_t)sizeof(de)) {
-            break;
-        }
-        if (de.ino != 0 && strcmp(de.name, old_name) == 0) {
-            old_slot = i;
-            src_ino = de.ino;
-            break;
+    size_t len = name_length(name);
+    size_t need = VFS_DISK_DIRENT_SIZE(len);
+    for (size_t base = 0; base < dir->size; base += BLOCK_SIZE) {
+        uint32_t block;
+        uint8_t *data = dir_block(dir, base, &block);
+        struct vfs_disk_dirent *de;
+        for (size_t off = 0; data && off < BLOCK_SIZE && (de = entry_at(data, off)); off += de->rec_len) {
+            size_t used = de->ino ? VFS_DISK_DIRENT_SIZE(de->name_len) : 0;
+            if (de->rec_len < used + need) {
+                continue;
+            }
+            if (used > 0) { // Split off the slack behind this entry
+                struct vfs_disk_dirent *tail = (struct vfs_disk_dirent *)(void *)(data + off + used);
+                tail->rec_len = (uint16_t)(de->rec_len - used);
+                de->rec_len = (uint16_t)used;
+                de = tail;
+            }
+            fill_entry(de, (uint32_t)vn->ino, name, len);
+            return write_block(block, data) ? 0 : -EIO;
         }
     }
-    if (src_ino == 0) {
+
+    uint8_t *data = (uint8_t *)kzalloc(BLOCK_SIZE);
+    struct vfs_disk_dirent *de = (struct vfs_disk_dirent *)(void *)data;
+    de->rec_len = BLOCK_SIZE;
+    fill_entry(de, (uint32_t)vn->ino, name, len);
+    ssize_t n = disk_write(dir, dir->size, data, BLOCK_SIZE, 0);
+    kfree(data);
+    return n == (ssize_t)BLOCK_SIZE ? 0 : n < 0 ? (int)n : -ENOSPC;
+}
+
+static int disk_remove(struct vnode *dir, const char *name)
+{
+    uint32_t block;
+    uint8_t *data;
+    struct vfs_disk_dirent *prev;
+    struct vfs_disk_dirent *de = dir_find(dir, name, &block, &data, &prev);
+    if (!de) {
         return -ENOENT;
     }
-    if (src_ino == VFS_DISK_ROOT_INO) {
-        return -EBUSY;
+    if (prev) {
+        prev->rec_len = (uint16_t)(prev->rec_len + de->rec_len);
+    } else {
+        de->ino = 0;
     }
+    return write_block(block, data) ? 0 : -EIO;
+}
 
-    uint32_t new_dir_ino = (uint32_t)(uintptr_t)new_dir->priv;
-    size_t new_count = inode_table[new_dir_ino].size / sizeof(struct vfs_disk_dirent);
-    bool dst_found = false;
-    size_t dst_slot = 0;
-    uint32_t dst_ino = 0;
-
-    for (size_t i = 0; i < new_count; i++) {
-        if (disk_file_read(new_dir, i * sizeof(de), &de, sizeof(de), 0) != (ssize_t)sizeof(de)) {
-            break;
-        }
-        if (de.ino != 0 && strcmp(de.name, new_name) == 0) {
-            dst_found = true;
-            dst_slot = i;
-            dst_ino = de.ino;
-            break;
-        }
+static int disk_replace(struct vnode *dir, const char *name, struct vnode *vn)
+{
+    uint32_t block;
+    uint8_t *data;
+    struct vfs_disk_dirent *prev;
+    struct vfs_disk_dirent *de = dir_find(dir, name, &block, &data, &prev);
+    if (!de) {
+        return -ENOENT;
     }
+    de->ino = (uint32_t)vn->ino;
+    return write_block(block, data) ? 0 : -EIO;
+}
 
-    if (dst_found) {
-        if (dst_ino == src_ino) {
-            return 0;
-        }
-        uint16_t src_type = inode_table[src_ino].type;
-        uint16_t dst_type = inode_table[dst_ino].type;
-        if (src_type == VFS_DISK_TYPE_DIR && dst_type != VFS_DISK_TYPE_DIR) {
-            return -ENOTDIR;
-        }
-        if (src_type != VFS_DISK_TYPE_DIR && dst_type == VFS_DISK_TYPE_DIR) {
-            return -EISDIR;
-        }
-        if (dst_type == VFS_DISK_TYPE_DIR) {
-            struct vnode *dst_vn = get_disk_vnode(dst_ino);
-            if (!dst_vn || !disk_dir_is_empty(dst_vn)) {
-                return -ENOTEMPTY;
+// Call `visit` for each entry at or after byte position `start` until it returns true.
+static bool dir_iterate(struct vnode *dir, size_t start,
+                        bool (*visit)(const struct vfs_disk_dirent *de, size_t next, void *arg), void *arg)
+{
+    for (size_t base = start - start % BLOCK_SIZE; base < dir->size; base += BLOCK_SIZE) {
+        uint32_t block;
+        uint8_t *data = dir_block(dir, base, &block);
+        struct vfs_disk_dirent *de;
+        // Records may have been merged since `start` was issued, so walk from the block start.
+        for (size_t off = 0; data && off < BLOCK_SIZE && (de = entry_at(data, off)); off += de->rec_len) {
+            if (base + off >= start && de->ino != 0 && visit(de, base + off + de->rec_len, arg)) {
+                return true;
             }
         }
-
-        struct vfs_disk_dirent repl;
-        memset(&repl, 0, sizeof(repl));
-        repl.ino = src_ino;
-        size_t nlen = disk_strlen(new_name);
-        if (nlen >= VFS_DISK_NAME_MAX) {
-            nlen = VFS_DISK_NAME_MAX - 1;
-        }
-        memcpy(repl.name, new_name, nlen);
-        repl.name[nlen] = '\0';
-        if (disk_file_write(new_dir, dst_slot * sizeof(repl), &repl, sizeof(repl), 0) !=
-            (ssize_t)sizeof(repl)) {
-            return -EIO;
-        }
-        free_disk_inode(dst_ino);
-    } else {
-        int add_err = disk_dir_add_entry(new_dir, src_ino, new_name);
-        if (add_err != 0) {
-            return add_err;
-        }
     }
-
-    struct vfs_disk_dirent empty;
-    memset(&empty, 0, sizeof(empty));
-    if (disk_file_write(old_dir, old_slot * sizeof(empty), &empty, sizeof(empty), 0) !=
-        (ssize_t)sizeof(empty)) {
-        return -EIO;
-    }
-    return 0;
+    return false;
 }
 
-static ssize_t disk_dir_getdents64(struct vnode *dir, size_t *offset, void *buf, size_t len)
+static bool visit_any(const struct vfs_disk_dirent *de, size_t next, void *arg)
 {
-    uint32_t dir_ino = (uint32_t)(uintptr_t)dir->priv;
-    struct vfs_disk_inode *di = &inode_table[dir_ino];
-    size_t total_entries = di->size / sizeof(struct vfs_disk_dirent);
-
-    uint8_t *out = (uint8_t *)buf;
-    size_t written = 0;
-    struct vfs_disk_dirent de;
-
-    for (size_t idx = *offset; idx < total_entries; idx++) {
-        if (disk_file_read(dir, idx * sizeof(de), &de, sizeof(de), 0) != (ssize_t)sizeof(de)) {
-            break;
-        }
-        if (de.ino == 0) {
-            *offset = idx + 1;
-            continue;
-        }
-        size_t name_len = disk_strlen(de.name);
-        size_t reclen = align_up(offsetof(struct linux_dirent64, d_name) + name_len + 1, 8);
-        if (written + reclen > len) {
-            break;
-        }
-        struct linux_dirent64 *lde = (struct linux_dirent64 *)(out + written);
-        lde->d_ino = de.ino;
-        lde->d_off = (int64_t)(idx + 1);
-        lde->d_reclen = (uint16_t)reclen;
-        lde->d_type = (inode_table[de.ino].type == VFS_DISK_TYPE_DIR) ? DT_DIR : DT_REG;
-        memcpy(lde->d_name, de.name, name_len + 1);
-        written += reclen;
-        *offset = idx + 1;
-    }
-
-    return (ssize_t)written;
+    (void)de;
+    (void)next;
+    (void)arg;
+    return true;
 }
 
-static const struct vnode_ops vfs_disk_file_ops = {
-    .read = disk_file_read,
-    .write = disk_file_write,
-    .truncate = disk_file_truncate,
-    .release = disk_vnode_release,
-};
-
-static const struct vnode_ops vfs_disk_dir_ops = {
-    .lookup = disk_dir_lookup,
-    .create = disk_dir_create,
-    .unlink = disk_dir_unlink,
-    .rename = disk_dir_rename,
-    .getdents64 = disk_dir_getdents64,
-    .release = disk_vnode_release,
-};
-
-struct vnode *vfs_disk_mount(void)
+static bool disk_is_empty(struct vnode *dir)
 {
-    uint8_t *blk0 = (uint8_t *)kmalloc(VFS_DISK_BLOCK_SIZE);
-    if (virtio_blk_read_block(0, blk0) != 0) {
-        kfree(blk0);
-        return NULL;
+    return !dir_iterate(dir, 0, visit_any, NULL);
+}
+
+struct name_query {
+    uint64_t ino;
+    char *name;
+};
+
+static bool visit_name(const struct vfs_disk_dirent *de, size_t next, void *arg)
+{
+    (void)next;
+    struct name_query *q = (struct name_query *)arg;
+    if (de->ino != q->ino) {
+        return false;
     }
+    memcpy(q->name, de->name, de->name_len);
+    q->name[de->name_len] = '\0';
+    return true;
+}
 
-    memcpy(&sb, blk0, sizeof(sb));
-    kfree(blk0);
+static bool disk_name_of(struct vnode *dir, const struct vnode *child, char name[VFS_NAME_MAX + 1])
+{
+    struct name_query q = {.ino = child->ino, .name = name};
+    return child->dev == dir->dev && dir_iterate(dir, 0, visit_name, &q);
+}
 
-    if (sb.magic != VFS_DISK_MAGIC ||
-        (sb.version != 1U && sb.version != VFS_DISK_VERSION) ||
-        sb.block_size != VFS_DISK_BLOCK_SIZE ||
-        sb.inode_count == 0 || sb.inode_count > VFS_DISK_MAX_INODES) {
-        printf("[DISK] invalid vFS superblock (magic=%x version=%u inodes=%u)\n",
-               sb.magic, sb.version, sb.inode_count);
-        return NULL;
+struct dents_query {
+    void *buf;
+    size_t len;
+    size_t used;
+    size_t *offset;
+};
+
+static bool visit_dents(const struct vfs_disk_dirent *de, size_t next, void *arg)
+{
+    struct dents_query *q = (struct dents_query *)arg;
+    if (!vfs_emit_dirent(q->buf, q->len, &q->used, de->ino, (int64_t)next, inode_table[de->ino].mode,
+                         de->name, de->name_len)) {
+        return true;
     }
+    *q->offset = next;
+    return false;
+}
 
-    if (virtio_blk_read_block(sb.bitmap_block, blk_bitmap) != 0) {
-        return NULL;
-    }
+static ssize_t disk_getdents64(struct vnode *dir, size_t *offset, void *buf, size_t len)
+{
+    struct dents_query q = {.buf = buf, .len = len, .offset = offset};
+    bool full = dir_iterate(dir, *offset, visit_dents, &q);
+    return full && q.used == 0 ? -EINVAL : (ssize_t)q.used;
+}
 
-    uint32_t inode_blocks = (sb.inode_count * sizeof(struct vfs_disk_inode)) / VFS_DISK_BLOCK_SIZE;
-    uint32_t inodes_per_blk = VFS_DISK_BLOCK_SIZE / sizeof(struct vfs_disk_inode);
-    for (uint32_t i = 0; i < inode_blocks; i++) {
-        if (virtio_blk_read_block(sb.inode_start_block + i,
-                                  &inode_table[i * inodes_per_blk]) != 0) {
+static const struct vnode_ops disk_file_ops = {
+    .read = disk_read,
+    .write = disk_write,
+    .truncate = disk_truncate,
+    .sync = disk_sync,
+    .statfs = disk_statfs,
+    .release = disk_release,
+};
+
+static const struct vnode_ops disk_symlink_ops = {
+    .read = disk_read,
+    .write = disk_write,
+    .sync = disk_sync,
+    .statfs = disk_statfs,
+    .release = disk_release,
+};
+
+static const struct vnode_ops disk_dir_ops = {
+    .lookup = disk_lookup,
+    .alloc = disk_alloc,
+    .add = disk_add,
+    .remove = disk_remove,
+    .replace = disk_replace,
+    .is_empty = disk_is_empty,
+    .name_of = disk_name_of,
+    .getdents64 = disk_getdents64,
+    .sync = disk_sync,
+    .statfs = disk_statfs,
+    .release = disk_release,
+};
+
+// ===== Mounting =====
+
+static uint8_t *read_blocks(uint32_t start, uint32_t count)
+{
+    uint8_t *mem = (uint8_t *)(uintptr_t)alloc_pages(count);
+    for (uint32_t i = 0; i < count; i++) {
+        if (virtio_blk_read_block(start + i, mem + (size_t)i * BLOCK_SIZE) != 0) {
             return NULL;
         }
     }
+    return mem;
+}
 
-    memset(vnode_cache, 0, sizeof(vnode_cache));
-    return get_disk_vnode(VFS_DISK_ROOT_INO);
+struct vnode *vfs_disk_mount(void)
+{
+    uint8_t *blk0 = (uint8_t *)kmalloc(BLOCK_SIZE);
+    bool ok = virtio_blk_read_block(0, blk0) == 0;
+    memcpy(&sb, blk0, sizeof(sb));
+    kfree(blk0);
+
+    uint64_t disk_blocks = virtio_blk_capacity_sectors() / (BLOCK_SIZE / VIRTIO_BLK_SECTOR_SIZE);
+    if (!ok || sb.magic != VFS_DISK_MAGIC || sb.version != VFS_DISK_VERSION ||
+        sb.block_size != BLOCK_SIZE || sb.total_blocks > disk_blocks ||
+        sb.inode_count <= VFS_DISK_ROOT_INO || sb.data_start >= sb.total_blocks ||
+        (uint64_t)sb.bitmap_blocks * BLOCK_SIZE * 8 < sb.total_blocks ||
+        (uint64_t)sb.inode_blocks * INODES_PER_BLOCK < sb.inode_count) {
+        printf("[DISK] not a vFS v3 image (magic=%x version=%u); rebuild it with `make disk`\n",
+               sb.magic, sb.version);
+        return NULL;
+    }
+
+    bitmap = read_blocks(sb.bitmap_start, sb.bitmap_blocks);
+    inode_table = (struct vfs_disk_inode *)(void *)read_blocks(sb.inode_start, sb.inode_blocks);
+    if (!bitmap || !inode_table) {
+        return NULL;
+    }
+    size_t table_bytes = align_up(sb.inode_count * sizeof(struct vnode *), PAGE_SIZE);
+    vnode_table = (struct vnode **)(uintptr_t)alloc_pages(table_bytes / PAGE_SIZE);
+
+    for (uint32_t b = sb.data_start; b < sb.total_blocks; b++) {
+        free_blocks += !(bitmap[b / 8] & (1U << (b % 8)));
+    }
+    // Reclaim files that were deleted while still open when the system last stopped.
+    for (uint32_t ino = VFS_DISK_ROOT_INO + 1; ino < sb.inode_count; ino++) {
+        if (inode_table[ino].mode != 0 && inode_table[ino].nlink == 0) {
+            free_blocks_from(&inode_table[ino], 0);
+            memset(&inode_table[ino], 0, sizeof(struct vfs_disk_inode));
+            flush_inode(ino);
+        }
+    }
+    return get_vnode(VFS_DISK_ROOT_INO);
 }

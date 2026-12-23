@@ -120,7 +120,7 @@ The following foundational design choices have been formally ratified to guide P
 | **ADR-02** | **Kernel Architecture** | **Monolithic Kernel** | Memory management, scheduling, VFS, and core drivers reside in supervisor mode (`S-mode`), minimizing IPC overhead and accelerating bring-up toward `musl` and LLVM. |
 | **ADR-03** | **POSIX & Syscall ABI** | **Pragmatic POSIX / Linux-RISC-V ABI** | Kernel syscall numbers, `errno` semantics, and core structs align with Linux `asm-generic/unistd.h` so `musl` and LLVM cross-compilation integrate with minimal patching. |
 | **ADR-04** | **Process Creation Model** | **Full `fork`/`execve`, with native `spawn` as a fast path** (revised in Phase 9) | POSIX requires `fork()`, so it is a first-class primitive; `SYS_vos_spawn` remains for callers that need no copy. Originally: processes are created directly from executables without requiring full `fork()` + copy-on-write (COW) page duplication. In `musl`, `posix_spawn` can either map to a dedicated `vOS` spawn syscall or a minimal `vfork`+`execve` path, avoiding `fork()` complexity and multithreaded fork hazards. |
-| **ADR-05** | **Storage & Filesystem** | **Adopted: Custom `vFS v1` over VirtIO-blk** | Abstract VFS (`vnode`/`vnode_ops`) decouples syscalls from storage backends. Persistent storage uses a custom 4 KiB-block `vFS v1` filesystem (`kernel/fs/vfs_disk.c`, `toolchain/mkvfs.py`) over QEMU `virt` VirtIO-blk MMIO (`kernel/drivers/virtio_blk.c`), mounting `/disk`, `/bin`, and `/home` persistently across reboots while keeping `/tmp` in RAM. |
+| **ADR-05** | **Storage & Filesystem** | **Adopted: Custom `vFS` over VirtIO-blk (now v3, see Phase 10)** | Abstract VFS (`vnode`/`vnode_ops`) decouples syscalls from storage backends. Persistent storage uses a custom 4 KiB-block `vFS v1` filesystem (`kernel/fs/vfs_disk.c`, `toolchain/mkvfs.py`) over QEMU `virt` VirtIO-blk MMIO (`kernel/drivers/virtio_blk.c`), mounting `/disk`, `/bin`, and `/home` persistently across reboots while keeping `/tmp` in RAM. |
 | **ADR-06** | **vLang (ex-L25) Language Role** | **C Kernel + Co-Designed vLang First-Party Userland** | The kernel remains compact, freestanding C. User space is brought up with C + `musl` + LLVM first, while **vLang** (`Voltline/vLang`, `vlangc`, `.vl`, evolved from `L25-Compiler`) is co-developed in parallel with modern syntax, C FFI (`extern func`), and `import os;` runtime bindings as the first-party userland language for `vOS`. |
 
 ---
@@ -229,17 +229,25 @@ vOS/
 - **SMP safety:** file system operations are serialized by a mutex, file and vnode reference counts are atomic, and unmapping in multithreaded processes flushes remote TLBs before pages are reused.
 - Verified by `/bin/kernel_test` and scripted interactive job control; `make test` runs its groups in parallel QEMU instances.
 
+### Phase 10: vFS v3 and POSIX File Semantics (Completed)
+- **On-disk format:** `kernel/fs/vfs_disk.c` and `toolchain/mkvfs.py` implement vFS v3: 128-byte inodes with owner, group, link count, and nanosecond timestamps; 8192 inodes by default; multi-block bitmaps; packed directory entries with names up to 255 bytes. Older images are not readable and must be rebuilt with `make`. `toolchain/fsckvfs.py` verifies an image, and the smoke tests run it on every disk they used.
+- **VFS core:** paths are resolved vnode by vnode instead of as strings, which gives correct symbolic links, `..`, mounts, directory descriptors for every `*at` call, and a working directory that survives renames. vFS is the root file system, with tmpfs on `/tmp` and devfs on `/dev`.
+- **Semantics:** hard links, FIFOs, deletion of open files, atomic `rename`, `umask`, permission checks with real, effective, and saved IDs and supplementary groups, set-user-ID execution, sticky directories, `utimensat`, `statvfs`, record locks, open-file-description locks, and `flock`.
+- **Devices:** `/dev/fd` (process substitution in Bash), `/dev/std{in,out,err}`, `/dev/zero`, `/dev/full`, and `/dev/urandom` backed by a ChaCha20 generator seeded from the device tree.
+- **Descriptors and execution:** a syscall holds references to the files it uses, so another thread can close them safely. `execve` accepts 128 KiB of arguments and requires execute permission.
+- **Performance:** a 4 MiB write-through block cache. Native `vlangc` + `llc` + `ld.lld` compilation in the smoke test takes about 10 s instead of over a minute.
+- **Known limits:** there is no journal, so a crash in the middle of an operation can leak blocks or inodes; one mutex serializes all file system operations; only regular files and FIFOs can be made with `mknod`; `readdir` does not report `.` and `..`, which POSIX permits.
+
 ---
 
-## 7. Next Horizons (Post-Phase 9)
+## 7. Next Horizons (Post-Phase 10)
 
 The target is the mandatory part of **POSIX.1-2024** plus threads, `mmap`, and job control, measured with musl `libc-test` and the Open POSIX Test Suite. The user-facing goal is a complete Bash environment, then **fish**.
 
-1. **Phase 10, file system (vFS v3) and descriptors:** owner, timestamps, link count, and real permissions in inodes; symbolic and hard links; FIFOs; `/dev/fd` (needed by Bash process substitution), `/dev/zero`, `/dev/urandom`; descriptor-relative `*at` calls and `fchdir`; file locks; more than 512 inodes. Descriptors need per-use references so that a concurrent `close()` in another thread is safe.
-2. **Phase 11, Bash environment:** standalone core utilities (`ls`, `cat`, `mkdir`, `rm`, `mv`, `ln`, `chmod`, `date`, `sleep`, `ps`, `sed`, `awk`, ...), as vLang programs or a ported suite; standard options such as `head -2` and `wc -c` in the existing ones; `/etc/passwd`, `/etc/profile`, and a terminfo database.
-3. **Phase 12, memory management:** VMAs, demand paging, copy-on-write `fork`, shared and file-backed `mmap`, real `PROT_NONE`, stack growth, and `ENOMEM` instead of a panic when memory runs out.
-4. **Phase 13, terminals and IPC:** pseudo-terminals, multiple sessions with controlling terminals, Unix domain sockets, POSIX shared memory, semaphores, and timers.
-5. **Phase 14, fish:** port fish on top of phases 10-13. fish 3.7 is C++ and fits the existing `libc++` toolchain; fish 4 is written in Rust and needs a Rust target for vOS first.
-6. **Later:** full TCP (retransmission, congestion control, passive open over VirtIO-net), DNS, dynamic linking, and ASLR.
+1. **Phase 11, Bash environment:** standalone core utilities (`ls`, `cat`, `mkdir`, `rm`, `mv`, `ln`, `chmod`, `date`, `sleep`, `ps`, `sed`, `awk`, ...), as vLang programs or a ported suite; standard options such as `head -2` and `wc -c` in the existing ones; `/etc/passwd`, `/etc/profile`, and a terminfo database.
+2. **Phase 12, memory management:** VMAs, demand paging, copy-on-write `fork`, shared and file-backed `mmap`, real `PROT_NONE`, stack growth, and `ENOMEM` instead of a panic when memory runs out.
+3. **Phase 13, terminals and IPC:** pseudo-terminals, multiple sessions with controlling terminals, Unix domain sockets, POSIX shared memory, semaphores, and timers.
+4. **Phase 14, fish:** port fish on top of phases 11-13. fish 3.7 is C++ and fits the existing `libc++` toolchain; fish 4 is written in Rust and needs a Rust target for vOS first.
+5. **Later:** full TCP (retransmission, congestion control, passive open over VirtIO-net), DNS, dynamic linking, and ASLR.
 
-Known simplifications to remove along the way: `statfs`, `fchmod`, `fsync`, and `setsockopt` report success without doing anything, and only one global console terminal exists.
+Known simplifications to remove along the way: `setsockopt`, `madvise`, and `membarrier` report success without doing anything, and only one global console terminal exists.

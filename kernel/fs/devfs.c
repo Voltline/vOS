@@ -1,0 +1,176 @@
+// FILE: kernel/fs/devfs.c
+// Device nodes, /dev/fd, and the kernel random number source
+
+#include "kernel.h"
+#include "mm.h"
+#include "proc.h"
+#include "random.h"
+#include "syscall.h"
+#include "tty.h"
+#include "vfs.h"
+
+static ssize_t null_read(struct vnode *vn, size_t offset, void *buf, size_t len, int flags)
+{
+    (void)vn;
+    (void)offset;
+    (void)buf;
+    (void)len;
+    (void)flags;
+    return 0;
+}
+
+static ssize_t null_write(struct vnode *vn, size_t offset, const void *buf, size_t len, int flags)
+{
+    (void)vn;
+    (void)offset;
+    (void)buf;
+    (void)flags;
+    return (ssize_t)len;
+}
+
+static ssize_t zero_read(struct vnode *vn, size_t offset, void *buf, size_t len, int flags)
+{
+    (void)vn;
+    (void)offset;
+    (void)flags;
+    memset(buf, 0, len);
+    return (ssize_t)len;
+}
+
+static ssize_t full_write(struct vnode *vn, size_t offset, const void *buf, size_t len, int flags)
+{
+    (void)vn;
+    (void)offset;
+    (void)buf;
+    (void)len;
+    (void)flags;
+    return -ENOSPC;
+}
+
+static ssize_t random_read(struct vnode *vn, size_t offset, void *buf, size_t len, int flags)
+{
+    (void)vn;
+    (void)offset;
+    (void)flags;
+    random_bytes(buf, len);
+    return (ssize_t)len;
+}
+
+static ssize_t random_write(struct vnode *vn, size_t offset, const void *buf, size_t len, int flags)
+{
+    (void)vn;
+    (void)offset;
+    (void)flags;
+    random_mix(buf, len);
+    return (ssize_t)len;
+}
+
+static const struct vnode_ops null_ops = {.read = null_read, .write = null_write};
+static const struct vnode_ops zero_ops = {.read = zero_read, .write = null_write};
+static const struct vnode_ops full_ops = {.read = zero_read, .write = full_write};
+static const struct vnode_ops random_ops = {.read = random_read, .write = random_write};
+
+// ===== /dev/fd =====
+
+static struct vnode fd_nodes[PROC_MAX_FDS];
+
+static struct vnode *fd_lookup(struct vnode *dir, const char *name)
+{
+    (void)dir;
+    int fd = 0;
+    const char *p = name;
+    while (*p >= '0' && *p <= '9' && fd < PROC_MAX_FDS) {
+        fd = fd * 10 + (*p++ - '0');
+    }
+    if (*p || p == name || (name[0] == '0' && name[1]) || fd >= PROC_MAX_FDS ||
+        !proc_fd_is_open(fd)) {
+        return NULL;
+    }
+    return &fd_nodes[fd];
+}
+
+static ssize_t fd_getdents64(struct vnode *dir, size_t *offset, void *buf, size_t len)
+{
+    (void)dir;
+    size_t used = 0;
+    for (; *offset < PROC_MAX_FDS; (*offset)++) {
+        int fd = (int)*offset;
+        if (!proc_fd_is_open(fd)) {
+            continue;
+        }
+        char name[4];
+        size_t n = 0;
+        if (fd >= 100) {
+            name[n++] = (char)('0' + fd / 100);
+        }
+        if (fd >= 10) {
+            name[n++] = (char)('0' + fd / 10 % 10);
+        }
+        name[n++] = (char)('0' + fd % 10);
+        if (!vfs_emit_dirent(buf, len, &used, fd_nodes[fd].ino, fd + 1, S_IFCHR, name, n)) {
+            break;
+        }
+    }
+    return (ssize_t)used;
+}
+
+static const struct vnode_ops fd_dir_ops = {.lookup = fd_lookup, .getdents64 = fd_getdents64};
+
+// ===== Tree =====
+
+static void add_node(struct vnode *dir, const char *name, struct vnode *vn, const struct vnode_ops *ops)
+{
+    vn->ops = ops;
+    vn->dev = DEV_DEVFS;
+    vn->nlink = 1;
+    dir->ops->add(dir, name, vn);
+}
+
+static void add_device(struct vnode *dir, const char *name, uint64_t rdev, uint32_t perm,
+                       const struct vnode_ops *ops)
+{
+    struct vnode *vn = dir->ops->alloc(dir, S_IFCHR | perm);
+    vn->rdev = rdev;
+    add_node(dir, name, vn, ops);
+}
+
+static void add_symlink(struct vnode *dir, const char *name, const char *target, size_t len)
+{
+    struct vnode *vn = dir->ops->alloc(dir, S_IFLNK | 0777);
+    vn->nlink = 1;
+    vn->ops->write(vn, 0, target, len, 0);
+    dir->ops->add(dir, name, vn);
+}
+
+#define MKDEV(major, minor) (((uint64_t)(major) << 8) | (minor))
+
+struct vnode *devfs_create_root(void)
+{
+    struct vnode *root = tmpfs_create_root(0755);
+    add_device(root, "null", MKDEV(1, 3), 0666, &null_ops);
+    add_device(root, "zero", MKDEV(1, 5), 0666, &zero_ops);
+    add_device(root, "full", MKDEV(1, 7), 0666, &full_ops);
+    add_device(root, "random", MKDEV(1, 8), 0666, &random_ops);
+    add_device(root, "urandom", MKDEV(1, 9), 0666, &random_ops);
+    add_device(root, "tty", MKDEV(5, 0), 0666, &tty_ops);
+    add_device(root, "console", MKDEV(5, 1), 0600, &tty_ops);
+
+    struct vnode *fd_dir = root->ops->alloc(root, S_IFDIR | 0555);
+    add_node(root, "fd", fd_dir, &fd_dir_ops);
+    for (int i = 0; i < PROC_MAX_FDS; i++) {
+        vnode_init(&fd_nodes[i], S_IFCHR | 0666);
+        fd_nodes[i].type = VNODE_FD;
+        fd_nodes[i].dev = DEV_DEVFS;
+        fd_nodes[i].ino = 1000 + (uint64_t)i;
+        fd_nodes[i].rdev = (uint64_t)i;
+        fd_nodes[i].nlink = 1;
+    }
+    add_symlink(root, "stdin", "/dev/fd/0", 9);
+    add_symlink(root, "stdout", "/dev/fd/1", 9);
+    add_symlink(root, "stderr", "/dev/fd/2", 9);
+
+    struct vnode *shm = root->ops->alloc(root, S_IFDIR | S_ISVTX | 0777);
+    shm->nlink = 2;
+    root->ops->add(root, "shm", shm);
+    return root;
+}

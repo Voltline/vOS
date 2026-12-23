@@ -822,12 +822,12 @@ static const struct vnode_ops net_socket_ops = {
 static struct vnode *make_socket_vnode(int idx)
 {
     struct vnode *vn = (struct vnode *)kzalloc(sizeof(struct vnode));
-    vn->type = VNODE_SOCKET;
+    vnode_init(vn, S_IFSOCK | 0777);
+    vn->dev = DEV_SOCKET;
     vn->ino = next_sock_ino++;
-    vn->mode = S_IFSOCK | 0666;
+    vn->nlink = 1;
     vn->ops = &net_socket_ops;
     vn->priv = (void *)(uintptr_t)idx;
-    vn->refcount = 1;
     return vn;
 }
 

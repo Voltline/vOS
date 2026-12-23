@@ -8,6 +8,7 @@
 #include "net.h"
 #include "plic.h"
 #include "proc.h"
+#include "random.h"
 #include "smp.h"
 #include "trap.h"
 #include "tty.h"
@@ -85,13 +86,20 @@ static void mm_self_test(void)
            pmm_free_pages(), pmm_total_pages(), READ_CSR(satp));
 }
 
-void kernel_main(uint64_t boot_hartid)
+void kernel_main(uint64_t boot_hartid, const uint8_t *dtb)
 {
     memset(__bss, 0, (size_t)(__bss_end - __bss));
     smp_init_boot_hart(boot_hartid);
     printf("%s\n\nWelcome to vOS (RV64)!\n%s", GREEN, CLEAR);
 
     trap_init();
+
+    // Seed the random number generator from the device tree, which includes a fresh rng-seed.
+    // It is only reachable until paging is enabled.
+    if (dtb) {
+        size_t dtb_size = ((size_t)dtb[4] << 24) | ((size_t)dtb[5] << 16) | ((size_t)dtb[6] << 8) | dtb[7];
+        random_mix(dtb, dtb_size < 0x100000 ? dtb_size : 0x100000);
+    }
 
     pmm_init();
     printf("[INIT] PMM ready: %lu pages (%lu MiB)\n",
@@ -103,8 +111,7 @@ void kernel_main(uint64_t boot_hartid)
 
     kheap_init();
     mm_self_test();
-
-    vfs_init();
+    proc_init();
 
     if (!virtio_blk_init()) {
         PANIC("kernel_main: no VirtIO-blk device found (attach disk.img via QEMU)");
@@ -115,27 +122,12 @@ void kernel_main(uint64_t boot_hartid)
 
     struct vnode *disk_root = vfs_disk_mount();
     if (!disk_root) {
-        PANIC("kernel_main: failed to mount vFS v1 on VirtIO-blk");
+        PANIC("kernel_main: failed to mount vFS v3 on VirtIO-blk");
     }
-    vfs_mount_vnode("/disk", disk_root);
+    vfs_mount(NULL, disk_root);
+    vfs_init();
+    printf("[INIT] VFS ready (vFS v3 root, tmpfs on /tmp, devfs on /dev)\n");
 
-    // Mount /bin, /home, and /usr directly from persistent vFS disk root.
-    struct vnode *disk_bin = disk_root->ops->lookup(disk_root, "bin");
-    struct vnode *disk_home = disk_root->ops->lookup(disk_root, "home");
-    struct vnode *disk_usr = disk_root->ops->lookup(disk_root, "usr");
-    if (!disk_bin) {
-        PANIC("kernel_main: /bin missing from vFS disk image");
-    }
-    vfs_mount_vnode("/bin", disk_bin);
-    if (disk_home) {
-        vfs_mount_vnode("/home", disk_home);
-    }
-    if (disk_usr) {
-        vfs_mount_vnode("/usr", disk_usr);
-    }
-    printf("[INIT] VFS ready (/dev, /tmp, /disk, /bin, /home mounted on vFS v2)\n");
-
-    proc_init();
     tty_init();
     net_init();
     plic_init_hart(boot_hartid);
@@ -175,7 +167,7 @@ __attribute__((section(".text.boot")))
 __attribute__((naked))
 void boot(void)
 {
-    // OpenSBI enters with a0 = hartid, a1 = dtb. Keep a0 intact for kernel_main(boot_hartid).
+    // OpenSBI enters with a0 = hartid, a1 = dtb. Keep both for kernel_main().
     __asm__ __volatile__(
         "mv tp, a0\n"
         "la sp, __stack_top\n"

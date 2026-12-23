@@ -16,6 +16,8 @@
 #define O_APPEND    00002000
 #define O_NONBLOCK  00004000
 #define O_DIRECTORY 00200000
+#define O_NOFOLLOW  00400000
+#define O_PATH      010000000
 #define O_CLOEXEC   02000000
 
 // poll events (Linux ABI)
@@ -75,10 +77,15 @@ struct linux_winsize {
 };
 
 #define AT_FDCWD      (-100)
+#define AT_SYMLINK_NOFOLLOW 0x100
 #define AT_REMOVEDIR  0x200
+#define AT_EACCESS    0x200
+#define AT_SYMLINK_FOLLOW 0x400
 #define AT_EMPTY_PATH 0x1000
 
-#define VFS_PATH_MAX  256
+#define VFS_PATH_MAX  4096
+#define VFS_NAME_MAX  255
+#define VFS_SYMLINK_MAX_DEPTH 40
 
 // lseek whence
 #define SEEK_SET 0
@@ -91,7 +98,16 @@ struct linux_winsize {
 #define S_IFCHR  0020000
 #define S_IFDIR  0040000
 #define S_IFREG  0100000
+#define S_IFLNK  0120000
 #define S_IFSOCK 0140000
+#define S_ISUID  0004000
+#define S_ISGID  0002000
+#define S_ISVTX  0001000
+
+// access() modes
+#define R_OK 4
+#define W_OK 2
+#define X_OK 1
 
 // Linux RV64 (asm-generic/stat.h) 128-byte struct stat layout
 struct linux_stat {
@@ -116,21 +132,47 @@ struct linux_stat {
     uint32_t __unused[2];
 };
 
+struct linux_statfs {
+    uint64_t f_type;
+    uint64_t f_bsize;
+    uint64_t f_blocks;
+    uint64_t f_bfree;
+    uint64_t f_bavail;
+    uint64_t f_files;
+    uint64_t f_ffree;
+    int32_t  f_fsid[2];
+    uint64_t f_namelen;
+    uint64_t f_frsize;
+    uint64_t f_flags;
+    uint64_t f_spare[4];
+};
+
 enum vnode_type {
     VNODE_FILE = 1,
     VNODE_DIR,
     VNODE_CHARDEV,
-    VNODE_PIPE,
+    VNODE_PIPE, // Anonymous pipe or named FIFO
     VNODE_SOCKET,
+    VNODE_SYMLINK,
+    VNODE_FD, // /dev/fd/N: opening it duplicates descriptor N
 };
+
+// st_dev values
+#define DEV_DISK   1
+#define DEV_TMPFS  2
+#define DEV_DEVFS  3
+#define DEV_PIPE   4
+#define DEV_SOCKET 5
 
 struct vnode;
 
 // Linux getdents64 d_type constants
 #define DT_UNKNOWN 0
+#define DT_FIFO    1
 #define DT_CHR     2
 #define DT_DIR     4
 #define DT_REG     8
+#define DT_LNK     10
 
 struct linux_dirent64 {
     uint64_t d_ino;
@@ -140,27 +182,52 @@ struct linux_dirent64 {
     char     d_name[];
 };
 
+// File system operations. All of them run with the VFS mutex held, except `read` and `write` of
+// pipes, sockets, and devices. The VFS layer performs permission and type checks, and keeps
+// link counts, timestamps, and directory parents up to date.
 struct vnode_ops {
     ssize_t (*read)(struct vnode *vn, size_t offset, void *buf, size_t len, int flags);
     ssize_t (*write)(struct vnode *vn, size_t offset, const void *buf, size_t len, int flags);
     int (*truncate)(struct vnode *vn, size_t new_size);
+    // Directories. lookup() returns a borrowed reference that is valid while the entry exists.
     struct vnode *(*lookup)(struct vnode *dir, const char *name);
-    struct vnode *(*create)(struct vnode *dir, const char *name, enum vnode_type type);
-    int (*unlink)(struct vnode *dir, const char *name, bool is_dir);
-    int (*rename)(struct vnode *old_dir, const char *old_name,
-                  struct vnode *new_dir, const char *new_name);
+    struct vnode *(*alloc)(struct vnode *dir, uint32_t mode); // New unlinked inode, one reference
+    int (*add)(struct vnode *dir, const char *name, struct vnode *vn);
+    int (*remove)(struct vnode *dir, const char *name);
+    int (*replace)(struct vnode *dir, const char *name, struct vnode *vn); // Existing entry
+    bool (*is_empty)(struct vnode *dir);
+    bool (*name_of)(struct vnode *dir, const struct vnode *child, char name[VFS_NAME_MAX + 1]);
     ssize_t (*getdents64)(struct vnode *dir, size_t *offset, void *buf, size_t len);
-    void (*release)(struct vnode *vn);
+    void (*sync)(struct vnode *vn); // Persist metadata
+    void (*statfs)(struct vnode *vn, struct linux_statfs *st);
+    void (*release)(struct vnode *vn); // Last reference dropped
 };
+
+struct pipe_buf;
+struct file_lock;
 
 struct vnode {
     enum vnode_type type;
+    uint32_t dev;
     uint64_t ino;
-    uint32_t mode;
+    uint32_t mode; // Type and permission bits
+    uint32_t nlink;
+    uint32_t uid;
+    uint32_t gid;
+    uint64_t rdev;
     size_t size;
+    uint64_t atime; // Nanoseconds since the epoch
+    uint64_t mtime;
+    uint64_t ctime;
     const struct vnode_ops *ops;
     void *priv;
+    // One reference is held by the file system while nlink > 0, one per user otherwise.
     int refcount;
+    struct vnode *parent;  // Directories only; NULL once removed
+    struct vnode *mounted; // Root of the file system mounted on this directory
+    struct vnode *covers;  // For such a root: the directory it is mounted on
+    struct pipe_buf *pipe; // Pipes and FIFOs that are open
+    struct file_lock *locks;
 };
 
 struct file {
@@ -170,17 +237,45 @@ struct file {
     int refcount;
 };
 
-void vfs_init(void);
-int vfs_normalize_path(const char *cwd, const char *path, char *out, size_t out_size);
-int vfs_mkdir(const char *path);
-int vfs_unlink(const char *path, bool is_dir);
-int vfs_rename(const char *old_path, const char *new_path);
-int vfs_mount_vnode(const char *path, struct vnode *target);
-int vfs_register_ro_file(const char *path, const void *data, size_t size);
+struct vattr {
+    bool set_mode, set_uid, set_gid, set_atime, set_mtime;
+    uint32_t mode, uid, gid;
+    uint64_t atime, mtime;
+};
 
-struct file *vfs_open(const char *path, int flags, int *out_err);
-struct file *vfs_file_from_vnode(struct vnode *vn, int flags);
-int vfs_pipe(struct file **out_r, struct file **out_w);
+void vfs_init(void);
+int vfs_mount(const char *path, struct vnode *fs_root); // NULL path mounts the root
+void vnode_init(struct vnode *vn, uint32_t mode);
+struct vnode *vnode_get(struct vnode *vn);
+void vnode_put(struct vnode *vn);
+uint64_t realtime_ns(void);
+
+// Path operations. `at` is the directory relative paths start from (NULL: current directory).
+int vfs_openat(struct vnode *at, const char *path, int flags, uint32_t mode, struct file **out);
+int vfs_lookupat(struct vnode *at, const char *path, bool follow, struct vnode **out); // Referenced
+int vfs_mkdirat(struct vnode *at, const char *path, uint32_t mode);
+int vfs_mknodat(struct vnode *at, const char *path, uint32_t mode);
+int vfs_symlinkat(const char *target, struct vnode *at, const char *path);
+int vfs_linkat(struct vnode *old_at, const char *old_path, struct vnode *new_at,
+               const char *new_path, bool follow);
+int vfs_unlinkat(struct vnode *at, const char *path, bool is_dir);
+int vfs_renameat(struct vnode *old_at, const char *old_path, struct vnode *new_at,
+                 const char *new_path, bool no_replace);
+int vfs_getcwd(char *buf, size_t size);
+// Read a whole executable, checking permission. The caller drops the vnode reference.
+int vfs_read_exec(const char *path, void **out_buf, size_t *out_size, struct vnode **out_vn);
+void vfs_free_file_buf(void *buf, size_t size);
+
+// Vnode operations
+ssize_t vfs_readlink(struct vnode *vn, char *buf, size_t len);
+void vfs_stat(struct vnode *vn, struct linux_stat *st);
+void vfs_statfs(struct vnode *vn, struct linux_statfs *st);
+int vfs_setattr(struct vnode *vn, const struct vattr *attr, bool times_now);
+int vfs_access(struct vnode *vn, int mode, bool effective_ids);
+int vfs_truncate(struct vnode *vn, size_t new_size);
+
+// Open files
+struct file *vfs_file_from_vnode(struct vnode *vn, int flags); // Consumes the vnode reference
 void vfs_close(struct file *f);
 struct file *vfs_dup(struct file *f);
 ssize_t vfs_read(struct file *f, void *buf, size_t len);
@@ -188,12 +283,38 @@ ssize_t vfs_write(struct file *f, const void *buf, size_t len);
 ssize_t vfs_pread(struct file *f, void *buf, size_t len, size_t offset);
 ssize_t vfs_pwrite(struct file *f, const void *buf, size_t len, size_t offset);
 int64_t vfs_lseek(struct file *f, int64_t offset, int whence);
-int vfs_fstat(struct file *f, struct linux_stat *st);
-int vfs_stat(const char *path, struct linux_stat *st);
-int vfs_ftruncate(struct file *f, size_t new_size);
-int vfs_truncate(const char *path, size_t new_size);
-bool vfs_is_dir(const char *path);
 ssize_t vfs_getdents64(struct file *f, void *buf, size_t len);
-int vfs_read_file_all(const char *path, void **out_buf, size_t *out_size);
-void vfs_free_file_buf(void *buf, size_t size);
 short vfs_poll_events(struct file *f, short events);
+// Append one directory entry to a getdents64 buffer. Returns false if it does not fit.
+bool vfs_emit_dirent(void *buf, size_t len, size_t *used, uint64_t ino, int64_t next_offset,
+                     uint32_t mode, const char *name, size_t name_len);
+
+// kernel/fs/tmpfs.c, devfs.c
+struct vnode *tmpfs_create_root(uint32_t mode);
+struct vnode *devfs_create_root(void);
+
+// kernel/fs/pipe.c
+extern const struct vnode_ops pipe_ops;
+int vfs_pipe(struct file **out_r, struct file **out_w);
+int pipe_open_fifo(struct vnode *vn, int flags); // May block for a peer
+void pipe_close_end(struct vnode *vn, int flags);
+short pipe_poll(struct vnode *vn, int flags, short events);
+ssize_t pipe_read(struct vnode *vn, size_t offset, void *buf, size_t len, int flags);
+ssize_t pipe_write(struct vnode *vn, size_t offset, const void *buf, size_t len, int flags);
+
+// kernel/fs/lock.c: advisory locks
+struct linux_flock {
+    int16_t l_type;
+    int16_t l_whence;
+    int64_t l_start;
+    int64_t l_len;
+    int32_t l_pid;
+    int32_t pad;
+};
+#define F_RDLCK 0
+#define F_WRLCK 1
+#define F_UNLCK 2
+long lock_fcntl(struct file *f, struct linux_flock *fl, bool ofd, bool get, bool wait);
+long lock_flock(struct file *f, int op);
+void lock_release_process(struct vnode *vn, const void *group); // Any close() by the process
+void lock_release_file(struct vnode *vn, const struct file *f); // Last close of an open file

@@ -10,10 +10,9 @@
 
 #define PROC_MAX          64
 #define PROC_MAX_FDS      64
-#define PROC_MAX_ARGS     128
-#define PROC_ARG_MAX_LEN  256
-#define PROC_MAX_ENVS     64
-#define PROC_ENV_MAX_LEN  256
+#define PROC_ARG_MAX      131072UL // Total size of argument and environment strings
+#define PROC_MAX_ARGS     4096     // Entries in each of argv and envp
+#define PROC_MAX_GROUPS   16
 #define PROC_KSTACK_PAGES 4
 #define PROC_KSTACK_SIZE  (PROC_KSTACK_PAGES * 4096UL)
 
@@ -187,7 +186,11 @@ struct proc_group {
     vaddr_t brk_base;
     vaddr_t brk_cur;
     vaddr_t mmap_next;
-    char cwd[VFS_PATH_MAX];
+    struct vnode *cwd; // Referenced; NULL means the root directory
+    uint32_t uid, euid, suid;
+    uint32_t gid, egid, sgid;
+    int ngroups;
+    uint32_t groups[PROC_MAX_GROUPS];
     struct file *fds[PROC_MAX_FDS];
     uint8_t fd_flags[PROC_MAX_FDS];
     struct proc_sigaction sigactions[NSIG];
@@ -221,6 +224,11 @@ struct process {
     struct ksiginfo siginfo[NSIG];
     vaddr_t altstack_sp;
     size_t altstack_size;
+
+    // Files used by the current syscall. They stay referenced until it returns, so another
+    // thread can close the descriptors meanwhile.
+    struct file *held[4];
+    int nheld;
 
     // Syscall restart state
     bool in_syscall;
@@ -297,7 +305,12 @@ void siginfo_to_user(uint32_t out[32], int sig, const struct ksiginfo *info);
 
 int proc_fd_alloc(struct process *p, struct file *f);
 int proc_fd_alloc_flags(struct process *p, struct file *f, uint8_t fd_flags);
+// Look up a descriptor for the duration of the current syscall.
 struct file *proc_fd_get(struct process *p, int fd);
+// Look up a descriptor of the current process; the caller must vfs_close() the result.
+struct file *proc_fd_ref(int fd);
+bool proc_fd_is_open(int fd);
+void proc_release_held(void);
 int proc_fd_get_flags(struct process *p, int fd);
 int proc_fd_set_flags(struct process *p, int fd, uint8_t fd_flags);
 int proc_fd_close(struct process *p, int fd);

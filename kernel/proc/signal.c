@@ -186,6 +186,14 @@ static struct ksiginfo user_info(int code)
     return (struct ksiginfo){.code = code, .pid = cur ? cur->tgid : 0};
 }
 
+// Unprivileged processes may only signal processes of the same user, or continue their session.
+static bool may_signal(const struct proc_group *target, int sig)
+{
+    const struct proc_group *g = proc_current()->group;
+    return !g || g->euid == 0 || g->euid == target->uid || g->euid == target->suid ||
+           g->uid == target->uid || g->uid == target->suid || (sig == SIGCONT && g->sid == target->sid);
+}
+
 static int send_matching(int tgid, int pgid, int sig)
 {
     if (sig < 0 || sig >= NSIG) {
@@ -193,7 +201,8 @@ static int send_matching(int tgid, int pgid, int sig)
     }
     struct ksiginfo info = user_info(SI_USER);
     int self = proc_current()->tgid;
-    bool found = false;
+    int ret = -ESRCH;
+    bool checked = !proc_current()->in_syscall; // The TTY sends signals from interrupts
     spin_lock(&proc_lock);
     for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
         struct process *p = &procs[i];
@@ -203,13 +212,18 @@ static int send_matching(int tgid, int pgid, int sig)
         bool match = tgid > 0 ? p->tgid == tgid
                    : pgid > 0 ? p->group->pgid == pgid
                               : (p->tgid != 1 && p->tgid != self); // kill(-1, sig)
-        if (match) {
-            found = true;
+        if (!match) {
+            continue;
+        }
+        if (checked || may_signal(p->group, sig)) {
             send_locked(NULL, p->group, sig, &info);
+            ret = 0;
+        } else if (ret != 0) {
+            ret = -EPERM;
         }
     }
     spin_unlock(&proc_lock);
-    return found ? 0 : -ESRCH;
+    return ret;
 }
 
 int proc_send_pgrp_signal(int pgid, int sig)
@@ -240,8 +254,10 @@ int proc_send_thread_signal(int tgid, int tid, int sig)
         struct process *p = &procs[i];
         if (p->pid == tid && p->group && p->state != PROC_UNUSED && p->state != PROC_EXITED &&
             p->state != PROC_ZOMBIE_THREAD && (tgid <= 0 || p->tgid == tgid)) {
-            send_locked(p, p->group, sig, &info);
-            ret = 0;
+            ret = may_signal(p->group, sig) ? 0 : -EPERM;
+            if (ret == 0) {
+                send_locked(p, p->group, sig, &info);
+            }
             break;
         }
     }

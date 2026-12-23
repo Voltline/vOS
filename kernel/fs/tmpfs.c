@@ -1,0 +1,275 @@
+// FILE: kernel/fs/tmpfs.c
+// In-memory file system storing file contents in individually allocated pages
+
+#include "kernel.h"
+#include "mm.h"
+#include "syscall.h"
+#include "vfs.h"
+
+// Leave this much memory to the rest of the system.
+#define TMPFS_RESERVE_PAGES 4096UL
+
+struct tmpfs_entry {
+    struct tmpfs_entry *next;
+    size_t cookie; // Position for getdents64; stable while other entries come and go
+    struct vnode *vnode;
+    size_t name_len;
+    char name[];
+};
+
+struct tmpfs_node {
+    struct tmpfs_entry *children; // Directories: ordered by cookie
+    size_t next_cookie;
+    uint8_t **pages; // Files and symlinks: NULL entries are holes
+    size_t page_slots;
+};
+
+static const struct vnode_ops tmpfs_file_ops;
+static const struct vnode_ops tmpfs_dir_ops;
+static uint64_t next_ino = 1;
+
+static size_t name_length(const char *s)
+{
+    size_t n = 0;
+    while (s[n]) {
+        n++;
+    }
+    return n;
+}
+
+static struct tmpfs_node *node_of(const struct vnode *vn)
+{
+    return (struct tmpfs_node *)vn->priv;
+}
+
+static struct vnode *tmpfs_alloc(struct vnode *dir, uint32_t mode)
+{
+    (void)dir;
+    struct vnode *vn = (struct vnode *)kzalloc(sizeof(struct vnode));
+    vnode_init(vn, mode);
+    vn->dev = DEV_TMPFS;
+    vn->ino = next_ino++;
+    vn->priv = kzalloc(sizeof(struct tmpfs_node));
+    vn->ops = vn->type == VNODE_DIR ? &tmpfs_dir_ops : &tmpfs_file_ops;
+    return vn;
+}
+
+struct vnode *tmpfs_create_root(uint32_t mode)
+{
+    struct vnode *vn = tmpfs_alloc(NULL, S_IFDIR | mode);
+    vn->nlink = 2;
+    return vn;
+}
+
+static void free_pages_from(struct tmpfs_node *tn, size_t first)
+{
+    for (size_t i = first; i < tn->page_slots; i++) {
+        if (tn->pages[i]) {
+            free_page((paddr_t)(uintptr_t)tn->pages[i]);
+            tn->pages[i] = NULL;
+        }
+    }
+}
+
+static void tmpfs_release(struct vnode *vn)
+{
+    struct tmpfs_node *tn = node_of(vn);
+    free_pages_from(tn, 0);
+    kfree(tn->pages);
+    kfree(tn);
+    kfree(vn);
+}
+
+static ssize_t tmpfs_read(struct vnode *vn, size_t offset, void *buf, size_t len, int flags)
+{
+    (void)flags;
+    if (offset >= vn->size) {
+        return 0;
+    }
+    if (len > vn->size - offset) {
+        len = vn->size - offset;
+    }
+    struct tmpfs_node *tn = node_of(vn);
+    for (size_t done = 0; done < len;) {
+        size_t idx = (offset + done) / PAGE_SIZE;
+        size_t off = (offset + done) % PAGE_SIZE;
+        size_t chunk = PAGE_SIZE - off < len - done ? PAGE_SIZE - off : len - done;
+        if (idx < tn->page_slots && tn->pages[idx]) {
+            memcpy((uint8_t *)buf + done, tn->pages[idx] + off, chunk);
+        } else {
+            memset((uint8_t *)buf + done, 0, chunk);
+        }
+        done += chunk;
+    }
+    return (ssize_t)len;
+}
+
+static ssize_t tmpfs_write(struct vnode *vn, size_t offset, const void *buf, size_t len, int flags)
+{
+    (void)flags;
+    struct tmpfs_node *tn = node_of(vn);
+    if (offset + len < offset || (offset + len) / PAGE_SIZE > pmm_total_pages()) {
+        return -EFBIG;
+    }
+    size_t slots = align_up(offset + len, PAGE_SIZE) / PAGE_SIZE;
+    if (slots > tn->page_slots) {
+        size_t cap = tn->page_slots ? tn->page_slots : 4;
+        while (cap < slots) {
+            cap *= 2;
+        }
+        uint8_t **pages = (uint8_t **)kzalloc(cap * sizeof(uint8_t *));
+        if (tn->pages) {
+            memcpy(pages, tn->pages, tn->page_slots * sizeof(uint8_t *));
+            kfree(tn->pages);
+        }
+        tn->pages = pages;
+        tn->page_slots = cap;
+    }
+    size_t done = 0;
+    while (done < len) {
+        size_t idx = (offset + done) / PAGE_SIZE;
+        size_t off = (offset + done) % PAGE_SIZE;
+        size_t chunk = PAGE_SIZE - off < len - done ? PAGE_SIZE - off : len - done;
+        if (!tn->pages[idx]) {
+            if (pmm_free_pages() < TMPFS_RESERVE_PAGES) {
+                break;
+            }
+            tn->pages[idx] = (uint8_t *)(uintptr_t)alloc_page();
+        }
+        memcpy(tn->pages[idx] + off, (const uint8_t *)buf + done, chunk);
+        done += chunk;
+    }
+    if (offset + done > vn->size) {
+        vn->size = offset + done;
+    }
+    return done > 0 || len == 0 ? (ssize_t)done : -ENOSPC;
+}
+
+static int tmpfs_truncate(struct vnode *vn, size_t new_size)
+{
+    struct tmpfs_node *tn = node_of(vn);
+    if (new_size < vn->size) {
+        size_t idx = new_size / PAGE_SIZE;
+        size_t off = new_size % PAGE_SIZE;
+        if (off && idx < tn->page_slots && tn->pages[idx]) {
+            memset(tn->pages[idx] + off, 0, PAGE_SIZE - off);
+        }
+        free_pages_from(tn, align_up(new_size, PAGE_SIZE) / PAGE_SIZE);
+    }
+    vn->size = new_size;
+    return 0;
+}
+
+// Link that points at the entry named `name`, or at the NULL terminator.
+static struct tmpfs_entry **find_entry(struct vnode *dir, const char *name)
+{
+    struct tmpfs_entry **pp = &node_of(dir)->children;
+    while (*pp && strcmp((*pp)->name, name) != 0) {
+        pp = &(*pp)->next;
+    }
+    return pp;
+}
+
+static struct vnode *tmpfs_lookup(struct vnode *dir, const char *name)
+{
+    struct tmpfs_entry *e = *find_entry(dir, name);
+    return e ? e->vnode : NULL;
+}
+
+static int tmpfs_add(struct vnode *dir, const char *name, struct vnode *vn)
+{
+    size_t len = name_length(name);
+    struct tmpfs_entry *e = (struct tmpfs_entry *)kzalloc(sizeof(*e) + len + 1);
+    memcpy(e->name, name, len + 1);
+    e->name_len = len;
+    e->vnode = vn;
+    e->cookie = ++node_of(dir)->next_cookie;
+    *find_entry(dir, name) = e; // Not present, so this appends
+    dir->size += sizeof(*e);
+    return 0;
+}
+
+static int tmpfs_remove(struct vnode *dir, const char *name)
+{
+    struct tmpfs_entry **pp = find_entry(dir, name);
+    struct tmpfs_entry *e = *pp;
+    if (!e) {
+        return -ENOENT;
+    }
+    *pp = e->next;
+    kfree(e);
+    dir->size -= sizeof(*e);
+    return 0;
+}
+
+static int tmpfs_replace(struct vnode *dir, const char *name, struct vnode *vn)
+{
+    struct tmpfs_entry *e = *find_entry(dir, name);
+    if (!e) {
+        return -ENOENT;
+    }
+    e->vnode = vn;
+    return 0;
+}
+
+static bool tmpfs_is_empty(struct vnode *dir)
+{
+    return node_of(dir)->children == NULL;
+}
+
+static bool tmpfs_name_of(struct vnode *dir, const struct vnode *child, char name[VFS_NAME_MAX + 1])
+{
+    for (struct tmpfs_entry *e = node_of(dir)->children; e; e = e->next) {
+        if (e->vnode == child) {
+            memcpy(name, e->name, e->name_len + 1);
+            return true;
+        }
+    }
+    return false;
+}
+
+static ssize_t tmpfs_getdents64(struct vnode *dir, size_t *offset, void *buf, size_t len)
+{
+    size_t used = 0;
+    for (struct tmpfs_entry *e = node_of(dir)->children; e; e = e->next) {
+        if (e->cookie <= *offset) {
+            continue;
+        }
+        if (!vfs_emit_dirent(buf, len, &used, e->vnode->ino, (int64_t)e->cookie, e->vnode->mode,
+                             e->name, e->name_len)) {
+            return used > 0 ? (ssize_t)used : -EINVAL;
+        }
+        *offset = e->cookie;
+    }
+    return (ssize_t)used;
+}
+
+static void tmpfs_statfs(struct vnode *vn, struct linux_statfs *st)
+{
+    (void)vn;
+    size_t avail = pmm_free_pages();
+    st->f_type = 0x01021994;
+    st->f_blocks = pmm_total_pages();
+    st->f_bfree = st->f_bavail = avail > TMPFS_RESERVE_PAGES ? avail - TMPFS_RESERVE_PAGES : 0;
+}
+
+static const struct vnode_ops tmpfs_file_ops = {
+    .read = tmpfs_read,
+    .write = tmpfs_write,
+    .truncate = tmpfs_truncate,
+    .statfs = tmpfs_statfs,
+    .release = tmpfs_release,
+};
+
+static const struct vnode_ops tmpfs_dir_ops = {
+    .lookup = tmpfs_lookup,
+    .alloc = tmpfs_alloc,
+    .add = tmpfs_add,
+    .remove = tmpfs_remove,
+    .replace = tmpfs_replace,
+    .is_empty = tmpfs_is_empty,
+    .name_of = tmpfs_name_of,
+    .getdents64 = tmpfs_getdents64,
+    .statfs = tmpfs_statfs,
+    .release = tmpfs_release,
+};
