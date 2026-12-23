@@ -167,10 +167,10 @@ The following foundational design choices have been formally ratified to guide P
 - Implemented an interactive `musl`-linked shell (`user/apps/sh.c`, `/bin/sh`) supporting `help`, `pwd`, `cd`, `ls`, `mkdir`, `rm`, `rmdir`, `mv`, `stat`, `cat`, `echo`, `export`, `env`, `uname`, `pid`, `clear`, `exit`, `PATH`-based executable lookup, `<`/`>`/`>>` redirection, multi-stage pipelines (`|`), and external utilities (`/bin/wc`, `/bin/grep`, `/bin/vlang_tool`, `/bin/l25_hello`), verified end-to-end with two-boot persistence in `make test`.
 
 ### Phase 6 (In Progress): Native Toolchain and Self-Hosting
-- **Completed:** Cross-compiled LLVM 19.1.7 `libunwind.a`, `libc++abi.a`, and `libc++.a` (`toolchain/build_libcxx.sh`, `toolchain/vos-cxx`) against RV64 static `musl` into `sysroot/usr/{include/c++/v1,lib}` and verified standard C++20 userland execution (`/bin/cpp_test`: `<iostream>`, `<fstream>`, STL containers/algorithms, RTTI `dynamic_cast`, and `libunwind` exception stack unwinding + RAII) in `make test`.
+- **Completed:** Cross-compiled LLVM 19.1.7 `libunwind.a`, `libc++abi.a`, and `libc++.a` (`toolchain/build_libcxx.sh`, `toolchain/vos-cxx`, including `std::filesystem`, `<future>`, `<mutex>`, `<random>`) against RV64 static `musl` into `sysroot/usr/{include/c++/v1,lib}` and verified standard C++20 userland execution (`/bin/cpp_test`: `<iostream>`, `<fstream>`, STL containers/algorithms, RTTI `dynamic_cast`, and `libunwind` exception stack unwinding + RAII) in `make test`.
 - **Completed:** Upgraded persistent storage to **`vFS v2`** (`double_indirect` blocks up to 4 GiB per file, 512 inodes, 16 MiB disk image), expanded PMM physical RAM to **256 MiB** (QEMU `-m 512M`), switched ELF loading buffers to page-allocated PMM memory (`vfs_read_file_all`/`vfs_free_file_buf`), and verified 16 MiB heap allocation + >4.5 MiB double-indirect file I/O in `make test`.
-- **Next:** Cross-compile a minimal single-threaded LLVM (`LLVM_ENABLE_THREADS=OFF`, RISC-V backend only) and `lld` for `vOS`.
-- **Next:** Port `vlangc` to execute natively inside `vOS`, achieving end-to-end self-hosting.
+- **Completed:** Cross-compiled minimal single-threaded RV64 LLVM 19.1.7 core libraries (`toolchain/vos-riscv64.cmake`, `toolchain/build_llvm_target.sh`) and native RV64 **`/bin/vlangc`** (`toolchain/build_vlangc_target.sh`, 3.9 MiB static ELF), verified natively inside `vOS` compiling `/home/calc.vl` into RV64 LLVM IR (`/tmp/calc.ll`) in `make test`.
+- **Next:** Cross-compile RV64 `llc` (RISC-V backend) and `lld` for `vOS` so `/bin/vlangc` can compile `.vl` → `.o` → native RV64 ELF executable completely end-to-end inside `vOS`.
 
 ---
 

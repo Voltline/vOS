@@ -28,6 +28,7 @@ USER_UNIQ_ELF       := $(BUILD_DIR)/user_uniq.elf
 USER_FIND_ELF       := $(BUILD_DIR)/user_find.elf
 USER_HEXDUMP_ELF    := $(BUILD_DIR)/user_hexdump.elf
 USER_CALC_ELF       := $(BUILD_DIR)/user_calc.elf
+USER_VLANGC_ELF     := $(BUILD_DIR)/user_vlangc.elf
 USER_SH_ELF         := $(BUILD_DIR)/user_sh.elf
 USER_WC_ELF        := $(BUILD_DIR)/user_wc.elf
 USER_GREP_ELF      := $(BUILD_DIR)/user_grep.elf
@@ -35,6 +36,7 @@ USER_GREP_ELF      := $(BUILD_DIR)/user_grep.elf
 MUSL_LIBC    := $(SYSROOT)/usr/lib/libc.a
 BUILTINS_LIB := $(SYSROOT)/usr/lib/libclang_rt.builtins.a
 LIBCXX_LIB   := $(SYSROOT)/usr/lib/libc++.a
+LLVM_CORE_LIB := $(SYSROOT)/usr/llvm/lib/libLLVMCore.a
 L25RT_LIB    := $(SYSROOT)/usr/lib/libl25rt.a
 
 VOS_CC    := ./toolchain/vos-cc
@@ -93,6 +95,7 @@ USER_ELFS := \
 	$(USER_FIND_ELF) \
 	$(USER_HEXDUMP_ELF) \
 	$(USER_CALC_ELF) \
+	$(USER_VLANGC_ELF) \
 	$(USER_SH_ELF) \
 	$(USER_WC_ELF) \
 	$(USER_GREP_ELF)
@@ -102,7 +105,7 @@ QEMU_FLAGS := -machine virt -m 512M -bios default -nographic --no-reboot \
               -device virtio-blk-device,drive=hd0 \
               -kernel $(KERNEL_ELF)
 
-.PHONY: all kernel disk musl libcxx l25rt objs run test clean distclean
+.PHONY: all kernel disk musl libcxx llvm l25rt objs run test clean distclean
 
 all: kernel disk
 
@@ -113,6 +116,8 @@ disk: $(DISK_IMG)
 musl: $(MUSL_LIBC) $(BUILTINS_LIB)
 
 libcxx: $(LIBCXX_LIB)
+
+llvm: $(LLVM_CORE_LIB)
 
 l25rt: $(L25RT_LIB)
 
@@ -126,6 +131,9 @@ $(BUILTINS_LIB): $(MUSL_LIBC)
 
 $(LIBCXX_LIB): $(MUSL_LIBC) $(BUILTINS_LIB)
 	./toolchain/build_libcxx.sh
+
+$(LLVM_CORE_LIB): $(LIBCXX_LIB)
+	./toolchain/build_llvm_target.sh
 
 $(L25RT_LIB): $(MUSL_LIBC) $(BUILTINS_LIB)
 	./toolchain/build_l25rt.sh
@@ -178,6 +186,9 @@ $(BUILD_DIR)/user_%.elf: $(USER_DIR)/apps/%.vl $(L25RT_LIB)
 	@mkdir -p $(dir $@)
 	$(VLANG_VOS) $< -o $@
 
+$(USER_VLANGC_ELF): $(LLVM_CORE_LIB)
+	./toolchain/build_vlangc_target.sh $@
+
 $(DISK_IMG): $(USER_ELFS) toolchain/mkvfs.py
 	python3 toolchain/mkvfs.py -o $@ --size-mb 16 \
 		--file /bin/init=$(USER_INIT_ELF) \
@@ -197,9 +208,11 @@ $(DISK_IMG): $(USER_ELFS) toolchain/mkvfs.py
 		--file /bin/find=$(USER_FIND_ELF) \
 		--file /bin/hexdump=$(USER_HEXDUMP_ELF) \
 		--file /bin/calc=$(USER_CALC_ELF) \
+		--file /bin/vlangc=$(USER_VLANGC_ELF) \
 		--file /bin/sh=$(USER_SH_ELF) \
 		--file /bin/wc=$(USER_WC_ELF) \
-		--file /bin/grep=$(USER_GREP_ELF)
+		--file /bin/grep=$(USER_GREP_ELF) \
+		--file /home/calc.vl=$(USER_DIR)/apps/calc.vl
 
 $(BUILD_DIR)/kernel/%.o: $(KERNEL_DIR)/%.c
 	@mkdir -p $(dir $@)

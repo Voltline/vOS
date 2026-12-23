@@ -48,6 +48,9 @@ BOOT1_COMMANDS = (
     "hexdump /home/renamed.txt\n"
     "calc 6 x 7\n"
     "cpp_test\n"
+    "vlangc /home/calc.vl -emit-ir -o /tmp/calc.ll\n"
+    "grep target /tmp/calc.ll\n"
+    "grep __vlang_user_main /tmp/calc.ll | head -n 1\n"
     "vlang_tool hello-vlang\n"
     "l25_hello\n"
     "exit\n"
@@ -98,6 +101,8 @@ BOOT1_REQUIRED = [
     "42",
     "[CPP] hello from C++20 libc++ on vOS RV64!",
     "[TEST] cpp: PASS",
+    'target triple = "riscv64-unknown-linux-musl"',
+    "define i32 @__vlang_user_main()",
     "[VLANG] hello from vLang (.vl) on vOS RV64!",
     "env=vos-env-ok even_sum=30 cls=pos",
     "[VLANG] arg1=hello-vlang",
