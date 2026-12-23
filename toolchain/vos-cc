@@ -51,12 +51,7 @@ if [ "${COMPILE_ONLY}" -eq 1 ]; then
     exec "${CLANG}" "${TARGET_FLAGS[@]}" "$@"
 fi
 
-# Full static link against vOS musl sysroot + LLVM compiler-rt builtins (+ optional libl25rt)
-EXTRA_LIBS=()
-if [ -f "${SYSROOT}/usr/lib/libl25rt.a" ]; then
-    EXTRA_LIBS+=("${SYSROOT}/usr/lib/libl25rt.a")
-fi
-
+# Full static link against vOS musl sysroot + LLVM compiler-rt builtins
 exec "${CLANG}" "${TARGET_FLAGS[@]}" \
     --ld-path="${LLD_BIN}" \
     -nostdlib \
@@ -66,7 +61,6 @@ exec "${CLANG}" "${TARGET_FLAGS[@]}" \
     "${SYSROOT}/usr/lib/crt1.o" \
     "${SYSROOT}/usr/lib/crti.o" \
     "$@" \
-    "${EXTRA_LIBS[@]}" \
     "${SYSROOT}/usr/lib/libc.a" \
     "${SYSROOT}/usr/lib/libclang_rt.builtins.a" \
     "${SYSROOT}/usr/lib/crtn.o"

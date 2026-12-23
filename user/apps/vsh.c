@@ -617,7 +617,7 @@ int main(void)
     sh_setenv_kv("TERM=xterm"); // One of the terminfo fallbacks built into ncurses
 
     printf("\n=== vOS Interactive Shell (vsh) ===\n");
-    printf("Type 'help' for built-in commands or 'l25_hello' to run the L25 app.\n");
+    printf("Type 'help' for built-in commands or 'vlang_hello' to run the vLang app.\n");
 
     char line[512];
     for (;;) {

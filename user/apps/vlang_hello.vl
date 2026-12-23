@@ -1,7 +1,7 @@
-// FILE: user/apps/l25_hello.l25
-// First native L25 userland application compiled via LLVM IR for vOS RV64
+// FILE: user/apps/vlang_hello.vl
+// Small vLang program in the older `program` syntax, which vlangc still accepts
 
-program vOS_L25_Hello {
+program vOS_Hello {
     func sum_range(n: int) -> int {
         let total: int = 0;
         let i: int = 1;
@@ -13,8 +13,8 @@ program vOS_L25_Hello {
     }
 
     main {
-        let greeting: string = "hello from L25 on vOS RV64";
-        printf("[L25] %s!\n", greeting);
+        let greeting: string = "hello from vLang on vOS RV64";
+        printf("[vLang] %s!\n", greeting);
 
         let nums: vector<int>;
         nums.push(10);
@@ -25,12 +25,12 @@ program vOS_L25_Hello {
         let vsum: int = nums[0] + nums[1] + nums[2] + nums[3];
         let rsum: int = sum_range(10);
         let pi: float = 3.14;
-        printf("[L25] vector len=%d, vsum=%d, sum(1..10)=%d, float=%.2f\n",
+        printf("[vLang] vector len=%d, vsum=%d, sum(1..10)=%d, float=%.2f\n",
                nums.len(), vsum, rsum, pi);
 
         if (vsum == 100) {
             if (rsum == 55) {
-                printf("[TEST] l25: PASS\n");
+                printf("[TEST] vlang_hello: PASS\n");
             };
         };
     }

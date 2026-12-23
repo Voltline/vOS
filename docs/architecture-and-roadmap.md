@@ -3,7 +3,7 @@
 **Document Version:** 1.2  
 **Date:** 2026-12-22  
 **Target Architecture:** RISC-V 64-bit (`RV64`, `rv64imac` kernel / `lp64` ABI)  
-**Scope:** System Baseline Audit, Architecture Decision Records (ADRs), `musl` Integration, and LLVM / L25 Platform Roadmap
+**Scope:** System Baseline Audit, Architecture Decision Records (ADRs), `musl` Integration, and LLVM / vLang Platform Roadmap
 
 ---
 
@@ -14,7 +14,7 @@
 This document consolidates the current technical state of the project and establishes a structured engineering roadmap toward two primary long-term objectives:
 
 1. **Standard C Library Support (`musl`):** Evolving the kernel ABI, memory subsystem, process model, and virtual file system to support a clean, statically linked `musl` C runtime for user-space programs.
-2. **LLVM Toolchain and L25 First-Party Language Support:** Establishing `vOS` as a first-class LLVM compilation target and execution environment so that the **L25** programming language can serve as the primary system and user-space development language, with a staged path toward native toolchain hosting.
+2. **LLVM Toolchain and vLang First-Party Language Support:** Establishing `vOS` as a first-class LLVM compilation target and execution environment so that the **vLang** programming language can serve as the primary system and user-space development language, with a staged path toward native toolchain hosting.
 
 ---
 
@@ -54,10 +54,10 @@ A critical architectural decision must be made early, as it directly affects pag
 
 - **RV32 (Sv32, 32-bit virtual address space):**
   - *Advantages:* Lower complexity for initial page table bring-up; `musl` (v1.2+) officially supports `riscv32` (using 64-bit `time_t`); LLVM supports `riscv32` code generation cleanly.
-  - *Constraints:* A 4 GiB total virtual address space (typically 2–3 GiB available to user space) severely constrains memory-intensive workloads. While cross-compiled L25 programs will run comfortably on RV32, **natively hosting LLVM (compilation, optimization passes, and `lld` linking) inside a 32-bit address space is impractical** due to memory exhaustion and limited upstream testing of 32-bit LLVM hosts.
+  - *Constraints:* A 4 GiB total virtual address space (typically 2–3 GiB available to user space) severely constrains memory-intensive workloads. While cross-compiled vLang programs will run comfortably on RV32, **natively hosting LLVM (compilation, optimization passes, and `lld` linking) inside a 32-bit address space is impractical** due to memory exhaustion and limited upstream testing of 32-bit LLVM hosts.
 - **RV64 (Sv39, 64-bit virtual address space):**
   - *Advantages:* Ample virtual address space (512 GiB under Sv39) for memory-mapped files, dynamic allocators, and native compiler toolchains; first-class upstream testing across QEMU, OpenSBI, `musl`, `compiler-rt`, `libc++`, and LLVM.
-- **Decision (Adopted):** `vOS` targets **RV64 (Sv39)** exclusively from Phase 0 onward. The kernel compiles with `-march=rv64imac -mabi=lp64 -mcmodel=medany` to keep kernel-mode execution free of floating-point register state while providing a clean 64-bit foundation for `musl`, LLVM, and L25.
+- **Decision (Adopted):** `vOS` targets **RV64 (Sv39)** exclusively from Phase 0 onward. The kernel compiles with `-march=rv64imac -mabi=lp64 -mcmodel=medany` to keep kernel-mode execution free of floating-point register state while providing a clean 64-bit foundation for `musl`, LLVM, and vLang.
 
 ### 3.2 C Standard Library Strategy: Adopting `musl`
 
@@ -69,25 +69,25 @@ To avoid premature complexity, `musl` integration should proceed in three stages
 2. **Stage B (Linux-Aligned Syscall ABI & Static `musl` Subset):** Align `vOS` system call numbers, structures (`struct stat`, `struct timespec`, `struct iovec`), and `errno` conventions with Linux's generic RISC-V (`asm-generic/unistd.h`) ABI. This allows `musl` to be compiled for `vOS` with minimal or zero patching of `musl` internals.
 3. **Stage C (Full Static `musl` Userland):** Support thread-local storage (`tp` register initialization), `brk`/`mmap` heap backing, standard streams (`stdio`), signals (minimal subset), and POSIX file descriptors, producing standard `libc.a`, `crt1.o`, `crti.o`, and `crtn.o` artifacts in a dedicated `vOS` sysroot.
 
-### 3.3 LLVM and L25 First-Party Language Architecture
+### 3.3 LLVM and vLang First-Party Language Architecture
 
-Supporting LLVM and making L25 the first-party language of `vOS` encompasses two distinct engineering tiers that must be decoupled in planning:
+Supporting LLVM and making vLang the first-party language of `vOS` encompasses two distinct engineering tiers that must be decoupled in planning:
 
 #### Tier 1: `vOS` as a First-Class LLVM Compilation Target (Cross-Compilation)
 
-In this tier, the L25 compiler and LLVM toolchain run on the host machine (macOS/Linux) and emit native `vOS` ELF executables:
+In this tier, the vLang compiler and LLVM toolchain run on the host machine (macOS/Linux) and emit native `vOS` ELF executables:
 
 ```
-  [L25 Source]
+  [vLang Source]
        |
        v
-  [L25 Compiler Frontend] ---> Emits LLVM IR (targeting riscv{32,64}-unknown-vos)
+  [vLang Compiler Frontend] ---> Emits LLVM IR (targeting riscv{32,64}-unknown-vos)
        |
        v
   [LLVM Optimizer & RISC-V Backend] ---> Generates RISC-V ELF Object Files (.o)
        |
        v
-  [LLD Linker] + [vOS Sysroot: crt*.o, musl libc.a, libclang_rt.builtins.a, libl25rt.a]
+  [LLD Linker] + [vOS Sysroot: crt*.o, musl libc.a, libclang_rt.builtins.a, libvlangrt.a]
        |
        v
   [Native vOS ELF Executable] ---> Loaded and executed by vOS Kernel
@@ -96,12 +96,12 @@ In this tier, the L25 compiler and LLVM toolchain run on the host machine (macOS
 **Requirements for Tier 1:**
 - **ABI & Target Triple:** Define a stable target configuration (initially leveraging `riscv64-unknown-linux-musl` or `riscv32-unknown-linux-musl` with a custom `vOS` sysroot, and later registering a dedicated `vos` OS enum in LLVM/Clang if custom conventions diverge from Linux).
 - **Compiler Support Libraries:** Cross-compile LLVM `compiler-rt` builtins (`libclang_rt.builtins.a`) so LLVM-generated code has soft-float, 128-bit arithmetic, and atomic helpers.
-- **L25 Runtime (`libl25rt`):** Bind L25's standard library (memory allocation, I/O, process control, error handling) against `musl`'s POSIX/C interfaces and `vOS`-specific extensions.
-- **Kernel-Side L25 Adoption (Optional):** Because LLVM can emit freestanding RISC-V object files (`-ffreestanding`), L25 can also be used for kernel modules or core kernel subsystems once the L25 compiler supports freestanding/no-runtime code generation and inline assembly or FFI.
+- **vLang Runtime (`libvlangrt`):** Bind vLang's standard library (memory allocation, I/O, process control, error handling) against `musl`'s POSIX/C interfaces and `vOS`-specific extensions.
+- **Kernel-Side vLang Adoption (Optional):** Because LLVM can emit freestanding RISC-V object files (`-ffreestanding`), vLang can also be used for kernel modules or core kernel subsystems once the vLang compiler supports freestanding/no-runtime code generation and inline assembly or FFI.
 
-#### Tier 2: Native Hosting of LLVM and the L25 Compiler on `vOS`
+#### Tier 2: Native Hosting of LLVM and the vLang Compiler on `vOS`
 
-In this tier, the L25 compiler and LLVM libraries execute directly inside `vOS` user space (self-hosting):
+In this tier, the vLang compiler and LLVM libraries execute directly inside `vOS` user space (self-hosting):
 
 **Additional Requirements for Tier 2:**
 - **64-Bit Virtual Memory & Demand Paging:** RV64 (Sv39) with `mmap`/`munmap`, copy-on-write `fork` (or `posix_spawn`), and reliable physical page reclamation.
@@ -182,16 +182,16 @@ To maintain clear separation between kernel internals, user space, third-party r
 vOS/
 ├── docs/                  # Architecture specs, ABI docs, and roadmaps
 ├── kernel/                # Kernel source (arch/riscv, mm, proc, fs, drivers, syscall)
-├── user/                  # Native user-space programs (init, shell, L25 utilities)
-├── libs/                  # Internal libraries (libvos, L25 runtime bindings)
+├── user/                  # Native user-space programs (init, shell, vLang utilities)
+├── libs/                  # Internal libraries (libvos, vLang runtime bindings)
 ├── third_party/           # Submodules or build recipes (musl, compiler-rt, etc.)
 ├── toolchain/             # Cross-compilation configs, linker scripts, LLVM target wrappers
 ├── tests/                 # Automated QEMU integration and syscall tests
 ├── build/                 # Generated objects, kernel.elf, disk images (gitignored)
-└── sysroot/               # Target headers and libraries for LLVM/L25 (gitignored)
+└── sysroot/               # Target headers and libraries for LLVM/vLang (gitignored)
     └── usr/
         ├── include/       # musl & vOS public headers
-        └── lib/           # crt1.o, crti.o, crtn.o, libc.a, libclang_rt.builtins.a, libl25rt.a
+        └── lib/           # crt1.o, crti.o, crtn.o, libc.a, libclang_rt.builtins.a, libvlangrt.a
 ```
 
 ---
@@ -202,7 +202,7 @@ vOS/
 | :--- | :--- | :--- |
 | **RV32 Address Space Ceiling** | Prevents native hosting of LLVM and limits memory-mapped workloads. | Migrate the kernel to RV64 (Sv39) in Phase 0/1 while the codebase is still small. |
 | **`musl` Syscall Surface Creep** | Subtle crashes when `musl` invokes unimplemented Linux syscalls (e.g., `writev`, `set_tid_address`, `rt_sigprocmask`). | Log every unimplemented syscall with its number and caller `sepc`; return `-ENOSYS` cleanly rather than panicking so `musl` fallback paths can execute. |
-| **C++ Runtime Complexity for Native LLVM** | `libc++`, `libc++abi`, and `libunwind` introduce significant porting overhead. | Strictly separate Tier 1 (cross-compiled L25 apps on `vOS`) from Tier 2 (native LLVM hosting); validate Tier 1 completely before tackling C++ runtimes. |
+| **C++ Runtime Complexity for Native LLVM** | `libc++`, `libc++abi`, and `libunwind` introduce significant porting overhead. | Strictly separate Tier 1 (cross-compiled vLang apps on `vOS`) from Tier 2 (native LLVM hosting); validate Tier 1 completely before tackling C++ runtimes. |
 | **Regression Risk Without Automated Testing** | Kernel changes silently break boot, traps, or user-space ABI. | Establish headless QEMU smoke tests with timeout and serial output assertions in Phase 0, expanding into syscall test suites in Phase 3–4. |
 
 ---
@@ -255,6 +255,7 @@ vOS/
 - **Performance:** `fork` + `execve` + `wait` takes about 3 ms under QEMU (previously about 40 ms), and native `vlangc` + `llc` + `ld.lld` compilation in the smoke test about 2.5 s (previously about 12 s).
 - Short `writev` calls are now a single operation, which makes musl's buffered output atomic on pipes.
 - Verified by `/usr/vos/bin/mm_test`.
+- The vLang runtime is now `libvlangrt.a` with `vlang_*` symbols, and all sources use `.vl`; earlier sections of this document mention its former `l25` names. The Makefile rebuilds the vLang compiler and runtime when their sources change.
 
 ---
 

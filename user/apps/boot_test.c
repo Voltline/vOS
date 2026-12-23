@@ -126,14 +126,14 @@ void _start(void)
         fail("wait4 musl_test failed");
     }
 
-    // 8. Phase 5: Spawn native L25 executable (/bin/l25_hello).
-    long cl = sys_vos_spawn("/usr/vos/bin/l25_hello", (const char *const *)0);
+    // 8. Phase 5: Spawn a native vLang executable.
+    long cl = sys_vos_spawn("/usr/vos/bin/vlang_hello", (const char *const *)0);
     if (cl <= 0) {
-        fail("vos_spawn l25_hello failed");
+        fail("vos_spawn vlang_hello failed");
     }
     int32_t stl = -1;
     if (sys_wait4((int)cl, &stl) != cl || stl != 0) {
-        fail("wait4 l25_hello failed");
+        fail("wait4 vlang_hello failed");
     }
 
     sys_exit(0);

@@ -81,7 +81,7 @@ CORE_COMMANDS = [
     "hexdump /home/renamed.txt",
     "calc 6 x 7",
     "vlang_tool hello-vlang",
-    "l25_hello",
+    "vlang_hello",
     "exit",
 ]
 
@@ -89,7 +89,7 @@ CORE_REQUIRED = [
     "[INIT] raw syscall test started",
     "[TEST] phase3: PASS",
     "[TEST] musl: PASS",
-    "[TEST] l25: PASS",
+    "[TEST] vlang_hello: PASS",
     "[SH] bye",
     "vOS vos 0.4.0 riscv64",
     "PATH=/usr/vos/bin:/bin",
@@ -156,7 +156,7 @@ TOOLCHAIN_COMMANDS = [
     "grep target /tmp/calc.ll",
     "grep __vlang_user_main /tmp/calc.ll | head -n 1",
     "llc -mtriple=riscv64-unknown-linux-musl -march=riscv64 -mattr=+m,+a,+f,+d,+c -filetype=obj /tmp/calc.ll -o /tmp/calc.o",
-    "ld.lld -static --gc-sections /usr/lib/crt1.o /usr/lib/crti.o /tmp/calc.o /usr/lib/libl25rt.a /usr/lib/libc.a /usr/lib/libclang_rt.builtins.a /usr/lib/crtn.o -o /tmp/my_calc",
+    "ld.lld -static --gc-sections /usr/lib/crt1.o /usr/lib/crti.o /tmp/calc.o /usr/lib/libvlangrt.a /usr/lib/libc.a /usr/lib/libclang_rt.builtins.a /usr/lib/crtn.o -o /tmp/my_calc",
     "/tmp/my_calc 100 + 234",
     "vlangc /home/calc.vl -o /tmp/my_calc_1cmd",
     "/tmp/my_calc_1cmd 500 + 277",
@@ -274,7 +274,7 @@ BASH_CHECKS = [
     ("printf 'x\\ny\\n' >p; printf 'x\\nz\\n' >q; diff -u p q >pq; patch p pq >/dev/null; cat p", "x z"),
     ("command time -f %e sleep 0.2 2>&1 | awk '{print ($1 >= 0.2 && $1 < 1)}'", "1"),
     ("od -An -tx1 /bin/busybox | head -1 | cut -c1-12", " 7f 45 4c 46"),
-    ("type -t complete compgen; compgen -c vlang | sort -u", "builtin builtin vlang_tool vlangc"),
+    ("type -t complete compgen; compgen -c vlang | sort -u", "builtin builtin vlang_hello vlang_tool vlangc"),
 ]
 BASH_COMMANDS = [(PROMPT, "stty -echo; bind 'set enable-bracketed-paste off'; set +o history\n"), (PROMPT, "")] + [
     f"echo \"<{i}:\"$({cmd.replace(chr(10), ' ')})\":{i}>\"" for i, (cmd, _) in enumerate(BASH_CHECKS)

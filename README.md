@@ -7,7 +7,7 @@ Operating system kernel targeting the 64-bit RISC-V (`RV64`, `Sv39`) architectur
 Requires LLVM (`clang`, `llvm-ar`, `ld.lld`), `qemu-system-riscv64`, and sibling `../vLang` (for `.vl` / `vlangc` userland apps):
 
 ```bash
-make         # Build sysroot (musl, compiler-rt builtins, libl25rt), kernel.elf, and disk.img
+make         # Build sysroot (musl, compiler-rt builtins, libvlangrt), kernel.elf, and disk.img
 make test    # Run parallel QEMU smoke tests (PMM, Sv39, VirtIO-blk vFS persistence, POSIX semantics, Bash and BusyBox, job control, native vLang toolchain)
 make run     # Boot into a login Bash with persistent build/disk.img (`exit` powers off; Ctrl-A X kills QEMU)
 ```

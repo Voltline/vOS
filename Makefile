@@ -22,7 +22,7 @@ USER_KERNEL_TEST_ELF := $(BUILD_DIR)/user_kernel_test.elf
 USER_MM_TEST_ELF    := $(BUILD_DIR)/user_mm_test.elf
 USER_FS_TEST_ELF    := $(BUILD_DIR)/user_fs_test.elf
 USER_BASH_ELF       := $(BUILD_DIR)/user_bash.elf
-USER_L25_HELLO_ELF  := $(BUILD_DIR)/user_l25_hello.elf
+USER_VLANG_HELLO_ELF  := $(BUILD_DIR)/user_vlang_hello.elf
 USER_VLANG_TOOL_ELF := $(BUILD_DIR)/user_vlang_tool.elf
 USER_TOUCH_ELF      := $(BUILD_DIR)/user_touch.elf
 USER_CP_ELF         := $(BUILD_DIR)/user_cp.elf
@@ -47,11 +47,16 @@ MUSL_LIBC    := $(SYSROOT)/usr/lib/libc.a
 BUILTINS_LIB := $(SYSROOT)/usr/lib/libclang_rt.builtins.a
 LIBCXX_LIB   := $(SYSROOT)/usr/lib/libc++.a
 LLVM_CORE_LIB := $(SYSROOT)/usr/llvm/lib/libLLVMCore.a
-L25RT_LIB    := $(SYSROOT)/usr/lib/libl25rt.a
+VLANGRT_LIB  := $(SYSROOT)/usr/lib/libvlangrt.a
+
+# vLang is developed alongside vOS, so its compiler and runtime are rebuilt when they change.
+export VLANG_DIR ?= $(abspath ../vLang)
+VLANGC             := $(VLANG_DIR)/vlangc
+VLANG_COMPILER_SRC := $(wildcard $(VLANG_DIR)/src/* $(VLANG_DIR)/include/*)
+VLANG_RUNTIME_SRC  := $(wildcard $(VLANG_DIR)/runtime/*)
 
 VOS_CC    := ./toolchain/vos-cc
 VOS_CXX   := ./toolchain/vos-cxx
-L25_VOS   := ./toolchain/l25-vos
 VLANG_VOS := ./toolchain/vlang-vos
 
 # Override GNU Make's built-in default `CC = cc` (Apple Clang lacks RISC-V target),
@@ -114,7 +119,7 @@ USER_ELFS := \
 	$(USER_FS_TEST_ELF) \
 	$(USER_MM_TEST_ELF) \
 	$(USER_BASH_ELF) \
-	$(USER_L25_HELLO_ELF) \
+	$(USER_VLANG_HELLO_ELF) \
 	$(USER_VLANG_TOOL_ELF) \
 	$(USER_TOUCH_ELF) \
 	$(USER_CP_ELF) \
@@ -140,7 +145,7 @@ QEMU_FLAGS := -machine virt -smp 2 -m 512M -bios default -nographic --no-reboot 
               -device virtio-net-device,netdev=net0 \
               -kernel $(KERNEL_ELF)
 
-.PHONY: all kernel disk musl libcxx llvm l25rt objs run test clean distclean
+.PHONY: all kernel disk musl libcxx llvm vlangrt objs run test clean distclean
 
 all: kernel disk
 
@@ -154,7 +159,7 @@ libcxx: $(LIBCXX_LIB)
 
 llvm: $(LLVM_CORE_LIB)
 
-l25rt: $(L25RT_LIB)
+vlangrt: $(VLANGRT_LIB)
 
 objs: $(KERNEL_OBJS)
 
@@ -170,8 +175,11 @@ $(LIBCXX_LIB): $(MUSL_LIBC) $(BUILTINS_LIB)
 $(LLVM_CORE_LIB): $(LIBCXX_LIB)
 	./toolchain/build_llvm_target.sh
 
-$(L25RT_LIB): $(MUSL_LIBC) $(BUILTINS_LIB)
-	./toolchain/build_l25rt.sh
+$(VLANGC): $(VLANG_COMPILER_SRC)
+	env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u MAKEFLAGS -u MFLAGS $(MAKE) -C $(VLANG_DIR) vlangc
+
+$(VLANGRT_LIB): $(MUSL_LIBC) $(BUILTINS_LIB) $(VLANG_RUNTIME_SRC) toolchain/build_vlangrt.sh
+	./toolchain/build_vlangrt.sh
 
 $(BUILD_DIR)/user/boot_test.o: $(USER_DIR)/apps/boot_test.c
 	@mkdir -p $(dir $@)
@@ -231,19 +239,15 @@ $(USER_VSH_ELF): $(USER_DIR)/apps/vsh.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=c11 -O2 -Wall -Wextra -Werror $< -o $@
 
-$(USER_L25_HELLO_ELF): $(USER_DIR)/apps/l25_hello.l25 $(L25RT_LIB)
-	@mkdir -p $(dir $@)
-	$(L25_VOS) $< -o $@
-
-$(USER_VLANG_TOOL_ELF): $(USER_DIR)/apps/vlang_tool.vl $(L25RT_LIB)
+$(USER_VLANG_TOOL_ELF): $(USER_DIR)/apps/vlang_tool.vl $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
 	$(VLANG_VOS) $< -o $@
 
-$(BUILD_DIR)/user_%.elf: $(USER_DIR)/apps/%.vl $(L25RT_LIB)
+$(BUILD_DIR)/user_%.elf: $(USER_DIR)/apps/%.vl $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
 	$(VLANG_VOS) $< -o $@
 
-$(USER_VLANGC_ELF): $(LLVM_CORE_LIB)
+$(USER_VLANGC_ELF): $(LLVM_CORE_LIB) $(VLANG_COMPILER_SRC)
 	./toolchain/build_vlangc_target.sh $@
 
 $(USER_LLC_ELF) $(USER_LLD_ELF): $(LLVM_CORE_LIB)
@@ -270,7 +274,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /usr/vos/bin/fs_test=$(USER_FS_TEST_ELF) \
 		--file /usr/vos/bin/mm_test=$(USER_MM_TEST_ELF) \
 		--file /usr/vos/bin/boot_test=$(USER_BOOT_TEST_ELF) \
-		--file /usr/vos/bin/l25_hello=$(USER_L25_HELLO_ELF) \
+		--file /usr/vos/bin/vlang_hello=$(USER_VLANG_HELLO_ELF) \
 		--file /usr/vos/bin/vlang_tool=$(USER_VLANG_TOOL_ELF) \
 		--file /usr/vos/bin/touch=$(USER_TOUCH_ELF) \
 		--file /usr/vos/bin/cp=$(USER_CP_ELF) \
@@ -288,7 +292,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /usr/lib/crtn.o=$(SYSROOT)/usr/lib/crtn.o \
 		--file /usr/lib/libc.a=$(SYSROOT)/usr/lib/libc.a \
 		--file /usr/lib/libclang_rt.builtins.a=$(SYSROOT)/usr/lib/libclang_rt.builtins.a \
-		--file /usr/lib/libl25rt.a=$(SYSROOT)/usr/lib/libl25rt.a \
+		--file /usr/lib/libvlangrt.a=$(SYSROOT)/usr/lib/libvlangrt.a \
 		--tree /etc=$(USER_DIR)/etc \
 		--symlink /etc/mtab=/proc/mounts \
 		--tree /root=$(USER_DIR)/root \

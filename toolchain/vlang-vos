@@ -25,8 +25,8 @@ if [ ! -x "${VLANGC}" ]; then
     exit 1
 fi
 
-if [ ! -f "${ROOT_DIR}/sysroot/usr/lib/libl25rt.a" ]; then
-    "${ROOT_DIR}/toolchain/build_l25rt.sh"
+if [ ! -f "${ROOT_DIR}/sysroot/usr/lib/libvlangrt.a" ]; then
+    "${ROOT_DIR}/toolchain/build_vlangrt.sh"
 fi
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/vos_ll_XXXXXX")"
@@ -34,4 +34,4 @@ TMP_LL="${TMP_DIR}/out.ll"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
 "${VLANGC}" "${INPUT}" --target riscv64-unknown-linux-musl -emit-ir -o "${TMP_LL}"
-"${VOS_CC}" -O2 "${TMP_LL}" -o "${OUTPUT}"
+"${VOS_CC}" -O2 "${TMP_LL}" "${ROOT_DIR}/sysroot/usr/lib/libvlangrt.a" -o "${OUTPUT}"
