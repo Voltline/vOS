@@ -154,10 +154,12 @@ USER_ELFS := \
 	$(USER_VSH_ELF) \
 	$(USER_BUSYBOX_ELF)
 
+# `telnet localhost 2323` on the host reaches telnetd in vOS while `make run` is running.
+TELNET_PORT ?= 2323
 QEMU_FLAGS := -machine virt -smp 2 -m 512M -bios default -nographic --no-reboot \
               -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
               -device virtio-blk-device,drive=hd0 \
-              -netdev user,id=net0 \
+              -netdev user,id=net0,hostfwd=tcp:127.0.0.1:$(TELNET_PORT)-:23 \
               -device virtio-net-device,netdev=net0 \
               -kernel $(KERNEL_ELF)
 
@@ -364,6 +366,9 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /usr/lib/libclang_rt.builtins.a=$(SYSROOT)/usr/lib/libclang_rt.builtins.a \
 		--file /usr/lib/libvlangrt.a=$(SYSROOT)/usr/lib/libvlangrt.a \
 		--tree /etc=$(USER_DIR)/etc \
+		--mode /etc/shadow=0600 \
+		--mode /etc/gshadow=0600 \
+		--mode /bin/busybox=4755 \
 		--symlink /etc/mtab=/proc/mounts \
 		--tree /root=$(USER_DIR)/root \
 		--file /home/calc.vl=$(USER_DIR)/apps/calc.vl

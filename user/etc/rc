@@ -1,0 +1,4 @@
+# Boot script: /sbin/init runs it with /bin/sh before the first login prompt.
+
+# Remote logins: `make run` forwards the host's 127.0.0.1:2323 to this port.
+telnetd -p 23

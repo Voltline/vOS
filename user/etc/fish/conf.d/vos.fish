@@ -6,6 +6,5 @@ if status is-login
     set -gx VISUAL vi
     set -gx LANG C.UTF-8
     umask 022
-    test -f /etc/motd; and cat /etc/motd
 end
-set -g fish_greeting # /etc/motd is the greeting
+set -g fish_greeting # login prints /etc/motd

@@ -422,6 +422,14 @@ static void show_fd(struct text *t, struct vnode *vn, int fd)
     kfree(path);
 }
 
+// Where a process's executable and working directory are, like its descriptors, is for its owner
+// and root. A set-user-ID process belongs to the user it runs as as well.
+static bool may_inspect_locked(const struct process *p)
+{
+    const struct proc_group *me = proc_current()->group;
+    return me->euid == 0 || (me->euid == p->group->uid && me->euid == p->group->euid);
+}
+
 static ssize_t proc_read(struct vnode *vn, size_t offset, void *buf, size_t len, int flags)
 {
     (void)flags;
@@ -449,6 +457,8 @@ static ssize_t proc_read(struct vnode *vn, size_t offset, void *buf, size_t len,
             struct process *p = proc_find_locked(n->pid);
             if (!p) {
                 err = -ESRCH;
+            } else if (vn->type == VNODE_SYMLINK && !may_inspect_locked(p)) {
+                err = -EACCES; // exe and cwd
             } else if (pf->show_pid) {
                 pf->show_pid(&t, p);
             } else if (p->group->cwd) {

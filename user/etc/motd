@@ -1,4 +1,4 @@
 
-Welcome to vOS. Type `help` for shell built-ins; `ls /bin /usr/vos/bin` lists the programs.
-Leave the shell with `exit` to power off.
+Welcome to vOS. `ls /bin /usr/bin /usr/vos/bin` lists the programs.
+`exit` logs out; `poweroff` turns the machine off.
 

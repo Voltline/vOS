@@ -180,6 +180,8 @@ def main() -> int:
                              "names that exist already are left alone")
     parser.add_argument("--symlink", action="append", default=[], metavar="DST=TARGET",
                         help="add a symbolic link")
+    parser.add_argument("--mode", action="append", default=[], metavar="PATH=OCTAL",
+                        help="set the permission bits of a file added earlier (e.g. 4755 for set-user-ID)")
     args = parser.parse_args()
 
     builder = VfsImageBuilder(args.size_mb * 1024 * 1024 // BLOCK_SIZE, args.inodes)
@@ -215,6 +217,13 @@ def main() -> int:
             for name in f.read().split():
                 if name not in names:
                     builder.add_symlink(os.path.join(os.path.dirname(path), name), os.path.basename(path))
+    for spec in args.mode:
+        path, _, bits = spec.partition("=")
+        ino = ROOT_INO
+        for part in filter(None, path.split("/")):
+            ino = builder.inodes[ino].entries[part]
+        node = builder.inodes[ino]
+        node.mode = (node.mode & 0o170000) | int(bits, 8)
 
     builder.finalize(args.output)
     used_mb = builder.next_block * BLOCK_SIZE / (1024 * 1024)

@@ -9,6 +9,7 @@ import codecs
 import os
 import select
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -37,6 +38,11 @@ BOOT_REQUIRED = [
 PROMPT = "\x1b[0m# "
 # fish is the login shell (root@vos ~# ); every boot replaces it with bash, which the steps are written for.
 FISH_LOGIN_PROMPT = "\x1b(B\x1b[m# \x1b[K"
+# Every boot logs in as root; when the steps end the session, init starts login again, and the
+# boot logs in once more to power off. Those last steps are skipped if the steps power off themselves.
+LOGIN_STEPS = [("login: ", "root\n"), ("Password: ", "vos\n")]
+BOOT_PREFIX = LOGIN_STEPS + [(FISH_LOGIN_PROMPT, "exec bash -l\n")]
+BOOT_SUFFIX = LOGIN_STEPS + [(FISH_LOGIN_PROMPT, "poweroff\n")]
 
 
 def in_vsh(commands: list) -> list:
@@ -257,7 +263,7 @@ BASH_CHECKS = [
     ("echo $0 $SHELL $HOME $TERM $LANG", "bash /bin/fish /root xterm C.UTF-8"),  # bash runs under the fish login
     ("sh -c 'echo $0; readlink /bin/sh'| tr '\\n' ' '", "sh bash "),
     ("cat /etc/hostname; hostname; uname -sm", "vos vos vOS riscv64"),
-    ("id; su vos -c id", "uid=0(root) gid=0(root) uid=1000(vos) gid=1000(vos) groups=1000(vos),100(users)"),
+    ("id; su vos -c id", "uid=0(root) gid=0(root) groups=0(root) uid=1000(vos) gid=1000(vos) groups=1000(vos),100(users)"),
     ("cd /tmp; mkdir -p a/b/c; touch a/b/c/f; ln -s b a/l; ls -F a; rm -r a; ls -d a 2>&1", "b/ l@ ls: a: No such file or directory"),
     ("umask 022; echo hi >x; chmod 640 x; chown vos:users x; ls -l x | awk '{print $1, $3, $4}'", "-rw-r----- vos users"),
     ("printf '#!/bin/sh\\necho ran $1\\n' >s; chmod +x s; ./s ok", "ran ok"),
@@ -424,6 +430,81 @@ EXTRAS_COMMANDS = [
 ]
 EXTRAS_REQUIRED = ["X1=1-clang", "X2=uptodate", "X3=tmux", "X4=list", "X5=killed", "X6=version", "X7=htop", "X8=rc0", "X9=42", "X10=2", "[detached (from session a)]", "X11=1", "[exited]", "X12=rc0"]
 
+# Accounts: adduser and chpasswd, who may read and signal what, su with passwords, passwd, and
+# telnet logins from the host, which reach telnetd through QEMU's port forwarding.
+USER_PROMPT = "\x1b(B\x1b[m> "  # fish for a user other than root
+
+
+def telnet_login(port: int, user: str, password: str) -> bool:
+    """Log in through telnetd and check who the session runs as; False if login is refused."""
+    want = f"R={user}@/dev/pts".encode()
+    steps = [(b"login: ", user), (b"Password: ", password), (b"> ", "echo R=(id -un)@(tty); exit"), (want, None)]
+    got = b""
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1) as conn:
+            deadline = time.monotonic() + 30
+            while steps and time.monotonic() < deadline:
+                try:
+                    data = conn.recv(4096)
+                except socket.timeout:
+                    continue
+                if not data:
+                    break
+                i = 0
+                while i < len(data):  # Refuse every telnet option
+                    if data[i] == 255 and i + 2 < len(data) and data[i + 1] in (251, 252, 253, 254):
+                        conn.send(bytes([255, 254 if data[i + 1] in (251, 252) else 252, data[i + 2]]))
+                        i += 3
+                    else:
+                        got += data[i:i + 1]
+                        i += 1
+                if b"Login incorrect" in got:
+                    return False
+                while steps and steps[0][0] in got:
+                    marker, text = steps.pop(0)
+                    got = got[got.index(marker) + len(marker):]
+                    if text is not None:
+                        conn.send(text.encode() + b"\r\n")
+    except OSError:
+        return False
+    return not steps
+
+
+USERS_COMMANDS = [
+    (PROMPT, "adduser -D alice && echo alice:secret | chpasswd && grep -q '^alice:[$]6[$]' /etc/shadow && "
+             "grep '^alice:' /etc/passwd | cut -d: -f6,7 | sed 's/^/U1=/'; stat -c %U /home/alice | sed 's/^/U2=/'\n"),
+    (PROMPT, "stat -c '%A %U' /etc/shadow /bin/busybox | tr '\\n' ' ' | sed 's/^/U3=/'; echo\n"),
+    # alice may not read the shadow file, write into vos's home, signal init, or see where init runs.
+    (PROMPT, "su -s /bin/sh -c 'cat /etc/shadow 2>/dev/null || echo U4=no\"\"shadow; "
+             "touch /home/vos/x 2>/dev/null || echo U5=no\"\"write; kill -0 1 2>/dev/null || echo U6=no\"\"kill; "
+             "readlink /proc/1/exe || echo U7=no\"\"exe; readlink /proc/self/exe | sed s/^/U8=/' alice\n"),
+    # su from an ordinary user asks for the password.
+    (PROMPT, "su - vos\n"),
+    (USER_PROMPT, "su -c 'id -un | sed s/^/U9=/' alice\n"),
+    ("Password: ", "secret\n"),
+    ("U9=alice", "su -c true alice\n"),
+    ("Password: ", "wrong\n"),
+    ("incorrect password", "exit\n"),
+    # alice changes her password, which telnet logins then need.
+    (PROMPT, "su - alice\n"),
+    (USER_PROMPT, "passwd\n"),
+    ("Old password: ", "secret\n"),
+    ("New password: ", "Sunny-Day-42\n"),
+    ("Retype password: ", "Sunny-Day-42\n"),
+    ("changed by alice", "exit\n"),
+    (PROMPT, lambda port: "echo U12=" + ('o""k' if telnet_login(port, "alice", "Sunny-Day-42") else "failed") + "\n"),
+    ("U12=", ""),
+    (PROMPT, lambda port: "echo U13=" + ("accepted" if telnet_login(port, "alice", "secret") else 'refu""sed') + "\n"),
+    ("U13=", ""),
+    (PROMPT, "deluser --remove-home alice; cat /etc/passwd /etc/shadow /etc/group | grep -c alice | sed s/^/U10=/; "
+             "ls /home | tr '\\n' ' ' | sed 's/^/U11=/'; echo\n"),
+    (PROMPT, "exit\n"),
+]
+USERS_REQUIRED = ["U1=/home/alice:/bin/fish", "U2=alice", "U3=-rw------- root -rwsr-xr-x root ", "U4=noshadow",
+                  "U5=nowrite", "U6=nokill", "U7=noexe", "U8=/bin/busybox", "U9=alice", "su: incorrect password",
+                  "U12=ok", "U13=refused", "U10=0", "U11=calc.vl vos "]
+
+
 GROUPS = {
     "core": [(in_vsh(CORE_COMMANDS), CORE_REQUIRED), (in_vsh(PERSIST_COMMANDS), PERSIST_REQUIRED)],
     "posix": [(in_vsh(POSIX_COMMANDS), POSIX_REQUIRED)],
@@ -440,6 +521,7 @@ GROUPS = {
     "clang": [(CLANG_COMMANDS, CLANG_REQUIRED)],
     "toolchain": [(in_vsh(TOOLCHAIN_COMMANDS), TOOLCHAIN_REQUIRED)],
     "extras": [(EXTRAS_COMMANDS, EXTRAS_REQUIRED)],
+    "users": [(USERS_COMMANDS, USERS_REQUIRED)],
 }
 
 FORBIDDEN_MARKERS = ["PANIC:", "FAIL"]
@@ -448,7 +530,10 @@ IDLE_TIMEOUT = 20.0  # Longest silent stretch in a healthy run is a few seconds
 
 
 def run_boot(kernel_elf: str, disk_img: str, commands: list, timeouts: tuple = (BOOT_TIMEOUT, IDLE_TIMEOUT)) -> str:
-    commands = [(FISH_LOGIN_PROMPT, "exec bash -l\n")] + list(commands)
+    commands = BOOT_PREFIX + list(commands) + BOOT_SUFFIX
+    with socket.socket() as probe:  # A free host port for telnet into the guest
+        probe.bind(("127.0.0.1", 0))
+        telnet_port = probe.getsockname()[1]
     proc = subprocess.Popen(
         [
             "qemu-system-riscv64",
@@ -461,7 +546,7 @@ def run_boot(kernel_elf: str, disk_img: str, commands: list, timeouts: tuple = (
             "-drive", f"file={disk_img},format=raw,if=none,id=hd0",
             "-device", "virtio-blk-device,drive=hd0",
             # 10.0.2.100:7 echoes what a connection sends: QEMU runs cat for each one.
-            "-netdev", "user,id=net0,guestfwd=tcp:10.0.2.100:7-cmd:cat",
+            "-netdev", f"user,id=net0,guestfwd=tcp:10.0.2.100:7-cmd:cat,hostfwd=tcp:127.0.0.1:{telnet_port}-:23",
             "-device", "virtio-net-device,netdev=net0",
             "-kernel", kernel_elf,
         ],
@@ -490,13 +575,15 @@ def run_boot(kernel_elf: str, disk_img: str, commands: list, timeouts: tuple = (
             while steps and (at := output.find(steps[0][0], seen)) >= 0:
                 marker, text = steps.pop(0)
                 seen = at + len(marker)
+                if callable(text):  # Work on the host, e.g. a telnet login, that yields the next input
+                    text = text(telnet_port)
                 proc.stdin.write(text.encode())
                 proc.stdin.flush()
             if "\n" in output.partition("[TEST] kernel: PASS")[2] or "\n" in output.partition("PANIC:")[2]:
                 break
         else:
             output += "\n<timed out>\n"
-        if steps:
+        if len(steps) > len(BOOT_SUFFIX):
             output += f"\n<ended while waiting for {steps[0][0]!r}>\nFAIL"
     finally:
         proc.kill()

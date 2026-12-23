@@ -298,16 +298,26 @@ vOS/
 - **More tools:** GNU make 4.4.1, tmux 3.5a (with a static libevent), and htop 3.3.0 (`toolchain/build_tools.sh`) in `/usr/bin`; BusyBox adds `wget`, `httpd`, `telnet`, `nslookup`, `lsof`, `script`, `hexedit`, `ts`, and `sha3sum`. ncurses has built-in entries for `xterm-256color`, `screen`, and `tmux`, since there is no terminfo database. htop is patched to read `/proc/PID/stat` when there is no `task` directory and to survive a NaN CPU share; BusyBox `script` uses `/dev/ptmx`. The kernel adds `prctl` for the process name (`PR_SET_NAME`/`PR_GET_NAME`), which tmux sets.
 - fish is the login shell of root and `vos` (`/etc/fish/conf.d/vos.fish` does what `/etc/profile` does for bash), while `/bin/sh` stays bash for scripts and `system()`; init names the shell `-fish` so it starts as a login shell. Smoke boots wait for the fish prompt and then `exec bash -l`, since the steps are written for bash. The disk image is 512 MiB. New smoke groups: `tools` (Vim editing a vLang file, the new applets), `extras` (make, a detached tmux session, htop's process list) and `clang` (C, C++ with exceptions and the standard library, make driving clang), which has longer time limits.
 
+### Phase 17: Multiple Users (Completed)
+
+- **Accounts:** `/etc/shadow` and `/etc/gshadow` (mode 0600) hold SHA-512 (`$6$`) hashes; root and `vos` start with the password `vos`. BusyBox adds `login`, `passwd`, `chpasswd`, `cryptpw`/`mkpasswd`, `adduser`/`deluser`, and `addgroup`/`delgroup`. New users inherit fish as their shell.
+- **Set-user-ID BusyBox:** `/bin/busybox` is mode 4755 (mkvfs gained `--mode`); applets that need root, such as `su`, `passwd`, and `login`, keep it, and every other applet drops it as it starts.
+- **Login:** init runs `/etc/rc`, prints `/etc/issue`, and runs `login` on the console; when a session ends, the prompt comes back, and `poweroff` turns the machine off. init powers off by exiting, so the kernel's final report covers every shutdown. `login` hands the terminal to the user (`crw------- vos vos /dev/console`) and sets the supplementary groups.
+- **Remote logins:** `/etc/rc` starts `telnetd`, and `make run` forwards the host's `127.0.0.1:2323` (`TELNET_PORT`) to it, so several users can be logged in at once.
+- **TCP passive open over VirtIO-net:** a SYN for a listening socket gets a SYN|ACK from a new connection in `SYN_RCVD`, which joins the accept queue on the peer's ACK; a lost SYN|ACK is sent again when the SYN is. Segments for no connection get a RST, so connections to closed ports are refused at once. A closing listener now frees the connections it never accepted, which leaked before.
+- **Kernel checks:** `/proc/PID/exe` and `/proc/PID/cwd` can be read only by root and by the user a process runs as, as with its `fd` directory. Device nodes cannot be created by anyone, so `mknodat` needs no new check.
+- **Smoke tests** log in as root on every boot and power off at the end. The new `users` group adds a user, checks what she may not read, write, or signal, uses `su` with right and wrong passwords from an ordinary user, changes her password with `passwd`, logs in through telnet from the host with the new password and is refused with the old one, and removes her.
+
 ---
 
-## 7. Next Horizons (Post-Phase 16)
+## 7. Next Horizons (Post-Phase 17)
 
 The target is the mandatory part of **POSIX.1-2024** plus threads, `mmap`, and job control, measured with musl `libc-test` and the Open POSIX Test Suite. The user-facing goals, a complete Bash environment and **fish**, are reached.
 
 1. **Faster native compiling:** a terminfo database, precompiled headers or modules for libc++, and threads in clang once vOS has more harts.
 2. **fish 4:** it is written in Rust and needs a Rust target for vOS first.
-3. **Later:** full TCP (retransmission, congestion control, passive open over VirtIO-net), DNS, dynamic linking, and ASLR.
+3. **Later:** full TCP (retransmission, congestion control), an SSH server, utmp/wtmp for `who` and `last` (musl leaves them empty), DNS, dynamic linking, and ASLR.
 
 In parallel, first-party vLang tools keep replacing BusyBox applets, next `cp`, `mv`, `rm`, `sort`, and `find`.
 
-Known simplifications that remain: the TCP stack has no retransmission of data or congestion control, and the `*_ALARM` clocks do not wake a suspended system (vOS does not suspend).
+Known simplifications that remain: the TCP stack has no retransmission of data or congestion control and does not resend a SYN|ACK on its own, telnet sends passwords in the clear (it is forwarded only from the host's loopback address), and the `*_ALARM` clocks do not wake a suspended system (vOS does not suspend).

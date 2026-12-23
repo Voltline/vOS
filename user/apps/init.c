@@ -1,6 +1,6 @@
 // FILE: user/apps/init.c
-// /sbin/init: sets up the system, runs a login shell on the console, and reaps orphans.
-// Leaving the shell shuts the system down. SIGTERM reboots, SIGUSR1 and SIGUSR2 power off
+// /sbin/init: sets up the system, runs login on the console, and reaps orphans.
+// When a session ends, login starts again. SIGTERM reboots, SIGUSR1 and SIGUSR2 power off
 // (the convention of BusyBox `reboot`, `halt`, and `poweroff`).
 
 #define _GNU_SOURCE
@@ -11,6 +11,7 @@
 #include <poll.h>
 #include <pwd.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,6 +20,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t shutdown_signal;
@@ -38,7 +40,10 @@ static void shut_down(int how)
     }
     kill(-1, SIGKILL);
     sync();
-    reboot(how);
+    if (how != RB_POWER_OFF) {
+        reboot(how);
+    }
+    // To power off, init exits: the kernel then reports its state and turns the machine off.
 }
 
 static void set_hostname(void)
@@ -85,7 +90,39 @@ static void detect_window_size(void)
     tcsetattr(0, TCSANOW, &old);
 }
 
-static pid_t start_login_shell(void)
+// Runs the boot script /etc/rc, if there is one, and waits for it.
+static void run_rc(void)
+{
+    if (access("/etc/rc", R_OK) != 0) {
+        return;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        setenv("PATH", "/bin:/sbin:/usr/bin:/usr/vos/bin", 1);
+        execl("/bin/sh", "sh", "/etc/rc", (char *)NULL);
+        _exit(127);
+    }
+    while (pid > 0 && waitpid(pid, NULL, 0) < 0 && errno == EINTR) {
+    }
+}
+
+// Copies /etc/issue to the console, as getty does before the login prompt.
+static void print_issue(void)
+{
+    int fd = open("/etc/issue", O_RDONLY);
+    if (fd < 0) {
+        return;
+    }
+    char buf[512];
+    ssize_t n;
+    while ((n = read(fd, buf, sizeof(buf))) > 0) {
+        (void)!write(1, buf, (size_t)n);
+    }
+    close(fd);
+}
+
+// Starts a session on the console: /bin/login, or root's shell if there is no login program.
+static pid_t start_session(const struct termios *tty_mode)
 {
     pid_t pid = fork();
     if (pid != 0) {
@@ -96,6 +133,15 @@ static pid_t start_login_shell(void)
     signal(SIGUSR2, SIG_DFL);
     setsid();
     ioctl(0, TIOCSCTTY, 1);
+    if (tty_mode) {
+        tcsetattr(0, TCSANOW, tty_mode); // The last session may have left the terminal raw
+    }
+    setenv("TERM", "xterm", 1);
+    setenv("PATH", "/bin:/sbin:/usr/bin:/usr/vos/bin", 1);
+    if (access("/bin/login", X_OK) == 0) {
+        print_issue();
+        execl("/bin/login", "login", (char *)NULL);
+    }
 
     const struct passwd *pw = getpwuid(0);
     const char *shell = pw && pw->pw_shell[0] ? pw->pw_shell : "/bin/sh";
@@ -129,12 +175,24 @@ int main(void)
     sigaction(SIGUSR2, &sa, NULL);
 
     set_hostname();
+    run_rc();
     detect_window_size();
-    pid_t shell = start_login_shell();
+    struct termios tty_mode;
+    bool have_mode = tcgetattr(0, &tty_mode) == 0;
     while (!shutdown_signal) {
-        pid_t pid = waitpid(-1, NULL, 0);
-        if (pid == shell || (pid < 0 && errno == ECHILD)) {
-            break;
+        struct timespec started;
+        clock_gettime(CLOCK_MONOTONIC, &started);
+        pid_t session = start_session(have_mode ? &tty_mode : NULL);
+        while (!shutdown_signal) {
+            pid_t pid = waitpid(-1, NULL, 0);
+            if (pid == session || (pid < 0 && errno == ECHILD)) {
+                break;
+            }
+        }
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (!shutdown_signal && now.tv_sec - started.tv_sec < 1) {
+            sleep(1); // Don't spin if sessions fail at once
         }
     }
     if (shutdown_signal) {
