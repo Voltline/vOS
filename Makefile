@@ -25,6 +25,7 @@ USER_FS_TEST_ELF    := $(BUILD_DIR)/user_fs_test.elf
 USER_TIMER_TEST_ELF := $(BUILD_DIR)/user_timer_test.elf
 USER_UNIX_TEST_ELF  := $(BUILD_DIR)/user_unix_test.elf
 USER_BASH_ELF       := $(BUILD_DIR)/user_bash.elf
+USER_FISH_ELF       := $(BUILD_DIR)/fish-bin/fish
 USER_VLANG_HELLO_ELF  := $(BUILD_DIR)/user_vlang_hello.elf
 USER_VLANG_TOOL_ELF := $(BUILD_DIR)/user_vlang_tool.elf
 USER_TOUCH_ELF      := $(BUILD_DIR)/user_touch.elf
@@ -115,6 +116,7 @@ KERNEL_OBJS := $(patsubst $(KERNEL_DIR)/%.c,$(BUILD_DIR)/kernel/%.o,$(KERNEL_C_S
 
 USER_ELFS := \
 	$(USER_INIT_ELF) \
+	$(USER_FISH_ELF) \
 	$(USER_BOOT_TEST_ELF) \
 	$(USER_HELLO_ELF) \
 	$(USER_MUSL_TEST_ELF) \
@@ -255,6 +257,11 @@ $(USER_UNIX_TEST_ELF): $(USER_DIR)/apps/unix_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 $(USER_BASH_ELF): $(MUSL_LIBC) $(BUILTINS_LIB)
 	./toolchain/build_bash.sh $@
 
+# Also builds fish_indent and fish_key_reader, and stages the runtime files in build/fish-root.
+# Needs the ncurses that the Bash build installs.
+$(USER_FISH_ELF): toolchain/build_fish.sh $(LIBCXX_LIB) $(USER_BASH_ELF)
+	./toolchain/build_fish.sh
+
 $(USER_VSH_ELF): $(USER_DIR)/apps/vsh.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=c11 -O2 -Wall -Wextra -Werror $< -o $@
@@ -283,6 +290,11 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /sbin/init=$(USER_INIT_ELF) \
 		--file /bin/bash=$(USER_BASH_ELF) \
 		--symlink /bin/sh=bash \
+		--file /bin/fish=$(USER_FISH_ELF) \
+		--file /bin/fish_indent=$(dir $(USER_FISH_ELF))fish_indent \
+		--file /bin/fish_key_reader=$(dir $(USER_FISH_ELF))fish_key_reader \
+		--tree /usr/share/fish=$(BUILD_DIR)/fish-root/fish \
+		--tree /etc/fish=$(BUILD_DIR)/fish-root/etc/fish \
 		--file /bin/vsh=$(USER_VSH_ELF) \
 		$(foreach c,$(VLANG_COMMANDS),--file /bin/$(c)=$(BUILD_DIR)/user_$(c).elf) \
 		--file /bin/busybox=$(USER_BUSYBOX_ELF) \

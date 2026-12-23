@@ -274,14 +274,22 @@ vOS/
 - **Timers** (`kernel/proc/timer.c`, `kernel/fs/eventfd.c`): POSIX timers (`timer_*`, all three `setitimer` timers), queued real-time signals, `eventfd`, `timerfd`, and `signalfd`. Sleeps and timeouts use nanosecond deadlines and a per-hart programmable timer interrupt instead of the 10 ms tick.
 - Verified by `pty_test` (which also drives an interactive Bash on a pseudo-terminal), `unix_test`, and `timer_test` in `/usr/vos/bin`.
 
+### Phase 14: fish (Completed)
+
+- **fish 3.7.1** is cross-compiled by `toolchain/build_fish.sh` with a static PCRE2 10.44 (32-bit code units), the existing ncurses, and `libc++`. `/bin/fish`, `fish_indent`, and `fish_key_reader` are on the disk, with the functions and completions in `/usr/share/fish` and `/etc/fish`; `/etc/shells` lists fish.
+- No kernel changes were needed: phase 13's terminals, sessions, and `/proc/PID/fd` were enough. fish runs interactively on the console and on pseudo-terminals with job control (`^Z`, `bg`, `fg`, `^C`), universal variables shared between instances, history, completion, abbreviations, and `SIGWINCH`.
+- Two fish 3.7 build files are patched for CMake 4, and two configure checks that need a link step are given their results.
+- The `fish` smoke group drives an interactive fish on the console; `pty_test fish` does the same on a pseudo-terminal. The smoke harness now decodes UTF-8 across reads.
+
 ---
 
-## 7. Next Horizons (Post-Phase 13)
+## 7. Next Horizons (Post-Phase 14)
 
-The target is the mandatory part of **POSIX.1-2024** plus threads, `mmap`, and job control, measured with musl `libc-test` and the Open POSIX Test Suite. The user-facing goal is a complete Bash environment, then **fish**.
+The target is the mandatory part of **POSIX.1-2024** plus threads, `mmap`, and job control, measured with musl `libc-test` and the Open POSIX Test Suite. The user-facing goals, a complete Bash environment and **fish**, are reached.
 
-1. **Phase 14, fish:** port fish on top of phase 13. fish 3.7 is C++ and fits the existing `libc++` toolchain; fish 4 is written in Rust and needs a Rust target for vOS first.
-2. **Later:** full TCP (retransmission, congestion control, passive open over VirtIO-net), DNS, dynamic linking, and ASLR.
+1. **Phase 15, close the known gaps** listed below.
+2. **fish 4:** it is written in Rust and needs a Rust target for vOS first.
+3. **Later:** full TCP (retransmission, congestion control, passive open over VirtIO-net), DNS, dynamic linking, and ASLR.
 
 In parallel, first-party vLang tools keep replacing BusyBox applets, next `cp`, `mv`, `rm`, `sort`, and `find`.
 

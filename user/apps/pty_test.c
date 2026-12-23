@@ -512,13 +512,41 @@ static int test_bash(void)
     return 0;
 }
 
+// fish redraws its command line as it goes, so only output that the typed text does not contain
+// is awaited.
+static int test_fish(void)
+{
+    int m;
+    struct winsize ws = {.ws_row = 24, .ws_col = 80};
+    pid_t pid = forkpty(&m, NULL, NULL, &ws);
+    if (pid == 0) {
+        setenv("TERM", "xterm", 1);
+        execl("/bin/fish", "fish", "-i", "-C",
+              "function fish_prompt; echo -n 'ready> '; end; set -g fish_greeting", (char *)NULL);
+        _exit(127);
+    }
+    CHECK(expect(m, "ready> ") && send_text(m, "tty; math 6 \\* 7\r"));
+    CHECK(expect(m, "/dev/pts/") && expect(m, "42\r\n") && expect(m, "ready> "));
+    CHECK(send_text(m, "sh -c 'echo st\"\"arted; read x; echo got-$x'\r") && expect(m, "started"));
+    CHECK(send_text(m, "\032") && expect(m, "has stopped") && expect(m, "ready> "));
+    CHECK(send_text(m, "fg\r") && expect(m, "to foreground") && usleep(200000) == 0);
+    CHECK(send_text(m, "hi\r") && expect(m, "got-hi") && expect(m, "ready> "));
+    ws.ws_col = 100;
+    CHECK(ioctl(m, TIOCSWINSZ, &ws) == 0 && usleep(100000) == 0);
+    CHECK(send_text(m, "echo cols=$COLUMNS\r") && expect(m, "cols=100") && expect(m, "ready> "));
+    CHECK(send_text(m, "exit 7\r"));
+    CHECK(exit_code(pid) == 7);
+    close(m);
+    return 0;
+}
+
 static const struct {
     const char *name;
     int (*run)(void);
 } tests[] = {
     {"open", test_open},       {"line", test_line},       {"raw", test_raw},   {"flow", test_flow},
     {"hangup", test_hangup},   {"session", test_session}, {"signals", test_signals},
-    {"jobs", test_jobs},       {"bash", test_bash},
+    {"jobs", test_jobs},       {"bash", test_bash},       {"fish", test_fish},
 };
 
 int main(int argc, char **argv)

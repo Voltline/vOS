@@ -5,6 +5,7 @@ Each group boots its own QEMU on a private copy of the disk image, so groups are
 independent and run in parallel. Usage: smoke.py [kernel.elf] [disk.img] [group...]
 """
 
+import codecs
 import os
 import select
 import shutil
@@ -311,6 +312,47 @@ TIMER_REQUIRED = ["[TEST] timer_test: PASS"]
 UNIX_COMMANDS = ["unix_test", "exit"]
 UNIX_REQUIRED = ["[TEST] unix_test: PASS"]
 
+# fish 3.7 as an interactive shell: its prompt is "F> " so every step can wait for it.
+FISH_PROMPT = "F> "
+FISH_COMMANDS = [
+    (PROMPT, "fish -C 'function fish_prompt; echo -n \"F> \"; end; set -g fish_greeting'\n"),
+    (FISH_PROMPT, "echo R1=(math 6 \\* 7)\n"),
+    (FISH_PROMPT, "function hi; echo R2=hi-$argv; end; hi there\n"),
+    (FISH_PROMPT, "set -U fish_smoke_uv 42; fish -c 'echo R3=$fish_smoke_uv'\n"),
+    (FISH_PROMPT, "begin; echo a; echo b; end | string join , | read joined; echo R4=$joined\n"),
+    (FISH_PROMPT, "set l (seq 5); echo R5=(string join - $l[2..3] (count $l))\n"),
+    (FISH_PROMPT, "string match -rq '(?<num>\\d+)' abc123; echo R6=$num\n"),
+    (FISH_PROMPT, "complete -C'fish_ind'; complete -C'ls /usr/sh'\n"),
+    ("/usr/share/", "abbr -a gs git status; abbr --show | string match -q '*gs*'; and echo R7=abbr\n"),
+    # Job control. Each signal is sent only once its target prints something, since
+    # fish hands the terminal to a resumed job only after announcing it.
+    (FISH_PROMPT, "kernel_test hold\n"),
+    ("holding", "\x1a"),
+    (FISH_PROMPT, "jobs -q; and echo R8=stopped\n"),
+    (FISH_PROMPT, "bg %1\n"),
+    (FISH_PROMPT, "kill -INT %1; wait; echo R9=(jobs | count)\n"),
+    (FISH_PROMPT, "sh -c 'echo st\"\"arted; sleep 1; echo R10=re\"\"sumed'\n"),
+    ("started", "\x1a"),
+    (FISH_PROMPT, "fg\n"),
+    ("R10=resumed", ""),
+    (FISH_PROMPT, "kernel_test spin\n"),
+    ("spinning", "\x03"),
+    (FISH_PROMPT, "echo R15=$status\n"),
+    (FISH_PROMPT, "cd /tmp; echo R11=(prompt_pwd)(pwd)\n"),
+    (FISH_PROMPT, "echo 'if true;echo x;end' | fish_indent | string trim | string join ' ' | read ind; echo R12=$ind\n"),
+    (FISH_PROMPT, "ls /usr/sh\t"),
+    ("share/", "\n"),
+    (FISH_PROMPT, "echo R13=$history[1]\n"),
+    (FISH_PROMPT, "exit\n"),
+    (PROMPT, "fish -c 'echo R14=$fish_smoke_uv; history search --max 1 R1= | cat'\n"),
+    (PROMPT, "exit\n"),
+]
+FISH_REQUIRED = [
+    "R1=42", "R2=hi-there", "R3=42", "R4=a,b", "R5=2-3-5", "R6=123", "fish_indent", "R7=abbr",
+    "R8=stopped", "R9=0", "R10=resumed", "R15=130", "R11=/tmp/tmp", "R12=if true echo x end", "R13=ls /usr/share/",
+    "R14=42", "echo R1=(math 6",
+]
+
 GROUPS = {
     "core": [(in_vsh(CORE_COMMANDS), CORE_REQUIRED), (in_vsh(PERSIST_COMMANDS), PERSIST_REQUIRED)],
     "posix": [(in_vsh(POSIX_COMMANDS), POSIX_REQUIRED)],
@@ -322,6 +364,7 @@ GROUPS = {
     "kernel": [(in_vsh(KERNEL_COMMANDS), KERNEL_REQUIRED)],
     "bash": [(BASH_COMMANDS, BASH_REQUIRED)],
     "jobs": [(JOBS_COMMANDS, JOBS_REQUIRED)],
+    "fish": [(FISH_COMMANDS, FISH_REQUIRED)],
     "toolchain": [(in_vsh(TOOLCHAIN_COMMANDS), TOOLCHAIN_REQUIRED)],
 }
 
@@ -351,6 +394,7 @@ def run_boot(kernel_elf: str, disk_img: str, commands: list) -> str:
         stderr=subprocess.STDOUT,
     )
     output = ""
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")  # Characters may span reads
     steps = [c if isinstance(c, tuple) else ("", c + "\n") for c in commands]
     seen = 0  # Output before this offset has been matched already
     deadline = time.monotonic() + BOOT_TIMEOUT
@@ -365,7 +409,7 @@ def run_boot(kernel_elf: str, disk_img: str, commands: list) -> str:
             if not data:
                 break  # Powered off
             last_output = time.monotonic()
-            output += data.decode("utf-8", errors="replace")
+            output += decoder.decode(data)
             while steps and (at := output.find(steps[0][0], seen)) >= 0:
                 marker, text = steps.pop(0)
                 seen = at + len(marker)
