@@ -42,7 +42,7 @@ paddr_t vmm_clone_user_table(paddr_t src_root);
 void vmm_destroy_user_table(paddr_t root_pt);
 void vmm_map_page(paddr_t root_pt, vaddr_t va, paddr_t pa, uint64_t flags);
 void vmm_map_range(paddr_t root_pt, vaddr_t va, paddr_t pa, size_t size, uint64_t flags);
-void vmm_unmap_user_range(paddr_t root_pt, vaddr_t va, size_t size, bool shared);
+size_t vmm_unmap_user_range(paddr_t root_pt, vaddr_t va, size_t size, bool shared);
 void vmm_unmap_page(paddr_t root_pt, vaddr_t va);
 bool vmm_translate(paddr_t root_pt, vaddr_t va, paddr_t *out_pa, uint64_t *out_flags);
 void vmm_switch(paddr_t root_pt);

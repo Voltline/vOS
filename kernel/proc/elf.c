@@ -65,6 +65,7 @@ void elf64_load(paddr_t root_pt, const void *elf_data, size_t elf_size,
         PANIC("elf64_load: program header table out of bounds");
     }
 
+    size_t pages = 0;
     for (uint16_t i = 0; i < ehdr->e_phnum; i++) {
         const struct elf64_phdr *phdr =
             (const struct elf64_phdr *)(bytes + ehdr->e_phoff + (uint64_t)i * ehdr->e_phentsize);
@@ -104,6 +105,7 @@ void elf64_load(paddr_t root_pt, const void *elf_data, size_t elf_size,
                 vmm_map_page(root_pt, va, pa, existing_flags | seg_flags);
             } else {
                 pa = alloc_page();
+                pages++;
                 vmm_map_page(root_pt, va, pa, seg_flags);
             }
 
@@ -128,5 +130,6 @@ void elf64_load(paddr_t root_pt, const void *elf_data, size_t elf_size,
         out_info->phdr_va = phdr_va;
         out_info->phent = ehdr->e_phentsize;
         out_info->phnum = ehdr->e_phnum;
+        out_info->pages = pages;
     }
 }

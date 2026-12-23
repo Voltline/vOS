@@ -65,7 +65,7 @@ static bool drop_ref(struct vnode *vn)
     return __atomic_sub_fetch(&vn->refcount, 1, __ATOMIC_ACQ_REL) == 0 && vn->ops && vn->ops->release;
 }
 
-static void vnode_put_locked(struct vnode *vn)
+void vnode_put_locked(struct vnode *vn)
 {
     if (drop_ref(vn)) {
         vn->ops->release(vn);
@@ -196,26 +196,16 @@ static struct vnode *walk_component(struct vnode *dir, const char *name)
 // Replace the consumed part of `buf` with the symlink's target, keeping the unparsed `rest`.
 static int expand_symlink(struct vnode *link, char *buf, const char *rest)
 {
+    char *joined = (char *)kmalloc(VFS_PATH_MAX);
+    ssize_t n = link->ops->read(link, 0, joined, VFS_PATH_MAX, 0);
     size_t rest_len = str_len(rest);
-    size_t target_len = link->size;
-    if (target_len == 0) {
-        return -ENOENT;
+    int err = n < 0 ? (int)n : n == 0 ? -ENOENT : (size_t)n + rest_len + 1 > VFS_PATH_MAX ? -ENAMETOOLONG : 0;
+    if (err == 0) {
+        memcpy(joined + n, rest, rest_len + 1);
+        memcpy(buf, joined, (size_t)n + rest_len + 1);
     }
-    if (target_len + rest_len + 1 > VFS_PATH_MAX) {
-        return -ENAMETOOLONG;
-    }
-    // `rest` lies inside `buf`; move it to its final place first, in a safe direction.
-    char *dst = buf + target_len;
-    if (dst <= rest) {
-        for (size_t i = 0; i <= rest_len; i++) {
-            dst[i] = rest[i];
-        }
-    } else {
-        for (size_t i = rest_len + 1; i-- > 0;) {
-            dst[i] = rest[i];
-        }
-    }
-    return link->ops->read(link, 0, buf, target_len, 0) == (ssize_t)target_len ? 0 : -EIO;
+    kfree(joined);
+    return err;
 }
 
 static int walk_buffer(struct vnode *cur, char *buf, bool follow, struct walk *w)
@@ -667,12 +657,13 @@ int vfs_mount(const char *path, struct vnode *fs_root)
 void vfs_init(void)
 {
     if (vfs_mount("/dev", devfs_create_root()) != 0 ||
-        vfs_mount("/tmp", tmpfs_create_root(S_ISVTX | 0777)) != 0) {
-        PANIC("vfs_init: the root file system lacks /dev or /tmp");
+        vfs_mount("/tmp", tmpfs_create_root(S_ISVTX | 0777)) != 0 ||
+        vfs_mount("/proc", procfs_create_root()) != 0) {
+        PANIC("vfs_init: the root file system lacks /dev, /tmp, or /proc");
     }
 }
 
-int vfs_getcwd(char *buf, size_t size)
+int vfs_dir_path_locked(struct vnode *dir, char *buf, size_t size)
 {
     char *path = (char *)kmalloc(VFS_PATH_MAX);
     char *name = (char *)kmalloc(VFS_NAME_MAX + 1);
@@ -680,12 +671,10 @@ int vfs_getcwd(char *buf, size_t size)
     path[pos] = '\0';
     int err = 0;
 
-    mutex_lock(&fs_mutex);
-    struct vnode *vn = start_dir(NULL, "");
-    while (vn != root_vnode && err == 0) {
-        struct vnode *dir = vn->parent;
-        struct vnode *entry = vn->covers ? vn->covers : vn;
-        if (!dir || !dir->ops->name_of || !dir->ops->name_of(dir, entry, name)) {
+    while (dir != root_vnode) {
+        struct vnode *parent = dir->parent;
+        if (!parent || !parent->ops->name_of ||
+            !parent->ops->name_of(parent, dir->covers ? dir->covers : dir, name)) {
             err = -ENOENT; // Removed
             break;
         }
@@ -697,25 +686,30 @@ int vfs_getcwd(char *buf, size_t size)
         pos -= len;
         memcpy(path + pos, name, len);
         path[--pos] = '/';
-        vn = dir;
+        dir = parent;
     }
-    mutex_unlock(&fs_mutex);
-
-    if (err == 0 && path[pos] == '\0') {
+    if (path[pos] == '\0') {
         path[--pos] = '/';
     }
     size_t len = VFS_PATH_MAX - pos;
+    if (err == 0 && len > size) {
+        err = -ERANGE;
+    }
     if (err == 0) {
-        if (len > size) {
-            err = -ERANGE;
-        } else {
-            memcpy(buf, path + pos, len);
-            err = (int)len;
-        }
+        memcpy(buf, path + pos, len);
+        err = (int)len;
     }
     kfree(name);
     kfree(path);
     return err;
+}
+
+int vfs_getcwd(char *buf, size_t size)
+{
+    mutex_lock(&fs_mutex);
+    int ret = vfs_dir_path_locked(start_dir(NULL, ""), buf, size);
+    mutex_unlock(&fs_mutex);
+    return ret;
 }
 
 // ===== Attributes =====
@@ -1128,13 +1122,32 @@ short vfs_poll_events(struct file *f, short events)
 
 // ===== Loading executables =====
 
-int vfs_read_exec(const char *path, void **out_buf, size_t *out_size, struct vnode **out_vn)
+int vfs_read_exec(const char *path, void **out_buf, size_t *out_size, struct vnode **out_vn,
+                  char **out_path)
 {
-    struct vnode *vn = NULL;
-    int err = vfs_lookupat(NULL, path, true, &vn);
+    struct walk w;
+    mutex_lock(&fs_mutex);
+    int err = walk_path(NULL, path, true, &w);
+    if (err == 0 && !w.vn) {
+        err = -ENOENT;
+    }
     if (err != 0) {
+        mutex_unlock(&fs_mutex);
         return err;
     }
+    struct vnode *vn = vnode_get(w.vn);
+    char *full = (char *)kmalloc(VFS_PATH_MAX + VFS_NAME_MAX + 2);
+    int len = vfs_dir_path_locked(w.dir, full, VFS_PATH_MAX);
+    if (len <= 0) {
+        full[0] = '\0';
+    } else {
+        size_t end = (size_t)len - 1;
+        if (end > 1) {
+            full[end++] = '/';
+        }
+        memcpy(full + end, w.last, str_len(w.last) + 1);
+    }
+    mutex_unlock(&fs_mutex);
     err = vn->type != VNODE_FILE ? -EACCES : check_access(vn, X_OK);
     size_t size = vn->size;
     size_t pages = align_up(size, PAGE_SIZE) / PAGE_SIZE;
@@ -1154,11 +1167,13 @@ int vfs_read_exec(const char *path, void **out_buf, size_t *out_size, struct vno
             *out_buf = buf;
             *out_size = size;
             *out_vn = vn;
+            *out_path = full;
             return 0;
         }
         free_pages((paddr_t)(uintptr_t)buf, pages);
         err = -EIO;
     }
+    kfree(full);
     vnode_put(vn);
     return err;
 }

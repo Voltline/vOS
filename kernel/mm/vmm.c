@@ -220,18 +220,20 @@ void vmm_unmap_page(paddr_t root_pt, vaddr_t va)
     sfence_vma_page(va);
 }
 
-// Unmap and free user pages. When other threads may be running on `root_pt`, pages are
+// Unmap and free user pages, returning how many there were. When other threads may be running on `root_pt`, pages are
 // freed only after every hart has dropped its stale translations.
-void vmm_unmap_user_range(paddr_t root_pt, vaddr_t va, size_t size, bool shared)
+size_t vmm_unmap_user_range(paddr_t root_pt, vaddr_t va, size_t size, bool shared)
 {
     paddr_t batch[64];
     size_t n = 0;
+    size_t total = 0;
     for (size_t off = 0; off < size; off += PAGE_SIZE) {
         uint64_t flags = 0;
         paddr_t pa = 0;
         if (vmm_translate(root_pt, va + off, &pa, &flags) && (flags & PTE_U)) {
             vmm_unmap_page(root_pt, va + off);
             batch[n++] = pa;
+            total++;
         }
         if (n == 64 || (n > 0 && off + PAGE_SIZE >= size)) {
             if (shared) {
@@ -242,6 +244,7 @@ void vmm_unmap_user_range(paddr_t root_pt, vaddr_t va, size_t size, bool shared)
             }
         }
     }
+    return total;
 }
 
 bool vmm_translate(paddr_t root_pt, vaddr_t va, paddr_t *out_pa, uint64_t *out_flags)

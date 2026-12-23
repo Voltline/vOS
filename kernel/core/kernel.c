@@ -1,5 +1,5 @@
 // FILE: kernel/core/kernel.c
-// vOS RV64 kernel entry point (loads /bin/init from persistent vFS over VirtIO-blk)
+// vOS RV64 kernel entry point (loads /sbin/init from persistent vFS over VirtIO-blk)
 
 #include "common.h"
 #include "format.h"
@@ -10,6 +10,7 @@
 #include "proc.h"
 #include "random.h"
 #include "smp.h"
+#include "syscall.h"
 #include "trap.h"
 #include "tty.h"
 #include "vfs.h"
@@ -126,7 +127,7 @@ void kernel_main(uint64_t boot_hartid, const uint8_t *dtb)
     }
     vfs_mount(NULL, disk_root);
     vfs_init();
-    printf("[INIT] VFS ready (vFS v3 root, tmpfs on /tmp, devfs on /dev)\n");
+    printf("[INIT] VFS ready (vFS v3 root, tmpfs on /tmp, devfs on /dev, procfs on /proc)\n");
 
     tty_init();
     net_init();
@@ -141,9 +142,9 @@ void kernel_main(uint64_t boot_hartid, const uint8_t *dtb)
     }
 
     size_t pages_before_init = pmm_free_pages();
-    int init_pid = proc_spawn_path("/bin/init", 0, NULL);
+    int init_pid = proc_spawn_path("/sbin/init", 0, NULL);
     if (init_pid <= 0) {
-        PANIC("kernel_main: failed to spawn /bin/init from disk (err=%d)", init_pid);
+        PANIC("kernel_main: failed to spawn /sbin/init from disk (err=%d)", init_pid);
     }
 
     int init_status = 0;
@@ -151,16 +152,13 @@ void kernel_main(uint64_t boot_hartid, const uint8_t *dtb)
         smp_idle();
     }
     if (init_status != 0) {
-        PANIC("kernel_main: /bin/init exited abnormally (status=%x)", init_status);
+        PANIC("kernel_main: /sbin/init exited abnormally (status=%x)", init_status);
     }
 
     printf("[TEST] kernel: PASS (timer_ticks=%lu, free_pages=%lu/%lu)\n",
            timer_ticks(), pmm_free_pages(), pages_before_init);
 
-    for (;;) {
-        WRITE_CSR(sstatus, READ_CSR(sstatus) | SSTATUS_SIE);
-        __asm__ __volatile__("wfi");
-    }
+    system_reset(SBI_SRST_SHUTDOWN);
 }
 
 __attribute__((section(".text.boot")))

@@ -48,6 +48,12 @@ struct sbiret sbi_hart_start(uint64_t hartid, paddr_t start_addr, uint64_t opaqu
                     0, 0, 0, SBI_FID_HSM_HART_START, SBI_EID_HSM);
 }
 
+void system_reset(long type)
+{
+    sbi_call(type, 0, 0, 0, 0, 0, 0, SBI_EID_SRST);
+    PANIC("system_reset: not supported by the firmware");
+}
+
 uint64_t read_time(void)
 {
     uint64_t t;
@@ -80,7 +86,7 @@ static uint64_t clock_ns(int clock_id)
     case 2:   // CLOCK_PROCESS_CPUTIME_ID
     case 3: { // CLOCK_THREAD_CPUTIME_ID
         const struct proc_group *g = proc_current()->group;
-        return (g->utime + g->stime) * 10000000UL;
+        return (g->utime + g->stime) * (1000000000UL / TIMEBASE_HZ);
     }
     default:
         return monotonic_ns();
@@ -1192,9 +1198,10 @@ static long sys_brk(vaddr_t new_brk)
         for (vaddr_t va = old_end; va < new_end; va += PAGE_SIZE) {
             paddr_t pa = alloc_page();
             vmm_map_page(p->root_pt, va, pa, PTE_R | PTE_W | PTE_U);
+            g->rss_pages++;
         }
     } else if (new_end < old_end) {
-        vmm_unmap_user_range(p->root_pt, new_end, old_end - new_end, g->live > 1);
+        g->rss_pages -= vmm_unmap_user_range(p->root_pt, new_end, old_end - new_end, g->live > 1);
     }
 
     g->brk_cur = new_brk;
@@ -1241,7 +1248,7 @@ static long sys_mmap(vaddr_t addr, size_t len, int prot, int flags, int fd, int6
             return -EINVAL;
         }
         // Replace any existing mapping; the pages must not keep their old contents.
-        vmm_unmap_user_range(p->root_pt, addr, aligned_len, g->live > 1);
+        g->rss_pages -= vmm_unmap_user_range(p->root_pt, addr, aligned_len, g->live > 1);
         base = addr;
     } else {
         if (aligned_len >= USER_STACK_TOP || g->mmap_next + aligned_len >= USER_STACK_TOP - USER_STACK_SIZE) {
@@ -1255,6 +1262,7 @@ static long sys_mmap(vaddr_t addr, size_t len, int prot, int flags, int fd, int6
     for (size_t off = 0; off < aligned_len; off += PAGE_SIZE) {
         vmm_map_page(p->root_pt, base + off, alloc_page(), pte_flags);
     }
+    g->rss_pages += aligned_len / PAGE_SIZE;
     spin_unlock(&g->lock);
 
     // Fill file mappings without holding the spinlock: file reads may sleep.
@@ -1301,6 +1309,24 @@ static long sys_mprotect(vaddr_t addr, size_t len, int prot)
     return 0;
 }
 
+static char hostname[65] = "vos-rv64";
+
+static long sys_sethostname(vaddr_t name_va, size_t len)
+{
+    char name[65] = {0};
+    if (proc_current()->group->euid != 0) {
+        return -EPERM;
+    }
+    if (len > 64) {
+        return -EINVAL;
+    }
+    if (!copy_from_user(proc_current()->root_pt, name, name_va, len)) {
+        return -EFAULT;
+    }
+    memcpy(hostname, name, sizeof(hostname));
+    return 0;
+}
+
 static long sys_uname(vaddr_t buf_va)
 {
     struct {
@@ -1313,9 +1339,9 @@ static long sys_uname(vaddr_t buf_va)
     } uts;
     memset(&uts, 0, sizeof(uts));
     strcpy(uts.sysname, "vOS");
-    strcpy(uts.nodename, "vos-rv64");
-    strcpy(uts.release, "0.4.0");
-    strcpy(uts.version, "vOS RV64 Sv39");
+    strcpy(uts.nodename, hostname);
+    strcpy(uts.release, VOS_RELEASE);
+    strcpy(uts.version, VOS_VERSION);
     strcpy(uts.machine, "riscv64");
     strcpy(uts.domainname, "local");
     if (!copy_to_user(proc_current()->root_pt, buf_va, &uts, sizeof(uts))) {
@@ -1335,7 +1361,7 @@ static long sys_munmap(vaddr_t addr, size_t len)
     struct proc_group *g = p->group;
     size_t aligned_len = align_up(len, PAGE_SIZE);
     spin_lock(&g->lock);
-    vmm_unmap_user_range(p->root_pt, addr, aligned_len, g->live > 1);
+    g->rss_pages -= vmm_unmap_user_range(p->root_pt, addr, aligned_len, g->live > 1);
     spin_unlock(&g->lock);
     return 0;
 }
@@ -1620,12 +1646,13 @@ static long sys_clock_gettime(int clock_id, vaddr_t tp_va)
 static long sys_getrusage(int who, vaddr_t ru_va)
 {
     const struct proc_group *g = proc_current()->group;
-    uint64_t ut = who == -1 ? g->cutime : g->utime;
-    uint64_t st = who == -1 ? g->cstime : g->stime;
+    uint64_t ut = (who == -1 ? g->cutime : g->utime) / (TIMEBASE_HZ / 1000000UL);
+    uint64_t st = (who == -1 ? g->cstime : g->stime) / (TIMEBASE_HZ / 1000000UL);
     int64_t ru[18] = {
-        (int64_t)(ut / 100), (int64_t)(ut % 100 * 10000),
-        (int64_t)(st / 100), (int64_t)(st % 100 * 10000),
+        (int64_t)(ut / 1000000UL), (int64_t)(ut % 1000000UL),
+        (int64_t)(st / 1000000UL), (int64_t)(st % 1000000UL),
     };
+    ru[4] = (int64_t)(g->rss_pages * (PAGE_SIZE / 1024)); // ru_maxrss
     return copy_to_user(proc_current()->root_pt, ru_va, ru, sizeof(ru)) ? 0 : -EFAULT;
 }
 
@@ -1633,10 +1660,58 @@ static long sys_times(vaddr_t tms_va)
 {
     const struct proc_group *g = proc_current()->group;
     uint64_t t[4] = {g->utime, g->stime, g->cutime, g->cstime};
+    for (int i = 0; i < 4; i++) {
+        t[i] /= TIMER_INTERVAL;
+    }
     if (tms_va != 0 && !copy_to_user(proc_current()->root_pt, tms_va, t, sizeof(t))) {
         return -EFAULT;
     }
     return (long)timer_ticks();
+}
+
+static long sys_sysinfo(vaddr_t info_va)
+{
+    struct {
+        int64_t uptime;
+        uint64_t loads[3];
+        uint64_t totalram, freeram, sharedram, bufferram, totalswap, freeswap;
+        uint16_t procs, pad;
+        uint32_t pad2;
+        uint64_t totalhigh, freehigh;
+        uint32_t mem_unit, pad3;
+    } si;
+    memset(&si, 0, sizeof(si));
+    struct sched_info sched;
+    sched_get_info(&sched);
+    si.uptime = (int64_t)(timer_ticks() / 100);
+    memcpy(si.loads, sched.load, sizeof(si.loads));
+    si.totalram = pmm_total_pages() * PAGE_SIZE;
+    si.freeram = pmm_free_pages() * PAGE_SIZE;
+    si.procs = (uint16_t)sched.total;
+    si.mem_unit = 1;
+    return copy_to_user(proc_current()->root_pt, info_va, &si, sizeof(si)) ? 0 : -EFAULT;
+}
+
+static long sys_reboot(uint32_t magic, uint32_t cmd)
+{
+    if (proc_current()->group->euid != 0) {
+        return -EPERM;
+    }
+    if (magic != 0xfee1deadU) {
+        return -EINVAL;
+    }
+    switch (cmd) {
+    case 0x01234567U: // LINUX_REBOOT_CMD_RESTART
+        system_reset(SBI_SRST_COLD_REBOOT);
+    case 0xcdef0123U: // LINUX_REBOOT_CMD_HALT
+    case 0x4321fedcU: // LINUX_REBOOT_CMD_POWER_OFF
+        system_reset(SBI_SRST_SHUTDOWN);
+    case 0x89abcdefU: // Ctrl-Alt-Del configuration
+    case 0:
+        return 0;
+    default:
+        return -EINVAL;
+    }
 }
 
 static long sys_getrlimit(int resource, vaddr_t old_va)
@@ -1653,6 +1728,32 @@ static long sys_getrlimit(int resource, vaddr_t old_va)
         return -EFAULT;
     }
     return 0;
+}
+
+static long sys_clock_settime(int clock_id, vaddr_t tp_va)
+{
+    uint64_t ns = 0;
+    int err = read_timespec(tp_va, &ns);
+    if (err != 0) {
+        return err;
+    }
+    if (clock_id != 0) {
+        return -EINVAL;
+    }
+    if (proc_current()->group->euid != 0) {
+        return -EPERM;
+    }
+    realtime_offset_ns = ns - monotonic_ns();
+    return 0;
+}
+
+static long sys_clock_getres(int clock_id, vaddr_t res_va)
+{
+    struct timespec res = {0, 1000000000L / TIMEBASE_HZ};
+    if (clock_id < 0 || clock_id > 7) {
+        return -EINVAL;
+    }
+    return !res_va || copy_to_user(proc_current()->root_pt, res_va, &res, sizeof(res)) ? 0 : -EFAULT;
 }
 
 static long sys_vos_spawn_common(vaddr_t path_va, vaddr_t argv_va, vaddr_t envp_va)
@@ -2072,6 +2173,27 @@ void syscall_dispatch(struct trap_frame *f)
         break;
     case SYS_clock_gettime:
         ret = sys_clock_gettime((int)f->a0, (vaddr_t)f->a1);
+        break;
+    case SYS_clock_settime:
+        ret = sys_clock_settime((int)f->a0, (vaddr_t)f->a1);
+        break;
+    case SYS_clock_getres:
+        ret = sys_clock_getres((int)f->a0, (vaddr_t)f->a1);
+        break;
+    case SYS_setpriority:
+        ret = proc_priority((int)f->a0, (int)f->a1, true, (int)f->a2);
+        break;
+    case SYS_getpriority:
+        ret = proc_priority((int)f->a0, (int)f->a1, false, 0);
+        break;
+    case SYS_reboot:
+        ret = sys_reboot((uint32_t)f->a0, (uint32_t)f->a2);
+        break;
+    case SYS_sethostname:
+        ret = sys_sethostname((vaddr_t)f->a0, (size_t)f->a1);
+        break;
+    case SYS_sysinfo:
+        ret = sys_sysinfo((vaddr_t)f->a0);
         break;
     case SYS_clock_nanosleep:
         ret = sys_clock_nanosleep((int)f->a0, (int)f->a1, (vaddr_t)f->a2, (vaddr_t)f->a3);

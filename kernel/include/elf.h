@@ -55,6 +55,7 @@ struct elf64_load_info {
     vaddr_t phdr_va;
     uint16_t phent;
     uint16_t phnum;
+    size_t pages; // Pages allocated
 };
 
 // Load a static ELF64 RISC-V executable into root_pt and populate out_info.

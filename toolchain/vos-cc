@@ -62,6 +62,7 @@ exec "${CLANG}" "${TARGET_FLAGS[@]}" \
     -nostdlib \
     -static \
     -Wl,--gc-sections \
+    -L"${SYSROOT}/usr/lib" \
     "${SYSROOT}/usr/lib/crt1.o" \
     "${SYSROOT}/usr/lib/crti.o" \
     "$@" \

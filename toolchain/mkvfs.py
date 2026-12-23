@@ -24,6 +24,7 @@ class Inode:
     def __init__(self, mode: int):
         self.mode = mode
         self.nlink = 2 if mode & 0o170000 == S_IFDIR else 1
+        self.uid = self.gid = 0
         self.size = 0
         self.blocks = 0
         self.direct = [0] * DIRECT_BLOCKS
@@ -154,7 +155,7 @@ class VfsImageBuilder:
             if node is None:
                 continue
             packed = struct.pack(
-                "<HHIIIQQQQ12III24x", node.mode, node.nlink, 0, 0, node.blocks, node.size,
+                "<HHIIIQQQQ12III24x", node.mode, node.nlink, node.uid, node.gid, node.blocks, node.size,
                 now, now, now, *node.direct, node.indirect, node.double_indirect,
             )
             off = self.inode_start * BLOCK_SIZE + ino * INODE_SIZE
@@ -171,22 +172,45 @@ def main() -> int:
     parser.add_argument("--size-mb", type=int, default=16, help="disk size in MiB")
     parser.add_argument("--inodes", type=int, default=8192, help="maximum number of files")
     parser.add_argument("--file", action="append", default=[], metavar="DST=SRC",
-                        help="add host file SRC as DST; files under a bin directory are executable")
+                        help="add host file SRC as DST; files in a bin or sbin directory are executable")
+    parser.add_argument("--tree", action="append", default=[], metavar="DST=DIR",
+                        help="add the files below host directory DIR to DST")
+    parser.add_argument("--links", action="append", default=[], metavar="PATH=LIST",
+                        help="link every name in the host file LIST, next to PATH, to PATH")
     parser.add_argument("--symlink", action="append", default=[], metavar="DST=TARGET",
                         help="add a symbolic link")
     args = parser.parse_args()
 
     builder = VfsImageBuilder(args.size_mb * 1024 * 1024 // BLOCK_SIZE, args.inodes)
-    for path in ("/bin", "/dev", "/etc", "/home", "/tmp", "/usr"):
+    for path in ("/bin", "/dev", "/etc", "/home", "/proc", "/sbin", "/tmp", "/usr"):
         builder.ensure_dir(path)
+    builder.ensure_dir("/root", 0o700)
+    # A home directory for the regular user in /etc/passwd
+    home = builder.inodes[builder.ensure_dir("/home/vos")]
+    home.uid = home.gid = 1000
 
     for spec in args.file:
         dst, _, src = spec.partition("=")
         with open(src, "rb") as f:
-            executable = os.path.basename(os.path.dirname(dst)) == "bin"
+            executable = os.path.basename(os.path.dirname(dst)) in ("bin", "sbin")
             builder.add_file(dst, f.read(), 0o755 if executable else 0o644)
+    for spec in args.tree:
+        dst, _, src = spec.partition("=")
+        for root, dirs, names in os.walk(src):
+            dirs.sort()
+            for name in sorted(names):
+                if name == ".DS_Store":
+                    continue
+                host = os.path.join(root, name)
+                with open(host, "rb") as f:
+                    builder.add_file(os.path.join(dst, os.path.relpath(host, src)), f.read(), 0o644)
     for spec in args.symlink:
         builder.add_symlink(*spec.split("=", 1))
+    for spec in args.links:
+        path, _, list_file = spec.partition("=")
+        with open(list_file) as f:
+            for name in f.read().split():
+                builder.add_symlink(os.path.join(os.path.dirname(path), name), os.path.basename(path))
 
     builder.finalize(args.output)
     used_mb = builder.next_block * BLOCK_SIZE / (1024 * 1024)

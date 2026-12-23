@@ -10,7 +10,7 @@
 #include "syscall.h"
 
 struct process procs[PROC_MAX];
-static int next_pid = 1;
+int proc_last_pid = 0;
 
 static void user_proc_trampoline(void)
 {
@@ -40,6 +40,8 @@ static void release_slot_locked(struct process *p)
     memset(p, 0, sizeof(*p));
     free_pages(kstack, PROC_KSTACK_PAGES);
     if (--g->refcount == 0) {
+        kfree(g->cmdline);
+        kfree(g->exe_path);
         kfree(g);
     }
 }
@@ -439,12 +441,50 @@ static vaddr_t setup_user_stack(paddr_t root_pt, int argc, const char *const *ar
     return sp;
 }
 
+// Record what the process runs, for /proc. Takes ownership of `exe_path`.
+static void set_program(struct proc_group *g, const char *path, char *exe_path, int argc,
+                        const char *const *argv)
+{
+    const char *base = path;
+    for (const char *p = path; *p; p++) {
+        if (*p == '/' && p[1]) {
+            base = p + 1;
+        }
+    }
+    char *cmdline = (char *)kmalloc(PROC_CMDLINE_MAX);
+    size_t len = 0;
+    for (int i = 0; i < argc; i++) {
+        const char *s = argv[i];
+        do {
+            if (len < PROC_CMDLINE_MAX) {
+                cmdline[len++] = *s;
+            }
+        } while (*s++);
+    }
+    spin_lock(&proc_lock);
+    size_t n = 0;
+    while (base[n] && n + 1 < sizeof(g->comm)) {
+        g->comm[n] = base[n];
+        n++;
+    }
+    g->comm[n] = '\0';
+    char *old_cmdline = g->cmdline;
+    char *old_path = g->exe_path;
+    g->cmdline = cmdline;
+    g->cmdline_len = len;
+    g->exe_path = exe_path;
+    spin_unlock(&proc_lock);
+    kfree(old_cmdline);
+    kfree(old_path);
+}
+
 // Copy the working directory, umask, and credentials to a child process.
 static void inherit_identity(struct proc_group *child, struct proc_group *parent)
 {
     spin_lock(&parent->lock);
     child->cwd = parent->cwd ? vnode_get(parent->cwd) : NULL;
     child->umask = parent->umask;
+    child->nice = parent->nice;
     child->uid = parent->uid;
     child->euid = parent->euid;
     child->suid = parent->suid;
@@ -456,11 +496,12 @@ static void inherit_identity(struct proc_group *child, struct proc_group *parent
     spin_unlock(&parent->lock);
 }
 
-struct process *proc_spawn_elf(const void *elf_data, size_t elf_size,
-                               int parent_pid, int argc, const char *const *argv,
-                               int envc, const char *const *envp)
+static struct process *spawn_elf(const char *path, char *exe_path, const void *elf_data,
+                                 size_t elf_size, int parent_pid, int argc,
+                                 const char *const *argv, int envc, const char *const *envp)
 {
     if (!elf64_validate(elf_data, elf_size)) {
+        kfree(exe_path);
         return NULL;
     }
 
@@ -469,10 +510,13 @@ struct process *proc_spawn_elf(const void *elf_data, size_t elf_size,
     g->refcount = 1;
     g->live = 1;
     g->umask = 0022;
+    g->start_tick = timer_ticks();
+    set_program(g, path, exe_path, argc, argv);
     g->root_pt = vmm_create_user_table();
 
     struct elf64_load_info info;
     elf64_load(g->root_pt, elf_data, elf_size, &info);
+    g->rss_pages = info.pages + USER_STACK_PAGES;
     g->brk_base = info.brk_base;
     g->brk_cur = info.brk_base;
     g->mmap_next = USER_MMAP_BASE;
@@ -499,11 +543,13 @@ struct process *proc_spawn_elf(const void *elf_data, size_t elf_size,
         }
         vnode_put(g->cwd);
         vmm_destroy_user_table(g->root_pt);
+        kfree(g->cmdline);
+        kfree(g->exe_path);
         kfree(g);
         return NULL;
     }
 
-    p->pid = next_pid++;
+    p->pid = ++proc_last_pid;
     p->tgid = p->pid;
     p->parent_pid = parent_pid;
     p->is_thread = false;
@@ -536,7 +582,8 @@ int proc_spawn_path_env(const char *path, int argc, const char *const *argv,
     void *elf_buf = NULL;
     size_t elf_size = 0;
     struct vnode *vn = NULL;
-    int err = vfs_read_exec(path, &elf_buf, &elf_size, &vn);
+    char *exe_path = NULL;
+    int err = vfs_read_exec(path, &elf_buf, &elf_size, &vn, &exe_path);
     if (err != 0) {
         return err;
     }
@@ -550,8 +597,8 @@ int proc_spawn_path_env(const char *path, int argc, const char *const *argv,
 
     struct process *cur = proc_current();
     int parent_pid = cur ? cur->tgid : 0;
-    struct process *child = proc_spawn_elf(elf_buf, elf_size, parent_pid,
-                                           argc, argv, envc, envp);
+    struct process *child = spawn_elf(path, exe_path, elf_buf, elf_size, parent_pid,
+                                      argc, argv, envc, envp);
     vfs_free_file_buf(elf_buf, elf_size);
 
     if (!child) {
@@ -563,6 +610,21 @@ int proc_spawn_path_env(const char *path, int argc, const char *const *argv,
 int proc_spawn_path(const char *path, int argc, const char *const *argv)
 {
     return proc_spawn_path_env(path, argc, argv, 0, NULL);
+}
+
+static void copy_program(struct proc_group *child, const struct proc_group *parent)
+{
+    child->cmdline = (char *)kmalloc(PROC_CMDLINE_MAX);
+    child->cmdline_len = parent->cmdline_len;
+    memcpy(child->cmdline, parent->cmdline, parent->cmdline_len);
+    memcpy(child->comm, parent->comm, sizeof(child->comm));
+    size_t len = 0;
+    while (parent->exe_path[len]) {
+        len++;
+    }
+    child->exe_path = (char *)kmalloc(len + 1);
+    memcpy(child->exe_path, parent->exe_path, len + 1);
+    child->rss_pages = parent->rss_pages;
 }
 
 static int proc_fork_impl(struct trap_frame *parent_tf, uint64_t flags, vaddr_t child_stack,
@@ -579,7 +641,9 @@ static int proc_fork_impl(struct trap_frame *parent_tf, uint64_t flags, vaddr_t 
     spin_init(&cg->lock, "proc_group");
     cg->refcount = 1;
     cg->live = 1;
+    cg->start_tick = timer_ticks();
     inherit_identity(cg, pg);
+    copy_program(cg, pg);
 
     spin_lock(&pg->lock);
     cg->root_pt = vmm_clone_user_table(pg->root_pt);
@@ -611,11 +675,13 @@ static int proc_fork_impl(struct trap_frame *parent_tf, uint64_t flags, vaddr_t 
         }
         vnode_put(cg->cwd);
         vmm_destroy_user_table(cg->root_pt);
+        kfree(cg->cmdline);
+        kfree(cg->exe_path);
         kfree(cg);
         return -EAGAIN;
     }
 
-    child->pid = next_pid++;
+    child->pid = ++proc_last_pid;
     child->tgid = child->pid;
     child->parent_pid = parent->tgid;
     child->is_thread = false;
@@ -685,7 +751,7 @@ int proc_clone(struct trap_frame *parent_tf, uint64_t flags, vaddr_t child_stack
         return -EAGAIN;
     }
 
-    child->pid = next_pid++;
+    child->pid = ++proc_last_pid;
     child->tgid = parent->tgid;
     child->parent_pid = parent->parent_pid;
     child->is_thread = true;
@@ -754,12 +820,13 @@ static int stop_other_threads(void)
 }
 
 static int execve_depth(struct trap_frame *tf, const char *path, int argc, const char *const *argv,
-                        int envc, const char *const *envp, int depth)
+                        int envc, const char *const *envp, const char *comm, int depth)
 {
     void *file_buf = NULL;
     size_t file_size = 0;
     struct vnode *vn = NULL;
-    int err = vfs_read_exec(path, &file_buf, &file_size, &vn);
+    char *exe_path = NULL;
+    int err = vfs_read_exec(path, &file_buf, &file_size, &vn, &exe_path);
     if (err != 0) {
         return err;
     }
@@ -785,6 +852,7 @@ static int execve_depth(struct trap_frame *tf, const char *path, int argc, const
         }
         line[l] = '\0';
         vfs_free_file_buf(file_buf, file_size);
+        kfree(exe_path);
 
         if (line[0] == '\0') {
             return -ENOEXEC;
@@ -818,19 +886,22 @@ static int execve_depth(struct trap_frame *tf, const char *path, int argc, const
         for (int i = 1; i < argc; i++) {
             new_argv[new_argc++] = argv[i];
         }
-        int r = execve_depth(tf, interp, new_argc, new_argv, envc, envp, depth + 1);
+        int r = execve_depth(tf, interp, new_argc, new_argv, envc, envp,
+                             comm ? comm : path, depth + 1);
         kfree(new_argv);
         return r;
     }
 
     if (!elf64_validate(file_buf, file_size)) {
         vfs_free_file_buf(file_buf, file_size);
+        kfree(exe_path);
         return -ENOEXEC;
     }
 
     int thread_err = stop_other_threads();
     if (thread_err != 0) {
         vfs_free_file_buf(file_buf, file_size);
+        kfree(exe_path);
         return thread_err;
     }
 
@@ -854,6 +925,8 @@ static int execve_depth(struct trap_frame *tf, const char *path, int argc, const
     struct process *p = proc_current();
     struct proc_group *g = p->group;
     paddr_t old_root_pt = g->root_pt;
+    set_program(g, comm ? comm : path, exe_path, argc, argv);
+    g->rss_pages = info.pages + USER_STACK_PAGES;
 
     spin_lock(&g->lock);
     // Close FD_CLOEXEC descriptors.
@@ -905,7 +978,7 @@ static int execve_depth(struct trap_frame *tf, const char *path, int argc, const
 int proc_execve(struct trap_frame *tf, const char *path, int argc, const char *const *argv,
                 int envc, const char *const *envp)
 {
-    return execve_depth(tf, path, argc, argv, envc, envp, 0);
+    return execve_depth(tf, path, argc, argv, envc, envp, NULL, 0);
 }
 
 // True if `p` is a child of the caller selected by a wait4()-style pid argument.
@@ -1052,6 +1125,42 @@ int proc_setsid(void)
     int sid = cur->group->sid;
     spin_unlock(&proc_lock);
     return sid;
+}
+
+// getpriority() and setpriority(). The scheduler does not use nice values yet.
+long proc_priority(int which, int who, bool set, int nice)
+{
+    struct process *cur = proc_current();
+    if (which < 0 || which > 2) {
+        return -EINVAL;
+    }
+    nice = nice < -20 ? -20 : nice > 19 ? 19 : nice;
+    long ret = -ESRCH;
+    spin_lock(&proc_lock);
+    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
+        struct process *p = &procs[i];
+        struct proc_group *g = p->group;
+        if (p->state == PROC_UNUSED || p->is_thread || !g || g->dead) {
+            continue;
+        }
+        bool match = which == 0 ? p->tgid == (who ? who : cur->tgid)
+                   : which == 1 ? g->pgid == (who ? who : cur->group->pgid)
+                                : g->uid == (who ? (uint32_t)who : cur->group->uid);
+        if (!match) {
+            continue;
+        }
+        if (!set) {
+            long prio = 20 - g->nice; // Biased so that valid results are positive
+            ret = prio > ret ? prio : ret;
+        } else if (cur->group->euid != 0 && (cur->group->euid != g->uid || nice < g->nice)) {
+            ret = cur->group->euid != g->uid ? -EPERM : -EACCES;
+        } else {
+            g->nice = nice;
+            ret = ret == -ESRCH ? 0 : ret;
+        }
+    }
+    spin_unlock(&proc_lock);
+    return ret;
 }
 
 uint32_t proc_umask(uint32_t new_mask)

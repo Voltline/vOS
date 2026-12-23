@@ -202,12 +202,15 @@ void handle_trap(struct trap_frame *f)
     uint64_t scause = READ_CSR(scause);
     uint64_t stval = READ_CSR(stval);
     bool from_user = (f->sstatus & SSTATUS_SPP) == 0;
+    if (from_user) {
+        proc_account(TIME_USER);
+    }
 
     if (scause & SCAUSE_INTERRUPT_BIT) {
         switch (scause & ~SCAUSE_INTERRUPT_BIT) {
         case SCAUSE_IRQ_S_TIMER:
             sbi_set_timer(read_time() + TIMER_INTERVAL);
-            proc_tick(from_user);
+            proc_tick();
             if (from_user) {
                 proc_yield();
             }
@@ -237,5 +240,6 @@ void handle_trap(struct trap_frame *f)
 
     if (from_user) {
         signal_deliver(f);
+        proc_account(TIME_SYS);
     }
 }

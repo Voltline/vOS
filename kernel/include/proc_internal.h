@@ -8,6 +8,7 @@
 // Lock order: tty / net / pipe / mutex locks -> proc_lock -> pmm / kheap.
 extern struct process procs[PROC_MAX];
 extern struct spinlock proc_lock;
+extern int proc_last_pid;
 
 void sched_switch_locked(void);
 void sched_wake_locked(struct process *p, int reason);

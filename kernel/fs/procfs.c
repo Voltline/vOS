@@ -1,0 +1,548 @@
+// FILE: kernel/fs/procfs.c
+// /proc: system and process information in the Linux format used by ps, top, free, and df
+
+#include "kernel.h"
+#include "mm.h"
+#include "proc_internal.h"
+#include "smp.h"
+#include "syscall.h"
+#include "tty.h"
+#include "vfs.h"
+
+// ===== Text output =====
+
+#define TEXT_MAX 8192UL
+
+struct text {
+    char *buf;
+    size_t len;
+};
+
+static void put_char(struct text *t, char c)
+{
+    if (t->len < TEXT_MAX) {
+        t->buf[t->len++] = c;
+    }
+}
+
+static void put_str(struct text *t, const char *s)
+{
+    while (*s) {
+        put_char(t, *s++);
+    }
+}
+
+static void put_num(struct text *t, uint64_t v)
+{
+    char digits[20];
+    int n = 0;
+    do {
+        digits[n++] = (char)('0' + v % 10);
+        v /= 10;
+    } while (v);
+    while (n > 0) {
+        put_char(t, digits[--n]);
+    }
+}
+
+// Append `label`, a number, and `end`.
+static void put_field(struct text *t, const char *label, uint64_t v, const char *end)
+{
+    put_str(t, label);
+    put_num(t, v);
+    put_str(t, end);
+}
+
+// Append v / 100 with two decimals.
+static void put_hundredths(struct text *t, uint64_t v, const char *end)
+{
+    put_num(t, v / 100);
+    put_char(t, '.');
+    put_char(t, (char)('0' + v / 10 % 10));
+    put_char(t, (char)('0' + v % 10));
+    put_str(t, end);
+}
+
+// ===== System files =====
+
+static uint64_t to_ticks(uint64_t timebase_units)
+{
+    return timebase_units / TIMER_INTERVAL;
+}
+
+static void show_meminfo(struct text *t)
+{
+    uint64_t total = pmm_total_pages() * (PAGE_SIZE / 1024);
+    uint64_t avail = pmm_free_pages() * (PAGE_SIZE / 1024);
+    put_field(t, "MemTotal:       ", total, " kB\n");
+    put_field(t, "MemFree:        ", avail, " kB\n");
+    put_field(t, "MemAvailable:   ", avail, " kB\n");
+    put_str(t, "Buffers:        0 kB\nCached:         0 kB\nShmem:          0 kB\n"
+               "SwapTotal:      0 kB\nSwapFree:       0 kB\nSReclaimable:   0 kB\n");
+}
+
+static void show_uptime(struct text *t)
+{
+    uint64_t idle = 0;
+    for (uint64_t h = 0; h < SMP_MAX_HARTS; h++) {
+        idle += smp_cpu_by_id(h)->time_idle;
+    }
+    put_hundredths(t, timer_ticks(), " ");
+    put_hundredths(t, to_ticks(idle), "\n");
+}
+
+static void put_cpu(struct text *t, uint64_t user, uint64_t sys, uint64_t idle)
+{
+    put_field(t, " ", to_ticks(user), " 0 ");
+    put_num(t, to_ticks(sys));
+    put_field(t, " ", to_ticks(idle), " 0 0 0 0 0 0\n");
+}
+
+static void show_stat(struct text *t)
+{
+    uint64_t user = 0;
+    uint64_t sys = 0;
+    uint64_t idle = 0;
+    for (uint64_t h = 0; h < SMP_MAX_HARTS; h++) {
+        const struct cpu *c = smp_cpu_by_id(h);
+        user += c->time_user;
+        sys += c->time_sys;
+        idle += c->time_idle;
+    }
+    put_str(t, "cpu ");
+    put_cpu(t, user, sys, idle);
+    int n = 0;
+    for (uint64_t h = 0; h < SMP_MAX_HARTS; h++) {
+        const struct cpu *c = smp_cpu_by_id(h);
+        if (c->online) {
+            put_field(t, "cpu", (uint64_t)n++, "");
+            put_cpu(t, c->time_user, c->time_sys, c->time_idle);
+        }
+    }
+    struct sched_info info;
+    sched_get_info(&info);
+    put_field(t, "ctxt ", info.context_switches, "\n");
+    put_field(t, "btime ", realtime_ns() / 1000000000UL - timer_ticks() / 100, "\n");
+    put_field(t, "processes ", info.forks, "\n");
+    put_field(t, "procs_running ", (uint64_t)info.running, "\nprocs_blocked 0\n");
+}
+
+static void show_loadavg(struct text *t)
+{
+    struct sched_info info;
+    sched_get_info(&info);
+    for (int i = 0; i < 3; i++) {
+        put_hundredths(t, info.load[i] * 100 / LOAD_SCALE, " ");
+    }
+    put_num(t, (uint64_t)info.running);
+    put_field(t, "/", (uint64_t)info.total, " ");
+    put_field(t, "", (uint64_t)info.last_pid, "\n");
+}
+
+static void show_cpuinfo(struct text *t)
+{
+    for (int i = 0; i < smp_online_count(); i++) {
+        put_field(t, "processor\t: ", (uint64_t)i, "\nisa\t\t: rv64imafdc\nmmu\t\t: sv39\n\n");
+    }
+}
+
+static void show_version(struct text *t)
+{
+    put_str(t, "vOS version " VOS_RELEASE " (riscv64) " VOS_VERSION "\n");
+}
+
+static void show_filesystems(struct text *t)
+{
+    put_str(t, "\tvfs\nnodev\ttmpfs\nnodev\tdevfs\nnodev\tproc\n");
+}
+
+static void show_mounts(struct text *t)
+{
+    put_str(t, "/dev/vda / vfs rw 0 0\ndevfs /dev devfs rw 0 0\ntmpfs /tmp tmpfs rw 0 0\n"
+               "proc /proc proc rw 0 0\n");
+}
+
+// ===== Process files (proc_lock held) =====
+
+static char state_letter(const struct process *p)
+{
+    if (p->group->dead) {
+        return 'Z';
+    }
+    if (p->group->stopped) {
+        return 'T';
+    }
+    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
+        if (procs[i].group == p->group &&
+            (procs[i].state == PROC_RUNNING || procs[i].state == PROC_RUNNABLE)) {
+            return 'R';
+        }
+    }
+    return 'S';
+}
+
+static uint64_t virtual_size(const struct proc_group *g)
+{
+    return g->dead ? 0 : (g->brk_cur - g->brk_base) + (g->mmap_next - USER_MMAP_BASE) + USER_STACK_SIZE;
+}
+
+static void show_pid_stat(struct text *t, struct process *p)
+{
+    const struct proc_group *g = p->group;
+    put_field(t, "", (uint64_t)p->tgid, " (");
+    put_str(t, g->comm);
+    put_str(t, ") ");
+    put_char(t, state_letter(p));
+    put_field(t, " ", (uint64_t)p->parent_pid, " ");
+    put_field(t, "", (uint64_t)g->pgid, " ");
+    put_field(t, "", (uint64_t)g->sid, " ");
+    bool on_tty = g->sid == tty_session();
+    put_field(t, "", on_tty ? (5U << 8 | 1U) : 0, " ");
+    put_field(t, "", on_tty ? (uint64_t)tty_foreground() : 0, " 0 0 0 0 0 ");
+    put_field(t, "", to_ticks(g->utime), " ");
+    put_field(t, "", to_ticks(g->stime), " ");
+    put_field(t, "", to_ticks(g->cutime), " ");
+    put_field(t, "", to_ticks(g->cstime), " ");
+    put_field(t, "", (uint64_t)(20 + g->nice), g->nice < 0 ? " -" : " ");
+    put_field(t, "", (uint64_t)(g->nice < 0 ? -g->nice : g->nice), " ");
+    put_field(t, "", (uint64_t)g->live, " 0 ");
+    put_field(t, "", g->start_tick, " ");
+    put_field(t, "", virtual_size(g), " ");
+    put_field(t, "", g->rss_pages, " 18446744073709551615 0 0 0 0 0 ");
+    put_field(t, "", p->sig_pending | g->sig_pending, " ");
+    put_field(t, "", p->sig_mask, " 0 0 0 0 0 17 0 0 0 0 0 0\n");
+}
+
+static void show_pid_status(struct text *t, struct process *p)
+{
+    const struct proc_group *g = p->group;
+    put_str(t, "Name:\t");
+    put_str(t, g->comm);
+    put_str(t, "\nState:\t");
+    put_char(t, state_letter(p));
+    put_field(t, "\nTgid:\t", (uint64_t)p->tgid, "\n");
+    put_field(t, "Pid:\t", (uint64_t)p->tgid, "\n");
+    put_field(t, "PPid:\t", (uint64_t)p->parent_pid, "\n");
+    const uint32_t ids[2][3] = {{g->uid, g->euid, g->suid}, {g->gid, g->egid, g->sgid}};
+    for (int i = 0; i < 2; i++) {
+        put_field(t, i == 0 ? "Uid:\t" : "Gid:\t", ids[i][0], "\t");
+        put_field(t, "", ids[i][1], "\t");
+        put_field(t, "", ids[i][2], "\t");
+        put_field(t, "", ids[i][1], "\n");
+    }
+    put_field(t, "VmSize:\t", virtual_size(g) / 1024, " kB\n");
+    put_field(t, "VmRSS:\t", g->rss_pages * (PAGE_SIZE / 1024), " kB\n");
+    put_field(t, "Threads:\t", (uint64_t)g->live, "\n");
+}
+
+static void show_pid_statm(struct text *t, struct process *p)
+{
+    put_field(t, "", virtual_size(p->group) / PAGE_SIZE, " ");
+    put_field(t, "", p->group->rss_pages, " 0 0 0 0 0\n");
+}
+
+static void show_pid_comm(struct text *t, struct process *p)
+{
+    put_str(t, p->group->comm);
+    put_char(t, '\n');
+}
+
+static void show_pid_cmdline(struct text *t, struct process *p)
+{
+    for (size_t i = 0; i < p->group->cmdline_len; i++) {
+        put_char(t, p->group->cmdline[i]);
+    }
+}
+
+static void show_pid_exe(struct text *t, struct process *p)
+{
+    put_str(t, p->group->exe_path ? p->group->exe_path : "");
+}
+
+// ===== Nodes =====
+
+struct proc_file {
+    const char *name;
+    uint32_t mode;
+    void (*show)(struct text *t);
+    void (*show_pid)(struct text *t, struct process *p);
+};
+
+static const struct proc_file system_files[] = {
+    {"meminfo", S_IFREG | 0444, show_meminfo, NULL},
+    {"uptime", S_IFREG | 0444, show_uptime, NULL},
+    {"stat", S_IFREG | 0444, show_stat, NULL},
+    {"loadavg", S_IFREG | 0444, show_loadavg, NULL},
+    {"cpuinfo", S_IFREG | 0444, show_cpuinfo, NULL},
+    {"version", S_IFREG | 0444, show_version, NULL},
+    {"filesystems", S_IFREG | 0444, show_filesystems, NULL},
+    {"mounts", S_IFREG | 0444, show_mounts, NULL},
+};
+
+// "cwd" has no generator because its path needs the VFS, not the process table.
+static const struct proc_file pid_files[] = {
+    {"stat", S_IFREG | 0444, NULL, show_pid_stat},
+    {"status", S_IFREG | 0444, NULL, show_pid_status},
+    {"statm", S_IFREG | 0444, NULL, show_pid_statm},
+    {"comm", S_IFREG | 0444, NULL, show_pid_comm},
+    {"cmdline", S_IFREG | 0444, NULL, show_pid_cmdline},
+    {"mounts", S_IFREG | 0444, show_mounts, NULL},
+    {"exe", S_IFLNK | 0777, NULL, show_pid_exe},
+    {"cwd", S_IFLNK | 0777, NULL, NULL},
+};
+
+#define COUNT(a) (sizeof(a) / sizeof((a)[0]))
+
+// A node is identified by its process (0 for system files) and file. Nodes come from a pool and
+// are recycled once nobody has them open, so an open file never changes identity.
+#define FILE_DIR  0xffU // The directory of a process
+#define FILE_SELF 0xfeU // The "self" symlink
+#define NODE_MAX  1024
+
+struct proc_node {
+    struct vnode vn;
+    int pid;
+    uint32_t file;
+    bool used;
+};
+
+static struct proc_node *nodes;
+static size_t next_victim;
+static struct vnode *proc_root;
+
+static const struct vnode_ops proc_file_ops;
+static const struct vnode_ops proc_root_ops;
+static const struct vnode_ops proc_pid_ops;
+
+static struct proc_node *node_of(struct vnode *vn)
+{
+    return (struct proc_node *)vn->priv;
+}
+
+static uint64_t node_ino(int pid, uint32_t file)
+{
+    return ((uint64_t)pid << 8 | file) + 2;
+}
+
+static struct vnode *get_node(int pid, uint32_t file, uint32_t mode)
+{
+    struct proc_node *n = NULL;
+    for (size_t i = 0; i < NODE_MAX && !n; i++) {
+        if (nodes[i].used && nodes[i].pid == pid && nodes[i].file == file) {
+            n = &nodes[i];
+        }
+    }
+    for (size_t i = 0; i < NODE_MAX && !n; i++) {
+        struct proc_node *c = &nodes[next_victim++ % NODE_MAX];
+        if (!c->used || c->vn.refcount == 1) {
+            memset(c, 0, sizeof(*c));
+            vnode_init(&c->vn, mode);
+            c->used = true;
+            c->pid = pid;
+            c->file = file;
+            c->vn.priv = c;
+            c->vn.dev = DEV_PROC;
+            c->vn.ino = node_ino(pid, file);
+            c->vn.nlink = file == FILE_DIR ? 2 : 1;
+            c->vn.ops = file == FILE_DIR ? &proc_pid_ops : &proc_file_ops;
+            n = c;
+        }
+    }
+    if (n && pid != 0) { // Show the process's owner
+        spin_lock(&proc_lock);
+        struct process *p = proc_find_locked(pid);
+        if (p) {
+            n->vn.uid = p->group->euid;
+            n->vn.gid = p->group->egid;
+        }
+        spin_unlock(&proc_lock);
+    }
+    return n ? &n->vn : NULL;
+}
+
+static bool process_exists(int pid)
+{
+    spin_lock(&proc_lock);
+    bool found = proc_find_locked(pid) != NULL;
+    spin_unlock(&proc_lock);
+    return found;
+}
+
+static ssize_t proc_read(struct vnode *vn, size_t offset, void *buf, size_t len, int flags)
+{
+    (void)flags;
+    const struct proc_node *n = node_of(vn);
+    struct text t = {.buf = (char *)kmalloc(TEXT_MAX)};
+    ssize_t err = 0;
+    if (n->file == FILE_SELF) {
+        put_num(&t, (uint64_t)proc_current()->tgid);
+    } else {
+        const struct proc_file *pf = n->pid ? &pid_files[n->file] : &system_files[n->file];
+        struct vnode *cwd = NULL;
+        if (pf->show) {
+            pf->show(&t);
+        } else {
+            spin_lock(&proc_lock);
+            struct process *p = proc_find_locked(n->pid);
+            if (!p) {
+                err = -ESRCH;
+            } else if (pf->show_pid) {
+                pf->show_pid(&t, p);
+            } else if (p->group->cwd) {
+                spin_lock(&p->group->lock);
+                cwd = p->group->cwd ? vnode_get(p->group->cwd) : NULL;
+                spin_unlock(&p->group->lock);
+            }
+            spin_unlock(&proc_lock);
+        }
+        if (cwd) {
+            char *path = (char *)kmalloc(VFS_PATH_MAX);
+            put_str(&t, vfs_dir_path_locked(cwd, path, VFS_PATH_MAX) > 0 ? path : "(deleted)");
+            kfree(path);
+            vnode_put_locked(cwd);
+        } else if (err == 0 && t.len == 0 && vn->type == VNODE_SYMLINK) {
+            put_char(&t, '/');
+        }
+    }
+    size_t count = 0;
+    if (err == 0 && offset < t.len) {
+        count = t.len - offset < len ? t.len - offset : len;
+        memcpy(buf, t.buf + offset, count);
+    }
+    kfree(t.buf);
+    return err != 0 ? err : (ssize_t)count;
+}
+
+static struct vnode *pid_lookup(struct vnode *dir, const char *name)
+{
+    int pid = node_of(dir)->pid;
+    for (uint32_t i = 0; i < COUNT(pid_files); i++) {
+        if (strcmp(pid_files[i].name, name) == 0 && process_exists(pid)) {
+            return get_node(pid, i, pid_files[i].mode);
+        }
+    }
+    return NULL;
+}
+
+static ssize_t pid_getdents64(struct vnode *dir, size_t *offset, void *buf, size_t len)
+{
+    size_t used = 0;
+    int pid = node_of(dir)->pid;
+    for (; *offset < COUNT(pid_files) && process_exists(pid); (*offset)++) {
+        const struct proc_file *f = &pid_files[*offset];
+        size_t n = 0;
+        while (f->name[n]) {
+            n++;
+        }
+        if (!vfs_emit_dirent(buf, len, &used, node_ino(pid, (uint32_t)*offset), (int64_t)*offset + 1,
+                             f->mode, f->name, n)) {
+            break;
+        }
+    }
+    return (ssize_t)used;
+}
+
+static struct vnode *root_lookup(struct vnode *dir, const char *name)
+{
+    (void)dir;
+    if (strcmp(name, "self") == 0) {
+        return get_node(0, FILE_SELF, S_IFLNK | 0777);
+    }
+    for (uint32_t i = 0; i < COUNT(system_files); i++) {
+        if (strcmp(system_files[i].name, name) == 0) {
+            return get_node(0, i, system_files[i].mode);
+        }
+    }
+    int pid = 0;
+    const char *p = name;
+    while (*p >= '0' && *p <= '9' && pid < 100000000) {
+        pid = pid * 10 + (*p++ - '0');
+    }
+    return *p == '\0' && name[0] != '0' && process_exists(pid) ? get_node(pid, FILE_DIR, S_IFDIR | 0555) : NULL;
+}
+
+// Offsets: 0 is "self", then the system files, then ROOT_PIDS + pid for each process.
+#define ROOT_PIDS 256
+
+static ssize_t root_getdents64(struct vnode *dir, size_t *offset, void *buf, size_t len)
+{
+    (void)dir;
+    size_t used = 0;
+    if (*offset == 0) {
+        if (!vfs_emit_dirent(buf, len, &used, node_ino(0, FILE_SELF), 1, S_IFLNK, "self", 4)) {
+            return -EINVAL;
+        }
+        *offset = 1;
+    }
+    for (; *offset <= COUNT(system_files); (*offset)++) {
+        const struct proc_file *f = &system_files[*offset - 1];
+        size_t n = 0;
+        while (f->name[n]) {
+            n++;
+        }
+        if (!vfs_emit_dirent(buf, len, &used, node_ino(0, (uint32_t)*offset - 1), (int64_t)*offset + 1,
+                             f->mode, f->name, n)) {
+            return (ssize_t)used;
+        }
+    }
+    if (*offset < ROOT_PIDS) {
+        *offset = ROOT_PIDS;
+    }
+    for (;;) {
+        // Report processes in ascending order of PID.
+        int next = 0;
+        spin_lock(&proc_lock);
+        for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
+            const struct process *p = &procs[i];
+            if (p->state != PROC_UNUSED && !p->is_thread && p->group &&
+                p->tgid > (int)(*offset - ROOT_PIDS) && (next == 0 || p->tgid < next)) {
+                next = p->tgid;
+            }
+        }
+        spin_unlock(&proc_lock);
+        if (next == 0) {
+            return (ssize_t)used;
+        }
+        char digits[12];
+        struct text t = {.buf = digits};
+        put_num(&t, (uint64_t)next);
+        if (!vfs_emit_dirent(buf, len, &used, node_ino(next, FILE_DIR), ROOT_PIDS + next, S_IFDIR,
+                             digits, t.len)) {
+            return (ssize_t)used;
+        }
+        *offset = (size_t)(ROOT_PIDS + next);
+    }
+}
+
+static bool root_name_of(struct vnode *dir, const struct vnode *child, char name[VFS_NAME_MAX + 1])
+{
+    (void)dir;
+    if (child->dev != DEV_PROC || child->type != VNODE_DIR) {
+        return false;
+    }
+    struct text t = {.buf = name};
+    put_num(&t, (uint64_t)((const struct proc_node *)child->priv)->pid);
+    name[t.len] = '\0';
+    return true;
+}
+
+static const struct vnode_ops proc_file_ops = {.read = proc_read};
+static const struct vnode_ops proc_pid_ops = {.lookup = pid_lookup, .getdents64 = pid_getdents64};
+static const struct vnode_ops proc_root_ops = {
+    .lookup = root_lookup,
+    .getdents64 = root_getdents64,
+    .name_of = root_name_of,
+};
+
+struct vnode *procfs_create_root(void)
+{
+    nodes = (struct proc_node *)(uintptr_t)alloc_pages(
+        align_up(NODE_MAX * sizeof(struct proc_node), PAGE_SIZE) / PAGE_SIZE);
+    proc_root = (struct vnode *)kzalloc(sizeof(struct vnode));
+    vnode_init(proc_root, S_IFDIR | 0555);
+    proc_root->dev = DEV_PROC;
+    proc_root->ino = 1;
+    proc_root->nlink = 2;
+    proc_root->ops = &proc_root_ops;
+    return proc_root;
+}

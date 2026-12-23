@@ -402,7 +402,7 @@ static int t_exec(void)
     CHECK(child_ok(pid));
     static char huge[140000];
     memset(huge, 'v', sizeof(huge) - 1);
-    FAILS(execl("/bin/calc", "calc", huge, NULL), E2BIG);
+    FAILS(execl("/usr/vos/bin/calc", "calc", huge, NULL), E2BIG);
     return 0;
 }
 

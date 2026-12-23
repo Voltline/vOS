@@ -37,9 +37,10 @@ USER_CALC_ELF       := $(BUILD_DIR)/user_calc.elf
 USER_VLANGC_ELF     := $(BUILD_DIR)/user_vlangc.elf
 USER_LLC_ELF        := $(BUILD_DIR)/user_llc.elf
 USER_LLD_ELF        := $(BUILD_DIR)/user_lld.elf
-USER_SH_ELF         := $(BUILD_DIR)/user_sh.elf
-USER_WC_ELF        := $(BUILD_DIR)/user_wc.elf
-USER_GREP_ELF      := $(BUILD_DIR)/user_grep.elf
+USER_VSH_ELF        := $(BUILD_DIR)/user_vsh.elf
+USER_BUSYBOX_ELF    := $(BUILD_DIR)/user_busybox.elf
+USER_BOOT_TEST_ELF  := $(BUILD_DIR)/user_boot_test.elf
+USER_ETC            := $(shell find $(USER_DIR)/etc $(USER_DIR)/root -type f -not -name .DS_Store)
 
 MUSL_LIBC    := $(SYSROOT)/usr/lib/libc.a
 BUILTINS_LIB := $(SYSROOT)/usr/lib/libclang_rt.builtins.a
@@ -87,6 +88,7 @@ KERNEL_C_SRCS := \
 	$(KERNEL_DIR)/fs/vfs_disk.c \
 	$(KERNEL_DIR)/fs/tmpfs.c \
 	$(KERNEL_DIR)/fs/devfs.c \
+	$(KERNEL_DIR)/fs/procfs.c \
 	$(KERNEL_DIR)/fs/pipe.c \
 	$(KERNEL_DIR)/fs/lock.c \
 	$(KERNEL_DIR)/drivers/plic.c \
@@ -99,6 +101,7 @@ KERNEL_OBJS := $(patsubst $(KERNEL_DIR)/%.c,$(BUILD_DIR)/kernel/%.o,$(KERNEL_C_S
 
 USER_ELFS := \
 	$(USER_INIT_ELF) \
+	$(USER_BOOT_TEST_ELF) \
 	$(USER_HELLO_ELF) \
 	$(USER_MUSL_TEST_ELF) \
 	$(USER_CPP_TEST_ELF) \
@@ -124,9 +127,8 @@ USER_ELFS := \
 	$(USER_VLANGC_ELF) \
 	$(USER_LLC_ELF) \
 	$(USER_LLD_ELF) \
-	$(USER_SH_ELF) \
-	$(USER_WC_ELF) \
-	$(USER_GREP_ELF)
+	$(USER_VSH_ELF) \
+	$(USER_BUSYBOX_ELF)
 
 QEMU_FLAGS := -machine virt -smp 2 -m 512M -bios default -nographic --no-reboot \
               -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
@@ -168,7 +170,7 @@ $(LLVM_CORE_LIB): $(LIBCXX_LIB)
 $(L25RT_LIB): $(MUSL_LIBC) $(BUILTINS_LIB)
 	./toolchain/build_l25rt.sh
 
-$(BUILD_DIR)/user/init.o: $(USER_DIR)/apps/init.c
+$(BUILD_DIR)/user/boot_test.o: $(USER_DIR)/apps/boot_test.c
 	@mkdir -p $(dir $@)
 	$(CC) $(USER_CFLAGS) -c $< -o $@
 
@@ -176,13 +178,20 @@ $(BUILD_DIR)/user/hello.o: $(USER_DIR)/apps/hello.c
 	@mkdir -p $(dir $@)
 	$(CC) $(USER_CFLAGS) -c $< -o $@
 
-$(USER_INIT_ELF): $(BUILD_DIR)/user/init.o $(USER_LD)
+$(USER_BOOT_TEST_ELF): $(BUILD_DIR)/user/boot_test.o $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(LD_LLD) -T $(USER_LD) -o $@ $<
 
 $(USER_HELLO_ELF): $(BUILD_DIR)/user/hello.o $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(LD_LLD) -T $(USER_LD) -o $@ $<
+
+$(USER_INIT_ELF): $(USER_DIR)/apps/init.c $(MUSL_LIBC) $(BUILTINS_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) -std=c11 -O2 -Wall -Wextra -Werror $< -o $@
+
+$(USER_BUSYBOX_ELF): toolchain/build_busybox.sh toolchain/busybox.config $(MUSL_LIBC) $(BUILTINS_LIB)
+	./toolchain/build_busybox.sh $@
 
 $(USER_MUSL_TEST_ELF): $(USER_DIR)/apps/musl_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
@@ -211,15 +220,7 @@ $(USER_FS_TEST_ELF): $(USER_DIR)/apps/fs_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 $(USER_BASH_ELF): $(MUSL_LIBC) $(BUILTINS_LIB)
 	./toolchain/build_bash.sh $@
 
-$(USER_SH_ELF): $(USER_DIR)/apps/sh.c $(MUSL_LIBC) $(BUILTINS_LIB)
-	@mkdir -p $(dir $@)
-	$(VOS_CC) -std=c11 -O2 -Wall -Wextra -Werror $< -o $@
-
-$(USER_WC_ELF): $(USER_DIR)/apps/wc.c $(MUSL_LIBC) $(BUILTINS_LIB)
-	@mkdir -p $(dir $@)
-	$(VOS_CC) -std=c11 -O2 -Wall -Wextra -Werror $< -o $@
-
-$(USER_GREP_ELF): $(USER_DIR)/apps/grep.c $(MUSL_LIBC) $(BUILTINS_LIB)
+$(USER_VSH_ELF): $(USER_DIR)/apps/vsh.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=c11 -O2 -Wall -Wextra -Werror $< -o $@
 
@@ -241,43 +242,48 @@ $(USER_VLANGC_ELF): $(LLVM_CORE_LIB)
 $(USER_LLC_ELF) $(USER_LLD_ELF): $(LLVM_CORE_LIB)
 	./toolchain/build_llc_lld_target.sh $(USER_LLC_ELF) $(USER_LLD_ELF)
 
-$(DISK_IMG): $(USER_ELFS) toolchain/mkvfs.py
+$(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 	python3 toolchain/mkvfs.py -o $@ --size-mb 256 \
-		--file /bin/init=$(USER_INIT_ELF) \
-		--file /bin/hello=$(USER_HELLO_ELF) \
-		--file /bin/musl_test=$(USER_MUSL_TEST_ELF) \
-		--file /bin/cpp_test=$(USER_CPP_TEST_ELF) \
-		--file /bin/smp_test=$(USER_SMP_TEST_ELF) \
-		--file /bin/net_test=$(USER_NET_TEST_ELF) \
-		--file /bin/posix_test=$(USER_POSIX_TEST_ELF) \
-		--file /bin/kernel_test=$(USER_KERNEL_TEST_ELF) \
-		--file /bin/fs_test=$(USER_FS_TEST_ELF) \
+		--file /sbin/init=$(USER_INIT_ELF) \
 		--file /bin/bash=$(USER_BASH_ELF) \
-		--file /bin/l25_hello=$(USER_L25_HELLO_ELF) \
-		--file /bin/vlang_tool=$(USER_VLANG_TOOL_ELF) \
-		--file /bin/touch=$(USER_TOUCH_ELF) \
-		--file /bin/cp=$(USER_CP_ELF) \
-		--file /bin/head=$(USER_HEAD_ELF) \
-		--file /bin/tail=$(USER_TAIL_ELF) \
-		--file /bin/tree=$(USER_TREE_ELF) \
-		--file /bin/nl=$(USER_NL_ELF) \
-		--file /bin/sort=$(USER_SORT_ELF) \
-		--file /bin/uniq=$(USER_UNIQ_ELF) \
-		--file /bin/find=$(USER_FIND_ELF) \
-		--file /bin/hexdump=$(USER_HEXDUMP_ELF) \
-		--file /bin/calc=$(USER_CALC_ELF) \
+		--symlink /bin/sh=bash \
+		--file /bin/vsh=$(USER_VSH_ELF) \
+		--file /bin/busybox=$(USER_BUSYBOX_ELF) \
+		--links /bin/busybox=$(USER_BUSYBOX_ELF:.elf=.links) \
 		--file /bin/vlangc=$(USER_VLANGC_ELF) \
 		--file /bin/llc=$(USER_LLC_ELF) \
 		--file /bin/ld.lld=$(USER_LLD_ELF) \
-		--file /bin/sh=$(USER_SH_ELF) \
-		--file /bin/wc=$(USER_WC_ELF) \
-		--file /bin/grep=$(USER_GREP_ELF) \
+		--file /usr/vos/bin/hello=$(USER_HELLO_ELF) \
+		--file /usr/vos/bin/musl_test=$(USER_MUSL_TEST_ELF) \
+		--file /usr/vos/bin/cpp_test=$(USER_CPP_TEST_ELF) \
+		--file /usr/vos/bin/smp_test=$(USER_SMP_TEST_ELF) \
+		--file /usr/vos/bin/net_test=$(USER_NET_TEST_ELF) \
+		--file /usr/vos/bin/posix_test=$(USER_POSIX_TEST_ELF) \
+		--file /usr/vos/bin/kernel_test=$(USER_KERNEL_TEST_ELF) \
+		--file /usr/vos/bin/fs_test=$(USER_FS_TEST_ELF) \
+		--file /usr/vos/bin/boot_test=$(USER_BOOT_TEST_ELF) \
+		--file /usr/vos/bin/l25_hello=$(USER_L25_HELLO_ELF) \
+		--file /usr/vos/bin/vlang_tool=$(USER_VLANG_TOOL_ELF) \
+		--file /usr/vos/bin/touch=$(USER_TOUCH_ELF) \
+		--file /usr/vos/bin/cp=$(USER_CP_ELF) \
+		--file /usr/vos/bin/head=$(USER_HEAD_ELF) \
+		--file /usr/vos/bin/tail=$(USER_TAIL_ELF) \
+		--file /usr/vos/bin/tree=$(USER_TREE_ELF) \
+		--file /usr/vos/bin/nl=$(USER_NL_ELF) \
+		--file /usr/vos/bin/sort=$(USER_SORT_ELF) \
+		--file /usr/vos/bin/uniq=$(USER_UNIQ_ELF) \
+		--file /usr/vos/bin/find=$(USER_FIND_ELF) \
+		--file /usr/vos/bin/hexdump=$(USER_HEXDUMP_ELF) \
+		--file /usr/vos/bin/calc=$(USER_CALC_ELF) \
 		--file /usr/lib/crt1.o=$(SYSROOT)/usr/lib/crt1.o \
 		--file /usr/lib/crti.o=$(SYSROOT)/usr/lib/crti.o \
 		--file /usr/lib/crtn.o=$(SYSROOT)/usr/lib/crtn.o \
 		--file /usr/lib/libc.a=$(SYSROOT)/usr/lib/libc.a \
 		--file /usr/lib/libclang_rt.builtins.a=$(SYSROOT)/usr/lib/libclang_rt.builtins.a \
 		--file /usr/lib/libl25rt.a=$(SYSROOT)/usr/lib/libl25rt.a \
+		--tree /etc=$(USER_DIR)/etc \
+		--symlink /etc/mtab=/proc/mounts \
+		--tree /root=$(USER_DIR)/root \
 		--file /home/calc.vl=$(USER_DIR)/apps/calc.vl
 
 $(BUILD_DIR)/kernel/%.o: $(KERNEL_DIR)/%.c

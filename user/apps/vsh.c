@@ -1,5 +1,5 @@
-// FILE: user/apps/sh.c
-// Interactive vOS Shell (/bin/sh) linked against RV64 musl libc
+// FILE: user/apps/vsh.c
+// Minimal first-party shell (/bin/vsh; Bash is the system shell) linked against RV64 musl libc
 // Supports pipelines (|), redirection (<, >, >>), PATH lookup, export/env, and POSIX FS built-ins.
 
 #define _DEFAULT_SOURCE
@@ -612,11 +612,11 @@ int main(void)
     signal(SIGTSTP, SIG_IGN);
     signal(SIGTTOU, SIG_IGN);
 
-    sh_setenv_kv("PATH=/bin");
+    sh_setenv_kv("PATH=/usr/vos/bin:/bin"); // First-party tools before BusyBox
     sh_setenv_kv("HOME=/home");
     sh_setenv_kv("TERM=xterm"); // One of the terminfo fallbacks built into ncurses
 
-    printf("\n=== vOS Interactive Shell (/bin/sh) ===\n");
+    printf("\n=== vOS Interactive Shell (vsh) ===\n");
     printf("Type 'help' for built-in commands or 'l25_hello' to run the L25 app.\n");
 
     char line[512];

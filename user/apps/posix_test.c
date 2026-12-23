@@ -57,9 +57,9 @@ int main(void)
         close(pfd[0]);
         dup2(pfd[1], STDOUT_FILENO);
         close(pfd[1]);
-        char *argv[] = {"/bin/calc", "21", "+", "21", NULL};
-        char *envp[] = {"PATH=/bin", NULL};
-        execve("/bin/calc", argv, envp);
+        char *argv[] = {"/usr/vos/bin/calc", "21", "+", "21", NULL};
+        char *envp[] = {"PATH=/usr/vos/bin:/bin", NULL};
+        execve("/usr/vos/bin/calc", argv, envp);
         _exit(127);
     }
 

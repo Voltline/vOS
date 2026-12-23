@@ -15,6 +15,9 @@ struct cpu {
     struct process *idle;
     int noff;
     bool intena;
+    // CPU time accounting, in timebase units
+    uint64_t time_mark; // Time accounted for so far
+    uint64_t time_user, time_sys, time_idle;
     bool in_irq; // Handling a device interrupt; must not sleep
     volatile bool online;
     volatile bool idle_waiting; // Parked in wfi; needs an IPI to notice new work

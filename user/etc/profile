@@ -1,0 +1,10 @@
+# System-wide settings for login shells
+export PATH=/bin:/sbin:/usr/bin:/usr/vos/bin
+export PAGER=less EDITOR=vi VISUAL=vi
+export LANG=C.UTF-8
+umask 022
+
+[ -f /etc/motd ] && cat /etc/motd
+if [ -n "$BASH" ] && [ -f /etc/bash.bashrc ]; then
+    . /etc/bash.bashrc
+fi

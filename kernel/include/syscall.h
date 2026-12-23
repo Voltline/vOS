@@ -29,6 +29,15 @@ void sbi_set_timer(uint64_t stime_value);
 struct sbiret sbi_hart_start(uint64_t hartid, paddr_t start_addr, uint64_t opaque);
 uint64_t read_time(void);
 
+#define SBI_EID_SRST           0x53525354L // "SRST"
+#define SBI_SRST_SHUTDOWN      0L
+#define SBI_SRST_COLD_REBOOT   1L
+
+void system_reset(long type) __attribute__((noreturn));
+
+#define VOS_RELEASE "0.4.0"
+#define VOS_VERSION "vOS RV64 Sv39"
+
 // Linux RISC-V (asm-generic/unistd.h) syscall numbers (ADR-03)
 #define SYS_getcwd          17
 #define SYS_dup             23
@@ -84,6 +93,13 @@ uint64_t read_time(void);
 #define SYS_setresgid       149
 #define SYS_getgroups       158
 #define SYS_setgroups       159
+#define SYS_clock_settime   112
+#define SYS_clock_getres    114
+#define SYS_setpriority     140
+#define SYS_getpriority     141
+#define SYS_reboot          142
+#define SYS_sethostname     161
+#define SYS_sysinfo         179
 #define SYS_exit_group      94
 #define SYS_set_tid_address 96
 #define SYS_futex           98

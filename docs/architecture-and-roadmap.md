@@ -238,16 +238,24 @@ vOS/
 - **Performance:** a 4 MiB write-through block cache. Native `vlangc` + `llc` + `ld.lld` compilation in the smoke test takes about 10 s instead of over a minute.
 - **Known limits:** there is no journal, so a crash in the middle of an operation can leak blocks or inodes; one mutex serializes all file system operations; only regular files and FIFOs can be made with `mknod`; `readdir` does not report `.` and `..`, which POSIX permits.
 
+### Phase 11: BusyBox Userland and Login Environment (Completed)
+- **BusyBox 1.37.0:** `toolchain/build_busybox.sh` cross-compiles about 150 utilities selected in `toolchain/busybox.config` into one 490 KiB static binary: core utilities, `sed`, `awk`, `grep`, `find`, `vi`, `less`, `diff`, `patch`, `tar` and compressors, `bc`, `ps`, `top`, `su`, and more. The source is downloaded and checked against a pinned SHA-256; it is GPL-2.0 software and is not part of this repository.
+- **System layout:** `/bin` holds Bash (also `/bin/sh`), BusyBox, and the compiler; `/usr/vos/bin` holds first-party vLang tools and test programs and comes last in `PATH`. A vLang tool that supports the standard options can replace its BusyBox counterpart by moving to `/bin`. The original shell is now `/bin/vsh`.
+- **Boot:** `/sbin/init` detects the terminal size, sets the host name, starts a login Bash on the controlling terminal, and reaps orphans. Leaving the shell, or running `poweroff`, shuts the machine down through the SBI SRST extension. The old boot-time checks moved to the `boot_test` command.
+- **Configuration:** `user/etc` and `user/root` are copied into the image: accounts (`root` and an unprivileged `vos`), profile, prompt, aliases, and Readline settings.
+- **Kernel:** procfs with system and per-process files, exact user/system/idle time accounting, load averages, `sysinfo`, `sethostname`, `clock_settime`, `reboot`, and process priorities (recorded, but not yet used by the scheduler).
+
 ---
 
-## 7. Next Horizons (Post-Phase 10)
+## 7. Next Horizons (Post-Phase 11)
 
 The target is the mandatory part of **POSIX.1-2024** plus threads, `mmap`, and job control, measured with musl `libc-test` and the Open POSIX Test Suite. The user-facing goal is a complete Bash environment, then **fish**.
 
-1. **Phase 11, Bash environment:** standalone core utilities (`ls`, `cat`, `mkdir`, `rm`, `mv`, `ln`, `chmod`, `date`, `sleep`, `ps`, `sed`, `awk`, ...), as vLang programs or a ported suite; standard options such as `head -2` and `wc -c` in the existing ones; `/etc/passwd`, `/etc/profile`, and a terminfo database.
-2. **Phase 12, memory management:** VMAs, demand paging, copy-on-write `fork`, shared and file-backed `mmap`, real `PROT_NONE`, stack growth, and `ENOMEM` instead of a panic when memory runs out.
-3. **Phase 13, terminals and IPC:** pseudo-terminals, multiple sessions with controlling terminals, Unix domain sockets, POSIX shared memory, semaphores, and timers.
-4. **Phase 14, fish:** port fish on top of phases 11-13. fish 3.7 is C++ and fits the existing `libc++` toolchain; fish 4 is written in Rust and needs a Rust target for vOS first.
-5. **Later:** full TCP (retransmission, congestion control, passive open over VirtIO-net), DNS, dynamic linking, and ASLR.
+1. **Phase 12, memory management:** VMAs, demand paging, copy-on-write `fork` (starting a program currently copies the parent and reads the whole executable), shared and file-backed `mmap`, real `PROT_NONE`, stack growth, and `ENOMEM` instead of a panic when memory runs out.
+2. **Phase 13, terminals and IPC:** pseudo-terminals, multiple sessions with controlling terminals, Unix domain sockets, POSIX shared memory, semaphores, and timers.
+3. **Phase 14, fish:** port fish on top of phases 12-13. fish 3.7 is C++ and fits the existing `libc++` toolchain; fish 4 is written in Rust and needs a Rust target for vOS first.
+4. **Later:** full TCP (retransmission, congestion control, passive open over VirtIO-net), DNS, dynamic linking, and ASLR.
+
+In parallel, first-party vLang tools gradually replace BusyBox applets. That needs a broader `os` module in vLang: `spawn` with arguments and pipes, `stat` metadata, permissions and links, file descriptors, signals, and terminal control.
 
 Known simplifications to remove along the way: `setsockopt`, `madvise`, and `membarrier` report success without doing anything, and only one global console terminal exists.

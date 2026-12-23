@@ -12,6 +12,7 @@
 #define PROC_MAX_FDS      64
 #define PROC_ARG_MAX      131072UL // Total size of argument and environment strings
 #define PROC_MAX_ARGS     4096     // Entries in each of argv and envp
+#define PROC_CMDLINE_MAX  4096UL
 #define PROC_MAX_GROUPS   16
 #define PROC_KSTACK_PAGES 4
 #define PROC_KSTACK_SIZE  (PROC_KSTACK_PAGES * 4096UL)
@@ -180,7 +181,14 @@ struct proc_group {
     struct ksiginfo siginfo[NSIG];
     uint64_t itimer_deadline; // ITIMER_REAL, in ticks (0 = disarmed)
     uint64_t itimer_interval;
-    uint64_t utime, stime, cutime, cstime; // In ticks
+    uint64_t utime, stime, cutime, cstime; // In timebase units
+    uint64_t start_tick;
+    uint64_t rss_pages;
+    int nice;
+    char comm[16];   // Program name
+    char *cmdline;   // NUL-separated arguments, truncated to PROC_CMDLINE_MAX
+    size_t cmdline_len;
+    char *exe_path;
     struct spinlock lock;
     paddr_t root_pt;
     vaddr_t brk_base;
@@ -244,9 +252,6 @@ struct process {
 void proc_init(void);
 void proc_init_secondary(uint64_t hartid);
 struct process *proc_current(void);
-struct process *proc_spawn_elf(const void *elf_data, size_t elf_size,
-                               int parent_pid, int argc, const char *const *argv,
-                               int envc, const char *const *envp);
 int proc_spawn_path(const char *path, int argc, const char *const *argv);
 int proc_spawn_path_env(const char *path, int argc, const char *const *argv,
                         int envc, const char *const *envp);
@@ -260,6 +265,7 @@ int proc_getpgid(int pid);
 int proc_getsid(int pid);
 int proc_setsid(void);
 uint32_t proc_umask(uint32_t new_mask);
+long proc_priority(int which, int who, bool set, int nice);
 long proc_futex_wait(vaddr_t uaddr, uint32_t expected, uint64_t deadline);
 long proc_futex_wake(vaddr_t uaddr, int max_wake);
 long proc_futex_requeue(vaddr_t uaddr, vaddr_t uaddr2, int max_wake, int max_requeue);
@@ -270,7 +276,20 @@ bool proc_exited(int pid, int *out_wstatus);
 // Scheduler (kernel/proc/sched.c)
 void proc_yield(void);
 bool proc_run_one(void);  // Run one process from the idle context; false if none is runnable
-void proc_tick(bool from_user);
+void proc_tick(void);
+enum cpu_time { TIME_USER, TIME_SYS, TIME_IDLE };
+void proc_account(enum cpu_time kind); // Charge the time since the last call
+
+#define LOAD_SCALE 65536UL
+struct sched_info {
+    uint64_t load[3]; // 1, 5, and 15 minutes, scaled by LOAD_SCALE
+    uint64_t context_switches;
+    uint64_t forks;
+    int running;
+    int total;
+    int last_pid;
+};
+void sched_get_info(struct sched_info *info);
 // Sleep on `chan` until woken, releasing `lk` (may be NULL) atomically and re-acquiring it.
 // Returns 0, -ETIMEDOUT once `deadline` (ticks, 0 = none) passes, or, if `intr`, -EINTR.
 int proc_sleep(const void *chan, struct spinlock *lk, uint64_t deadline, bool intr);

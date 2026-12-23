@@ -341,6 +341,16 @@ const struct vnode_ops tty_ops = {
     .write = tty_write,
 };
 
+int tty_session(void)
+{
+    return session;
+}
+
+int tty_foreground(void)
+{
+    return fg_pgid;
+}
+
 short tty_poll_events(short events)
 {
     spin_lock(&tty_lock);

@@ -330,7 +330,7 @@ static int t_threads(void)
     if (pid == 0) {
         pthread_t t;
         pthread_create(&t, NULL, idle_thread, NULL);
-        execl("/bin/kernel_test", "kernel_test", "exit9", NULL);
+        execl("/usr/vos/bin/kernel_test", "kernel_test", "exit9", NULL);
         _exit(1);
     }
     int st = wait_status(pid);
@@ -349,7 +349,7 @@ static int t_spawn(void)
     posix_spawn_file_actions_addclose(&fa, p[0]);
     pid_t pid;
     char *argv[] = {"calc", "20", "+", "22", NULL};
-    CHECK(posix_spawn(&pid, "/bin/calc", &fa, NULL, argv, environ) == 0);
+    CHECK(posix_spawn(&pid, "/usr/vos/bin/calc", &fa, NULL, argv, environ) == 0);
     close(p[1]);
     char buf[16] = {0};
     CHECK(read(p[0], buf, sizeof(buf) - 1) > 0 && strncmp(buf, "42", 2) == 0);

@@ -1,6 +1,6 @@
 # vOS
 
-Operating system kernel targeting the 64-bit RISC-V (`RV64`, `Sv39`) architecture with **2-hart SMP**, full POSIX process/terminal semantics (`fork`, `execve`, `#!` shebang, `clone`/`futex` threads, job control/process groups, POSIX signals, `termios`/TTY `/dev/tty`, `fcntl`, `ppoll`/`pselect6`), **VirtIO-net** + lightweight Ethernet/ARP/IPv4/ICMP/UDP/TCP stack & POSIX sockets, persistent **vFS v3** storage (links, permissions, timestamps, FIFOs, file locks) over VirtIO-blk, 256 MiB physical RAM, static `musl` libc + LLVM C++20 runtime (`libc++`/`libc++abi`/`libunwind`) + `ncurses`, full **GNU Bash 5.2.37** (`/bin/bash` with `readline`/history/job control) & `/bin/sh`, first-party **vLang** (`.vl` / `vlangc`, `import os;`, `import net;`, `spawn`) coreutils, and **one-command native self-hosting** (`vlangc src.vl -o out` via `/bin/llc` + `/bin/ld.lld`).
+Operating system kernel targeting the 64-bit RISC-V (`RV64`, `Sv39`) architecture with **2-hart SMP**, full POSIX process/terminal semantics (`fork`, `execve`, `#!` shebang, `clone`/`futex` threads, job control/process groups, POSIX signals, `termios`/TTY `/dev/tty`, `fcntl`, `ppoll`/`pselect6`), **VirtIO-net** + lightweight Ethernet/ARP/IPv4/ICMP/UDP/TCP stack & POSIX sockets, persistent **vFS v3** storage (links, permissions, timestamps, FIFOs, file locks) over VirtIO-blk, 256 MiB physical RAM, static `musl` libc + LLVM C++20 runtime (`libc++`/`libc++abi`/`libunwind`) + `ncurses`, full **GNU Bash 5.2.37** (login shell with `readline`/history/job control) and a **BusyBox** userland (~150 utilities) with `/proc`, first-party **vLang** (`.vl` / `vlangc`, `import os;`, `import net;`, `spawn`) coreutils, and **one-command native self-hosting** (`vlangc src.vl -o out` via `/bin/llc` + `/bin/ld.lld`).
 
 ## Build and Run
 
@@ -8,8 +8,8 @@ Requires LLVM (`clang`, `llvm-ar`, `ld.lld`), `qemu-system-riscv64`, and sibling
 
 ```bash
 make         # Build sysroot (musl, compiler-rt builtins, libl25rt), kernel.elf, and disk.img
-make test    # Run parallel QEMU smoke tests (PMM, Sv39, VirtIO-blk vFS persistence, pipes/envp, musl, vLang, /bin/sh)
-make run     # Boot vOS interactively into /bin/sh with persistent build/disk.img (Ctrl-A X to exit)
+make test    # Run parallel QEMU smoke tests (PMM, Sv39, VirtIO-blk vFS persistence, POSIX semantics, Bash and BusyBox, job control, native vLang toolchain)
+make run     # Boot into a login Bash with persistent build/disk.img (`exit` powers off; Ctrl-A X kills QEMU)
 ```
 
 ## Documentation

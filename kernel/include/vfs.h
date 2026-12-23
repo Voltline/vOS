@@ -163,6 +163,7 @@ enum vnode_type {
 #define DEV_DEVFS  3
 #define DEV_PIPE   4
 #define DEV_SOCKET 5
+#define DEV_PROC   6
 
 struct vnode;
 
@@ -248,6 +249,7 @@ int vfs_mount(const char *path, struct vnode *fs_root); // NULL path mounts the 
 void vnode_init(struct vnode *vn, uint32_t mode);
 struct vnode *vnode_get(struct vnode *vn);
 void vnode_put(struct vnode *vn);
+void vnode_put_locked(struct vnode *vn); // From file system operations
 uint64_t realtime_ns(void);
 
 // Path operations. `at` is the directory relative paths start from (NULL: current directory).
@@ -262,8 +264,12 @@ int vfs_unlinkat(struct vnode *at, const char *path, bool is_dir);
 int vfs_renameat(struct vnode *old_at, const char *old_path, struct vnode *new_at,
                  const char *new_path, bool no_replace);
 int vfs_getcwd(char *buf, size_t size);
+// Absolute path of a directory, for file system operations. Returns its size or an error.
+int vfs_dir_path_locked(struct vnode *dir, char *buf, size_t size);
 // Read a whole executable, checking permission. The caller drops the vnode reference.
-int vfs_read_exec(const char *path, void **out_buf, size_t *out_size, struct vnode **out_vn);
+// `*out_path` receives its absolute path, to be freed with kfree().
+int vfs_read_exec(const char *path, void **out_buf, size_t *out_size, struct vnode **out_vn,
+                  char **out_path);
 void vfs_free_file_buf(void *buf, size_t size);
 
 // Vnode operations
@@ -289,9 +295,10 @@ short vfs_poll_events(struct file *f, short events);
 bool vfs_emit_dirent(void *buf, size_t len, size_t *used, uint64_t ino, int64_t next_offset,
                      uint32_t mode, const char *name, size_t name_len);
 
-// kernel/fs/tmpfs.c, devfs.c
+// kernel/fs/tmpfs.c, devfs.c, procfs.c
 struct vnode *tmpfs_create_root(uint32_t mode);
 struct vnode *devfs_create_root(void);
+struct vnode *procfs_create_root(void);
 
 // kernel/fs/pipe.c
 extern const struct vnode_ops pipe_ops;

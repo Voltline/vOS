@@ -24,26 +24,30 @@ BOOT_REQUIRED = [
     "[INIT] Sv39 VMM enabled:",
     "[TEST] mm: PASS",
     "[INIT] VirtIO-blk ready:",
-    "[INIT] VFS ready (vFS v3 root, tmpfs on /tmp, devfs on /dev)",
+    "[INIT] VFS ready (vFS v3 root, tmpfs on /tmp, devfs on /dev, procfs on /proc)",
     "[INIT] SMP ready: 2 hart(s) online",
     "[INIT] VirtIO-net ready:",
     "[TEST] net-icmp: PASS (ping 10.0.2.2 reply ok)",
-    "[INIT] user init started (Phase 3 verification)",
-    "[TEST] phase3: PASS",
-    "[MUSL] hello from musl libc!",
-    "[TEST] musl: PASS",
-    "[L25] hello from L25 on vOS RV64!",
-    "[TEST] l25: PASS",
-    "=== vOS Interactive Shell (/bin/sh) ===",
-    "[SH] bye",
     "[TEST] kernel: PASS",
 ]
 
+# Login shell prompt (the end of PS1 in /etc/bash.bashrc). Bash also redraws it after input, so
+# steps should wait for command output where possible.
+PROMPT = "\x1b[0m# "
+
+
+def in_vsh(commands: list) -> list:
+    """Run commands in vsh, which puts the first-party tools before BusyBox in PATH."""
+    first, *rest = commands
+    return [(PROMPT, "exec vsh\n"), ("vOS> ", first + "\n"), *rest]
+
+
 CORE_COMMANDS = [
+    "boot_test",
     "uname",
     "export TEST_VAR=vos-env-ok",
     "env",
-    "ls /bin | grep sh | wc",
+    "ls /bin | grep vsh | wc",
     "musl_test alpha beta",
     "mkdir /home/sub",
     "cd /home/sub",
@@ -82,17 +86,22 @@ CORE_COMMANDS = [
 ]
 
 CORE_REQUIRED = [
-    "vOS vos-rv64 0.4.0 riscv64",
-    "PATH=/bin",
+    "[INIT] raw syscall test started",
+    "[TEST] phase3: PASS",
+    "[TEST] musl: PASS",
+    "[TEST] l25: PASS",
+    "[SH] bye",
+    "vOS vos 0.4.0 riscv64",
+    "PATH=/usr/vos/bin:/bin",
     "TEST_VAR=vos-env-ok",
-    "2 2 8",
+    "        1         1         4",
     "argv1=alpha argv2=beta env:TEST_VAR=vos-env-ok",
     "/home/sub",
     "renamed.txt: type=file",
     "size=17",
-    "1 1 17",
+    "        1         1        17",
     "persist-vFS-2026",
-    "1 1 9",
+    "        1         1         9",
     "   1  kept-in-dir",
     "   2  line-two",
     "|- keep/",
@@ -172,7 +181,7 @@ PERSIST_COMMANDS = [
 ]
 
 PERSIST_REQUIRED = [
-    "=== vOS Interactive Shell (/bin/sh) ===",
+    "=== vOS Interactive Shell (vsh) ===",
     "persist-vFS-2026",
     "kept-in-dir",
     "line-two",
@@ -187,7 +196,7 @@ KERNEL_REQUIRED = ["[TEST] kernel_test: PASS"]
 # Real terminal job control. A (marker, text) step waits for new output containing the marker
 # before typing the text verbatim.
 JOBS_COMMANDS = [
-    "bash --norc",
+    (PROMPT, "bash --norc\n"),
     ("bash-5.2#", "kernel_test spin\n"),
     ("spinning", "\x03"),
     ("bash-5.2#", "echo int=$?\n"),
@@ -201,7 +210,24 @@ JOBS_COMMANDS = [
     ("fg=130", "kernel_test hold & sleep_pid=$!\n"),
     ("holding", "kill $sleep_pid; wait $sleep_pid; echo kill=$?\n"),
     ("kill=143", "exit\n"),
-    ("vOS> ", "exit\n"),
+    # Full-screen programs and an unprivileged login
+    (PROMPT, "seq 100 > /tmp/n; vi /tmp/n\n"),
+    ("/tmp/n 1/100", "ddihello "),  # Escape must arrive separately, or it reads as Alt-:
+    ("hello", "\x1b"),
+    ("- /tmp/n [Modified]", ":wq\n"),
+    (PROMPT, "head -1 /tmp/n; echo lines=$(wc -l < /tmp/n)\n"),
+    ("lines=99", "less /tmp/n\n"),
+    ("hello 2", "G"),
+    ("100", "q"),
+    (PROMPT, "echo ready; cat\n"),
+    ("\rready", "echoed\n"),
+    ("echoed\r\nechoed", "\x03"),
+    (PROMPT, "echo cat=$?; su - vos\n"),
+    ("cat=130", ""),
+    ("$ ", "echo me=$(id -un):$PWD; echo x > /etc/passwd; echo denied=$?\n"),
+    ("me=vos:/home/vos", ""),
+    ("denied=1", "exit\n"),
+    (PROMPT, "poweroff\n"),
 ]
 JOBS_REQUIRED = []
 
@@ -215,15 +241,54 @@ FS_COMMANDS = [
     "exit",
 ]
 FS_REQUIRED = ["[TEST] fs_test: PASS", "[TEST] fs persist-write: PASS", "PS=procsub", "CF:b"]
-FS_REBOOT = (["fs_test persist-check", "exit"], ["[TEST] fs persist-check: PASS"])
+FS_REBOOT = (in_vsh(["fs_test persist-check", "exit"]), ["[TEST] fs persist-check: PASS"])
+
+# The login environment: Bash with BusyBox tools. Each line prints a tag that must match.
+BASH_CHECKS = [
+    ("echo $0 $SHELL $HOME $TERM $LANG", "-bash /bin/bash /root xterm C.UTF-8"),
+    ("sh -c 'echo $0; readlink /bin/sh'| tr '\\n' ' '", "sh bash "),
+    ("cat /etc/hostname; hostname; uname -sm", "vos vos vOS riscv64"),
+    ("id; su vos -c id", "uid=0(root) gid=0(root) uid=1000(vos) gid=1000(vos) groups=1000(vos),100(users)"),
+    ("cd /tmp; mkdir -p a/b/c; touch a/b/c/f; ln -s b a/l; ls -F a; rm -r a; ls -d a 2>&1", "b/ l@ ls: a: No such file or directory"),
+    ("umask 022; echo hi >x; chmod 640 x; chown vos:users x; ls -l x | awk '{print $1, $3, $4}'", "-rw-r----- vos users"),
+    ("printf '#!/bin/sh\\necho ran $1\\n' >s; chmod +x s; ./s ok", "ran ok"),
+    ("seq 10 | sed -n '3,5p' | awk '{s+=$1} END {print s, NR}'", "12 3"),
+    ("printf 'b 2\\na 1\\n' | sort | tr a-z A-Z | paste -s -d, -", "A 1,B 2"),
+    ("seq 5 | head -2 | wc -l; seq 5 | tail -1", "2 5"),
+    ("find /etc -name 'pass*' -type f -exec basename {} \\;", "passwd"),
+    ("echo one two | xargs -n1 echo -", "- one - two"),
+    ("mkdir d; echo data >d/f; tar czf t.tgz d; rm -r d; tar xzf t.tgz; cat d/f; tar tzf t.tgz", "data d/ d/f"),
+    ("echo hello | gzip | gunzip; echo hello | bzip2 | bunzip2", "hello hello"),
+    ("echo vOS | sha256sum | cut -c1-16", "3195de9e91551da5"),
+    ("diff <(seq 3) <(seq 4) | grep '^+[^+]'", "+4"),
+    ("echo '2^64' | bc; echo $((6*7)); expr 6 '*' 7", "18446744073709551616 42 42"),
+    ("date -d @0 -u +%F; touch -d '2020-01-02 03:04' y; stat -c %y y | cut -c1-16", "1970-01-01 2020-01-02 03:04"),
+    ("sleep 30 & ps -o comm,args | grep '[s]leep 30'; kill $!; wait $!; echo $?; pgrep sleep | wc -l", "sleep sleep 30 143 0"),
+    ("cat /proc/self/comm; readlink /proc/self/exe; readlink /proc/self/cwd", "cat /bin/busybox /root"),
+    ("free | awk 'NR==2 {print ($2 > 200000 && $4 > 0)}'; df / | awk 'NR==2 {print $1, $6}'", "1 /dev/vda /"),
+    ("timeout 1 sleep 5; echo $?; nproc; test -e /proc/loadavg && uptime | grep -c load", "143 2 1"),
+    ("for i in {1..3}; do echo $i; done | tee t | tac; wc -c <t", "3 2 1 6"),
+    ("shopt -s globstar; cd /etc; echo **/pass*; cd - >/dev/null; pwd", "passwd /root"),
+    ("stty size; stty -a | grep -c icanon", "24 80 1"),
+    ("dd if=/dev/zero of=z bs=1k count=100 2>/dev/null; du -k z | cut -f1; stat -c %s z; rm z", "100 102400"),
+    ("printf 'x\\ny\\n' >p; printf 'x\\nz\\n' >q; diff -u p q >pq; patch p pq >/dev/null; cat p", "x z"),
+    ("command time -f %e sleep 0.2 2>&1 | awk '{print ($1 >= 0.2 && $1 < 1)}'", "1"),
+    ("od -An -tx1 /bin/busybox | head -1 | cut -c1-12", " 7f 45 4c 46"),
+    ("type -t complete compgen; compgen -c vlang | sort -u", "builtin builtin vlang_tool vlangc"),
+]
+BASH_COMMANDS = [(PROMPT, "stty -echo; bind 'set enable-bracketed-paste off'; set +o history\n"), (PROMPT, "")] + [
+    f"echo \"<{i}:\"$({cmd.replace(chr(10), ' ')})\":{i}>\"" for i, (cmd, _) in enumerate(BASH_CHECKS)
+] + ["exit"]
+BASH_REQUIRED = [f"<{i}:{want}:{i}>" for i, (_, want) in enumerate(BASH_CHECKS)]
 
 GROUPS = {
-    "core": [(CORE_COMMANDS, CORE_REQUIRED), (PERSIST_COMMANDS, PERSIST_REQUIRED)],
-    "posix": [(POSIX_COMMANDS, POSIX_REQUIRED)],
-    "fs": [(FS_COMMANDS, FS_REQUIRED), FS_REBOOT],
-    "kernel": [(KERNEL_COMMANDS, KERNEL_REQUIRED)],
+    "core": [(in_vsh(CORE_COMMANDS), CORE_REQUIRED), (in_vsh(PERSIST_COMMANDS), PERSIST_REQUIRED)],
+    "posix": [(in_vsh(POSIX_COMMANDS), POSIX_REQUIRED)],
+    "fs": [(in_vsh(FS_COMMANDS), FS_REQUIRED), FS_REBOOT],
+    "kernel": [(in_vsh(KERNEL_COMMANDS), KERNEL_REQUIRED)],
+    "bash": [(BASH_COMMANDS, BASH_REQUIRED)],
     "jobs": [(JOBS_COMMANDS, JOBS_REQUIRED)],
-    "toolchain": [(TOOLCHAIN_COMMANDS, TOOLCHAIN_REQUIRED)],
+    "toolchain": [(in_vsh(TOOLCHAIN_COMMANDS), TOOLCHAIN_REQUIRED)],
 }
 
 FORBIDDEN_MARKERS = ["PANIC:", "FAIL"]
@@ -253,7 +318,6 @@ def run_boot(kernel_elf: str, disk_img: str, commands: list) -> str:
     )
     output = ""
     steps = [c if isinstance(c, tuple) else ("", c + "\n") for c in commands]
-    steps[0] = ("vOS> ", steps[0][1])
     seen = 0  # Output before this offset has been matched already
     deadline = time.monotonic() + BOOT_TIMEOUT
     last_output = time.monotonic()
@@ -265,7 +329,7 @@ def run_boot(kernel_elf: str, disk_img: str, commands: list) -> str:
                 continue
             data = os.read(fd, 65536)
             if not data:
-                break
+                break  # Powered off
             last_output = time.monotonic()
             output += data.decode("utf-8", errors="replace")
             while steps and (at := output.find(steps[0][0], seen)) >= 0:
@@ -276,8 +340,9 @@ def run_boot(kernel_elf: str, disk_img: str, commands: list) -> str:
             if "\n" in output.partition("[TEST] kernel: PASS")[2] or "\n" in output.partition("PANIC:")[2]:
                 break
         else:
-            output += f"\n<waiting for {steps[0][0]!r}>" if steps else ""
             output += "\n<timed out>\n"
+        if steps:
+            output += f"\n<ended while waiting for {steps[0][0]!r}>\nFAIL"
     finally:
         proc.kill()
         proc.wait()
@@ -299,6 +364,8 @@ def run_group(name: str, kernel_elf: str, disk_img: str) -> tuple[bool, str]:
             output = run_boot(kernel_elf, disk, commands)
             bad = [m for m in FORBIDDEN_MARKERS if m in output]
             missing = [m for m in BOOT_REQUIRED + required if m not in output]
+            if name == "jobs":  # Ends by powering off instead of leaving the shell
+                missing = [m for m in missing if m != "[TEST] kernel: PASS"]
             if bad or missing:
                 return False, (f"{output}\n{name} (boot {boot}) FAILED: "
                                f"forbidden={bad} missing={missing}")

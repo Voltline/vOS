@@ -8,6 +8,9 @@
 
 struct spinlock proc_lock = SPINLOCK_INIT("proc");
 static uint64_t poll_generation = 0;
+static uint64_t load_average[3];
+static uint64_t next_load_tick;
+static uint64_t context_switches;
 
 __attribute__((naked))
 static void switch_context(struct cpu_context *prev, struct cpu_context *next)
@@ -99,6 +102,28 @@ static struct process *pick_next_locked(struct process *cur)
     return NULL;
 }
 
+static void proc_account_as(struct process *p, enum cpu_time kind)
+{
+    struct cpu *c = smp_cpu();
+    uint64_t now = read_time();
+    uint64_t spent = now - c->time_mark;
+    c->time_mark = now;
+    if (kind == TIME_IDLE) {
+        c->time_idle += spent;
+    } else if (kind == TIME_USER) {
+        c->time_user += spent;
+        __atomic_fetch_add(&p->group->utime, spent, __ATOMIC_RELAXED);
+    } else {
+        c->time_sys += spent;
+        __atomic_fetch_add(&p->group->stime, spent, __ATOMIC_RELAXED);
+    }
+}
+
+void proc_account(enum cpu_time kind)
+{
+    proc_account_as(proc_current(), kind);
+}
+
 // Switch away from the current process, whose state the caller has already updated.
 // proc_lock must be the only spinlock held.
 void sched_switch_locked(void)
@@ -124,6 +149,8 @@ void sched_switch_locked(void)
     if (next == prev) {
         return;
     }
+    context_switches++;
+    proc_account_as(prev, prev == c->idle ? TIME_IDLE : TIME_SYS);
 
     if (prev != c->idle) {
         fp_save(prev->fp);
@@ -255,18 +282,49 @@ int proc_poll_sleep(uint64_t generation, uint64_t deadline)
     return ret;
 }
 
-void proc_tick(bool from_user)
+static int count_running_locked(int *total)
+{
+    int running = 0;
+    *total = 0;
+    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
+        enum proc_state st = procs[i].state;
+        *total += st != PROC_UNUSED && st != PROC_EXITED && st != PROC_ZOMBIE_THREAD;
+        running += st == PROC_RUNNING || st == PROC_RUNNABLE;
+    }
+    return running;
+}
+
+void sched_get_info(struct sched_info *info)
+{
+    spin_lock(&proc_lock);
+    memcpy(info->load, load_average, sizeof(load_average));
+    info->context_switches = context_switches;
+    info->last_pid = proc_last_pid;
+    info->forks = (uint64_t)proc_last_pid;
+    info->running = count_running_locked(&info->total);
+    spin_unlock(&proc_lock);
+}
+
+// Exponentially decaying averages of the number of runnable threads, sampled every 5 s.
+static void update_load_locked(uint64_t now)
+{
+    static const uint64_t decay[3] = {60281, 64453, 65173}; // exp(-5 s / period) * LOAD_SCALE
+    if (now < next_load_tick) {
+        return;
+    }
+    next_load_tick = now + 500;
+    int total;
+    uint64_t running = (uint64_t)count_running_locked(&total) * LOAD_SCALE;
+    for (int i = 0; i < 3; i++) {
+        load_average[i] = (load_average[i] * decay[i] + running * (LOAD_SCALE - decay[i])) / LOAD_SCALE;
+    }
+}
+
+void proc_tick(void)
 {
     uint64_t now = timer_ticks();
     spin_lock(&proc_lock);
-    struct process *cur = proc_current();
-    if (cur->group) {
-        if (from_user) {
-            cur->group->utime++;
-        } else {
-            cur->group->stime++;
-        }
-    }
+    update_load_locked(now);
     for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
         struct process *p = &procs[i];
         if (p->state == PROC_UNUSED) {
