@@ -146,6 +146,18 @@ int proc_fd_alloc_flags(struct process *p, struct file *f, uint8_t fd_flags)
     return -EMFILE;
 }
 
+bool proc_fd_available(struct process *p)
+{
+    struct proc_group *g = p->group;
+    bool found = false;
+    spin_lock(&g->lock);
+    for (int fd = 0; fd < PROC_MAX_FDS && !found; fd++) {
+        found = g->fds[fd] == NULL;
+    }
+    spin_unlock(&g->lock);
+    return found;
+}
+
 int proc_fd_alloc(struct process *p, struct file *f)
 {
     return proc_fd_alloc_flags(p, f, 0);

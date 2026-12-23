@@ -880,10 +880,76 @@ static int t_leaks(void)
     return 0;
 }
 
+// Sockets that only refer to each other through queued descriptors are freed by the collector.
+static int make_cycles(int kind)
+{
+    static char data[2000];
+    int sv[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    CHECK(send(sv[0], data, sizeof(data), 0) == (ssize_t)sizeof(data));
+    if (kind == 0) { // Each end of a pair in the queue of the other
+        CHECK(send_fds(sv[0], "a", &sv[0], 1, 0) == 1 && send_fds(sv[1], "b", &sv[1], 1, 0) == 1);
+    } else if (kind == 1) { // A socket in its own queue
+        CHECK(send_fds(sv[0], "a", &sv[1], 1, 0) == 1);
+    } else { // A listener in the queue of a connection it has not accepted
+        int l = listener(SOCK_STREAM, "@cycle", 4), c = client(SOCK_STREAM, "@cycle");
+        CHECK(l >= 0 && c >= 0 && send_fds(c, "l", &l, 1, 0) == 1);
+        close(l);
+        close(c);
+    }
+    close(sv[0]);
+    close(sv[1]);
+    return 0;
+}
+
+static int t_cycles(void)
+{
+    for (int i = 0; i < 300; i++) CHECK(make_cycles(i % 3) == 0); // Let the heap reach its size
+    unsigned long before = free_ram();
+    for (int i = 0; i < 1500; i++) CHECK(make_cycles(i % 3) == 0);
+    unsigned long after = free_ram();
+    if (before > after && before - after > 512 * 1024) {
+        printf("  leaked %lu bytes\n", before - after);
+        return 1;
+    }
+
+    // A socket that can still be received survives collections.
+    int a[2], b[2], got, n, flags;
+    char buf[16];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, a) == 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, b) == 0);
+    CHECK(send_fds(b[0], "a", &a[0], 1, 0) == 1);
+    close(a[0]);
+    close(b[0]);
+    CHECK(make_cycles(0) == 0 && make_cycles(1) == 0);
+    CHECK(recv_fds(b[1], buf, sizeof(buf), &got, 1, &n, 0, &flags) == 1 && n == 1);
+    CHECK(write(got, "hi", 2) == 2 && read(a[1], buf, sizeof(buf)) == 2 && !memcmp(buf, "hi", 2));
+    close(got);
+    close(a[1]);
+    close(b[1]);
+    return 0;
+}
+
+// accept() with a full descriptor table fails with EMFILE and keeps the connection queued.
+static int t_emfile(void)
+{
+    int l = listener(SOCK_STREAM, "@emfile", 4), c = client(SOCK_STREAM, "@emfile");
+    CHECK(l >= 0 && c >= 0 && puts_to(c, "queued"));
+    int last = -1, fd;
+    while ((fd = dup(l)) >= 0) last = fd;
+    CHECK(errno == EMFILE && last >= 0);
+    FAILS(accept(l, NULL, NULL), EMFILE);
+    close(last);
+    int a = accept(l, NULL, NULL);
+    char buf[16] = {0};
+    CHECK(a >= 0 && read(a, buf, sizeof(buf)) == 6 && !memcmp(buf, "queued", 6));
+    return 0;
+}
+
 static const struct { const char *name; int (*fn)(void); } tests[] = {
     {"pair", t_pair}, {"names", t_names}, {"access", t_access}, {"stream", t_stream}, {"signals", t_signals},
     {"dgram", t_dgram}, {"flags", t_flags}, {"options", t_options}, {"rights", t_rights}, {"creds", t_creds},
     {"inet", t_inet}, {"mmsg", t_mmsg}, {"server", t_server}, {"threads", t_threads}, {"leaks", t_leaks},
+    {"cycles", t_cycles}, {"emfile", t_emfile},
 };
 
 int main(int argc, char **argv)

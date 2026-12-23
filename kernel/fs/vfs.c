@@ -1083,10 +1083,17 @@ struct file *vfs_dup(struct file *f)
 
 void vfs_close(struct file *f)
 {
-    if (!f || __atomic_sub_fetch(&f->refcount, 1, __ATOMIC_ACQ_REL) > 0) {
+    if (!f) {
         return;
     }
     struct vnode *vn = f->vnode;
+    void (*unref)(void) = vn->ops ? vn->ops->unref : NULL; // `f` may be gone after the decrement
+    if (__atomic_sub_fetch(&f->refcount, 1, __ATOMIC_ACQ_REL) > 0) {
+        if (unref) {
+            unref();
+        }
+        return;
+    }
     if (vn->locks) {
         lock_release_file(vn, f);
     }

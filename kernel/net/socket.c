@@ -730,6 +730,11 @@ long sys_accept(int fd, vaddr_t addr_va, vaddr_t addrlen_va, int flags)
         return -EINVAL;
     }
     int err = get_socket(fd, &f, &s);
+    if (err == 0 && !proc_fd_available(proc_current())) {
+        // Leave the connection queued, as Linux does. Another thread may still take the last
+        // descriptor before install(), which then closes the connection.
+        err = -EMFILE;
+    }
     if (err == 0) {
         err = s->ops->accept(s, file_flags(f), deadline_in(s->rcvtimeo), &vn);
     }

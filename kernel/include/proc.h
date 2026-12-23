@@ -356,6 +356,7 @@ void siginfo_to_user(uint32_t out[32], int sig, const struct ksiginfo *info);
 void siginfo_from_user(struct ksiginfo *info, const uint32_t in[32]);
 
 int proc_fd_alloc(struct process *p, struct file *f);
+bool proc_fd_available(struct process *p); // A descriptor is free at the moment
 int proc_fd_alloc_flags(struct process *p, struct file *f, uint8_t fd_flags);
 // Look up a descriptor for the duration of the current syscall.
 struct file *proc_fd_get(struct process *p, int fd);

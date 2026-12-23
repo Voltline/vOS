@@ -46,18 +46,30 @@ struct unix_sock {
     struct unix_sock *next_pending;
     int npending;
     int backlog;
+
+    struct vnode *vn; // While a file refers to the socket
+    struct unix_sock *next_all, **prev_all;
+    // Scratch space of the garbage collector
+    struct unix_sock *gc_owner; // Listener of a connection not accepted yet, else the socket
+    long gc_queued;             // References from queued messages to files of this socket
+    long gc_file_refs;          // All references to those files
+    int gc_files;               // Distinct files among them
+    bool gc_candidate, gc_reachable;
+    size_t gc_first, gc_count;   // Range of the references from its queues in the sorted array
+    struct unix_sock *gc_next;   // Work list
 };
 
 static struct spinlock unix_lock = SPINLOCK_INIT("unix");
 static struct unix_sock *bound = NULL;
 
+static struct unix_sock *all_socks = NULL;
+
 // Messages with descriptors that nobody will receive. Closing a descriptor can release another
 // socket with such messages, so they are closed in a loop instead of recursively.
-//
-// Sockets that are only referenced by messages in each other's queues are never released: there
-// is no garbage collector for such cycles.
 static struct unix_msg *garbage = NULL;
 static bool collecting = false;
+static bool gc_running = false;
+static long queued_files = 0; // Descriptors in queues, to skip collections when there are none
 
 static struct unix_sock *to_unix(struct socket *s)
 {
@@ -78,6 +90,10 @@ static struct ucred current_cred(bool effective)
 static void put_sock_locked(struct unix_sock *s)
 {
     if (--s->refs == 0) {
+        *s->prev_all = s->next_all;
+        if (s->next_all) {
+            s->next_all->prev_all = s->prev_all;
+        }
         kfree(s);
     }
 }
@@ -110,6 +126,7 @@ static void push_locked(struct unix_sock *s, struct unix_msg *msg)
     }
     s->tail = msg;
     s->queued += msg_cost(msg);
+    queued_files += msg->nfiles;
     proc_wakeup_io(s);
 }
 
@@ -135,6 +152,7 @@ static void discard(struct unix_msg *msg)
             kfree(msg);
         } else {
             spin_lock(&unix_lock);
+            queued_files -= msg->nfiles;
             msg->next = garbage;
             garbage = msg;
             spin_unlock(&unix_lock);
@@ -325,7 +343,24 @@ static struct unix_sock *new_sock(int type)
     struct unix_sock *s = (struct unix_sock *)kzalloc(sizeof(*s));
     socket_init(&s->base, &unix_ops, AF_UNIX, type, 0);
     s->refs = 1;
+    spin_lock(&unix_lock);
+    s->next_all = all_socks;
+    s->prev_all = &all_socks;
+    if (all_socks) {
+        all_socks->prev_all = &s->next_all;
+    }
+    all_socks = s;
+    spin_unlock(&unix_lock);
     return s;
+}
+
+static struct vnode *new_vnode(struct unix_sock *s)
+{
+    struct vnode *vn = socket_vnode(&s->base, &unix_vnode_ops);
+    spin_lock(&unix_lock);
+    s->vn = vn;
+    spin_unlock(&unix_lock);
+    return vn;
 }
 
 static int check_type(int type, int protocol)
@@ -340,7 +375,7 @@ int unix_socket_create(int type, int protocol, struct vnode **out)
 {
     int err = check_type(type, protocol);
     if (err == 0) {
-        *out = socket_vnode(&new_sock(type)->base, &unix_vnode_ops);
+        *out = new_vnode(new_sock(type));
     }
     return err;
 }
@@ -358,8 +393,8 @@ int unix_socket_pair(int type, int protocol, struct vnode *out[2])
     a->refs++;
     b->refs++;
     a->base.peer_cred = b->base.peer_cred = current_cred(true);
-    out[0] = socket_vnode(&a->base, &unix_vnode_ops);
-    out[1] = socket_vnode(&b->base, &unix_vnode_ops);
+    out[0] = new_vnode(a);
+    out[1] = new_vnode(b);
     return 0;
 }
 
@@ -404,11 +439,166 @@ static void unix_release(struct vnode *vn)
     struct vnode *node = s->node;
     struct unix_msg *unread = NULL;
     spin_lock(&unix_lock);
+    s->vn = NULL;
     close_locked(s, false, &unread);
     spin_unlock(&unix_lock);
     discard(unread);
     vnode_put(node);
     kfree(vn);
+}
+
+// ===== Garbage collection =====
+//
+// Sockets can refer to each other through descriptors in their queues. Once programs have closed
+// all other descriptors of such sockets, nothing can receive those messages, and the sockets keep
+// each other alive. After each close of a descriptor whose file stays referenced, the collector
+// looks for sockets that are only referenced from queues: a candidate is a socket whose files are
+// referenced from queues only. Candidates referenced from the queue of a socket that is not a
+// candidate, or of a candidate found reachable this way, are reachable. The queues of the others
+// are emptied, which releases them. Every step runs under `unix_lock`, so no message can be
+// received meanwhile, and a file that only queues refer to cannot gain references.
+
+struct gc_ref {
+    struct file *file;
+    struct unix_sock *holder; // Whose queue refers to the file
+};
+
+static struct unix_sock *sock_of(const struct file *f)
+{
+    return f->vnode->ops == &unix_vnode_ops ? (struct unix_sock *)f->vnode->priv : NULL;
+}
+
+// Collect the descriptors in all queues into `refs`, or count them if there is not enough room.
+static size_t collect_refs_locked(struct gc_ref *refs, size_t room)
+{
+    size_t n = 0;
+    for (struct unix_sock *s = all_socks; s; s = s->next_all) {
+        s->gc_owner = s;
+    }
+    for (struct unix_sock *s = all_socks; s; s = s->next_all) {
+        for (struct unix_sock *child = s->pending; child; child = child->next_pending) {
+            child->gc_owner = s; // Belongs to the listener until accepted
+        }
+    }
+    for (struct unix_sock *s = all_socks; s; s = s->next_all) {
+        for (const struct unix_msg *msg = s->head; msg; msg = msg->next) {
+            for (int i = 0; i < msg->nfiles; i++, n++) {
+                if (n < room) {
+                    refs[n] = (struct gc_ref){msg->files[i], s->gc_owner};
+                }
+            }
+        }
+    }
+    return n;
+}
+
+static uintptr_t ref_key(const struct gc_ref *r, bool by_holder)
+{
+    return by_holder ? (uintptr_t)r->holder : (uintptr_t)r->file;
+}
+
+static void sort_refs(struct gc_ref *refs, size_t n, bool by_holder)
+{
+    for (size_t gap = n / 2; gap > 0; gap /= 2) {
+        for (size_t i = gap; i < n; i++) {
+            struct gc_ref r = refs[i];
+            size_t j = i;
+            for (; j >= gap && ref_key(&refs[j - gap], by_holder) > ref_key(&r, by_holder); j -= gap) {
+                refs[j] = refs[j - gap];
+            }
+            refs[j] = r;
+        }
+    }
+}
+
+// Mark the sockets that can be reached, and move the queues of the others to `unread`.
+static void collect_locked(struct gc_ref *refs, size_t n, struct unix_msg **unread)
+{
+    for (struct unix_sock *s = all_socks; s; s = s->next_all) {
+        s->gc_queued = s->gc_file_refs = s->gc_files = 0;
+    }
+    sort_refs(refs, n, false);
+    for (size_t i = 0, j; i < n; i = j) {
+        for (j = i; j < n && refs[j].file == refs[i].file; j++) {
+        }
+        struct unix_sock *t = sock_of(refs[i].file);
+        if (t) {
+            t->gc_queued += (long)(j - i);
+            t->gc_file_refs += __atomic_load_n(&refs[i].file->refcount, __ATOMIC_ACQUIRE);
+            t->gc_files++;
+        }
+    }
+    for (struct unix_sock *s = all_socks; s; s = s->next_all) {
+        // Every file of a socket holds one vnode reference, so this tells that queues refer to
+        // all of its files.
+        s->gc_candidate = s->vn && s->gc_queued > 0 && s->gc_file_refs == s->gc_queued &&
+                          s->gc_files == __atomic_load_n(&s->vn->refcount, __ATOMIC_ACQUIRE);
+        s->gc_reachable = !s->gc_candidate;
+        s->gc_first = s->gc_count = 0;
+    }
+    sort_refs(refs, n, true);
+    for (size_t i = 0; i < n; i++) {
+        struct unix_sock *h = refs[i].holder;
+        if (h->gc_count++ == 0) {
+            h->gc_first = i;
+        }
+    }
+    struct unix_sock *work = NULL;
+    for (struct unix_sock *s = all_socks; s; s = s->next_all) {
+        if (s->gc_reachable && s->gc_count > 0) {
+            s->gc_next = work;
+            work = s;
+        }
+    }
+    while (work) {
+        struct unix_sock *h = work;
+        work = h->gc_next;
+        for (size_t i = h->gc_first; i < h->gc_first + h->gc_count; i++) {
+            struct unix_sock *t = sock_of(refs[i].file);
+            if (t && !t->gc_reachable) {
+                t->gc_reachable = true;
+                t->gc_next = work;
+                work = t;
+            }
+        }
+    }
+    for (struct unix_sock *s = all_socks; s; s = s->next_all) {
+        struct unix_sock *owner = s->gc_owner;
+        if (!owner->gc_reachable && s->head) {
+            s->tail->next = *unread;
+            *unread = s->head;
+            s->head = s->tail = NULL;
+            s->queued = 0;
+        }
+    }
+}
+
+static void unix_gc(void)
+{
+    struct gc_ref *refs = NULL;
+    size_t room = 0;
+    struct unix_msg *unread = NULL;
+    spin_lock(&unix_lock);
+    if (gc_running || collecting || queued_files == 0) { // Closing collected descriptors comes back here
+        spin_unlock(&unix_lock);
+        return;
+    }
+    gc_running = true;
+    size_t n;
+    while ((n = collect_refs_locked(refs, room)) > room) {
+        spin_unlock(&unix_lock);
+        kfree(refs);
+        room = n + n / 2;
+        refs = (struct gc_ref *)kmalloc(room * sizeof(*refs));
+        spin_lock(&unix_lock);
+    }
+    if (n > 0) {
+        collect_locked(refs, n, &unread);
+    }
+    gc_running = false;
+    spin_unlock(&unix_lock);
+    kfree(refs);
+    discard(unread);
 }
 
 // ===== Connections =====
@@ -454,7 +644,7 @@ static int unix_accept(struct socket *so, int flags, uint64_t deadline, struct v
     }
     spin_unlock(&unix_lock);
     if (err == 0) {
-        *out = socket_vnode(&child->base, &unix_vnode_ops);
+        *out = new_vnode(child);
     }
     return err;
 }
@@ -500,8 +690,10 @@ static int connect_stream(struct unix_sock *s, const struct vnode *node, const s
             break;
         }
     }
+    if (child) {
+        put_sock_locked(child);
+    }
     spin_unlock(&unix_lock);
-    kfree(child);
     return err;
 }
 
@@ -644,6 +836,7 @@ static void take_files(struct socket_msg *m, struct unix_msg *msg, bool peek)
             m->files[i] = vfs_dup(msg->files[i]);
         }
     } else {
+        queued_files -= msg->nfiles; // The caller holds unix_lock
         msg->files = NULL;
         msg->nfiles = 0;
     }
@@ -772,6 +965,7 @@ static const struct vnode_ops unix_vnode_ops = {
     .poll = unix_poll,
     .ioctl = unix_ioctl,
     .release = unix_release,
+    .unref = unix_gc,
 };
 
 static const struct socket_ops unix_ops = {
