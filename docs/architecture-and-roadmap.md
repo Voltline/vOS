@@ -354,13 +354,40 @@ An audit after Phase 17 compared vOS with a general-purpose kernel. The items be
 
 **Deliberately later:** capabilities, namespaces, cgroups, and seccomp (containers); loadable modules; `io_uring`, `bpf`, and `perf_event_open`; drivers for real hardware (PCI, NVMe, USB) and booting outside QEMU; suspend.
 
+### Phase 19: AArch64 Port (Planned)
+
+vOS runs only on RISC-V 64. On an Apple Silicon host that means TCG emulation; an AArch64 build would run under QEMU with HVF (or any KVM host) at close to native speed, which also fixes most of the slow native compiling, and it opens the way to real ARM boards. RISC-V stays a first-class target: both architectures are built and smoke-tested.
+
+**Step 1: an architecture layer, on RISC-V alone.** About 90 uses of RISC-V instructions and registers sit outside `kernel/arch/riscv/`, in `smp.c`, `syscall.c`, `vmm.c`, `sched.c`, `signal.c`, `kernel.c`, `vma.c`, and headers. Move them behind `kernel/include/arch.h`:
+- trap frames, user register access, and the system call ABI (number and arguments);
+- page-table entry formats, TLB and cache maintenance, and switching the address space;
+- interrupt enable/disable, the per-hart pointer, IPIs, the timer, and idle;
+- context switching, the user entry path, signal frames (`ucontext_t`/`mcontext_t`), and `ptrace` register sets;
+- booting secondary harts and powering off.
+The Makefile gains `ARCH ?= riscv64`, with per-architecture flags, linker script, QEMU command, and sysroot. This step changes no behaviour, and every smoke group must still pass.
+
+**Step 2: the AArch64 kernel.**
+- Boot at EL1 from QEMU `virt` (`-kernel` with the Linux arm64 image header), read memory and devices from the device tree.
+- Exception vectors (`VBAR_EL1`), synchronous exceptions and `svc` (`x8` holds the number, `x0`–`x5` the arguments, as in Linux's generic table), IRQs, and faults from `ESR_EL1`/`FAR_EL1`.
+- 4 KiB pages with a 4-level, 48-bit layout (`TTBR0_EL1` for users, `TTBR1_EL1` for the kernel), ASIDs, access and dirty handling, and break-before-make when changing live entries.
+- GICv3 interrupts, the generic timer (`CNTV_*`), PSCI for starting cores and power off, and the PL011 UART.
+- FP/SIMD state saved lazily, as on RISC-V.
+- VirtIO-MMIO for block and network devices needs only the device-tree addresses.
+
+**Step 3: userland.** musl, libc++, compiler-rt, BusyBox, bash, ncurses, fish, Vim, make, tmux, htop, clang, and lld all support `aarch64-unknown-linux-musl`. The build scripts take the triple from `ARCH` instead of hard-coding `riscv64`, and `vos-cc`/`vos-cxx` and the CMake toolchain file get an AArch64 twin. vLang already emits LLVM IR: `vlangc` passes its `-mtriple`/`-march` from `--target` instead of fixing them to RISC-V, and `libvlangrt` is built for both.
+
+**Step 4: tests and speed.** The smoke suite runs on both architectures (`make ARCH=aarch64 test`), with architecture-specific checks only in the `kernel` and `mm` groups. `make run` on an Apple Silicon host uses `-accel hvf -cpu host`. The clang++ measurements in Section 7 are repeated, and the result recorded.
+
+**Later:** a Raspberry Pi 4/5 or other real board (needs its own interrupt controller, UART, SD/eMMC or NVMe, and Ethernet drivers), and `x86_64`, which the architecture layer makes possible but nothing asks for.
+
+
 ---
 
-## 7. Next Horizons (Post-Phase 18)
+## 7. Next Horizons (Post-Phase 19)
 
 The target is the mandatory part of **POSIX.1-2024** plus threads, `mmap`, and job control, measured with musl `libc-test` and the Open POSIX Test Suite. The user-facing goals, a complete Bash environment and **fish**, are reached.
 
-1. **Phase 18** above.
+1. **Phases 18 and 19** above.
 2. **Faster native compiling.** Measured on 2026-12-23 under QEMU on an Apple Silicon host, for a program that includes `<iostream>`, `<vector>`, and `<string>` (80,431 lines after preprocessing): `clang++ --version` 1.5 s (1.2 s of it in the kernel), preprocessing 8.3 s, a full compile 20.6 s at `-O0` and 20.8 s at `-O2`, and linking 1.0 s. Parsing the headers costs nearly all of it. A precompiled header of the three headers takes 31 s and 16 MiB to build once, and brings the compile down to about 5 s. Most of the rest is TCG emulation, which only real RISC-V hardware removes. What vOS can do:
    - Rebuild clang at `-O2` with ThinLTO instead of `MinSizeRel`, and link a faster allocator (mimalloc) instead of musl's, accepting a larger binary.
    - Ship precompiled headers or a libc++ module for the standard library, and document `-include-pch`.
