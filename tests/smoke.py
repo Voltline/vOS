@@ -47,6 +47,7 @@ BOOT1_COMMANDS = (
     "find /home -name empty\n"
     "hexdump /home/renamed.txt\n"
     "calc 6 x 7\n"
+    "cpp_test\n"
     "vlang_tool hello-vlang\n"
     "l25_hello\n"
     "exit\n"
@@ -95,6 +96,8 @@ BOOT1_REQUIRED = [
     "/home/keep/empty.txt",
     "70 65 72 73 69 73 74 2d",
     "42",
+    "[CPP] hello from C++20 libc++ on vOS RV64!",
+    "[TEST] cpp: PASS",
     "[VLANG] hello from vLang (.vl) on vOS RV64!",
     "env=vos-env-ok even_sum=30 cls=pos",
     "[VLANG] arg1=hello-vlang",

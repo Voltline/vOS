@@ -166,11 +166,11 @@ The following foundational design choices have been formally ratified to guide P
 - Implemented QEMU `virt` NS16550A UART0 RX console input and full POSIX VFS/vFS v1 operations (`getdents64`, `getcwd`, `chdir`, `mkdirat`, `unlinkat`, `renameat`/`renameat2`, `newfstatat`, `truncate`/`ftruncate`, `pipe2`, `dup`/`dup3`, `SYS_vos_spawn_ex` with `envp` and inherited stdio).
 - Implemented an interactive `musl`-linked shell (`user/apps/sh.c`, `/bin/sh`) supporting `help`, `pwd`, `cd`, `ls`, `mkdir`, `rm`, `rmdir`, `mv`, `stat`, `cat`, `echo`, `export`, `env`, `uname`, `pid`, `clear`, `exit`, `PATH`-based executable lookup, `<`/`>`/`>>` redirection, multi-stage pipelines (`|`), and external utilities (`/bin/wc`, `/bin/grep`, `/bin/vlang_tool`, `/bin/l25_hello`), verified end-to-end with two-boot persistence in `make test`.
 
-### Phase 6 (Long-Term): Native Toolchain and Self-Hosting
-- Cross-compile `libunwind`, `libc++abi`, and `libc++` against `musl` and install into the `vOS` sysroot.
-- Verify multi-process pipelines, signals, and large file I/O under sustained memory pressure.
-- Cross-compile a minimal single-threaded LLVM (`LLVM_ENABLE_THREADS=OFF`, RISC-V backend only) and `lld` for `vOS`.
-- Port the L25 compiler itself to execute natively inside `vOS`, achieving end-to-end self-hosting.
+### Phase 6 (In Progress): Native Toolchain and Self-Hosting
+- **Completed:** Cross-compiled LLVM 19.1.7 `libunwind.a`, `libc++abi.a`, and `libc++.a` (`toolchain/build_libcxx.sh`, `toolchain/vos-cxx`) against RV64 static `musl` into `sysroot/usr/{include/c++/v1,lib}` and verified standard C++20 userland execution (`/bin/cpp_test`: `<iostream>`, `<fstream>`, STL containers/algorithms, RTTI `dynamic_cast`, and `libunwind` exception stack unwinding + RAII) in `make test`.
+- **Next:** Scale `vFS` storage limits (e.g., `vFS v2` with double-indirect blocks / larger disk images) and verify sustained memory pressure and multi-process pipeline workloads.
+- **Next:** Cross-compile a minimal single-threaded LLVM (`LLVM_ENABLE_THREADS=OFF`, RISC-V backend only) and `lld` for `vOS`.
+- **Next:** Port `vlangc` to execute natively inside `vOS`, achieving end-to-end self-hosting.
 
 ---
 
@@ -209,6 +209,6 @@ vOS/
 
 ## 7. Immediate Next Steps
 
-1. **Expand vLang First-Party Userland (ADR-06):** Author coreutils and interactive utilities in `.vl` (using `import os;` and `extern func`) and gradually migrate userland components to vLang.
-2. **Prepare Phase 6 (Long-Term Self-Hosting):** Cross-compile `libunwind`, `libc++abi`, and `libc++` into `sysroot/` to validate standard C++ userland programs on `vOS` ahead of native LLVM / `vlangc` hosting.
-3. **Scale Storage & Memory for Self-Hosting:** Expand `vFS` file/disk capacity limits (or evolve to `vFS v2` with double-indirect blocks / larger inode tables) and add stress tests for sustained memory pressure and multi-process pipelines.
+1. **Scale Storage & Memory for Native LLVM / `vlangc` Self-Hosting:** Expand `vFS` file/disk capacity limits (`vFS v2` with double-indirect blocks and larger inode tables) and add stress tests for sustained memory pressure and large ELF/object file I/O.
+2. **Cross-Compile Single-Threaded LLVM + `lld` & `vlangc`:** Leverage `toolchain/vos-cxx` and the C++20 `sysroot/` to build a minimal RISC-V-only LLVM + `lld` and native `vlangc` binary for `vOS`.
+3. **Expand vLang First-Party Userland (ADR-06):** Continue growing `.vl` system utilities and consider migrating `/bin/sh` to vLang.

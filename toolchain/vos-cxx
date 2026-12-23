@@ -1,0 +1,67 @@
+#!/bin/bash
+# FILE: toolchain/vos-cxx
+# LLVM/Clang++ + LLD cross-compilation wrapper targeting vOS RV64
+# (static libc++ + libc++abi + libunwind + musl + compiler-rt builtins)
+
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+SYSROOT="${VOS_SYSROOT:-${ROOT_DIR}/sysroot}"
+
+if [ -x /opt/homebrew/opt/llvm/bin/clang++ ]; then
+    LLVM_BIN="/opt/homebrew/opt/llvm/bin"
+else
+    LLVM_BIN="$(dirname "$(command -v clang++)")"
+fi
+
+if [ -x /opt/homebrew/opt/lld/bin/ld.lld ]; then
+    LLD_BIN="/opt/homebrew/opt/lld/bin/ld.lld"
+elif [ -x "${LLVM_BIN}/ld.lld" ]; then
+    LLD_BIN="${LLVM_BIN}/ld.lld"
+else
+    LLD_BIN="$(command -v ld.lld)"
+fi
+
+CLANGXX="${LLVM_BIN}/clang++"
+
+TARGET_FLAGS=(
+    --target=riscv64-unknown-linux-musl
+    -march=rv64gc
+    -mabi=lp64d
+    -mcmodel=medany
+    -fno-stack-protector
+    -Qunused-arguments
+    -nostdinc
+    -nostdinc++
+    -isystem "${SYSROOT}/usr/include/c++/v1"
+    -isystem "${SYSROOT}/usr/include"
+)
+
+COMPILE_ONLY=0
+for arg in "$@"; do
+    case "$arg" in
+        -c|-S|-E)
+            COMPILE_ONLY=1
+            ;;
+    esac
+done
+
+if [ "${COMPILE_ONLY}" -eq 1 ]; then
+    exec "${CLANGXX}" "${TARGET_FLAGS[@]}" "$@"
+fi
+
+exec "${CLANGXX}" "${TARGET_FLAGS[@]}" \
+    --ld-path="${LLD_BIN}" \
+    -nostdlib \
+    -static \
+    -Wl,--gc-sections \
+    -Wl,--eh-frame-hdr \
+    "${SYSROOT}/usr/lib/crt1.o" \
+    "${SYSROOT}/usr/lib/crti.o" \
+    "$@" \
+    "${SYSROOT}/usr/lib/libc++.a" \
+    "${SYSROOT}/usr/lib/libc++abi.a" \
+    "${SYSROOT}/usr/lib/libunwind.a" \
+    "${SYSROOT}/usr/lib/libc.a" \
+    "${SYSROOT}/usr/lib/libclang_rt.builtins.a" \
+    "${SYSROOT}/usr/lib/crtn.o"

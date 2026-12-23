@@ -13,7 +13,8 @@ LINKER_LD  := $(KERNEL_DIR)/arch/riscv/kernel.ld
 USER_LD            := $(USER_DIR)/linker/user.ld
 USER_INIT_ELF      := $(BUILD_DIR)/user_init.elf
 USER_HELLO_ELF     := $(BUILD_DIR)/user_hello.elf
-USER_MUSL_TEST_ELF := $(BUILD_DIR)/user_musl_test.elf
+USER_MUSL_TEST_ELF  := $(BUILD_DIR)/user_musl_test.elf
+USER_CPP_TEST_ELF   := $(BUILD_DIR)/user_cpp_test.elf
 USER_L25_HELLO_ELF  := $(BUILD_DIR)/user_l25_hello.elf
 USER_VLANG_TOOL_ELF := $(BUILD_DIR)/user_vlang_tool.elf
 USER_TOUCH_ELF      := $(BUILD_DIR)/user_touch.elf
@@ -33,9 +34,11 @@ USER_GREP_ELF      := $(BUILD_DIR)/user_grep.elf
 
 MUSL_LIBC    := $(SYSROOT)/usr/lib/libc.a
 BUILTINS_LIB := $(SYSROOT)/usr/lib/libclang_rt.builtins.a
+LIBCXX_LIB   := $(SYSROOT)/usr/lib/libc++.a
 L25RT_LIB    := $(SYSROOT)/usr/lib/libl25rt.a
 
 VOS_CC    := ./toolchain/vos-cc
+VOS_CXX   := ./toolchain/vos-cxx
 L25_VOS   := ./toolchain/l25-vos
 VLANG_VOS := ./toolchain/vlang-vos
 
@@ -76,6 +79,7 @@ USER_ELFS := \
 	$(USER_INIT_ELF) \
 	$(USER_HELLO_ELF) \
 	$(USER_MUSL_TEST_ELF) \
+	$(USER_CPP_TEST_ELF) \
 	$(USER_L25_HELLO_ELF) \
 	$(USER_VLANG_TOOL_ELF) \
 	$(USER_TOUCH_ELF) \
@@ -98,7 +102,7 @@ QEMU_FLAGS := -machine virt -bios default -nographic --no-reboot \
               -device virtio-blk-device,drive=hd0 \
               -kernel $(KERNEL_ELF)
 
-.PHONY: all kernel disk musl l25rt objs run test clean distclean
+.PHONY: all kernel disk musl libcxx l25rt objs run test clean distclean
 
 all: kernel disk
 
@@ -107,6 +111,8 @@ kernel: $(KERNEL_ELF)
 disk: $(DISK_IMG)
 
 musl: $(MUSL_LIBC) $(BUILTINS_LIB)
+
+libcxx: $(LIBCXX_LIB)
 
 l25rt: $(L25RT_LIB)
 
@@ -117,6 +123,9 @@ $(MUSL_LIBC):
 
 $(BUILTINS_LIB): $(MUSL_LIBC)
 	./toolchain/build_builtins.sh
+
+$(LIBCXX_LIB): $(MUSL_LIBC) $(BUILTINS_LIB)
+	./toolchain/build_libcxx.sh
 
 $(L25RT_LIB): $(MUSL_LIBC) $(BUILTINS_LIB)
 	./toolchain/build_l25rt.sh
@@ -140,6 +149,10 @@ $(USER_HELLO_ELF): $(BUILD_DIR)/user/hello.o $(USER_LD)
 $(USER_MUSL_TEST_ELF): $(USER_DIR)/apps/musl_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=c11 -O2 -Wall -Wextra -Werror $< -o $@
+
+$(USER_CPP_TEST_ELF): $(USER_DIR)/apps/cpp_test.cpp $(LIBCXX_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CXX) -std=c++20 -O2 -Wall -Wextra -Werror $< -o $@
 
 $(USER_SH_ELF): $(USER_DIR)/apps/sh.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
@@ -170,6 +183,7 @@ $(DISK_IMG): $(USER_ELFS) toolchain/mkvfs.py
 		--file /bin/init=$(USER_INIT_ELF) \
 		--file /bin/hello=$(USER_HELLO_ELF) \
 		--file /bin/musl_test=$(USER_MUSL_TEST_ELF) \
+		--file /bin/cpp_test=$(USER_CPP_TEST_ELF) \
 		--file /bin/l25_hello=$(USER_L25_HELLO_ELF) \
 		--file /bin/vlang_tool=$(USER_VLANG_TOOL_ELF) \
 		--file /bin/touch=$(USER_TOUCH_ELF) \
