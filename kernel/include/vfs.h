@@ -132,3 +132,4 @@ int vfs_truncate(const char *path, size_t new_size);
 bool vfs_is_dir(const char *path);
 ssize_t vfs_getdents64(struct file *f, void *buf, size_t len);
 int vfs_read_file_all(const char *path, void **out_buf, size_t *out_size);
+void vfs_free_file_buf(void *buf, size_t size);

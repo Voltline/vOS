@@ -124,7 +124,7 @@ void kernel_main(void)
     if (disk_home) {
         vfs_mount_vnode("/home", disk_home);
     }
-    printf("[INIT] VFS ready (/dev, /tmp, /disk, /bin, /home mounted on vFS v1)\n");
+    printf("[INIT] VFS ready (/dev, /tmp, /disk, /bin, /home mounted on vFS v2)\n");
 
     proc_init();
     timer_init();

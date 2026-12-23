@@ -41,9 +41,9 @@ SECTIONS {
     __data_end = .;
 
     __free_ram = .;
-    /* Reserve 64 MiB of contiguous physical RAM for the page frame allocator.
-     * On QEMU virt (default 128 MiB at 0x80000000..0x88000000), this stays
-     * well below the OpenSBI-placed FDT/DTB region near 0x87e00000. */
-    . += 64 * 1024 * 1024;
+    /* Reserve 256 MiB of contiguous physical RAM for the page frame allocator.
+     * On QEMU virt (-m 512M, 0x80000000..0xA0000000), this stays well below
+     * the OpenSBI-placed FDT/DTB region near the top of RAM. */
+    . += 256 * 1024 * 1024;
     __free_ram_end = .;
 }

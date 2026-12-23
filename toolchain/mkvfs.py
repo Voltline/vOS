@@ -7,16 +7,17 @@ import struct
 import sys
 
 MAGIC = 0x31534656  # "VFS1"
-VERSION = 1
+VERSION = 2
 BLOCK_SIZE = 4096
-INODE_COUNT = 256
+INODE_COUNT = 512
 INODE_SIZE = 64
 DIRENT_SIZE = 64
 DIRECT_BLOCKS = 12
+PTRS_PER_BLOCK = BLOCK_SIZE // 4  # 1024
 BITMAP_BLOCK = 1
 INODE_START_BLOCK = 2
-INODE_BLOCKS = (INODE_COUNT * INODE_SIZE) // BLOCK_SIZE  # 4
-DATA_START_BLOCK = INODE_START_BLOCK + INODE_BLOCKS      # 6
+INODE_BLOCKS = (INODE_COUNT * INODE_SIZE) // BLOCK_SIZE  # 8
+DATA_START_BLOCK = INODE_START_BLOCK + INODE_BLOCKS      # 10
 
 TYPE_FREE = 0
 TYPE_FILE = 1
@@ -41,6 +42,7 @@ class VfsImageBuilder:
             "size": 0,
             "direct": [0] * DIRECT_BLOCKS,
             "indirect": 0,
+            "double_indirect": 0,
             "entries": [],
         }
 
@@ -63,6 +65,7 @@ class VfsImageBuilder:
                     "size": 0,
                     "direct": [0] * DIRECT_BLOCKS,
                     "indirect": 0,
+                    "double_indirect": 0,
                     "entries": [] if itype == TYPE_DIR else None,
                 }
                 return ino
@@ -78,6 +81,7 @@ class VfsImageBuilder:
         node["size"] = len(payload)
         num_blocks = (len(payload) + BLOCK_SIZE - 1) // BLOCK_SIZE
         indirect_ptrs = []
+        dind_ptrs = []
 
         for i in range(num_blocks):
             chunk = payload[i * BLOCK_SIZE : (i + 1) * BLOCK_SIZE]
@@ -85,16 +89,29 @@ class VfsImageBuilder:
             self._write_block(blk, chunk)
             if i < DIRECT_BLOCKS:
                 node["direct"][i] = blk
-            else:
+            elif i < DIRECT_BLOCKS + PTRS_PER_BLOCK:
                 indirect_ptrs.append(blk)
+            else:
+                dind_ptrs.append(blk)
 
         if indirect_ptrs:
-            if len(indirect_ptrs) > BLOCK_SIZE // 4:
-                raise RuntimeError("file exceeds vFS single-indirect limit")
             ind_blk = self._alloc_block()
             node["indirect"] = ind_blk
             ind_bytes = struct.pack(f"<{len(indirect_ptrs)}I", *indirect_ptrs)
             self._write_block(ind_blk, ind_bytes)
+
+        if dind_ptrs:
+            if len(dind_ptrs) > PTRS_PER_BLOCK * PTRS_PER_BLOCK:
+                raise RuntimeError("file exceeds vFS v2 double-indirect limit")
+            outer_ptrs = []
+            for start in range(0, len(dind_ptrs), PTRS_PER_BLOCK):
+                group = dind_ptrs[start : start + PTRS_PER_BLOCK]
+                sub_blk = self._alloc_block()
+                self._write_block(sub_blk, struct.pack(f"<{len(group)}I", *group))
+                outer_ptrs.append(sub_blk)
+            dind_blk = self._alloc_block()
+            node["double_indirect"] = dind_blk
+            self._write_block(dind_blk, struct.pack(f"<{len(outer_ptrs)}I", *outer_ptrs))
 
     def ensure_dir(self, path: str) -> int:
         parts = [p for p in path.strip("/").split("/") if p]
@@ -161,7 +178,7 @@ class VfsImageBuilder:
                 node["size"],
                 *node["direct"],
                 node["indirect"],
-                0,
+                node["double_indirect"],
             )
             off = INODE_START_BLOCK * BLOCK_SIZE + ino * INODE_SIZE
             self.data[off : off + INODE_SIZE] = packed
@@ -197,7 +214,7 @@ def main() -> int:
         builder.add_file(dst, src)
 
     builder.finalize(args.output)
-    print(f"Built vFS v1 image: {args.output} ({args.size_mb} MiB, {len(args.file)} files)")
+    print(f"Built vFS v2 image: {args.output} ({args.size_mb} MiB, {len(args.file)} files)")
     return 0
 
 

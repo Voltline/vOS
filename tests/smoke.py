@@ -68,7 +68,7 @@ BOOT1_REQUIRED = [
     "[INIT] Sv39 VMM enabled:",
     "[TEST] mm: PASS",
     "[INIT] VirtIO-blk ready:",
-    "[INIT] VFS ready (/dev, /tmp, /disk, /bin, /home mounted on vFS v1)",
+    "[INIT] VFS ready (/dev, /tmp, /disk, /bin, /home mounted on vFS v2)",
     "[INIT] user init started (Phase 3 verification)",
     "[TEST] phase3: PASS",
     "[MUSL] hello from musl libc!",
@@ -127,6 +127,7 @@ def run_boot(kernel_elf: str, disk_img: str, commands: str, wait_idle: float) ->
     cmd = [
         "qemu-system-riscv64",
         "-machine", "virt",
+        "-m", "512M",
         "-bios", "default",
         "-nographic",
         "--no-reboot",

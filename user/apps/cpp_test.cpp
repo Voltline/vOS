@@ -3,6 +3,8 @@
 // Exercises libc++, libc++abi, libunwind: iostream, STL, fstream, RTTI, and exception unwinding.
 
 #include <algorithm>
+#include <cstdint>
+#include <cstdio>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -10,6 +12,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -94,8 +97,47 @@ int main() {
         return 4;
     }
 
+    // 5. Phase 6 stress: 16 MiB heap allocation + vFS v2 double-indirect (>4.1 MiB) sparse/write check
+    {
+        constexpr size_t kMemBytes = 16 * 1024 * 1024;
+        std::vector<uint8_t> big_mem(kMemBytes, 0xA5);
+        big_mem.front() = 0x11;
+        big_mem.back() = 0x99;
+        if (big_mem[0] != 0x11 || big_mem[kMemBytes / 2] != 0xA5 || big_mem.back() != 0x99) {
+            std::cerr << "[TEST] cpp: FAIL (16MiB alloc)\n";
+            return 5;
+        }
+    }
+
+    {
+        // Offset 4.5 MiB sits well inside the vFS v2 double-indirect block range (> 4.04 MiB)
+        const std::string big_path = "/home/big_v2.bin";
+        constexpr size_t kDindOff = 4600 * 1024;
+        const std::string tag = "vFS-v2-double-indirect-OK";
+        {
+            std::ofstream ofs(big_path, std::ios::binary | std::ios::trunc);
+            ofs.seekp(static_cast<std::streamoff>(kDindOff));
+            ofs.write(tag.data(), static_cast<std::streamsize>(tag.size()));
+            if (!ofs) {
+                std::cerr << "[TEST] cpp: FAIL (vFS v2 big write)\n";
+                return 6;
+            }
+        }
+        std::string read_back(tag.size(), '\0');
+        {
+            std::ifstream ifs(big_path, std::ios::binary);
+            ifs.seekg(static_cast<std::streamoff>(kDindOff));
+            ifs.read(read_back.data(), static_cast<std::streamsize>(read_back.size()));
+        }
+        ::unlink(big_path.c_str());
+        if (read_back != tag) {
+            std::cerr << "[TEST] cpp: FAIL (vFS v2 dind got='" << read_back << "')\n";
+            return 7;
+        }
+    }
+
     std::cout << "[CPP] stl=(" << oss.str() << ") area=" << shape->area()
-              << " eh=" << caught_msg << " fs=" << file_content << "\n";
+              << " eh=" << caught_msg << " fs=" << file_content << " dind=OK\n";
     std::cout << "[TEST] cpp: PASS\n";
     return 0;
 }

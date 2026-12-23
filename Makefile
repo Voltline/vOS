@@ -97,7 +97,7 @@ USER_ELFS := \
 	$(USER_WC_ELF) \
 	$(USER_GREP_ELF)
 
-QEMU_FLAGS := -machine virt -bios default -nographic --no-reboot \
+QEMU_FLAGS := -machine virt -m 512M -bios default -nographic --no-reboot \
               -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
               -device virtio-blk-device,drive=hd0 \
               -kernel $(KERNEL_ELF)
@@ -179,7 +179,7 @@ $(BUILD_DIR)/user_%.elf: $(USER_DIR)/apps/%.vl $(L25RT_LIB)
 	$(VLANG_VOS) $< -o $@
 
 $(DISK_IMG): $(USER_ELFS) toolchain/mkvfs.py
-	python3 toolchain/mkvfs.py -o $@ --size-mb 8 \
+	python3 toolchain/mkvfs.py -o $@ --size-mb 16 \
 		--file /bin/init=$(USER_INIT_ELF) \
 		--file /bin/hello=$(USER_HELLO_ELF) \
 		--file /bin/musl_test=$(USER_MUSL_TEST_ELF) \

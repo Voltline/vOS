@@ -168,7 +168,7 @@ The following foundational design choices have been formally ratified to guide P
 
 ### Phase 6 (In Progress): Native Toolchain and Self-Hosting
 - **Completed:** Cross-compiled LLVM 19.1.7 `libunwind.a`, `libc++abi.a`, and `libc++.a` (`toolchain/build_libcxx.sh`, `toolchain/vos-cxx`) against RV64 static `musl` into `sysroot/usr/{include/c++/v1,lib}` and verified standard C++20 userland execution (`/bin/cpp_test`: `<iostream>`, `<fstream>`, STL containers/algorithms, RTTI `dynamic_cast`, and `libunwind` exception stack unwinding + RAII) in `make test`.
-- **Next:** Scale `vFS` storage limits (e.g., `vFS v2` with double-indirect blocks / larger disk images) and verify sustained memory pressure and multi-process pipeline workloads.
+- **Completed:** Upgraded persistent storage to **`vFS v2`** (`double_indirect` blocks up to 4 GiB per file, 512 inodes, 16 MiB disk image), expanded PMM physical RAM to **256 MiB** (QEMU `-m 512M`), switched ELF loading buffers to page-allocated PMM memory (`vfs_read_file_all`/`vfs_free_file_buf`), and verified 16 MiB heap allocation + >4.5 MiB double-indirect file I/O in `make test`.
 - **Next:** Cross-compile a minimal single-threaded LLVM (`LLVM_ENABLE_THREADS=OFF`, RISC-V backend only) and `lld` for `vOS`.
 - **Next:** Port `vlangc` to execute natively inside `vOS`, achieving end-to-end self-hosting.
 

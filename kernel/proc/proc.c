@@ -337,7 +337,7 @@ int proc_spawn_path_env(const char *path, int argc, const char *const *argv,
     int parent_pid = current_proc ? current_proc->pid : 0;
     struct process *child = proc_spawn_elf(elf_buf, elf_size, parent_pid,
                                            argc, argv, envc, envp);
-    kfree(elf_buf);
+    vfs_free_file_buf(elf_buf, elf_size);
 
     if (!child) {
         return -EAGAIN;

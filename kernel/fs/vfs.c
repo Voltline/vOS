@@ -1123,14 +1123,24 @@ int vfs_read_file_all(const char *path, void **out_buf, size_t *out_size)
     if (vn->size == 0) {
         return -EINVAL;
     }
-    void *buf = kmalloc(vn->size);
+    size_t pages = align_up(vn->size, PAGE_SIZE) / PAGE_SIZE;
+    void *buf = (void *)(uintptr_t)alloc_pages(pages);
     ssize_t n = vn->ops->read(vn, 0, buf, vn->size);
     if (n < 0 || (size_t)n != vn->size) {
-        kfree(buf);
+        free_pages((paddr_t)(uintptr_t)buf, pages);
         return -EIO;
     }
     *out_buf = buf;
     *out_size = vn->size;
     (void)str_len;
     return 0;
+}
+
+void vfs_free_file_buf(void *buf, size_t size)
+{
+    if (!buf || size == 0) {
+        return;
+    }
+    size_t pages = align_up(size, PAGE_SIZE) / PAGE_SIZE;
+    free_pages((paddr_t)(uintptr_t)buf, pages);
 }

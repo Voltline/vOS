@@ -10,8 +10,8 @@
 
 static struct vfs_superblock sb;
 static uint8_t blk_bitmap[VFS_DISK_BLOCK_SIZE];
-static struct vfs_disk_inode inode_table[VFS_DISK_INODE_COUNT];
-static struct vnode *vnode_cache[VFS_DISK_INODE_COUNT];
+static struct vfs_disk_inode inode_table[VFS_DISK_MAX_INODES];
+static struct vnode *vnode_cache[VFS_DISK_MAX_INODES];
 
 static const struct vnode_ops vfs_disk_file_ops;
 static const struct vnode_ops vfs_disk_dir_ops;
@@ -86,6 +86,30 @@ static void free_disk_inode_blocks(uint32_t ino)
         kfree(ind_buf);
         free_disk_block(di->indirect);
         di->indirect = 0;
+    }
+    if (di->double_indirect) {
+        uint32_t ptrs = VFS_DISK_BLOCK_SIZE / sizeof(uint32_t);
+        uint32_t *dind_buf = (uint32_t *)kmalloc(VFS_DISK_BLOCK_SIZE);
+        uint32_t *sub_buf = (uint32_t *)kmalloc(VFS_DISK_BLOCK_SIZE);
+        if (virtio_blk_read_block(di->double_indirect, dind_buf) == 0) {
+            for (uint32_t i = 0; i < ptrs; i++) {
+                if (!dind_buf[i]) {
+                    continue;
+                }
+                if (virtio_blk_read_block(dind_buf[i], sub_buf) == 0) {
+                    for (uint32_t j = 0; j < ptrs; j++) {
+                        if (sub_buf[j]) {
+                            free_disk_block(sub_buf[j]);
+                        }
+                    }
+                }
+                free_disk_block(dind_buf[i]);
+            }
+        }
+        kfree(sub_buf);
+        kfree(dind_buf);
+        free_disk_block(di->double_indirect);
+        di->double_indirect = 0;
     }
 }
 
@@ -183,36 +207,92 @@ static uint32_t inode_get_block(uint32_t ino, uint32_t lbn, bool create)
 
     uint32_t ind_idx = lbn - VFS_DISK_DIRECT_BLOCKS;
     uint32_t ptrs_per_blk = VFS_DISK_BLOCK_SIZE / sizeof(uint32_t);
-    if (ind_idx >= ptrs_per_blk) {
+    if (ind_idx < ptrs_per_blk) {
+        if (di->indirect == 0) {
+            if (!create) {
+                return 0;
+            }
+            di->indirect = alloc_disk_block();
+            if (di->indirect == 0) {
+                return 0;
+            }
+            flush_inode(ino);
+        }
+
+        uint32_t *ind_buf = (uint32_t *)kmalloc(VFS_DISK_BLOCK_SIZE);
+        if (virtio_blk_read_block(di->indirect, ind_buf) != 0) {
+            kfree(ind_buf);
+            return 0;
+        }
+
+        uint32_t phys = ind_buf[ind_idx];
+        if (phys == 0 && create) {
+            phys = alloc_disk_block();
+            if (phys != 0) {
+                ind_buf[ind_idx] = phys;
+                virtio_blk_write_block(di->indirect, ind_buf);
+            }
+        }
+        kfree(ind_buf);
+        return phys;
+    }
+
+    // Double-indirect block lookup (supports files up to 4 GiB)
+    uint32_t dind_off = ind_idx - ptrs_per_blk;
+    uint32_t outer_idx = dind_off / ptrs_per_blk;
+    uint32_t inner_idx = dind_off % ptrs_per_blk;
+    if (outer_idx >= ptrs_per_blk) {
         return 0;
     }
 
-    if (di->indirect == 0) {
+    if (di->double_indirect == 0) {
         if (!create) {
             return 0;
         }
-        di->indirect = alloc_disk_block();
-        if (di->indirect == 0) {
+        di->double_indirect = alloc_disk_block();
+        if (di->double_indirect == 0) {
             return 0;
         }
         flush_inode(ino);
     }
 
-    uint32_t *ind_buf = (uint32_t *)kmalloc(VFS_DISK_BLOCK_SIZE);
-    if (virtio_blk_read_block(di->indirect, ind_buf) != 0) {
-        kfree(ind_buf);
+    uint32_t *dind_buf = (uint32_t *)kmalloc(VFS_DISK_BLOCK_SIZE);
+    if (virtio_blk_read_block(di->double_indirect, dind_buf) != 0) {
+        kfree(dind_buf);
         return 0;
     }
 
-    uint32_t phys = ind_buf[ind_idx];
+    uint32_t sub_blk = dind_buf[outer_idx];
+    if (sub_blk == 0) {
+        if (!create) {
+            kfree(dind_buf);
+            return 0;
+        }
+        sub_blk = alloc_disk_block();
+        if (sub_blk == 0) {
+            kfree(dind_buf);
+            return 0;
+        }
+        dind_buf[outer_idx] = sub_blk;
+        virtio_blk_write_block(di->double_indirect, dind_buf);
+    }
+    kfree(dind_buf);
+
+    uint32_t *sub_buf = (uint32_t *)kmalloc(VFS_DISK_BLOCK_SIZE);
+    if (virtio_blk_read_block(sub_blk, sub_buf) != 0) {
+        kfree(sub_buf);
+        return 0;
+    }
+
+    uint32_t phys = sub_buf[inner_idx];
     if (phys == 0 && create) {
         phys = alloc_disk_block();
         if (phys != 0) {
-            ind_buf[ind_idx] = phys;
-            virtio_blk_write_block(di->indirect, ind_buf);
+            sub_buf[inner_idx] = phys;
+            virtio_blk_write_block(sub_blk, sub_buf);
         }
     }
-    kfree(ind_buf);
+    kfree(sub_buf);
     return phys;
 }
 
@@ -309,8 +389,7 @@ static ssize_t disk_file_write(struct vnode *vn, size_t offset, const void *buf,
 static int disk_file_truncate(struct vnode *vn, size_t new_size)
 {
     uint32_t ptrs_per_blk = VFS_DISK_BLOCK_SIZE / sizeof(uint32_t);
-    size_t max_size = (size_t)(VFS_DISK_DIRECT_BLOCKS + ptrs_per_blk) * VFS_DISK_BLOCK_SIZE;
-    if (new_size > max_size) {
+    if (new_size > 0xffffffffUL) {
         return -EINVAL;
     }
 
@@ -373,6 +452,52 @@ static int disk_file_truncate(struct vnode *vn, size_t new_size)
                 }
             }
             kfree(ind_buf);
+        }
+
+        if (di->double_indirect) {
+            uint32_t dind_base = VFS_DISK_DIRECT_BLOCKS + ptrs_per_blk;
+            uint32_t *dind_buf = (uint32_t *)kmalloc(VFS_DISK_BLOCK_SIZE);
+            uint32_t *sub_buf = (uint32_t *)kmalloc(VFS_DISK_BLOCK_SIZE);
+            if (virtio_blk_read_block(di->double_indirect, dind_buf) == 0) {
+                bool dind_mod = false;
+                uint32_t start_outer = (keep_blocks > dind_base)
+                                           ? ((keep_blocks - dind_base) / ptrs_per_blk)
+                                           : 0;
+                uint32_t first_inner = (keep_blocks > dind_base)
+                                           ? ((keep_blocks - dind_base) % ptrs_per_blk)
+                                           : 0;
+                for (uint32_t i = start_outer; i < ptrs_per_blk; i++) {
+                    if (!dind_buf[i]) {
+                        continue;
+                    }
+                    uint32_t inner_from = (i == start_outer) ? first_inner : 0;
+                    if (virtio_blk_read_block(dind_buf[i], sub_buf) == 0) {
+                        bool sub_mod = false;
+                        for (uint32_t j = inner_from; j < ptrs_per_blk; j++) {
+                            if (sub_buf[j]) {
+                                free_disk_block(sub_buf[j]);
+                                sub_buf[j] = 0;
+                                sub_mod = true;
+                            }
+                        }
+                        if (inner_from == 0) {
+                            free_disk_block(dind_buf[i]);
+                            dind_buf[i] = 0;
+                            dind_mod = true;
+                        } else if (sub_mod) {
+                            virtio_blk_write_block(dind_buf[i], sub_buf);
+                        }
+                    }
+                }
+                if (keep_blocks <= dind_base) {
+                    free_disk_block(di->double_indirect);
+                    di->double_indirect = 0;
+                } else if (dind_mod) {
+                    virtio_blk_write_block(di->double_indirect, dind_buf);
+                }
+            }
+            kfree(sub_buf);
+            kfree(dind_buf);
         }
     }
 
@@ -688,9 +813,12 @@ struct vnode *vfs_disk_mount(void)
     memcpy(&sb, blk0, sizeof(sb));
     kfree(blk0);
 
-    if (sb.magic != VFS_DISK_MAGIC || sb.version != VFS_DISK_VERSION ||
-        sb.block_size != VFS_DISK_BLOCK_SIZE || sb.inode_count != VFS_DISK_INODE_COUNT) {
-        printf("[DISK] invalid vFS superblock (magic=%x version=%u)\n", sb.magic, sb.version);
+    if (sb.magic != VFS_DISK_MAGIC ||
+        (sb.version != 1U && sb.version != VFS_DISK_VERSION) ||
+        sb.block_size != VFS_DISK_BLOCK_SIZE ||
+        sb.inode_count == 0 || sb.inode_count > VFS_DISK_MAX_INODES) {
+        printf("[DISK] invalid vFS superblock (magic=%x version=%u inodes=%u)\n",
+               sb.magic, sb.version, sb.inode_count);
         return NULL;
     }
 
