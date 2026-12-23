@@ -152,8 +152,12 @@ void sched_switch_locked(void)
     if (next == prev) {
         return;
     }
+    c->in_user = false;
     context_switches++;
     proc_account_as(prev, prev == c->idle ? TIME_IDLE : TIME_SYS);
+    if (next != c->idle) {
+        timers_switch_in_locked(next); // After charging `prev`, whose time `next` must not get
+    }
 
     if (prev != c->idle) {
         fp_save(prev->fp);

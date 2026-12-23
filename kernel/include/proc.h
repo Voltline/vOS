@@ -251,6 +251,7 @@ struct process {
     // Sleep state (protected by the scheduler lock)
     uint64_t wait_chan;
     uint64_t wake_time; // Deadline (0 = none)
+    uint64_t wake_realtime; // Wall-clock time of wake_time, so that setting the clock moves it (0 = none)
     bool sleep_intr;
     int wake_reason;
 
@@ -352,6 +353,8 @@ bool proc_pgrp_orphaned(int pgid);
 bool proc_pgrp_in_session(int pgid, int sid);
 long proc_sigtimedwait(uint64_t set, uint64_t deadline, struct ksiginfo *info);
 uint64_t proc_sigpending(void);
+// Discard pending instances of `sig` if the process now ignores it.
+void signal_ignore_pending(struct proc_group *g, int sig);
 void siginfo_to_user(uint32_t out[32], int sig, const struct ksiginfo *info);
 void siginfo_from_user(struct ksiginfo *info, const uint32_t in[32]);
 

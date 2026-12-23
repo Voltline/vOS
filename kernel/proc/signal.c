@@ -136,6 +136,20 @@ static bool is_ignored(const struct proc_group *g, int sig)
     return h == SIG_IGN || (h == SIG_DFL && default_ignored(sig));
 }
 
+void signal_ignore_pending(struct proc_group *g, int sig)
+{
+    spin_lock(&proc_lock);
+    if (is_ignored(g, sig)) {
+        signal_discard_locked(&g->pending, SIGMASK(sig));
+        for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
+            if (procs[i].state != PROC_UNUSED && procs[i].group == g) {
+                signal_discard_locked(&procs[i].pending, SIGMASK(sig));
+            }
+        }
+    }
+    spin_unlock(&proc_lock);
+}
+
 bool signal_pending_locked(struct process *p)
 {
     struct proc_group *g = p->group;

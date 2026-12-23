@@ -18,6 +18,7 @@ struct cpu {
     // CPU time accounting, in timebase units
     uint64_t time_mark; // Time accounted for so far
     uint64_t time_user, time_sys, time_idle;
+    volatile bool in_user; // The current process runs in user mode (its time is user time)
     // Timer interrupts, in timebase units
     uint64_t next_tick; // Next scheduler tick
     uint64_t timer_at;  // When the timer is programmed to interrupt

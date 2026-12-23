@@ -746,6 +746,151 @@ static int t_signalfd(void)
     return 0;
 }
 
+// ===== Phase 15 =====
+
+#define CLOCK_PROCESS_USER ((clockid_t)(~0u << 3 | 1)) // User time of the caller's process (Linux)
+
+static volatile int fired;
+static volatile int64_t fired_at;
+static clockid_t fired_clock;
+
+static void on_fire(int sig)
+{
+    (void)sig;
+    if (!fired) fired_at = now_ns(fired_clock);
+    fired = 1;
+}
+
+// CPU-time timers expire within a millisecond of their time, even in user-mode loops.
+static int t_cpu_precision(void)
+{
+    volatile unsigned long spin = 0;
+    for (int kind = 0; kind < 3; kind++) {
+        int64_t lates[5];
+        for (int round = 0; round < 6; round++) { // Round 0 pages the handler in
+            fired = 0;
+            fired_clock = kind == 1 ? CLOCK_PROCESS_USER : CLOCK_PROCESS_CPUTIME_ID;
+            int sig = kind == 0 ? SIGUSR1 : kind == 1 ? SIGVTALRM : SIGPROF;
+            CHECK(signal(sig, on_fire) != SIG_ERR);
+            int64_t start = now_ns(fired_clock);
+            timer_t t = (timer_t)-1L;
+            if (kind == 0) {
+                struct itimerspec its = its_of(3 * MS, 0);
+                t = make_timer(CLOCK_PROCESS_CPUTIME_ID, SIGEV_SIGNAL, SIGUSR1, 0);
+                CHECK(t != (timer_t)-1L && timer_settime(t, 0, &its, NULL) == 0);
+            } else {
+                struct itimerval tv = {.it_value = {0, 3000}};
+                CHECK(setitimer(kind == 1 ? ITIMER_VIRTUAL : ITIMER_PROF, &tv, NULL) == 0);
+            }
+            while (!fired) spin++;
+            int64_t late = fired_at - start - 3 * MS;
+            CHECK(late >= 0);
+            if (round > 0) lates[round - 1] = late;
+            if (kind == 0) timer_delete(t);
+        }
+        // The median, since a busy host can delay any single expiry
+        for (int a = 0; a < 5; a++)
+            for (int b = a + 1; b < 5; b++)
+                if (lates[b] < lates[a]) { int64_t x = lates[a]; lates[a] = lates[b]; lates[b] = x; }
+        if (lates[2] >= 1 * MS) {
+            printf("  kind %d: %lld us late\n", kind, (long long)(lates[2] / 1000));
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void *spin_thread(void *arg)
+{
+    volatile int *stop = arg;
+    while (!*stop) {
+    }
+    return NULL;
+}
+
+// clock_nanosleep() on the CPU clock of the process wakes once other threads have used the time.
+static int t_cpu_sleep(void)
+{
+    volatile int stop = 0;
+    pthread_t t;
+    CHECK(pthread_create(&t, NULL, spin_thread, (void *)&stop) == 0);
+    int64_t start = now_ns(CLOCK_PROCESS_CPUTIME_ID);
+    struct timespec req = ts_of(30 * MS);
+    CHECK(clock_nanosleep(CLOCK_PROCESS_CPUTIME_ID, 0, &req, NULL) == 0);
+    int64_t used = now_ns(CLOCK_PROCESS_CPUTIME_ID) - start;
+    req = ts_of(now_ns(CLOCK_PROCESS_CPUTIME_ID) + 20 * MS);
+    CHECK(clock_nanosleep(CLOCK_PROCESS_CPUTIME_ID, TIMER_ABSTIME, &req, NULL) == 0);
+    CHECK(now_ns(CLOCK_PROCESS_CPUTIME_ID) >= ns_of(req));
+    stop = 1;
+    CHECK(pthread_join(t, NULL) == 0);
+    CHECK(used >= 30 * MS && used < 60 * MS);
+    CHECK(clock_nanosleep(CLOCK_THREAD_CPUTIME_ID, 0, &req, NULL) == EINVAL);
+    return 0;
+}
+
+// Setting the wall clock cancels timerfds armed with TFD_TIMER_CANCEL_ON_SET, moves absolute
+// wall-clock futex waits, and the extra clock IDs can be read.
+static int t_clock_set(void)
+{
+    int64_t offset = now_ns(CLOCK_REALTIME) - now_ns(CLOCK_MONOTONIC);
+    int fd = timerfd_create(CLOCK_REALTIME, TFD_NONBLOCK), plain = timerfd_create(CLOCK_REALTIME, TFD_NONBLOCK);
+    struct itimerspec its = {.it_value = ts_of(now_ns(CLOCK_REALTIME) + 1000 * SEC)};
+    CHECK(timerfd_settime(fd, TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET, &its, NULL) == 0);
+    CHECK(timerfd_settime(plain, TFD_TIMER_ABSTIME, &its, NULL) == 0);
+    CHECK(!readable(fd, 0));
+
+    static uint32_t word;
+    struct timespec until = ts_of(now_ns(CLOCK_REALTIME) + 100 * SEC);
+    pid_t pid = fork();
+    if (pid == 0) {
+        long r = syscall(SYS_futex, &word, 9 /* FUTEX_WAIT_BITSET */ | 256 /* FUTEX_CLOCK_REALTIME */, 0, &until, NULL, ~0u);
+        _exit(r == -1 && errno == ETIMEDOUT ? 0 : 1);
+    }
+    sleep_ms(50);
+    struct timespec ts = ts_of(now_ns(CLOCK_REALTIME) + 200 * SEC);
+    CHECK(clock_settime(CLOCK_REALTIME, &ts) == 0);
+    int status = -1;
+    int64_t t0 = now_ns(CLOCK_MONOTONIC);
+    CHECK(waitpid(pid, &status, 0) == pid);
+    int64_t waited = now_ns(CLOCK_MONOTONIC) - t0;
+    uint64_t n;
+    int ok = readable(fd, 1000) && read(fd, &n, sizeof(n)) == -1 && errno == ECANCELED;
+    ok = ok && read(fd, &n, sizeof(n)) == -1 && errno == EAGAIN && !readable(plain, 0);
+    ts = ts_of(now_ns(CLOCK_MONOTONIC) + offset);
+    CHECK(clock_settime(CLOCK_REALTIME, &ts) == 0);
+    CHECK(ok && WIFEXITED(status) && WEXITSTATUS(status) == 0 && waited < 5 * SEC);
+    CHECK(timerfd_settime(fd, TFD_TIMER_CANCEL_ON_SET, &its, NULL) == 0); // Ignored without ABSTIME
+    close(fd);
+    close(plain);
+
+    int64_t rt = now_ns(CLOCK_REALTIME);
+    CHECK(llabs(now_ns(CLOCK_TAI) - rt) < SEC && llabs(now_ns(CLOCK_REALTIME_ALARM) - rt) < SEC);
+    CHECK(llabs(now_ns(CLOCK_BOOTTIME_ALARM) - now_ns(CLOCK_MONOTONIC)) < SEC);
+    fd = timerfd_create(CLOCK_BOOTTIME_ALARM, 0);
+    CHECK(fd >= 0);
+    close(fd);
+    return 0;
+}
+
+// Ignoring a signal discards its pending instances, queued real-time signals included.
+static int t_ignore(void)
+{
+    sigset_t set = set_of(SIGUSR2, SIGRTMIN), pending;
+    CHECK(sigprocmask(SIG_BLOCK, &set, NULL) == 0);
+    CHECK(raise(SIGUSR2) == 0 && sigqueue(getpid(), SIGRTMIN, (union sigval){1}) == 0 &&
+          sigqueue(getpid(), SIGRTMIN, (union sigval){2}) == 0);
+    CHECK(sigpending(&pending) == 0 && sigismember(&pending, SIGUSR2) && sigismember(&pending, SIGRTMIN));
+    CHECK(signal(SIGUSR2, SIG_IGN) != SIG_ERR && signal(SIGRTMIN, SIG_IGN) != SIG_ERR);
+    CHECK(sigpending(&pending) == 0 && !sigismember(&pending, SIGUSR2) && !sigismember(&pending, SIGRTMIN));
+    // SIG_DFL for a signal whose default is to be ignored discards it too.
+    CHECK(sigprocmask(SIG_BLOCK, &(sigset_t){0}, NULL) == 0);
+    sigset_t w = set_of(SIGWINCH, 0);
+    CHECK(sigprocmask(SIG_BLOCK, &w, NULL) == 0 && signal(SIGWINCH, on_fire) != SIG_ERR && raise(SIGWINCH) == 0);
+    CHECK(sigpending(&pending) == 0 && sigismember(&pending, SIGWINCH));
+    CHECK(signal(SIGWINCH, SIG_DFL) != SIG_ERR && sigpending(&pending) == 0 && !sigismember(&pending, SIGWINCH));
+    return 0;
+}
+
 static const struct {
     const char *name;
     int (*run)(void);
@@ -754,6 +899,8 @@ static const struct {
     {"queue", t_queue},         {"timer", t_timer},         {"cpu-timers", t_cpu_timers},
     {"itimers", t_itimers},     {"threads", t_threads},     {"fork-exec", t_fork_exec},
     {"eventfd", t_eventfd},     {"timerfd", t_timerfd},     {"signalfd", t_signalfd},
+    {"cpu-precision", t_cpu_precision}, {"cpu-sleep", t_cpu_sleep}, {"clock-set", t_clock_set},
+    {"ignore", t_ignore},
 };
 
 int main(int argc, char **argv)

@@ -45,6 +45,36 @@ uint64_t realtime_ns(void)
     return realtime_base() + monotonic_ns();
 }
 
+// Whether CPU time of `p` advances `clock`.
+static bool clock_counts(int clock, const struct process *p)
+{
+    int id = ~(clock >> 3);
+    return (clock & CPUCLOCK_THREAD) ? p->pid == id : p->tgid == id;
+}
+
+// Time that harts running threads that `clock` counts have not accounted yet, and how many such
+// harts there are. The current hart has accounted its time.
+static uint64_t running_slices(int clock, int *running)
+{
+    uint64_t sum = 0;
+    uint64_t now = read_time();
+    struct cpu *self = smp_cpu();
+    *running = 0;
+    for (uint64_t h = 0; h < SMP_MAX_HARTS; h++) {
+        struct cpu *c = smp_cpu_by_id(h);
+        struct process *q = c->current;
+        if (!c->online || !q || q == c->idle || !clock_counts(clock, q)) {
+            continue;
+        }
+        (*running)++;
+        uint64_t mark = __atomic_load_n(&c->time_mark, __ATOMIC_RELAXED);
+        if (c != self && now > mark && ((clock & 3) != CPUCLOCK_VIRT || c->in_user)) {
+            sum += now - mark;
+        }
+    }
+    return sum;
+}
+
 // Read a CPU-time clock. Fails if its process or thread no longer exists.
 static bool cpu_clock_locked(int clock, uint64_t *ns)
 {
@@ -62,7 +92,9 @@ static bool cpu_clock_locked(int clock, uint64_t *ns)
         bool user_only = (clock & 3) == CPUCLOCK_VIRT;
         uint64_t user = thread ? p->utime : p->group->utime;
         uint64_t sys = thread ? p->stime : p->group->stime;
-        *ns = (user_only ? user : user + sys) * (NSEC_PER_SEC / TIMEBASE_HZ);
+        int running;
+        uint64_t slices = running_slices(clock, &running);
+        *ns = ((user_only ? user : user + sys) + slices) * (NSEC_PER_SEC / TIMEBASE_HZ);
         return true;
     }
     return false;
@@ -85,12 +117,15 @@ static int resolve_clock(int id, int *clock)
     switch (id) {
     case CLOCK_REALTIME:
     case CLOCK_REALTIME_COARSE:
+    case CLOCK_REALTIME_ALARM:
+    case CLOCK_TAI: // No TAI offset is set, as on Linux without NTP
         *clock = CLOCK_REALTIME;
         return 0;
     case CLOCK_MONOTONIC:
     case CLOCK_MONOTONIC_RAW:
     case CLOCK_MONOTONIC_COARSE:
     case CLOCK_BOOTTIME:
+    case CLOCK_BOOTTIME_ALARM:
         *clock = CLOCK_MONOTONIC;
         return 0;
     case CLOCK_PROCESS_CPUTIME_ID:
@@ -185,6 +220,13 @@ long sys_clock_settime(int id, vaddr_t tp_va)
     realtime_offset = ns - monotonic_ns();
     // Absolute timers and sleeps follow the clock: recompute their deadlines.
     sched_wakeup_locked((uint64_t)(uintptr_t)&realtime_offset);
+    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
+        struct process *p = &procs[i];
+        if (p->state == PROC_SLEEPING && p->wake_realtime != 0 && p->wake_time != 0) {
+            p->wake_time = clock_deadline(CLOCK_REALTIME, p->wake_realtime);
+        }
+    }
+    timerfd_clock_was_set_locked();
     sched_deadline_locked(1);
     spin_unlock(&proc_lock);
     return 0;
@@ -216,16 +258,53 @@ uint64_t deadline_after(uint64_t ns)
     return p->restart_deadline;
 }
 
+static uint64_t cpu_deadline(int clock, uint64_t target);
+
+// Sleep until a CPU-time clock reaches a time, looking again whenever it could have.
+static long cpu_nanosleep(int clock, bool absolute, uint64_t ns, vaddr_t rem_va)
+{
+    struct process *p = proc_current();
+    uint64_t now = 0;
+    int why = 0;
+    spin_lock(&proc_lock);
+    bool exists = cpu_clock_locked(clock, &now);
+    uint64_t target = absolute ? ns : now + ns;
+    while (exists && now < target && why != -EINTR) {
+        uint64_t deadline = cpu_deadline(clock, target);
+        // While no thread runs that the clock counts, look again now and then.
+        uint64_t later = monotonic_ns() + 10 * NSEC_PER_MSEC;
+        why = sched_sleep_locked((uint64_t)(uintptr_t)&p->wake_time, deadline < later ? deadline : later, true);
+        exists = cpu_clock_locked(clock, &now);
+    }
+    spin_unlock(&proc_lock);
+    if (!exists) {
+        return -EINVAL;
+    }
+    if (now >= target) {
+        return 0;
+    }
+    if (rem_va != 0 && !absolute && write_timespec(rem_va, target - now) != 0) {
+        return -EFAULT;
+    }
+    return -EINTR;
+}
+
 long sys_clock_nanosleep(int id, int flags, vaddr_t req_va, vaddr_t rem_va)
 {
     int clock;
     uint64_t ns = 0;
     int err = id == CLOCK_THREAD_CPUTIME_ID ? -EINVAL : resolve_timer_clock(id, &clock);
     if (err == 0) {
-        err = clock < 0 ? -EOPNOTSUPP : read_timespec(req_va, &ns);
+        // The CPU time of the caller's own thread cannot advance while it sleeps.
+        err = clock < 0 && (clock & CPUCLOCK_THREAD) && ~(clock >> 3) == proc_current()->pid
+                  ? -EINVAL
+                  : read_timespec(req_va, &ns);
     }
     if (err != 0) {
         return err;
+    }
+    if (clock < 0) {
+        return cpu_nanosleep(clock, (flags & TIMER_ABSTIME) != 0, ns, rem_va);
     }
     if (ns == 0) {
         proc_yield();
@@ -261,11 +340,36 @@ long sys_clock_nanosleep(int id, int flags, vaddr_t req_va, vaddr_t rem_va)
 
 static struct ktimer *armed_timers; // Protected by proc_lock
 
-// When to interrupt for a timer, in monotonic time. CPU-time clocks only advance with the
-// scheduler tick, which checks them anyway.
+// When a CPU-time clock can reach `target` at the earliest, in monotonic time: each running
+// thread that it counts advances it at most as fast as real time. NO_DEADLINE while none runs;
+// the scheduler looks again when one starts.
+static uint64_t cpu_deadline(int clock, uint64_t target)
+{
+    uint64_t now = 0;
+    if (!cpu_clock_locked(clock, &now)) {
+        return NO_DEADLINE;
+    }
+    int running;
+    running_slices(clock, &running);
+    if (now >= target) {
+        return monotonic_ns();
+    }
+    return running == 0 ? NO_DEADLINE : monotonic_ns() + (target - now + running - 1) / running;
+}
+
+// When to interrupt for a timer, in monotonic time.
 static uint64_t timer_deadline(const struct ktimer *t)
 {
-    return t->clock < 0 ? NO_DEADLINE : clock_deadline(t->clock, t->expires);
+    return t->clock < 0 ? cpu_deadline(t->clock, t->expires) : clock_deadline(t->clock, t->expires);
+}
+
+void timers_switch_in_locked(struct process *p)
+{
+    for (struct ktimer *t = armed_timers; t; t = t->next) {
+        if (t->clock < 0 && clock_counts(t->clock, p)) {
+            sched_deadline_locked(timer_deadline(t));
+        }
+    }
 }
 
 void timer_cancel_locked(struct ktimer *t)

@@ -19,7 +19,35 @@ struct event {
     int clock;
     struct ktimer timer;
     uint64_t mask; // signalfd: accepted signals
+    // timerfd armed with TFD_TIMER_CANCEL_ON_SET: in `cancel_list`, and whether the clock was set
+    struct event *cancel_next;
+    bool cancel_on_set, canceled;
 };
+
+#define TFD_TIMER_CANCEL_ON_SET 2
+
+static struct event *cancel_list; // Protected by proc_lock
+
+static void cancel_unlink_locked(struct event *e)
+{
+    for (struct event **link = &cancel_list; *link; link = &(*link)->cancel_next) {
+        if (*link == e) {
+            *link = e->cancel_next;
+            break;
+        }
+    }
+    e->cancel_on_set = false;
+}
+
+void timerfd_clock_was_set_locked(void)
+{
+    for (struct event *e = cancel_list; e; e = e->cancel_next) {
+        if (e->timer.expires != 0) {
+            e->canceled = true;
+            sched_wakeup_io_locked(e);
+        }
+    }
+}
 
 static struct event *event_of(struct vnode *vn)
 {
@@ -54,6 +82,9 @@ static void event_release(struct vnode *vn)
 {
     spin_lock(&proc_lock);
     timer_cancel_locked(&event_of(vn)->timer);
+    if (event_of(vn)->cancel_on_set) {
+        cancel_unlink_locked(event_of(vn));
+    }
     spin_unlock(&proc_lock);
     kfree(vn);
 }
@@ -78,10 +109,13 @@ static ssize_t counter_read(struct vnode *vn, size_t offset, void *buf, size_t l
     }
     int err = 0;
     spin_lock(&proc_lock);
-    while (e->count == 0 && err == 0) {
+    while (e->count == 0 && !e->canceled && err == 0) {
         err = event_wait_locked(e, flags);
     }
-    if (err == 0) {
+    if (err == 0 && e->canceled) {
+        e->canceled = false;
+        err = -ECANCELED;
+    } else if (err == 0) {
         uint64_t value = e->semaphore ? 1 : e->count;
         e->count -= value;
         memcpy(buf, &value, sizeof(value));
@@ -121,7 +155,7 @@ static short counter_poll(struct vnode *vn, int flags, short events)
     (void)flags;
     struct event *e = event_of(vn);
     uint64_t count = __atomic_load_n(&e->count, __ATOMIC_ACQUIRE);
-    int ready = (count > 0 ? POLLIN : 0) | (vn->ops->write && count < EFD_MAX ? POLLOUT : 0);
+    int ready = (count > 0 || e->canceled ? POLLIN : 0) | (vn->ops->write && count < EFD_MAX ? POLLOUT : 0);
     return (short)(events & ready);
 }
 
@@ -153,11 +187,12 @@ static void timerfd_fire(struct ktimer *t, uint64_t count)
 long sys_timerfd_create(int id, int flags)
 {
     if ((flags & ~(O_NONBLOCK | O_CLOEXEC)) ||
-        (id != CLOCK_REALTIME && id != CLOCK_MONOTONIC && id != CLOCK_BOOTTIME)) {
+        (id != CLOCK_REALTIME && id != CLOCK_MONOTONIC && id != CLOCK_BOOTTIME &&
+         id != CLOCK_REALTIME_ALARM && id != CLOCK_BOOTTIME_ALARM)) {
         return -EINVAL;
     }
     struct event *e = event_create(&timerfd_ops);
-    e->clock = id == CLOCK_REALTIME ? CLOCK_REALTIME : CLOCK_MONOTONIC;
+    e->clock = id == CLOCK_REALTIME || id == CLOCK_REALTIME_ALARM ? CLOCK_REALTIME : CLOCK_MONOTONIC;
     e->timer.fire = timerfd_fire;
     e->timer.arg = e;
     return event_open(e, flags);
@@ -178,13 +213,23 @@ long sys_timerfd_settime(int fd, int flags, vaddr_t new_va, vaddr_t old_va)
     struct event *e;
     uint64_t value;
     uint64_t interval;
-    int err = (flags & ~TIMER_ABSTIME) ? -EINVAL : read_itimerspec(new_va, &value, &interval);
+    int err = (flags & ~(TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET)) ? -EINVAL : read_itimerspec(new_va, &value, &interval);
     if (err != 0 || (err = get_timerfd(fd, &e)) != 0) {
         return err;
     }
     spin_lock(&proc_lock);
     struct linux_itimerspec old = timer_get_locked(&e->timer);
     e->count = 0;
+    e->canceled = false;
+    if (e->cancel_on_set) {
+        cancel_unlink_locked(e);
+    }
+    // Only absolute wall-clock timers can be cancelled, as on Linux.
+    if ((flags & TFD_TIMER_CANCEL_ON_SET) && (flags & TIMER_ABSTIME) && e->clock == CLOCK_REALTIME) {
+        e->cancel_on_set = true;
+        e->cancel_next = cancel_list;
+        cancel_list = e;
+    }
     timer_set_locked(&e->timer, e->clock, (flags & TIMER_ABSTIME) != 0, value, interval);
     spin_unlock(&proc_lock);
     return old_va == 0 || copy_to_user(proc_current()->root_pt, old_va, &old, sizeof(old)) ? 0 : -EFAULT;

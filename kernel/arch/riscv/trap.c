@@ -214,6 +214,7 @@ void handle_trap(struct trap_frame *f)
     bool from_user = (f->sstatus & SSTATUS_SPP) == 0;
     if (from_user) {
         proc_account(TIME_USER);
+        smp_cpu()->in_user = false;
     }
 
     if (scause & SCAUSE_INTERRUPT_BIT) {
@@ -252,5 +253,6 @@ void handle_trap(struct trap_frame *f)
     if (from_user) {
         signal_deliver(f);
         proc_account(TIME_SYS);
+        smp_cpu()->in_user = true;
     }
 }

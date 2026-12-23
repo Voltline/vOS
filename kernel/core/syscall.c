@@ -1256,10 +1256,13 @@ static long sys_futex(struct trap_frame *f)
             if (err != 0) {
                 return err;
             }
+            bool realtime = (op & FUTEX_CMD_MASK) == FUTEX_WAIT_BITSET && (op & FUTEX_CLOCK_REALTIME);
             deadline = (op & FUTEX_CMD_MASK) == FUTEX_WAIT ? deadline_after(ns)
-                     : clock_deadline((op & FUTEX_CLOCK_REALTIME) ? CLOCK_REALTIME : CLOCK_MONOTONIC, ns);
+                     : clock_deadline(realtime ? CLOCK_REALTIME : CLOCK_MONOTONIC, ns);
+            proc_current()->wake_realtime = realtime ? ns : 0;
         }
         long ret = proc_futex_wait(uaddr, val, deadline);
+        proc_current()->wake_realtime = 0;
         return ret != -EINTR ? ret : deadline ? -ERESTARTNOHAND : -ERESTARTSYS;
     }
     case FUTEX_WAKE:
@@ -1307,6 +1310,9 @@ static long sys_rt_sigaction(int sig, vaddr_t act_va, vaddr_t oldact_va)
         g->sigactions[sig] = (struct proc_sigaction){.handler = act.handler, .flags = act.flags, .mask = act.mask};
     }
     spin_unlock(&g->lock);
+    if (act_va != 0) {
+        signal_ignore_pending(g, sig);
+    }
     struct linux_rt_sigaction old = {.handler = prev.handler, .flags = prev.flags, .mask = prev.mask};
     if (oldact_va != 0 && !copy_to_user(p->root_pt, oldact_va, &old, sizeof(old))) {
         return -EFAULT;

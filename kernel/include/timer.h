@@ -16,6 +16,9 @@ struct proc_group;
 #define CLOCK_REALTIME_COARSE    5
 #define CLOCK_MONOTONIC_COARSE   6
 #define CLOCK_BOOTTIME           7
+#define CLOCK_REALTIME_ALARM     8
+#define CLOCK_BOOTTIME_ALARM     9
+#define CLOCK_TAI                11
 
 #define TIMER_ABSTIME 1
 
@@ -49,6 +52,10 @@ uint64_t deadline_after(uint64_t ns);
 void timer_set_locked(struct ktimer *t, int clock, bool absolute, uint64_t value, uint64_t interval);
 void timer_cancel_locked(struct ktimer *t);
 struct linux_itimerspec timer_get_locked(const struct ktimer *t);
+// Aim the timer interrupt at the CPU-time timers that `p` makes progress on now that it runs.
+void timers_switch_in_locked(struct process *p);
+// Make timerfds armed with TFD_TIMER_CANCEL_ON_SET report the change of the wall clock.
+void timerfd_clock_was_set_locked(void);
 // Fire the timers that are due. Returns the earliest monotonic deadline of the others.
 uint64_t timers_run_locked(void);
 // Delete the POSIX timers of a process and, when it exits, its interval timers.
