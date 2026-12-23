@@ -11,6 +11,7 @@ static uint64_t poll_generation = 0;
 static uint64_t load_average[3];
 static uint64_t next_load_tick;
 static uint64_t context_switches;
+static uint64_t next_deadline = NO_DEADLINE; // Earliest deadline of all sleepers and timers
 
 __attribute__((naked))
 static void switch_context(struct cpu_context *prev, struct cpu_context *next)
@@ -112,9 +113,11 @@ static void proc_account_as(struct process *p, enum cpu_time kind)
         c->time_idle += spent;
     } else if (kind == TIME_USER) {
         c->time_user += spent;
+        p->utime += spent;
         __atomic_fetch_add(&p->group->utime, spent, __ATOMIC_RELAXED);
     } else {
         c->time_sys += spent;
+        p->stime += spent;
         __atomic_fetch_add(&p->group->stime, spent, __ATOMIC_RELAXED);
     }
 }
@@ -172,6 +175,26 @@ void proc_yield(void)
     spin_unlock(&proc_lock);
 }
 
+// Make this hart's timer interrupt for its next scheduler tick or the earliest deadline.
+static void arm_timer_locked(void)
+{
+    struct cpu *c = smp_cpu();
+    uint64_t at = next_deadline / (1000000000UL / TIMEBASE_HZ) + 1;
+    at = at < c->next_tick ? at : c->next_tick;
+    if (at < c->timer_at) {
+        c->timer_at = at;
+        sbi_set_timer(at);
+    }
+}
+
+void sched_deadline_locked(uint64_t deadline)
+{
+    if (deadline < next_deadline) {
+        next_deadline = deadline;
+        arm_timer_locked();
+    }
+}
+
 bool proc_run_one(void)
 {
     spin_lock(&proc_lock);
@@ -181,6 +204,8 @@ bool proc_run_one(void)
     c->idle_waiting = !found;
     if (found) {
         sched_switch_locked();
+    } else {
+        arm_timer_locked(); // The hart that set the deadline may be busy in the kernel
     }
     spin_unlock(&proc_lock);
     return found;
@@ -190,7 +215,7 @@ bool proc_run_one(void)
 void sched_wake_locked(struct process *p, int reason)
 {
     p->wait_chan = 0;
-    p->wake_tick = 0;
+    p->wake_time = 0;
     p->wake_reason = reason;
     p->state = PROC_RUNNABLE;
     for (uint64_t h = 0; h < SMP_MAX_HARTS; h++) {
@@ -223,11 +248,14 @@ int sched_sleep_locked(uint64_t chan, uint64_t deadline, bool intr)
     if (intr && signal_pending_locked(p)) {
         return -EINTR;
     }
-    if (deadline != 0 && timer_ticks() >= deadline) {
+    if (deadline != 0 && monotonic_ns() >= deadline) {
         return -ETIMEDOUT;
     }
     p->wait_chan = chan;
-    p->wake_tick = deadline;
+    p->wake_time = deadline;
+    if (deadline != 0) {
+        sched_deadline_locked(deadline);
+    }
     p->sleep_intr = intr;
     p->state = PROC_SLEEPING;
     sched_switch_locked();
@@ -255,12 +283,17 @@ void proc_wakeup(const void *chan)
     spin_unlock(&proc_lock);
 }
 
-void proc_wakeup_io(const void *chan)
+void sched_wakeup_io_locked(const void *chan)
 {
-    spin_lock(&proc_lock);
     sched_wakeup_locked((uint64_t)(uintptr_t)chan);
     poll_generation++;
     sched_wakeup_locked((uint64_t)(uintptr_t)&poll_generation);
+}
+
+void proc_wakeup_io(const void *chan)
+{
+    spin_lock(&proc_lock);
+    sched_wakeup_io_locked(chan);
     spin_unlock(&proc_lock);
 }
 
@@ -320,26 +353,31 @@ static void update_load_locked(uint64_t now)
     }
 }
 
+// Handle a timer interrupt: a scheduler tick, a deadline, or both.
 void proc_tick(void)
 {
-    uint64_t now = timer_ticks();
     spin_lock(&proc_lock);
-    update_load_locked(now);
+    update_load_locked(timer_ticks());
+    uint64_t next = timers_run_locked();
+    uint64_t now = monotonic_ns();
     for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
         struct process *p = &procs[i];
-        if (p->state == PROC_UNUSED) {
+        if (p->state != PROC_SLEEPING || p->wake_time == 0) {
             continue;
         }
-        if (p->state == PROC_SLEEPING && p->wake_tick != 0 && now >= p->wake_tick) {
+        if (now >= p->wake_time) {
             sched_wake_locked(p, -ETIMEDOUT);
-        }
-        struct proc_group *g = p->group;
-        if (!p->is_thread && g && !g->dead && g->itimer_deadline != 0 && now >= g->itimer_deadline) {
-            g->itimer_deadline = g->itimer_interval ? now + g->itimer_interval : 0;
-            struct ksiginfo info = {.code = SI_KERNEL};
-            signal_send_group_locked(g, SIGALRM, &info);
+        } else if (p->wake_time < next) {
+            next = p->wake_time;
         }
     }
+    next_deadline = next;
+    struct cpu *c = smp_cpu();
+    if (read_time() >= c->next_tick) {
+        c->next_tick = read_time() + TIMER_INTERVAL;
+    }
+    c->timer_at = NO_DEADLINE;
+    arm_timer_locked();
     spin_unlock(&proc_lock);
 }
 

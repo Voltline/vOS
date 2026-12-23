@@ -219,7 +219,7 @@ static void show_pid_stat(struct text *t, struct process *p)
     memory_usage(g, &mapped, &resident);
     put_field(t, "", mapped * PAGE_SIZE, " ");
     put_field(t, "", resident, " 18446744073709551615 0 0 0 0 0 ");
-    put_field(t, "", p->sig_pending | g->sig_pending, " ");
+    put_field(t, "", p->pending.set | g->pending.set, " ");
     put_field(t, "", p->sig_mask, " 0 0 0 0 0 17 0 0 0 0 0 0\n");
 }
 

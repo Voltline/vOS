@@ -26,6 +26,8 @@
 
 // QEMU virt aclint-mtimer frequency is 10 MHz -> 10 ms timeslice = 100,000 ticks.
 #define TIMER_INTERVAL 100000UL
+#define TIMEBASE_HZ    10000000UL
+#define NSEC_PER_MSEC  1000000UL
 
 // 31 general-purpose registers + sepc + sstatus + padding (34 * 8 = 272 bytes, 16-byte aligned).
 struct trap_frame {
@@ -75,4 +77,5 @@ void trap_return(struct trap_frame *f);
 void trap_init(void);
 void timer_init(void);
 uint64_t timer_ticks(void);
+uint64_t monotonic_ns(void); // Time since boot; the unit of all sleep deadlines
 void handle_trap(struct trap_frame *f);

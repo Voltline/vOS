@@ -532,7 +532,7 @@ static ssize_t tty_read(struct vnode *vn, size_t offset, void *buf, size_t len, 
             if (cc[VTIME] == 0) {
                 deadline = 0;
             } else if (cc[VMIN] == 0 ? deadline == 0 : t->in_count > seen) {
-                deadline = timer_ticks() + cc[VTIME] * 10UL; // Tenths of a second
+                deadline = monotonic_ns() + cc[VTIME] * 100 * NSEC_PER_MSEC; // Tenths of a second
             }
             seen = t->in_count;
         }

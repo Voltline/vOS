@@ -167,6 +167,7 @@ enum vnode_type {
     VNODE_PIPE, // Anonymous pipe or named FIFO
     VNODE_SOCKET,
     VNODE_SYMLINK,
+    VNODE_EVENT, // eventfd, timerfd, or signalfd
     VNODE_FD, // /dev/fd/N: opening it duplicates descriptor N
 };
 
@@ -177,7 +178,8 @@ enum vnode_type {
 #define DEV_PIPE   4
 #define DEV_SOCKET 5
 #define DEV_PROC   6
-#define DEV_PTS    7
+#define DEV_EVENT  7
+#define DEV_PTS    8
 
 struct vnode;
 
