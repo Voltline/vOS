@@ -56,9 +56,8 @@ class Lister {
         let key = this.options.last("tS");
         if (key == "t") { order = this.time(b) - this.time(a); }
         else if (key == "S") { order = b.info.size - a.info.size; }
-        if (order == 0) { order = cli.compare(a.name, b.name); }
-        if (this.has("r")) { return order > 0; }
-        return order < 0;
+        if (this.has("r")) { return order > 0 || (order == 0 && a.name > b.name); }
+        return order < 0 || (order == 0 && a.name < b.name);
     }
 
     // Merge sort, so that large directories stay fast
@@ -107,7 +106,7 @@ class Lister {
         else if (!info.is_file()) { code = "1;33"; }
         else if ((info.mode & 73) != 0) { code = "1;32"; }
         if (code == "") { return entry.name; }
-        return f"{27:c}[{code}m{entry.name}{27:c}[0m"; // 27 is ESC
+        return f"\x1b[{code}m{entry.name}\x1b[0m";
     }
 
     func size(value: i64) -> string {

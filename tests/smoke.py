@@ -283,6 +283,8 @@ BASH_CHECKS = [
     ("od -An -tx1 /bin/busybox | head -1 | cut -c1-12", " 7f 45 4c 46"),
     ("mkdir now; echo $(($(date +%s) - $(stat -c %Y now) < 60)); rmdir now", "1"),
     # Commands written in vLang
+    ("mkdir o; touch o/b o/a o/B; ls -r o; ls --color=always -d o | od -An -c | tr -d ' '; rm -r o", "b a B 033[1;34mo033[0m\\n"),
+    ("printf 'b\\na\\nab\\nB\\n' | /usr/vos/bin/sort -r", "b ab a B"),
     ("for c in cat head ls mkdir tail tee tree uniq wc; do readlink /bin/$c; done; type -P ls; readlink /bin/cut", "/bin/ls busybox"),
     ("printf 'a\\n\\n\\nb' >c1; cat -n c1; cat -sE c1; cat - c1 </dev/null | wc -c", " 1 a 2 3 4 ba$ $ b5"),
     ("seq 20 | tail -n +19; seq 9 | head -n -7; seq 9 | tail -c 4; head -c 3 /etc/hostname | wc -c", "19 20 1 2 8 9 3"),

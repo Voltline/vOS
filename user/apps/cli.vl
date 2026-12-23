@@ -126,10 +126,6 @@ func title(path: string) -> string {
     return path;
 }
 
-// Compares like strcmp: negative, zero, or positive
-extern "C" func strcmp(a: string, b: string) -> int;
-func compare(a: string, b: string) -> int { return strcmp(a, b); }
-
 // The number of characters in UTF-8 text
 func text_width(text: string) -> int {
     let width = 0;

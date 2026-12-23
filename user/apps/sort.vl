@@ -19,9 +19,9 @@ func merge_sort(lines: vector<string>, reverse: bool) -> vector<string> {
     let i = 0;
     let j = 0;
     while (i < left.len() && j < right.len()) {
-        let order = cli.compare(left[i], right[j]);
-        if (reverse) { order = -order; }
-        if (order <= 0) {
+        let in_order = left[i] <= right[j];
+        if (reverse) { in_order = left[i] >= right[j]; }
+        if (in_order) {
             merged.push(left[i]);
             i += 1;
         } else {
