@@ -149,6 +149,7 @@ enum sock_state {
     SOCK_ST_BOUND,
     SOCK_ST_LISTENING,
     SOCK_ST_SYN_SENT,
+    SOCK_ST_SYN_RCVD, // Passive open: our SYN|ACK awaits the peer's ACK
     SOCK_ST_ESTABLISHED,
     SOCK_ST_CLOSED,
 };
@@ -176,6 +177,8 @@ struct net_socket {
 
     // Loopback TCP direct peer index (-1 if none / external)
     int peer_idx;
+    // Passive open in progress: the listening socket that gets the connection
+    int listener_idx;
 
     // External TCP sequence numbers
     uint32_t tcp_seq;
@@ -395,6 +398,8 @@ static bool connect_check_locked(struct net_socket *s)
 }
 
 static void send_tcp_segment(struct net_socket *s, uint8_t flags, const void *data, size_t len);
+static void drop_socket_locked(struct net_socket *s);
+static int alloc_socket_locked(int type);
 
 static uint32_t next_hop_ip(uint32_t dst_ip_h)
 {
@@ -603,6 +608,84 @@ static void handle_udp_packet(uint32_t src_ip_h, uint32_t dst_ip_h, const uint8_
     spin_unlock(&net_lock);
 }
 
+// A SYN for a listening socket: answer with SYN|ACK from a new socket, which waits for the
+// peer's ACK in SYN_RCVD. Too many pending connections, and the SYN is ignored: the peer sends
+// it again.
+static void passive_open_locked(uint32_t src_ip, uint16_t src_port, uint16_t dst_port, uint32_t seq,
+                                struct net_socket *snap, uint8_t *reply)
+{
+    int listener = -1;
+    for (int i = 0; i < NET_MAX_SOCKETS; i++) {
+        const struct net_socket *s = &sockets[i];
+        if (s->in_use && s->type == SOCK_STREAM && s->state == SOCK_ST_LISTENING && s->local_port == dst_port &&
+            (s->local_ip == 0 || s->local_ip == NET_LOCAL_IP)) {
+            listener = i;
+            break;
+        }
+    }
+    if (listener < 0) {
+        memset(snap, 0, sizeof(*snap)); // Connection refused
+        snap->local_port = dst_port;
+        snap->peer_ip = src_ip;
+        snap->peer_port = src_port;
+        snap->tcp_ack = seq + 1;
+        *reply = TCP_FLAG_RST | TCP_FLAG_ACK;
+        return;
+    }
+    int pending = sockets[listener].accept_count;
+    for (int i = 0; i < NET_MAX_SOCKETS; i++) {
+        pending += sockets[i].in_use && sockets[i].state == SOCK_ST_SYN_RCVD && sockets[i].listener_idx == listener;
+    }
+    int idx = pending < NET_ACCEPT_QUEUE ? alloc_socket_locked(SOCK_STREAM) : -1;
+    if (idx < 0) {
+        return;
+    }
+    struct net_socket *c = &sockets[idx];
+    c->state = SOCK_ST_SYN_RCVD;
+    c->listener_idx = listener;
+    c->local_ip = NET_LOCAL_IP;
+    c->local_port = dst_port;
+    c->peer_ip = src_ip;
+    c->peer_port = src_port;
+    c->tcp_ack = seq + 1;
+    c->tcp_seq = 0x20000000U + (uint32_t)(timer_ticks() * 131U) + (uint32_t)idx * 7919U;
+    *snap = *c;
+    c->tcp_seq++; // The SYN takes one sequence number
+    *reply = TCP_FLAG_SYN | TCP_FLAG_ACK;
+}
+
+// A segment for a socket in SYN_RCVD. Returns true once the handshake is complete and the
+// connection waits in the listener's accept queue.
+static bool passive_open_step_locked(struct net_socket *s, const struct tcp_hdr *th, struct net_socket *snap,
+                                     uint8_t *reply)
+{
+    if (th->flags & TCP_FLAG_RST) {
+        drop_socket_locked(s);
+        return false;
+    }
+    if (th->flags & TCP_FLAG_SYN) { // Our SYN|ACK was lost; send it again
+        *snap = *s;
+        snap->tcp_seq--;
+        *reply = TCP_FLAG_SYN | TCP_FLAG_ACK;
+        return false;
+    }
+    if (!(th->flags & TCP_FLAG_ACK) || ntohl(th->ack) != s->tcp_seq) {
+        return false;
+    }
+    struct net_socket *l = &sockets[s->listener_idx];
+    if (!l->in_use || l->state != SOCK_ST_LISTENING || l->local_port != s->local_port ||
+        l->accept_count >= NET_ACCEPT_QUEUE) {
+        drop_socket_locked(s);
+        return false;
+    }
+    s->state = SOCK_ST_ESTABLISHED;
+    l->accept_q[l->accept_tail] = (int)(s - sockets);
+    l->accept_tail = (l->accept_tail + 1) % NET_ACCEPT_QUEUE;
+    l->accept_count++;
+    proc_wakeup_io(l);
+    return true;
+}
+
 static void handle_tcp_packet(uint32_t src_ip_h, const uint8_t *pkt, size_t len)
 {
     if (len < sizeof(struct tcp_hdr)) {
@@ -620,15 +703,24 @@ static void handle_tcp_packet(uint32_t src_ip_h, const uint8_t *pkt, size_t len)
     size_t payload_len = len - hdr_len;
 
     bool need_ack = false;
+    uint8_t reply = 0; // Flags of a reply other than a plain ACK
     struct net_socket snap;
 
     spin_lock(&net_lock);
+    bool matched = false;
     for (int i = 0; i < NET_MAX_SOCKETS; i++) {
         struct net_socket *s = &sockets[i];
-        if (!s->in_use || s->type != SOCK_STREAM || s->is_loopback) {
+        if (!s->in_use || s->type != SOCK_STREAM || s->is_loopback || s->state == SOCK_ST_LISTENING) {
             continue;
         }
         if (s->local_port == dst_port && s->peer_ip == src_ip_h && s->peer_port == src_port) {
+            matched = true;
+            if (s->state == SOCK_ST_SYN_RCVD) {
+                if (!passive_open_step_locked(s, th, &snap, &reply)) {
+                    break; // Still in the handshake, or dropped
+                }
+                // Established; the ACK may carry data, handled below
+            }
             if (s->state == SOCK_ST_SYN_SENT && (th->flags & TCP_FLAG_RST)) {
                 connect_done_locked(s, ECONNREFUSED);
             } else if (s->state == SOCK_ST_SYN_SENT && (th->flags & (TCP_FLAG_SYN | TCP_FLAG_ACK)) == (TCP_FLAG_SYN | TCP_FLAG_ACK)) {
@@ -662,9 +754,27 @@ static void handle_tcp_packet(uint32_t src_ip_h, const uint8_t *pkt, size_t len)
             break;
         }
     }
+    if (!matched && (th->flags & (TCP_FLAG_SYN | TCP_FLAG_ACK | TCP_FLAG_RST)) == TCP_FLAG_SYN) {
+        passive_open_locked(src_ip_h, src_port, dst_port, seq, &snap, &reply);
+    } else if (!matched && !(th->flags & TCP_FLAG_RST)) {
+        // Nothing here has this connection: tell the peer, as RFC 793 asks.
+        memset(&snap, 0, sizeof(snap));
+        snap.local_port = dst_port;
+        snap.peer_ip = src_ip_h;
+        snap.peer_port = src_port;
+        if (th->flags & TCP_FLAG_ACK) {
+            snap.tcp_seq = ntohl(th->ack);
+            reply = TCP_FLAG_RST;
+        } else {
+            snap.tcp_ack = seq + (uint32_t)payload_len + ((th->flags & TCP_FLAG_SYN) ? 1 : 0);
+            reply = TCP_FLAG_RST | TCP_FLAG_ACK;
+        }
+    }
     spin_unlock(&net_lock);
 
-    if (need_ack) {
+    if (reply) {
+        send_tcp_segment(&snap, reply, NULL, 0);
+    } else if (need_ack) {
         send_tcp_segment(&snap, TCP_FLAG_ACK, NULL, 0);
     }
 }
@@ -815,6 +925,44 @@ static uint16_t alloc_ephemeral_port_locked(void)
     return 50000;
 }
 
+// Frees a socket slot. A loopback peer sees the end of the stream.
+static void drop_socket_locked(struct net_socket *s)
+{
+    int idx = (int)(s - sockets);
+    if (s->is_loopback && s->peer_idx >= 0 && s->peer_idx < NET_MAX_SOCKETS) {
+        struct net_socket *peer = &sockets[s->peer_idx];
+        if (peer->in_use && peer->peer_idx == idx) {
+            peer->peer_closed = true;
+            peer->peer_idx = -1;
+            proc_wakeup_io(peer);
+        }
+    }
+    if (s->rx_buf) {
+        kfree(s->rx_buf);
+    }
+    if (s->udp_q) {
+        kfree(s->udp_q);
+    }
+    memset(s, 0, sizeof(*s));
+    s->peer_idx = -1;
+}
+
+// Connections that a closing listener never accepted, finished or still in the handshake, go
+// with it. Their peers are not told; they time out.
+static void drop_unaccepted_locked(struct net_socket *listener)
+{
+    int idx = (int)(listener - sockets);
+    for (; listener->accept_count > 0; listener->accept_count--) {
+        drop_socket_locked(&sockets[listener->accept_q[listener->accept_head]]);
+        listener->accept_head = (listener->accept_head + 1) % NET_ACCEPT_QUEUE;
+    }
+    for (int i = 0; i < NET_MAX_SOCKETS; i++) {
+        if (sockets[i].in_use && sockets[i].state == SOCK_ST_SYN_RCVD && sockets[i].listener_idx == idx) {
+            drop_socket_locked(&sockets[i]);
+        }
+    }
+}
+
 static void sock_vnode_release(struct vnode *vn)
 {
     int idx = (int)((struct net_socket *)vn->priv - sockets);
@@ -827,27 +975,13 @@ static void sock_vnode_release(struct vnode *vn)
         spin_lock(&proc_lock);
         timer_cancel_locked(&s->syn_timer);
         spin_unlock(&proc_lock);
-        if (s->type == SOCK_STREAM && s->state == SOCK_ST_ESTABLISHED) {
-            if (s->is_loopback && s->peer_idx >= 0 && s->peer_idx < NET_MAX_SOCKETS) {
-                struct net_socket *peer = &sockets[s->peer_idx];
-                if (peer->in_use && peer->peer_idx == idx) {
-                    peer->peer_closed = true;
-                    peer->peer_idx = -1;
-                    proc_wakeup_io(peer);
-                }
-            } else if (!s->is_loopback && !s->tx_closed) {
-                snap = *s;
-                send_fin = true;
-            }
+        if (s->type == SOCK_STREAM && s->state == SOCK_ST_ESTABLISHED && !s->is_loopback && !s->tx_closed) {
+            snap = *s;
+            send_fin = true;
+        } else if (s->state == SOCK_ST_LISTENING) {
+            drop_unaccepted_locked(s);
         }
-        if (s->rx_buf) {
-            kfree(s->rx_buf);
-        }
-        if (s->udp_q) {
-            kfree(s->udp_q);
-        }
-        memset(s, 0, sizeof(*s));
-        s->peer_idx = -1;
+        drop_socket_locked(s);
     }
     spin_unlock(&net_lock);
 
