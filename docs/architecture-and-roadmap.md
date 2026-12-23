@@ -290,13 +290,21 @@ vOS/
 - **CPU-time timers** fire within well under a millisecond: CPU-time clocks include the slices running on other harts, and their timers interrupt at the earliest moment the clock can reach the expiry. `clock_nanosleep` supports process CPU-time clocks, timerfds accept `TFD_TIMER_CANCEL_ON_SET`, absolute wall-clock futex waits follow `clock_settime`, ignoring a signal discards its pending instances (queued real-time signals included), and `CLOCK_TAI`, `CLOCK_REALTIME_ALARM`, and `CLOCK_BOOTTIME_ALARM` can be used.
 - New cases in `kernel_test`, `pty_test`, `unix_test` (`cycles`, `emfile`, `connect`), and `timer_test` (`cpu-precision`, `cpu-sleep`, `clock-set`, `ignore`). The smoke harness gives the guest a TCP echo service at 10.0.2.100:7.
 
+### Phase 16: A Practical System (Completed)
+
+- **Vim 9.1** (`toolchain/build_vim.sh`): huge features with the built-in terminal, against the static ncurses. Its runtime files, without spell files, translations, and tests, are in `/usr/share/vim/vim91`, and `/usr/share/vim/vimrc` turns on syntax highlighting and filetype plugins. `vi`, `view`, and `vimdiff` start Vim; `xxd` comes with it.
+- **vLang in Vim:** the vLang repository's `editors/vim` plugin (filetype detection, highlighting including `f"..."` interpolation, indentation, comment settings) is part of the runtime, so `.vl` files are highlighted out of the box.
+- **clang and clang++ 19** (`toolchain/build_clang_target.sh`) run on vOS: a single-threaded build with only the RISC-V backend that defaults to `ld.lld`, compiler-rt, libunwind, and libc++ and links statically. `/usr` holds the compiler's headers, builtins, `crtbegin`/`crtend`, the libc++ libraries, and musl's headers and libraries; `cc` and `c++` name clang. A C program compiles and links in about 1.5 s under QEMU, C++ with the standard library in about 20 s.
+- **More tools:** GNU make 4.4.1, tmux 3.5a (with a static libevent), and htop 3.3.0 (`toolchain/build_tools.sh`) in `/usr/bin`; BusyBox adds `wget`, `httpd`, `telnet`, `nslookup`, `lsof`, `script`, `hexedit`, `ts`, and `sha3sum`. ncurses has built-in entries for `xterm-256color`, `screen`, and `tmux`, since there is no terminfo database. htop is patched to read `/proc/PID/stat` when there is no `task` directory and to survive a NaN CPU share; BusyBox `script` uses `/dev/ptmx`. The kernel adds `prctl` for the process name (`PR_SET_NAME`/`PR_GET_NAME`), which tmux sets.
+- The disk image is 512 MiB. New smoke groups: `tools` (Vim editing a vLang file, the new applets), `extras` (make, a detached tmux session, htop's process list) and `clang` (C, C++ with exceptions and the standard library, make driving clang), which has longer time limits.
+
 ---
 
-## 7. Next Horizons (Post-Phase 15)
+## 7. Next Horizons (Post-Phase 16)
 
 The target is the mandatory part of **POSIX.1-2024** plus threads, `mmap`, and job control, measured with musl `libc-test` and the Open POSIX Test Suite. The user-facing goals, a complete Bash environment and **fish**, are reached.
 
-1. **Phase 16, a practical system:** Vim and other everyday tools, a vLang syntax plugin for Vim, and clang/clang++ running on vOS.
+1. **Faster native compiling:** a terminfo database, precompiled headers or modules for libc++, and threads in clang once vOS has more harts.
 2. **fish 4:** it is written in Rust and needs a Rust target for vOS first.
 3. **Later:** full TCP (retransmission, congestion control, passive open over VirtIO-net), DNS, dynamic linking, and ASLR.
 
