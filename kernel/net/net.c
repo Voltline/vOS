@@ -813,10 +813,13 @@ static void sock_vnode_release(struct vnode *vn)
     kfree(vn);
 }
 
+static short sock_vnode_poll(struct vnode *vn, int flags, short events);
+
 static const struct vnode_ops net_socket_ops = {
     .read = sock_vnode_read,
     .write = sock_vnode_write,
     .release = sock_vnode_release,
+    .poll = sock_vnode_poll,
 };
 
 static struct vnode *make_socket_vnode(int idx)
@@ -1293,8 +1296,9 @@ int net_socket_shutdown(struct vnode *vn, int how)
     return 0;
 }
 
-short net_socket_poll(struct vnode *vn, short events)
+static short sock_vnode_poll(struct vnode *vn, int flags, short events)
 {
+    (void)flags;
     spin_lock(&net_lock);
     struct net_socket *s = get_sock(vn, NULL);
     short revents = 0;

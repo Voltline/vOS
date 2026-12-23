@@ -45,4 +45,3 @@ ssize_t net_socket_recvfrom(struct vnode *vn, void *buf, size_t len,
 int net_socket_getsockname(struct vnode *vn, struct sockaddr_in *out_addr);
 int net_socket_getpeername(struct vnode *vn, struct sockaddr_in *out_addr);
 int net_socket_shutdown(struct vnode *vn, int how);
-short net_socket_poll(struct vnode *vn, short events);

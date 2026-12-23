@@ -336,11 +336,6 @@ static ssize_t tty_write(struct vnode *vn, size_t offset, const void *buf, size_
     return (ssize_t)len;
 }
 
-const struct vnode_ops tty_ops = {
-    .read = tty_read,
-    .write = tty_write,
-};
-
 int tty_session(void)
 {
     return session;
@@ -351,8 +346,10 @@ int tty_foreground(void)
     return fg_pgid;
 }
 
-short tty_poll_events(short events)
+static short tty_poll(struct vnode *vn, int flags, short events)
 {
+    (void)vn;
+    (void)flags;
     spin_lock(&tty_lock);
     short revents = (short)(events & POLLOUT);
     if ((events & POLLIN) && input_ready()) {
@@ -397,11 +394,10 @@ static void set_termios(const struct linux_termios *nt, bool flush)
     proc_wakeup_io(&in_queue);
 }
 
-int tty_ioctl(struct file *f, unsigned long req, vaddr_t arg_va, paddr_t root_pt)
+static int tty_ioctl(struct vnode *vn, unsigned long req, vaddr_t arg_va)
 {
-    if (!f->vnode || f->vnode->ops != &tty_ops) {
-        return -ENOTTY;
-    }
+    (void)vn;
+    paddr_t root_pt = proc_current()->root_pt;
     struct proc_group *g = proc_current()->group;
     int err;
 
@@ -485,3 +481,10 @@ int tty_ioctl(struct file *f, unsigned long req, vaddr_t arg_va, paddr_t root_pt
         return -ENOTTY;
     }
 }
+
+const struct vnode_ops tty_ops = {
+    .read = tty_read,
+    .write = tty_write,
+    .poll = tty_poll,
+    .ioctl = tty_ioctl,
+};

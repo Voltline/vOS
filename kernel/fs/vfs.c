@@ -7,7 +7,6 @@
 #include "net.h"
 #include "proc.h"
 #include "syscall.h"
-#include "tty.h"
 
 #define NLINK_MAX 65000U
 
@@ -1335,18 +1334,15 @@ ssize_t vfs_getdents64(struct file *f, void *buf, size_t len)
 
 short vfs_poll_events(struct file *f, short events)
 {
-    switch (f->vnode->type) {
-    case VNODE_CHARDEV:
-        if (f->vnode->ops == &tty_ops) {
-            return tty_poll_events(events);
-        }
-        break;
-    case VNODE_PIPE:
+    const struct vnode_ops *ops = f->vnode->ops;
+    if (f->flags & O_PATH) {
+        return POLLNVAL;
+    }
+    if (f->vnode->type == VNODE_PIPE) { // A named FIFO has the operations of its file system
         return pipe_poll(f->vnode, f->flags, events);
-    case VNODE_SOCKET:
-        return net_socket_poll(f->vnode, events);
-    default:
-        break;
+    }
+    if (ops && ops->poll) {
+        return ops->poll(f->vnode, f->flags, events);
     }
     return (short)(events & (POLLIN | POLLOUT)); // Files and directories never block
 }

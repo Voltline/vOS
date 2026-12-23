@@ -42,6 +42,9 @@
 #define TIOCGWINSZ  0x5413UL
 #define TIOCSWINSZ  0x5414UL
 #define FIONREAD    0x541BUL
+#define FIONBIO     0x5421UL
+#define FIONCLEX    0x5450UL
+#define FIOCLEX     0x5451UL
 
 // termios flags
 #define TERMIOS_INLCR  0000100U
@@ -187,6 +190,11 @@ struct linux_dirent64 {
 // pipes, sockets, and devices. The VFS layer performs permission and type checks, and keeps
 // link counts, timestamps, and directory parents up to date.
 struct vnode_ops {
+    // Pipes, sockets, devices, and other files that are not plain data. Both run without the VFS
+    // mutex. Without poll() a file is always ready; without ioctl() requests fail with -ENOTTY.
+    // Whatever makes a file ready calls proc_wakeup_io().
+    short (*poll)(struct vnode *vn, int flags, short events);
+    int (*ioctl)(struct vnode *vn, unsigned long req, vaddr_t arg_va);
     ssize_t (*read)(struct vnode *vn, size_t offset, void *buf, size_t len, int flags);
     ssize_t (*write)(struct vnode *vn, size_t offset, const void *buf, size_t len, int flags);
     int (*truncate)(struct vnode *vn, size_t new_size);
@@ -318,9 +326,9 @@ struct vnode *procfs_create_root(void);
 // kernel/fs/pipe.c
 extern const struct vnode_ops pipe_ops;
 int vfs_pipe(struct file **out_r, struct file **out_w);
+short pipe_poll(struct vnode *vn, int flags, short events);
 int pipe_open_fifo(struct vnode *vn, int flags); // May block for a peer
 void pipe_close_end(struct vnode *vn, int flags);
-short pipe_poll(struct vnode *vn, int flags, short events);
 ssize_t pipe_read(struct vnode *vn, size_t offset, void *buf, size_t len, int flags);
 ssize_t pipe_write(struct vnode *vn, size_t offset, const void *buf, size_t len, int flags);
 

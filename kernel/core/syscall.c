@@ -939,7 +939,23 @@ static long sys_ioctl(int fd, unsigned long req, vaddr_t arg_va)
     if (!f) {
         return -EBADF;
     }
-    return tty_ioctl(f, req, arg_va, p->root_pt);
+    switch (req) {
+    case FIOCLEX:
+    case FIONCLEX:
+        return proc_fd_set_flags(p, fd, req == FIOCLEX ? FD_CLOEXEC : 0);
+    case FIONBIO: {
+        int32_t on = 0;
+        if (!copy_from_user(p->root_pt, &on, arg_va, sizeof(on))) {
+            return -EFAULT;
+        }
+        f->flags = on ? f->flags | O_NONBLOCK : f->flags & ~O_NONBLOCK;
+        return 0;
+    }
+    default:
+        break;
+    }
+    const struct vnode_ops *ops = f->vnode->ops;
+    return ops && ops->ioctl ? ops->ioctl(f->vnode, req, arg_va) : -ENOTTY;
 }
 
 struct linux_pollfd {
