@@ -153,9 +153,9 @@ static inline long sys_sched_yield(void)
     return syscall6(SYS_sched_yield, 0, 0, 0, 0, 0, 0);
 }
 
-static inline long sys_vos_spawn(const char *path)
+static inline long sys_vos_spawn(const char *path, const char *const *argv)
 {
-    return syscall6(SYS_vos_spawn, (long)path, 0, 0, 0, 0, 0);
+    return syscall6(SYS_vos_spawn, (long)path, (long)argv, 0, 0, 0, 0);
 }
 
 static inline long sys_wait4(int pid, int32_t *wstatus)

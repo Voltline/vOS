@@ -1,5 +1,5 @@
-// FILE: kernel/kernel.c
-// vOS RV64 kernel entry point
+// FILE: kernel/core/kernel.c
+// vOS RV64 kernel entry point (loads /bin/init from persistent vFS over VirtIO-blk)
 
 #include "common.h"
 #include "format.h"
@@ -8,18 +8,10 @@
 #include "proc.h"
 #include "trap.h"
 #include "vfs.h"
+#include "vfs_disk.h"
+#include "virtio.h"
 
 extern char __bss[], __bss_end[], __stack_top[];
-extern const uint8_t _binary_user_init_elf_start[];
-extern const uint8_t _binary_user_init_elf_end[];
-extern const uint8_t _binary_user_hello_elf_start[];
-extern const uint8_t _binary_user_hello_elf_end[];
-extern const uint8_t _binary_user_musl_test_elf_start[];
-extern const uint8_t _binary_user_musl_test_elf_end[];
-extern const uint8_t _binary_user_l25_hello_elf_start[];
-extern const uint8_t _binary_user_l25_hello_elf_end[];
-extern const uint8_t _binary_user_sh_elf_start[];
-extern const uint8_t _binary_user_sh_elf_end[];
 
 static void mm_self_test(void)
 {
@@ -77,7 +69,6 @@ static void mm_self_test(void)
     }
     free_page(backing_pa);
 
-    // Quick kheap allocation, coalescing, and zero-fill check.
     char *h1 = (char *)kzalloc(128);
     char *h2 = (char *)kzalloc(256);
     if (!h1 || !h2 || h1[0] != 0 || h2[255] != 0) {
@@ -109,26 +100,39 @@ void kernel_main(void)
     mm_self_test();
 
     vfs_init();
-    size_t init_size = (size_t)(_binary_user_init_elf_end - _binary_user_init_elf_start);
-    size_t hello_size = (size_t)(_binary_user_hello_elf_end - _binary_user_hello_elf_start);
-    size_t musl_size = (size_t)(_binary_user_musl_test_elf_end - _binary_user_musl_test_elf_start);
-    size_t l25_size = (size_t)(_binary_user_l25_hello_elf_end - _binary_user_l25_hello_elf_start);
-    size_t sh_size = (size_t)(_binary_user_sh_elf_end - _binary_user_sh_elf_start);
-    if (vfs_register_ro_file("/bin/init", _binary_user_init_elf_start, init_size) != 0 ||
-        vfs_register_ro_file("/bin/hello", _binary_user_hello_elf_start, hello_size) != 0 ||
-        vfs_register_ro_file("/bin/musl_test", _binary_user_musl_test_elf_start, musl_size) != 0 ||
-        vfs_register_ro_file("/bin/l25_hello", _binary_user_l25_hello_elf_start, l25_size) != 0 ||
-        vfs_register_ro_file("/bin/sh", _binary_user_sh_elf_start, sh_size) != 0) {
-        PANIC("kernel_main: failed to register /bin images in VFS");
+
+    if (!virtio_blk_init()) {
+        PANIC("kernel_main: no VirtIO-blk device found (attach disk.img via QEMU)");
     }
-    printf("[INIT] VFS ready (/dev/console, /dev/null, /tmp, /bin/{init,hello,musl_test,l25_hello,sh})\n");
+    printf("[INIT] VirtIO-blk ready: %lu sectors (%lu KiB)\n",
+           virtio_blk_capacity_sectors(),
+           (virtio_blk_capacity_sectors() * VIRTIO_BLK_SECTOR_SIZE) / 1024);
+
+    struct vnode *disk_root = vfs_disk_mount();
+    if (!disk_root) {
+        PANIC("kernel_main: failed to mount vFS v1 on VirtIO-blk");
+    }
+    vfs_mount_vnode("/disk", disk_root);
+
+    // Mount /bin and /home directly from persistent vFS disk root.
+    struct vnode *disk_bin = disk_root->ops->lookup(disk_root, "bin");
+    struct vnode *disk_home = disk_root->ops->lookup(disk_root, "home");
+    if (!disk_bin) {
+        PANIC("kernel_main: /bin missing from vFS disk image");
+    }
+    vfs_mount_vnode("/bin", disk_bin);
+    if (disk_home) {
+        vfs_mount_vnode("/home", disk_home);
+    }
+    printf("[INIT] VFS ready (/dev, /tmp, /disk, /bin, /home mounted on vFS v1)\n");
 
     proc_init();
     timer_init();
 
-    int init_pid = proc_spawn_path("/bin/init");
+    size_t pages_before_init = pmm_free_pages();
+    int init_pid = proc_spawn_path("/bin/init", 0, NULL);
     if (init_pid <= 0) {
-        PANIC("kernel_main: failed to spawn /bin/init (err=%d)", init_pid);
+        PANIC("kernel_main: failed to spawn /bin/init from disk (err=%d)", init_pid);
     }
 
     while (proc_has_runnable_user() || timer_ticks() == 0) {
@@ -145,7 +149,8 @@ void kernel_main(void)
         PANIC("kernel_main: /bin/init exited abnormally (code=%d)", init_exit);
     }
 
-    printf("[TEST] kernel: PASS (init=%d, timer_ticks=%lu)\n", init_exit, timer_ticks());
+    printf("[TEST] kernel: PASS (init=%d, timer_ticks=%lu, free_pages=%lu/%lu)\n",
+           init_exit, timer_ticks(), pmm_free_pages(), pages_before_init);
 
     for (;;) {
         WRITE_CSR(sstatus, READ_CSR(sstatus) | SSTATUS_SIE);

@@ -438,12 +438,33 @@ static void register_chardev(const char *path, const struct vnode_ops *ops)
     tmpfs_dir_link(parent, leaf, vn);
 }
 
+int vfs_mount_vnode(const char *path, struct vnode *target)
+{
+    if (!target) {
+        return -EINVAL;
+    }
+    struct vnode *parent = NULL;
+    char leaf[VFS_MAX_NAME];
+    int err = vfs_resolve_parent(path, &parent, leaf);
+    if (err != 0 || leaf[0] == '\0' || parent->type != VNODE_DIR) {
+        return err != 0 ? err : -EINVAL;
+    }
+    struct tmpfs_node *tn = (struct tmpfs_node *)parent->priv;
+    for (struct tmpfs_entry *e = tn->children; e; e = e->next) {
+        if (strcmp(e->name, leaf) == 0) {
+            e->vnode = target;
+            return 0;
+        }
+    }
+    tmpfs_dir_link(parent, leaf, target);
+    return 0;
+}
+
 void vfs_init(void)
 {
     root_vnode = tmpfs_alloc_vnode(VNODE_DIR);
     vfs_mkdir("/dev");
     vfs_mkdir("/tmp");
-    vfs_mkdir("/bin");
     register_chardev("/dev/console", &console_ops);
     register_chardev("/dev/null", &null_ops);
 }

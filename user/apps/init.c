@@ -99,8 +99,8 @@ void _start(void)
     }
 
     // 6. Test ADR-04 spawn from VFS (/bin/hello) + wait4 reaping.
-    long c1 = sys_vos_spawn("/bin/hello");
-    long c2 = sys_vos_spawn("/bin/hello");
+    long c1 = sys_vos_spawn("/bin/hello", (const char *const *)0);
+    long c2 = sys_vos_spawn("/bin/hello", (const char *const *)0);
     if (c1 <= 0 || c2 <= 0 || c1 == c2) {
         fail("vos_spawn /bin/hello failed");
     }
@@ -117,7 +117,7 @@ void _start(void)
     write_str("[TEST] phase3: PASS\n");
 
     // 7. Phase 4: Spawn musl-linked standard C executable (/bin/musl_test).
-    long cm = sys_vos_spawn("/bin/musl_test");
+    long cm = sys_vos_spawn("/bin/musl_test", (const char *const *)0);
     if (cm <= 0) {
         fail("vos_spawn /bin/musl_test failed");
     }
@@ -127,7 +127,7 @@ void _start(void)
     }
 
     // 8. Phase 5: Spawn native L25 executable (/bin/l25_hello).
-    long cl = sys_vos_spawn("/bin/l25_hello");
+    long cl = sys_vos_spawn("/bin/l25_hello", (const char *const *)0);
     if (cl <= 0) {
         fail("vos_spawn /bin/l25_hello failed");
     }
@@ -137,7 +137,7 @@ void _start(void)
     }
 
     // 9. Launch interactive shell (/bin/sh).
-    long csh = sys_vos_spawn("/bin/sh");
+    long csh = sys_vos_spawn("/bin/sh", (const char *const *)0);
     if (csh <= 0) {
         fail("vos_spawn /bin/sh failed");
     }

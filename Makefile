@@ -1,4 +1,4 @@
-# vOS RV64 Kernel and Userland Makefile
+# vOS RV64 Kernel, Userland, and vFS Disk Image Makefile
 
 BUILD_DIR  := build
 SYSROOT    := sysroot
@@ -7,6 +7,7 @@ USER_DIR   := user
 
 KERNEL_ELF := $(BUILD_DIR)/kernel.elf
 KERNEL_MAP := $(BUILD_DIR)/kernel.map
+DISK_IMG   := $(BUILD_DIR)/disk.img
 LINKER_LD  := $(KERNEL_DIR)/arch/riscv/kernel.ld
 
 USER_LD            := $(USER_DIR)/linker/user.ld
@@ -38,7 +39,6 @@ COMMON_FLAGS := -std=c11 -O2 -g3 -Wall -Wextra -Werror \
 
 KERNEL_CFLAGS := $(COMMON_FLAGS) -I$(KERNEL_DIR)/include
 USER_CFLAGS   := $(COMMON_FLAGS) -I$(USER_DIR)/include
-ASFLAGS       := --target=riscv64 -march=rv64imac -mabi=lp64 -mcmodel=medany
 LDFLAGS       := -T $(LINKER_LD) -Map=$(KERNEL_MAP)
 
 KERNEL_C_SRCS := \
@@ -51,11 +51,11 @@ KERNEL_C_SRCS := \
 	$(KERNEL_DIR)/mm/kheap.c \
 	$(KERNEL_DIR)/proc/proc.c \
 	$(KERNEL_DIR)/proc/elf.c \
-	$(KERNEL_DIR)/fs/vfs.c
+	$(KERNEL_DIR)/fs/vfs.c \
+	$(KERNEL_DIR)/fs/vfs_disk.c \
+	$(KERNEL_DIR)/drivers/virtio_blk.c
 
-KERNEL_C_OBJS  := $(patsubst $(KERNEL_DIR)/%.c,$(BUILD_DIR)/kernel/%.o,$(KERNEL_C_SRCS))
-USER_EMBED_OBJ := $(BUILD_DIR)/kernel/arch/riscv/user_embed.o
-KERNEL_OBJS    := $(KERNEL_C_OBJS) $(USER_EMBED_OBJ)
+KERNEL_OBJS := $(patsubst $(KERNEL_DIR)/%.c,$(BUILD_DIR)/kernel/%.o,$(KERNEL_C_SRCS))
 
 USER_ELFS := \
 	$(USER_INIT_ELF) \
@@ -64,11 +64,18 @@ USER_ELFS := \
 	$(USER_L25_HELLO_ELF) \
 	$(USER_SH_ELF)
 
-.PHONY: all kernel musl l25rt objs run test clean distclean
+QEMU_FLAGS := -machine virt -bios default -nographic --no-reboot \
+              -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
+              -device virtio-blk-device,drive=hd0 \
+              -kernel $(KERNEL_ELF)
 
-all: kernel
+.PHONY: all kernel disk musl l25rt objs run test clean distclean
+
+all: kernel disk
 
 kernel: $(KERNEL_ELF)
+
+disk: $(DISK_IMG)
 
 musl: $(MUSL_LIBC) $(BUILTINS_LIB)
 
@@ -113,9 +120,13 @@ $(USER_L25_HELLO_ELF): $(USER_DIR)/apps/l25_hello.l25 $(L25RT_LIB)
 	@mkdir -p $(dir $@)
 	$(L25_VOS) $< -o $@
 
-$(USER_EMBED_OBJ): $(KERNEL_DIR)/arch/riscv/user_embed.S $(USER_ELFS)
-	@mkdir -p $(dir $@)
-	$(CC) $(ASFLAGS) -c $< -o $@
+$(DISK_IMG): $(USER_ELFS) toolchain/mkvfs.py
+	python3 toolchain/mkvfs.py -o $@ --size-mb 4 \
+		--file /bin/init=$(USER_INIT_ELF) \
+		--file /bin/hello=$(USER_HELLO_ELF) \
+		--file /bin/musl_test=$(USER_MUSL_TEST_ELF) \
+		--file /bin/l25_hello=$(USER_L25_HELLO_ELF) \
+		--file /bin/sh=$(USER_SH_ELF)
 
 $(BUILD_DIR)/kernel/%.o: $(KERNEL_DIR)/%.c
 	@mkdir -p $(dir $@)
@@ -125,15 +136,14 @@ $(KERNEL_ELF): $(KERNEL_OBJS) $(LINKER_LD)
 	@mkdir -p $(dir $@)
 	$(LD_LLD) $(LDFLAGS) -o $@ $(KERNEL_OBJS)
 
-run: $(KERNEL_ELF)
-	$(QEMU) -machine virt -bios default -nographic -serial mon:stdio --no-reboot \
-		-kernel $(KERNEL_ELF)
+run: $(KERNEL_ELF) $(DISK_IMG)
+	$(QEMU) -serial mon:stdio $(QEMU_FLAGS)
 
-test: $(KERNEL_ELF)
-	python3 tests/smoke.py $(KERNEL_ELF)
+test: $(KERNEL_ELF) $(DISK_IMG)
+	python3 tests/smoke.py $(KERNEL_ELF) $(DISK_IMG)
 
 clean:
-	rm -rf $(BUILD_DIR)/kernel $(BUILD_DIR)/user $(KERNEL_ELF) $(KERNEL_MAP) $(USER_ELFS)
+	rm -rf $(BUILD_DIR)/kernel $(BUILD_DIR)/user $(KERNEL_ELF) $(KERNEL_MAP) $(DISK_IMG) $(USER_ELFS)
 
 distclean:
 	rm -rf $(BUILD_DIR) $(SYSROOT)

@@ -9,8 +9,9 @@ extern char __rodata_start[], __rodata_end[];
 extern char __data_start[], __data_end[];
 extern char __free_ram[], __free_ram_end[];
 
-// QEMU virt UART0 MMIO base address
-#define VIRT_UART0_BASE 0x10000000UL
+// QEMU virt MMIO base addresses (UART0 at 0x10000000, VirtIO0..7 at 0x10001000..0x10008000)
+#define VIRT_MMIO_BASE  0x10000000UL
+#define VIRT_MMIO_PAGES 9UL
 
 static paddr_t kernel_root_pt = 0;
 
@@ -61,10 +62,56 @@ paddr_t vmm_create_user_table(void)
     // All entries under L2[2] lack PTE_U, so U-mode cannot access them.
     upt[2] = kpt[2];
 
-    // Map UART0 MMIO privately under L2[0] so user processes never share L1 tables
-    // for low user virtual addresses (0x00000000..0x3FFFFFFF).
-    vmm_map_page(user_root, VIRT_UART0_BASE, VIRT_UART0_BASE, PTE_R | PTE_W | PTE_G);
+    // Map QEMU virt MMIO pages (UART0 + VirtIO0..7) privately under L2[0] so user
+    // processes never share L1 tables for low user virtual addresses.
+    for (size_t i = 0; i < VIRT_MMIO_PAGES; i++) {
+        vaddr_t mmio = VIRT_MMIO_BASE + i * PAGE_SIZE;
+        vmm_map_page(user_root, mmio, mmio, PTE_R | PTE_W | PTE_G);
+    }
     return user_root;
+}
+
+static void free_pt_level(paddr_t pt_pa, int level)
+{
+    uint64_t *pt = (uint64_t *)(uintptr_t)pt_pa;
+    for (size_t i = 0; i < 512; i++) {
+        uint64_t entry = pt[i];
+        if ((entry & PTE_V) == 0) {
+            continue;
+        }
+        paddr_t child_pa = pte_to_pa(entry);
+        if (pte_is_leaf(entry)) {
+            // Only free user-owned leaf pages (never kernel/MMIO pages).
+            if (entry & PTE_U) {
+                free_page(child_pa);
+            }
+        } else if (level > 0) {
+            free_pt_level(child_pa, level - 1);
+        }
+    }
+    free_page(pt_pa);
+}
+
+void vmm_destroy_user_table(paddr_t root_pt)
+{
+    if (!root_pt || root_pt == kernel_root_pt) {
+        return;
+    }
+    uint64_t *l2 = (uint64_t *)(uintptr_t)root_pt;
+    for (size_t i = 0; i < 512; i++) {
+        // L2[2] is the shared kernel RAM mapping (0x80000000..0xBFFFFFFF); do not free.
+        if (i == 2) {
+            continue;
+        }
+        uint64_t entry = l2[i];
+        if ((entry & PTE_V) == 0) {
+            continue;
+        }
+        if (!pte_is_leaf(entry)) {
+            free_pt_level(pte_to_pa(entry), 1);
+        }
+    }
+    free_page(root_pt);
 }
 
 void vmm_map_page(paddr_t root_pt, vaddr_t va, paddr_t pa, uint64_t flags)
@@ -255,8 +302,9 @@ void vmm_init(void)
     vmm_map_range(kernel_root_pt, free_ram, free_ram,
                   (size_t)(free_ram_end - free_ram), PTE_R | PTE_W | PTE_G);
 
-    // Identity-map QEMU virt UART0 MMIO page for upcoming direct console support.
-    vmm_map_page(kernel_root_pt, VIRT_UART0_BASE, VIRT_UART0_BASE, PTE_R | PTE_W | PTE_G);
+    // Identity-map QEMU virt MMIO pages (UART0 + VirtIO0..7).
+    vmm_map_range(kernel_root_pt, VIRT_MMIO_BASE, VIRT_MMIO_BASE,
+                  VIRT_MMIO_PAGES * PAGE_SIZE, PTE_R | PTE_W | PTE_G);
 
     vmm_switch(kernel_root_pt);
 }

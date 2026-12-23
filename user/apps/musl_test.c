@@ -12,8 +12,12 @@
 
 int main(int argc, char **argv)
 {
-    printf("[MUSL] hello from musl libc! pid=%d argc=%d argv0=%s\n",
+    printf("[MUSL] hello from musl libc! pid=%d argc=%d argv0=%s",
            getpid(), argc, (argc > 0 && argv[0]) ? argv[0] : "(null)");
+    for (int i = 1; i < argc; i++) {
+        printf(" argv%d=%s", i, argv[i]);
+    }
+    printf("\n");
 
     // 1. Verify uname()
     struct utsname uts;

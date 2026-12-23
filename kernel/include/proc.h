@@ -9,6 +9,8 @@
 
 #define PROC_MAX          16
 #define PROC_MAX_FDS      32
+#define PROC_MAX_ARGS     16
+#define PROC_ARG_MAX_LEN  128
 #define PROC_KSTACK_PAGES 2
 #define PROC_KSTACK_SIZE  (PROC_KSTACK_PAGES * 4096UL)
 
@@ -63,8 +65,8 @@ struct process {
 void proc_init(void);
 struct process *proc_current(void);
 struct process *proc_spawn_elf(const void *elf_data, size_t elf_size,
-                               int parent_pid, const char *argv0);
-int proc_spawn_path(const char *path);
+                               int parent_pid, int argc, const char *const *argv);
+int proc_spawn_path(const char *path, int argc, const char *const *argv);
 int proc_wait(int target_pid, int *out_exit_code);
 void proc_yield(void);
 void proc_exit(int exit_code);

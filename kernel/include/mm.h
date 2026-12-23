@@ -34,6 +34,7 @@ void vmm_init(void);
 paddr_t vmm_kernel_root(void);
 paddr_t vmm_create_table(void);
 paddr_t vmm_create_user_table(void);
+void vmm_destroy_user_table(paddr_t root_pt);
 void vmm_map_page(paddr_t root_pt, vaddr_t va, paddr_t pa, uint64_t flags);
 void vmm_map_range(paddr_t root_pt, vaddr_t va, paddr_t pa, size_t size, uint64_t flags);
 void vmm_unmap_page(paddr_t root_pt, vaddr_t va);

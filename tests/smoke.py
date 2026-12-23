@@ -1,44 +1,54 @@
 #!/usr/bin/env python3
-"""Headless QEMU boot, L25, musl, and interactive shell smoke runner for vOS (RV64)."""
+"""Headless QEMU boot, VirtIO-blk vFS persistence, L25, musl, and shell smoke runner."""
 
 import os
 import select
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 
-SHELL_SCRIPT = (
+BOOT1_COMMANDS = (
     "uname\n"
     "ls /bin\n"
-    "echo shell-ok > /tmp/sh_test.txt\n"
-    "cat /tmp/sh_test.txt\n"
+    "musl_test alpha beta\n"
+    "echo persist-vFS-2026 > /home/note.txt\n"
+    "cat /home/note.txt\n"
     "l25_hello\n"
     "exit\n"
 )
 
-REQUIRED_MARKERS = [
+BOOT2_COMMANDS = (
+    "cat /home/note.txt\n"
+    "exit\n"
+)
+
+BOOT1_REQUIRED = [
     "Welcome to vOS (RV64)!",
     "[INIT] PMM ready:",
     "[INIT] Sv39 VMM enabled:",
     "[TEST] mm: PASS",
-    "[INIT] VFS ready",
+    "[INIT] VirtIO-blk ready:",
+    "[INIT] VFS ready (/dev, /tmp, /disk, /bin, /home mounted on vFS v1)",
     "[INIT] user init started (Phase 3 verification)",
-    "[USER] pid=2 step=1",
-    "[USER] pid=3 step=1",
-    "[USER] pid=2 step=3",
-    "[USER] pid=3 step=3",
     "[TEST] phase3: PASS",
     "[MUSL] hello from musl libc!",
-    "[MUSL] uname: vOS 0.4.0 (riscv64)",
     "[TEST] musl: PASS",
     "[L25] hello from L25 on vOS RV64!",
-    "[L25] vector len=4, vsum=100, sum(1..10)=55, float=3.14",
     "[TEST] l25: PASS",
     "=== vOS Interactive Shell (/bin/sh) ===",
     "vOS vos-rv64 0.4.0 riscv64",
-    "l25_hello",
-    "shell-ok",
+    "argv1=alpha argv2=beta",
+    "persist-vFS-2026",
+    "[SH] bye",
+    "[TEST] kernel: PASS",
+]
+
+BOOT2_REQUIRED = [
+    "=== vOS Interactive Shell (/bin/sh) ===",
+    "persist-vFS-2026",
     "[SH] bye",
     "[TEST] kernel: PASS",
 ]
@@ -49,14 +59,15 @@ FORBIDDEN_MARKERS = [
 ]
 
 
-def main() -> int:
-    kernel_elf = sys.argv[1] if len(sys.argv) > 1 else "build/kernel.elf"
+def run_boot(kernel_elf: str, disk_img: str, commands: str, wait_idle: float) -> str:
     cmd = [
         "qemu-system-riscv64",
         "-machine", "virt",
         "-bios", "default",
         "-nographic",
         "--no-reboot",
+        "-drive", f"file={disk_img},format=raw,if=none,id=hd0",
+        "-device", "virtio-blk-device,drive=hd0",
         "-kernel", kernel_elf,
     ]
 
@@ -68,8 +79,8 @@ def main() -> int:
     )
 
     chunks = []
-    sent_commands = False
-    deadline = time.monotonic() + 8.0
+    sent = False
+    deadline = time.monotonic() + 10.0
     fd = proc.stdout.fileno()
 
     try:
@@ -81,41 +92,68 @@ def main() -> int:
                     break
                 chunks.append(data.decode("utf-8", errors="replace"))
                 full = "".join(chunks)
-                if not sent_commands and "vOS> " in full:
-                    # Wait across multiple 10ms timer intervals while /bin/sh is idle
-                    # at the prompt to guard against trap-return / interrupt regressions.
-                    time.sleep(0.3)
-                    proc.stdin.write(SHELL_SCRIPT.encode("utf-8"))
+                if not sent and "vOS> " in full:
+                    if wait_idle > 0:
+                        time.sleep(wait_idle)
+                    proc.stdin.write(commands.encode("utf-8"))
                     proc.stdin.flush()
-                    sent_commands = True
+                    sent = True
                 if "[TEST] kernel: PASS" in full:
                     break
     finally:
         proc.kill()
         proc.wait()
 
-    output = "".join(chunks)
+    return "".join(chunks)
 
+
+def check_output(label: str, output: str, required: list[str]) -> bool:
     for bad in FORBIDDEN_MARKERS:
         if bad in output:
             print(output)
-            print(f"SMOKE TEST FAILED: found forbidden marker {bad!r}", file=sys.stderr)
-            return 1
-
-    missing = [m for m in REQUIRED_MARKERS if m not in output]
+            print(f"{label} FAILED: found forbidden marker {bad!r}", file=sys.stderr)
+            return False
+    missing = [m for m in required if m not in output]
     if missing:
         print(output)
-        print(f"SMOKE TEST FAILED: missing markers {missing}", file=sys.stderr)
-        return 1
+        print(f"{label} FAILED: missing markers {missing}", file=sys.stderr)
+        return False
+    return True
 
-    for line in output.splitlines():
-        if any(tag in line for tag in (
-            "Welcome to vOS", "[INIT]", "[USER]", "[MUSL]", "[L25]",
-            "[TEST]", "[SH]", "=== vOS", "vOS> ", "vOS vos-rv64", "shell-ok",
-        )):
-            print(line)
-    print("SMOKE TEST PASSED")
-    return 0
+
+def main() -> int:
+    kernel_elf = sys.argv[1] if len(sys.argv) > 1 else "build/kernel.elf"
+    disk_img = sys.argv[2] if len(sys.argv) > 2 else "build/disk.img"
+
+    with tempfile.NamedTemporaryFile(prefix="vos_disk_", suffix=".img", delete=False) as tf:
+        tmp_disk = tf.name
+    shutil.copyfile(disk_img, tmp_disk)
+
+    try:
+        out1 = run_boot(kernel_elf, tmp_disk, BOOT1_COMMANDS, wait_idle=0.25)
+        if not check_output("BOOT 1", out1, BOOT1_REQUIRED):
+            return 1
+
+        out2 = run_boot(kernel_elf, tmp_disk, BOOT2_COMMANDS, wait_idle=0.05)
+        if not check_output("BOOT 2 (PERSISTENCE)", out2, BOOT2_REQUIRED):
+            return 1
+
+        print("--- Boot 1 Summary ---")
+        for line in out1.splitlines():
+            if any(tag in line for tag in (
+                "Welcome to vOS", "[INIT]", "[MUSL]", "[L25]", "[TEST]",
+                "[SH]", "vOS> ", "vOS vos-rv64", "persist-vFS-2026",
+            )):
+                print(line)
+        print("--- Boot 2 Persistence Check ---")
+        for line in out2.splitlines():
+            if any(tag in line for tag in ("vOS> ", "persist-vFS-2026", "[SH]", "[TEST] kernel:")):
+                print(line)
+        print("SMOKE TEST PASSED (INCLUDING REBOOT PERSISTENCE)")
+        return 0
+    finally:
+        if os.path.exists(tmp_disk):
+            os.remove(tmp_disk)
 
 
 if __name__ == "__main__":

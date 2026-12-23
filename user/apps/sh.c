@@ -14,11 +14,12 @@
 #define SYS_wait4     260
 #define SYS_vos_spawn 400
 
-static inline long vos_spawn(const char *path)
+static inline long vos_spawn(const char *path, const char *const *argv)
 {
     register long a0 __asm__("a0") = (long)path;
+    register long a1 __asm__("a1") = (long)argv;
     register long a7 __asm__("a7") = SYS_vos_spawn;
-    __asm__ __volatile__("ecall" : "+r"(a0) : "r"(a7) : "memory");
+    __asm__ __volatile__("ecall" : "+r"(a0) : "r"(a1), "r"(a7) : "memory");
     return a0;
 }
 
@@ -120,7 +121,7 @@ static void cmd_uname(void)
     }
 }
 
-static void cmd_exec(const char *cmd)
+static void cmd_exec(const char *cmd, char *rest)
 {
     char path[128];
     if (cmd[0] == '/') {
@@ -129,7 +130,29 @@ static void cmd_exec(const char *cmd)
         snprintf(path, sizeof(path), "/bin/%s", cmd);
     }
 
-    long child = vos_spawn(path);
+    const char *argv[16];
+    int argc = 0;
+    argv[argc++] = path;
+
+    char *p = rest;
+    while (p && *p && argc < 15) {
+        while (*p == ' ' || *p == '\t') {
+            p++;
+        }
+        if (*p == '\0') {
+            break;
+        }
+        argv[argc++] = p;
+        while (*p && *p != ' ' && *p != '\t') {
+            p++;
+        }
+        if (*p) {
+            *p++ = '\0';
+        }
+    }
+    argv[argc] = NULL;
+
+    long child = vos_spawn(path, argv);
     if (child <= 0) {
         printf("sh: command not found: %s\n", cmd);
         return;
@@ -207,7 +230,7 @@ int main(void)
         } else if (strcmp(p, "clear") == 0) {
             printf("\x1b[2J\x1b[H");
         } else {
-            cmd_exec(p);
+            cmd_exec(p, arg);
         }
     }
 

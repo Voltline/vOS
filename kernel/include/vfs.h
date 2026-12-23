@@ -100,6 +100,7 @@ struct file {
 
 void vfs_init(void);
 int vfs_mkdir(const char *path);
+int vfs_mount_vnode(const char *path, struct vnode *target);
 int vfs_register_ro_file(const char *path, const void *data, size_t size);
 
 struct file *vfs_open(const char *path, int flags, int *out_err);

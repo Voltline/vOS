@@ -120,7 +120,7 @@ The following foundational design choices have been formally ratified to guide P
 | **ADR-02** | **Kernel Architecture** | **Monolithic Kernel** | Memory management, scheduling, VFS, and core drivers reside in supervisor mode (`S-mode`), minimizing IPC overhead and accelerating bring-up toward `musl` and LLVM. |
 | **ADR-03** | **POSIX & Syscall ABI** | **Pragmatic POSIX / Linux-RISC-V ABI** | Kernel syscall numbers, `errno` semantics, and core structs align with Linux `asm-generic/unistd.h` so `musl` and LLVM cross-compilation integrate with minimal patching. |
 | **ADR-04** | **Process Creation Model** | **Spawn-First (`posix_spawn` / native `spawn`)** | Processes are created directly from executables without requiring full `fork()` + copy-on-write (COW) page duplication. In `musl`, `posix_spawn` can either map to a dedicated `vOS` spawn syscall or a minimal `vfork`+`execve` path, avoiding `fork()` complexity and multithreaded fork hazards. |
-| **ADR-05** | **Storage & Filesystem** | **Deferred (VFS-First; Evaluating Custom `vFS`)** | Decouple the syscall layer from on-disk formats via an abstract VFS (`vnode`/`fs_ops`). Start with an in-memory `tmpfs` and `/dev` nodes in Phase 3, keeping the disk filesystem choice (custom `vFS` vs. `ext2`) open until VFS semantics stabilize. |
+| **ADR-05** | **Storage & Filesystem** | **Adopted: Custom `vFS v1` over VirtIO-blk** | Abstract VFS (`vnode`/`vnode_ops`) decouples syscalls from storage backends. Persistent storage uses a custom 4 KiB-block `vFS v1` filesystem (`kernel/fs/vfs_disk.c`, `toolchain/mkvfs.py`) over QEMU `virt` VirtIO-blk MMIO (`kernel/drivers/virtio_blk.c`), mounting `/disk`, `/bin`, and `/home` persistently across reboots while keeping `/tmp` in RAM. |
 | **ADR-06** | **L25 Language Role** | **C Kernel + Co-Designed L25 First-Party Userland** | The kernel remains compact, freestanding C. User space is brought up with C + `musl` + LLVM first, while `L25-Compiler` is co-evolved in parallel (adding systems-level ABI, FFI, pointer/memory primitives, and runtime bindings) to become the primary user-space language for `vOS`. |
 
 ---
@@ -151,7 +151,7 @@ The following foundational design choices have been formally ratified to guide P
 - Added per-process file descriptor tables (`fds[32]` with stdio pre-opened on `/dev/console`), `brk` user heap management, anonymous `mmap`/`munmap`, and `SYS_vos_spawn` + `SYS_wait4` child reaping (ADR-04).
 - Expanded the Linux-RISC-V syscall dispatcher (`kernel/core/syscall.c`): `ioctl`, `openat`, `close`, `lseek`, `read`, `write`, `writev`, `fstat`, `exit`, `exit_group`, `set_tid_address`, `clock_gettime`, `sched_yield`, `getpid`, `brk`, `munmap`, `mmap`, `wait4`, and `vos_spawn`.
 - Reorganized repository into modular directories (`kernel/{include,arch/riscv,core,mm,proc,fs}`, `user/{include,linker,apps}`) and verified end-to-end via `user/apps/init.c` in `make test`.
-- Deferred (per ADR-05): VirtIO-blk driver and persistent on-disk filesystem (`vFS` vs. `ext2`).
+- Completed persistent storage (ADR-05): implemented VirtIO-blk MMIO driver (`kernel/drivers/virtio_blk.c`), custom 4 KiB-block persistent `vFS v1` (`kernel/fs/vfs_disk.c`, `toolchain/mkvfs.py`), full user address-space reclamation (`vmm_destroy_user_table`), and multi-argument `SYS_vos_spawn(path, argv)`. Removed embedded kernel `.incbin` user binaries in favor of booting `/bin/init` directly from `build/disk.img`, verified with a two-boot reboot persistence test in `make test`.
 
 ### Phase 4: `musl` C Library Bring-Up (Completed)
 - Added Linux RISC-V psABI initial user stack setup (`argc`, `argv`, `envp`, `AT_PHDR`, `AT_PHENT`, `AT_PHNUM`, `AT_PAGESZ`, `AT_RANDOM`), enabled user-mode FPU (`SSTATUS_FS_INITIAL` for `rv64gc` / `lp64d`), and expanded kernel syscalls (`fcntl`, `readv`, `uname`, `mprotect`, `madvise`, `getppid`, `getuid`/`geteuid`/`getgid`/`getegid`, `gettid`, `rt_sig*`).
@@ -208,6 +208,6 @@ vOS/
 
 ## 7. Immediate Next Steps
 
-1. **Persistent Block Storage & Filesystem (ADR-05):** Implement a VirtIO-blk MMIO driver and decide between a custom `vFS` or `ext2` disk filesystem so files and compiled binaries persist across reboots.
-2. **Co-Evolve L25 for System Utilities (ADR-06):** Add C FFI (`extern`), `main(argc, argv)`, file/directory I/O, and process `spawn` bindings to `L25-Compiler` so coreutils and the shell itself can be authored in L25.
-3. **Prepare Phase 6 (Long-Term Self-Hosting):** Add `libc++`/`libc++abi`/`libunwind` to `sysroot/`, expand POSIX process/pipe/signal support, and evaluate hosting `lld`/LLVM and `l25cc` natively on `vOS`.
+1. **Co-Evolve L25 for System Utilities (ADR-06):** Upstream the LLVM 23 compatibility and `--target` updates in `L25-Compiler`, then add C FFI (`extern`), `main(argc, argv)`, file/directory I/O, and `spawn` bindings so coreutils and the shell itself can be written in L25.
+2. **Expand POSIX Process & IPC Primitives:** Add `pipe`, `dup2`, environment variables (`envp`), and file deletion (`unlinkat`) on `vFS` to support shell pipelines and richer CLI tools.
+3. **Prepare Phase 6 (Long-Term Self-Hosting):** Cross-compile `libunwind`, `libc++abi`, and `libc++` into `sysroot/` to validate standard C++ userland programs on `vOS` ahead of native LLVM / `l25cc` hosting.

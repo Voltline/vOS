@@ -411,13 +411,39 @@ static long sys_clock_gettime(vaddr_t tp_va)
     return 0;
 }
 
-static long sys_vos_spawn(vaddr_t path_va)
+static long sys_vos_spawn(vaddr_t path_va, vaddr_t argv_va)
 {
+    struct process *p = proc_current();
     char path[SYS_PATH_MAX];
-    if (!copy_str_from_user(proc_current()->root_pt, path, path_va, sizeof(path))) {
+    if (!copy_str_from_user(p->root_pt, path, path_va, sizeof(path))) {
         return -EFAULT;
     }
-    return proc_spawn_path(path);
+
+    if (argv_va == 0) {
+        return proc_spawn_path(path, 0, NULL);
+    }
+
+    char arg_bufs[PROC_MAX_ARGS][PROC_ARG_MAX_LEN];
+    const char *argv_ptrs[PROC_MAX_ARGS];
+    int argc = 0;
+
+    while (argc < PROC_MAX_ARGS) {
+        uint64_t user_str_va = 0;
+        if (!copy_from_user(p->root_pt, &user_str_va,
+                            argv_va + (uint64_t)argc * sizeof(uint64_t), sizeof(uint64_t))) {
+            return -EFAULT;
+        }
+        if (user_str_va == 0) {
+            break;
+        }
+        if (!copy_str_from_user(p->root_pt, arg_bufs[argc], (vaddr_t)user_str_va, PROC_ARG_MAX_LEN)) {
+            return -EFAULT;
+        }
+        argv_ptrs[argc] = arg_bufs[argc];
+        argc++;
+    }
+
+    return proc_spawn_path(path, argc, argv_ptrs);
 }
 
 static long sys_wait4(int pid, vaddr_t wstatus_va)
@@ -528,7 +554,7 @@ void syscall_dispatch(struct trap_frame *f)
         ret = sys_wait4((int)f->a0, (vaddr_t)f->a1);
         break;
     case SYS_vos_spawn:
-        ret = sys_vos_spawn((vaddr_t)f->a0);
+        ret = sys_vos_spawn((vaddr_t)f->a0, (vaddr_t)f->a1);
         break;
     default:
         printf("[SYSCALL] unimplemented sysno=%ld (pid=%d, sepc=%lx)\n",
