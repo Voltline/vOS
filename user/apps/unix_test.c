@@ -945,11 +945,87 @@ static int t_emfile(void)
     return 0;
 }
 
+static struct sockaddr_in inet_addr4(unsigned a, unsigned b, unsigned c, unsigned d, int port)
+{
+    return (struct sockaddr_in){.sin_family = AF_INET, .sin_port = htons(port),
+                                .sin_addr.s_addr = htonl(a << 24 | b << 16 | c << 8 | d)};
+}
+
+static long ms_since(const struct timespec *t0)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (t.tv_sec - t0->tv_sec) * 1000 + (t.tv_nsec - t0->tv_nsec) / 1000000;
+}
+
+static void on_alarm(int sig) { (void)sig; }
+
+// Non-blocking, timed, and interrupted TCP connects through the QEMU network.
+static int t_connect(void)
+{
+    // An echo service that accepts the connection
+    struct sockaddr_in echo = inet_addr4(10, 0, 2, 100, 7), refused = inet_addr4(10, 0, 2, 2, 1);
+    int c = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0), err = -1;
+    socklen_t len = sizeof(err);
+    int r = connect(c, (struct sockaddr *)&echo, sizeof(echo));
+    CHECK(r == 0 || errno == EINPROGRESS);
+    // The answer may already be here.
+    if (r != 0) CHECK(connect(c, (struct sockaddr *)&echo, sizeof(echo)) == -1 && (errno == EALREADY || errno == EISCONN));
+    struct pollfd p = {c, POLLOUT, 0};
+    CHECK(poll(&p, 1, 5000) == 1 && p.revents == POLLOUT);
+    CHECK(getsockopt(c, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err == 0);
+    FAILS(connect(c, (struct sockaddr *)&echo, sizeof(echo)), EISCONN);
+    char buf[8] = {0};
+    p.events = POLLIN;
+    CHECK(write(c, "ping", 4) == 4 && poll(&p, 1, 5000) == 1 && read(c, buf, sizeof(buf)) == 4 && !memcmp(buf, "ping", 4));
+    close(c);
+
+    // A refused connection reports its error through SO_ERROR, once, and may be tried again.
+    c = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    r = connect(c, (struct sockaddr *)&refused, sizeof(refused));
+    CHECK(r == -1 && (errno == EINPROGRESS || errno == ECONNREFUSED));
+    if (errno == EINPROGRESS) {
+        p = (struct pollfd){c, POLLOUT, 0};
+        CHECK(poll(&p, 1, 5000) == 1 && (p.revents & (POLLOUT | POLLERR)) == (POLLOUT | POLLERR));
+        CHECK(getsockopt(c, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err == ECONNREFUSED);
+    }
+    CHECK(getsockopt(c, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err == 0);
+    fcntl(c, F_SETFL, 0);
+    FAILS(connect(c, (struct sockaddr *)&refused, sizeof(refused)), ECONNREFUSED); // Blocking
+    close(c);
+
+    // Nobody answers 10.0.2.99: SO_SNDTIMEO bounds a blocking connect, and signals interrupt it.
+    struct sockaddr_in silent = inet_addr4(10, 0, 2, 99, 9);
+    c = socket(AF_INET, SOCK_STREAM, 0);
+    struct timeval tv = {0, 300000};
+    CHECK(setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) == 0);
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    FAILS(connect(c, (struct sockaddr *)&silent, sizeof(silent)), EINPROGRESS);
+    long ms = ms_since(&t0);
+    CHECK(ms >= 250 && ms < 1500);
+    FAILS(connect(c, (struct sockaddr *)&silent, sizeof(silent)), EALREADY);
+    close(c);
+
+    c = socket(AF_INET, SOCK_STREAM, 0);
+    struct sigaction sa = {.sa_handler = on_alarm}; // No SA_RESTART
+    sigaction(SIGALRM, &sa, NULL);
+    struct itimerval it = {{0, 0}, {0, 200000}};
+    setitimer(ITIMER_REAL, &it, NULL);
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    FAILS(connect(c, (struct sockaddr *)&silent, sizeof(silent)), EINTR);
+    ms = ms_since(&t0);
+    CHECK(ms >= 150 && ms < 1500);
+    close(c);
+    return 0;
+}
+
 static const struct { const char *name; int (*fn)(void); } tests[] = {
     {"pair", t_pair}, {"names", t_names}, {"access", t_access}, {"stream", t_stream}, {"signals", t_signals},
     {"dgram", t_dgram}, {"flags", t_flags}, {"options", t_options}, {"rights", t_rights}, {"creds", t_creds},
     {"inet", t_inet}, {"mmsg", t_mmsg}, {"server", t_server}, {"threads", t_threads}, {"leaks", t_leaks},
     {"cycles", t_cycles}, {"emfile", t_emfile},
+    {"connect", t_connect},
 };
 
 int main(int argc, char **argv)

@@ -5,6 +5,8 @@
 #include "kernel.h"
 #include "mm.h"
 #include "proc.h"
+#include "proc_internal.h"
+#include "timer.h"
 #include "smp.h"
 #include "socket.h"
 #include "syscall.h"
@@ -179,6 +181,13 @@ struct net_socket {
     uint32_t tcp_seq;
     uint32_t tcp_ack;
 
+    // Active open in progress: the SYN is sent again after `syn_resend` until `syn_expires`.
+    // `syn_timer` wakes waiters so that they do that.
+    uint64_t syn_resend, syn_expires;
+    uint64_t syn_backoff;
+    struct ktimer syn_timer;
+    bool connect_failed; // A later connect() may try again
+
     // TCP stream RX ring buffer
     uint8_t *rx_buf;
     size_t rx_head;
@@ -345,6 +354,47 @@ static int net_wait_locked(const void *chan, uint64_t deadline)
     }
     return proc_sleep(chan, &net_lock, deadline, true);
 }
+
+static void syn_timer_fire(struct ktimer *t, uint64_t count)
+{
+    (void)count;
+    sched_wakeup_io_locked(t->arg);
+}
+
+// Finish an active open with net_lock held: `err` is 0 or why it failed.
+static void connect_done_locked(struct net_socket *s, int err)
+{
+    spin_lock(&proc_lock);
+    timer_cancel_locked(&s->syn_timer);
+    spin_unlock(&proc_lock);
+    s->state = err == 0 ? SOCK_ST_ESTABLISHED : SOCK_ST_CLOSED;
+    s->connect_failed = err != 0;
+    if (err != 0) {
+        s->base.error = err;
+    }
+    proc_wakeup_io(s);
+}
+
+// Time out an active open, or tell whether to send the SYN again. Needs net_lock.
+static bool connect_check_locked(struct net_socket *s)
+{
+    if (s->state != SOCK_ST_SYN_SENT) {
+        return false;
+    }
+    uint64_t now = monotonic_ns();
+    if (now >= s->syn_expires) {
+        connect_done_locked(s, ETIMEDOUT);
+        return false;
+    }
+    if (now < s->syn_resend) {
+        return false;
+    }
+    s->syn_backoff *= 2;
+    s->syn_resend = now + s->syn_backoff;
+    return true;
+}
+
+static void send_tcp_segment(struct net_socket *s, uint8_t flags, const void *data, size_t len);
 
 static uint32_t next_hop_ip(uint32_t dst_ip_h)
 {
@@ -580,11 +630,11 @@ static void handle_tcp_packet(uint32_t src_ip_h, const uint8_t *pkt, size_t len)
         }
         if (s->local_port == dst_port && s->peer_ip == src_ip_h && s->peer_port == src_port) {
             if (s->state == SOCK_ST_SYN_SENT && (th->flags & TCP_FLAG_RST)) {
-                s->state = SOCK_ST_CLOSED;
+                connect_done_locked(s, ECONNREFUSED);
             } else if (s->state == SOCK_ST_SYN_SENT && (th->flags & (TCP_FLAG_SYN | TCP_FLAG_ACK)) == (TCP_FLAG_SYN | TCP_FLAG_ACK)) {
                 s->tcp_seq++;
                 s->tcp_ack = seq + 1;
-                s->state = SOCK_ST_ESTABLISHED;
+                connect_done_locked(s, 0);
                 snap = *s;
                 need_ack = true;
             } else if (s->state == SOCK_ST_ESTABLISHED) {
@@ -774,6 +824,9 @@ static void sock_vnode_release(struct vnode *vn)
     spin_lock(&net_lock);
     if (idx >= 0 && idx < NET_MAX_SOCKETS && sockets[idx].in_use) {
         struct net_socket *s = &sockets[idx];
+        spin_lock(&proc_lock);
+        timer_cancel_locked(&s->syn_timer);
+        spin_unlock(&proc_lock);
         if (s->type == SOCK_STREAM && s->state == SOCK_ST_ESTABLISHED) {
             if (s->is_loopback && s->peer_idx >= 0 && s->peer_idx < NET_MAX_SOCKETS) {
                 struct net_socket *peer = &sockets[s->peer_idx];
@@ -914,11 +967,48 @@ static int net_accept(struct socket *so, int flags, uint64_t deadline, struct vn
     return err;
 }
 
+// Wait for an active open to finish. Returns 0 or a negative error.
+static int connect_wait(struct net_socket *s, int flags, uint64_t deadline)
+{
+    if (flags & MSG_DONTWAIT) {
+        return -EINPROGRESS;
+    }
+    int err = 0;
+    spin_lock(&net_lock);
+    while (s->state == SOCK_ST_SYN_SENT && err == 0) {
+        uint64_t until = deadline && deadline < s->syn_resend ? deadline : s->syn_resend;
+        err = net_wait_locked(s, until);
+        if (err == -ETIMEDOUT && deadline && monotonic_ns() >= deadline) {
+            err = -EINPROGRESS; // SO_SNDTIMEO ran out; the connection goes on
+        } else if (err == -ETIMEDOUT || err == 0) {
+            err = 0;
+            if (connect_check_locked(s)) {
+                struct net_socket snap = *s;
+                spin_unlock(&net_lock);
+                send_tcp_segment(&snap, TCP_FLAG_SYN, NULL, 0);
+                spin_lock(&net_lock);
+            }
+        } else {
+            err = -EINTR; // Not restarted: a restarted call would find the connection in progress
+        }
+    }
+    if (err == 0 && s->state != SOCK_ST_ESTABLISHED) {
+        err = -__atomic_exchange_n(&s->base.error, 0, __ATOMIC_RELAXED);
+        err = err ? err : -ECONNREFUSED;
+    }
+    spin_unlock(&net_lock);
+    return err;
+}
+
 static int net_connect(struct socket *so, const struct socket_addr *addr, int flags, uint64_t deadline)
 {
-    (void)flags; // Connecting never takes longer than two seconds
-    (void)deadline;
-    if (addr->len < sizeof(addr->in) || addr->family != AF_INET) {
+    if (addr->len < sizeof(addr->family)) {
+        return -EINVAL;
+    }
+    if (addr->family != AF_INET) {
+        return -EAFNOSUPPORT;
+    }
+    if (addr->len < sizeof(addr->in)) {
         return -EINVAL;
     }
     uint32_t dst_ip_h = ntohl(addr->in.sin_addr);
@@ -927,6 +1017,19 @@ static int net_connect(struct socket *so, const struct socket_addr *addr, int fl
     spin_lock(&net_lock);
     struct net_socket *s = (struct net_socket *)so;
     int idx = (int)(s - sockets);
+    if (s->type == SOCK_STREAM) {
+        int err = s->state == SOCK_ST_SYN_SENT    ? -EALREADY
+                  : s->state == SOCK_ST_LISTENING ? -EINVAL
+                  : s->state == SOCK_ST_ESTABLISHED || (s->state == SOCK_ST_CLOSED && !s->connect_failed)
+                      ? -EISCONN
+                      : 0;
+        if (err != 0) {
+            spin_unlock(&net_lock);
+            return err;
+        }
+        s->connect_failed = false;
+        s->peer_closed = false;
+    }
     if (s->local_port == 0) {
         s->local_port = alloc_ephemeral_port_locked();
     }
@@ -994,24 +1097,20 @@ static int net_connect(struct socket *so, const struct socket_addr *addr, int fl
     s->tcp_seq = 0x10000000U + (uint32_t)(timer_ticks() * 131U);
     s->tcp_ack = 0;
     s->state = SOCK_ST_SYN_SENT;
+    uint64_t now = monotonic_ns();
+    s->syn_backoff = 1000 * NSEC_PER_MSEC;
+    s->syn_resend = now + s->syn_backoff;
+    s->syn_expires = now + 20000 * NSEC_PER_MSEC;
+    s->syn_timer.fire = syn_timer_fire;
+    s->syn_timer.arg = s;
+    spin_lock(&proc_lock);
+    timer_set_locked(&s->syn_timer, CLOCK_MONOTONIC, false, s->syn_backoff, 500 * NSEC_PER_MSEC);
+    spin_unlock(&proc_lock);
     struct net_socket snap = *s;
     spin_unlock(&net_lock);
 
     send_tcp_segment(&snap, TCP_FLAG_SYN, NULL, 0);
-
-    uint64_t give_up = monotonic_ns() + 2000 * NSEC_PER_MSEC;
-    int err = 0;
-    spin_lock(&net_lock);
-    while (s->state == SOCK_ST_SYN_SENT && err == 0) {
-        err = net_wait_locked(s, give_up);
-    }
-    if (s->state == SOCK_ST_ESTABLISHED) {
-        err = 0;
-    } else if (s->state == SOCK_ST_CLOSED) {
-        err = -ECONNREFUSED;
-    }
-    spin_unlock(&net_lock);
-    return err;
+    return connect_wait(s, flags, deadline);
 }
 
 static ssize_t net_send(struct socket *so, const void *buf, size_t len, struct socket_msg *m)
@@ -1237,8 +1336,14 @@ static short sock_vnode_poll(struct vnode *vn, int flags, short events)
 {
     (void)flags;
     spin_lock(&net_lock);
-    const struct net_socket *s = (const struct net_socket *)vn->priv;
-    short revents = 0;
+    struct net_socket *s = (struct net_socket *)vn->priv;
+    if (connect_check_locked(s)) {
+        struct net_socket snap = *s;
+        spin_unlock(&net_lock);
+        send_tcp_segment(&snap, TCP_FLAG_SYN, NULL, 0);
+        spin_lock(&net_lock);
+    }
+    short revents = s->base.error ? POLLERR : 0;
     if (s->type == SOCK_DGRAM) {
         revents = (short)((s->udp_count > 0 ? POLLIN : 0) | POLLOUT);
     } else if (s->state == SOCK_ST_LISTENING) {
@@ -1249,6 +1354,9 @@ static short sock_vnode_poll(struct vnode *vn, int flags, short events)
         }
         if (s->state == SOCK_ST_CLOSED || (s->peer_closed && s->tx_closed)) {
             revents |= POLLHUP;
+        }
+        if (s->connect_failed) {
+            revents |= POLLOUT; // Writable so that a non-blocking connect() learns the result
         }
         if (s->state == SOCK_ST_ESTABLISHED &&
             (!s->is_loopback || s->peer_idx < 0 || sockets[s->peer_idx].rx_count < NET_TCP_RX_SIZE)) {

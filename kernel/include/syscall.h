@@ -239,6 +239,8 @@ void system_reset(long type) __attribute__((noreturn));
 #define ESOCKTNOSUPPORT 94
 #define EOPNOTSUPP   95
 #define EAFNOSUPPORT 97
+#define EALREADY     114
+#define EINPROGRESS  115
 #define EADDRINUSE   98
 #define ECONNRESET   104
 #define ENOBUFS      105

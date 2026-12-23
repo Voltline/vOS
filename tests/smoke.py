@@ -385,7 +385,8 @@ def run_boot(kernel_elf: str, disk_img: str, commands: list) -> str:
             "--no-reboot",
             "-drive", f"file={disk_img},format=raw,if=none,id=hd0",
             "-device", "virtio-blk-device,drive=hd0",
-            "-netdev", "user,id=net0",
+            # 10.0.2.100:7 echoes what a connection sends: QEMU runs cat for each one.
+            "-netdev", "user,id=net0,guestfwd=tcp:10.0.2.100:7-cmd:cat",
             "-device", "virtio-net-device,netdev=net0",
             "-kernel", kernel_elf,
         ],
