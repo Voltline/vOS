@@ -82,6 +82,9 @@ def main() -> int:
                 chunks.append(data.decode("utf-8", errors="replace"))
                 full = "".join(chunks)
                 if not sent_commands and "vOS> " in full:
+                    # Wait across multiple 10ms timer intervals while /bin/sh is idle
+                    # at the prompt to guard against trap-return / interrupt regressions.
+                    time.sleep(0.3)
                     proc.stdin.write(SHELL_SCRIPT.encode("utf-8"))
                     proc.stdin.flush()
                     sent_commands = True

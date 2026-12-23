@@ -81,11 +81,15 @@ __attribute__((naked))
 void trap_return(struct trap_frame *f)
 {
     __asm__ __volatile__(
+        // Disable S-mode interrupts across CSR/register restore; sret atomically
+        // restores SIE from SPIE when leaving trap_return.
+        "csrci sstatus, 2\n"
         "mv sp, a0\n"
         "ld t0, 248(sp)\n"
         "csrw sepc, t0\n"
         "ld t0, 256(sp)\n"
-        "csrw sstatus, t0\n"
+        "andi t1, t0, ~2\n"
+        "csrw sstatus, t1\n"
 
         // If returning to U-mode (SPP == 0), set sscratch = kernel stack top (sp + 272).
         // If returning to S-mode (SPP == 1), keep sscratch = 0.

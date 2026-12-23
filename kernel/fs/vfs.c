@@ -61,9 +61,8 @@ static int uart0_getc_blocking(void)
         if ((*UART0_LSR) & UART_LSR_DR) {
             return (int)(*UART0_RBR);
         }
-        // Yield while waiting for serial input so other tasks and timer IRQs run.
+        // Yield while waiting for serial input without enabling nested S-mode traps.
         proc_yield();
-        WRITE_CSR(sstatus, READ_CSR(sstatus) | SSTATUS_SIE);
     }
 }
 
