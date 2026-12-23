@@ -353,6 +353,20 @@ FISH_REQUIRED = [
     "R14=42", "echo R1=(math 6",
 ]
 
+# Everyday tools. Vim edits a vLang file on the console: the plugin indents it and highlights it.
+TOOLS_COMMANDS = [
+    (PROMPT, "vim -N /tmp/edit.vl\n"),
+    ('"/tmp/edit.vl"', "ifunc main() -> int {\nreturn 0;\n}\x1b:wq\n"),
+    (PROMPT, "[ \"$(sed -n 2p /tmp/edit.vl)\" = '    return 0;' ] && [ \"$(sed -n 3p /tmp/edit.vl)\" = '}' ] && echo T1=indented\n"),
+    (PROMPT, "vim -N -u /usr/share/vim/vimrc -i NONE -es -c 'edit /tmp/edit.vl' "
+             "-c 'call writefile([&ft, synIDattr(synID(1,1,1),\"name\"), synIDattr(synID(1,6,1),\"name\"), "
+             "synIDattr(synID(1,16,1),\"name\"), synIDattr(synID(2,5,1),\"name\")], \"/tmp/syn\")' -c 'qa!' </dev/null; "
+             "echo T2=$(cat /tmp/syn | tr '\\n' ,)\n"),
+    (PROMPT, "printf 'hi' | xxd | grep -q 6869 && echo T3=xxd; vi --version | grep -q 'VIM - Vi IMproved' && echo T4=vi\n"),
+    (PROMPT, "exit\n"),
+]
+TOOLS_REQUIRED = ["T1=indented", "T2=vlang,vlangKeyword,vlangFunction,vlangType,vlangStatement,", "T3=xxd", "T4=vi"]
+
 GROUPS = {
     "core": [(in_vsh(CORE_COMMANDS), CORE_REQUIRED), (in_vsh(PERSIST_COMMANDS), PERSIST_REQUIRED)],
     "posix": [(in_vsh(POSIX_COMMANDS), POSIX_REQUIRED)],
@@ -365,6 +379,7 @@ GROUPS = {
     "bash": [(BASH_COMMANDS, BASH_REQUIRED)],
     "jobs": [(JOBS_COMMANDS, JOBS_REQUIRED)],
     "fish": [(FISH_COMMANDS, FISH_REQUIRED)],
+    "tools": [(TOOLS_COMMANDS, TOOLS_REQUIRED)],
     "toolchain": [(in_vsh(TOOLCHAIN_COMMANDS), TOOLCHAIN_REQUIRED)],
 }
 

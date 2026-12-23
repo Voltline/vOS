@@ -1,0 +1,18 @@
+" System-wide Vim settings for vOS (/usr/share/vim/vimrc)
+" Start from Vim's own defaults; a ~/.vimrc still replaces them.
+if !exists('g:skip_defaults_vim')
+  source $VIMRUNTIME/defaults.vim
+endif
+let g:skip_defaults_vim = 1
+
+set encoding=utf-8
+set background=dark
+set hlsearch
+set laststatus=2
+set ruler
+set showcmd
+set wildmenu
+set autoindent
+set backspace=indent,eol,start
+filetype plugin indent on
+syntax on

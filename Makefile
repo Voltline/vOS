@@ -26,6 +26,7 @@ USER_TIMER_TEST_ELF := $(BUILD_DIR)/user_timer_test.elf
 USER_UNIX_TEST_ELF  := $(BUILD_DIR)/user_unix_test.elf
 USER_BASH_ELF       := $(BUILD_DIR)/user_bash.elf
 USER_FISH_ELF       := $(BUILD_DIR)/fish-bin/fish
+USER_VIM_ELF        := $(BUILD_DIR)/vim-bin/vim
 USER_VLANG_HELLO_ELF  := $(BUILD_DIR)/user_vlang_hello.elf
 USER_VLANG_TOOL_ELF := $(BUILD_DIR)/user_vlang_tool.elf
 USER_TOUCH_ELF      := $(BUILD_DIR)/user_touch.elf
@@ -117,6 +118,7 @@ KERNEL_OBJS := $(patsubst $(KERNEL_DIR)/%.c,$(BUILD_DIR)/kernel/%.o,$(KERNEL_C_S
 USER_ELFS := \
 	$(USER_INIT_ELF) \
 	$(USER_FISH_ELF) \
+	$(USER_VIM_ELF) \
 	$(USER_BOOT_TEST_ELF) \
 	$(USER_HELLO_ELF) \
 	$(USER_MUSL_TEST_ELF) \
@@ -259,6 +261,10 @@ $(USER_BASH_ELF): $(MUSL_LIBC) $(BUILTINS_LIB)
 
 # Also builds fish_indent and fish_key_reader, and stages the runtime files in build/fish-root.
 # Needs the ncurses that the Bash build installs.
+# Vim takes the vLang syntax plugin from the vLang repository.
+$(USER_VIM_ELF): toolchain/build_vim.sh user/vim/vimrc $(wildcard $(VLANG_DIR)/editors/vim/*/*.vim) $(USER_BASH_ELF)
+	./toolchain/build_vim.sh
+
 $(USER_FISH_ELF): toolchain/build_fish.sh $(LIBCXX_LIB) $(USER_BASH_ELF)
 	./toolchain/build_fish.sh
 
@@ -295,6 +301,12 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /bin/fish_key_reader=$(dir $(USER_FISH_ELF))fish_key_reader \
 		--tree /usr/share/fish=$(BUILD_DIR)/fish-root/fish \
 		--tree /etc/fish=$(BUILD_DIR)/fish-root/etc/fish \
+		--file /bin/vim=$(USER_VIM_ELF) \
+		--symlink /bin/vi=vim \
+		--symlink /bin/view=vim \
+		--symlink /bin/vimdiff=vim \
+		--file /bin/xxd=$(dir $(USER_VIM_ELF))xxd \
+		--tree /usr/share/vim=$(BUILD_DIR)/vim-root \
 		--file /bin/vsh=$(USER_VSH_ELF) \
 		$(foreach c,$(VLANG_COMMANDS),--file /bin/$(c)=$(BUILD_DIR)/user_$(c).elf) \
 		--file /bin/busybox=$(USER_BUSYBOX_ELF) \
