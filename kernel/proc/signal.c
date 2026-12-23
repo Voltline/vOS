@@ -43,7 +43,83 @@ void siginfo_to_user(uint32_t out[32], int sig, const struct ksiginfo *info)
         memcpy(&out[4], &info->addr, sizeof(info->addr));
     } else {
         out[4] = (uint32_t)info->pid;
-        out[6] = (uint32_t)info->status;
+        out[5] = info->uid;
+        uint64_t second = info->code < 0 ? info->value : (uint32_t)info->status;
+        memcpy(&out[6], &second, sizeof(second));
+    }
+}
+
+void siginfo_from_user(struct ksiginfo *info, const uint32_t in[32])
+{
+    *info = (struct ksiginfo){.code = (int)in[2], .pid = (int)in[4], .uid = in[5]};
+    memcpy(&info->value, &in[6], sizeof(info->value));
+}
+
+// ===== Queues =====
+
+static void enqueue_locked(struct sigpending *pending, struct sigqueued *q)
+{
+    struct sigqueued **link = &pending->head;
+    while (*link) {
+        link = &(*link)->next;
+    }
+    q->next = NULL;
+    q->queue = pending;
+    *link = q;
+    pending->set |= SIGMASK(q->sig);
+}
+
+// Add a signal. Standard signals are pending at most once and keep the first information.
+static int queue_signal_locked(struct sigpending *pending, int sig, const struct ksiginfo *info)
+{
+    if (sig < SIGRTMIN && (pending->set & SIGMASK(sig))) {
+        return 0;
+    }
+    if (sig >= SIGRTMIN) {
+        if (pending->rt_count >= SIGQUEUE_MAX) {
+            return -EAGAIN;
+        }
+        pending->rt_count++;
+    }
+    struct sigqueued *q = (struct sigqueued *)kzalloc(sizeof(struct sigqueued));
+    q->sig = sig;
+    q->info = *info;
+    enqueue_locked(pending, q);
+    return 0;
+}
+
+void signal_unqueue_locked(struct sigqueued *q)
+{
+    struct sigpending *pending = q->queue;
+    if (!pending) {
+        return;
+    }
+    bool more = false; // Another instance of the signal is queued
+    for (struct sigqueued **link = &pending->head; *link;) {
+        if (*link == q) {
+            *link = q->next;
+        } else {
+            more = more || (*link)->sig == q->sig;
+            link = &(*link)->next;
+        }
+    }
+    if (!more) {
+        pending->set &= ~SIGMASK(q->sig);
+    }
+    q->queue = NULL;
+    if (!q->last_overrun) {
+        pending->rt_count -= q->sig >= SIGRTMIN;
+        kfree(q);
+    }
+}
+
+void signal_discard_locked(struct sigpending *pending, uint64_t set)
+{
+    for (struct sigqueued *q = pending->head, *next; q; q = next) {
+        next = q->next;
+        if (SIGMASK(q->sig) & set) {
+            signal_unqueue_locked(q);
+        }
     }
 }
 
@@ -63,7 +139,7 @@ static bool is_ignored(const struct proc_group *g, int sig)
 bool signal_pending_locked(struct process *p)
 {
     struct proc_group *g = p->group;
-    return g && (g->exiting || g->stopped || (g->exec_tid != 0 && g->exec_tid != p->pid) || ((p->sig_pending | g->sig_pending) & ~p->sig_mask) != 0);
+    return g && (g->exiting || g->stopped || (g->exec_tid != 0 && g->exec_tid != p->pid) || ((p->pending.set | g->pending.set) & ~p->sig_mask) != 0);
 }
 
 static void interrupt_locked(struct process *p)
@@ -87,26 +163,27 @@ static void resume_group_locked(struct proc_group *g)
     }
 }
 
-// Send `sig` to thread `target`, or to any thread of `g` if `target` is NULL.
-static void send_locked(struct process *target, struct proc_group *g, int sig,
-                        const struct ksiginfo *info)
+// Send `sig` to thread `target`, or to any thread of `g` if `target` is NULL. `timer`, if not
+// NULL, is the queue entry to use. Fails only if too many signals are queued.
+static int send_locked(struct process *target, struct proc_group *g, int sig,
+                       const struct ksiginfo *info, struct sigqueued *timer)
 {
     if (sig == 0 || g->dead) {
-        return;
+        return 0;
     }
     uint64_t bit = SIGMASK(sig);
 
     // init only receives signals it has installed handlers for.
     if (g->tgid == 1 && g->sigactions[sig].handler == SIG_DFL) {
-        return;
+        return 0;
     }
 
     uint64_t cancelled = (sig == SIGCONT) ? SIG_STOP_MASK : (bit & SIG_STOP_MASK) ? SIGMASK(SIGCONT) : 0;
     if (cancelled) {
-        g->sig_pending &= ~cancelled;
+        signal_discard_locked(&g->pending, cancelled);
         for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
             if (procs[i].group == g) {
-                procs[i].sig_pending &= ~cancelled;
+                signal_discard_locked(&procs[i].pending, cancelled);
             }
         }
     }
@@ -140,13 +217,17 @@ static void send_locked(struct process *target, struct proc_group *g, int sig,
         }
     }
     if (is_ignored(g, sig) && !blocked) {
-        return;
+        return 0;
     }
 
-    uint64_t *pending = target ? &target->sig_pending : &g->sig_pending;
-    if (!(*pending & bit)) {
-        *pending |= bit;
-        (target ? target->siginfo : g->siginfo)[sig] = *info;
+    struct sigpending *pending = target ? &target->pending : &g->pending;
+    if (timer) {
+        enqueue_locked(pending, timer);
+    } else {
+        int err = queue_signal_locked(pending, sig, info);
+        if (err != 0) {
+            return err;
+        }
     }
     if (chosen) {
         interrupt_locked(chosen);
@@ -154,11 +235,21 @@ static void send_locked(struct process *target, struct proc_group *g, int sig,
             smp_kick_others();
         }
     }
+    sched_wakeup_io_locked(&g->pending); // Readers of signalfd
+    return 0;
 }
 
 void signal_send_group_locked(struct proc_group *g, int sig, const struct ksiginfo *info)
 {
-    send_locked(NULL, g, sig, info);
+    send_locked(NULL, g, sig, info, NULL);
+}
+
+void signal_send_timer_locked(struct proc_group *g, int tid, struct sigqueued *q)
+{
+    struct process *target = tid != 0 ? proc_find_thread_locked(g, tid) : NULL;
+    if (tid == 0 || target) {
+        send_locked(target, g, q->sig, &q->info, q);
+    }
 }
 
 void signal_notify_parent_locked(struct process *p, int code, int status)
@@ -174,7 +265,7 @@ void signal_notify_parent_locked(struct process *p, int code, int status)
         p->auto_reap = true;
     }
     if (exited || !(sa->flags & SA_NOCLDSTOP)) {
-        struct ksiginfo info = {.code = code, .pid = p->tgid, .status = status};
+        struct ksiginfo info = {.code = code, .pid = p->tgid, .uid = p->group->uid, .status = status};
         signal_send_group_locked(pg, SIGCHLD, &info);
     }
     sched_wakeup_locked((uint64_t)(uintptr_t)pg);
@@ -183,7 +274,7 @@ void signal_notify_parent_locked(struct process *p, int code, int status)
 static struct ksiginfo user_info(int code)
 {
     struct process *cur = proc_current();
-    return (struct ksiginfo){.code = code, .pid = cur ? cur->tgid : 0};
+    return (struct ksiginfo){.code = code, .pid = cur->tgid, .uid = cur->group ? cur->group->uid : 0};
 }
 
 // Unprivileged processes may only signal processes of the same user, or continue their session.
@@ -194,12 +285,11 @@ static bool may_signal(const struct proc_group *target, int sig)
            g->uid == target->uid || g->uid == target->suid || (sig == SIGCONT && g->sid == target->sid);
 }
 
-static int send_matching(int tgid, int pgid, int sig)
+static int send_matching(int tgid, int pgid, int sig, const struct ksiginfo *info)
 {
     if (sig < 0 || sig >= NSIG) {
         return -EINVAL;
     }
-    struct ksiginfo info = user_info(SI_USER);
     int self = proc_current()->tgid;
     int ret = -ESRCH;
     bool checked = !proc_current()->in_syscall; // The TTY sends signals from interrupts
@@ -215,12 +305,8 @@ static int send_matching(int tgid, int pgid, int sig)
         if (!match) {
             continue;
         }
-        if (checked || may_signal(p->group, sig)) {
-            send_locked(NULL, p->group, sig, &info);
-            ret = 0;
-        } else if (ret != 0) {
-            ret = -EPERM;
-        }
+        int err = checked || may_signal(p->group, sig) ? send_locked(NULL, p->group, sig, info, NULL) : -EPERM;
+        ret = ret == 0 ? 0 : err;
     }
     spin_unlock(&proc_lock);
     return ret;
@@ -228,41 +314,57 @@ static int send_matching(int tgid, int pgid, int sig)
 
 int proc_send_pgrp_signal(int pgid, int sig)
 {
-    return pgid > 0 ? send_matching(0, pgid, sig) : -EINVAL;
+    struct ksiginfo info = user_info(SI_USER);
+    return pgid > 0 ? send_matching(0, pgid, sig, &info) : -EINVAL;
 }
 
 int proc_send_signal(int target_pid, int sig)
 {
+    struct ksiginfo info = user_info(SI_USER);
     if (target_pid > 0) {
-        return send_matching(target_pid, 0, sig);
+        return send_matching(target_pid, 0, sig, &info);
     }
     if (target_pid == 0) {
-        return send_matching(0, proc_current()->group->pgid, sig);
+        return send_matching(0, proc_current()->group->pgid, sig, &info);
     }
-    return send_matching(0, target_pid == -1 ? 0 : -target_pid, sig);
+    return send_matching(0, target_pid == -1 ? 0 : -target_pid, sig, &info);
 }
 
-int proc_send_thread_signal(int tgid, int tid, int sig)
+static int send_thread(int tgid, int tid, int sig, const struct ksiginfo *info)
 {
     if (sig < 0 || sig >= NSIG || tid <= 0) {
         return -EINVAL;
     }
-    struct ksiginfo info = user_info(SI_TKILL);
     int ret = -ESRCH;
     spin_lock(&proc_lock);
     for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
         struct process *p = &procs[i];
         if (p->pid == tid && p->group && p->state != PROC_UNUSED && p->state != PROC_EXITED &&
             p->state != PROC_ZOMBIE_THREAD && (tgid <= 0 || p->tgid == tgid)) {
-            ret = may_signal(p->group, sig) ? 0 : -EPERM;
-            if (ret == 0) {
-                send_locked(p, p->group, sig, &info);
-            }
+            ret = may_signal(p->group, sig) ? send_locked(p, p->group, sig, info, NULL) : -EPERM;
             break;
         }
     }
     spin_unlock(&proc_lock);
     return ret;
+}
+
+int proc_send_thread_signal(int tgid, int tid, int sig)
+{
+    struct ksiginfo info = user_info(SI_TKILL);
+    return send_thread(tgid, tid, sig, &info);
+}
+
+int proc_sigqueue(int tgid, int tid, int sig, const struct ksiginfo *info)
+{
+    // Only a process itself may claim that a signal comes from kill() or the kernel.
+    if ((info->code >= 0 || info->code == SI_TKILL) && tgid != proc_current()->tgid) {
+        return -EPERM;
+    }
+    if (tgid <= 0) {
+        return -EINVAL;
+    }
+    return tid != 0 ? send_thread(tgid, tid, sig, info) : send_matching(tgid, 0, sig, info);
 }
 
 // Raise a signal for a fault in the current thread. It cannot be blocked or ignored.
@@ -274,8 +376,9 @@ void signal_force(int sig, int code, vaddr_t addr)
         p->group->sigactions[sig].handler = SIG_DFL;
         p->sig_mask &= ~SIGMASK(sig);
     }
-    p->sig_pending |= SIGMASK(sig);
-    p->siginfo[sig] = (struct ksiginfo){.code = code, .addr = addr};
+    struct ksiginfo info = {.code = code, .addr = addr};
+    signal_discard_locked(&p->pending, SIGMASK(sig));
+    queue_signal_locked(&p->pending, sig, &info);
     spin_unlock(&proc_lock);
 }
 
@@ -328,32 +431,34 @@ bool proc_pgrp_in_session(int pgid, int sid)
 uint64_t proc_sigpending(void)
 {
     struct process *p = proc_current();
-    return (p->sig_pending | p->group->sig_pending) & p->sig_mask;
+    return (p->pending.set | p->group->pending.set) & p->sig_mask;
 }
 
 // ===== Delivery =====
 
-static int dequeue_locked(struct process *p, uint64_t allowed, struct ksiginfo *info)
+int signal_dequeue_locked(struct process *p, uint64_t allowed, struct ksiginfo *info)
 {
     struct proc_group *g = p->group;
-    uint64_t ready = (p->sig_pending | g->sig_pending) & allowed;
+    uint64_t ready = (p->pending.set | g->pending.set) & allowed;
     if (!ready) {
         return 0;
     }
     int sig = (ready & SIGMASK(SIGKILL)) ? SIGKILL : __builtin_ctzl(ready) + 1;
     // Synchronous faults must be handled before asynchronous signals.
-    uint64_t faults = ready & p->sig_pending &
+    uint64_t faults = ready & p->pending.set &
         (SIGMASK(SIGSEGV) | SIGMASK(SIGBUS) | SIGMASK(SIGILL) | SIGMASK(SIGTRAP) | SIGMASK(SIGFPE));
     if (sig != SIGKILL && faults) {
         sig = __builtin_ctzl(faults) + 1;
     }
-    if (p->sig_pending & SIGMASK(sig)) {
-        p->sig_pending &= ~SIGMASK(sig);
-        *info = p->siginfo[sig];
-    } else {
-        g->sig_pending &= ~SIGMASK(sig);
-        *info = g->siginfo[sig];
+    struct sigqueued *q = (p->pending.set & SIGMASK(sig)) ? p->pending.head : g->pending.head;
+    while (q->sig != sig) {
+        q = q->next;
     }
+    *info = q->info;
+    if (q->last_overrun) {
+        *q->last_overrun = (int)info->uid;
+    }
+    signal_unqueue_locked(q);
     return sig;
 }
 
@@ -362,12 +467,12 @@ long proc_sigtimedwait(uint64_t set, uint64_t deadline, struct ksiginfo *info)
     struct process *p = proc_current();
     set &= ~SIG_UNMASKABLE;
     spin_lock(&proc_lock);
-    long ret = dequeue_locked(p, set, info);
+    long ret = signal_dequeue_locked(p, set, info);
     if (ret == 0) {
         p->sigwait_set = set;
         int why = sched_sleep_locked((uint64_t)(uintptr_t)&p->sigwait_set, deadline, true);
         p->sigwait_set = 0;
-        ret = dequeue_locked(p, set, info);
+        ret = signal_dequeue_locked(p, set, info);
         if (ret == 0) {
             ret = (why == -ETIMEDOUT) ? -EAGAIN : -EINTR;
         }
@@ -460,7 +565,7 @@ void signal_deliver(struct trap_frame *f)
         }
 
         struct ksiginfo info;
-        int sig = dequeue_locked(p, ~p->sig_mask | SIG_UNMASKABLE, &info);
+        int sig = signal_dequeue_locked(p, ~p->sig_mask | SIG_UNMASKABLE, &info);
         if (sig == 0) {
             break;
         }

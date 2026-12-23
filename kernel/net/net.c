@@ -339,7 +339,7 @@ static int net_wait_locked(const void *chan, uint64_t deadline)
         spin_unlock(&net_lock);
         net_poll();
         spin_lock(&net_lock);
-        return timer_ticks() >= deadline ? -ETIMEDOUT : 0;
+        return monotonic_ns() >= deadline ? -ETIMEDOUT : 0;
     }
     return proc_sleep(chan, &net_lock, deadline, true);
 }
@@ -368,7 +368,7 @@ static bool resolve_next_hop_mac(uint32_t dst_ip_h, uint8_t out_mac[6])
     }
     for (int attempt = 0; attempt < 3; attempt++) {
         send_arp_request(next_hop);
-        uint64_t deadline = timer_ticks() + 20;
+        uint64_t deadline = monotonic_ns() + 200 * NSEC_PER_MSEC;
         spin_lock(&net_lock);
         int err = 0;
         while (!(found = arp_lookup_locked(next_hop, out_mac)) && err == 0) {
@@ -1041,7 +1041,7 @@ int net_socket_connect(struct vnode *vn, const struct sockaddr_in *addr)
 
     send_tcp_segment(&snap, TCP_FLAG_SYN, NULL, 0);
 
-    uint64_t deadline = timer_ticks() + 200;
+    uint64_t deadline = monotonic_ns() + 2000 * NSEC_PER_MSEC;
     int err = 0;
     spin_lock(&net_lock);
     s = &sockets[idx];

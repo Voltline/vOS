@@ -41,6 +41,7 @@ void system_reset(long type) __attribute__((noreturn));
 
 // Linux RISC-V (asm-generic/unistd.h) syscall numbers (ADR-03)
 #define SYS_getcwd          17
+#define SYS_eventfd2        19
 #define SYS_dup             23
 #define SYS_dup3            24
 #define SYS_fcntl           25
@@ -69,15 +70,24 @@ void system_reset(long type) __attribute__((noreturn));
 #define SYS_pwrite64        68
 #define SYS_pselect6        72
 #define SYS_ppoll           73
+#define SYS_signalfd4       74
 #define SYS_readlinkat      78
 #define SYS_newfstatat      79
 #define SYS_fstat           80
 #define SYS_fsync           82
 #define SYS_fdatasync       83
+#define SYS_timerfd_create  85
+#define SYS_timerfd_settime 86
+#define SYS_timerfd_gettime 87
 #define SYS_exit            93
 #define SYS_waitid          95
 #define SYS_getitimer       102
 #define SYS_setitimer       103
+#define SYS_timer_create    107
+#define SYS_timer_gettime   108
+#define SYS_timer_getoverrun 109
+#define SYS_timer_settime   110
+#define SYS_timer_delete    111
 #define SYS_rt_sigtimedwait 137
 #define SYS_flock           32
 #define SYS_mknodat         33
@@ -123,7 +133,9 @@ void system_reset(long type) __attribute__((noreturn));
 #define SYS_rt_sigaction    134
 #define SYS_rt_sigprocmask  135
 #define SYS_rt_sigpending   136
+#define SYS_rt_sigqueueinfo 138
 #define SYS_rt_sigreturn    139
+#define SYS_rt_tgsigqueueinfo 240
 #define SYS_setgid          144
 #define SYS_setuid          146
 #define SYS_getresuid       148

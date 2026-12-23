@@ -303,11 +303,15 @@ BASH_REQUIRED = [f"<{i}:{want}:{i}>" for i, (_, want) in enumerate(BASH_CHECKS)]
 MM_COMMANDS = ["mm_test", "exit"]
 MM_REQUIRED = ["[TEST] mm_test: PASS"]
 
+TIMER_COMMANDS = ["timer_test", "exit"]
+TIMER_REQUIRED = ["[TEST] timer_test: PASS"]
+
 GROUPS = {
     "core": [(in_vsh(CORE_COMMANDS), CORE_REQUIRED), (in_vsh(PERSIST_COMMANDS), PERSIST_REQUIRED)],
     "posix": [(in_vsh(POSIX_COMMANDS), POSIX_REQUIRED)],
     "fs": [(in_vsh(FS_COMMANDS), FS_REQUIRED), FS_REBOOT],
     "mm": [(in_vsh(MM_COMMANDS), MM_REQUIRED)],
+    "timers": [(in_vsh(TIMER_COMMANDS), TIMER_REQUIRED)],
     "kernel": [(in_vsh(KERNEL_COMMANDS), KERNEL_REQUIRED)],
     "bash": [(BASH_COMMANDS, BASH_REQUIRED)],
     "jobs": [(JOBS_COMMANDS, JOBS_REQUIRED)],

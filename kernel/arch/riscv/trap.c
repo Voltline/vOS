@@ -152,7 +152,9 @@ void trap_init(void)
 
 void timer_init(void)
 {
-    sbi_set_timer(read_time() + TIMER_INTERVAL);
+    struct cpu *c = smp_cpu();
+    c->next_tick = c->timer_at = read_time() + TIMER_INTERVAL;
+    sbi_set_timer(c->timer_at);
     WRITE_CSR(sie, READ_CSR(sie) | SIE_STIE);
     WRITE_CSR(sstatus, READ_CSR(sstatus) | SSTATUS_SIE);
 }
@@ -217,7 +219,6 @@ void handle_trap(struct trap_frame *f)
     if (scause & SCAUSE_INTERRUPT_BIT) {
         switch (scause & ~SCAUSE_INTERRUPT_BIT) {
         case SCAUSE_IRQ_S_TIMER:
-            sbi_set_timer(read_time() + TIMER_INTERVAL);
             proc_tick();
             if (from_user) {
                 proc_yield();

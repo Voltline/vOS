@@ -288,7 +288,7 @@ static ssize_t tty_read(struct vnode *vn, size_t offset, void *buf, size_t len, 
                 return 0;
             }
             if (deadline == 0) {
-                deadline = timer_ticks() + termios.c_cc[VTIME] * 10UL; // Tenths of a second
+                deadline = monotonic_ns() + termios.c_cc[VTIME] * 100 * NSEC_PER_MSEC; // Tenths of a second
             }
         }
         if (flags & O_NONBLOCK) {

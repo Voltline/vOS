@@ -12,7 +12,6 @@
 #include "vfs.h"
 
 #define SYS_IO_BUF_MAX 4096
-#define TIMEBASE_HZ    10000000UL // QEMU virt 10 MHz mtimer
 
 struct sbiret sbi_call(
     long arg0, long arg1, long arg2, long arg3,
@@ -59,69 +58,6 @@ uint64_t read_time(void)
     uint64_t t;
     __asm__ __volatile__("rdtime %0" : "=r"(t));
     return t;
-}
-
-// ===== Time =====
-
-static uint64_t realtime_offset_ns = 0; // Wall-clock time at boot
-
-static uint64_t monotonic_ns(void)
-{
-    return read_time() * (1000000000UL / TIMEBASE_HZ);
-}
-
-static uint64_t clock_ns(int clock_id)
-{
-    switch (clock_id) {
-    case 0: // CLOCK_REALTIME
-    case 5: // CLOCK_REALTIME_COARSE
-        if (realtime_offset_ns == 0) {
-            // Goldfish RTC: reading the low word latches the high word.
-            volatile uint32_t *rtc = (volatile uint32_t *)MMIO_VA(0x00101000UL);
-            uint64_t lo = rtc[0];
-            uint64_t hi = rtc[1];
-            realtime_offset_ns = ((hi << 32) | lo) - monotonic_ns();
-        }
-        return realtime_offset_ns + monotonic_ns();
-    case 2:   // CLOCK_PROCESS_CPUTIME_ID
-    case 3: { // CLOCK_THREAD_CPUTIME_ID
-        const struct proc_group *g = proc_current()->group;
-        return (g->utime + g->stime) * (1000000000UL / TIMEBASE_HZ);
-    }
-    default:
-        return monotonic_ns();
-    }
-}
-
-uint64_t realtime_ns(void)
-{
-    return clock_ns(0);
-}
-
-// Read a timespec as nanoseconds. Returns 0, -EFAULT, or -EINVAL.
-static int read_timespec(vaddr_t va, uint64_t *out_ns)
-{
-    struct timespec ts;
-    if (!copy_from_user(proc_current()->root_pt, &ts, va, sizeof(ts))) {
-        return -EFAULT;
-    }
-    if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000L) {
-        return -EINVAL;
-    }
-    uint64_t sec = (uint64_t)ts.tv_sec < 0xffffffffUL ? (uint64_t)ts.tv_sec : 0xffffffffUL;
-    *out_ns = sec * 1000000000UL + (uint64_t)ts.tv_nsec;
-    return 0;
-}
-
-// Convert a relative timeout to a tick deadline (never 0). A restarted syscall keeps its
-// original deadline, so stopping and continuing a process does not extend its sleep.
-static uint64_t deadline_after(uint64_t ns)
-{
-    struct process *p = proc_current();
-    if (!p->restarting) {
-        p->restart_deadline = (monotonic_ns() + ns + 9999999UL) / 10000000UL;
-    }
-    return p->restart_deadline;
 }
 
 // ===== Files and directories =====
@@ -1002,7 +938,7 @@ static int parse_poll_args(vaddr_t tmo_va, vaddr_t mask_va, uint64_t *deadline)
         if (err != 0) {
             return err;
         }
-        *deadline = ns == 0 ? 1 : deadline_after(ns); // Tick 1 is always in the past
+        *deadline = ns == 0 ? 1 : deadline_after(ns); // Always in the past
     }
     if (mask_va != 0) {
         uint64_t mask = 0;
@@ -1128,7 +1064,7 @@ static long sys_gettimeofday(vaddr_t tv_va)
     if (!tv_va) {
         return 0;
     }
-    uint64_t ns = clock_ns(0);
+    uint64_t ns = realtime_ns();
     struct {
         int64_t tv_sec;
         int64_t tv_usec;
@@ -1305,11 +1241,8 @@ static long sys_futex(struct trap_frame *f)
             if (err != 0) {
                 return err;
             }
-            if ((op & FUTEX_CMD_MASK) == FUTEX_WAIT_BITSET) { // Absolute timeout
-                uint64_t now = clock_ns((op & FUTEX_CLOCK_REALTIME) ? 0 : 1);
-                ns = ns > now ? ns - now : 0;
-            }
-            deadline = deadline_after(ns);
+            deadline = (op & FUTEX_CMD_MASK) == FUTEX_WAIT ? deadline_after(ns)
+                     : clock_deadline((op & FUTEX_CLOCK_REALTIME) ? CLOCK_REALTIME : CLOCK_MONOTONIC, ns);
         }
         long ret = proc_futex_wait(uaddr, val, deadline);
         return ret != -EINTR ? ret : deadline ? -ERESTARTNOHAND : -ERESTARTSYS;
@@ -1332,42 +1265,6 @@ static long sys_futex(struct trap_frame *f)
     default:
         return -ENOSYS;
     }
-}
-
-static long sys_clock_nanosleep(int clock_id, int flags, vaddr_t req_va, vaddr_t rem_va)
-{
-    bool absolute = (flags & 1) != 0; // TIMER_ABSTIME
-    uint64_t ns = 0;
-    int err = read_timespec(req_va, &ns);
-    if (err != 0) {
-        return err;
-    }
-    if (absolute) {
-        uint64_t now = clock_ns(clock_id);
-        ns = ns > now ? ns - now : 0;
-    }
-    if (ns == 0) {
-        proc_yield();
-        return 0;
-    }
-    uint64_t deadline = deadline_after(ns);
-    int why;
-    do {
-        why = proc_sleep(&proc_current()->wake_tick, NULL, deadline, true);
-    } while (why == 0);
-    if (why == -ETIMEDOUT) {
-        return 0;
-    }
-    if (rem_va != 0 && !absolute) {
-        uint64_t end = deadline * 10000000UL;
-        uint64_t now = monotonic_ns();
-        uint64_t left = end > now ? end - now : 0;
-        struct timespec rem = {(int64_t)(left / 1000000000UL), (int64_t)(left % 1000000000UL)};
-        if (!copy_to_user(proc_current()->root_pt, rem_va, &rem, sizeof(rem))) {
-            return -EFAULT;
-        }
-    }
-    return -ERESTARTNOHAND;
 }
 
 // Linux RV64 musl k_sigaction layout (no SA_RESTORER on RISC-V).
@@ -1469,6 +1366,17 @@ static long sys_rt_sigtimedwait(vaddr_t set_va, vaddr_t info_va, vaddr_t tmo_va)
     return sig;
 }
 
+static long sys_rt_sigqueueinfo(int tgid, int tid, int sig, vaddr_t info_va)
+{
+    uint32_t in[32];
+    struct ksiginfo info;
+    if (!copy_from_user(proc_current()->root_pt, in, info_va, sizeof(in))) {
+        return -EFAULT;
+    }
+    siginfo_from_user(&info, in);
+    return proc_sigqueue(tgid, tid, sig, &info);
+}
+
 static long sys_sigaltstack(struct trap_frame *f, vaddr_t new_va, vaddr_t old_va)
 {
     struct {
@@ -1505,55 +1413,6 @@ static long sys_sigaltstack(struct trap_frame *f, vaddr_t new_va, vaddr_t old_va
         p->altstack_size = ss.size;
     }
     return 0;
-}
-
-struct linux_itimerval {
-    int64_t interval_sec, interval_usec;
-    int64_t value_sec, value_usec;
-};
-
-static long sys_itimer(int which, vaddr_t new_va, vaddr_t old_va)
-{
-    if (which != 0) { // Only ITIMER_REAL
-        return -EINVAL;
-    }
-    struct process *p = proc_current();
-    struct proc_group *g = p->group;
-    struct linux_itimerval nv;
-    if (new_va != 0) {
-        if (!copy_from_user(p->root_pt, &nv, new_va, sizeof(nv))) {
-            return -EFAULT;
-        }
-        if (nv.interval_sec < 0 || nv.value_sec < 0 || (uint64_t)nv.interval_usec >= 1000000UL ||
-            (uint64_t)nv.value_usec >= 1000000UL) {
-            return -EINVAL;
-        }
-    }
-    uint64_t now = timer_ticks();
-    uint64_t left = g->itimer_deadline > now ? g->itimer_deadline - now : 0;
-    struct linux_itimerval ov = {
-        (int64_t)(g->itimer_interval / 100), (int64_t)(g->itimer_interval % 100 * 10000),
-        (int64_t)(left / 100), (int64_t)(left % 100 * 10000),
-    };
-    if (old_va != 0 && !copy_to_user(p->root_pt, old_va, &ov, sizeof(ov))) {
-        return -EFAULT;
-    }
-    if (new_va != 0) {
-        uint64_t value = (uint64_t)nv.value_sec * 100 + ((uint64_t)nv.value_usec + 9999) / 10000;
-        g->itimer_interval = (uint64_t)nv.interval_sec * 100 + ((uint64_t)nv.interval_usec + 9999) / 10000;
-        g->itimer_deadline = value ? now + value + 1 : 0;
-    }
-    return 0;
-}
-
-static long sys_clock_gettime(int clock_id, vaddr_t tp_va)
-{
-    if (clock_id < 0 || clock_id > 7) {
-        return -EINVAL;
-    }
-    uint64_t ns = clock_ns(clock_id);
-    struct timespec ts = {(int64_t)(ns / 1000000000UL), (int64_t)(ns % 1000000000UL)};
-    return copy_to_user(proc_current()->root_pt, tp_va, &ts, sizeof(ts)) ? 0 : -EFAULT;
 }
 
 static long sys_getrusage(int who, vaddr_t ru_va)
@@ -1639,37 +1498,13 @@ static long sys_getrlimit(int resource, vaddr_t old_va)
         lim[0] = lim[1] = PROC_MAX - SMP_MAX_HARTS;
     } else if (resource == 7) { // RLIMIT_NOFILE
         lim[0] = lim[1] = PROC_MAX_FDS;
+    } else if (resource == 11) { // RLIMIT_SIGPENDING
+        lim[0] = lim[1] = SIGQUEUE_MAX;
     }
     if (old_va != 0 && !copy_to_user(proc_current()->root_pt, old_va, lim, sizeof(lim))) {
         return -EFAULT;
     }
     return 0;
-}
-
-static long sys_clock_settime(int clock_id, vaddr_t tp_va)
-{
-    uint64_t ns = 0;
-    int err = read_timespec(tp_va, &ns);
-    if (err != 0) {
-        return err;
-    }
-    if (clock_id != 0) {
-        return -EINVAL;
-    }
-    if (proc_current()->group->euid != 0) {
-        return -EPERM;
-    }
-    realtime_offset_ns = ns - monotonic_ns();
-    return 0;
-}
-
-static long sys_clock_getres(int clock_id, vaddr_t res_va)
-{
-    struct timespec res = {0, 1000000000L / TIMEBASE_HZ};
-    if (clock_id < 0 || clock_id > 7) {
-        return -EINVAL;
-    }
-    return !res_va || copy_to_user(proc_current()->root_pt, res_va, &res, sizeof(res)) ? 0 : -EFAULT;
 }
 
 static long sys_vos_spawn_common(vaddr_t path_va, vaddr_t argv_va, vaddr_t envp_va)
@@ -2153,6 +1988,12 @@ void syscall_dispatch(struct trap_frame *f)
     case SYS_rt_sigtimedwait:
         ret = sys_rt_sigtimedwait((vaddr_t)f->a0, (vaddr_t)f->a1, (vaddr_t)f->a2);
         break;
+    case SYS_rt_sigqueueinfo:
+        ret = sys_rt_sigqueueinfo((int)f->a0, 0, (int)f->a1, (vaddr_t)f->a2);
+        break;
+    case SYS_rt_tgsigqueueinfo:
+        ret = (int)f->a1 > 0 ? sys_rt_sigqueueinfo((int)f->a0, (int)f->a1, (int)f->a2, (vaddr_t)f->a3) : -EINVAL;
+        break;
     case SYS_sigaltstack:
         ret = sys_sigaltstack(f, (vaddr_t)f->a0, (vaddr_t)f->a1);
         break;
@@ -2161,6 +2002,36 @@ void syscall_dispatch(struct trap_frame *f)
         break;
     case SYS_getitimer:
         ret = sys_itimer((int)f->a0, 0, (vaddr_t)f->a1);
+        break;
+    case SYS_timer_create:
+        ret = sys_timer_create((int)f->a0, (vaddr_t)f->a1, (vaddr_t)f->a2);
+        break;
+    case SYS_timer_settime:
+        ret = sys_timer_settime((int)f->a0, (int)f->a1, (vaddr_t)f->a2, (vaddr_t)f->a3);
+        break;
+    case SYS_timer_gettime:
+        ret = sys_timer_gettime((int)f->a0, (vaddr_t)f->a1);
+        break;
+    case SYS_timer_getoverrun:
+        ret = sys_timer_getoverrun((int)f->a0);
+        break;
+    case SYS_timer_delete:
+        ret = sys_timer_delete((int)f->a0);
+        break;
+    case SYS_eventfd2:
+        ret = sys_eventfd2((uint32_t)f->a0, (int)f->a1);
+        break;
+    case SYS_signalfd4:
+        ret = sys_signalfd4((int)f->a0, (vaddr_t)f->a1, (size_t)f->a2, (int)f->a3);
+        break;
+    case SYS_timerfd_create:
+        ret = sys_timerfd_create((int)f->a0, (int)f->a1);
+        break;
+    case SYS_timerfd_settime:
+        ret = sys_timerfd_settime((int)f->a0, (int)f->a1, (vaddr_t)f->a2, (vaddr_t)f->a3);
+        break;
+    case SYS_timerfd_gettime:
+        ret = sys_timerfd_gettime((int)f->a0, (vaddr_t)f->a1);
         break;
     case SYS_waitid:
         ret = sys_waitid((int)f->a0, (int)f->a1, (vaddr_t)f->a2, (int)f->a3);

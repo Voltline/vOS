@@ -18,6 +18,9 @@ struct cpu {
     // CPU time accounting, in timebase units
     uint64_t time_mark; // Time accounted for so far
     uint64_t time_user, time_sys, time_idle;
+    // Timer interrupts, in timebase units
+    uint64_t next_tick; // Next scheduler tick
+    uint64_t timer_at;  // When the timer is programmed to interrupt
     bool in_irq; // Handling a device interrupt; must not sleep
     volatile bool online;
     volatile bool idle_waiting; // Parked in wfi; needs an IPI to notice new work

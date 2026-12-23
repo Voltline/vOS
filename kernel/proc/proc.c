@@ -32,14 +32,28 @@ struct process *proc_find_locked(int tgid)
     return NULL;
 }
 
+struct process *proc_find_thread_locked(const struct proc_group *g, int tid)
+{
+    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
+        struct process *p = &procs[i];
+        if (p->group == g && p->pid == tid && p->state != PROC_UNUSED && p->state != PROC_EXITED &&
+            p->state != PROC_ZOMBIE_THREAD) {
+            return p;
+        }
+    }
+    return NULL;
+}
+
 // Free the slot of a thread or fully exited process that no longer runs on any hart.
 static void release_slot_locked(struct process *p)
 {
     paddr_t kstack = p->kstack;
     struct proc_group *g = p->group;
+    signal_discard_locked(&p->pending, ~0UL);
     memset(p, 0, sizeof(*p));
     free_pages(kstack, PROC_KSTACK_PAGES);
     if (--g->refcount == 0) {
+        signal_discard_locked(&g->pending, ~0UL);
         kfree(g->cmdline);
         kfree(g->exe_path);
         kfree(g);
@@ -905,6 +919,7 @@ static int execve_depth(struct trap_frame *tf, const char *path, int argc, const
     }
 
     // Nothing can fail from here on.
+    timers_release(g, false);
     g->euid = g->suid = ids.euid;
     g->egid = g->sgid = ids.egid;
     set_program(g, comm ? comm : path, exe_path, argc, argv);
@@ -1190,6 +1205,7 @@ void proc_exit_thread(int wstatus)
     spin_unlock(&proc_lock);
 
     if (last) {
+        timers_release(g, true);
         for (int fd = 0; fd < PROC_MAX_FDS; fd++) {
             if (g->fds[fd]) {
                 struct file *f = g->fds[fd];

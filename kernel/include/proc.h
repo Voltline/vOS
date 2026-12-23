@@ -5,6 +5,7 @@
 
 #include "common.h"
 #include "smp.h"
+#include "timer.h"
 #include "trap.h"
 #include "vfs.h"
 
@@ -62,7 +63,10 @@
 #define SIGTTIN     21
 #define SIGTTOU     22
 #define SIGURG      23
+#define SIGVTALRM   26
+#define SIGPROF     27
 #define SIGWINCH    28
+#define SIGRTMIN    32 // Signals from here on queue
 
 #define SIG_UNMASKABLE (SIGMASK(SIGKILL) | SIGMASK(SIGSTOP))
 #define SIG_STOP_MASK  (SIGMASK(SIGSTOP) | SIGMASK(SIGTSTP) | SIGMASK(SIGTTIN) | SIGMASK(SIGTTOU))
@@ -85,6 +89,8 @@
 #define SI_USER       0
 #define SI_KERNEL     0x80
 #define SI_TKILL      (-6)
+#define SI_QUEUE      (-1)
+#define SI_TIMER      (-2)
 #define ILL_ILLOPC    1
 #define TRAP_BRKPT    1
 #define BUS_ADRALN    1
@@ -158,10 +164,33 @@ struct proc_sigaction {
 
 struct ksiginfo {
     int code;
-    int pid;
-    int status;
-    vaddr_t addr;
+    int pid;        // SI_TIMER: timer ID
+    uint32_t uid;   // SI_TIMER: overrun count
+    int status;     // SIGCHLD
+    uint64_t value; // si_value, for negative codes
+    vaddr_t addr;   // Faults
 };
+
+struct sigpending;
+
+struct sigqueued {
+    struct sigqueued *next;
+    struct sigpending *queue; // Where the signal is pending, or NULL
+    int sig;
+    int *last_overrun; // Set if this is part of a timer: receives the overrun count on delivery
+    struct ksiginfo info;
+};
+
+#define SIGQUEUE_MAX 1024 // Real-time signals queued per thread and per process
+
+// Pending signals of a thread or process, in order of arrival (protected by proc_lock)
+struct sigpending {
+    uint64_t set;
+    struct sigqueued *head;
+    int rt_count; // Queued by processes, not timers
+};
+
+#define ITIMER_COUNT 3 // ITIMER_REAL, ITIMER_VIRTUAL, ITIMER_PROF
 
 struct proc_group {
     int tgid;
@@ -178,10 +207,11 @@ struct proc_group {
     int stop_sig;
     bool stop_report; // Unreported WUNTRACED event
     bool cont_report; // Unreported WCONTINUED event
-    uint64_t sig_pending;
-    struct ksiginfo siginfo[NSIG];
-    uint64_t itimer_deadline; // ITIMER_REAL, in ticks (0 = disarmed)
-    uint64_t itimer_interval;
+    struct sigpending pending;
+    struct ktimer itimers[ITIMER_COUNT];
+    struct posix_timer *timers;
+    int timer_count;
+    int next_timer_id;
     uint64_t utime, stime, cutime, cstime; // In timebase units
     uint64_t start_tick;
     int nice;
@@ -213,20 +243,20 @@ struct process {
     paddr_t kstack;
     struct proc_group *group;
     vaddr_t clear_child_tid;
+    uint64_t utime, stime; // In timebase units
 
     // Sleep state (protected by the scheduler lock)
     uint64_t wait_chan;
-    uint64_t wake_tick;
+    uint64_t wake_time; // Deadline (0 = none)
     bool sleep_intr;
     int wake_reason;
 
     // Signal state
-    uint64_t sig_pending;
+    struct sigpending pending;
     uint64_t sig_mask;
     uint64_t saved_mask; // Mask to restore after sigsuspend/ppoll/pselect
     bool restore_mask;
     uint64_t sigwait_set;
-    struct ksiginfo siginfo[NSIG];
     vaddr_t altstack_sp;
     size_t altstack_size;
 
@@ -288,7 +318,7 @@ struct sched_info {
 };
 void sched_get_info(struct sched_info *info);
 // Sleep on `chan` until woken, releasing `lk` (may be NULL) atomically and re-acquiring it.
-// Returns 0, -ETIMEDOUT once `deadline` (ticks, 0 = none) passes, or, if `intr`, -EINTR.
+// Returns 0, -ETIMEDOUT once `deadline` (monotonic_ns(), 0 = none) passes, or, if `intr`, -EINTR.
 int proc_sleep(const void *chan, struct spinlock *lk, uint64_t deadline, bool intr);
 void proc_wakeup(const void *chan);
 // Wake `chan` sleepers and every poll()/select() caller.
@@ -309,6 +339,7 @@ void mutex_unlock(struct mutex *m);
 int proc_send_signal(int target_pid, int sig);
 int proc_send_thread_signal(int tgid, int tid, int sig);
 int proc_send_pgrp_signal(int pgid, int sig);
+int proc_sigqueue(int tgid, int tid, int sig, const struct ksiginfo *info); // tid 0: any thread
 void signal_force(int sig, int code, vaddr_t addr);
 void signal_deliver(struct trap_frame *f);
 void signal_return(struct trap_frame *f);
@@ -318,6 +349,7 @@ bool proc_pgrp_in_session(int pgid, int sid);
 long proc_sigtimedwait(uint64_t set, uint64_t deadline, struct ksiginfo *info);
 uint64_t proc_sigpending(void);
 void siginfo_to_user(uint32_t out[32], int sig, const struct ksiginfo *info);
+void siginfo_from_user(struct ksiginfo *info, const uint32_t in[32]);
 
 int proc_fd_alloc(struct process *p, struct file *f);
 int proc_fd_alloc_flags(struct process *p, struct file *f, uint8_t fd_flags);
