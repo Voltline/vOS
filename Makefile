@@ -21,6 +21,7 @@ USER_POSIX_TEST_ELF := $(BUILD_DIR)/user_posix_test.elf
 USER_KERNEL_TEST_ELF := $(BUILD_DIR)/user_kernel_test.elf
 USER_MM_TEST_ELF    := $(BUILD_DIR)/user_mm_test.elf
 USER_FS_TEST_ELF    := $(BUILD_DIR)/user_fs_test.elf
+USER_UNIX_TEST_ELF  := $(BUILD_DIR)/user_unix_test.elf
 USER_BASH_ELF       := $(BUILD_DIR)/user_bash.elf
 USER_VLANG_HELLO_ELF  := $(BUILD_DIR)/user_vlang_hello.elf
 USER_VLANG_TOOL_ELF := $(BUILD_DIR)/user_vlang_tool.elf
@@ -101,7 +102,9 @@ KERNEL_C_SRCS := \
 	$(KERNEL_DIR)/drivers/tty.c \
 	$(KERNEL_DIR)/drivers/virtio_blk.c \
 	$(KERNEL_DIR)/drivers/virtio_net.c \
-	$(KERNEL_DIR)/net/net.c
+	$(KERNEL_DIR)/net/net.c \
+	$(KERNEL_DIR)/net/socket.c \
+	$(KERNEL_DIR)/net/unix.c
 
 KERNEL_OBJS := $(patsubst $(KERNEL_DIR)/%.c,$(BUILD_DIR)/kernel/%.o,$(KERNEL_C_SRCS))
 
@@ -117,6 +120,7 @@ USER_ELFS := \
 	$(USER_KERNEL_TEST_ELF) \
 	$(USER_FS_TEST_ELF) \
 	$(USER_MM_TEST_ELF) \
+	$(USER_UNIX_TEST_ELF) \
 	$(USER_BASH_ELF) \
 	$(USER_VLANG_HELLO_ELF) \
 	$(USER_VLANG_TOOL_ELF) \
@@ -229,6 +233,10 @@ $(USER_FS_TEST_ELF): $(USER_DIR)/apps/fs_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=c11 -O2 -Wall -Wextra -Werror $< -o $@
 
+$(USER_UNIX_TEST_ELF): $(USER_DIR)/apps/unix_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) -std=c11 -O2 -Wall -Wextra -Werror $< -o $@
+
 $(USER_BASH_ELF): $(MUSL_LIBC) $(BUILTINS_LIB)
 	./toolchain/build_bash.sh $@
 
@@ -277,6 +285,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /usr/vos/bin/kernel_test=$(USER_KERNEL_TEST_ELF) \
 		--file /usr/vos/bin/fs_test=$(USER_FS_TEST_ELF) \
 		--file /usr/vos/bin/mm_test=$(USER_MM_TEST_ELF) \
+		--file /usr/vos/bin/unix_test=$(USER_UNIX_TEST_ELF) \
 		--file /usr/vos/bin/boot_test=$(USER_BOOT_TEST_ELF) \
 		--file /usr/vos/bin/vlang_hello=$(USER_VLANG_HELLO_ELF) \
 		--file /usr/vos/bin/vlang_tool=$(USER_VLANG_TOOL_ELF) \

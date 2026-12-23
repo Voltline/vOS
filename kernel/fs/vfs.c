@@ -784,11 +784,27 @@ int vfs_mknodat(struct vnode *at, const char *path, uint32_t mode)
     if (type == 0) {
         type = S_IFREG;
     }
-    if (type != S_IFREG && type != S_IFIFO) {
+    if (type != S_IFREG && type != S_IFIFO && type != S_IFSOCK) {
         return -EPERM;
     }
     mutex_lock(&fs_mutex);
     int ret = mknod_locked(at, path, type | (mode & 07777), NULL);
+    mutex_unlock(&fs_mutex);
+    return ret;
+}
+
+int vfs_mksock(const char *path, struct vnode **out)
+{
+    struct walk w;
+    struct vnode *vn = NULL;
+    mutex_lock(&fs_mutex);
+    int ret = walk_path(NULL, path, false, &w);
+    if (ret == 0) {
+        ret = create_node(&w, S_IFSOCK | 0777, NULL, &vn);
+    }
+    if (ret == 0) {
+        *out = vnode_get(vn);
+    }
     mutex_unlock(&fs_mutex);
     return ret;
 }

@@ -145,6 +145,7 @@ void system_reset(long type) __attribute__((noreturn));
 #define SYS_getegid         177
 #define SYS_gettid          178
 #define SYS_socket          198
+#define SYS_socketpair      199
 #define SYS_bind            200
 #define SYS_listen          201
 #define SYS_accept          202
@@ -156,6 +157,8 @@ void system_reset(long type) __attribute__((noreturn));
 #define SYS_setsockopt      208
 #define SYS_getsockopt      209
 #define SYS_shutdown        210
+#define SYS_sendmsg         211
+#define SYS_recvmsg         212
 #define SYS_brk             214
 #define SYS_munmap          215
 #define SYS_clone           220
@@ -164,8 +167,10 @@ void system_reset(long type) __attribute__((noreturn));
 #define SYS_mprotect        226
 #define SYS_madvise         233
 #define SYS_accept4         242
+#define SYS_recvmmsg        243
 #define SYS_wait4           260
 #define SYS_prlimit64       261
+#define SYS_sendmmsg        269
 #define SYS_renameat2       276
 #define SYS_getrandom       278
 #define SYS_membarrier      283
@@ -200,6 +205,7 @@ void system_reset(long type) __attribute__((noreturn));
 #define ENOSPC    28
 #define ESPIPE    29
 #define EPIPE     32
+#define EDOM      33
 #define ERANGE    34
 #define ENOSYS    38
 #define ENOTEMPTY 39
@@ -214,9 +220,17 @@ void system_reset(long type) __attribute__((noreturn));
 #define ENFILE    23
 #define ENOTSOCK     88
 #define EDESTADDRREQ 89
+#define EMSGSIZE     90
+#define EPROTOTYPE   91
+#define ENOPROTOOPT  92
+#define EPROTONOSUPPORT 93
+#define ESOCKTNOSUPPORT 94
 #define EOPNOTSUPP   95
 #define EAFNOSUPPORT 97
 #define EADDRINUSE   98
+#define ECONNRESET   104
+#define ENOBUFS      105
+#define EISCONN      106
 #define ENOTCONN     107
 #define ETIMEDOUT    110
 #define ECONNREFUSED 111

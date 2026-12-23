@@ -26,6 +26,7 @@
 #define POLLERR     0x0008
 #define POLLHUP     0x0010
 #define POLLNVAL    0x0020
+#define POLLRDHUP   0x2000
 
 // TTY ioctl numbers (Linux ABI)
 #define TCGETS      0x5401UL
@@ -271,6 +272,8 @@ int vfs_openat(struct vnode *at, const char *path, int flags, uint32_t mode, str
 int vfs_lookupat(struct vnode *at, const char *path, bool follow, struct vnode **out); // Referenced
 int vfs_mkdirat(struct vnode *at, const char *path, uint32_t mode);
 int vfs_mknodat(struct vnode *at, const char *path, uint32_t mode);
+// Create a socket node for bind(). Returns it with a reference.
+int vfs_mksock(const char *path, struct vnode **out);
 int vfs_symlinkat(const char *target, struct vnode *at, const char *path);
 int vfs_linkat(struct vnode *old_at, const char *old_path, struct vnode *new_at,
                const char *new_path, bool follow);

@@ -6,6 +6,7 @@
 #include "mm.h"
 #include "proc.h"
 #include "smp.h"
+#include "socket.h"
 #include "syscall.h"
 #include "trap.h"
 #include "vfs.h"
@@ -158,6 +159,7 @@ struct udp_dgram {
 };
 
 struct net_socket {
+    struct socket base;
     bool in_use;
     int type; // SOCK_STREAM or SOCK_DGRAM
     enum sock_state state;
@@ -197,9 +199,9 @@ struct net_socket {
 };
 
 static struct net_socket sockets[NET_MAX_SOCKETS];
+static const struct socket_ops net_ops;
 static struct spinlock net_lock = SPINLOCK_INIT("net");
 static uint16_t next_ephemeral_port = 49152;
-static uint64_t next_sock_ino = 0x100000UL;
 
 static uint16_t inet_checksum(const void *data, size_t len)
 {
@@ -731,6 +733,7 @@ static int alloc_socket_locked(int type)
         if (!sockets[i].in_use) {
             struct net_socket *s = &sockets[i];
             memset(s, 0, sizeof(*s));
+            socket_init(&s->base, &net_ops, AF_INET, type, type == SOCK_STREAM ? IP_PROTO_TCP : IP_PROTO_UDP);
             s->in_use = true;
             s->type = type;
             s->state = SOCK_ST_UNBOUND;
@@ -762,21 +765,9 @@ static uint16_t alloc_ephemeral_port_locked(void)
     return 50000;
 }
 
-static ssize_t sock_vnode_read(struct vnode *vn, size_t offset, void *buf, size_t len, int flags)
-{
-    (void)offset;
-    return net_socket_recvfrom(vn, buf, len, NULL, (flags & O_NONBLOCK) ? MSG_DONTWAIT : 0);
-}
-
-static ssize_t sock_vnode_write(struct vnode *vn, size_t offset, const void *buf, size_t len, int flags)
-{
-    (void)offset;
-    return net_socket_sendto(vn, buf, len, NULL, (flags & O_NONBLOCK) ? MSG_DONTWAIT : 0);
-}
-
 static void sock_vnode_release(struct vnode *vn)
 {
-    int idx = (int)(uintptr_t)vn->priv;
+    int idx = (int)((struct net_socket *)vn->priv - sockets);
     bool send_fin = false;
     struct net_socket snap;
 
@@ -814,79 +805,49 @@ static void sock_vnode_release(struct vnode *vn)
 }
 
 static short sock_vnode_poll(struct vnode *vn, int flags, short events);
+static int sock_vnode_ioctl(struct vnode *vn, unsigned long req, vaddr_t arg_va);
 
 static const struct vnode_ops net_socket_ops = {
-    .read = sock_vnode_read,
-    .write = sock_vnode_write,
     .release = sock_vnode_release,
     .poll = sock_vnode_poll,
+    .ioctl = sock_vnode_ioctl,
 };
 
-static struct vnode *make_socket_vnode(int idx)
+int net_socket_create(int type, struct vnode **out)
 {
-    struct vnode *vn = (struct vnode *)kzalloc(sizeof(struct vnode));
-    vnode_init(vn, S_IFSOCK | 0777);
-    vn->dev = DEV_SOCKET;
-    vn->ino = next_sock_ino++;
-    vn->nlink = 1;
-    vn->ops = &net_socket_ops;
-    vn->priv = (void *)(uintptr_t)idx;
-    return vn;
-}
-
-struct vnode *net_socket_create(int domain, int type, int protocol, int *out_err)
-{
-    (void)protocol;
-    if (domain != AF_INET) {
-        if (out_err) *out_err = -EAFNOSUPPORT;
-        return NULL;
-    }
-    int base_type = type & SOCK_TYPE_MASK;
-    if (base_type != SOCK_STREAM && base_type != SOCK_DGRAM) {
-        if (out_err) *out_err = -EINVAL;
-        return NULL;
-    }
-
-    spin_lock(&net_lock);
-    int idx = alloc_socket_locked(base_type);
-    spin_unlock(&net_lock);
-    if (idx < 0) {
-        if (out_err) *out_err = -ENFILE;
-        return NULL;
-    }
-    return make_socket_vnode(idx);
-}
-
-static struct net_socket *get_sock(struct vnode *vn, int *out_idx)
-{
-    if (!vn || vn->type != VNODE_SOCKET) {
-        return NULL;
-    }
-    int idx = (int)(uintptr_t)vn->priv;
-    if (idx < 0 || idx >= NET_MAX_SOCKETS || !sockets[idx].in_use) {
-        return NULL;
-    }
-    if (out_idx) {
-        *out_idx = idx;
-    }
-    return &sockets[idx];
-}
-
-int net_socket_bind(struct vnode *vn, const struct sockaddr_in *addr)
-{
-    if (!addr || addr->sin_family != AF_INET) {
+    if (type != SOCK_STREAM && type != SOCK_DGRAM) {
         return -EINVAL;
     }
-    uint32_t ip_h = ntohl(addr->sin_addr);
-    uint16_t port = ntohs(addr->sin_port);
+    spin_lock(&net_lock);
+    int idx = alloc_socket_locked(type);
+    spin_unlock(&net_lock);
+    if (idx < 0) {
+        return -ENFILE;
+    }
+    *out = socket_vnode(&sockets[idx].base, &net_socket_ops);
+    return 0;
+}
+
+static void set_addr(struct socket_addr *out, uint32_t ip_h, uint16_t port)
+{
+    memset(out, 0, sizeof(*out));
+    out->len = sizeof(out->in);
+    out->in.sin_family = AF_INET;
+    out->in.sin_port = htons(port);
+    out->in.sin_addr = htonl(ip_h);
+}
+
+static int net_bind(struct socket *so, const struct socket_addr *addr)
+{
+    if (addr->len < sizeof(addr->in) || addr->family != AF_INET) {
+        return -EINVAL;
+    }
+    uint32_t ip_h = ntohl(addr->in.sin_addr);
+    uint16_t port = ntohs(addr->in.sin_port);
 
     spin_lock(&net_lock);
-    int idx = -1;
-    struct net_socket *s = get_sock(vn, &idx);
-    if (!s) {
-        spin_unlock(&net_lock);
-        return -ENOTSOCK;
-    }
+    struct net_socket *s = (struct net_socket *)so;
+    int idx = (int)(s - sockets);
     if (port == 0) {
         port = alloc_ephemeral_port_locked();
     } else {
@@ -905,12 +866,12 @@ int net_socket_bind(struct vnode *vn, const struct sockaddr_in *addr)
     return 0;
 }
 
-int net_socket_listen(struct vnode *vn, int backlog)
+static int net_listen(struct socket *so, int backlog)
 {
     (void)backlog;
     spin_lock(&net_lock);
-    struct net_socket *s = get_sock(vn, NULL);
-    if (!s || s->type != SOCK_STREAM) {
+    struct net_socket *s = (struct net_socket *)so;
+    if (s->type != SOCK_STREAM) {
         spin_unlock(&net_lock);
         return -EOPNOTSUPP;
     }
@@ -922,53 +883,50 @@ int net_socket_listen(struct vnode *vn, int backlog)
     return 0;
 }
 
-struct vnode *net_socket_accept(struct vnode *vn, struct sockaddr_in *out_peer, bool nonblock,
-                                int *out_err)
+static bool net_is_listening(struct socket *so)
 {
-    spin_lock(&net_lock);
-    for (;;) {
-        struct net_socket *s = get_sock(vn, NULL);
-        if (!s || s->type != SOCK_STREAM || s->state != SOCK_ST_LISTENING) {
-            spin_unlock(&net_lock);
-            if (out_err) *out_err = -EINVAL;
-            return NULL;
-        }
-        if (s->accept_count > 0) {
-            int child_idx = s->accept_q[s->accept_head];
-            s->accept_head = (s->accept_head + 1) % NET_ACCEPT_QUEUE;
-            s->accept_count--;
-            if (out_peer) {
-                memset(out_peer, 0, sizeof(*out_peer));
-                out_peer->sin_family = AF_INET;
-                out_peer->sin_port = htons(sockets[child_idx].peer_port);
-                out_peer->sin_addr = htonl(sockets[child_idx].peer_ip);
-            }
-            spin_unlock(&net_lock);
-            return make_socket_vnode(child_idx);
-        }
-        if (nonblock || proc_sleep(s, &net_lock, 0, true) != 0) {
-            spin_unlock(&net_lock);
-            if (out_err) *out_err = nonblock ? -EAGAIN : -ERESTARTSYS;
-            return NULL;
-        }
-    }
+    return ((struct net_socket *)so)->state == SOCK_ST_LISTENING;
 }
 
-int net_socket_connect(struct vnode *vn, const struct sockaddr_in *addr)
+static int net_accept(struct socket *so, int flags, uint64_t deadline, struct vnode **out)
 {
-    if (!addr || addr->sin_family != AF_INET) {
+    struct net_socket *s = (struct net_socket *)so;
+    int child_idx = -1;
+    int err = 0;
+    spin_lock(&net_lock);
+    while (err == 0 && child_idx < 0) {
+        if (s->type != SOCK_STREAM) {
+            err = -EOPNOTSUPP;
+        } else if (s->state != SOCK_ST_LISTENING) {
+            err = -EINVAL;
+        } else if (s->accept_count > 0) {
+            child_idx = s->accept_q[s->accept_head];
+            s->accept_head = (s->accept_head + 1) % NET_ACCEPT_QUEUE;
+            s->accept_count--;
+        } else {
+            err = socket_wait(s, &net_lock, flags, deadline);
+        }
+    }
+    spin_unlock(&net_lock);
+    if (err == 0) {
+        *out = socket_vnode(&sockets[child_idx].base, &net_socket_ops);
+    }
+    return err;
+}
+
+static int net_connect(struct socket *so, const struct socket_addr *addr, int flags, uint64_t deadline)
+{
+    (void)flags; // Connecting never takes longer than two seconds
+    (void)deadline;
+    if (addr->len < sizeof(addr->in) || addr->family != AF_INET) {
         return -EINVAL;
     }
-    uint32_t dst_ip_h = ntohl(addr->sin_addr);
-    uint16_t dst_port = ntohs(addr->sin_port);
+    uint32_t dst_ip_h = ntohl(addr->in.sin_addr);
+    uint16_t dst_port = ntohs(addr->in.sin_port);
 
     spin_lock(&net_lock);
-    int idx = -1;
-    struct net_socket *s = get_sock(vn, &idx);
-    if (!s) {
-        spin_unlock(&net_lock);
-        return -ENOTSOCK;
-    }
+    struct net_socket *s = (struct net_socket *)so;
+    int idx = (int)(s - sockets);
     if (s->local_port == 0) {
         s->local_port = alloc_ephemeral_port_locked();
     }
@@ -1041,12 +999,11 @@ int net_socket_connect(struct vnode *vn, const struct sockaddr_in *addr)
 
     send_tcp_segment(&snap, TCP_FLAG_SYN, NULL, 0);
 
-    uint64_t deadline = timer_ticks() + 200;
+    uint64_t give_up = timer_ticks() + 200;
     int err = 0;
     spin_lock(&net_lock);
-    s = &sockets[idx];
     while (s->state == SOCK_ST_SYN_SENT && err == 0) {
-        err = net_wait_locked(s, deadline);
+        err = net_wait_locked(s, give_up);
     }
     if (s->state == SOCK_ST_ESTABLISHED) {
         err = 0;
@@ -1057,16 +1014,17 @@ int net_socket_connect(struct vnode *vn, const struct sockaddr_in *addr)
     return err;
 }
 
-ssize_t net_socket_sendto(struct vnode *vn, const void *buf, size_t len,
-                          const struct sockaddr_in *dest_addr, int flags)
+static ssize_t net_send(struct socket *so, const void *buf, size_t len, struct socket_msg *m)
 {
-    spin_lock(&net_lock);
-    int idx = -1;
-    struct net_socket *s = get_sock(vn, &idx);
-    if (!s) {
-        spin_unlock(&net_lock);
-        return -ENOTSOCK;
+    struct net_socket *s = (struct net_socket *)so;
+    const struct sockaddr_in *dest_addr = m->addr.len ? &m->addr.in : NULL;
+    if (dest_addr && (m->addr.len < sizeof(*dest_addr) || dest_addr->sin_family != AF_INET)) {
+        return -EINVAL;
     }
+    if (s->type == SOCK_DGRAM && len > NET_UDP_MAX_PAYLOAD) {
+        return -EMSGSIZE;
+    }
+    spin_lock(&net_lock);
 
     if (s->type == SOCK_DGRAM) {
         uint32_t dst_ip = dest_addr ? ntohl(dest_addr->sin_addr) : s->peer_ip;
@@ -1088,9 +1046,6 @@ ssize_t net_socket_sendto(struct vnode *vn, const void *buf, size_t len,
         }
         spin_unlock(&net_lock);
 
-        if (len > NET_UDP_MAX_PAYLOAD) {
-            len = NET_UDP_MAX_PAYLOAD;
-        }
         uint8_t udp_buf[sizeof(struct udp_hdr) + NET_UDP_MAX_PAYLOAD];
         struct udp_hdr *uh = (struct udp_hdr *)udp_buf;
         uh->src_port = htons(src_port);
@@ -1125,11 +1080,7 @@ ssize_t net_socket_sendto(struct vnode *vn, const void *buf, size_t len,
                 struct net_socket *peer = &sockets[s->peer_idx];
                 sent += tcp_rx_push_locked(peer, (const uint8_t *)buf + sent, len - sent);
                 if (sent < len) {
-                    if (flags & MSG_DONTWAIT) {
-                        err = -EAGAIN;
-                    } else if (proc_sleep(peer, &net_lock, 0, true) != 0) {
-                        err = -ERESTARTSYS;
-                    }
+                    err = socket_wait(peer, &net_lock, m->flags, m->deadline);
                 }
             }
             if (err != 0) {
@@ -1155,33 +1106,23 @@ ssize_t net_socket_sendto(struct vnode *vn, const void *buf, size_t len,
     return (ssize_t)sent;
 }
 
-ssize_t net_socket_recvfrom(struct vnode *vn, void *buf, size_t len,
-                            struct sockaddr_in *out_src, int flags)
+static ssize_t net_recv(struct socket *so, void *buf, size_t len, struct socket_msg *m)
 {
-    if (len == 0) {
-        return 0;
-    }
-    bool peek = (flags & MSG_PEEK) != 0;
+    struct net_socket *s = (struct net_socket *)so;
+    bool peek = (m->flags & MSG_PEEK) != 0;
 
     spin_lock(&net_lock);
     for (;;) {
-        struct net_socket *s = get_sock(vn, NULL);
-        if (!s) {
-            spin_unlock(&net_lock);
-            return -ENOTSOCK;
-        }
-
         if (s->type == SOCK_DGRAM) {
             if (s->udp_count > 0 && s->udp_q) {
                 struct udp_dgram *dg = &s->udp_q[s->udp_head];
                 size_t copy_len = (dg->len < len) ? dg->len : len;
                 memcpy(buf, dg->data, copy_len);
-                if (out_src) {
-                    memset(out_src, 0, sizeof(*out_src));
-                    out_src->sin_family = AF_INET;
-                    out_src->sin_port = htons(dg->src_port);
-                    out_src->sin_addr = htonl(dg->src_ip);
+                if (copy_len < dg->len) {
+                    m->out_flags |= MSG_TRUNC;
+                    copy_len = (m->flags & MSG_TRUNC) ? dg->len : copy_len;
                 }
+                set_addr(&m->addr, dg->src_ip, dg->src_port);
                 if (!peek) {
                     s->udp_head = (s->udp_head + 1) % NET_UDP_QUEUE_MAX;
                     s->udp_count--;
@@ -1202,12 +1143,7 @@ ssize_t net_socket_recvfrom(struct vnode *vn, void *buf, size_t len,
                     s->rx_count -= copy_len;
                     proc_wakeup_io(s); // A loopback peer may be waiting for space
                 }
-                if (out_src) {
-                    memset(out_src, 0, sizeof(*out_src));
-                    out_src->sin_family = AF_INET;
-                    out_src->sin_port = htons(s->peer_port);
-                    out_src->sin_addr = htonl(s->peer_ip);
-                }
+                set_addr(&m->addr, s->peer_ip, s->peer_port);
                 struct net_socket snap = *s;
                 spin_unlock(&net_lock);
                 if (!snap.is_loopback && window_was_full && !peek) {
@@ -1224,61 +1160,38 @@ ssize_t net_socket_recvfrom(struct vnode *vn, void *buf, size_t len,
                 return 0; // EOF
             }
         }
-        bool nonblock = (flags & MSG_DONTWAIT) != 0;
-        if (nonblock || proc_sleep(s, &net_lock, 0, true) != 0) {
+        int err = socket_wait(s, &net_lock, m->flags, m->deadline);
+        if (err != 0) {
             spin_unlock(&net_lock);
-            return nonblock ? -EAGAIN : -ERESTARTSYS;
+            return err;
         }
     }
 }
 
-int net_socket_getsockname(struct vnode *vn, struct sockaddr_in *out_addr)
+static int net_getname(struct socket *so, struct socket_addr *addr, bool peer)
 {
+    struct net_socket *s = (struct net_socket *)so;
     spin_lock(&net_lock);
-    struct net_socket *s = get_sock(vn, NULL);
-    if (!s) {
-        spin_unlock(&net_lock);
-        return -ENOTSOCK;
+    int err = peer && s->state != SOCK_ST_ESTABLISHED ? -ENOTCONN : 0;
+    if (err == 0) {
+        set_addr(addr, peer ? s->peer_ip : s->local_ip, peer ? s->peer_port : s->local_port);
     }
-    memset(out_addr, 0, sizeof(*out_addr));
-    out_addr->sin_family = AF_INET;
-    out_addr->sin_port = htons(s->local_port);
-    out_addr->sin_addr = htonl(s->local_ip);
     spin_unlock(&net_lock);
-    return 0;
+    return err;
 }
 
-int net_socket_getpeername(struct vnode *vn, struct sockaddr_in *out_addr)
+static int net_shutdown(struct socket *so, int how)
 {
+    struct net_socket *s = (struct net_socket *)so;
     spin_lock(&net_lock);
-    struct net_socket *s = get_sock(vn, NULL);
-    if (!s || s->state != SOCK_ST_ESTABLISHED) {
+    if (s->state != SOCK_ST_ESTABLISHED) {
         spin_unlock(&net_lock);
         return -ENOTCONN;
     }
-    memset(out_addr, 0, sizeof(*out_addr));
-    out_addr->sin_family = AF_INET;
-    out_addr->sin_port = htons(s->peer_port);
-    out_addr->sin_addr = htonl(s->peer_ip);
-    spin_unlock(&net_lock);
-    return 0;
-}
-
-int net_socket_shutdown(struct vnode *vn, int how)
-{
-    if (how < 0 || how > 2) {
-        return -EINVAL;
-    }
-    spin_lock(&net_lock);
-    struct net_socket *s = get_sock(vn, NULL);
-    if (!s || s->state != SOCK_ST_ESTABLISHED) {
-        spin_unlock(&net_lock);
-        return s ? -ENOTCONN : -ENOTSOCK;
-    }
-    if (how != 1) {
+    if (how & SHUT_RCV) {
         s->peer_closed = true;
     }
-    bool send_fin = how != 0 && !s->tx_closed && s->type == SOCK_STREAM;
+    bool send_fin = (how & SHUT_SND) && !s->tx_closed && s->type == SOCK_STREAM;
     struct net_socket snap = *s;
     if (send_fin) {
         s->tx_closed = true;
@@ -1296,15 +1209,37 @@ int net_socket_shutdown(struct vnode *vn, int how)
     return 0;
 }
 
+static const struct socket_ops net_ops = {
+    .bind = net_bind,
+    .listen = net_listen,
+    .accept = net_accept,
+    .connect = net_connect,
+    .getname = net_getname,
+    .shutdown = net_shutdown,
+    .is_listening = net_is_listening,
+    .send = net_send,
+    .recv = net_recv,
+};
+
+static int sock_vnode_ioctl(struct vnode *vn, unsigned long req, vaddr_t arg_va)
+{
+    if (req != FIONREAD) {
+        return -ENOTTY;
+    }
+    struct net_socket *s = (struct net_socket *)vn->priv;
+    spin_lock(&net_lock);
+    size_t n = s->type == SOCK_STREAM ? s->rx_count : s->udp_count > 0 ? s->udp_q[s->udp_head].len : 0;
+    spin_unlock(&net_lock);
+    return socket_int_to_user(arg_va, (int32_t)n);
+}
+
 static short sock_vnode_poll(struct vnode *vn, int flags, short events)
 {
     (void)flags;
     spin_lock(&net_lock);
-    struct net_socket *s = get_sock(vn, NULL);
+    const struct net_socket *s = (const struct net_socket *)vn->priv;
     short revents = 0;
-    if (!s) {
-        revents = POLLNVAL;
-    } else if (s->type == SOCK_DGRAM) {
+    if (s->type == SOCK_DGRAM) {
         revents = (short)((s->udp_count > 0 ? POLLIN : 0) | POLLOUT);
     } else if (s->state == SOCK_ST_LISTENING) {
         revents = s->accept_count > 0 ? POLLIN : 0;
@@ -1321,5 +1256,5 @@ static short sock_vnode_poll(struct vnode *vn, int flags, short events)
         }
     }
     spin_unlock(&net_lock);
-    return (short)(revents & (events | POLLHUP | POLLERR | POLLNVAL));
+    return (short)(revents & (events | POLLHUP | POLLERR));
 }
