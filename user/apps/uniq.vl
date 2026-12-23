@@ -7,9 +7,9 @@ import os;
 
 func emit_line(line: string, count: int, show_count: bool) -> void {
     if (show_count) {
-        printf("%4d %s\n", count, line);
+        println(f"{count:4} {line}");
     } else {
-        printf("%s\n", line);
+        println(line);
     }
     return;
 }
@@ -30,13 +30,13 @@ func main() -> int {
     } else {
         let path = os.argv(file_idx);
         if (os.exists(path) == 0) {
-            printf("uniq: cannot open '%s'\n", path);
+            eprintln(f"uniq: cannot open '{path}'");
             return 1;
         }
         content = os.read_file(path);
     }
 
-    let total = strlen(content);
+    let total = content.len();
     let start = 0;
     let i = 0;
     let has_prev: bool = false;

@@ -7,34 +7,38 @@ import os;
 
 func main() -> int {
     if (os.argc() < 4) {
-        printf("usage: calc <a> <+|-|x|/|%%> <b>\n");
+        eprintln("usage: calc <a> <+|-|x|/|%> <b>");
         return 1;
     }
 
-    let a = os.stoi(os.argv(1));
+    let a, err_a = parse_int(os.argv(1));
     let op = os.argv(2);
-    let b = os.stoi(os.argv(3));
+    let b, err_b = parse_int(os.argv(3));
+    if (err_a != nil || err_b != nil) {
+        eprintln("calc: operands must be integers");
+        return 1;
+    }
 
     if (op == "+") {
-        printf("%d\n", a + b);
+        println(a + b);
     } else if (op == "-") {
-        printf("%d\n", a - b);
+        println(a - b);
     } else if (op == "x" || op == "*") {
-        printf("%d\n", a * b);
+        println(a * b);
     } else if (op == "/") {
         if (b == 0) {
-            printf("calc: division by zero\n");
+            eprintln("calc: division by zero");
             return 1;
         }
-        printf("%d\n", a / b);
+        println(a / b);
     } else if (op == "%") {
         if (b == 0) {
-            printf("calc: modulo by zero\n");
+            eprintln("calc: modulo by zero");
             return 1;
         }
-        printf("%d\n", a % b);
+        println(a % b);
     } else {
-        printf("calc: unknown operator '%s'\n", op);
+        eprintln(f"calc: unknown operator '{op}'");
         return 1;
     }
     return 0;

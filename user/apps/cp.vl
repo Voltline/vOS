@@ -6,7 +6,7 @@ import os;
 
 func main() -> int {
     if (os.argc() < 3) {
-        printf("usage: cp <src> <dst>\n");
+        eprintln("usage: cp <src> <dst>");
         return 1;
     }
 
@@ -14,17 +14,17 @@ func main() -> int {
     let dst = os.argv(2);
 
     if (os.exists(src) == 0) {
-        printf("cp: cannot stat '%s'\n", src);
+        eprintln(f"cp: cannot stat '{src}'");
         return 1;
     }
     if (os.is_dir(src) != 0) {
-        printf("cp: omitting directory '%s'\n", src);
+        eprintln(f"cp: omitting directory '{src}'");
         return 1;
     }
 
     let data = os.read_file(src);
     if (os.write_file(dst, data) < 0) {
-        printf("cp: cannot write '%s'\n", dst);
+        eprintln(f"cp: cannot write '{dst}'");
         return 1;
     }
     return 0;

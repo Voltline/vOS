@@ -5,7 +5,7 @@
 
 import os;
 
-extern func strcmp(a: string, b: string) -> int;
+extern "C" func strcmp(a: string, b: string) -> int;
 
 func main() -> int {
     let argc = os.argc();
@@ -23,14 +23,14 @@ func main() -> int {
     } else {
         let path = os.argv(file_idx);
         if (os.exists(path) == 0) {
-            printf("sort: cannot open '%s'\n", path);
+            eprintln(f"sort: cannot open '{path}'");
             return 1;
         }
         content = os.read_file(path);
     }
 
     let lines: vector<string>;
-    let total = strlen(content);
+    let total = content.len();
     let start = 0;
     let i = 0;
     while (i <= total) {
@@ -72,7 +72,7 @@ func main() -> int {
 
     let k = 0;
     while (k < n) {
-        printf("%s\n", lines[k]);
+        println(lines[k]);
         k += 1;
     }
     return 0;

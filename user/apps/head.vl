@@ -6,7 +6,7 @@
 import os;
 
 func print_head(content: string, max_lines: int) -> void {
-    let total = strlen(content);
+    let total = content.len();
     let lines = 0;
     let end = 0;
 
@@ -19,7 +19,7 @@ func print_head(content: string, max_lines: int) -> void {
 
     if (end > 0) {
         let out = content.substr(0, end);
-        os.print(out);
+        print(out);
     }
     return;
 }
@@ -30,7 +30,12 @@ func main() -> int {
     let file_idx = 1;
 
     if (argc >= 3 && os.argv(1) == "-n") {
-        max_lines = os.stoi(os.argv(2));
+        let count, err = parse_int(os.argv(2));
+        if (err != nil) {
+            eprintln(f"head: invalid number of lines: '{os.argv(2)}'");
+            return 1;
+        }
+        max_lines = count;
         if (max_lines < 0) {
             max_lines = 0;
         }
@@ -45,7 +50,7 @@ func main() -> int {
 
     let path = os.argv(file_idx);
     if (os.exists(path) == 0) {
-        printf("head: cannot open '%s'\n", path);
+        eprintln(f"head: cannot open '{path}'");
         return 1;
     }
     let content = os.read_file(path);

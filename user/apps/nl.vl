@@ -6,7 +6,7 @@
 import os;
 
 func number_lines(content: string) -> void {
-    let total = strlen(content);
+    let total = content.len();
     let start = 0;
     let i = 0;
     let lineno = 1;
@@ -16,7 +16,7 @@ func number_lines(content: string) -> void {
             let len = i - start;
             if (len > 0 || i < total) {
                 let line = content.substr(start, len);
-                printf("%4d  %s\n", lineno, line);
+                println(f"{lineno:4}  {line}");
                 lineno += 1;
             }
             start = i + 1;
@@ -35,7 +35,7 @@ func main() -> int {
 
     let path = os.argv(1);
     if (os.exists(path) == 0) {
-        printf("nl: cannot open '%s'\n", path);
+        eprintln(f"nl: cannot open '{path}'");
         return 1;
     }
     let content = os.read_file(path);

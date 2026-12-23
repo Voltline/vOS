@@ -7,7 +7,7 @@ import os;
 
 func search_dir(path: string, pattern: string, depth: int) -> void {
     let listing = os.list_dir(path);
-    let total = strlen(listing);
+    let total = listing.len();
     let start = 0;
     let i = 0;
 
@@ -31,8 +31,8 @@ func search_dir(path: string, pattern: string, depth: int) -> void {
                     full = path + "/" + clean;
                 }
 
-                if (strlen(pattern) == 0 || clean.contains(pattern) != 0) {
-                    printf("%s\n", full);
+                if (pattern.len() == 0 || clean.contains(pattern) != 0) {
+                    println(full);
                 }
 
                 if (is_d && depth < 6) {
@@ -64,11 +64,11 @@ func main() -> int {
     }
 
     if (os.exists(root) == 0) {
-        printf("find: '%s': No such file or directory\n", root);
+        eprintln(f"find: '{root}': No such file or directory");
         return 1;
     }
-    if (strlen(pattern) == 0 || root.contains(pattern) != 0) {
-        printf("%s\n", root);
+    if (pattern.len() == 0 || root.contains(pattern) != 0) {
+        println(root);
     }
     if (os.is_dir(root) != 0) {
         search_dir(root, pattern, 0);
