@@ -264,24 +264,25 @@ vOS/
 - `/usr/vos/bin/os_test` runs vLang's own `os` module test on vOS.
 - Files and directories created on the disk file system start with the current time instead of 1970.
 
-### Phase 13: Terminals, IPC, and Timers (In Progress)
+### Phase 13: Terminals, IPC, and Timers (Completed)
 
 - **Terminals:** the line discipline (`kernel/drivers/tty.c`) now serves any number of terminals. It gained `VMIN`/`VTIME`, Ctrl-S/Ctrl-Q flow control, literal input (Ctrl-V), reprint (Ctrl-R), `tcflow`, and `tcflush` in both directions.
 - **Pseudo-terminals:** `/dev/ptmx` and `/dev/pts/N` (`kernel/drivers/pty.c`), up to 64 pairs, with hang-up in both directions and `poll`.
 - **Sessions:** each session can have its own controlling terminal. A session leader acquires one by opening it (unless `O_NOCTTY`) or with `TIOCSCTTY`; `/dev/tty` opens it, or fails with `ENXIO`. The foreground group gets `SIGHUP` when the leader exits, and stopped groups that become orphaned get `SIGHUP` and `SIGCONT`. `setpgid` checks its arguments as POSIX requires.
 - `/proc/PID/fd` lists the open descriptors, which `ttyname` and `tty` need.
-- Verified by `/usr/vos/bin/pty_test`, which also drives an interactive Bash.
+- **Unix domain sockets** (`kernel/net/unix.c`, with the shared layer in `kernel/net/socket.c`): stream, datagram, and sequenced-packet sockets with path, abstract, and unnamed addresses; descriptor and credential passing; flow control, timeouts, and `poll`. `sendmsg`/`recvmsg` and real socket options for both `AF_UNIX` and `AF_INET`.
+- **Timers** (`kernel/proc/timer.c`, `kernel/fs/eventfd.c`): POSIX timers (`timer_*`, all three `setitimer` timers), queued real-time signals, `eventfd`, `timerfd`, and `signalfd`. Sleeps and timeouts use nanosecond deadlines and a per-hart programmable timer interrupt instead of the 10 ms tick.
+- Verified by `pty_test` (which also drives an interactive Bash on a pseudo-terminal), `unix_test`, and `timer_test` in `/usr/vos/bin`.
 
 ---
 
-## 7. Next Horizons (Post-Phase 12)
+## 7. Next Horizons (Post-Phase 13)
 
 The target is the mandatory part of **POSIX.1-2024** plus threads, `mmap`, and job control, measured with musl `libc-test` and the Open POSIX Test Suite. The user-facing goal is a complete Bash environment, then **fish**.
 
-1. **Phase 13, terminals and IPC:** pseudo-terminals, multiple sessions with controlling terminals, Unix domain sockets, and POSIX timers.
-2. **Phase 14, fish:** port fish on top of phase 13. fish 3.7 is C++ and fits the existing `libc++` toolchain; fish 4 is written in Rust and needs a Rust target for vOS first.
-3. **Later:** full TCP (retransmission, congestion control, passive open over VirtIO-net), DNS, dynamic linking, and ASLR.
+1. **Phase 14, fish:** port fish on top of phase 13. fish 3.7 is C++ and fits the existing `libc++` toolchain; fish 4 is written in Rust and needs a Rust target for vOS first.
+2. **Later:** full TCP (retransmission, congestion control, passive open over VirtIO-net), DNS, dynamic linking, and ASLR.
 
 In parallel, first-party vLang tools keep replacing BusyBox applets, next `cp`, `mv`, `rm`, `sort`, and `find`.
 
-Known simplifications to remove along the way: `setsockopt` and `membarrier` report success without doing anything, and `TIOCNOTTY` works only for session leaders.
+Known simplifications to remove along the way: `membarrier` reports success without doing anything; `TIOCNOTTY` works only for session leaders; Unix sockets that only reference each other through queued descriptors leak; CPU-time timers have 10 ms resolution; `AF_INET` `connect` blocks for up to 2 s regardless of `O_NONBLOCK`.

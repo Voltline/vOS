@@ -4,9 +4,9 @@
 #include "syscall.h"
 #include "kernel.h"
 #include "mm.h"
-#include "net.h"
 #include "proc.h"
 #include "random.h"
+#include "socket.h"
 #include "trap.h"
 #include "tty.h"
 #include "vfs.h"
@@ -682,6 +682,9 @@ static long read_common(int fd, vaddr_t buf_va, size_t count, bool positioned, s
     if (positioned && f->vnode->type != VNODE_FILE) {
         return -ESPIPE;
     }
+    if (f->vnode->type == VNODE_SOCKET) {
+        return socket_rw(f, buf_va, count, false);
+    }
     if (count == 0) {
         return 0;
     }
@@ -718,6 +721,9 @@ static long write_common(int fd, vaddr_t buf_va, size_t count, bool positioned, 
     }
     if (positioned && f->vnode->type != VNODE_FILE) {
         return -ESPIPE;
+    }
+    if (f->vnode->type == VNODE_SOCKET) {
+        return socket_rw(f, buf_va, count, true);
     }
     if (count == 0) {
         return 0;
@@ -765,6 +771,10 @@ static long sys_readv(int fd, vaddr_t iov_va, int iovcnt)
         return -EINVAL;
     }
     struct process *p = proc_current();
+    struct file *f = proc_fd_get(p, fd);
+    if (f && f->vnode->type == VNODE_SOCKET) {
+        return socket_rwv(f, iov_va, iovcnt, false);
+    }
     long total = 0;
     for (int i = 0; i < iovcnt; i++) {
         struct iovec iov;
@@ -820,6 +830,10 @@ static long sys_writev(int fd, vaddr_t iov_va, int iovcnt)
         return -EINVAL;
     }
     struct process *p = proc_current();
+    struct file *f = proc_fd_get(p, fd);
+    if (f && f->vnode->type == VNODE_SOCKET) {
+        return socket_rwv(f, iov_va, iovcnt, true);
+    }
     struct iovec small[8];
     size_t bytes = 0;
     if (iovcnt <= 8 && copy_from_user(p->root_pt, small, iov_va, (size_t)iovcnt * sizeof(*small))) {
@@ -1556,210 +1570,6 @@ static long sys_waitid(int idtype, int id, vaddr_t info_va, int options)
     return 0;
 }
 
-// ===== POSIX Socket Syscalls =====
-
-static long sys_socket(int domain, int type, int protocol)
-{
-    int err = 0;
-    struct vnode *vn = net_socket_create(domain, type, protocol, &err);
-    if (!vn) {
-        return err;
-    }
-    uint8_t fd_flags = (type & SOCK_CLOEXEC) ? FD_CLOEXEC : 0;
-    struct file *f = vfs_file_from_vnode(vn, O_RDWR | (type & O_NONBLOCK));
-    int fd = proc_fd_alloc_flags(proc_current(), f, fd_flags);
-    if (fd < 0) {
-        vfs_close(f);
-        return fd;
-    }
-    return fd;
-}
-
-static long sys_bind(int fd, vaddr_t addr_va, uint32_t addrlen)
-{
-    if (addrlen < sizeof(struct sockaddr_in)) {
-        return -EINVAL;
-    }
-    struct process *p = proc_current();
-    struct file *f = proc_fd_get(p, fd);
-    if (!f) {
-        return -EBADF;
-    }
-    struct sockaddr_in addr;
-    if (!copy_from_user(p->root_pt, &addr, addr_va, sizeof(addr))) {
-        return -EFAULT;
-    }
-    return net_socket_bind(f->vnode, &addr);
-}
-
-static long sys_listen(int fd, int backlog)
-{
-    struct file *f = proc_fd_get(proc_current(), fd);
-    if (!f) {
-        return -EBADF;
-    }
-    return net_socket_listen(f->vnode, backlog);
-}
-
-static long sys_accept(int fd, vaddr_t addr_va, vaddr_t addrlen_va, int flags)
-{
-    struct process *p = proc_current();
-    struct file *f = proc_fd_get(p, fd);
-    if (!f) {
-        return -EBADF;
-    }
-    struct sockaddr_in peer;
-    int err = 0;
-    struct vnode *child_vn = net_socket_accept(f->vnode, &peer, (f->flags & O_NONBLOCK) != 0, &err);
-    if (!child_vn) {
-        return err;
-    }
-    struct file *cf = vfs_file_from_vnode(child_vn, O_RDWR | (flags & O_NONBLOCK));
-    int cfd = proc_fd_alloc_flags(p, cf, (flags & SOCK_CLOEXEC) ? FD_CLOEXEC : 0);
-    if (cfd < 0) {
-        vfs_close(cf);
-        return cfd;
-    }
-    if (addr_va != 0 && addrlen_va != 0) {
-        uint32_t ulen = 0;
-        if (copy_from_user(p->root_pt, &ulen, addrlen_va, sizeof(ulen))) {
-            uint32_t copy_len = ulen < sizeof(peer) ? ulen : (uint32_t)sizeof(peer);
-            copy_to_user(p->root_pt, addr_va, &peer, copy_len);
-            uint32_t full_len = (uint32_t)sizeof(peer);
-            copy_to_user(p->root_pt, addrlen_va, &full_len, sizeof(full_len));
-        }
-    }
-    return cfd;
-}
-
-static long sys_connect(int fd, vaddr_t addr_va, uint32_t addrlen)
-{
-    if (addrlen < sizeof(struct sockaddr_in)) {
-        return -EINVAL;
-    }
-    struct process *p = proc_current();
-    struct file *f = proc_fd_get(p, fd);
-    if (!f) {
-        return -EBADF;
-    }
-    struct sockaddr_in addr;
-    if (!copy_from_user(p->root_pt, &addr, addr_va, sizeof(addr))) {
-        return -EFAULT;
-    }
-    return net_socket_connect(f->vnode, &addr);
-}
-
-static long sys_sendto(int fd, vaddr_t buf_va, size_t len, int flags,
-                       vaddr_t dest_va, uint32_t addrlen)
-{
-    struct process *p = proc_current();
-    struct file *f = proc_fd_get(p, fd);
-    if (!f) {
-        return -EBADF;
-    }
-    struct sockaddr_in dest;
-    const struct sockaddr_in *dest_ptr = NULL;
-    if (dest_va != 0 && addrlen >= sizeof(dest)) {
-        if (!copy_from_user(p->root_pt, &dest, dest_va, sizeof(dest))) {
-            return -EFAULT;
-        }
-        dest_ptr = &dest;
-    }
-    if (len == 0) {
-        return 0;
-    }
-    if (len > 4096) {
-        len = 4096;
-    }
-    uint8_t *kbuf = (uint8_t *)kmalloc(len);
-    if (!copy_from_user(p->root_pt, kbuf, buf_va, len)) {
-        kfree(kbuf);
-        return -EFAULT;
-    }
-    ssize_t n = net_socket_sendto(f->vnode, kbuf, len, dest_ptr,
-                                  flags | ((f->flags & O_NONBLOCK) ? MSG_DONTWAIT : 0));
-    kfree(kbuf);
-    if (n == -EPIPE && !(flags & MSG_NOSIGNAL)) {
-        proc_send_thread_signal(p->tgid, p->pid, SIGPIPE);
-    }
-    return (long)n;
-}
-
-static long sys_recvfrom(int fd, vaddr_t buf_va, size_t len, int flags,
-                         vaddr_t src_va, vaddr_t addrlen_va)
-{
-    struct process *p = proc_current();
-    struct file *f = proc_fd_get(p, fd);
-    if (!f) {
-        return -EBADF;
-    }
-    if (len == 0) {
-        return 0;
-    }
-    if (len > 4096) {
-        len = 4096;
-    }
-    uint8_t *kbuf = (uint8_t *)kmalloc(len);
-    struct sockaddr_in src;
-    memset(&src, 0, sizeof(src));
-    ssize_t n = net_socket_recvfrom(f->vnode, kbuf, len, &src,
-                                    flags | ((f->flags & O_NONBLOCK) ? MSG_DONTWAIT : 0));
-    if (n > 0) {
-        if (!copy_to_user(p->root_pt, buf_va, kbuf, (size_t)n)) {
-            kfree(kbuf);
-            return -EFAULT;
-        }
-    }
-    kfree(kbuf);
-    if (n >= 0 && src_va != 0 && addrlen_va != 0) {
-        uint32_t ulen = 0;
-        if (copy_from_user(p->root_pt, &ulen, addrlen_va, sizeof(ulen))) {
-            uint32_t copy_len = ulen < sizeof(src) ? ulen : (uint32_t)sizeof(src);
-            copy_to_user(p->root_pt, src_va, &src, copy_len);
-            uint32_t full_len = (uint32_t)sizeof(src);
-            copy_to_user(p->root_pt, addrlen_va, &full_len, sizeof(full_len));
-        }
-    }
-    return (long)n;
-}
-
-static long sys_getsockname_common(int fd, vaddr_t addr_va, vaddr_t addrlen_va, bool peer)
-{
-    struct process *p = proc_current();
-    struct file *f = proc_fd_get(p, fd);
-    if (!f) {
-        return -EBADF;
-    }
-    struct sockaddr_in addr;
-    int err = peer ? net_socket_getpeername(f->vnode, &addr)
-                   : net_socket_getsockname(f->vnode, &addr);
-    if (err != 0) {
-        return err;
-    }
-    if (addr_va != 0 && addrlen_va != 0) {
-        uint32_t ulen = 0;
-        if (!copy_from_user(p->root_pt, &ulen, addrlen_va, sizeof(ulen))) {
-            return -EFAULT;
-        }
-        uint32_t copy_len = ulen < sizeof(addr) ? ulen : (uint32_t)sizeof(addr);
-        if (!copy_to_user(p->root_pt, addr_va, &addr, copy_len)) {
-            return -EFAULT;
-        }
-        uint32_t full_len = (uint32_t)sizeof(addr);
-        copy_to_user(p->root_pt, addrlen_va, &full_len, sizeof(full_len));
-    }
-    return 0;
-}
-
-static long sys_shutdown(int fd, int how)
-{
-    struct file *f = proc_fd_get(proc_current(), fd);
-    if (!f) {
-        return -EBADF;
-    }
-    return net_socket_shutdown(f->vnode, how);
-}
-
 void syscall_dispatch(struct trap_frame *f)
 {
     long sysno = (long)f->a7;
@@ -2099,6 +1909,9 @@ void syscall_dispatch(struct trap_frame *f)
     case SYS_socket:
         ret = sys_socket((int)f->a0, (int)f->a1, (int)f->a2);
         break;
+    case SYS_socketpair:
+        ret = sys_socketpair((int)f->a0, (int)f->a1, (int)f->a2, (vaddr_t)f->a3);
+        break;
     case SYS_bind:
         ret = sys_bind((int)f->a0, (vaddr_t)f->a1, (uint32_t)f->a2);
         break;
@@ -2114,10 +1927,10 @@ void syscall_dispatch(struct trap_frame *f)
         ret = sys_connect((int)f->a0, (vaddr_t)f->a1, (uint32_t)f->a2);
         break;
     case SYS_getsockname:
-        ret = sys_getsockname_common((int)f->a0, (vaddr_t)f->a1, (vaddr_t)f->a2, false);
+        ret = sys_getsockname((int)f->a0, (vaddr_t)f->a1, (vaddr_t)f->a2, false);
         break;
     case SYS_getpeername:
-        ret = sys_getsockname_common((int)f->a0, (vaddr_t)f->a1, (vaddr_t)f->a2, true);
+        ret = sys_getsockname((int)f->a0, (vaddr_t)f->a1, (vaddr_t)f->a2, true);
         break;
     case SYS_sendto:
         ret = sys_sendto((int)f->a0, (vaddr_t)f->a1, (size_t)f->a2,
@@ -2127,9 +1940,23 @@ void syscall_dispatch(struct trap_frame *f)
         ret = sys_recvfrom((int)f->a0, (vaddr_t)f->a1, (size_t)f->a2,
                            (int)f->a3, (vaddr_t)f->a4, (vaddr_t)f->a5);
         break;
+    case SYS_sendmsg:
+        ret = sys_sendmsg((int)f->a0, (vaddr_t)f->a1, (int)f->a2);
+        break;
+    case SYS_recvmsg:
+        ret = sys_recvmsg((int)f->a0, (vaddr_t)f->a1, (int)f->a2);
+        break;
+    case SYS_sendmmsg:
+        ret = sys_sendmmsg((int)f->a0, (vaddr_t)f->a1, (uint32_t)f->a2, (int)f->a3);
+        break;
+    case SYS_recvmmsg:
+        ret = sys_recvmmsg((int)f->a0, (vaddr_t)f->a1, (uint32_t)f->a2, (int)f->a3, (vaddr_t)f->a4);
+        break;
     case SYS_setsockopt:
+        ret = sys_setsockopt((int)f->a0, (int)f->a1, (int)f->a2, (vaddr_t)f->a3, (uint32_t)f->a4);
+        break;
     case SYS_getsockopt:
-        ret = 0;
+        ret = sys_getsockopt((int)f->a0, (int)f->a1, (int)f->a2, (vaddr_t)f->a3, (vaddr_t)f->a4);
         break;
     case SYS_shutdown:
         ret = sys_shutdown((int)f->a0, (int)f->a1);

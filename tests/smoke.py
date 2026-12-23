@@ -308,6 +308,8 @@ PTY_COMMANDS = ["pty_test", "exit"]
 PTY_REQUIRED = ["[TEST] pty_test: PASS"]
 TIMER_COMMANDS = ["timer_test", "exit"]
 TIMER_REQUIRED = ["[TEST] timer_test: PASS"]
+UNIX_COMMANDS = ["unix_test", "exit"]
+UNIX_REQUIRED = ["[TEST] unix_test: PASS"]
 
 GROUPS = {
     "core": [(in_vsh(CORE_COMMANDS), CORE_REQUIRED), (in_vsh(PERSIST_COMMANDS), PERSIST_REQUIRED)],
@@ -316,6 +318,7 @@ GROUPS = {
     "mm": [(in_vsh(MM_COMMANDS), MM_REQUIRED)],
     "pty": [(in_vsh(PTY_COMMANDS), PTY_REQUIRED)],
     "timers": [(in_vsh(TIMER_COMMANDS), TIMER_REQUIRED)],
+    "unix": [(in_vsh(UNIX_COMMANDS), UNIX_REQUIRED)],
     "kernel": [(in_vsh(KERNEL_COMMANDS), KERNEL_REQUIRED)],
     "bash": [(BASH_COMMANDS, BASH_REQUIRED)],
     "jobs": [(JOBS_COMMANDS, JOBS_REQUIRED)],
