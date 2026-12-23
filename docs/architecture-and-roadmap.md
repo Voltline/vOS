@@ -245,17 +245,27 @@ vOS/
 - **Configuration:** `user/etc` and `user/root` are copied into the image: accounts (`root` and an unprivileged `vos`), profile, prompt, aliases, and Readline settings.
 - **Kernel:** procfs with system and per-process files, exact user/system/idle time accounting, load averages, `sysinfo`, `sethostname`, `clock_settime`, `reboot`, and process priorities (recorded, but not yet used by the scheduler).
 
+### Phase 12: Demand-Paged Virtual Memory (Completed)
+- **Address spaces:** `kernel/mm/vma.c` describes user memory as a list of regions and populates pages on first access. The layout now offers almost 2 GiB for the program and its heap, about 250 GiB for mappings, and an 8 MiB stack.
+- **Copy-on-write:** physical pages are reference counted. `fork` shares all pages and copies one only when it is written, including writes made by the kernel on behalf of a process.
+- **Programs and files:** executables are mapped from a page cache, so programs start by loading only the pages they touch, and all instances share them. `MAP_SHARED` file mappings stay coherent with `read` and `write` and are written back by `msync`, `fsync`, `munmap`, and exit. A running program cannot be modified (`ETXTBSY`).
+- **Shared memory:** anonymous and `shm_open` memory, with futexes, mutexes, and semaphores that work between processes.
+- **Other calls:** real `PROT_NONE`, region splitting for `mprotect`, `munmap`, and `MAP_FIXED`, `MAP_FIXED_NOREPLACE`, `mremap`, and `madvise(MADV_DONTNEED)`.
+- **Running out of memory:** writable private memory is accounted for when it is mapped, so `mmap`, `brk`, and `fork` fail with `ENOMEM` instead of panicking the kernel. As a last resort, the process whose page fault cannot be satisfied is killed.
+- **Performance:** `fork` + `execve` + `wait` takes about 3 ms under QEMU (previously about 40 ms), and native `vlangc` + `llc` + `ld.lld` compilation in the smoke test about 2.5 s (previously about 12 s).
+- Short `writev` calls are now a single operation, which makes musl's buffered output atomic on pipes.
+- Verified by `/usr/vos/bin/mm_test`.
+
 ---
 
-## 7. Next Horizons (Post-Phase 11)
+## 7. Next Horizons (Post-Phase 12)
 
 The target is the mandatory part of **POSIX.1-2024** plus threads, `mmap`, and job control, measured with musl `libc-test` and the Open POSIX Test Suite. The user-facing goal is a complete Bash environment, then **fish**.
 
-1. **Phase 12, memory management:** VMAs, demand paging, copy-on-write `fork` (starting a program currently copies the parent and reads the whole executable), shared and file-backed `mmap`, real `PROT_NONE`, stack growth, and `ENOMEM` instead of a panic when memory runs out.
-2. **Phase 13, terminals and IPC:** pseudo-terminals, multiple sessions with controlling terminals, Unix domain sockets, POSIX shared memory, semaphores, and timers.
-3. **Phase 14, fish:** port fish on top of phases 12-13. fish 3.7 is C++ and fits the existing `libc++` toolchain; fish 4 is written in Rust and needs a Rust target for vOS first.
-4. **Later:** full TCP (retransmission, congestion control, passive open over VirtIO-net), DNS, dynamic linking, and ASLR.
+1. **Phase 13, terminals and IPC:** pseudo-terminals, multiple sessions with controlling terminals, Unix domain sockets, and POSIX timers.
+2. **Phase 14, fish:** port fish on top of phase 13. fish 3.7 is C++ and fits the existing `libc++` toolchain; fish 4 is written in Rust and needs a Rust target for vOS first.
+3. **Later:** full TCP (retransmission, congestion control, passive open over VirtIO-net), DNS, dynamic linking, and ASLR.
 
 In parallel, first-party vLang tools gradually replace BusyBox applets. That needs a broader `os` module in vLang: `spawn` with arguments and pipes, `stat` metadata, permissions and links, file descriptors, signals, and terminal control.
 
-Known simplifications to remove along the way: `setsockopt`, `madvise`, and `membarrier` report success without doing anything, and only one global console terminal exists.
+Known simplifications to remove along the way: `setsockopt` and `membarrier` report success without doing anything, and only one global console terminal exists.

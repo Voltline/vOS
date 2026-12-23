@@ -1,0 +1,950 @@
+// FILE: kernel/mm/vma.c
+// User address spaces: mapped regions, demand paging, copy-on-write, and shared mappings
+//
+// A page table entry of a user page is in one of three states:
+//   0                  not populated; the first access faults it in
+//   valid              accessible; PTE_W is only set on pages this address space may modify
+//   non-zero, !PTE_V   populated but inaccessible (PROT_NONE)
+// Each populated entry holds a reference to its page. A private page with other references is
+// mapped read-only and copied when it is written.
+
+#include "kernel.h"
+#include "mm.h"
+#include "proc.h"
+#include "smp.h"
+#include "syscall.h"
+#include "vfs.h"
+
+// Leave this many pages to the kernel, which cannot recover from running out.
+#define USER_RESERVE_PAGES 1024UL
+// Pages mapped around a fault on a file mapping
+#define FAULT_AROUND 16UL
+
+struct vma {
+    struct vma *next; // Sorted by address
+    vaddr_t start;
+    vaddr_t end;
+    int prot;
+    bool shared;
+    bool may_write;  // mprotect() may grant write access
+    bool committed;  // Counted in committed_pages
+    bool program;    // Part of an executable, which must not be written to meanwhile
+    struct vnode *vn; // Referenced; NULL for private anonymous memory
+    uint64_t offset;  // File position of `start`
+    vaddr_t file_end; // Bytes from here on read as zero, not as file contents
+};
+
+struct mm {
+    struct mutex lock;
+    paddr_t root_pt;
+    struct vma *vmas;
+    vaddr_t brk_base;
+    vaddr_t brk_cur;
+    size_t mapped_pages;
+    size_t resident_pages;
+    uint32_t id; // Distinguishes private futexes
+};
+
+static uint64_t committed_pages;
+static uint32_t next_mm_id;
+static paddr_t sigtramp_page;
+
+// ===== Pages =====
+
+static paddr_t alloc_user_page(void)
+{
+    if (pmm_free_pages() < USER_RESERVE_PAGES) {
+        vfs_shrink_page_cache(256);
+        if (pmm_free_pages() < USER_RESERVE_PAGES) {
+            return 0;
+        }
+    }
+    return alloc_pages_try(1);
+}
+
+static bool commit(size_t pages)
+{
+    uint64_t limit = pmm_total_pages() - 4 * USER_RESERVE_PAGES;
+    if (__atomic_add_fetch(&committed_pages, pages, __ATOMIC_RELAXED) > limit) {
+        __atomic_sub_fetch(&committed_pages, pages, __ATOMIC_RELAXED);
+        return false;
+    }
+    return true;
+}
+
+static void uncommit(size_t pages)
+{
+    __atomic_sub_fetch(&committed_pages, pages, __ATOMIC_RELAXED);
+}
+
+// ===== Page tables =====
+
+static size_t vpn(vaddr_t va, int level)
+{
+    return (va >> (PAGE_SHIFT + level * 9)) & 0x1ff;
+}
+
+static uint64_t *pte_walk(paddr_t root, vaddr_t va, bool create)
+{
+    uint64_t *pt = (uint64_t *)(uintptr_t)root;
+    for (int level = 2; level > 0; level--) {
+        uint64_t *e = &pt[vpn(va, level)];
+        if (*e == 0) {
+            paddr_t table = create ? alloc_user_page() : 0;
+            if (table == 0) {
+                return NULL;
+            }
+            *e = PTE_FROM_PA(table) | PTE_V;
+        }
+        pt = (uint64_t *)(uintptr_t)PTE_TO_PA(*e);
+    }
+    return &pt[vpn(va, 0)];
+}
+
+// Next address at or after `va` whose lowest-level table exists, or `end`.
+static vaddr_t skip_unpopulated(paddr_t root, vaddr_t va, vaddr_t end)
+{
+    while (va < end) {
+        uint64_t *l2 = (uint64_t *)(uintptr_t)root;
+        uint64_t e = l2[vpn(va, 2)];
+        if (e == 0) {
+            va = (va | ((1UL << 30) - 1)) + 1;
+            continue;
+        }
+        uint64_t *l1 = (uint64_t *)(uintptr_t)PTE_TO_PA(e);
+        if (l1[vpn(va, 1)] == 0) {
+            va = (va | ((1UL << 21) - 1)) + 1;
+            continue;
+        }
+        return va;
+    }
+    return end;
+}
+
+// Visit every populated entry in a range.
+#define FOR_EACH_PTE(mm, va, pte, from, to)                                                  \
+    for (vaddr_t va = skip_unpopulated((mm)->root_pt, (from), (to)); va < (to);              \
+         va = (va + PAGE_SIZE) % (1UL << 21) ? va + PAGE_SIZE                                \
+                                             : skip_unpopulated((mm)->root_pt, va + PAGE_SIZE, (to))) \
+        for (uint64_t *pte = pte_walk((mm)->root_pt, va, false); pte && *pte; pte = NULL)
+
+static uint64_t make_pte(paddr_t pa, int prot, bool writable)
+{
+    uint64_t e = PTE_FROM_PA(pa) | PTE_U | PTE_A;
+    if (prot == PROT_NONE) {
+        return e;
+    }
+    e |= PTE_V | PTE_R; // Neither write-only nor execute-only pages are supported
+    if (prot & PROT_EXEC) {
+        e |= PTE_X;
+    }
+    if ((prot & PROT_WRITE) && writable) {
+        e |= PTE_W | PTE_D;
+    }
+    return e;
+}
+
+static bool is_current(const struct mm *mm)
+{
+    const struct proc_group *g = proc_current()->group;
+    return g && g->mm == mm;
+}
+
+// Make changed or removed entries visible to every hart that may be using them.
+static void flush_tlb(const struct mm *mm)
+{
+    if (is_current(mm)) {
+        __asm__ __volatile__("sfence.vma" ::: "memory");
+        if (proc_current()->group->live > 1) {
+            smp_tlb_shootdown();
+        }
+    }
+}
+
+// Drop the pages of a range. Pages are released only once no hart can reach them.
+static void zap_range(struct mm *mm, vaddr_t from, vaddr_t to)
+{
+    paddr_t batch[64];
+    size_t n = 0;
+    FOR_EACH_PTE(mm, va, pte, from, to) {
+        batch[n++] = PTE_TO_PA(*pte);
+        *pte = 0;
+        mm->resident_pages--;
+        if (n == 64) {
+            flush_tlb(mm);
+            while (n > 0) {
+                free_page(batch[--n]);
+            }
+        }
+    }
+    if (n > 0) {
+        flush_tlb(mm);
+        while (n > 0) {
+            free_page(batch[--n]);
+        }
+    }
+}
+
+// ===== Regions =====
+
+static size_t vma_pages(const struct vma *v)
+{
+    return (v->end - v->start) / PAGE_SIZE;
+}
+
+static struct vma *find_vma(struct mm *mm, vaddr_t va)
+{
+    for (struct vma *v = mm->vmas; v && v->start <= va; v = v->next) {
+        if (va < v->end) {
+            return v;
+        }
+    }
+    return NULL;
+}
+
+static void insert_vma(struct mm *mm, struct vma *v)
+{
+    struct vma **pp = &mm->vmas;
+    while (*pp && (*pp)->start < v->start) {
+        pp = &(*pp)->next;
+    }
+    v->next = *pp;
+    *pp = v;
+    mm->mapped_pages += vma_pages(v);
+}
+
+static struct vma *copy_vma(const struct vma *v)
+{
+    struct vma *c = (struct vma *)kmalloc(sizeof(*c));
+    *c = *v;
+    c->next = NULL;
+    if (c->vn) {
+        vnode_get(c->vn);
+        if (c->program) {
+            __atomic_fetch_add(&c->vn->running, 1, __ATOMIC_RELAXED);
+        }
+    }
+    return c;
+}
+
+static void free_vma(struct vma *v)
+{
+    if (v->committed) {
+        uncommit(vma_pages(v));
+    }
+    if (v->vn) {
+        if (v->program) {
+            __atomic_sub_fetch(&v->vn->running, 1, __ATOMIC_RELAXED);
+        }
+        vnode_put(v->vn);
+    }
+    kfree(v);
+}
+
+// Make `at` a boundary between regions. Commit accounting is unaffected.
+static void split_at(struct mm *mm, vaddr_t at)
+{
+    struct vma *v = find_vma(mm, at);
+    if (!v || v->start == at) {
+        return;
+    }
+    struct vma *tail = copy_vma(v);
+    tail->start = at;
+    tail->offset += at - v->start;
+    v->end = at;
+    tail->next = v->next;
+    v->next = tail;
+}
+
+static void unmap_locked(struct mm *mm, vaddr_t from, vaddr_t to)
+{
+    split_at(mm, from);
+    split_at(mm, to);
+    struct vma **pp = &mm->vmas;
+    while (*pp) {
+        struct vma *v = *pp;
+        if (v->start < from || v->end > to) {
+            pp = &v->next;
+            continue;
+        }
+        zap_range(mm, v->start, v->end);
+        *pp = v->next;
+        mm->mapped_pages -= vma_pages(v);
+        if (v->shared && v->vn) {
+            vfs_sync_pages(v->vn);
+        }
+        free_vma(v);
+    }
+}
+
+static bool is_free(struct mm *mm, vaddr_t start, vaddr_t end)
+{
+    for (struct vma *v = mm->vmas; v; v = v->next) {
+        if (v->start < end && start < v->end) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// User addresses exclude the zero page, the kernel's windows, and the signal trampoline.
+static bool user_range_ok(vaddr_t start, size_t len)
+{
+    vaddr_t end = start + len;
+    return start >= PAGE_SIZE && end > start && end <= USER_STACK_TOP &&
+           (end <= USER_BRK_LIMIT || start >= USER_MMAP_BASE);
+}
+
+static vaddr_t find_gap(struct mm *mm, size_t len)
+{
+    vaddr_t at = USER_MMAP_BASE;
+    for (struct vma *v = mm->vmas; v; v = v->next) {
+        if (v->end <= at) {
+            continue;
+        }
+        if (v->start >= at && v->start - at >= len) {
+            break;
+        }
+        at = v->end;
+    }
+    return user_range_ok(at, len) ? at : 0;
+}
+
+// ===== Faults =====
+
+static int fail(int *code, int sig, int why)
+{
+    *code = why;
+    return sig;
+}
+
+// Turn a read-only entry into a writable one, copying the page if it is private and shared
+// with anyone else.
+static int make_writable(struct mm *mm, struct vma *v, vaddr_t va, uint64_t *pte, int *code)
+{
+    paddr_t pa = PTE_TO_PA(*pte);
+    if (v->shared) {
+        if (v->vn) {
+            vfs_mark_page_dirty(v->vn, (v->offset + (va - v->start)) / PAGE_SIZE);
+        }
+    } else if (page_refs(pa) > 1) {
+        paddr_t copy = alloc_user_page();
+        if (copy == 0) {
+            return fail(code, SIGKILL, SI_KERNEL);
+        }
+        memcpy((void *)(uintptr_t)copy, (const void *)(uintptr_t)pa, PAGE_SIZE);
+        *pte = make_pte(copy, v->prot, true);
+        flush_tlb(mm);
+        free_page(pa);
+        return 0;
+    }
+    *pte = make_pte(pa, v->prot, true);
+    flush_tlb(mm);
+    return 0;
+}
+
+static void set_pte(struct mm *mm, uint64_t *pte, uint64_t value)
+{
+    *pte = value;
+    mm->resident_pages++;
+    if (is_current(mm)) {
+        __asm__ __volatile__("sfence.vma" ::: "memory");
+        if (value & PTE_X) {
+            smp_sync_instructions();
+        }
+    }
+}
+
+// Map file pages around `va`. Pages go in read-only unless a shared one is being written.
+static int fault_file(struct mm *mm, struct vma *v, vaddr_t va, bool write, int *code)
+{
+    // Pages that contain the end of a program's data are private copies with a zeroed tail.
+    if (va + PAGE_SIZE > v->file_end) {
+        paddr_t src = 0;
+        paddr_t copy = 0;
+        int err = vfs_get_pages(v->vn, (v->offset + (va - v->start)) / PAGE_SIZE, 1, &src);
+        uint64_t *pte = err == 0 ? pte_walk(mm->root_pt, va, true) : NULL;
+        copy = pte ? alloc_user_page() : 0;
+        if (copy == 0) {
+            if (src) {
+                free_page(src);
+            }
+            return err == 0 || err == -ENOMEM ? fail(code, SIGKILL, SI_KERNEL) : fail(code, SIGBUS, BUS_ADRERR);
+        }
+        memcpy((void *)(uintptr_t)copy, (const void *)(uintptr_t)src, v->file_end - va);
+        free_page(src);
+        set_pte(mm, pte, make_pte(copy, v->prot, true));
+        return 0;
+    }
+
+    vaddr_t first = va;
+    vaddr_t last = va + PAGE_SIZE;
+    if (!write) {
+        vaddr_t window = FAULT_AROUND * PAGE_SIZE;
+        first = va & ~(window - 1);
+        last = first + window;
+        vaddr_t limit = v->file_end < v->end ? v->file_end & ~(PAGE_SIZE - 1) : v->end;
+        first = first < v->start ? v->start : first;
+        last = last > limit ? limit : last;
+    }
+    paddr_t pages[FAULT_AROUND] = {0};
+    size_t count = (last - first) / PAGE_SIZE;
+    int err = vfs_get_pages(v->vn, (v->offset + (first - v->start)) / PAGE_SIZE, count, pages);
+    int ret = 0;
+    if (pages[(va - first) / PAGE_SIZE] == 0) {
+        // Beyond the end of the file, or unreadable
+        ret = err == -ENOMEM ? fail(code, SIGKILL, SI_KERNEL) : fail(code, SIGBUS, BUS_ADRERR);
+    }
+    for (size_t i = 0; i < count; i++) {
+        if (pages[i] == 0) {
+            continue;
+        }
+        vaddr_t at = first + i * PAGE_SIZE;
+        uint64_t *pte = ret == 0 ? pte_walk(mm->root_pt, at, true) : NULL;
+        if (!pte || *pte != 0) {
+            free_page(pages[i]);
+            if (!pte && ret == 0) {
+                ret = fail(code, SIGKILL, SI_KERNEL);
+            }
+            continue;
+        }
+        set_pte(mm, pte, make_pte(pages[i], v->prot, false));
+    }
+    return ret;
+}
+
+static int fault_locked(struct mm *mm, vaddr_t va, int access, int *code)
+{
+    va &= ~(PAGE_SIZE - 1);
+    struct vma *v = find_vma(mm, va);
+    if (!v) {
+        return fail(code, SIGSEGV, SEGV_MAPERR);
+    }
+    if (v->prot == PROT_NONE || (access & ~(v->prot | PROT_READ))) {
+        return fail(code, SIGSEGV, SEGV_ACCERR);
+    }
+    bool write = (access & PROT_WRITE) != 0;
+    uint64_t *pte = pte_walk(mm->root_pt, va, true);
+    if (!pte) {
+        return fail(code, SIGKILL, SI_KERNEL);
+    }
+    if (*pte == 0) {
+        if (v->vn) {
+            int sig = fault_file(mm, v, va, write, code);
+            if (sig != 0) {
+                return sig;
+            }
+        } else {
+            paddr_t pa = alloc_user_page();
+            if (pa == 0) {
+                return fail(code, SIGKILL, SI_KERNEL);
+            }
+            set_pte(mm, pte, make_pte(pa, v->prot, true));
+        }
+    }
+    if (write && !(*pte & PTE_W)) {
+        return make_writable(mm, v, va, pte, code);
+    }
+    if (is_current(mm)) {
+        __asm__ __volatile__("sfence.vma" ::: "memory"); // Another thread may have resolved it
+    }
+    return 0;
+}
+
+int mm_fault(struct mm *mm, vaddr_t va, int access, int *code)
+{
+    mutex_lock(&mm->lock);
+    int sig = fault_locked(mm, va, access, code);
+    mutex_unlock(&mm->lock);
+    return sig;
+}
+
+bool mm_write(struct mm *mm, vaddr_t va, const void *buf, size_t len)
+{
+    const uint8_t *src = (const uint8_t *)buf;
+    bool ok = true;
+    mutex_lock(&mm->lock);
+    while (len > 0 && ok) {
+        int code;
+        ok = fault_locked(mm, va, PROT_WRITE, &code) == 0;
+        if (ok) {
+            size_t off = va % PAGE_SIZE;
+            size_t n = PAGE_SIZE - off < len ? PAGE_SIZE - off : len;
+            paddr_t pa = PTE_TO_PA(*pte_walk(mm->root_pt, va, false));
+            memcpy((uint8_t *)(uintptr_t)pa + off, src, n);
+            va += n;
+            src += n;
+            len -= n;
+        }
+    }
+    mutex_unlock(&mm->lock);
+    return ok;
+}
+
+// Futexes in shared mappings are identified by physical address, so that processes agree on
+// them. Private ones use the virtual address, because copy-on-write may move the page.
+bool mm_futex_key(struct mm *mm, vaddr_t va, uint64_t *key)
+{
+    int code;
+    mutex_lock(&mm->lock);
+    bool ok = (va & 3) == 0 && fault_locked(mm, va, PROT_READ, &code) == 0;
+    if (ok) {
+        const struct vma *v = find_vma(mm, va);
+        *key = v->shared ? PTE_TO_PA(*pte_walk(mm->root_pt, va, false)) | va % PAGE_SIZE
+                         : 1UL << 63 | (uint64_t)(mm->id & 0x1ffffffU) << 38 | va;
+    }
+    mutex_unlock(&mm->lock);
+    return ok;
+}
+
+// ===== Address spaces =====
+
+struct mm *mm_create(void)
+{
+    if (sigtramp_page == 0) {
+        sigtramp_page = alloc_page();
+        uint32_t *code = (uint32_t *)(uintptr_t)sigtramp_page;
+        code[0] = 0x08b00893U; // li a7, SYS_rt_sigreturn
+        code[1] = 0x00000073U; // ecall
+    }
+    paddr_t root = vmm_create_user_table();
+    if (root == 0) {
+        return NULL;
+    }
+    struct mm *mm = (struct mm *)kzalloc(sizeof(struct mm));
+    spin_init(&mm->lock.lk, "mm");
+    mm->root_pt = root;
+    mm->id = __atomic_add_fetch(&next_mm_id, 1, __ATOMIC_RELAXED);
+
+    struct vma *v = (struct vma *)kzalloc(sizeof(*v));
+    v->start = USER_SIGTRAMP_VA;
+    v->end = USER_SIGTRAMP_VA + PAGE_SIZE;
+    v->prot = PROT_READ | PROT_EXEC;
+    insert_vma(mm, v);
+    uint64_t *pte = pte_walk(root, v->start, true);
+    if (!pte) {
+        mm_destroy(mm);
+        return NULL;
+    }
+    page_get(sigtramp_page);
+    set_pte(mm, pte, make_pte(sigtramp_page, v->prot, false));
+    return mm;
+}
+
+static void free_tables(paddr_t table, int level)
+{
+    uint64_t *pt = (uint64_t *)(uintptr_t)table;
+    for (size_t i = 0; i < 512; i++) {
+        if (pt[i] == 0) {
+            continue;
+        }
+        if (level > 0) {
+            free_tables(PTE_TO_PA(pt[i]), level - 1);
+        } else {
+            free_page(PTE_TO_PA(pt[i]));
+        }
+    }
+    free_page(table);
+}
+
+// The address space must not be active on any hart.
+void mm_destroy(struct mm *mm)
+{
+    uint64_t *l2 = (uint64_t *)(uintptr_t)mm->root_pt;
+    for (size_t i = 0; i < 512; i++) {
+        if (l2[i] != 0 && !vmm_is_kernel_slot(i)) {
+            free_tables(PTE_TO_PA(l2[i]), 1);
+        }
+    }
+    free_page(mm->root_pt);
+    while (mm->vmas) {
+        struct vma *v = mm->vmas;
+        mm->vmas = v->next;
+        if (v->shared && v->vn) {
+            vfs_sync_pages(v->vn);
+        }
+        free_vma(v);
+    }
+    kfree(mm);
+}
+
+struct mm *mm_fork(struct mm *parent)
+{
+    struct mm *child = mm_create();
+    if (!child) {
+        return NULL;
+    }
+    bool ok = true;
+    mutex_lock(&parent->lock);
+    child->brk_base = parent->brk_base;
+    child->brk_cur = parent->brk_cur;
+    for (struct vma *v = parent->vmas; v && ok; v = v->next) {
+        if (v->start == USER_SIGTRAMP_VA) {
+            continue;
+        }
+        if (v->committed && !commit(vma_pages(v))) {
+            ok = false;
+            break;
+        }
+        insert_vma(child, copy_vma(v));
+        FOR_EACH_PTE(parent, va, pte, v->start, v->end) {
+            uint64_t *to = ok ? pte_walk(child->root_pt, va, true) : NULL;
+            if (!to) {
+                ok = false;
+                break;
+            }
+            if (!v->shared) {
+                *pte &= ~(PTE_W | PTE_D);
+            }
+            page_get(PTE_TO_PA(*pte));
+            *to = *pte;
+            child->resident_pages++;
+        }
+    }
+    flush_tlb(parent);
+    mutex_unlock(&parent->lock);
+    if (!ok) {
+        mm_destroy(child);
+        return NULL;
+    }
+    return child;
+}
+
+paddr_t mm_root(const struct mm *mm)
+{
+    return mm->root_pt;
+}
+
+void mm_usage(const struct mm *mm, size_t *mapped, size_t *resident)
+{
+    *mapped = mm->mapped_pages;
+    *resident = mm->resident_pages;
+}
+
+void mm_set_brk(struct mm *mm, vaddr_t base)
+{
+    mm->brk_base = mm->brk_cur = base;
+}
+
+static int map_locked(struct mm *mm, const struct vma *tmpl)
+{
+    struct vma *v = (struct vma *)kmalloc(sizeof(*v));
+    *v = *tmpl;
+    // Writable private memory must be backed by RAM eventually. Stacks are exempt because
+    // hardly any program uses more than a fraction of one.
+    v->committed = (v->prot & PROT_WRITE) && !v->shared && v->end != USER_STACK_TOP;
+    if (v->committed && !commit(vma_pages(v))) {
+        kfree(v);
+        return -ENOMEM;
+    }
+    if (v->vn) {
+        vnode_get(v->vn);
+        if (v->program) {
+            __atomic_fetch_add(&v->vn->running, 1, __ATOMIC_RELAXED);
+        }
+    }
+    insert_vma(mm, v);
+    return 0;
+}
+
+int mm_map_program(struct mm *mm, vaddr_t start, vaddr_t end, int prot, struct vnode *vn,
+                   uint64_t offset, vaddr_t file_end)
+{
+    if (!user_range_ok(start, end - start) || !is_free(mm, start, end)) {
+        return -ENOEXEC;
+    }
+    struct vma v = {
+        .start = start, .end = end, .prot = prot, .may_write = true, .program = vn != NULL,
+        .vn = vn, .offset = offset, .file_end = file_end,
+    };
+    return map_locked(mm, &v);
+}
+
+long mm_mmap(struct mm *mm, vaddr_t addr, size_t len, int prot, int flags, struct file *f, int64_t offset)
+{
+    int type = flags & (MAP_SHARED | MAP_PRIVATE);
+    if (len == 0 || offset < 0 || offset % (int64_t)PAGE_SIZE != 0 || type == 0) {
+        return -EINVAL;
+    }
+    if (len > USER_STACK_TOP) {
+        return -ENOMEM;
+    }
+    len = align_up(len, PAGE_SIZE);
+    struct vma v = {.prot = prot, .shared = type != MAP_PRIVATE, .may_write = true, .offset = (uint64_t)offset};
+
+    struct vnode *anon = NULL;
+    if (f && f->vnode->type == VNODE_CHARDEV && f->vnode->rdev == DEV_ZERO_RDEV) {
+        f = NULL; // Mapping /dev/zero is the traditional way to get anonymous memory
+    }
+    if (f) {
+        int acc = f->flags & O_ACCMODE;
+        if (f->vnode->type != VNODE_FILE || !f->vnode->ops->read) {
+            return -ENODEV;
+        }
+        if (acc == O_WRONLY || (f->flags & O_PATH) || (v.shared && (prot & PROT_WRITE) && acc != O_RDWR)) {
+            return -EACCES;
+        }
+        v.may_write = !v.shared || acc == O_RDWR;
+        v.vn = f->vnode;
+    } else {
+        v.offset = 0;
+        if (v.shared) {
+            if (len / PAGE_SIZE > pmm_free_pages()) {
+                return -ENOMEM;
+            }
+            v.vn = anon = tmpfs_create_anonymous(len);
+        }
+    }
+
+    mutex_lock(&mm->lock);
+    long ret;
+    if (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) {
+        ret = addr % PAGE_SIZE != 0 || !user_range_ok(addr, len) ? -EINVAL : (long)addr;
+        if (ret > 0 && (flags & MAP_FIXED_NOREPLACE) && !is_free(mm, addr, addr + len)) {
+            ret = -EEXIST;
+        }
+        if (ret > 0) {
+            unmap_locked(mm, addr, addr + len);
+        }
+    } else {
+        addr = align_up(addr, PAGE_SIZE);
+        if (!user_range_ok(addr, len) || !is_free(mm, addr, addr + len)) {
+            addr = find_gap(mm, len);
+        }
+        ret = addr ? (long)addr : -ENOMEM;
+    }
+    if (ret > 0) {
+        v.start = (vaddr_t)ret;
+        v.end = v.start + len;
+        v.file_end = v.end;
+        int err = map_locked(mm, &v);
+        ret = err != 0 ? err : ret;
+    }
+    mutex_unlock(&mm->lock);
+    vnode_put(anon);
+    return ret;
+}
+
+static bool page_range(vaddr_t addr, size_t *len)
+{
+    if (addr % PAGE_SIZE != 0 || *len > USER_STACK_TOP) {
+        return false;
+    }
+    *len = align_up(*len, PAGE_SIZE);
+    return *len == 0 || (addr + *len > addr && addr + *len <= USER_STACK_TOP + PAGE_SIZE);
+}
+
+long mm_munmap(struct mm *mm, vaddr_t addr, size_t len)
+{
+    if (len == 0 || !page_range(addr, &len)) {
+        return -EINVAL;
+    }
+    mutex_lock(&mm->lock);
+    unmap_locked(mm, addr, addr + len);
+    mutex_unlock(&mm->lock);
+    return 0;
+}
+
+// Check that a range is completely mapped.
+static bool covered(struct mm *mm, vaddr_t from, vaddr_t to)
+{
+    while (from < to) {
+        const struct vma *v = find_vma(mm, from);
+        if (!v) {
+            return false;
+        }
+        from = v->end;
+    }
+    return true;
+}
+
+long mm_mprotect(struct mm *mm, vaddr_t addr, size_t len, int prot)
+{
+    if (!page_range(addr, &len) || (prot & ~(PROT_READ | PROT_WRITE | PROT_EXEC))) {
+        return -EINVAL;
+    }
+    vaddr_t end = addr + len;
+    long ret = 0;
+    mutex_lock(&mm->lock);
+    if (!covered(mm, addr, end)) {
+        ret = -ENOMEM;
+    } else if (len > 0) {
+        split_at(mm, addr);
+        split_at(mm, end);
+    }
+    for (struct vma *v = mm->vmas; v && ret == 0; v = v->next) {
+        if (v->start < addr || v->end > end) {
+            continue;
+        }
+        if ((prot & PROT_WRITE) && !v->may_write) {
+            ret = -EACCES;
+            break;
+        }
+        if ((prot & PROT_WRITE) && !v->shared && !v->committed && v->end != USER_STACK_TOP) {
+            if (!commit(vma_pages(v))) {
+                ret = -ENOMEM;
+                break;
+            }
+            v->committed = true;
+        }
+        v->prot = prot;
+        FOR_EACH_PTE(mm, va, pte, v->start, v->end) {
+            paddr_t pa = PTE_TO_PA(*pte);
+            // Keep write access only where no copy or dirty marking is needed; other pages
+            // regain it through a fault.
+            bool writable = v->shared ? (*pte & PTE_W) != 0 : page_refs(pa) == 1;
+            *pte = make_pte(pa, prot, writable);
+        }
+    }
+    flush_tlb(mm);
+    if (prot & PROT_EXEC) {
+        smp_sync_instructions();
+    }
+    mutex_unlock(&mm->lock);
+    return ret;
+}
+
+vaddr_t mm_brk(struct mm *mm, vaddr_t new_brk)
+{
+    mutex_lock(&mm->lock);
+    vaddr_t old_end = align_up(mm->brk_cur, PAGE_SIZE);
+    vaddr_t new_end = align_up(new_brk, PAGE_SIZE);
+    if (new_brk >= mm->brk_base && new_end <= USER_BRK_LIMIT) {
+        bool ok = true;
+        if (new_end < old_end) {
+            unmap_locked(mm, new_end, old_end);
+        } else if (new_end > old_end) {
+            struct vma *heap = old_end > mm->brk_base ? find_vma(mm, old_end - 1) : NULL;
+            size_t pages = (new_end - old_end) / PAGE_SIZE;
+            ok = is_free(mm, old_end, new_end);
+            if (ok && heap && !heap->vn && heap->committed && heap->prot == (PROT_READ | PROT_WRITE)) {
+                ok = commit(pages);
+                if (ok) {
+                    heap->end = new_end;
+                    mm->mapped_pages += pages;
+                }
+            } else if (ok) {
+                struct vma v = {.start = old_end, .end = new_end, .prot = PROT_READ | PROT_WRITE, .may_write = true};
+                ok = map_locked(mm, &v) == 0;
+            }
+        }
+        if (ok) {
+            mm->brk_cur = new_brk;
+        }
+    }
+    vaddr_t ret = mm->brk_cur;
+    mutex_unlock(&mm->lock);
+    return ret;
+}
+
+long mm_mremap(struct mm *mm, vaddr_t addr, size_t old_len, size_t new_len, int flags)
+{
+    if (!page_range(addr, &old_len) || new_len == 0 || new_len > USER_STACK_TOP || (flags & ~1)) {
+        return -EINVAL; // Only MREMAP_MAYMOVE
+    }
+    new_len = align_up(new_len, PAGE_SIZE);
+    long ret = (long)addr;
+    mutex_lock(&mm->lock);
+    struct vma *v = find_vma(mm, addr);
+    if (!v || old_len == 0 || addr + old_len > v->end) {
+        ret = -EFAULT;
+    } else if (new_len < old_len) {
+        unmap_locked(mm, addr + new_len, addr + old_len);
+    } else if (new_len > old_len) {
+        size_t extra = new_len - old_len;
+        split_at(mm, addr);
+        split_at(mm, addr + old_len);
+        v = find_vma(mm, addr);
+        bool in_place = user_range_ok(addr, new_len) && is_free(mm, addr + old_len, addr + new_len);
+        vaddr_t to = in_place ? addr : (flags & 1) ? find_gap(mm, new_len) : 0;
+        if (to == 0 || (v->committed && !commit(extra / PAGE_SIZE))) {
+            ret = -ENOMEM;
+        } else {
+            bool whole_file = v->file_end == v->end;
+            if (!in_place) {
+                FOR_EACH_PTE(mm, va, pte, v->start, v->end) {
+                    uint64_t *dst = pte_walk(mm->root_pt, to + (va - addr), true);
+                    if (!dst) {
+                        ret = -ENOMEM;
+                        break;
+                    }
+                    *dst = *pte;
+                }
+            }
+            if (ret < 0) { // Forget the copied entries; the originals still own the pages
+                for (vaddr_t va = to; va < to + old_len; va += PAGE_SIZE) {
+                    uint64_t *dst = pte_walk(mm->root_pt, va, false);
+                    if (dst) {
+                        *dst = 0;
+                    }
+                }
+                if (v->committed) {
+                    uncommit(extra / PAGE_SIZE);
+                }
+            } else {
+                if (!in_place) {
+                    FOR_EACH_PTE(mm, va, pte, v->start, v->end) {
+                        *pte = 0;
+                    }
+                    flush_tlb(mm);
+                    struct vma **pp = &mm->vmas;
+                    while (*pp != v) {
+                        pp = &(*pp)->next;
+                    }
+                    *pp = v->next;
+                    mm->mapped_pages -= vma_pages(v);
+                    v->start = to;
+                    v->end = to + new_len;
+                    insert_vma(mm, v);
+                } else {
+                    v->end += extra;
+                    mm->mapped_pages += extra / PAGE_SIZE;
+                }
+                if (whole_file) {
+                    v->file_end = v->end;
+                }
+                ret = (long)to;
+            }
+        }
+    }
+    mutex_unlock(&mm->lock);
+    return ret;
+}
+
+long mm_msync(struct mm *mm, vaddr_t addr, size_t len)
+{
+    if (!page_range(addr, &len)) {
+        return -EINVAL;
+    }
+    mutex_lock(&mm->lock);
+    long ret = covered(mm, addr, addr + len) ? 0 : -ENOMEM;
+    for (struct vma *v = mm->vmas; v && ret == 0; v = v->next) {
+        if (v->shared && v->vn && v->start < addr + len && addr < v->end) {
+            vfs_sync_pages(v->vn);
+        }
+    }
+    mutex_unlock(&mm->lock);
+    return ret;
+}
+
+long mm_madvise(struct mm *mm, vaddr_t addr, size_t len, int advice)
+{
+    enum { MADV_DONTNEED = 4, MADV_FREE = 8 };
+    if (!page_range(addr, &len)) {
+        return -EINVAL;
+    }
+    if (advice != MADV_DONTNEED && advice != MADV_FREE) {
+        return 0; // Hints that need no action
+    }
+    mutex_lock(&mm->lock);
+    long ret = covered(mm, addr, addr + len) ? 0 : -ENOMEM;
+    for (struct vma *v = mm->vmas; v && ret == 0; v = v->next) {
+        vaddr_t from = v->start > addr ? v->start : addr;
+        vaddr_t to = v->end < addr + len ? v->end : addr + len;
+        if (from < to) {
+            zap_range(mm, from, to);
+        }
+    }
+    mutex_unlock(&mm->lock);
+    return ret;
+}

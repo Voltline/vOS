@@ -55,10 +55,11 @@ struct elf64_load_info {
     vaddr_t phdr_va;
     uint16_t phent;
     uint16_t phnum;
-    size_t pages; // Pages allocated
 };
 
-// Load a static ELF64 RISC-V executable into root_pt and populate out_info.
-bool elf64_validate(const void *elf_data, size_t elf_size);
-void elf64_load(paddr_t root_pt, const void *elf_data, size_t elf_size,
-                struct elf64_load_info *out_info);
+struct mm;
+struct vnode;
+
+// Map the program in `vn`, whose first bytes are in `header`. Returns 0 or a negative errno.
+int elf64_map(struct mm *mm, struct vnode *vn, const uint8_t *header, size_t header_len,
+              struct elf64_load_info *out);

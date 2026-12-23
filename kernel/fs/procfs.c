@@ -76,8 +76,10 @@ static void show_meminfo(struct text *t)
     uint64_t avail = pmm_free_pages() * (PAGE_SIZE / 1024);
     put_field(t, "MemTotal:       ", total, " kB\n");
     put_field(t, "MemFree:        ", avail, " kB\n");
-    put_field(t, "MemAvailable:   ", avail, " kB\n");
-    put_str(t, "Buffers:        0 kB\nCached:         0 kB\nShmem:          0 kB\n"
+    uint64_t cached = vfs_page_cache_size() * (PAGE_SIZE / 1024);
+    put_field(t, "MemAvailable:   ", avail + cached, " kB\n");
+    put_field(t, "Buffers:        0 kB\nCached:         ", cached, " kB\n");
+    put_str(t, "Shmem:          0 kB\n"
                "SwapTotal:      0 kB\nSwapFree:       0 kB\nSReclaimable:   0 kB\n");
 }
 
@@ -181,9 +183,12 @@ static char state_letter(const struct process *p)
     return 'S';
 }
 
-static uint64_t virtual_size(const struct proc_group *g)
+static void memory_usage(const struct proc_group *g, size_t *mapped, size_t *resident)
 {
-    return g->dead ? 0 : (g->brk_cur - g->brk_base) + (g->mmap_next - USER_MMAP_BASE) + USER_STACK_SIZE;
+    *mapped = *resident = 0;
+    if (g->mm) {
+        mm_usage(g->mm, mapped, resident);
+    }
 }
 
 static void show_pid_stat(struct text *t, struct process *p)
@@ -207,8 +212,11 @@ static void show_pid_stat(struct text *t, struct process *p)
     put_field(t, "", (uint64_t)(g->nice < 0 ? -g->nice : g->nice), " ");
     put_field(t, "", (uint64_t)g->live, " 0 ");
     put_field(t, "", g->start_tick, " ");
-    put_field(t, "", virtual_size(g), " ");
-    put_field(t, "", g->rss_pages, " 18446744073709551615 0 0 0 0 0 ");
+    size_t mapped;
+    size_t resident;
+    memory_usage(g, &mapped, &resident);
+    put_field(t, "", mapped * PAGE_SIZE, " ");
+    put_field(t, "", resident, " 18446744073709551615 0 0 0 0 0 ");
     put_field(t, "", p->sig_pending | g->sig_pending, " ");
     put_field(t, "", p->sig_mask, " 0 0 0 0 0 17 0 0 0 0 0 0\n");
 }
@@ -230,15 +238,21 @@ static void show_pid_status(struct text *t, struct process *p)
         put_field(t, "", ids[i][2], "\t");
         put_field(t, "", ids[i][1], "\n");
     }
-    put_field(t, "VmSize:\t", virtual_size(g) / 1024, " kB\n");
-    put_field(t, "VmRSS:\t", g->rss_pages * (PAGE_SIZE / 1024), " kB\n");
+    size_t mapped;
+    size_t resident;
+    memory_usage(g, &mapped, &resident);
+    put_field(t, "VmSize:\t", mapped * (PAGE_SIZE / 1024), " kB\n");
+    put_field(t, "VmRSS:\t", resident * (PAGE_SIZE / 1024), " kB\n");
     put_field(t, "Threads:\t", (uint64_t)g->live, "\n");
 }
 
 static void show_pid_statm(struct text *t, struct process *p)
 {
-    put_field(t, "", virtual_size(p->group) / PAGE_SIZE, " ");
-    put_field(t, "", p->group->rss_pages, " 0 0 0 0 0\n");
+    size_t mapped;
+    size_t resident;
+    memory_usage(p->group, &mapped, &resident);
+    put_field(t, "", mapped, " ");
+    put_field(t, "", resident, " 0 0 0 0 0\n");
 }
 
 static void show_pid_comm(struct text *t, struct process *p)

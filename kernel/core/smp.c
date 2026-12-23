@@ -92,6 +92,15 @@ void smp_tlb_shootdown(void)
     }
 }
 
+void smp_sync_instructions(void)
+{
+    __asm__ __volatile__("fence.i" ::: "memory");
+    uint64_t mask = other_harts();
+    if (mask) {
+        sbi_call((long)mask, 0, 0, 0, 0, 0, SBI_FID_REMOTE_FENCE_I, SBI_EID_RFENCE);
+    }
+}
+
 void push_off(void)
 {
     uint64_t sstatus = READ_CSR(sstatus);

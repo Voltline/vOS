@@ -162,7 +162,7 @@ uint64_t timer_ticks(void)
     return read_time() / TIMER_INTERVAL;
 }
 
-// Deliver a user-mode fault as a signal.
+// Resolve a page fault, or deliver a user-mode exception as a signal.
 static void handle_user_fault(uint64_t scause, uint64_t stval)
 {
     int sig = SIGSEGV;
@@ -188,11 +188,19 @@ static void handle_user_fault(uint64_t scause, uint64_t stval)
         sig = SIGTRAP;
         code = TRAP_BRKPT;
         break;
-    default: // Page faults
-        if (vmm_translate(proc_current()->root_pt, stval & ~(PAGE_SIZE - 1), NULL, NULL)) {
-            code = SEGV_ACCERR;
+    default: { // Page faults: 12 = fetch, 13 = load, 15 = store
+        int access = scause == 12 ? PROT_EXEC : scause == 15 ? PROT_WRITE : PROT_READ;
+        sig = mm_fault(proc_current()->group->mm, stval, access, &code);
+        if (sig == 0) {
+            return;
+        }
+        if (sig == SIGKILL) {
+            printf("[MM] out of memory: killed process %d (%s)\n", proc_current()->tgid,
+                   proc_current()->group->comm);
+            proc_exit_group(SIGKILL);
         }
         break;
+    }
     }
     signal_force(sig, code, stval);
 }

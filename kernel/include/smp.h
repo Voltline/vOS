@@ -47,6 +47,7 @@ void smp_send_ipi(uint64_t hart_mask);
 void smp_idle(void);
 void smp_kick_others(void);
 void smp_tlb_shootdown(void);
+void smp_sync_instructions(void); // After writing code that any hart may execute
 
 void push_off(void);
 void pop_off(void);

@@ -327,35 +327,43 @@ static void proc_init_stdio(struct proc_group *g)
 #define AT_SECURE 23
 #define AT_RANDOM 25
 
-static void map_sigreturn_trampoline(paddr_t root_pt)
+// Release a process that was never started.
+static void discard_group(struct proc_group *g)
 {
-    paddr_t tramp_pa = alloc_page();
-    uint32_t *code = (uint32_t *)(uintptr_t)tramp_pa;
-    // addi a7, zero, 139 (SYS_rt_sigreturn); ecall
-    code[0] = 0x08b00893U;
-    code[1] = 0x00000073U;
-    vmm_map_page(root_pt, USER_SIGTRAMP_VA, tramp_pa, PTE_R | PTE_X | PTE_U);
+    for (int fd = 0; fd < PROC_MAX_FDS; fd++) {
+        vfs_close(g->fds[fd]);
+    }
+    vnode_put(g->cwd);
+    if (g->mm) {
+        mm_destroy(g->mm);
+    }
+    kfree(g->cmdline);
+    kfree(g->exe_path);
+    kfree(g);
 }
 
-static vaddr_t setup_user_stack(paddr_t root_pt, int argc, const char *const *argv,
+struct cred_ids {
+    uint32_t uid, euid, gid, egid;
+};
+
+// Create the stack of a new program with its arguments, environment, and auxiliary vector.
+// Returns the initial stack pointer, or 0 when out of memory.
+static vaddr_t setup_user_stack(struct mm *mm, int argc, const char *const *argv,
                                 int envc, const char *const *envp,
-                                const struct elf64_load_info *info)
+                                const struct elf64_load_info *info, const struct cred_ids *ids)
 {
-    for (size_t i = 0; i < USER_STACK_PAGES; i++) {
-        paddr_t page = alloc_page();
-        vaddr_t va = USER_STACK_TOP - USER_STACK_SIZE + i * PAGE_SIZE;
-        vmm_map_page(root_pt, va, page, PTE_R | PTE_W | PTE_U);
+    if (mm_map_program(mm, USER_STACK_TOP - USER_STACK_SIZE, USER_STACK_TOP, PROT_READ | PROT_WRITE,
+                       NULL, 0, USER_STACK_TOP) != 0) {
+        return 0;
     }
-
-    map_sigreturn_trampoline(root_pt);
-
     vaddr_t sp = USER_STACK_TOP;
+    bool ok = true;
 
     uint8_t rand_bytes[16];
     random_bytes(rand_bytes, sizeof(rand_bytes));
     sp -= sizeof(rand_bytes);
     vaddr_t random_va = sp;
-    copy_to_user(root_pt, random_va, rand_bytes, sizeof(rand_bytes));
+    ok = ok && mm_write(mm, random_va, rand_bytes, sizeof(rand_bytes));
 
     if (envc < 0 || !envp) {
         envc = 0;
@@ -372,7 +380,7 @@ static vaddr_t setup_user_stack(paddr_t root_pt, int argc, const char *const *ar
         len++;
         sp -= len;
         envp_vas[i] = sp;
-        copy_to_user(root_pt, sp, env, len);
+        ok = ok && mm_write(mm, sp, env, len);
     }
 
     if (argc <= 0 || !argv) {
@@ -391,7 +399,7 @@ static vaddr_t setup_user_stack(paddr_t root_pt, int argc, const char *const *ar
         len++;
         sp -= len;
         argv_vas[i] = sp;
-        copy_to_user(root_pt, sp, arg, len);
+        ok = ok && mm_write(mm, sp, arg, len);
     }
 
     size_t max_slots = (size_t)argc + (size_t)envc + 32;
@@ -414,13 +422,12 @@ static vaddr_t setup_user_stack(paddr_t root_pt, int argc, const char *const *ar
     frame[idx++] = info->phnum;
     frame[idx++] = AT_PAGESZ;
     frame[idx++] = PAGE_SIZE;
-    const struct proc_group *ids = proc_current()->group;
     const uint64_t id_aux[][2] = {
-        {AT_UID, ids ? ids->uid : 0},
-        {AT_EUID, ids ? ids->euid : 0},
-        {AT_GID, ids ? ids->gid : 0},
-        {AT_EGID, ids ? ids->egid : 0},
-        {AT_SECURE, ids && (ids->uid != ids->euid || ids->gid != ids->egid)},
+        {AT_UID, ids->uid},
+        {AT_EUID, ids->euid},
+        {AT_GID, ids->gid},
+        {AT_EGID, ids->egid},
+        {AT_SECURE, ids->uid != ids->euid || ids->gid != ids->egid},
     };
     for (size_t i = 0; i < sizeof(id_aux) / sizeof(id_aux[0]); i++) {
         frame[idx++] = id_aux[i][0];
@@ -433,12 +440,12 @@ static vaddr_t setup_user_stack(paddr_t root_pt, int argc, const char *const *ar
 
     size_t frame_bytes = (size_t)idx * sizeof(uint64_t);
     sp = (sp - frame_bytes) & ~15UL;
-    copy_to_user(root_pt, sp, frame, frame_bytes);
+    ok = ok && mm_write(mm, sp, frame, frame_bytes);
 
     kfree(frame);
     kfree(argv_vas);
     kfree(envp_vas);
-    return sp;
+    return ok ? sp : 0;
 }
 
 // Record what the process runs, for /proc. Takes ownership of `exe_path`.
@@ -496,13 +503,74 @@ static void inherit_identity(struct proc_group *child, struct proc_group *parent
     spin_unlock(&parent->lock);
 }
 
-static struct process *spawn_elf(const char *path, char *exe_path, const void *elf_data,
-                                 size_t elf_size, int parent_pid, int argc,
-                                 const char *const *argv, int envc, const char *const *envp)
+struct program {
+    struct mm *mm;
+    vaddr_t entry;
+    vaddr_t sp;
+};
+
+// Build the address space of a program without affecting the caller.
+static int load_program(struct program *prog, struct vnode *vn, const uint8_t *header, size_t header_len,
+                        int argc, const char *const *argv, int envc, const char *const *envp,
+                        const struct cred_ids *ids)
 {
-    if (!elf64_validate(elf_data, elf_size)) {
-        kfree(exe_path);
-        return NULL;
+    struct elf64_load_info info;
+    prog->mm = mm_create();
+    if (!prog->mm) {
+        return -ENOMEM;
+    }
+    int err = elf64_map(prog->mm, vn, header, header_len, &info);
+    if (err == 0) {
+        mm_set_brk(prog->mm, info.brk_base);
+        prog->entry = info.entry;
+        prog->sp = setup_user_stack(prog->mm, argc, argv, envc, envp, &info, ids);
+        err = prog->sp ? 0 : -ENOMEM;
+    }
+    if (err != 0) {
+        mm_destroy(prog->mm);
+    }
+    return err;
+}
+
+static struct cred_ids group_ids(const struct proc_group *g)
+{
+    return g ? (struct cred_ids){g->uid, g->euid, g->gid, g->egid} : (struct cred_ids){0};
+}
+
+static void enter_program(struct trap_frame *tf, const struct program *prog)
+{
+    memset(tf, 0, sizeof(*tf));
+    tf->sp = prog->sp;
+    tf->sepc = prog->entry;
+    tf->sstatus = SSTATUS_SPIE | SSTATUS_FS_INITIAL;
+}
+
+int proc_spawn_path_env(const char *path, int argc, const char *const *argv,
+                        int envc, const char *const *envp)
+{
+    const char *fallback_argv[1] = {path};
+    if (argc <= 0 || !argv) {
+        argc = 1;
+        argv = fallback_argv;
+    }
+    struct process *cur = proc_current();
+    struct cred_ids ids = group_ids(cur->group);
+    struct vnode *vn = NULL;
+    char *exe_path = NULL;
+    size_t header_len = 0;
+    uint8_t *header = (uint8_t *)kmalloc(PAGE_SIZE);
+    struct program prog;
+    int err = vfs_open_program(path, header, &header_len, &vn, &exe_path);
+    if (err == 0) {
+        err = load_program(&prog, vn, header, header_len, argc, argv, envc, envp, &ids);
+        vnode_put(vn);
+        if (err != 0) {
+            kfree(exe_path);
+        }
+    }
+    kfree(header);
+    if (err != 0) {
+        return err;
     }
 
     struct proc_group *g = (struct proc_group *)kzalloc(sizeof(struct proc_group));
@@ -511,100 +579,43 @@ static struct process *spawn_elf(const char *path, char *exe_path, const void *e
     g->live = 1;
     g->umask = 0022;
     g->start_tick = timer_ticks();
+    g->mm = prog.mm;
     set_program(g, path, exe_path, argc, argv);
-    g->root_pt = vmm_create_user_table();
-
-    struct elf64_load_info info;
-    elf64_load(g->root_pt, elf_data, elf_size, &info);
-    g->rss_pages = info.pages + USER_STACK_PAGES;
-    g->brk_base = info.brk_base;
-    g->brk_cur = info.brk_base;
-    g->mmap_next = USER_MMAP_BASE;
-
-    struct process *cur = proc_current();
     if (cur->group) {
         inherit_identity(g, cur->group);
     }
-
-    vaddr_t user_sp = setup_user_stack(g->root_pt, argc, argv, envc, envp, &info);
     proc_init_stdio(g);
 
-    paddr_t kstack = alloc_pages(PROC_KSTACK_PAGES);
-
+    paddr_t kstack = alloc_pages_try(PROC_KSTACK_PAGES);
     spin_lock(&proc_lock);
-    struct process *p = alloc_slot_locked();
+    struct process *p = kstack ? alloc_slot_locked() : NULL;
     if (!p) {
         spin_unlock(&proc_lock);
-        free_pages(kstack, PROC_KSTACK_PAGES);
-        for (int fd = 0; fd < PROC_MAX_FDS; fd++) {
-            if (g->fds[fd]) {
-                vfs_close(g->fds[fd]);
-            }
+        if (kstack) {
+            free_pages(kstack, PROC_KSTACK_PAGES);
         }
-        vnode_put(g->cwd);
-        vmm_destroy_user_table(g->root_pt);
-        kfree(g->cmdline);
-        kfree(g->exe_path);
-        kfree(g);
-        return NULL;
+        discard_group(g);
+        return -EAGAIN;
     }
-
     p->pid = ++proc_last_pid;
     p->tgid = p->pid;
-    p->parent_pid = parent_pid;
-    p->is_thread = false;
+    p->parent_pid = cur->tgid;
     p->group = g;
-    p->root_pt = g->root_pt;
+    p->root_pt = mm_root(g->mm);
     p->kstack = kstack;
     g->tgid = p->tgid;
-    g->pgid = (cur && cur->group && cur->group->pgid > 0) ? cur->group->pgid : p->tgid;
-    g->sid = (cur && cur->group && cur->group->sid > 0) ? cur->group->sid : p->tgid;
+    g->pgid = (cur->group && cur->group->pgid > 0) ? cur->group->pgid : p->tgid;
+    g->sid = (cur->group && cur->group->sid > 0) ? cur->group->sid : p->tgid;
 
-    uintptr_t kstack_top = (uintptr_t)p->kstack + PROC_KSTACK_SIZE;
-    struct trap_frame *tf = (struct trap_frame *)(kstack_top - sizeof(struct trap_frame));
-    memset(tf, 0, sizeof(*tf));
-    tf->sp = user_sp;
-    tf->sepc = info.entry;
-    tf->sstatus = SSTATUS_SPIE | SSTATUS_FS_INITIAL;
-
+    struct trap_frame *tf = (struct trap_frame *)(p->kstack + PROC_KSTACK_SIZE - sizeof(struct trap_frame));
+    enter_program(tf, &prog);
     p->initial_tf = tf;
     p->ctx.ra = (uint64_t)(uintptr_t)user_proc_trampoline;
     p->ctx.sp = (uint64_t)(uintptr_t)tf;
+    int pid = p->pid;
     sched_wake_locked(p, 0);
     spin_unlock(&proc_lock);
-
-    return p;
-}
-
-int proc_spawn_path_env(const char *path, int argc, const char *const *argv,
-                        int envc, const char *const *envp)
-{
-    void *elf_buf = NULL;
-    size_t elf_size = 0;
-    struct vnode *vn = NULL;
-    char *exe_path = NULL;
-    int err = vfs_read_exec(path, &elf_buf, &elf_size, &vn, &exe_path);
-    if (err != 0) {
-        return err;
-    }
-    vnode_put(vn);
-
-    const char *fallback_argv[1] = {path};
-    if (argc <= 0 || !argv) {
-        argc = 1;
-        argv = fallback_argv;
-    }
-
-    struct process *cur = proc_current();
-    int parent_pid = cur ? cur->tgid : 0;
-    struct process *child = spawn_elf(path, exe_path, elf_buf, elf_size, parent_pid,
-                                      argc, argv, envc, envp);
-    vfs_free_file_buf(elf_buf, elf_size);
-
-    if (!child) {
-        return -ENOEXEC;
-    }
-    return child->pid;
+    return pid;
 }
 
 int proc_spawn_path(const char *path, int argc, const char *const *argv)
@@ -624,7 +635,6 @@ static void copy_program(struct proc_group *child, const struct proc_group *pare
     }
     child->exe_path = (char *)kmalloc(len + 1);
     memcpy(child->exe_path, parent->exe_path, len + 1);
-    child->rss_pages = parent->rss_pages;
 }
 
 static int proc_fork_impl(struct trap_frame *parent_tf, uint64_t flags, vaddr_t child_stack,
@@ -632,24 +642,24 @@ static int proc_fork_impl(struct trap_frame *parent_tf, uint64_t flags, vaddr_t 
 {
     struct process *parent = proc_current();
     struct proc_group *pg = parent->group;
-    if (!pg) {
-        return -EINVAL;
+    paddr_t kstack = alloc_pages_try(PROC_KSTACK_PAGES);
+    struct mm *mm = kstack ? mm_fork(pg->mm) : NULL;
+    if (!mm) {
+        if (kstack) {
+            free_pages(kstack, PROC_KSTACK_PAGES);
+        }
+        return -ENOMEM;
     }
 
-    // Clone user address space and proc_group metadata.
     struct proc_group *cg = (struct proc_group *)kzalloc(sizeof(struct proc_group));
     spin_init(&cg->lock, "proc_group");
     cg->refcount = 1;
     cg->live = 1;
     cg->start_tick = timer_ticks();
+    cg->mm = mm;
     inherit_identity(cg, pg);
     copy_program(cg, pg);
-
     spin_lock(&pg->lock);
-    cg->root_pt = vmm_clone_user_table(pg->root_pt);
-    cg->brk_base = pg->brk_base;
-    cg->brk_cur = pg->brk_cur;
-    cg->mmap_next = pg->mmap_next;
     cg->pgid = pg->pgid;
     cg->sid = pg->sid;
     memcpy(cg->sigactions, pg->sigactions, sizeof(cg->sigactions));
@@ -661,32 +671,28 @@ static int proc_fork_impl(struct trap_frame *parent_tf, uint64_t flags, vaddr_t 
     }
     spin_unlock(&pg->lock);
 
-    paddr_t kstack = alloc_pages(PROC_KSTACK_PAGES);
+    // User memory cannot be accessed under proc_lock, so store the thread IDs first.
+    int child_pid = __atomic_add_fetch(&proc_last_pid, 1, __ATOMIC_RELAXED);
+    if ((flags & CLONE_PARENT_SETTID) && ptid_va != 0) {
+        copy_to_user(parent->root_pt, ptid_va, &child_pid, sizeof(child_pid));
+    }
+    if ((flags & CLONE_CHILD_SETTID) && ctid_va != 0) {
+        mm_write(mm, ctid_va, &child_pid, sizeof(child_pid));
+    }
 
     spin_lock(&proc_lock);
     struct process *child = alloc_slot_locked();
     if (!child) {
         spin_unlock(&proc_lock);
         free_pages(kstack, PROC_KSTACK_PAGES);
-        for (int fd = 0; fd < PROC_MAX_FDS; fd++) {
-            if (cg->fds[fd]) {
-                vfs_close(cg->fds[fd]);
-            }
-        }
-        vnode_put(cg->cwd);
-        vmm_destroy_user_table(cg->root_pt);
-        kfree(cg->cmdline);
-        kfree(cg->exe_path);
-        kfree(cg);
+        discard_group(cg);
         return -EAGAIN;
     }
-
-    child->pid = ++proc_last_pid;
+    child->pid = child_pid;
     child->tgid = child->pid;
     child->parent_pid = parent->tgid;
-    child->is_thread = false;
     child->group = cg;
-    child->root_pt = cg->root_pt;
+    child->root_pt = mm_root(mm);
     child->kstack = kstack;
     child->sig_mask = parent->sig_mask;
     child->altstack_sp = parent->altstack_sp;
@@ -696,8 +702,7 @@ static int proc_fork_impl(struct trap_frame *parent_tf, uint64_t flags, vaddr_t 
         child->clear_child_tid = ctid_va;
     }
 
-    uintptr_t kstack_top = (uintptr_t)child->kstack + PROC_KSTACK_SIZE;
-    struct trap_frame *tf = (struct trap_frame *)(kstack_top - sizeof(struct trap_frame));
+    struct trap_frame *tf = (struct trap_frame *)(kstack + PROC_KSTACK_SIZE - sizeof(struct trap_frame));
     *tf = *parent_tf;
     if (child_stack != 0) {
         tf->sp = child_stack;
@@ -706,19 +711,9 @@ static int proc_fork_impl(struct trap_frame *parent_tf, uint64_t flags, vaddr_t 
         tf->tp = tls;
     }
     tf->a0 = 0; // Child returns 0 from fork/clone
-
     child->initial_tf = tf;
     child->ctx.ra = (uint64_t)(uintptr_t)user_proc_trampoline;
     child->ctx.sp = (uint64_t)(uintptr_t)tf;
-
-    int child_pid = child->pid;
-    if ((flags & CLONE_PARENT_SETTID) && ptid_va != 0) {
-        copy_to_user(parent->root_pt, ptid_va, &child_pid, sizeof(child_pid));
-    }
-    if ((flags & CLONE_CHILD_SETTID) && ctid_va != 0) {
-        copy_to_user(child->root_pt, ctid_va, &child_pid, sizeof(child_pid));
-    }
-
     fp_save(child->fp);
     sched_wake_locked(child, 0);
     spin_unlock(&proc_lock);
@@ -741,7 +736,17 @@ int proc_clone(struct trap_frame *parent_tf, uint64_t flags, vaddr_t child_stack
         return -EINVAL;
     }
 
-    paddr_t kstack = alloc_pages(PROC_KSTACK_PAGES);
+    paddr_t kstack = alloc_pages_try(PROC_KSTACK_PAGES);
+    if (!kstack) {
+        return -EAGAIN;
+    }
+    int child_tid = __atomic_add_fetch(&proc_last_pid, 1, __ATOMIC_RELAXED);
+    if ((flags & CLONE_PARENT_SETTID) && ptid_va != 0) {
+        copy_to_user(parent->root_pt, ptid_va, &child_tid, sizeof(child_tid));
+    }
+    if ((flags & CLONE_CHILD_SETTID) && ctid_va != 0) {
+        copy_to_user(parent->root_pt, ctid_va, &child_tid, sizeof(child_tid));
+    }
 
     spin_lock(&proc_lock);
     struct process *child = alloc_slot_locked();
@@ -751,7 +756,7 @@ int proc_clone(struct trap_frame *parent_tf, uint64_t flags, vaddr_t child_stack
         return -EAGAIN;
     }
 
-    child->pid = ++proc_last_pid;
+    child->pid = child_tid;
     child->tgid = parent->tgid;
     child->parent_pid = parent->parent_pid;
     child->is_thread = true;
@@ -777,14 +782,6 @@ int proc_clone(struct trap_frame *parent_tf, uint64_t flags, vaddr_t child_stack
     child->initial_tf = tf;
     child->ctx.ra = (uint64_t)(uintptr_t)user_proc_trampoline;
     child->ctx.sp = (uint64_t)(uintptr_t)tf;
-
-    int child_tid = child->pid;
-    if ((flags & CLONE_PARENT_SETTID) && ptid_va != 0) {
-        copy_to_user(parent->root_pt, ptid_va, &child_tid, sizeof(child_tid));
-    }
-    if ((flags & CLONE_CHILD_SETTID) && ctid_va != 0) {
-        copy_to_user(parent->root_pt, ctid_va, &child_tid, sizeof(child_tid));
-    }
 
     fp_save(child->fp);
     sched_wake_locked(child, 0);
@@ -822,21 +819,18 @@ static int stop_other_threads(void)
 static int execve_depth(struct trap_frame *tf, const char *path, int argc, const char *const *argv,
                         int envc, const char *const *envp, const char *comm, int depth)
 {
-    void *file_buf = NULL;
-    size_t file_size = 0;
     struct vnode *vn = NULL;
     char *exe_path = NULL;
-    int err = vfs_read_exec(path, &file_buf, &file_size, &vn, &exe_path);
+    size_t file_size = 0; // Of the part that was read
+    uint8_t *file_buf = (uint8_t *)kmalloc(PAGE_SIZE);
+    int err = vfs_open_program(path, file_buf, &file_size, &vn, &exe_path);
     if (err != 0) {
+        kfree(file_buf);
         return err;
     }
-    uint32_t exec_mode = vn->mode;
-    uint32_t exec_uid = vn->uid;
-    uint32_t exec_gid = vn->gid;
-    vnode_put(vn);
 
     // Handle shebang (#!interpreter [optional-arg]) scripts.
-    const uint8_t *bytes = (const uint8_t *)file_buf;
+    const uint8_t *bytes = file_buf;
     if (file_size >= 2 && bytes[0] == '#' && bytes[1] == '!') {
         char line[256];
         size_t pos = 2;
@@ -851,8 +845,9 @@ static int execve_depth(struct trap_frame *tf, const char *path, int argc, const
             l--;
         }
         line[l] = '\0';
-        vfs_free_file_buf(file_buf, file_size);
+        kfree(file_buf);
         kfree(exe_path);
+        vnode_put(vn);
 
         if (line[0] == '\0') {
             return -ENOEXEC;
@@ -892,41 +887,27 @@ static int execve_depth(struct trap_frame *tf, const char *path, int argc, const
         return r;
     }
 
-    if (!elf64_validate(file_buf, file_size)) {
-        vfs_free_file_buf(file_buf, file_size);
-        kfree(exe_path);
-        return -ENOEXEC;
-    }
-
-    int thread_err = stop_other_threads();
-    if (thread_err != 0) {
-        vfs_free_file_buf(file_buf, file_size);
-        kfree(exe_path);
-        return thread_err;
-    }
-
-    struct proc_group *ids = proc_current()->group;
-    if (exec_mode & S_ISUID) {
-        ids->euid = exec_uid;
-    }
-    if (exec_mode & S_ISGID) {
-        ids->egid = exec_gid;
-    }
-    ids->suid = ids->euid;
-    ids->sgid = ids->egid;
-
-    paddr_t new_root_pt = vmm_create_user_table();
-    struct elf64_load_info info;
-    elf64_load(new_root_pt, file_buf, file_size, &info);
-    vfs_free_file_buf(file_buf, file_size);
-
-    vaddr_t new_sp = setup_user_stack(new_root_pt, argc, argv, envc, envp, &info);
-
     struct process *p = proc_current();
     struct proc_group *g = p->group;
-    paddr_t old_root_pt = g->root_pt;
+    struct cred_ids ids = group_ids(g);
+    ids.euid = (vn->mode & S_ISUID) ? vn->uid : ids.euid;
+    ids.egid = (vn->mode & S_ISGID) ? vn->gid : ids.egid;
+    struct program prog;
+    err = load_program(&prog, vn, file_buf, file_size, argc, argv, envc, envp, &ids);
+    kfree(file_buf);
+    vnode_put(vn);
+    if (err == 0 && (err = stop_other_threads()) != 0) {
+        mm_destroy(prog.mm);
+    }
+    if (err != 0) {
+        kfree(exe_path);
+        return err;
+    }
+
+    // Nothing can fail from here on.
+    g->euid = g->suid = ids.euid;
+    g->egid = g->sgid = ids.egid;
     set_program(g, comm ? comm : path, exe_path, argc, argv);
-    g->rss_pages = info.pages + USER_STACK_PAGES;
 
     spin_lock(&g->lock);
     // Close FD_CLOEXEC descriptors.
@@ -948,11 +929,6 @@ static int execve_depth(struct trap_frame *tf, const char *path, int argc, const
             g->sigactions[s].mask = 0;
         }
     }
-    g->root_pt = new_root_pt;
-    g->brk_base = info.brk_base;
-    g->brk_cur = info.brk_base;
-    g->mmap_next = USER_MMAP_BASE;
-    p->root_pt = new_root_pt;
     p->clear_child_tid = 0;
     p->altstack_sp = 0;
     p->altstack_size = 0;
@@ -960,18 +936,17 @@ static int execve_depth(struct trap_frame *tf, const char *path, int argc, const
     fp_restore(p->fp);
     spin_unlock(&g->lock);
 
-    // Switch hardware satp to the new page table before destroying the old one.
-    vmm_switch(new_root_pt);
-    if (old_root_pt && old_root_pt != vmm_kernel_root()) {
-        vmm_destroy_user_table(old_root_pt);
-    }
+    spin_lock(&proc_lock);
+    struct mm *old_mm = g->mm;
+    g->mm = prog.mm;
+    p->root_pt = mm_root(prog.mm);
+    vmm_switch(p->root_pt);
+    spin_unlock(&proc_lock);
+    mm_destroy(old_mm);
 
-    uint64_t saved_ktp = tf->kernel_tp;
-    memset(tf, 0, sizeof(*tf));
-    tf->sp = new_sp;
-    tf->sepc = info.entry;
-    tf->sstatus = SSTATUS_SPIE | SSTATUS_FS_INITIAL;
-    tf->kernel_tp = saved_ktp;
+    uint64_t kernel_tp = tf->kernel_tp;
+    enter_program(tf, &prog);
+    tf->kernel_tp = kernel_tp;
     return 0;
 }
 
@@ -1227,11 +1202,13 @@ void proc_exit_thread(int wstatus)
         }
         vnode_put(g->cwd);
         g->cwd = NULL;
-        paddr_t root = g->root_pt;
+        spin_lock(&proc_lock);
+        struct mm *mm = g->mm;
+        g->mm = NULL;
         p->root_pt = vmm_kernel_root();
-        g->root_pt = 0;
         vmm_switch(p->root_pt);
-        vmm_destroy_user_table(root);
+        spin_unlock(&proc_lock);
+        mm_destroy(mm);
     }
 
     spin_lock(&proc_lock);

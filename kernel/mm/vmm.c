@@ -3,6 +3,7 @@
 
 #include "kernel.h"
 #include "mm.h"
+#include "proc.h"
 #include "smp.h"
 
 extern char __text_start[], __text_end[];
@@ -54,106 +55,26 @@ paddr_t vmm_create_table(void)
     return alloc_page();
 }
 
-// Create an isolated Sv39 root page table for a user process while keeping
-// supervisor-only kernel mappings accessible across trap boundaries.
+bool vmm_is_kernel_slot(size_t index)
+{
+    return index == 2 || index == 3; // RAM at 0x80000000 and the MMIO window at 0xC0000000
+}
+
+// Create a root page table for a user address space. The kernel stays mapped, inaccessible to
+// user mode, so that traps need no page table switch.
 paddr_t vmm_create_user_table(void)
 {
-    paddr_t user_root = alloc_page();
-    uint64_t *kpt = (uint64_t *)(uintptr_t)kernel_root_pt;
-    uint64_t *upt = (uint64_t *)(uintptr_t)user_root;
-
-    // Share L2 entry 2 (0x80000000..0xBFFFFFFF: kernel text/rodata/data/stack/RAM).
-    // All entries under L2[2] lack PTE_U, so U-mode cannot access them.
-    upt[2] = kpt[2];
-
-    // Share L2 entry 3 (the MMIO window), which is likewise supervisor-only.
-    upt[3] = kpt[3];
+    paddr_t user_root = alloc_pages_try(1);
+    if (user_root != 0) {
+        const uint64_t *kpt = (const uint64_t *)(uintptr_t)kernel_root_pt;
+        uint64_t *upt = (uint64_t *)(uintptr_t)user_root;
+        for (size_t i = 0; i < 512; i++) {
+            if (vmm_is_kernel_slot(i)) {
+                upt[i] = kpt[i];
+            }
+        }
+    }
     return user_root;
-}
-
-static void free_pt_level(paddr_t pt_pa, int level)
-{
-    uint64_t *pt = (uint64_t *)(uintptr_t)pt_pa;
-    for (size_t i = 0; i < 512; i++) {
-        uint64_t entry = pt[i];
-        if ((entry & PTE_V) == 0) {
-            continue;
-        }
-        paddr_t child_pa = pte_to_pa(entry);
-        if (pte_is_leaf(entry)) {
-            // Only free user-owned leaf pages (never kernel/MMIO pages).
-            if (entry & PTE_U) {
-                free_page(child_pa);
-            }
-        } else if (level > 0) {
-            free_pt_level(child_pa, level - 1);
-        }
-    }
-    free_page(pt_pa);
-}
-
-static void clone_pt_level(paddr_t dst_root, paddr_t src_pt_pa, int level, vaddr_t va_prefix)
-{
-    uint64_t *pt = (uint64_t *)(uintptr_t)src_pt_pa;
-    for (size_t i = 0; i < 512; i++) {
-        uint64_t entry = pt[i];
-        if ((entry & PTE_V) == 0) {
-            continue;
-        }
-        vaddr_t va = va_prefix | ((uint64_t)i << (PAGE_SHIFT + level * 9));
-        paddr_t child_pa = pte_to_pa(entry);
-        if (pte_is_leaf(entry)) {
-            if (entry & PTE_U) {
-                paddr_t new_pa = alloc_page();
-                memcpy((void *)(uintptr_t)new_pa, (const void *)(uintptr_t)child_pa, PAGE_SIZE);
-                uint64_t flags = entry & (PTE_R | PTE_W | PTE_X | PTE_U | PTE_G);
-                vmm_map_page(dst_root, va, new_pa, flags);
-            }
-        } else if (level > 0) {
-            clone_pt_level(dst_root, child_pa, level - 1, va);
-        }
-    }
-}
-
-paddr_t vmm_clone_user_table(paddr_t src_root)
-{
-    paddr_t dst_root = vmm_create_user_table();
-    uint64_t *l2 = (uint64_t *)(uintptr_t)src_root;
-    for (size_t i = 0; i < 512; i++) {
-        // L2[2] (kernel RAM) and L2[3] (MMIO window) are shared.
-        if (i == 2 || i == 3) {
-            continue;
-        }
-        uint64_t entry = l2[i];
-        if ((entry & PTE_V) == 0 || pte_is_leaf(entry)) {
-            continue;
-        }
-        vaddr_t va_prefix = (uint64_t)i << (PAGE_SHIFT + 18);
-        clone_pt_level(dst_root, pte_to_pa(entry), 1, va_prefix);
-    }
-    return dst_root;
-}
-
-void vmm_destroy_user_table(paddr_t root_pt)
-{
-    if (!root_pt || root_pt == kernel_root_pt) {
-        return;
-    }
-    uint64_t *l2 = (uint64_t *)(uintptr_t)root_pt;
-    for (size_t i = 0; i < 512; i++) {
-        // L2[2] (kernel RAM) and L2[3] (MMIO window) are shared; do not free.
-        if (i == 2 || i == 3) {
-            continue;
-        }
-        uint64_t entry = l2[i];
-        if ((entry & PTE_V) == 0) {
-            continue;
-        }
-        if (!pte_is_leaf(entry)) {
-            free_pt_level(pte_to_pa(entry), 1);
-        }
-    }
-    free_page(root_pt);
 }
 
 void vmm_map_page(paddr_t root_pt, vaddr_t va, paddr_t pa, uint64_t flags)
@@ -220,33 +141,6 @@ void vmm_unmap_page(paddr_t root_pt, vaddr_t va)
     sfence_vma_page(va);
 }
 
-// Unmap and free user pages, returning how many there were. When other threads may be running on `root_pt`, pages are
-// freed only after every hart has dropped its stale translations.
-size_t vmm_unmap_user_range(paddr_t root_pt, vaddr_t va, size_t size, bool shared)
-{
-    paddr_t batch[64];
-    size_t n = 0;
-    size_t total = 0;
-    for (size_t off = 0; off < size; off += PAGE_SIZE) {
-        uint64_t flags = 0;
-        paddr_t pa = 0;
-        if (vmm_translate(root_pt, va + off, &pa, &flags) && (flags & PTE_U)) {
-            vmm_unmap_page(root_pt, va + off);
-            batch[n++] = pa;
-            total++;
-        }
-        if (n == 64 || (n > 0 && off + PAGE_SIZE >= size)) {
-            if (shared) {
-                smp_tlb_shootdown();
-            }
-            while (n > 0) {
-                free_page(batch[--n]);
-            }
-        }
-    }
-    return total;
-}
-
 bool vmm_translate(paddr_t root_pt, vaddr_t va, paddr_t *out_pa, uint64_t *out_flags)
 {
     uint64_t *pt = (uint64_t *)(uintptr_t)root_pt;
@@ -287,44 +181,50 @@ paddr_t vmm_kernel_root(void)
     return kernel_root_pt;
 }
 
-bool copy_from_user(paddr_t root_pt, void *dst, vaddr_t src_va, size_t len)
+// Find the page behind a user address, faulting it in if that is possible here.
+static bool user_page(paddr_t root_pt, vaddr_t va, bool write, paddr_t *pa)
 {
-    uint8_t *out = (uint8_t *)dst;
-    size_t copied = 0;
-    while (copied < len) {
-        vaddr_t va = src_va + copied;
+    uint64_t need = PTE_U | (write ? PTE_W : PTE_R);
+    uint64_t flags = 0;
+    if (vmm_translate(root_pt, va, pa, &flags) && (flags & need) == need) {
+        return true;
+    }
+    const struct process *p = proc_current();
+    int code;
+    return p->root_pt == root_pt && p->group && smp_cpu()->noff == 0 &&
+           mm_fault(p->group->mm, va, write ? PROT_WRITE : PROT_READ, &code) == 0 &&
+           vmm_translate(root_pt, va, pa, &flags) && (flags & need) == need;
+}
+
+static bool copy_user(paddr_t root_pt, vaddr_t va, uint8_t *buf, size_t len, bool to_user)
+{
+    while (len > 0) {
         paddr_t pa = 0;
-        uint64_t flags = 0;
-        if (!vmm_translate(root_pt, va, &pa, &flags) ||
-            (flags & (PTE_U | PTE_R)) != (PTE_U | PTE_R)) {
+        if (!user_page(root_pt, va, to_user, &pa)) {
             return false;
         }
-        size_t page_rem = PAGE_SIZE - (size_t)(va & (PAGE_SIZE - 1));
-        size_t chunk = (len - copied < page_rem) ? (len - copied) : page_rem;
-        memcpy(out + copied, (const void *)(uintptr_t)pa, chunk);
-        copied += chunk;
+        size_t room = PAGE_SIZE - va % PAGE_SIZE;
+        size_t n = len < room ? len : room;
+        if (to_user) {
+            memcpy((void *)(uintptr_t)pa, buf, n);
+        } else {
+            memcpy(buf, (const void *)(uintptr_t)pa, n);
+        }
+        va += n;
+        buf += n;
+        len -= n;
     }
     return true;
 }
 
+bool copy_from_user(paddr_t root_pt, void *dst, vaddr_t src_va, size_t len)
+{
+    return copy_user(root_pt, src_va, (uint8_t *)dst, len, false);
+}
+
 bool copy_to_user(paddr_t root_pt, vaddr_t dst_va, const void *src, size_t len)
 {
-    const uint8_t *in = (const uint8_t *)src;
-    size_t copied = 0;
-    while (copied < len) {
-        vaddr_t va = dst_va + copied;
-        paddr_t pa = 0;
-        uint64_t flags = 0;
-        if (!vmm_translate(root_pt, va, &pa, &flags) ||
-            (flags & (PTE_U | PTE_W)) != (PTE_U | PTE_W)) {
-            return false;
-        }
-        size_t page_rem = PAGE_SIZE - (size_t)(va & (PAGE_SIZE - 1));
-        size_t chunk = (len - copied < page_rem) ? (len - copied) : page_rem;
-        memcpy((void *)(uintptr_t)pa, in + copied, chunk);
-        copied += chunk;
-    }
-    return true;
+    return copy_user(root_pt, dst_va, (uint8_t *)(uintptr_t)src, len, true);
 }
 
 bool copy_str_from_user(paddr_t root_pt, char *dst, vaddr_t src_va, size_t max_len)

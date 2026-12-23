@@ -148,7 +148,7 @@ struct vnode *devfs_create_root(void)
 {
     struct vnode *root = tmpfs_create_root(0755);
     add_device(root, "null", MKDEV(1, 3), 0666, &null_ops);
-    add_device(root, "zero", MKDEV(1, 5), 0666, &zero_ops);
+    add_device(root, "zero", DEV_ZERO_RDEV, 0666, &zero_ops);
     add_device(root, "full", MKDEV(1, 7), 0666, &full_ops);
     add_device(root, "random", MKDEV(1, 8), 0666, &random_ops);
     add_device(root, "urandom", MKDEV(1, 9), 0666, &random_ops);

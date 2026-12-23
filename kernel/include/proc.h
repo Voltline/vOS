@@ -25,15 +25,16 @@
 #define WNOWAIT    0x01000000
 
 // User virtual address layout (Sv39 low canonical half):
-//   0x00010000 .. brk_cur      : ELF segments + brk heap
-//   0x20000000 ..              : mmap region
-//   0x3FF00000 .. 0x40000000   : user stack (1 MiB)
-//   0x40000000 .. 0x40001000   : read-exec sigreturn trampoline page (W^X)
-#define USER_MMAP_BASE    0x20000000UL
-#define USER_STACK_PAGES  256
-#define USER_STACK_SIZE   (USER_STACK_PAGES * 4096UL)
-#define USER_STACK_TOP    0x40000000UL
-#define USER_SIGTRAMP_VA  0x40000000UL
+//   0x00_00010000 ..               program, followed by the brk heap
+//   0x00_80000000 .. 0x01_00000000 kernel (RAM and device registers), not accessible
+//   0x01_00000000 ..               mmap region
+//   0x3f_ff7fe000 .. 0x3f_ffffe000 stack (populated on demand)
+//   0x3f_ffffe000                  signal return trampoline
+#define USER_BRK_LIMIT    0x80000000UL
+#define USER_MMAP_BASE    0x100000000UL
+#define USER_STACK_TOP    0x3fffffe000UL
+#define USER_STACK_SIZE   (8UL * 1024 * 1024)
+#define USER_SIGTRAMP_VA  USER_STACK_TOP
 
 // Signal constants (Linux RISC-V). Signals are numbered 1..64; masks use bit (sig - 1).
 #define NSIG        65
@@ -183,17 +184,13 @@ struct proc_group {
     uint64_t itimer_interval;
     uint64_t utime, stime, cutime, cstime; // In timebase units
     uint64_t start_tick;
-    uint64_t rss_pages;
     int nice;
     char comm[16];   // Program name
     char *cmdline;   // NUL-separated arguments, truncated to PROC_CMDLINE_MAX
     size_t cmdline_len;
     char *exe_path;
     struct spinlock lock;
-    paddr_t root_pt;
-    vaddr_t brk_base;
-    vaddr_t brk_cur;
-    vaddr_t mmap_next;
+    struct mm *mm; // NULL once the process has exited; changes hold proc_lock
     struct vnode *cwd; // Referenced; NULL means the root directory
     uint32_t uid, euid, suid;
     uint32_t gid, egid, sgid;

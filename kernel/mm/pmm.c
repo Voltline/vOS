@@ -11,6 +11,8 @@ extern char __free_ram[], __free_ram_end[];
 #define PMM_MAX_PAGES 65536UL
 
 static uint8_t page_bitmap[PMM_MAX_PAGES / 8];
+static uint16_t page_ref[PMM_MAX_PAGES]; // Meaningful for allocated pages
+static size_t next_free = 0;              // Where to start looking for a single page
 static paddr_t ram_base = 0;
 static size_t total_pages = 0;
 static size_t free_pages_count = 0;
@@ -51,46 +53,56 @@ void pmm_init(void)
     memset(page_bitmap, 0, sizeof(page_bitmap));
 }
 
-paddr_t alloc_pages(size_t count)
+// Find `count` consecutive free pages, starting the search at `from`.
+static bool find_run(size_t from, size_t count, size_t *out)
 {
-    if (count == 0) {
-        PANIC("alloc_pages: count must be non-zero");
-    }
-
-    spin_lock(&pmm_lock);
-    if (count > free_pages_count) {
-        size_t avail = free_pages_count;
-        spin_unlock(&pmm_lock);
-        PANIC("alloc_pages: out of memory (requested=%lu, free=%lu)",
-              count, avail);
-    }
-
-    size_t run_start = 0;
-    size_t run_len = 0;
-
-    for (size_t i = 0; i < total_pages; i++) {
-        if (!bitmap_test(i)) {
-            if (run_len == 0) {
-                run_start = i;
-            }
-            run_len++;
-            if (run_len == count) {
-                for (size_t j = run_start; j < run_start + count; j++) {
-                    bitmap_set(j);
-                }
-                free_pages_count -= count;
-                paddr_t paddr = ram_base + run_start * PAGE_SIZE;
-                spin_unlock(&pmm_lock);
-                memset((void *)(uintptr_t)paddr, 0, count * PAGE_SIZE);
-                return paddr;
-            }
-        } else {
-            run_len = 0;
+    size_t run = 0;
+    for (size_t i = from; i < total_pages; i++) {
+        if (run == 0 && i % 8 == 0 && page_bitmap[i / 8] == 0xff) {
+            i += 7;
+            continue;
+        }
+        run = bitmap_test(i) ? 0 : run + 1;
+        if (run == count) {
+            *out = i + 1 - count;
+            return true;
         }
     }
+    return false;
+}
 
+paddr_t alloc_pages_try(size_t count)
+{
+    size_t start = 0;
+    spin_lock(&pmm_lock);
+    bool found = count > 0 && count <= free_pages_count &&
+                 ((count == 1 && find_run(next_free, 1, &start)) || find_run(0, count, &start));
+    if (found) {
+        for (size_t i = start; i < start + count; i++) {
+            bitmap_set(i);
+            page_ref[i] = 1;
+        }
+        free_pages_count -= count;
+        if (count == 1) {
+            next_free = start + 1;
+        }
+    }
     spin_unlock(&pmm_lock);
-    PANIC("alloc_pages: no contiguous region of %lu pages available", count);
+    if (!found) {
+        return 0;
+    }
+    paddr_t paddr = ram_base + start * PAGE_SIZE;
+    memset((void *)(uintptr_t)paddr, 0, count * PAGE_SIZE);
+    return paddr;
+}
+
+paddr_t alloc_pages(size_t count)
+{
+    paddr_t paddr = alloc_pages_try(count);
+    if (paddr == 0) {
+        PANIC("alloc_pages: out of memory (requested=%lu, free=%lu)", count, free_pages_count);
+    }
+    return paddr;
 }
 
 paddr_t alloc_page(void)
@@ -98,40 +110,45 @@ paddr_t alloc_page(void)
     return alloc_pages(1);
 }
 
-void free_pages(paddr_t paddr, size_t count)
+static size_t page_index(paddr_t paddr)
 {
-    if (count == 0) {
-        PANIC("free_pages: count must be non-zero");
+    size_t idx = (paddr - ram_base) / PAGE_SIZE;
+    if (paddr < ram_base || idx >= total_pages || !is_aligned(paddr, PAGE_SIZE) || !bitmap_test(idx)) {
+        PANIC("pmm: %lx is not an allocated page", paddr);
     }
-    if (!is_aligned(paddr, PAGE_SIZE)) {
-        PANIC("free_pages: unaligned address %lx", paddr);
-    }
-    if (paddr < ram_base) {
-        PANIC("free_pages: address %lx below managed RAM base %lx", paddr, ram_base);
-    }
+    return idx;
+}
 
-    size_t start_idx = (size_t)((paddr - ram_base) / PAGE_SIZE);
-    if (start_idx + count > total_pages) {
-        PANIC("free_pages: range [%lu, %lu) out of bounds (total=%lu)",
-              start_idx, start_idx + count, total_pages);
-    }
+void page_get(paddr_t paddr)
+{
+    __atomic_fetch_add(&page_ref[page_index(paddr)], 1, __ATOMIC_RELAXED);
+}
 
-    spin_lock(&pmm_lock);
-    for (size_t i = start_idx; i < start_idx + count; i++) {
-        if (!bitmap_test(i)) {
-            spin_unlock(&pmm_lock);
-            PANIC("free_pages: double free at paddr=%lx (page %lu)",
-                  ram_base + i * PAGE_SIZE, i);
-        }
-        bitmap_clear(i);
-    }
-    free_pages_count += count;
-    spin_unlock(&pmm_lock);
+uint32_t page_refs(paddr_t paddr)
+{
+    return __atomic_load_n(&page_ref[page_index(paddr)], __ATOMIC_ACQUIRE);
 }
 
 void free_page(paddr_t paddr)
 {
-    free_pages(paddr, 1);
+    size_t idx = page_index(paddr);
+    if (__atomic_sub_fetch(&page_ref[idx], 1, __ATOMIC_ACQ_REL) > 0) {
+        return;
+    }
+    spin_lock(&pmm_lock);
+    bitmap_clear(idx);
+    free_pages_count++;
+    if (idx < next_free) {
+        next_free = idx;
+    }
+    spin_unlock(&pmm_lock);
+}
+
+void free_pages(paddr_t paddr, size_t count)
+{
+    for (size_t i = 0; i < count; i++) {
+        free_page(paddr + i * PAGE_SIZE);
+    }
 }
 
 size_t pmm_total_pages(void)

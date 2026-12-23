@@ -61,6 +61,13 @@ struct vnode *tmpfs_create_root(uint32_t mode)
     return vn;
 }
 
+struct vnode *tmpfs_create_anonymous(size_t size)
+{
+    struct vnode *vn = tmpfs_alloc(NULL, S_IFREG | 0600);
+    vn->size = size;
+    return vn;
+}
+
 static void free_pages_from(struct tmpfs_node *tn, size_t first)
 {
     for (size_t i = first; i < tn->page_slots; i++) {
@@ -104,6 +111,48 @@ static ssize_t tmpfs_read(struct vnode *vn, size_t offset, void *buf, size_t len
     return (ssize_t)len;
 }
 
+static void reserve_slots(struct tmpfs_node *tn, size_t slots)
+{
+    if (slots <= tn->page_slots) {
+        return;
+    }
+    size_t cap = tn->page_slots ? tn->page_slots : 4;
+    while (cap < slots) {
+        cap *= 2;
+    }
+    uint8_t **pages = (uint8_t **)kzalloc(cap * sizeof(uint8_t *));
+    if (tn->pages) {
+        memcpy(pages, tn->pages, tn->page_slots * sizeof(uint8_t *));
+        kfree(tn->pages);
+    }
+    tn->pages = pages;
+    tn->page_slots = cap;
+}
+
+static bool populate_page(struct tmpfs_node *tn, size_t idx)
+{
+    if (!tn->pages[idx]) {
+        if (pmm_free_pages() < TMPFS_RESERVE_PAGES) {
+            return false;
+        }
+        tn->pages[idx] = (uint8_t *)(uintptr_t)alloc_pages_try(1);
+    }
+    return tn->pages[idx] != NULL;
+}
+
+// Mappings use the file's own pages, so they always agree with read() and write().
+static int tmpfs_get_page(struct vnode *vn, size_t index, paddr_t *out)
+{
+    struct tmpfs_node *tn = node_of(vn);
+    reserve_slots(tn, index + 1);
+    if (!populate_page(tn, index)) {
+        return -ENOMEM;
+    }
+    *out = (paddr_t)(uintptr_t)tn->pages[index];
+    page_get(*out);
+    return 0;
+}
+
 static ssize_t tmpfs_write(struct vnode *vn, size_t offset, const void *buf, size_t len, int flags)
 {
     (void)flags;
@@ -111,30 +160,14 @@ static ssize_t tmpfs_write(struct vnode *vn, size_t offset, const void *buf, siz
     if (offset + len < offset || (offset + len) / PAGE_SIZE > pmm_total_pages()) {
         return -EFBIG;
     }
-    size_t slots = align_up(offset + len, PAGE_SIZE) / PAGE_SIZE;
-    if (slots > tn->page_slots) {
-        size_t cap = tn->page_slots ? tn->page_slots : 4;
-        while (cap < slots) {
-            cap *= 2;
-        }
-        uint8_t **pages = (uint8_t **)kzalloc(cap * sizeof(uint8_t *));
-        if (tn->pages) {
-            memcpy(pages, tn->pages, tn->page_slots * sizeof(uint8_t *));
-            kfree(tn->pages);
-        }
-        tn->pages = pages;
-        tn->page_slots = cap;
-    }
+    reserve_slots(tn, align_up(offset + len, PAGE_SIZE) / PAGE_SIZE);
     size_t done = 0;
     while (done < len) {
         size_t idx = (offset + done) / PAGE_SIZE;
         size_t off = (offset + done) % PAGE_SIZE;
         size_t chunk = PAGE_SIZE - off < len - done ? PAGE_SIZE - off : len - done;
-        if (!tn->pages[idx]) {
-            if (pmm_free_pages() < TMPFS_RESERVE_PAGES) {
-                break;
-            }
-            tn->pages[idx] = (uint8_t *)(uintptr_t)alloc_page();
+        if (!populate_page(tn, idx)) {
+            break;
         }
         memcpy(tn->pages[idx] + off, (const uint8_t *)buf + done, chunk);
         done += chunk;
@@ -257,6 +290,7 @@ static const struct vnode_ops tmpfs_file_ops = {
     .read = tmpfs_read,
     .write = tmpfs_write,
     .truncate = tmpfs_truncate,
+    .get_page = tmpfs_get_page,
     .statfs = tmpfs_statfs,
     .release = tmpfs_release,
 };

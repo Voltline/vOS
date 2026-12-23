@@ -25,6 +25,228 @@ static size_t str_len(const char *s)
     return n;
 }
 
+// ===== Page cache for mapped files =====
+
+struct page_cache {
+    struct vnode *vn;
+    struct page_cache *next; // All caches, for reclaiming
+    uint8_t **pages;
+    uint8_t *dirty; // May have been modified through a shared mapping
+    size_t slots;
+    size_t used;
+};
+
+static struct page_cache *caches = NULL;
+static size_t cached_pages = 0;
+
+static uint8_t *cache_lookup(const struct vnode *vn, size_t index)
+{
+    return vn->cache && index < vn->cache->slots ? vn->cache->pages[index] : NULL;
+}
+
+static void cache_remove(struct page_cache *c, size_t index)
+{
+    free_page((paddr_t)(uintptr_t)c->pages[index]);
+    c->pages[index] = NULL;
+    c->dirty[index] = 0;
+    c->used--;
+    cached_pages--;
+}
+
+// Drop the pages from `index` on; existing mappings keep theirs.
+static void cache_drop_from(struct vnode *vn, size_t index)
+{
+    struct page_cache *c = vn->cache;
+    if (!c) {
+        return;
+    }
+    for (size_t i = index; i < c->slots; i++) {
+        if (c->pages[i]) {
+            cache_remove(c, i);
+        }
+    }
+    if (c->used == 0) {
+        struct page_cache **pp = &caches;
+        while (*pp != c) {
+            pp = &(*pp)->next;
+        }
+        *pp = c->next;
+        kfree(c->pages);
+        kfree(c->dirty);
+        kfree(c);
+        vn->cache = NULL;
+    }
+}
+
+static void shrink_locked(size_t target)
+{
+    struct page_cache *next;
+    for (struct page_cache *c = caches; c && target > 0; c = next) {
+        next = c->next;
+        for (size_t i = 0; i < c->slots && target > 0; i++) {
+            if (c->pages[i] && !c->dirty[i] && page_refs((paddr_t)(uintptr_t)c->pages[i]) == 1) {
+                cache_remove(c, i);
+                target--;
+            }
+        }
+        if (c->used == 0) {
+            cache_drop_from(c->vn, 0);
+        }
+    }
+}
+
+static int cache_load(struct vnode *vn, size_t index, uint8_t **out)
+{
+    uint8_t *page = cache_lookup(vn, index);
+    if (page) {
+        *out = page;
+        return 0;
+    }
+    if (pmm_free_pages() < 2048) {
+        shrink_locked(256);
+        if (pmm_free_pages() < 1024) {
+            return -ENOMEM;
+        }
+    }
+    page = (uint8_t *)(uintptr_t)alloc_pages_try(1);
+    if (!page) {
+        return -ENOMEM;
+    }
+    if (vn->ops->read(vn, index * PAGE_SIZE, page, PAGE_SIZE, 0) < 0) {
+        free_page((paddr_t)(uintptr_t)page);
+        return -EIO;
+    }
+    struct page_cache *c = vn->cache;
+    if (!c) {
+        c = (struct page_cache *)kzalloc(sizeof(*c));
+        c->vn = vn;
+        c->next = caches;
+        caches = c;
+        vn->cache = c;
+    }
+    if (index >= c->slots) {
+        size_t slots = align_up(vn->size, PAGE_SIZE) / PAGE_SIZE;
+        slots = slots > index ? slots : index + 1;
+        uint8_t **pages = (uint8_t **)kzalloc(slots * sizeof(*pages));
+        uint8_t *dirty = (uint8_t *)kzalloc(slots);
+        if (c->slots) {
+            memcpy(pages, c->pages, c->slots * sizeof(*pages));
+            memcpy(dirty, c->dirty, c->slots);
+        }
+        kfree(c->pages);
+        kfree(c->dirty);
+        c->pages = pages;
+        c->dirty = dirty;
+        c->slots = slots;
+    }
+    c->pages[index] = page;
+    c->used++;
+    cached_pages++;
+    *out = page;
+    return 0;
+}
+
+int vfs_get_pages(struct vnode *vn, size_t index, size_t count, paddr_t *out)
+{
+    int first_err = 0;
+    mutex_lock(&fs_mutex);
+    for (size_t i = 0; i < count; i++) {
+        int err = -ENXIO;
+        out[i] = 0;
+        if ((index + i) * PAGE_SIZE < vn->size) {
+            if (vn->ops->get_page) {
+                err = vn->ops->get_page(vn, index + i, &out[i]);
+            } else {
+                uint8_t *page = NULL;
+                err = cache_load(vn, index + i, &page);
+                if (err == 0) {
+                    out[i] = (paddr_t)(uintptr_t)page;
+                    page_get(out[i]);
+                }
+            }
+        }
+        first_err = i == 0 ? err : first_err;
+    }
+    mutex_unlock(&fs_mutex);
+    return first_err;
+}
+
+void vfs_mark_page_dirty(struct vnode *vn, size_t index)
+{
+    mutex_lock(&fs_mutex);
+    if (cache_lookup(vn, index)) {
+        vn->cache->dirty[index] = 1;
+    }
+    mutex_unlock(&fs_mutex);
+}
+
+// Write modified pages back to the file.
+void vfs_sync_pages(struct vnode *vn)
+{
+    mutex_lock(&fs_mutex);
+    struct page_cache *c = vn->cache;
+    bool wrote = false;
+    for (size_t i = 0; c && i < c->slots && i * PAGE_SIZE < vn->size; i++) {
+        if (!c->dirty[i]) {
+            continue;
+        }
+        size_t left = vn->size - i * PAGE_SIZE;
+        vn->ops->write(vn, i * PAGE_SIZE, c->pages[i], left < PAGE_SIZE ? left : PAGE_SIZE, 0);
+        // A page that is still mapped can be modified again without another fault.
+        c->dirty[i] = page_refs((paddr_t)(uintptr_t)c->pages[i]) > 1;
+        wrote = true;
+    }
+    if (wrote) {
+        vn->mtime = vn->ctime = realtime_ns();
+        if (vn->ops->sync) {
+            vn->ops->sync(vn);
+        }
+    }
+    mutex_unlock(&fs_mutex);
+}
+
+void vfs_shrink_page_cache(size_t target)
+{
+    mutex_lock(&fs_mutex);
+    shrink_locked(target);
+    mutex_unlock(&fs_mutex);
+}
+
+size_t vfs_page_cache_size(void)
+{
+    return cached_pages;
+}
+
+// Copy between a buffer and the cached pages of a file range. Pages that are not cached are
+// skipped, because the file system itself has their contents.
+static void cache_overlay(struct vnode *vn, size_t offset, uint8_t *buf, size_t len, bool to_cache)
+{
+    for (size_t done = 0; vn->cache && done < len;) {
+        size_t off = (offset + done) % PAGE_SIZE;
+        size_t n = PAGE_SIZE - off < len - done ? PAGE_SIZE - off : len - done;
+        uint8_t *page = cache_lookup(vn, (offset + done) / PAGE_SIZE);
+        if (page && to_cache) {
+            memcpy(page + off, buf + done, n);
+        } else if (page) {
+            memcpy(buf + done, page + off, n);
+        }
+        done += n;
+    }
+}
+
+static int truncate_file(struct vnode *vn, size_t new_size)
+{
+    int err = vn->ops->truncate(vn, new_size);
+    if (err == 0 && vn->cache) {
+        uint8_t *tail = new_size % PAGE_SIZE ? cache_lookup(vn, new_size / PAGE_SIZE) : NULL;
+        if (tail) {
+            memset(tail + new_size % PAGE_SIZE, 0, PAGE_SIZE - new_size % PAGE_SIZE);
+        }
+        cache_drop_from(vn, align_up(new_size, PAGE_SIZE) / PAGE_SIZE);
+    }
+    return err;
+}
+
 // ===== Vnodes =====
 
 void vnode_init(struct vnode *vn, uint32_t mode)
@@ -68,6 +290,7 @@ static bool drop_ref(struct vnode *vn)
 void vnode_put_locked(struct vnode *vn)
 {
     if (drop_ref(vn)) {
+        cache_drop_from(vn, 0);
         vn->ops->release(vn);
     }
 }
@@ -80,6 +303,7 @@ void vnode_put(struct vnode *vn)
         if (fs) {
             mutex_lock(&fs_mutex);
         }
+        cache_drop_from(vn, 0);
         vn->ops->release(vn);
         if (fs) {
             mutex_unlock(&fs_mutex);
@@ -815,7 +1039,7 @@ int vfs_truncate(struct vnode *vn, size_t new_size)
         return -EINVAL;
     }
     mutex_lock(&fs_mutex);
-    int ret = vn->ops->truncate(vn, new_size);
+    int ret = vn->running ? -ETXTBSY : truncate_file(vn, new_size);
     if (ret == 0) {
         touch(vn, true);
     }
@@ -908,8 +1132,11 @@ static int open_locked(struct vnode *at, const char *path, int flags, uint32_t m
         return -ENXIO;
     }
     err = check_access(vn, open_mask(flags));
+    if (err == 0 && vn->running && (open_mask(flags) & W_OK)) {
+        err = -ETXTBSY;
+    }
     if (err == 0 && (flags & O_TRUNC) && vn->type == VNODE_FILE && vn->size > 0) {
-        err = vn->ops->truncate(vn, 0);
+        err = truncate_file(vn, 0);
         if (err == 0) {
             touch(vn, true);
         }
@@ -980,6 +1207,9 @@ ssize_t vfs_pread(struct file *f, void *buf, size_t len, size_t offset)
     }
     mutex_lock(&fs_mutex);
     ssize_t n = vn->ops->read(vn, offset, buf, len, f->flags);
+    if (n > 0) {
+        cache_overlay(vn, offset, (uint8_t *)buf, (size_t)n, false);
+    }
     // Like Linux's relatime: record only the first access after a modification.
     if (n > 0 && vn->atime <= vn->mtime) {
         vn->atime = realtime_ns();
@@ -1010,6 +1240,7 @@ static ssize_t write_at(struct file *f, const void *buf, size_t len, size_t *off
     }
     ssize_t n = vn->ops->write(vn, *offset, buf, len, f->flags);
     if (n > 0) {
+        cache_overlay(vn, *offset, (uint8_t *)(uintptr_t)buf, (size_t)n, true);
         *offset += (size_t)n;
         if (proc_current()->group->euid != 0) {
             vn->mode &= ~(S_ISUID | S_ISGID);
@@ -1122,8 +1353,8 @@ short vfs_poll_events(struct file *f, short events)
 
 // ===== Loading executables =====
 
-int vfs_read_exec(const char *path, void **out_buf, size_t *out_size, struct vnode **out_vn,
-                  char **out_path)
+int vfs_open_program(const char *path, uint8_t *header, size_t *header_len, struct vnode **out_vn,
+                     char **out_path)
 {
     struct walk w;
     mutex_lock(&fs_mutex);
@@ -1149,38 +1380,19 @@ int vfs_read_exec(const char *path, void **out_buf, size_t *out_size, struct vno
     }
     mutex_unlock(&fs_mutex);
     err = vn->type != VNODE_FILE ? -EACCES : check_access(vn, X_OK);
-    size_t size = vn->size;
-    size_t pages = align_up(size, PAGE_SIZE) / PAGE_SIZE;
-    if (err == 0 && size == 0) {
-        err = -ENOEXEC;
-    }
-    // The image is buffered in one piece and then copied into the new address space.
-    if (err == 0 && pages * 2 + 1024 > pmm_free_pages()) {
-        err = -ENOMEM;
-    }
     if (err == 0) {
-        void *buf = (void *)(uintptr_t)alloc_pages(pages);
         mutex_lock(&fs_mutex);
-        ssize_t n = vn->ops->read(vn, 0, buf, size, 0);
+        ssize_t n = vn->ops->read(vn, 0, header, PAGE_SIZE, 0);
         mutex_unlock(&fs_mutex);
-        if (n == (ssize_t)size) {
-            *out_buf = buf;
-            *out_size = size;
-            *out_vn = vn;
-            *out_path = full;
-            return 0;
-        }
-        free_pages((paddr_t)(uintptr_t)buf, pages);
-        err = -EIO;
+        *header_len = n > 0 ? (size_t)n : 0;
+        err = n < 0 ? (int)n : n == 0 ? -ENOEXEC : 0;
     }
-    kfree(full);
-    vnode_put(vn);
-    return err;
-}
-
-void vfs_free_file_buf(void *buf, size_t size)
-{
-    if (buf && size > 0) {
-        free_pages((paddr_t)(uintptr_t)buf, align_up(size, PAGE_SIZE) / PAGE_SIZE);
+    if (err != 0) {
+        kfree(full);
+        vnode_put(vn);
+        return err;
     }
+    *out_vn = vn;
+    *out_path = full;
+    return 0;
 }

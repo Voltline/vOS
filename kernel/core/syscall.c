@@ -851,12 +851,49 @@ static long sys_readv(int fd, vaddr_t iov_va, int iovcnt)
     return total;
 }
 
+// Write a short vector with a single operation, so that it is as atomic as write().
+static long write_gathered(int fd, const struct iovec *iov, int iovcnt, size_t bytes)
+{
+    struct process *p = proc_current();
+    struct file *f = proc_fd_get(p, fd);
+    if (!f) {
+        return -EBADF;
+    }
+    uint8_t *kbuf = (uint8_t *)kmalloc(bytes);
+    size_t used = 0;
+    long ret = 0;
+    for (int i = 0; i < iovcnt && ret == 0; i++) {
+        if (iov[i].iov_len && !copy_from_user(p->root_pt, kbuf + used, iov[i].iov_base, iov[i].iov_len)) {
+            ret = -EFAULT;
+        }
+        used += iov[i].iov_len;
+    }
+    if (ret == 0) {
+        ret = vfs_write(f, kbuf, bytes);
+    }
+    kfree(kbuf);
+    if (ret == -EPIPE) {
+        proc_send_thread_signal(p->tgid, p->pid, SIGPIPE);
+    }
+    return ret;
+}
+
 static long sys_writev(int fd, vaddr_t iov_va, int iovcnt)
 {
     if (iovcnt < 0 || iovcnt > 128) {
         return -EINVAL;
     }
     struct process *p = proc_current();
+    struct iovec small[8];
+    size_t bytes = 0;
+    if (iovcnt <= 8 && copy_from_user(p->root_pt, small, iov_va, (size_t)iovcnt * sizeof(*small))) {
+        for (int i = 0; i < iovcnt && bytes <= SYS_IO_BUF_MAX; i++) {
+            bytes += small[i].iov_len <= SYS_IO_BUF_MAX ? small[i].iov_len : SYS_IO_BUF_MAX + 1;
+        }
+        if (bytes > 0 && bytes <= SYS_IO_BUF_MAX) {
+            return write_gathered(fd, small, iovcnt, bytes);
+        }
+    }
     long total = 0;
     for (int i = 0; i < iovcnt; i++) {
         struct iovec iov;
@@ -1156,7 +1193,11 @@ static int get_exec_args(struct exec_args *a, vaddr_t path_va, vaddr_t argv_va, 
     if (err != 0) {
         return err;
     }
-    a->argv = (const char **)(uintptr_t)alloc_pages(EXEC_PTR_PAGES + EXEC_STR_PAGES);
+    a->argv = (const char **)(uintptr_t)alloc_pages_try(EXEC_PTR_PAGES + EXEC_STR_PAGES);
+    if (!a->argv) {
+        kfree(a->path);
+        return -ENOMEM;
+    }
     a->envp = a->argv + PROC_MAX_ARGS;
     a->strings = (char *)a->argv + EXEC_PTR_PAGES * PAGE_SIZE;
     err = copy_strings(a, argv_va, a->argv, &a->argc);
@@ -1180,133 +1221,14 @@ static long sys_execve(struct trap_frame *tf, vaddr_t path_va, vaddr_t argv_va, 
     return ret;
 }
 
-static long sys_brk(vaddr_t new_brk)
-{
-    struct process *p = proc_current();
-    struct proc_group *g = p->group;
-    spin_lock(&g->lock);
-    if (new_brk == 0 || new_brk < g->brk_base || new_brk >= USER_MMAP_BASE) {
-        long cur = (long)g->brk_cur;
-        spin_unlock(&g->lock);
-        return cur;
-    }
-
-    vaddr_t old_end = align_up(g->brk_cur, PAGE_SIZE);
-    vaddr_t new_end = align_up(new_brk, PAGE_SIZE);
-
-    if (new_end > old_end) {
-        for (vaddr_t va = old_end; va < new_end; va += PAGE_SIZE) {
-            paddr_t pa = alloc_page();
-            vmm_map_page(p->root_pt, va, pa, PTE_R | PTE_W | PTE_U);
-            g->rss_pages++;
-        }
-    } else if (new_end < old_end) {
-        g->rss_pages -= vmm_unmap_user_range(p->root_pt, new_end, old_end - new_end, g->live > 1);
-    }
-
-    g->brk_cur = new_brk;
-    long cur = (long)g->brk_cur;
-    spin_unlock(&g->lock);
-    return cur;
-}
-
 static long sys_mmap(vaddr_t addr, size_t len, int prot, int flags, int fd, int64_t offset)
 {
-    if (len == 0 || offset < 0 || !is_aligned((uint64_t)offset, PAGE_SIZE)) {
-        return -EINVAL;
-    }
-
     struct process *p = proc_current();
-    struct proc_group *g = p->group;
-    struct file *backed = NULL;
-    if (!(flags & MAP_ANONYMOUS)) {
-        if (flags & MAP_SHARED) {
-            return -EINVAL;
-        }
-        backed = proc_fd_get(p, fd);
-        if (!backed || !backed->vnode || !backed->vnode->ops || !backed->vnode->ops->read) {
-            return -EBADF;
-        }
+    struct file *f = NULL;
+    if (!(flags & MAP_ANONYMOUS) && !(f = proc_fd_get(p, fd))) {
+        return -EBADF;
     }
-
-    size_t aligned_len = align_up(len, PAGE_SIZE);
-
-    uint64_t pte_flags = PTE_U;
-    if (prot & PROT_READ)  pte_flags |= PTE_R;
-    if (prot & PROT_WRITE) pte_flags |= PTE_W;
-    if (prot & PROT_EXEC)  pte_flags |= PTE_X;
-    if ((pte_flags & (PTE_R | PTE_W | PTE_X)) == 0) {
-        pte_flags |= PTE_R | PTE_W;
-    }
-
-    spin_lock(&g->lock);
-    vaddr_t base;
-    if ((flags & MAP_FIXED) && addr != 0) {
-        if (!is_aligned(addr, PAGE_SIZE) || addr >= USER_STACK_TOP ||
-            aligned_len > USER_STACK_TOP - addr) {
-            spin_unlock(&g->lock);
-            return -EINVAL;
-        }
-        // Replace any existing mapping; the pages must not keep their old contents.
-        g->rss_pages -= vmm_unmap_user_range(p->root_pt, addr, aligned_len, g->live > 1);
-        base = addr;
-    } else {
-        if (aligned_len >= USER_STACK_TOP || g->mmap_next + aligned_len >= USER_STACK_TOP - USER_STACK_SIZE) {
-            spin_unlock(&g->lock);
-            return -ENOMEM;
-        }
-        base = g->mmap_next;
-        g->mmap_next += aligned_len;
-    }
-
-    for (size_t off = 0; off < aligned_len; off += PAGE_SIZE) {
-        vmm_map_page(p->root_pt, base + off, alloc_page(), pte_flags);
-    }
-    g->rss_pages += aligned_len / PAGE_SIZE;
-    spin_unlock(&g->lock);
-
-    // Fill file mappings without holding the spinlock: file reads may sleep.
-    for (size_t off = 0; backed && off < len; off += PAGE_SIZE) {
-        paddr_t pa = 0;
-        size_t chunk = (len - off < PAGE_SIZE) ? len - off : PAGE_SIZE;
-        if (!vmm_translate(p->root_pt, base + off, &pa, NULL) ||
-            vfs_pread(backed, (void *)(uintptr_t)pa, chunk, (size_t)offset + off) <= 0) {
-            break;
-        }
-    }
-    return (long)base;
-}
-
-static long sys_mprotect(vaddr_t addr, size_t len, int prot)
-{
-    if (!is_aligned(addr, PAGE_SIZE)) {
-        return -EINVAL;
-    }
-    struct process *p = proc_current();
-    struct proc_group *g = p->group;
-    size_t aligned_len = align_up(len, PAGE_SIZE);
-
-    uint64_t pte_flags = PTE_U;
-    if (prot & PROT_READ)  pte_flags |= PTE_R;
-    if (prot & PROT_WRITE) pte_flags |= PTE_W;
-    if (prot & PROT_EXEC)  pte_flags |= PTE_X;
-    if ((pte_flags & (PTE_R | PTE_W | PTE_X)) == 0) {
-        pte_flags |= PTE_R;
-    }
-
-    spin_lock(&g->lock);
-    for (size_t off = 0; off < aligned_len; off += PAGE_SIZE) {
-        paddr_t pa = 0;
-        uint64_t old_flags = 0;
-        if (vmm_translate(p->root_pt, addr + off, &pa, &old_flags) && (old_flags & PTE_U)) {
-            vmm_map_page(p->root_pt, addr + off, pa, pte_flags);
-        }
-    }
-    if (g->live > 1) {
-        smp_tlb_shootdown();
-    }
-    spin_unlock(&g->lock);
-    return 0;
+    return mm_mmap(p->group->mm, addr, len, prot, flags, f, offset);
 }
 
 static char hostname[65] = "vos-rv64";
@@ -1347,22 +1269,6 @@ static long sys_uname(vaddr_t buf_va)
     if (!copy_to_user(proc_current()->root_pt, buf_va, &uts, sizeof(uts))) {
         return -EFAULT;
     }
-    return 0;
-}
-
-static long sys_munmap(vaddr_t addr, size_t len)
-{
-    if (!is_aligned(addr, PAGE_SIZE) || len == 0 || addr >= USER_STACK_TOP ||
-        len > USER_STACK_TOP - addr) {
-        return -EINVAL;
-    }
-
-    struct process *p = proc_current();
-    struct proc_group *g = p->group;
-    size_t aligned_len = align_up(len, PAGE_SIZE);
-    spin_lock(&g->lock);
-    g->rss_pages -= vmm_unmap_user_range(p->root_pt, addr, aligned_len, g->live > 1);
-    spin_unlock(&g->lock);
     return 0;
 }
 
@@ -1458,34 +1364,25 @@ struct linux_rt_sigaction {
 
 static long sys_rt_sigaction(int sig, vaddr_t act_va, vaddr_t oldact_va)
 {
-    if (sig <= 0 || sig >= NSIG || sig == SIGKILL || sig == SIGSTOP) {
+    if (sig <= 0 || sig >= NSIG || ((sig == SIGKILL || sig == SIGSTOP) && act_va != 0)) {
         return -EINVAL;
     }
     struct process *p = proc_current();
     struct proc_group *g = p->group;
-    spin_lock(&g->lock);
-    if (oldact_va != 0) {
-        struct linux_rt_sigaction old;
-        old.handler = g->sigactions[sig].handler;
-        old.flags = g->sigactions[sig].flags;
-        old.mask = g->sigactions[sig].mask;
-        old.unused = 0;
-        if (!copy_to_user(p->root_pt, oldact_va, &old, sizeof(old))) {
-            spin_unlock(&g->lock);
-            return -EFAULT;
-        }
+    struct linux_rt_sigaction act;
+    if (act_va != 0 && !copy_from_user(p->root_pt, &act, act_va, sizeof(act))) {
+        return -EFAULT;
     }
+    spin_lock(&g->lock);
+    struct proc_sigaction prev = g->sigactions[sig];
     if (act_va != 0) {
-        struct linux_rt_sigaction act;
-        if (!copy_from_user(p->root_pt, &act, act_va, sizeof(act))) {
-            spin_unlock(&g->lock);
-            return -EFAULT;
-        }
-        g->sigactions[sig].handler = act.handler;
-        g->sigactions[sig].flags = act.flags;
-        g->sigactions[sig].mask = act.mask;
+        g->sigactions[sig] = (struct proc_sigaction){.handler = act.handler, .flags = act.flags, .mask = act.mask};
     }
     spin_unlock(&g->lock);
+    struct linux_rt_sigaction old = {.handler = prev.handler, .flags = prev.flags, .mask = prev.mask};
+    if (oldact_va != 0 && !copy_to_user(p->root_pt, oldact_va, &old, sizeof(old))) {
+        return -EFAULT;
+    }
     return 0;
 }
 
@@ -1652,7 +1549,10 @@ static long sys_getrusage(int who, vaddr_t ru_va)
         (int64_t)(ut / 1000000UL), (int64_t)(ut % 1000000UL),
         (int64_t)(st / 1000000UL), (int64_t)(st % 1000000UL),
     };
-    ru[4] = (int64_t)(g->rss_pages * (PAGE_SIZE / 1024)); // ru_maxrss
+    size_t mapped;
+    size_t resident;
+    mm_usage(g->mm, &mapped, &resident);
+    ru[4] = (int64_t)(resident * (PAGE_SIZE / 1024)); // ru_maxrss (current, not peak)
     return copy_to_user(proc_current()->root_pt, ru_va, ru, sizeof(ru)) ? 0 : -EFAULT;
 }
 
@@ -2099,8 +1999,14 @@ void syscall_dispatch(struct trap_frame *f)
         break;
     case SYS_fsync:
     case SYS_fdatasync:
-        // The file system is write-through, so there is never anything left to flush.
-        ret = proc_fd_is_open((int)f->a0) ? 0 : -EBADF;
+        // write() goes straight to disk; only changes made through mappings are pending.
+    {
+        struct file *file = proc_fd_get(proc_current(), (int)f->a0);
+        ret = file ? 0 : -EBADF;
+        if (file) {
+            vfs_sync_pages(file->vnode);
+        }
+    }
         break;
     case SYS_sync:
         ret = 0;
@@ -2356,10 +2262,22 @@ void syscall_dispatch(struct trap_frame *f)
         ret = (long)proc_current()->group->egid;
         break;
     case SYS_brk:
-        ret = sys_brk((vaddr_t)f->a0);
+        ret = (long)mm_brk(proc_current()->group->mm, (vaddr_t)f->a0);
         break;
     case SYS_munmap:
-        ret = sys_munmap((vaddr_t)f->a0, (size_t)f->a1);
+        ret = mm_munmap(proc_current()->group->mm, (vaddr_t)f->a0, (size_t)f->a1);
+        break;
+    case SYS_mremap:
+        ret = mm_mremap(proc_current()->group->mm, (vaddr_t)f->a0, (size_t)f->a1, (size_t)f->a2, (int)f->a3);
+        break;
+    case SYS_msync:
+        ret = mm_msync(proc_current()->group->mm, (vaddr_t)f->a0, (size_t)f->a1);
+        break;
+    case SYS_mlock:
+    case SYS_munlock:
+    case SYS_mlockall:
+    case SYS_munlockall:
+        ret = 0; // Pages are never swapped out
         break;
     case SYS_clone:
         ret = proc_clone(f, f->a0, (vaddr_t)f->a1, (vaddr_t)f->a2, f->a3, (vaddr_t)f->a4);
@@ -2374,9 +2292,11 @@ void syscall_dispatch(struct trap_frame *f)
         ret = sys_mmap((vaddr_t)f->a0, (size_t)f->a1, (int)f->a2, (int)f->a3, (int)f->a4, (int64_t)f->a5);
         break;
     case SYS_mprotect:
-        ret = sys_mprotect((vaddr_t)f->a0, (size_t)f->a1, (int)f->a2);
+        ret = mm_mprotect(proc_current()->group->mm, (vaddr_t)f->a0, (size_t)f->a1, (int)f->a2);
         break;
     case SYS_madvise:
+        ret = mm_madvise(proc_current()->group->mm, (vaddr_t)f->a0, (size_t)f->a1, (int)f->a2);
+        break;
     case SYS_membarrier:
         ret = 0;
         break;

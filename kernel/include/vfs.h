@@ -200,11 +200,15 @@ struct vnode_ops {
     bool (*name_of)(struct vnode *dir, const struct vnode *child, char name[VFS_NAME_MAX + 1]);
     ssize_t (*getdents64)(struct vnode *dir, size_t *offset, void *buf, size_t len);
     void (*sync)(struct vnode *vn); // Persist metadata
+    // Page of file data that mappings share with the file system itself, with a new reference.
+    // File systems without this operation get a page cache.
+    int (*get_page)(struct vnode *vn, size_t index, paddr_t *out);
     void (*statfs)(struct vnode *vn, struct linux_statfs *st);
     void (*release)(struct vnode *vn); // Last reference dropped
 };
 
 struct pipe_buf;
+struct page_cache;
 struct file_lock;
 
 struct vnode {
@@ -229,6 +233,8 @@ struct vnode {
     struct vnode *covers;  // For such a root: the directory it is mounted on
     struct pipe_buf *pipe; // Pipes and FIFOs that are open
     struct file_lock *locks;
+    struct page_cache *cache; // Pages of mapped files
+    int running;              // Program mappings; the file may not be modified meanwhile
 };
 
 struct file {
@@ -266,11 +272,10 @@ int vfs_renameat(struct vnode *old_at, const char *old_path, struct vnode *new_a
 int vfs_getcwd(char *buf, size_t size);
 // Absolute path of a directory, for file system operations. Returns its size or an error.
 int vfs_dir_path_locked(struct vnode *dir, char *buf, size_t size);
-// Read a whole executable, checking permission. The caller drops the vnode reference.
-// `*out_path` receives its absolute path, to be freed with kfree().
-int vfs_read_exec(const char *path, void **out_buf, size_t *out_size, struct vnode **out_vn,
-                  char **out_path);
-void vfs_free_file_buf(void *buf, size_t size);
+// Open a program for execution, checking permission, and read its first `*header_len` bytes (up
+// to a page). The caller drops the vnode and frees `*out_path`, its absolute path.
+int vfs_open_program(const char *path, uint8_t *header, size_t *header_len, struct vnode **out_vn,
+                     char **out_path);
 
 // Vnode operations
 ssize_t vfs_readlink(struct vnode *vn, char *buf, size_t len);
@@ -279,6 +284,14 @@ void vfs_statfs(struct vnode *vn, struct linux_statfs *st);
 int vfs_setattr(struct vnode *vn, const struct vattr *attr, bool times_now);
 int vfs_access(struct vnode *vn, int mode, bool effective_ids);
 int vfs_truncate(struct vnode *vn, size_t new_size);
+
+// Pages of mapped files. vfs_get_pages() returns referenced pages, or 0 for those beyond the end
+// of the file, and fails only if not even the first could be read.
+int vfs_get_pages(struct vnode *vn, size_t index, size_t count, paddr_t *out);
+void vfs_mark_page_dirty(struct vnode *vn, size_t index);
+void vfs_sync_pages(struct vnode *vn);
+void vfs_shrink_page_cache(size_t target); // Free up to `target` unused pages
+size_t vfs_page_cache_size(void);
 
 // Open files
 struct file *vfs_file_from_vnode(struct vnode *vn, int flags); // Consumes the vnode reference
@@ -297,6 +310,8 @@ bool vfs_emit_dirent(void *buf, size_t len, size_t *used, uint64_t ino, int64_t 
 
 // kernel/fs/tmpfs.c, devfs.c, procfs.c
 struct vnode *tmpfs_create_root(uint32_t mode);
+struct vnode *tmpfs_create_anonymous(size_t size); // Unnamed file behind shared memory
+#define DEV_ZERO_RDEV (1UL << 8 | 5UL)
 struct vnode *devfs_create_root(void);
 struct vnode *procfs_create_root(void);
 

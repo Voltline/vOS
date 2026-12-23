@@ -491,8 +491,8 @@ void signal_deliver(struct trap_frame *f)
         }
         uint64_t mask = p->restore_mask ? p->saved_mask : p->sig_mask;
         p->restore_mask = false;
+        spin_unlock(&proc_lock); // Writing to the user stack may fault pages in
         if (!push_frame(f, p, sig, &sa, &info, mask)) {
-            spin_unlock(&proc_lock);
             proc_exit_group(SIGSEGV);
         }
         p->sig_mask |= sa.mask;
@@ -501,7 +501,6 @@ void signal_deliver(struct trap_frame *f)
         }
         p->sig_mask &= ~SIG_UNMASKABLE;
         p->in_syscall = false;
-        spin_unlock(&proc_lock);
         return;
     }
     if (interrupted) {

@@ -361,39 +361,34 @@ void mutex_unlock(struct mutex *m)
     spin_unlock(&m->lk);
 }
 
-// ===== Futexes (keyed by physical address) =====
-
-static bool futex_key(vaddr_t uaddr, uint64_t *out)
-{
-    paddr_t pa = 0;
-    if ((uaddr & 3) || !vmm_translate(proc_current()->root_pt, uaddr, &pa, NULL)) {
-        return false;
-    }
-    *out = pa;
-    return true;
-}
+// ===== Futexes =====
 
 long proc_futex_wait(vaddr_t uaddr, uint32_t expected, uint64_t deadline)
 {
-    uint64_t key = 0;
-    if (!futex_key(uaddr, &key)) {
-        return -EFAULT;
+    struct process *p = proc_current();
+    for (;;) {
+        // This also makes the page resident, which copy_from_user() needs under the lock.
+        uint64_t key = 0;
+        if (!mm_futex_key(p->group->mm, uaddr, &key)) {
+            return -EFAULT;
+        }
+        spin_lock(&proc_lock);
+        uint32_t actual = 0;
+        bool resident = copy_from_user(p->root_pt, &actual, uaddr, sizeof(actual));
+        long ret = !resident || actual != expected ? -EAGAIN : sched_sleep_locked(key, deadline, true);
+        spin_unlock(&proc_lock);
+        if (resident) {
+            return ret;
+        }
     }
-    spin_lock(&proc_lock);
-    long ret = -EFAULT;
-    uint32_t actual = 0;
-    if (copy_from_user(proc_current()->root_pt, &actual, uaddr, sizeof(actual))) {
-        ret = (actual != expected) ? -EAGAIN : sched_sleep_locked(key, deadline, true);
-    }
-    spin_unlock(&proc_lock);
-    return ret;
 }
 
 long proc_futex_requeue(vaddr_t uaddr, vaddr_t uaddr2, int max_wake, int max_requeue)
 {
+    struct mm *mm = proc_current()->group->mm;
     uint64_t key = 0;
     uint64_t key2 = 0;
-    if (!futex_key(uaddr, &key) || (max_requeue > 0 && !futex_key(uaddr2, &key2))) {
+    if (!mm_futex_key(mm, uaddr, &key) || (max_requeue > 0 && !mm_futex_key(mm, uaddr2, &key2))) {
         return -EFAULT;
     }
     long woken = 0;

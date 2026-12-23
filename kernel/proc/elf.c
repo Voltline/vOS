@@ -1,135 +1,62 @@
-// FILE: kernel/elf.c
-// ELF64 RISC-V static executable loader
+// FILE: kernel/proc/elf.c
+// Maps static ELF64 RISC-V executables; their pages are loaded on demand
 
 #include "elf.h"
 #include "kernel.h"
 #include "mm.h"
+#include "proc.h"
+#include "syscall.h"
+#include "vfs.h"
 
-bool elf64_validate(const void *elf_data, size_t elf_size)
+int elf64_map(struct mm *mm, struct vnode *vn, const uint8_t *header, size_t header_len,
+              struct elf64_load_info *out)
 {
-    if (!elf_data || elf_size < sizeof(struct elf64_ehdr)) {
-        return false;
+    const struct elf64_ehdr *eh = (const struct elf64_ehdr *)(const void *)header;
+    if (header_len < sizeof(*eh) || eh->e_ident[0] != ELF_MAGIC0 || eh->e_ident[1] != ELF_MAGIC1 ||
+        eh->e_ident[2] != ELF_MAGIC2 || eh->e_ident[3] != ELF_MAGIC3 ||
+        eh->e_ident[4] != ELFCLASS64 || eh->e_ident[5] != ELFDATA2LSB ||
+        eh->e_machine != EM_RISCV || eh->e_type != ET_EXEC ||
+        eh->e_phentsize != sizeof(struct elf64_phdr) || eh->e_phoff % 8 != 0 ||
+        eh->e_phoff > header_len || (header_len - eh->e_phoff) / sizeof(struct elf64_phdr) < eh->e_phnum) {
+        return -ENOEXEC;
     }
-    const uint8_t *bytes = (const uint8_t *)elf_data;
-    const struct elf64_ehdr *ehdr = (const struct elf64_ehdr *)bytes;
-    if (ehdr->e_ident[0] != ELF_MAGIC0 || ehdr->e_ident[1] != ELF_MAGIC1 ||
-        ehdr->e_ident[2] != ELF_MAGIC2 || ehdr->e_ident[3] != ELF_MAGIC3) {
-        return false;
-    }
-    if (ehdr->e_ident[4] != ELFCLASS64 || ehdr->e_ident[5] != ELFDATA2LSB) {
-        return false;
-    }
-    if (ehdr->e_machine != EM_RISCV || ehdr->e_type != ET_EXEC) {
-        return false;
-    }
-    if (ehdr->e_phoff + (uint64_t)ehdr->e_phnum * ehdr->e_phentsize > elf_size) {
-        return false;
-    }
-    for (uint16_t i = 0; i < ehdr->e_phnum; i++) {
-        const struct elf64_phdr *phdr =
-            (const struct elf64_phdr *)(bytes + ehdr->e_phoff + (uint64_t)i * ehdr->e_phentsize);
-        if (phdr->p_type != PT_LOAD || phdr->p_memsz == 0) {
+
+    memset(out, 0, sizeof(*out));
+    out->entry = eh->e_entry;
+    out->phent = eh->e_phentsize;
+    out->phnum = eh->e_phnum;
+    const struct elf64_phdr *ph = (const struct elf64_phdr *)(const void *)(header + eh->e_phoff);
+    for (uint16_t i = 0; i < eh->e_phnum; i++, ph++) {
+        if (ph->p_type != PT_LOAD || ph->p_memsz == 0) {
             continue;
         }
-        if (phdr->p_filesz > phdr->p_memsz || phdr->p_offset + phdr->p_filesz > elf_size) {
-            return false;
+        if (ph->p_filesz > ph->p_memsz || ph->p_offset + ph->p_filesz < ph->p_offset ||
+            ph->p_offset + ph->p_filesz > vn->size || ph->p_vaddr >= USER_BRK_LIMIT ||
+            ph->p_memsz > USER_BRK_LIMIT || (ph->p_vaddr - ph->p_offset) % PAGE_SIZE != 0) {
+            return -ENOEXEC;
         }
-    }
-    return true;
-}
-
-void elf64_load(paddr_t root_pt, const void *elf_data, size_t elf_size,
-                struct elf64_load_info *out_info)
-{
-    if (!elf_data || elf_size < sizeof(struct elf64_ehdr)) {
-        PANIC("elf64_load: image too small (%lu bytes)", elf_size);
-    }
-
-    vaddr_t max_end = 0;
-    vaddr_t phdr_va = 0;
-
-    const uint8_t *bytes = (const uint8_t *)elf_data;
-    const struct elf64_ehdr *ehdr = (const struct elf64_ehdr *)bytes;
-
-    if (ehdr->e_ident[0] != ELF_MAGIC0 || ehdr->e_ident[1] != ELF_MAGIC1 ||
-        ehdr->e_ident[2] != ELF_MAGIC2 || ehdr->e_ident[3] != ELF_MAGIC3) {
-        PANIC("elf64_load: invalid ELF magic");
-    }
-    if (ehdr->e_ident[4] != ELFCLASS64 || ehdr->e_ident[5] != ELFDATA2LSB) {
-        PANIC("elf64_load: expected 64-bit little-endian ELF");
-    }
-    if (ehdr->e_machine != EM_RISCV || ehdr->e_type != ET_EXEC) {
-        PANIC("elf64_load: unsupported machine=%u type=%u", ehdr->e_machine, ehdr->e_type);
-    }
-    if (ehdr->e_phoff + (uint64_t)ehdr->e_phnum * ehdr->e_phentsize > elf_size) {
-        PANIC("elf64_load: program header table out of bounds");
-    }
-
-    size_t pages = 0;
-    for (uint16_t i = 0; i < ehdr->e_phnum; i++) {
-        const struct elf64_phdr *phdr =
-            (const struct elf64_phdr *)(bytes + ehdr->e_phoff + (uint64_t)i * ehdr->e_phentsize);
-
-        if (phdr->p_type != PT_LOAD || phdr->p_memsz == 0) {
-            continue;
+        if (eh->e_phoff >= ph->p_offset && eh->e_phoff < ph->p_offset + ph->p_filesz) {
+            out->phdr_va = ph->p_vaddr + (eh->e_phoff - ph->p_offset);
         }
-        if (phdr_va == 0 && ehdr->e_phoff >= phdr->p_offset &&
-            ehdr->e_phoff < phdr->p_offset + phdr->p_filesz) {
-            phdr_va = phdr->p_vaddr + (ehdr->e_phoff - phdr->p_offset);
+        int prot = ((ph->p_flags & PF_R) ? PROT_READ : 0) | ((ph->p_flags & PF_W) ? PROT_WRITE : 0) |
+                   ((ph->p_flags & PF_X) ? PROT_EXEC : 0);
+        vaddr_t start = ph->p_vaddr & ~(PAGE_SIZE - 1);
+        vaddr_t file_end = ph->p_vaddr + ph->p_filesz;
+        vaddr_t mid = ph->p_filesz ? align_up(file_end, PAGE_SIZE) : start;
+        vaddr_t end = align_up(ph->p_vaddr + ph->p_memsz, PAGE_SIZE);
+        int err = 0;
+        if (mid > start) {
+            // Bytes behind the file contents only matter if they belong to the segment.
+            err = mm_map_program(mm, start, mid, prot, vn, ph->p_offset - (ph->p_vaddr - start),
+                                 ph->p_memsz > ph->p_filesz ? file_end : mid);
         }
-        if (phdr->p_filesz > phdr->p_memsz || phdr->p_offset + phdr->p_filesz > elf_size) {
-            PANIC("elf64_load: invalid PT_LOAD segment %u", i);
+        if (err == 0 && end > mid) {
+            err = mm_map_program(mm, mid, end, prot, NULL, 0, end);
         }
-
-        uint64_t seg_flags = PTE_U;
-        if (phdr->p_flags & PF_R) seg_flags |= PTE_R;
-        if (phdr->p_flags & PF_W) seg_flags |= PTE_W;
-        if (phdr->p_flags & PF_X) seg_flags |= PTE_X;
-        if ((seg_flags & (PTE_R | PTE_W | PTE_X)) == 0) {
-            seg_flags |= PTE_R;
+        if (err != 0) {
+            return err;
         }
-
-        vaddr_t seg_start = phdr->p_vaddr;
-        vaddr_t seg_end = phdr->p_vaddr + phdr->p_memsz;
-        vaddr_t page_start = seg_start & ~(PAGE_SIZE - 1);
-        vaddr_t page_end = align_up(seg_end, PAGE_SIZE);
-        if (page_end > max_end) {
-            max_end = page_end;
-        }
-
-        for (vaddr_t va = page_start; va < page_end; va += PAGE_SIZE) {
-            paddr_t pa = 0;
-            uint64_t existing_flags = 0;
-            if (vmm_translate(root_pt, va, &pa, &existing_flags)) {
-                // Reuse already-mapped boundary page and merge permissions.
-                vmm_map_page(root_pt, va, pa, existing_flags | seg_flags);
-            } else {
-                pa = alloc_page();
-                pages++;
-                vmm_map_page(root_pt, va, pa, seg_flags);
-            }
-
-            // Copy overlapping file bytes into this page; trailing BSS remains zeroed.
-            vaddr_t file_start = seg_start;
-            vaddr_t file_end = seg_start + phdr->p_filesz;
-            vaddr_t copy_start = (va > file_start) ? va : file_start;
-            vaddr_t copy_end = ((va + PAGE_SIZE) < file_end) ? (va + PAGE_SIZE) : file_end;
-
-            if (copy_start < copy_end) {
-                size_t page_off = (size_t)(copy_start - va);
-                size_t file_off = (size_t)(phdr->p_offset + (copy_start - seg_start));
-                size_t copy_len = (size_t)(copy_end - copy_start);
-                memcpy((uint8_t *)(uintptr_t)pa + page_off, bytes + file_off, copy_len);
-            }
-        }
+        out->brk_base = end > out->brk_base ? end : out->brk_base;
     }
-
-    if (out_info) {
-        out_info->entry = ehdr->e_entry;
-        out_info->brk_base = max_end;
-        out_info->phdr_va = phdr_va;
-        out_info->phent = ehdr->e_phentsize;
-        out_info->phnum = ehdr->e_phnum;
-        out_info->pages = pages;
-    }
+    return out->brk_base ? 0 : -ENOEXEC;
 }

@@ -14,6 +14,7 @@ struct trap_frame;
 #define SBI_FID_HSM_HART_START 0L
 #define SBI_EID_IPI            0x735049L   // "sPI"
 #define SBI_EID_RFENCE         0x52464E43L // "RFNC"
+#define SBI_FID_REMOTE_FENCE_I    0L
 #define SBI_FID_REMOTE_SFENCE_VMA 1L
 
 struct sbiret {
@@ -100,6 +101,12 @@ void system_reset(long type) __attribute__((noreturn));
 #define SYS_reboot          142
 #define SYS_sethostname     161
 #define SYS_sysinfo         179
+#define SYS_mremap          216
+#define SYS_msync           227
+#define SYS_mlock           228
+#define SYS_munlock         229
+#define SYS_mlockall        230
+#define SYS_munlockall      231
 #define SYS_exit_group      94
 #define SYS_set_tid_address 96
 #define SYS_futex           98
@@ -168,16 +175,6 @@ void system_reset(long type) __attribute__((noreturn));
 #define SYS_vos_spawn       400
 #define SYS_vos_spawn_ex    401
 
-// mmap flags & protection bits (Linux asm-generic/mman-common.h)
-#define PROT_NONE     0x0
-#define PROT_READ     0x1
-#define PROT_WRITE    0x2
-#define PROT_EXEC     0x4
-#define MAP_SHARED    0x01
-#define MAP_PRIVATE   0x02
-#define MAP_FIXED     0x10
-#define MAP_ANONYMOUS 0x20
-
 // POSIX errno values
 #define EPERM     1
 #define ENOENT    2
@@ -212,6 +209,8 @@ void system_reset(long type) __attribute__((noreturn));
 #define ENAMETOOLONG 36
 #define ELOOP     40
 #define EOVERFLOW 75
+#define ENODEV    19
+#define ETXTBSY   26
 #define ENFILE    23
 #define ENOTSOCK     88
 #define EDESTADDRREQ 89
