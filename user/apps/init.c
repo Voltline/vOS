@@ -108,7 +108,10 @@ static pid_t start_login_shell(void)
     if (chdir(getenv("HOME")) != 0) {
         (void)!chdir("/");
     }
-    execl(shell, "-bash", (char *)NULL); // A leading '-' requests a login shell
+    const char *name = strrchr(shell, '/');
+    char argv0[64];
+    snprintf(argv0, sizeof(argv0), "-%s", name ? name + 1 : shell); // A leading '-' requests a login shell
+    execl(shell, argv0, (char *)NULL);
     execl("/bin/vsh", "vsh", (char *)NULL);
     perror("init: cannot start a shell");
     _exit(1);

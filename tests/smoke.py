@@ -35,6 +35,8 @@ BOOT_REQUIRED = [
 # Login shell prompt (the end of PS1 in /etc/bash.bashrc). Bash also redraws it after input, so
 # steps should wait for command output where possible.
 PROMPT = "\x1b[0m# "
+# fish is the login shell (root@vos ~# ); every boot replaces it with bash, which the steps are written for.
+FISH_LOGIN_PROMPT = "\x1b(B\x1b[m# \x1b[K"
 
 
 def in_vsh(commands: list) -> list:
@@ -231,7 +233,7 @@ JOBS_COMMANDS = [
     ("echoed\r\nechoed", "\x03"),
     (PROMPT, "echo cat=$?; su - vos\n"),
     ("cat=130", ""),
-    ("$ ", "echo me=$(id -un):$PWD; echo x > /etc/passwd; echo denied=$?\n"),
+    ("\x1b(B\x1b[m> ", "echo me=(id -un):$PWD; echo x > /etc/passwd; echo denied=$status\n"),  # vos logs in to fish
     ("me=vos:/home/vos", ""),
     ("denied=1", "exit\n"),
     (PROMPT, "poweroff\n"),
@@ -252,7 +254,7 @@ FS_REBOOT = (in_vsh(["fs_test persist-check", "exit"]), ["[TEST] fs persist-chec
 
 # The login environment: Bash with BusyBox tools. Each line prints a tag that must match.
 BASH_CHECKS = [
-    ("echo $0 $SHELL $HOME $TERM $LANG", "-bash /bin/bash /root xterm C.UTF-8"),
+    ("echo $0 $SHELL $HOME $TERM $LANG", "bash /bin/fish /root xterm C.UTF-8"),  # bash runs under the fish login
     ("sh -c 'echo $0; readlink /bin/sh'| tr '\\n' ' '", "sh bash "),
     ("cat /etc/hostname; hostname; uname -sm", "vos vos vOS riscv64"),
     ("id; su vos -c id", "uid=0(root) gid=0(root) uid=1000(vos) gid=1000(vos) groups=1000(vos),100(users)"),
@@ -395,7 +397,7 @@ EXTRAS_COMMANDS = [
              "all: $(OBJS)\\n\\t@echo X1=$(words $^)-$(CC)\\n' > Makefile && make && "
              "make -q seven.o && od -An -tx1 -N4 seven.o | grep -q '7f 45 4c 46' && echo X2=up\"\"to\"\"date; cd /\n"),
     # tmux: a detached session runs a command typed with send-keys; capture-pane shows its output.
-    (PROMPT, "tmux new-session -d -s w -x 80 -y 24 && tmux send-keys -t w 'echo pa\"\"ne-$((6*7))' Enter && "
+    (PROMPT, "tmux new-session -d -s w -x 80 -y 24 && tmux send-keys -t w 'echo pa\"\"ne-(math 6 \\* 7)' Enter && "
              "for i in 1 2 3 4 5 6 7 8 9 10; do tmux capture-pane -p -t w | grep -q pane-42 && break; sleep 1; done; "
              "tmux capture-pane -p -t w | grep -q '^pane-42$' && echo X3=tm\"\"ux\n"),
     (PROMPT, "tmux ls | grep -q '^w: 1 windows' && echo X4=li\"\"st; tmux kill-server; sleep 1; "
@@ -411,7 +413,7 @@ EXTRAS_COMMANDS = [
     # tmux attached to the console: split the window, detach, attach again, and close both panes.
     # The right pane hands the last check to the left one, since input typed while a pane closes is lost.
     (PROMPT, "tmux new-session -s a\n"),
-    ("[a] 0:", "echo X9=$((6*7))\n"),
+    ("[a] 0:", "echo X9=(math 6 \\* 7)\n"),  # Panes run fish, the login shell
     ("X9=42", "tmux split-window -h; tmux list-panes | wc -l | sed 's/^/X10=/'\n"),
     ("X10=2", "\x02d"),
     ("[detached (from session a)]", "tmux attach -t a\n"),
@@ -446,6 +448,7 @@ IDLE_TIMEOUT = 20.0  # Longest silent stretch in a healthy run is a few seconds
 
 
 def run_boot(kernel_elf: str, disk_img: str, commands: list, timeouts: tuple = (BOOT_TIMEOUT, IDLE_TIMEOUT)) -> str:
+    commands = [(FISH_LOGIN_PROMPT, "exec bash -l\n")] + list(commands)
     proc = subprocess.Popen(
         [
             "qemu-system-riscv64",
