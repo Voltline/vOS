@@ -29,6 +29,8 @@ USER_FIND_ELF       := $(BUILD_DIR)/user_find.elf
 USER_HEXDUMP_ELF    := $(BUILD_DIR)/user_hexdump.elf
 USER_CALC_ELF       := $(BUILD_DIR)/user_calc.elf
 USER_VLANGC_ELF     := $(BUILD_DIR)/user_vlangc.elf
+USER_LLC_ELF        := $(BUILD_DIR)/user_llc.elf
+USER_LLD_ELF        := $(BUILD_DIR)/user_lld.elf
 USER_SH_ELF         := $(BUILD_DIR)/user_sh.elf
 USER_WC_ELF        := $(BUILD_DIR)/user_wc.elf
 USER_GREP_ELF      := $(BUILD_DIR)/user_grep.elf
@@ -96,6 +98,8 @@ USER_ELFS := \
 	$(USER_HEXDUMP_ELF) \
 	$(USER_CALC_ELF) \
 	$(USER_VLANGC_ELF) \
+	$(USER_LLC_ELF) \
+	$(USER_LLD_ELF) \
 	$(USER_SH_ELF) \
 	$(USER_WC_ELF) \
 	$(USER_GREP_ELF)
@@ -189,8 +193,11 @@ $(BUILD_DIR)/user_%.elf: $(USER_DIR)/apps/%.vl $(L25RT_LIB)
 $(USER_VLANGC_ELF): $(LLVM_CORE_LIB)
 	./toolchain/build_vlangc_target.sh $@
 
+$(USER_LLC_ELF) $(USER_LLD_ELF): $(LLVM_CORE_LIB)
+	./toolchain/build_llc_lld_target.sh $(USER_LLC_ELF) $(USER_LLD_ELF)
+
 $(DISK_IMG): $(USER_ELFS) toolchain/mkvfs.py
-	python3 toolchain/mkvfs.py -o $@ --size-mb 16 \
+	python3 toolchain/mkvfs.py -o $@ --size-mb 112 \
 		--file /bin/init=$(USER_INIT_ELF) \
 		--file /bin/hello=$(USER_HELLO_ELF) \
 		--file /bin/musl_test=$(USER_MUSL_TEST_ELF) \
@@ -209,9 +216,17 @@ $(DISK_IMG): $(USER_ELFS) toolchain/mkvfs.py
 		--file /bin/hexdump=$(USER_HEXDUMP_ELF) \
 		--file /bin/calc=$(USER_CALC_ELF) \
 		--file /bin/vlangc=$(USER_VLANGC_ELF) \
+		--file /bin/llc=$(USER_LLC_ELF) \
+		--file /bin/ld.lld=$(USER_LLD_ELF) \
 		--file /bin/sh=$(USER_SH_ELF) \
 		--file /bin/wc=$(USER_WC_ELF) \
 		--file /bin/grep=$(USER_GREP_ELF) \
+		--file /usr/lib/crt1.o=$(SYSROOT)/usr/lib/crt1.o \
+		--file /usr/lib/crti.o=$(SYSROOT)/usr/lib/crti.o \
+		--file /usr/lib/crtn.o=$(SYSROOT)/usr/lib/crtn.o \
+		--file /usr/lib/libc.a=$(SYSROOT)/usr/lib/libc.a \
+		--file /usr/lib/libclang_rt.builtins.a=$(SYSROOT)/usr/lib/libclang_rt.builtins.a \
+		--file /usr/lib/libl25rt.a=$(SYSROOT)/usr/lib/libl25rt.a \
 		--file /home/calc.vl=$(USER_DIR)/apps/calc.vl
 
 $(BUILD_DIR)/kernel/%.o: $(KERNEL_DIR)/%.c

@@ -21,7 +21,7 @@
 
 #define MAX_ENVS   16
 #define MAX_STAGES 8
-#define MAX_ARGS   16
+#define MAX_ARGS   32
 
 static char env_store[MAX_ENVS][128];
 static int env_count = 0;
@@ -609,7 +609,7 @@ int main(void)
     printf("\n=== vOS Interactive Shell (/bin/sh) ===\n");
     printf("Type 'help' for built-in commands or 'l25_hello' to run the L25 app.\n");
 
-    char line[256];
+    char line[512];
     for (;;) {
         printf("vOS> ");
         fflush(stdout);

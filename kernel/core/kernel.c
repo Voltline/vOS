@@ -114,15 +114,19 @@ void kernel_main(void)
     }
     vfs_mount_vnode("/disk", disk_root);
 
-    // Mount /bin and /home directly from persistent vFS disk root.
+    // Mount /bin, /home, and /usr directly from persistent vFS disk root.
     struct vnode *disk_bin = disk_root->ops->lookup(disk_root, "bin");
     struct vnode *disk_home = disk_root->ops->lookup(disk_root, "home");
+    struct vnode *disk_usr = disk_root->ops->lookup(disk_root, "usr");
     if (!disk_bin) {
         PANIC("kernel_main: /bin missing from vFS disk image");
     }
     vfs_mount_vnode("/bin", disk_bin);
     if (disk_home) {
         vfs_mount_vnode("/home", disk_home);
+    }
+    if (disk_usr) {
+        vfs_mount_vnode("/usr", disk_usr);
     }
     printf("[INIT] VFS ready (/dev, /tmp, /disk, /bin, /home mounted on vFS v2)\n");
 

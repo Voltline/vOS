@@ -418,6 +418,75 @@ static long sys_writev(int fd, vaddr_t iov_va, int iovcnt)
     return total;
 }
 
+static long sys_pread64(int fd, vaddr_t buf_va, size_t count, int64_t offset)
+{
+    if (offset < 0) {
+        return -EINVAL;
+    }
+    struct process *p = proc_current();
+    struct file *f = proc_fd_get(p, fd);
+    if (!f || !f->vnode || !f->vnode->ops || !f->vnode->ops->read) {
+        return -EBADF;
+    }
+    if (count == 0) {
+        return 0;
+    }
+
+    uint8_t kbuf[SYS_IO_BUF_MAX];
+    size_t total = 0;
+    while (total < count) {
+        size_t chunk = (count - total < sizeof(kbuf)) ? (count - total) : sizeof(kbuf);
+        ssize_t n = f->vnode->ops->read(f->vnode, (size_t)offset + total, kbuf, chunk);
+        if (n < 0) {
+            return total > 0 ? (long)total : (long)n;
+        }
+        if (n == 0) {
+            break;
+        }
+        if (!copy_to_user(p->root_pt, buf_va + total, kbuf, (size_t)n)) {
+            return total > 0 ? (long)total : -EFAULT;
+        }
+        total += (size_t)n;
+        if ((size_t)n < chunk) {
+            break;
+        }
+    }
+    return (long)total;
+}
+
+static long sys_pwrite64(int fd, vaddr_t buf_va, size_t count, int64_t offset)
+{
+    if (offset < 0) {
+        return -EINVAL;
+    }
+    struct process *p = proc_current();
+    struct file *f = proc_fd_get(p, fd);
+    if (!f || !f->vnode || !f->vnode->ops || !f->vnode->ops->write) {
+        return -EBADF;
+    }
+    if (count == 0) {
+        return 0;
+    }
+
+    uint8_t kbuf[SYS_IO_BUF_MAX];
+    size_t total = 0;
+    while (total < count) {
+        size_t chunk = (count - total < sizeof(kbuf)) ? (count - total) : sizeof(kbuf);
+        if (!copy_from_user(p->root_pt, kbuf, buf_va + total, chunk)) {
+            return total > 0 ? (long)total : -EFAULT;
+        }
+        ssize_t n = f->vnode->ops->write(f->vnode, (size_t)offset + total, kbuf, chunk);
+        if (n < 0) {
+            return total > 0 ? (long)total : (long)n;
+        }
+        total += (size_t)n;
+        if ((size_t)n < chunk) {
+            break;
+        }
+    }
+    return (long)total;
+}
+
 static long sys_fstat(int fd, vaddr_t stat_va)
 {
     struct process *p = proc_current();
@@ -480,13 +549,26 @@ static long sys_brk(vaddr_t new_brk)
     return (long)p->brk_cur;
 }
 
-static long sys_mmap(vaddr_t addr, size_t len, int prot, int flags, int fd)
+static long sys_mmap(vaddr_t addr, size_t len, int prot, int flags, int fd, int64_t offset)
 {
-    if (len == 0 || !(flags & MAP_ANONYMOUS) || fd != -1) {
+    if (len == 0 || offset < 0 || !is_aligned((uint64_t)offset, PAGE_SIZE)) {
         return -EINVAL;
     }
 
     struct process *p = proc_current();
+    struct file *backed = NULL;
+    if (!(flags & MAP_ANONYMOUS)) {
+        // Support MAP_PRIVATE file-backed mappings (e.g. LLVM MemoryBuffer);
+        // reject MAP_SHARED file mappings so LLVM FileOutputBuffer falls back cleanly to write().
+        if (flags & MAP_SHARED) {
+            return -EINVAL;
+        }
+        backed = proc_fd_get(p, fd);
+        if (!backed || !backed->vnode || !backed->vnode->ops || !backed->vnode->ops->read) {
+            return -EBADF;
+        }
+    }
+
     size_t aligned_len = align_up(len, PAGE_SIZE);
 
     uint64_t pte_flags = PTE_U;
@@ -514,13 +596,18 @@ static long sys_mmap(vaddr_t addr, size_t len, int prot, int flags, int fd)
     }
 
     for (size_t off = 0; off < aligned_len; off += PAGE_SIZE) {
-        paddr_t existing_pa = 0;
-        if (vmm_translate(p->root_pt, base + off, &existing_pa, NULL)) {
-            vmm_map_page(p->root_pt, base + off, existing_pa, pte_flags);
-        } else {
-            paddr_t pa = alloc_page();
-            vmm_map_page(p->root_pt, base + off, pa, pte_flags);
+        paddr_t pa = 0;
+        if (!vmm_translate(p->root_pt, base + off, &pa, NULL)) {
+            pa = alloc_page();
         }
+        if (backed) {
+            size_t file_off = (size_t)offset + off;
+            size_t to_read = (off + PAGE_SIZE <= len) ? PAGE_SIZE : (len - off);
+            if (to_read > 0) {
+                backed->vnode->ops->read(backed->vnode, file_off, (void *)(uintptr_t)pa, to_read);
+            }
+        }
+        vmm_map_page(p->root_pt, base + off, pa, pte_flags);
     }
     return (long)base;
 }
@@ -615,52 +702,60 @@ static long sys_vos_spawn_common(vaddr_t path_va, vaddr_t argv_va, vaddr_t envp_
         return err;
     }
 
-    char arg_bufs[PROC_MAX_ARGS][PROC_ARG_MAX_LEN];
+    char (*arg_bufs)[PROC_ARG_MAX_LEN] = kmalloc(PROC_MAX_ARGS * PROC_ARG_MAX_LEN);
+    char (*env_bufs)[PROC_ENV_MAX_LEN] = kmalloc(PROC_MAX_ENVS * PROC_ENV_MAX_LEN);
     const char *argv_ptrs[PROC_MAX_ARGS];
+    const char *envp_ptrs[PROC_MAX_ENVS];
     int argc = 0;
+    int envc = 0;
+    long ret = 0;
 
     if (argv_va != 0) {
         while (argc < PROC_MAX_ARGS) {
             uint64_t user_str_va = 0;
             if (!copy_from_user(p->root_pt, &user_str_va,
                                 argv_va + (uint64_t)argc * sizeof(uint64_t), sizeof(uint64_t))) {
-                return -EFAULT;
+                ret = -EFAULT;
+                goto out;
             }
             if (user_str_va == 0) {
                 break;
             }
             if (!copy_str_from_user(p->root_pt, arg_bufs[argc], (vaddr_t)user_str_va, PROC_ARG_MAX_LEN)) {
-                return -EFAULT;
+                ret = -EFAULT;
+                goto out;
             }
             argv_ptrs[argc] = arg_bufs[argc];
             argc++;
         }
     }
 
-    char env_bufs[PROC_MAX_ENVS][PROC_ENV_MAX_LEN];
-    const char *envp_ptrs[PROC_MAX_ENVS];
-    int envc = 0;
-
     if (envp_va != 0) {
         while (envc < PROC_MAX_ENVS) {
             uint64_t user_str_va = 0;
             if (!copy_from_user(p->root_pt, &user_str_va,
                                 envp_va + (uint64_t)envc * sizeof(uint64_t), sizeof(uint64_t))) {
-                return -EFAULT;
+                ret = -EFAULT;
+                goto out;
             }
             if (user_str_va == 0) {
                 break;
             }
             if (!copy_str_from_user(p->root_pt, env_bufs[envc], (vaddr_t)user_str_va, PROC_ENV_MAX_LEN)) {
-                return -EFAULT;
+                ret = -EFAULT;
+                goto out;
             }
             envp_ptrs[envc] = env_bufs[envc];
             envc++;
         }
     }
 
-    return proc_spawn_path_env(path, argc, argc > 0 ? argv_ptrs : NULL,
-                               envc, envc > 0 ? envp_ptrs : NULL);
+    ret = proc_spawn_path_env(path, argc, argc > 0 ? argv_ptrs : NULL,
+                              envc, envc > 0 ? envp_ptrs : NULL);
+out:
+    kfree(env_bufs);
+    kfree(arg_bufs);
+    return ret;
 }
 
 static long sys_wait4(int pid, vaddr_t wstatus_va)
@@ -719,6 +814,13 @@ void syscall_dispatch(struct trap_frame *f)
     case SYS_chdir:
         ret = sys_chdir((vaddr_t)f->a0);
         break;
+    case SYS_fchmod:
+    case SYS_fchmodat:
+    case SYS_fsync:
+    case SYS_fdatasync:
+    case SYS_sigaltstack:
+        ret = 0;
+        break;
     case SYS_openat:
         ret = sys_openat((int)f->a0, (vaddr_t)f->a1, (int)f->a2);
         break;
@@ -745,6 +847,12 @@ void syscall_dispatch(struct trap_frame *f)
         break;
     case SYS_writev:
         ret = sys_writev((int)f->a0, (vaddr_t)f->a1, (int)f->a2);
+        break;
+    case SYS_pread64:
+        ret = sys_pread64((int)f->a0, (vaddr_t)f->a1, (size_t)f->a2, (int64_t)f->a3);
+        break;
+    case SYS_pwrite64:
+        ret = sys_pwrite64((int)f->a0, (vaddr_t)f->a1, (size_t)f->a2, (int64_t)f->a3);
         break;
     case SYS_newfstatat:
         ret = sys_newfstatat((int)f->a0, (vaddr_t)f->a1, (vaddr_t)f->a2, (int)f->a3);
@@ -793,7 +901,7 @@ void syscall_dispatch(struct trap_frame *f)
         ret = sys_munmap((vaddr_t)f->a0, (size_t)f->a1);
         break;
     case SYS_mmap:
-        ret = sys_mmap((vaddr_t)f->a0, (size_t)f->a1, (int)f->a2, (int)f->a3, (int)f->a4);
+        ret = sys_mmap((vaddr_t)f->a0, (size_t)f->a1, (int)f->a2, (int)f->a3, (int)f->a4, (int64_t)f->a5);
         break;
     case SYS_mprotect:
         ret = sys_mprotect((vaddr_t)f->a0, (size_t)f->a1, (int)f->a2);

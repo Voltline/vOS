@@ -135,6 +135,7 @@ CXXABI_SRCS=(
     cxa_guard.cpp
     cxa_handlers.cpp
     cxa_personality.cpp
+    cxa_thread_atexit.cpp
     cxa_vector.cpp
     cxa_virtual.cpp
     fallback_malloc.cpp

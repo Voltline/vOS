@@ -35,6 +35,8 @@ uint64_t read_time(void);
 #define SYS_truncate        45
 #define SYS_ftruncate       46
 #define SYS_chdir           49
+#define SYS_fchmod          52
+#define SYS_fchmodat        53
 #define SYS_openat          56
 #define SYS_close           57
 #define SYS_pipe2           59
@@ -44,13 +46,18 @@ uint64_t read_time(void);
 #define SYS_write           64
 #define SYS_readv           65
 #define SYS_writev          66
+#define SYS_pread64         67
+#define SYS_pwrite64        68
 #define SYS_newfstatat      79
 #define SYS_fstat           80
+#define SYS_fsync           82
+#define SYS_fdatasync       83
 #define SYS_exit            93
 #define SYS_exit_group      94
 #define SYS_set_tid_address 96
 #define SYS_clock_gettime   113
 #define SYS_sched_yield     124
+#define SYS_sigaltstack     132
 #define SYS_rt_sigaction    134
 #define SYS_rt_sigprocmask  135
 #define SYS_uname           160
@@ -78,6 +85,7 @@ uint64_t read_time(void);
 #define PROT_READ     0x1
 #define PROT_WRITE    0x2
 #define PROT_EXEC     0x4
+#define MAP_SHARED    0x01
 #define MAP_PRIVATE   0x02
 #define MAP_FIXED     0x10
 #define MAP_ANONYMOUS 0x20

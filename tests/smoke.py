@@ -51,6 +51,9 @@ BOOT1_COMMANDS = (
     "vlangc /home/calc.vl -emit-ir -o /tmp/calc.ll\n"
     "grep target /tmp/calc.ll\n"
     "grep __vlang_user_main /tmp/calc.ll | head -n 1\n"
+    "llc -mtriple=riscv64-unknown-linux-musl -march=riscv64 -mattr=+m,+a,+f,+d,+c -filetype=obj /tmp/calc.ll -o /tmp/calc.o\n"
+    "ld.lld -static --gc-sections /usr/lib/crt1.o /usr/lib/crti.o /tmp/calc.o /usr/lib/libl25rt.a /usr/lib/libc.a /usr/lib/libclang_rt.builtins.a /usr/lib/crtn.o -o /tmp/my_calc\n"
+    "/tmp/my_calc 100 + 234\n"
     "vlang_tool hello-vlang\n"
     "l25_hello\n"
     "exit\n"
@@ -103,6 +106,7 @@ BOOT1_REQUIRED = [
     "[TEST] cpp: PASS",
     'target triple = "riscv64-unknown-linux-musl"',
     "define i32 @__vlang_user_main()",
+    "334",
     "[VLANG] hello from vLang (.vl) on vOS RV64!",
     "env=vos-env-ok even_sum=30 cls=pos",
     "[VLANG] arg1=hello-vlang",
@@ -150,7 +154,7 @@ def run_boot(kernel_elf: str, disk_img: str, commands: str, wait_idle: float) ->
 
     chunks = []
     sent = False
-    deadline = time.monotonic() + 10.0
+    deadline = time.monotonic() + 60.0
     fd = proc.stdout.fileno()
 
     try:

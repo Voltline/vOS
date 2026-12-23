@@ -21,8 +21,10 @@ if [ ! -f "${LLVM_PREFIX}/lib/libLLVMCore.a" ]; then
     "${ROOT_DIR}/toolchain/build_llvm_target.sh"
 fi
 
-# Ensure flex/bison generated parser.tab.cpp, parser.tab.hpp, lexer.cpp exist
-if [ ! -f "${VLANG_DIR}/parser.tab.cpp" ] || [ ! -f "${VLANG_DIR}/lexer.cpp" ]; then
+# Ensure flex/bison generated parser.tab.cpp, parser.tab.hpp, lexer.cpp are up to date
+if [ ! -f "${VLANG_DIR}/parser.tab.cpp" ] || [ ! -f "${VLANG_DIR}/lexer.cpp" ] || \
+   [ "${VLANG_DIR}/src/parser.y" -nt "${VLANG_DIR}/parser.tab.cpp" ] || \
+   [ "${VLANG_DIR}/src/lexer.l" -nt "${VLANG_DIR}/lexer.cpp" ]; then
     echo "==> Generating lexer.cpp and parser.tab.cpp in ${VLANG_DIR}"
     DEVELOPER_DIR=/Library/Developer/CommandLineTools \
         /Library/Developer/CommandLineTools/usr/bin/make -C "${VLANG_DIR}" parser.tab.hpp lexer.cpp
@@ -30,23 +32,10 @@ fi
 
 mkdir -p "${OBJ_DIR}" "$(dirname "${OUT_ELF}")"
 
-SRCS=(
-    lexer.cpp
-    parser.tab.cpp
-    src/codegen_utils.cpp
-    src/ast_node.cpp
-    src/ast_class.cpp
-    src/ast_func.cpp
-    src/ast_stmt.cpp
-    src/ast_expr.cpp
-    src/ast_string.cpp
-    src/ast_reflect.cpp
-    src/ast_spawn.cpp
-    src/symbol.cpp
-    src/semanticAnalysis.cpp
-    src/errorReporter.cpp
-    src/main.cpp
-)
+SRCS=(lexer.cpp parser.tab.cpp)
+for f in "${VLANG_DIR}"/src/*.cpp; do
+    SRCS+=("src/$(basename "${f}")")
+done
 
 CXXFLAGS=(
     -std=c++20 -Os

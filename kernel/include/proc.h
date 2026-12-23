@@ -9,19 +9,19 @@
 
 #define PROC_MAX          16
 #define PROC_MAX_FDS      32
-#define PROC_MAX_ARGS     16
+#define PROC_MAX_ARGS     32
 #define PROC_ARG_MAX_LEN  128
 #define PROC_MAX_ENVS     16
 #define PROC_ENV_MAX_LEN  128
-#define PROC_KSTACK_PAGES 2
+#define PROC_KSTACK_PAGES 4
 #define PROC_KSTACK_SIZE  (PROC_KSTACK_PAGES * 4096UL)
 
 // User virtual address layout (Sv39 low canonical half):
 //   0x00010000 .. brk_cur      : ELF segments + brk heap
 //   0x20000000 ..              : anonymous mmap region
-//   0x3FFF0000 .. 0x40000000   : user stack (64 KiB)
+//   0x3FF00000 .. 0x40000000   : user stack (1 MiB)
 #define USER_MMAP_BASE    0x20000000UL
-#define USER_STACK_PAGES  16
+#define USER_STACK_PAGES  256
 #define USER_STACK_SIZE   (USER_STACK_PAGES * 4096UL)
 #define USER_STACK_TOP    0x40000000UL
 

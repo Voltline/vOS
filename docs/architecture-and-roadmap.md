@@ -166,11 +166,11 @@ The following foundational design choices have been formally ratified to guide P
 - Implemented QEMU `virt` NS16550A UART0 RX console input and full POSIX VFS/vFS v1 operations (`getdents64`, `getcwd`, `chdir`, `mkdirat`, `unlinkat`, `renameat`/`renameat2`, `newfstatat`, `truncate`/`ftruncate`, `pipe2`, `dup`/`dup3`, `SYS_vos_spawn_ex` with `envp` and inherited stdio).
 - Implemented an interactive `musl`-linked shell (`user/apps/sh.c`, `/bin/sh`) supporting `help`, `pwd`, `cd`, `ls`, `mkdir`, `rm`, `rmdir`, `mv`, `stat`, `cat`, `echo`, `export`, `env`, `uname`, `pid`, `clear`, `exit`, `PATH`-based executable lookup, `<`/`>`/`>>` redirection, multi-stage pipelines (`|`), and external utilities (`/bin/wc`, `/bin/grep`, `/bin/vlang_tool`, `/bin/l25_hello`), verified end-to-end with two-boot persistence in `make test`.
 
-### Phase 6 (In Progress): Native Toolchain and Self-Hosting
-- **Completed:** Cross-compiled LLVM 19.1.7 `libunwind.a`, `libc++abi.a`, and `libc++.a` (`toolchain/build_libcxx.sh`, `toolchain/vos-cxx`, including `std::filesystem`, `<future>`, `<mutex>`, `<random>`) against RV64 static `musl` into `sysroot/usr/{include/c++/v1,lib}` and verified standard C++20 userland execution (`/bin/cpp_test`: `<iostream>`, `<fstream>`, STL containers/algorithms, RTTI `dynamic_cast`, and `libunwind` exception stack unwinding + RAII) in `make test`.
-- **Completed:** Upgraded persistent storage to **`vFS v2`** (`double_indirect` blocks up to 4 GiB per file, 512 inodes, 16 MiB disk image), expanded PMM physical RAM to **256 MiB** (QEMU `-m 512M`), switched ELF loading buffers to page-allocated PMM memory (`vfs_read_file_all`/`vfs_free_file_buf`), and verified 16 MiB heap allocation + >4.5 MiB double-indirect file I/O in `make test`.
-- **Completed:** Cross-compiled minimal single-threaded RV64 LLVM 19.1.7 core libraries (`toolchain/vos-riscv64.cmake`, `toolchain/build_llvm_target.sh`) and native RV64 **`/bin/vlangc`** (`toolchain/build_vlangc_target.sh`, 3.9 MiB static ELF), verified natively inside `vOS` compiling `/home/calc.vl` into RV64 LLVM IR (`/tmp/calc.ll`) in `make test`.
-- **Next:** Cross-compile RV64 `llc` (RISC-V backend) and `lld` for `vOS` so `/bin/vlangc` can compile `.vl` → `.o` → native RV64 ELF executable completely end-to-end inside `vOS`.
+### Phase 6: Native Toolchain and End-to-End Self-Hosting (Completed)
+- Cross-compiled LLVM 19.1.7 `libunwind.a`, `libc++abi.a`, and `libc++.a` (`toolchain/build_libcxx.sh`, `toolchain/vos-cxx`, including `std::filesystem`, `<future>`, `<mutex>`, `<random>`, and `__cxa_thread_atexit`) against RV64 static `musl` into `sysroot/usr/{include/c++/v1,lib}` and verified standard C++20 userland execution (`/bin/cpp_test`: `<iostream>`, `<fstream>`, STL, RTTI `dynamic_cast`, and `libunwind` exception unwinding + RAII).
+- Upgraded persistent storage to **`vFS v2`** (`double_indirect` blocks up to 4 GiB per file, 512 inodes, 112 MiB disk image mounting `/bin`, `/home`, `/usr`), expanded PMM physical RAM to **256 MiB** (QEMU `-m 512M`), expanded user stack to 1 MiB and kernel stack to 16 KiB, switched ELF loading buffers to page-allocated PMM memory, and added `pread64`/`pwrite64`, `MAP_PRIVATE` file-backed `mmap`, `sigaltstack`, `fchmod`/`fchmodat`, and `fsync`/`fdatasync`.
+- Cross-compiled minimal single-threaded RV64 LLVM 19.1.7 core libraries (`toolchain/vos-riscv64.cmake`, `toolchain/build_llvm_target.sh`), native RV64 **`/bin/vlangc`** (`toolchain/build_vlangc_target.sh`, 3.9 MiB), native RV64 **`/bin/llc`** (`toolchain/build_llc_lld_target.sh`, 35 MiB), and native RV64 **`/bin/ld.lld`** (42 MiB).
+- Verified **full end-to-end native compilation and execution inside `vOS`** in `make test`: `/bin/vlangc /home/calc.vl -emit-ir -o /tmp/calc.ll` → `/bin/llc ... -filetype=obj` → `/bin/ld.lld -static ... -o /tmp/my_calc` → `/tmp/my_calc 100 + 234` (`334`), alongside two-boot persistence verification.
 
 ---
 
@@ -207,8 +207,8 @@ vOS/
 
 ---
 
-## 7. Immediate Next Steps
+## 7. Next Horizons (Post-Phase 6)
 
-1. **Scale Storage & Memory for Native LLVM / `vlangc` Self-Hosting:** Expand `vFS` file/disk capacity limits (`vFS v2` with double-indirect blocks and larger inode tables) and add stress tests for sustained memory pressure and large ELF/object file I/O.
-2. **Cross-Compile Single-Threaded LLVM + `lld` & `vlangc`:** Leverage `toolchain/vos-cxx` and the C++20 `sysroot/` to build a minimal RISC-V-only LLVM + `lld` and native `vlangc` binary for `vOS`.
-3. **Expand vLang First-Party Userland (ADR-06):** Continue growing `.vl` system utilities and consider migrating `/bin/sh` to vLang.
+1. **One-Command Native `vlangc` Driver on `vOS`:** Teach native `/bin/vlangc` to invoke `/bin/llc` + `/bin/ld.lld` directly (using `SYS_vos_spawn` + `/usr/lib`) so `vlangc hello.vl -o hello` produces a runnable ELF binary in one step inside `vOS`.
+2. **Multi-Core / Preemptive Threads & Signals:** Add SMP hart bring-up, `clone`/`futex` for real `pthread` support, and POSIX signal delivery.
+3. **Networking & VirtIO-Net:** Add VirtIO-net driver + lightweight TCP/IP stack so vLang's `import net;` works natively inside `vOS`.
