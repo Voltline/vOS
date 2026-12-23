@@ -281,16 +281,25 @@ vOS/
 - Two fish 3.7 build files are patched for CMake 4, and two configure checks that need a link step are given their results.
 - The `fish` smoke group drives an interactive fish on the console; `pty_test fish` does the same on a pseudo-terminal. The smoke harness now decodes UTF-8 across reads.
 
+### Phase 15: Closing the Known Gaps (Completed)
+
+- **`membarrier`** really orders memory: it sends an interrupt to every other hart and waits until each has run `fence rw, rw` and `fence.i`. The private and `SYNC_CORE` commands need registration, which `execve` drops.
+- **`TIOCNOTTY`** also works for processes other than the session leader: they, and children they create later, give up the terminal without affecting the session.
+- **Unix sockets that only refer to each other through queued `SCM_RIGHTS` descriptors** are collected: after a close of a shared socket file, a mark pass finds the sockets whose files are all in queues and cannot be reached from a socket a program still holds, and discards their queues. `accept` with a full descriptor table fails with `EMFILE` and leaves the connection queued.
+- **`AF_INET` `connect`**: non-blocking connects return `EINPROGRESS`, completion shows as `POLLOUT` (with `POLLERR` on failure), and the result comes through `SO_ERROR`; another `connect` fails with `EALREADY` or `EISCONN`. Blocking connects honour `SO_SNDTIMEO` and are interrupted by signals. The SYN is sent again with back-off for up to 20 s.
+- **CPU-time timers** fire within well under a millisecond: CPU-time clocks include the slices running on other harts, and their timers interrupt at the earliest moment the clock can reach the expiry. `clock_nanosleep` supports process CPU-time clocks, timerfds accept `TFD_TIMER_CANCEL_ON_SET`, absolute wall-clock futex waits follow `clock_settime`, ignoring a signal discards its pending instances (queued real-time signals included), and `CLOCK_TAI`, `CLOCK_REALTIME_ALARM`, and `CLOCK_BOOTTIME_ALARM` can be used.
+- New cases in `kernel_test`, `pty_test`, `unix_test` (`cycles`, `emfile`, `connect`), and `timer_test` (`cpu-precision`, `cpu-sleep`, `clock-set`, `ignore`). The smoke harness gives the guest a TCP echo service at 10.0.2.100:7.
+
 ---
 
-## 7. Next Horizons (Post-Phase 14)
+## 7. Next Horizons (Post-Phase 15)
 
 The target is the mandatory part of **POSIX.1-2024** plus threads, `mmap`, and job control, measured with musl `libc-test` and the Open POSIX Test Suite. The user-facing goals, a complete Bash environment and **fish**, are reached.
 
-1. **Phase 15, close the known gaps** listed below.
+1. **Phase 16, a practical system:** Vim and other everyday tools, a vLang syntax plugin for Vim, and clang/clang++ running on vOS.
 2. **fish 4:** it is written in Rust and needs a Rust target for vOS first.
 3. **Later:** full TCP (retransmission, congestion control, passive open over VirtIO-net), DNS, dynamic linking, and ASLR.
 
 In parallel, first-party vLang tools keep replacing BusyBox applets, next `cp`, `mv`, `rm`, `sort`, and `find`.
 
-Known simplifications to remove along the way: `membarrier` reports success without doing anything; `TIOCNOTTY` works only for session leaders; Unix sockets that only reference each other through queued descriptors leak; CPU-time timers have 10 ms resolution; `AF_INET` `connect` blocks for up to 2 s regardless of `O_NONBLOCK`.
+Known simplifications that remain: the TCP stack has no retransmission of data or congestion control, and the `*_ALARM` clocks do not wake a suspended system (vOS does not suspend).
