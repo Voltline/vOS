@@ -20,6 +20,10 @@
 
 #define SATP_MODE_SV39 (8UL << 60)
 
+// Device registers live in a kernel-only window above RAM, so they never collide with
+// user address space (which spans 0x0..0x80000000).
+#define MMIO_VA(pa) (0xC0000000UL + (pa))
+
 // Physical Memory Manager (4 KiB page frames)
 void pmm_init(void);
 paddr_t alloc_page(void);
@@ -38,6 +42,7 @@ paddr_t vmm_clone_user_table(paddr_t src_root);
 void vmm_destroy_user_table(paddr_t root_pt);
 void vmm_map_page(paddr_t root_pt, vaddr_t va, paddr_t pa, uint64_t flags);
 void vmm_map_range(paddr_t root_pt, vaddr_t va, paddr_t pa, size_t size, uint64_t flags);
+void vmm_unmap_user_range(paddr_t root_pt, vaddr_t va, size_t size, bool shared);
 void vmm_unmap_page(paddr_t root_pt, vaddr_t va);
 bool vmm_translate(paddr_t root_pt, vaddr_t va, paddr_t *out_pa, uint64_t *out_flags);
 void vmm_switch(paddr_t root_pt);

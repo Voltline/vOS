@@ -7,7 +7,7 @@
 #include "smp.h"
 
 // QEMU virt VirtIO MMIO bus slots: 8 slots of 4 KiB starting at 0x10001000.
-#define VIRTIO_MMIO_SLOT_BASE  0x10001000UL
+#define VIRTIO_MMIO_SLOT_BASE  MMIO_VA(0x10001000UL)
 #define VIRTIO_MMIO_SLOT_STRIDE 0x1000UL
 #define VIRTIO_MMIO_SLOT_COUNT 8
 
@@ -100,7 +100,7 @@ static uint16_t vq_last_used_idx = 0;
 // DMA-safe static request header, status byte, and bounce sector buffer
 static struct virtio_blk_req_hdr req_hdr __attribute__((aligned(16)));
 static volatile uint8_t req_status __attribute__((aligned(16)));
-static uint8_t req_bounce[VIRTIO_BLK_SECTOR_SIZE] __attribute__((aligned(16)));
+static uint8_t req_bounce[PAGE_SIZE] __attribute__((aligned(4096)));
 
 static inline uint32_t mmio_read32(uintptr_t base, uint32_t off)
 {
@@ -203,9 +203,10 @@ uint64_t virtio_blk_capacity_sectors(void)
     return blk_sectors;
 }
 
-static int virtio_blk_rw(uint64_t sector, void *buf, bool is_write)
+// Transfer `len` bytes (a multiple of the sector size, at most one page) in a single request.
+static int virtio_blk_rw(uint64_t sector, void *buf, size_t len, bool is_write)
 {
-    if (!blk_ready || sector >= blk_sectors) {
+    if (!blk_ready || sector + len / VIRTIO_BLK_SECTOR_SIZE > blk_sectors) {
         return -1;
     }
 
@@ -217,7 +218,7 @@ static int virtio_blk_rw(uint64_t sector, void *buf, bool is_write)
     req_status = 0xff;
 
     if (is_write) {
-        memcpy(req_bounce, buf, VIRTIO_BLK_SECTOR_SIZE);
+        memcpy(req_bounce, buf, len);
     }
 
     // Descriptor 0: request header (device reads)
@@ -228,7 +229,7 @@ static int virtio_blk_rw(uint64_t sector, void *buf, bool is_write)
 
     // Descriptor 1: data buffer
     vq_desc[1].addr = (uint64_t)(uintptr_t)req_bounce;
-    vq_desc[1].len = VIRTIO_BLK_SECTOR_SIZE;
+    vq_desc[1].len = (uint32_t)len;
     vq_desc[1].flags = VIRTQ_DESC_F_NEXT | (is_write ? 0 : VIRTQ_DESC_F_WRITE);
     vq_desc[1].next = 2;
 
@@ -262,7 +263,7 @@ static int virtio_blk_rw(uint64_t sector, void *buf, bool is_write)
     }
 
     if (!is_write) {
-        memcpy(buf, req_bounce, VIRTIO_BLK_SECTOR_SIZE);
+        memcpy(buf, req_bounce, len);
     }
     spin_unlock(&blk_lock);
     return 0;
@@ -270,34 +271,21 @@ static int virtio_blk_rw(uint64_t sector, void *buf, bool is_write)
 
 int virtio_blk_read_sector(uint64_t sector, void *buf)
 {
-    return virtio_blk_rw(sector, buf, false);
+    return virtio_blk_rw(sector, buf, VIRTIO_BLK_SECTOR_SIZE, false);
 }
 
 int virtio_blk_write_sector(uint64_t sector, const void *buf)
 {
-    return virtio_blk_rw(sector, (void *)(uintptr_t)buf, true);
+    return virtio_blk_rw(sector, (void *)(uintptr_t)buf, VIRTIO_BLK_SECTOR_SIZE, true);
 }
 
 int virtio_blk_read_block(uint64_t block_no, void *buf)
 {
-    uint8_t *dst = (uint8_t *)buf;
-    uint64_t base_sec = block_no * (PAGE_SIZE / VIRTIO_BLK_SECTOR_SIZE);
-    for (uint64_t i = 0; i < PAGE_SIZE / VIRTIO_BLK_SECTOR_SIZE; i++) {
-        if (virtio_blk_read_sector(base_sec + i, dst + i * VIRTIO_BLK_SECTOR_SIZE) != 0) {
-            return -1;
-        }
-    }
-    return 0;
+    return virtio_blk_rw(block_no * (PAGE_SIZE / VIRTIO_BLK_SECTOR_SIZE), buf, PAGE_SIZE, false);
 }
 
 int virtio_blk_write_block(uint64_t block_no, const void *buf)
 {
-    const uint8_t *src = (const uint8_t *)buf;
-    uint64_t base_sec = block_no * (PAGE_SIZE / VIRTIO_BLK_SECTOR_SIZE);
-    for (uint64_t i = 0; i < PAGE_SIZE / VIRTIO_BLK_SECTOR_SIZE; i++) {
-        if (virtio_blk_write_sector(base_sec + i, src + i * VIRTIO_BLK_SECTOR_SIZE) != 0) {
-            return -1;
-        }
-    }
-    return 0;
+    return virtio_blk_rw(block_no * (PAGE_SIZE / VIRTIO_BLK_SECTOR_SIZE),
+                         (void *)(uintptr_t)buf, PAGE_SIZE, true);
 }

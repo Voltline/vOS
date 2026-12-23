@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdbool.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -592,6 +593,7 @@ static bool execute_line(char *line)
     for (int i = 0; i < nchildren; i++) {
         int wstatus = 0;
         vos_wait4(child_pids[i], &wstatus);
+        tcsetpgrp(STDIN_FILENO, getpgrp()); // Reclaim the terminal from a job-control shell
         int code = (wstatus >> 8) & 0xff;
         if (code != 0 && nstages == 1) {
             printf("[exit %d]\n", code);
@@ -603,8 +605,16 @@ static bool execute_line(char *line)
 
 int main(void)
 {
+    // This shell shares its process group with init, so it must survive terminal signals.
+    // Spawned programs start with default dispositions.
+    signal(SIGINT, SIG_IGN);
+    signal(SIGQUIT, SIG_IGN);
+    signal(SIGTSTP, SIG_IGN);
+    signal(SIGTTOU, SIG_IGN);
+
     sh_setenv_kv("PATH=/bin");
     sh_setenv_kv("HOME=/home");
+    sh_setenv_kv("TERM=xterm"); // One of the terminfo fallbacks built into ncurses
 
     printf("\n=== vOS Interactive Shell (/bin/sh) ===\n");
     printf("Type 'help' for built-in commands or 'l25_hello' to run the L25 app.\n");

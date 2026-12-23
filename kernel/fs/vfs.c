@@ -1,12 +1,16 @@
 // FILE: kernel/vfs.c
 // Abstract VFS core with in-memory tmpfs and /dev character devices
 
+#include "tty.h"
 #include "vfs.h"
 #include "kernel.h"
 #include "mm.h"
+#include "net.h"
 #include "proc.h"
 #include "syscall.h"
 #include "trap.h"
+
+#define VFS_MAX_NAME 64
 
 #define VFS_MAX_NAME 64
 
@@ -53,148 +57,19 @@ static void str_ncpy(char *dst, const char *src, size_t max_len)
     dst[i] = '\0';
 }
 
-// ===== Character Devices (/dev/console, /dev/tty, /dev/null) =====
+// Serializes all tmpfs and vFS operations. Pipes, sockets, and devices have their own locks.
+static struct mutex fs_mutex = MUTEX_INIT("fs");
 
-static struct linux_termios tty_termios = {
-    .c_iflag = TERMIOS_ICRNL,
-    .c_oflag = TERMIOS_OPOST | TERMIOS_ONLCR,
-    .c_cflag = 0000060U | 0000200U, // CS8 | CREAD
-    .c_lflag = TERMIOS_ISIG | TERMIOS_ICANON | TERMIOS_ECHO | TERMIOS_ECHOE | TERMIOS_ECHOK,
-    .c_line = 0,
-    .c_cc = {
-        [0] = 0x03, // VINTR  (^C)
-        [1] = 0x1c, // VQUIT  (^\)
-        [2] = 0x7f, // VERASE (DEL)
-        [3] = 0x15, // VKILL  (^U)
-        [4] = 0x04, // VEOF   (^D)
-        [5] = 0,    // VTIME
-        [6] = 1,    // VMIN
-        [8] = 0x11, // VSTART (^Q)
-        [9] = 0x13, // VSTOP  (^S)
-        [10] = 0x1a // VSUSP  (^Z)
-    },
-};
-
-static struct linux_winsize tty_winsize = {
-    .ws_row = 24,
-    .ws_col = 80,
-    .ws_xpixel = 0,
-    .ws_ypixel = 0,
-};
-
-static int tty_fg_pgid = 1;
-
-static int uart0_getc_blocking(void)
+static bool is_fs_vnode(const struct vnode *vn)
 {
-    for (;;) {
-        if ((*UART0_LSR) & UART_LSR_DR) {
-            return (int)(*UART0_RBR);
-        }
-        proc_yield();
-    }
+    return vn->type == VNODE_FILE || vn->type == VNODE_DIR;
 }
 
-static ssize_t console_read(struct vnode *vn, size_t offset, void *buf, size_t len)
+// ===== Character Devices =====
+
+static ssize_t null_read(struct vnode *vn, size_t offset, void *buf, size_t len, int flags)
 {
-    (void)vn;
-    (void)offset;
-    if (len == 0) {
-        return 0;
-    }
-
-    char *out = (char *)buf;
-    bool canon = (tty_termios.c_lflag & TERMIOS_ICANON) != 0;
-    bool echo = (tty_termios.c_lflag & TERMIOS_ECHO) != 0;
-    bool isig = (tty_termios.c_lflag & TERMIOS_ISIG) != 0;
-    bool icrnl = (tty_termios.c_iflag & TERMIOS_ICRNL) != 0;
-
-    if (!canon) {
-        // Raw / non-canonical mode (used by GNU readline): read at least 1 byte immediately.
-        int ch = uart0_getc_blocking();
-        if (isig && ch == (int)tty_termios.c_cc[0]) {
-            if (tty_fg_pgid > 0) {
-                proc_send_pgrp_signal(tty_fg_pgid, SIGINT);
-            }
-            return -EINTR;
-        }
-        if (icrnl && ch == '\r') {
-            ch = '\n';
-        }
-        if (echo) {
-            putchar((char)ch);
-        }
-        out[0] = (char)ch;
-        size_t pos = 1;
-        // Drain any immediately queued bytes (e.g. escape sequences) without blocking.
-        while (pos < len && ((*UART0_LSR) & UART_LSR_DR)) {
-            int next = (int)(*UART0_RBR);
-            if (icrnl && next == '\r') {
-                next = '\n';
-            }
-            if (echo) {
-                putchar((char)next);
-            }
-            out[pos++] = (char)next;
-        }
-        return (ssize_t)pos;
-    }
-
-    size_t pos = 0;
-    while (pos < len) {
-        int ch = uart0_getc_blocking();
-        if (isig && ch == (int)tty_termios.c_cc[0]) { // Ctrl-C
-            if (echo) {
-                puts("^C\n");
-            }
-            if (tty_fg_pgid > 0) {
-                proc_send_pgrp_signal(tty_fg_pgid, SIGINT);
-            }
-            return -EINTR;
-        }
-        if (ch == (int)tty_termios.c_cc[4]) { // Ctrl-D -> EOF
-            break;
-        }
-        if (icrnl && ch == '\r') {
-            ch = '\n';
-        }
-        if (ch == 0x7f || ch == '\b') { // Backspace / DEL
-            if (pos > 0) {
-                pos--;
-                if (echo) {
-                    puts("\b \b");
-                }
-            }
-            continue;
-        }
-        if (echo) {
-            putchar((char)ch);
-        }
-        out[pos++] = (char)ch;
-        if (ch == '\n') {
-            break;
-        }
-    }
-    return (ssize_t)pos;
-}
-
-static ssize_t console_write(struct vnode *vn, size_t offset, const void *buf, size_t len)
-{
-    (void)vn;
-    (void)offset;
-    const char *s = (const char *)buf;
-    for (size_t i = 0; i < len; i++) {
-        putchar(s[i]);
-    }
-    return (ssize_t)len;
-}
-
-static const struct vnode_ops console_ops = {
-    .read = console_read,
-    .write = console_write,
-};
-
-static ssize_t null_read(struct vnode *vn, size_t offset, void *buf, size_t len)
-{
+    (void)flags;
     (void)vn;
     (void)offset;
     (void)buf;
@@ -202,8 +77,9 @@ static ssize_t null_read(struct vnode *vn, size_t offset, void *buf, size_t len)
     return 0;
 }
 
-static ssize_t null_write(struct vnode *vn, size_t offset, const void *buf, size_t len)
+static ssize_t null_write(struct vnode *vn, size_t offset, const void *buf, size_t len, int flags)
 {
+    (void)flags;
     (void)vn;
     (void)offset;
     (void)buf;
@@ -220,6 +96,7 @@ static const struct vnode_ops null_ops = {
 #define PIPE_BUF_SIZE 4096
 
 struct pipe_buf {
+    struct spinlock lock;
     uint8_t data[PIPE_BUF_SIZE];
     size_t read_pos;
     size_t write_pos;
@@ -228,18 +105,22 @@ struct pipe_buf {
     bool write_closed;
 };
 
-static ssize_t pipe_read(struct vnode *vn, size_t offset, void *buf, size_t len)
+static ssize_t pipe_read(struct vnode *vn, size_t offset, void *buf, size_t len, int flags)
 {
     (void)offset;
     if (len == 0) {
         return 0;
     }
     struct pipe_buf *pb = (struct pipe_buf *)vn->priv;
+    spin_lock(&pb->lock);
     while (pb->count == 0) {
-        if (pb->write_closed) {
-            return 0;
+        ssize_t ret = pb->write_closed ? 0
+                    : (flags & O_NONBLOCK) ? -EAGAIN
+                    : proc_sleep(pb, &pb->lock, 0, true) != 0 ? -ERESTARTSYS : 1;
+        if (ret <= 0) {
+            spin_unlock(&pb->lock);
+            return ret;
         }
-        proc_yield();
     }
 
     uint8_t *dst = (uint8_t *)buf;
@@ -249,28 +130,37 @@ static ssize_t pipe_read(struct vnode *vn, size_t offset, void *buf, size_t len)
         pb->read_pos = (pb->read_pos + 1) % PIPE_BUF_SIZE;
     }
     pb->count -= to_read;
+    proc_wakeup_io(pb);
+    spin_unlock(&pb->lock);
     return (ssize_t)to_read;
 }
 
-static ssize_t pipe_write(struct vnode *vn, size_t offset, const void *buf, size_t len)
+// Writes of up to PIPE_BUF_SIZE bytes are atomic.
+static ssize_t pipe_write(struct vnode *vn, size_t offset, const void *buf, size_t len, int flags)
 {
     (void)offset;
-    if (len == 0) {
-        return 0;
-    }
     struct pipe_buf *pb = (struct pipe_buf *)vn->priv;
     const uint8_t *src = (const uint8_t *)buf;
+    size_t need = (len <= PIPE_BUF_SIZE) ? len : 1;
     size_t written = 0;
 
+    spin_lock(&pb->lock);
     while (written < len) {
+        ssize_t err = 0;
         if (pb->read_closed) {
-            return written > 0 ? (ssize_t)written : -EPIPE;
-        }
-        while (pb->count == PIPE_BUF_SIZE) {
-            if (pb->read_closed) {
-                return written > 0 ? (ssize_t)written : -EPIPE;
+            err = -EPIPE;
+        } else if (PIPE_BUF_SIZE - pb->count < need) {
+            if (flags & O_NONBLOCK) {
+                err = -EAGAIN;
+            } else if (proc_sleep(pb, &pb->lock, 0, true) != 0) {
+                err = -ERESTARTSYS;
+            } else {
+                continue;
             }
-            proc_yield();
+        }
+        if (err != 0) {
+            spin_unlock(&pb->lock);
+            return written > 0 ? (ssize_t)written : err;
         }
         size_t space = PIPE_BUF_SIZE - pb->count;
         size_t chunk = (len - written < space) ? (len - written) : space;
@@ -280,32 +170,38 @@ static ssize_t pipe_write(struct vnode *vn, size_t offset, const void *buf, size
         }
         pb->count += chunk;
         written += chunk;
+        proc_wakeup_io(pb);
     }
+    spin_unlock(&pb->lock);
     return (ssize_t)written;
+}
+
+static void pipe_close_end(struct vnode *vn, bool write_end)
+{
+    struct pipe_buf *pb = (struct pipe_buf *)vn->priv;
+    spin_lock(&pb->lock);
+    if (write_end) {
+        pb->write_closed = true;
+    } else {
+        pb->read_closed = true;
+    }
+    bool unused = pb->read_closed && pb->write_closed;
+    proc_wakeup_io(pb);
+    spin_unlock(&pb->lock);
+    if (unused) {
+        kfree(pb);
+    }
+    kfree(vn);
 }
 
 static void pipe_read_release(struct vnode *vn)
 {
-    struct pipe_buf *pb = (struct pipe_buf *)vn->priv;
-    if (pb) {
-        pb->read_closed = true;
-        if (pb->write_closed) {
-            kfree(pb);
-        }
-    }
-    kfree(vn);
+    pipe_close_end(vn, false);
 }
 
 static void pipe_write_release(struct vnode *vn)
 {
-    struct pipe_buf *pb = (struct pipe_buf *)vn->priv;
-    if (pb) {
-        pb->write_closed = true;
-        if (pb->read_closed) {
-            kfree(pb);
-        }
-    }
-    kfree(vn);
+    pipe_close_end(vn, true);
 }
 
 static const struct vnode_ops pipe_read_ops = {
@@ -379,8 +275,9 @@ static struct vnode *tmpfs_alloc_vnode(enum vnode_type type)
     return vn;
 }
 
-static ssize_t tmpfs_file_read(struct vnode *vn, size_t offset, void *buf, size_t len)
+static ssize_t tmpfs_file_read(struct vnode *vn, size_t offset, void *buf, size_t len, int flags)
 {
+    (void)flags;
     struct tmpfs_node *tn = (struct tmpfs_node *)vn->priv;
     if (offset >= vn->size) {
         return 0;
@@ -393,8 +290,9 @@ static ssize_t tmpfs_file_read(struct vnode *vn, size_t offset, void *buf, size_
     return (ssize_t)to_read;
 }
 
-static ssize_t tmpfs_file_write(struct vnode *vn, size_t offset, const void *buf, size_t len)
+static ssize_t tmpfs_file_write(struct vnode *vn, size_t offset, const void *buf, size_t len, int flags)
 {
+    (void)flags;
     struct tmpfs_node *tn = (struct tmpfs_node *)vn->priv;
     if (tn->readonly) {
         return -EACCES;
@@ -827,7 +725,7 @@ static struct vnode *vfs_lookup_path(const char *path)
 
 // ===== Public VFS API =====
 
-int vfs_mkdir(const char *path)
+static int mkdir_locked(const char *path)
 {
     struct vnode *parent = NULL;
     char leaf[VFS_MAX_NAME];
@@ -850,7 +748,7 @@ int vfs_mkdir(const char *path)
     return 0;
 }
 
-int vfs_unlink(const char *path, bool is_dir)
+static int unlink_locked(const char *path, bool is_dir)
 {
     struct vnode *parent = NULL;
     char leaf[VFS_MAX_NAME];
@@ -870,7 +768,7 @@ int vfs_unlink(const char *path, bool is_dir)
     return parent->ops->unlink(parent, leaf, is_dir);
 }
 
-int vfs_rename(const char *old_path, const char *new_path)
+static int rename_locked(const char *old_path, const char *new_path)
 {
     struct vnode *old_parent = NULL;
     struct vnode *new_parent = NULL;
@@ -965,74 +863,9 @@ void vfs_init(void)
     root_vnode = tmpfs_alloc_vnode(VNODE_DIR);
     vfs_mkdir("/dev");
     vfs_mkdir("/tmp");
-    register_chardev("/dev/console", &console_ops);
-    register_chardev("/dev/tty", &console_ops);
+    register_chardev("/dev/console", &tty_ops);
+    register_chardev("/dev/tty", &tty_ops);
     register_chardev("/dev/null", &null_ops);
-}
-
-int tty_ioctl(struct file *f, unsigned long req, vaddr_t arg_va, paddr_t root_pt)
-{
-    if (!f || !f->vnode || f->vnode->type != VNODE_CHARDEV || f->vnode->ops != &console_ops) {
-        return -ENOTTY;
-    }
-
-    switch (req) {
-    case TCGETS:
-        if (!copy_to_user(root_pt, arg_va, &tty_termios, sizeof(tty_termios))) {
-            return -EFAULT;
-        }
-        return 0;
-    case TCSETS:
-    case TCSETSW:
-    case TCSETSF: {
-        struct linux_termios nt;
-        if (!copy_from_user(root_pt, &nt, arg_va, sizeof(nt))) {
-            return -EFAULT;
-        }
-        tty_termios = nt;
-        return 0;
-    }
-    case TIOCGPGRP: {
-        int32_t pgid = tty_fg_pgid;
-        if (!copy_to_user(root_pt, arg_va, &pgid, sizeof(pgid))) {
-            return -EFAULT;
-        }
-        return 0;
-    }
-    case TIOCSPGRP: {
-        int32_t pgid = 0;
-        if (!copy_from_user(root_pt, &pgid, arg_va, sizeof(pgid))) {
-            return -EFAULT;
-        }
-        if (pgid <= 0) {
-            return -EINVAL;
-        }
-        tty_fg_pgid = pgid;
-        return 0;
-    }
-    case TIOCGWINSZ:
-        if (!copy_to_user(root_pt, arg_va, &tty_winsize, sizeof(tty_winsize))) {
-            return -EFAULT;
-        }
-        return 0;
-    case TIOCSWINSZ: {
-        struct linux_winsize ws;
-        if (!copy_from_user(root_pt, &ws, arg_va, sizeof(ws))) {
-            return -EFAULT;
-        }
-        tty_winsize = ws;
-        return 0;
-    }
-    case FIONREAD: {
-        int32_t avail = ((*UART0_LSR) & UART_LSR_DR) ? 1 : 0;
-        if (!copy_to_user(root_pt, arg_va, &avail, sizeof(avail))) {
-            return -EFAULT;
-        }
-        return 0;
-    }
-    default:
-        return -ENOTTY;
-    }
 }
 
 short vfs_poll_events(struct file *f, short events)
@@ -1040,40 +873,42 @@ short vfs_poll_events(struct file *f, short events)
     if (!f || !f->vnode) {
         return POLLNVAL;
     }
-    short revents = 0;
     switch (f->vnode->type) {
     case VNODE_CHARDEV:
-        if (f->vnode->ops == &console_ops) {
-            if ((events & POLLIN) && ((*UART0_LSR) & UART_LSR_DR)) {
-                revents |= POLLIN;
-            }
-            if (events & POLLOUT) {
-                revents |= POLLOUT;
-            }
-        } else {
-            revents |= (short)(events & (POLLIN | POLLOUT));
+        if (f->vnode->ops == &tty_ops) {
+            return tty_poll_events(events);
         }
         break;
     case VNODE_PIPE: {
         struct pipe_buf *pb = (struct pipe_buf *)f->vnode->priv;
-        if (pb) {
-            if ((events & POLLIN) && (pb->count > 0 || pb->write_closed)) {
-                revents |= (pb->count > 0) ? POLLIN : POLLHUP;
+        short revents = 0;
+        spin_lock(&pb->lock);
+        if (f->vnode->ops == &pipe_read_ops) {
+            if (pb->count > 0) {
+                revents |= (short)(events & POLLIN);
             }
-            if ((events & POLLOUT) && pb->count < PIPE_BUF_SIZE && !pb->read_closed) {
-                revents |= POLLOUT;
+            if (pb->write_closed) {
+                revents |= POLLHUP;
+            }
+        } else {
+            if (pb->read_closed) {
+                revents |= POLLERR;
+            } else if (pb->count < PIPE_BUF_SIZE) {
+                revents |= (short)(events & POLLOUT);
             }
         }
-        break;
+        spin_unlock(&pb->lock);
+        return revents;
     }
+    case VNODE_SOCKET:
+        return net_socket_poll(f->vnode, events);
     default:
-        revents |= (short)(events & (POLLIN | POLLOUT));
         break;
     }
-    return revents;
+    return (short)(events & (POLLIN | POLLOUT)); // Files and directories never block
 }
 
-struct file *vfs_open(const char *path, int flags, int *out_err)
+static struct file *open_locked(const char *path, int flags, int *out_err)
 {
     struct vnode *parent = NULL;
     char leaf[VFS_MAX_NAME];
@@ -1141,7 +976,7 @@ struct file *vfs_dup(struct file *f)
     if (!f) {
         return NULL;
     }
-    f->refcount++;
+    __atomic_fetch_add(&f->refcount, 1, __ATOMIC_RELAXED);
     return f;
 }
 
@@ -1160,27 +995,76 @@ struct file *vfs_file_from_vnode(struct vnode *vn, int flags)
 
 void vfs_close(struct file *f)
 {
-    if (!f) {
+    if (!f || __atomic_sub_fetch(&f->refcount, 1, __ATOMIC_ACQ_REL) > 0) {
         return;
     }
-    f->refcount--;
-    if (f->refcount <= 0) {
-        if (f->vnode) {
-            f->vnode->refcount--;
-            if (f->vnode->refcount <= 0 && f->vnode->ops && f->vnode->ops->release) {
-                f->vnode->ops->release(f->vnode);
-            }
+    struct vnode *vn = f->vnode;
+    if (vn) {
+        bool fs = is_fs_vnode(vn);
+        if (fs) {
+            mutex_lock(&fs_mutex);
         }
-        kfree(f);
+        if (__atomic_sub_fetch(&vn->refcount, 1, __ATOMIC_ACQ_REL) <= 0 && vn->ops && vn->ops->release) {
+            vn->ops->release(vn);
+        }
+        if (fs) {
+            mutex_unlock(&fs_mutex);
+        }
     }
+    kfree(f);
+}
+
+ssize_t vfs_pread(struct file *f, void *buf, size_t len, size_t offset)
+{
+    if ((f->flags & O_ACCMODE) == O_WRONLY) {
+        return -EBADF;
+    }
+    if (f->vnode->type == VNODE_DIR) {
+        return -EISDIR;
+    }
+    if (!f->vnode->ops || !f->vnode->ops->read) {
+        return -EINVAL;
+    }
+    if (!is_fs_vnode(f->vnode)) {
+        return f->vnode->ops->read(f->vnode, offset, buf, len, f->flags);
+    }
+    mutex_lock(&fs_mutex);
+    ssize_t n = f->vnode->ops->read(f->vnode, offset, buf, len, f->flags);
+    mutex_unlock(&fs_mutex);
+    return n;
+}
+
+static ssize_t write_at(struct file *f, const void *buf, size_t len, size_t *offset, bool append)
+{
+    if ((f->flags & O_ACCMODE) == O_RDONLY) {
+        return -EBADF;
+    }
+    if (!f->vnode->ops || !f->vnode->ops->write) {
+        return -EINVAL;
+    }
+    if (!is_fs_vnode(f->vnode)) {
+        return f->vnode->ops->write(f->vnode, *offset, buf, len, f->flags);
+    }
+    mutex_lock(&fs_mutex);
+    if (append) {
+        *offset = f->vnode->size;
+    }
+    ssize_t n = f->vnode->ops->write(f->vnode, *offset, buf, len, f->flags);
+    if (n > 0) {
+        *offset += (size_t)n;
+    }
+    mutex_unlock(&fs_mutex);
+    return n;
+}
+
+ssize_t vfs_pwrite(struct file *f, const void *buf, size_t len, size_t offset)
+{
+    return write_at(f, buf, len, &offset, false);
 }
 
 ssize_t vfs_read(struct file *f, void *buf, size_t len)
 {
-    if (!f || !f->vnode || !f->vnode->ops || !f->vnode->ops->read) {
-        return -EINVAL;
-    }
-    ssize_t n = f->vnode->ops->read(f->vnode, f->offset, buf, len);
+    ssize_t n = vfs_pread(f, buf, len, f->offset);
     if (n > 0 && f->vnode->type == VNODE_FILE) {
         f->offset += (size_t)n;
     }
@@ -1189,17 +1073,7 @@ ssize_t vfs_read(struct file *f, void *buf, size_t len)
 
 ssize_t vfs_write(struct file *f, const void *buf, size_t len)
 {
-    if (!f || !f->vnode || !f->vnode->ops || !f->vnode->ops->write) {
-        return -EINVAL;
-    }
-    if (f->flags & O_APPEND) {
-        f->offset = f->vnode->size;
-    }
-    ssize_t n = f->vnode->ops->write(f->vnode, f->offset, buf, len);
-    if (n > 0 && f->vnode->type == VNODE_FILE) {
-        f->offset += (size_t)n;
-    }
-    return n;
+    return write_at(f, buf, len, &f->offset, (f->flags & O_APPEND) != 0);
 }
 
 int64_t vfs_lseek(struct file *f, int64_t offset, int whence)
@@ -1247,7 +1121,7 @@ int vfs_fstat(struct file *f, struct linux_stat *st)
     return 0;
 }
 
-int vfs_stat(const char *path, struct linux_stat *st)
+static int stat_locked(const char *path, struct linux_stat *st)
 {
     if (!path || !st) {
         return -EINVAL;
@@ -1260,7 +1134,7 @@ int vfs_stat(const char *path, struct linux_stat *st)
     return 0;
 }
 
-int vfs_ftruncate(struct file *f, size_t new_size)
+static int ftruncate_locked(struct file *f, size_t new_size)
 {
     if (!f || !f->vnode) {
         return -EBADF;
@@ -1274,7 +1148,7 @@ int vfs_ftruncate(struct file *f, size_t new_size)
     return f->vnode->ops->truncate(f->vnode, new_size);
 }
 
-int vfs_truncate(const char *path, size_t new_size)
+static int truncate_locked(const char *path, size_t new_size)
 {
     struct vnode *vn = vfs_lookup_path(path);
     if (!vn) {
@@ -1289,13 +1163,13 @@ int vfs_truncate(const char *path, size_t new_size)
     return vn->ops->truncate(vn, new_size);
 }
 
-bool vfs_is_dir(const char *path)
+static bool is_dir_locked(const char *path)
 {
     struct vnode *vn = vfs_lookup_path(path);
     return vn != NULL && vn->type == VNODE_DIR;
 }
 
-ssize_t vfs_getdents64(struct file *f, void *buf, size_t len)
+static ssize_t getdents64_locked(struct file *f, void *buf, size_t len)
 {
     if (!f || !f->vnode || f->vnode->type != VNODE_DIR ||
         !f->vnode->ops || !f->vnode->ops->getdents64) {
@@ -1304,7 +1178,7 @@ ssize_t vfs_getdents64(struct file *f, void *buf, size_t len)
     return f->vnode->ops->getdents64(f->vnode, &f->offset, buf, len);
 }
 
-int vfs_read_file_all(const char *path, void **out_buf, size_t *out_size)
+static int read_file_all_locked(const char *path, void **out_buf, size_t *out_size)
 {
     struct vnode *vn = vfs_lookup_path(path);
     if (!vn) {
@@ -1318,7 +1192,7 @@ int vfs_read_file_all(const char *path, void **out_buf, size_t *out_size)
     }
     size_t pages = align_up(vn->size, PAGE_SIZE) / PAGE_SIZE;
     void *buf = (void *)(uintptr_t)alloc_pages(pages);
-    ssize_t n = vn->ops->read(vn, 0, buf, vn->size);
+    ssize_t n = vn->ops->read(vn, 0, buf, vn->size, 0);
     if (n < 0 || (size_t)n != vn->size) {
         free_pages((paddr_t)(uintptr_t)buf, pages);
         return -EIO;
@@ -1336,4 +1210,86 @@ void vfs_free_file_buf(void *buf, size_t size)
     }
     size_t pages = align_up(size, PAGE_SIZE) / PAGE_SIZE;
     free_pages((paddr_t)(uintptr_t)buf, pages);
+}
+
+// ===== Locked entry points =====
+
+int vfs_mkdir(const char *path)
+{
+    mutex_lock(&fs_mutex);
+    int ret = mkdir_locked(path);
+    mutex_unlock(&fs_mutex);
+    return ret;
+}
+
+int vfs_unlink(const char *path, bool is_dir)
+{
+    mutex_lock(&fs_mutex);
+    int ret = unlink_locked(path, is_dir);
+    mutex_unlock(&fs_mutex);
+    return ret;
+}
+
+int vfs_rename(const char *old_path, const char *new_path)
+{
+    mutex_lock(&fs_mutex);
+    int ret = rename_locked(old_path, new_path);
+    mutex_unlock(&fs_mutex);
+    return ret;
+}
+
+struct file *vfs_open(const char *path, int flags, int *out_err)
+{
+    mutex_lock(&fs_mutex);
+    struct file *ret = open_locked(path, flags, out_err);
+    mutex_unlock(&fs_mutex);
+    return ret;
+}
+
+int vfs_stat(const char *path, struct linux_stat *st)
+{
+    mutex_lock(&fs_mutex);
+    int ret = stat_locked(path, st);
+    mutex_unlock(&fs_mutex);
+    return ret;
+}
+
+int vfs_ftruncate(struct file *f, size_t new_size)
+{
+    mutex_lock(&fs_mutex);
+    int ret = ftruncate_locked(f, new_size);
+    mutex_unlock(&fs_mutex);
+    return ret;
+}
+
+int vfs_truncate(const char *path, size_t new_size)
+{
+    mutex_lock(&fs_mutex);
+    int ret = truncate_locked(path, new_size);
+    mutex_unlock(&fs_mutex);
+    return ret;
+}
+
+ssize_t vfs_getdents64(struct file *f, void *buf, size_t len)
+{
+    mutex_lock(&fs_mutex);
+    ssize_t ret = getdents64_locked(f, buf, len);
+    mutex_unlock(&fs_mutex);
+    return ret;
+}
+
+int vfs_read_file_all(const char *path, void **out_buf, size_t *out_size)
+{
+    mutex_lock(&fs_mutex);
+    int ret = read_file_all_locked(path, out_buf, out_size);
+    mutex_unlock(&fs_mutex);
+    return ret;
+}
+
+bool vfs_is_dir(const char *path)
+{
+    mutex_lock(&fs_mutex);
+    bool ret = is_dir_locked(path);
+    mutex_unlock(&fs_mutex);
+    return ret;
 }

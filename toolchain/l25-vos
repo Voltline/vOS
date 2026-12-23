@@ -29,8 +29,9 @@ if [ ! -f "${ROOT_DIR}/sysroot/usr/lib/libl25rt.a" ]; then
     "${ROOT_DIR}/toolchain/build_l25rt.sh"
 fi
 
-TMP_LL="$(mktemp "${TMPDIR:-/tmp}/vos_l25_XXXXXX.ll")"
-trap 'rm -f "${TMP_LL}"' EXIT
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/vos_ll_XXXXXX")"
+TMP_LL="${TMP_DIR}/out.ll"
+trap 'rm -rf "${TMP_DIR}"' EXIT
 
 "${L25CC}" "${INPUT}" --target riscv64-unknown-linux-musl -emit-ir -o "${TMP_LL}"
 "${VOS_CC}" -O2 "${TMP_LL}" -o "${OUTPUT}"

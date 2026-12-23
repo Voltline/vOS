@@ -119,7 +119,7 @@ The following foundational design choices have been formally ratified to guide P
 | **ADR-01** | **Target ISA** | **RV64 (`Sv39`, `rv64imac` kernel)** | Eliminates 32-bit virtual address space ceilings early and aligns with upstream `musl`, LLVM, and QEMU testing. |
 | **ADR-02** | **Kernel Architecture** | **Monolithic Kernel** | Memory management, scheduling, VFS, and core drivers reside in supervisor mode (`S-mode`), minimizing IPC overhead and accelerating bring-up toward `musl` and LLVM. |
 | **ADR-03** | **POSIX & Syscall ABI** | **Pragmatic POSIX / Linux-RISC-V ABI** | Kernel syscall numbers, `errno` semantics, and core structs align with Linux `asm-generic/unistd.h` so `musl` and LLVM cross-compilation integrate with minimal patching. |
-| **ADR-04** | **Process Creation Model** | **Spawn-First (`posix_spawn` / native `spawn`)** | Processes are created directly from executables without requiring full `fork()` + copy-on-write (COW) page duplication. In `musl`, `posix_spawn` can either map to a dedicated `vOS` spawn syscall or a minimal `vfork`+`execve` path, avoiding `fork()` complexity and multithreaded fork hazards. |
+| **ADR-04** | **Process Creation Model** | **Full `fork`/`execve`, with native `spawn` as a fast path** (revised in Phase 9) | POSIX requires `fork()`, so it is a first-class primitive; `SYS_vos_spawn` remains for callers that need no copy. Originally: processes are created directly from executables without requiring full `fork()` + copy-on-write (COW) page duplication. In `musl`, `posix_spawn` can either map to a dedicated `vOS` spawn syscall or a minimal `vfork`+`execve` path, avoiding `fork()` complexity and multithreaded fork hazards. |
 | **ADR-05** | **Storage & Filesystem** | **Adopted: Custom `vFS v1` over VirtIO-blk** | Abstract VFS (`vnode`/`vnode_ops`) decouples syscalls from storage backends. Persistent storage uses a custom 4 KiB-block `vFS v1` filesystem (`kernel/fs/vfs_disk.c`, `toolchain/mkvfs.py`) over QEMU `virt` VirtIO-blk MMIO (`kernel/drivers/virtio_blk.c`), mounting `/disk`, `/bin`, and `/home` persistently across reboots while keeping `/tmp` in RAM. |
 | **ADR-06** | **vLang (ex-L25) Language Role** | **C Kernel + Co-Designed vLang First-Party Userland** | The kernel remains compact, freestanding C. User space is brought up with C + `musl` + LLVM first, while **vLang** (`Voltline/vLang`, `vlangc`, `.vl`, evolved from `L25-Compiler`) is co-developed in parallel with modern syntax, C FFI (`extern func`), and `import os;` runtime bindings as the first-party userland language for `vOS`. |
 
@@ -219,8 +219,27 @@ vOS/
 
 ---
 
-## 7. Next Horizons (Post-Phase 8)
+### Phase 9: POSIX Correctness and Blocking Foundations (Completed)
+- **Scheduler and blocking:** `kernel/proc/sched.c` adds sleep/wakeup channels, timeouts, and sleeping mutexes. Pipes, the TTY, sockets, `wait4`, `poll`/`select`, futexes, and sleeps block instead of spinning, and idle harts park in `wfi` until an interrupt or IPI.
+- **Interrupts:** PLIC driver for UART and VirtIO-net input. VirtIO-blk completion is still polled, but transfers whole 4 KiB blocks per request. Device registers moved to a kernel-only window so they cannot collide with user address space.
+- **Signals:** `kernel/proc/signal.c` implements correct masks, process- and thread-directed signals, `siginfo`/`ucontext` frames in the Linux layout, alternate stacks, `SA_RESTART`, `sigsuspend`, `sigtimedwait`, `ITIMER_REAL`, and stop/continue with `WUNTRACED`/`WCONTINUED`. User faults raise `SIGSEGV`/`SIGILL`/`SIGBUS`/`SIGTRAP` instead of panicking the kernel.
+- **Processes:** FPU state is saved per thread; exit status and termination signal are tracked separately; orphans are reaped; `vfork`-style children own their descriptors; `execve` works in multithreaded processes.
+- **TTY:** `kernel/drivers/tty.c` provides an interrupt-driven line discipline with Ctrl-C, Ctrl-Z, and Ctrl-\, foreground/background process groups, and `SIGTTIN`/`SIGTTOU`.
+- **Networking and time:** Loopback TCP applies back-pressure instead of dropping data, received segments are acknowledged only when in order and stored, half-close works, and `CLOCK_REALTIME` reads the RTC.
+- **SMP safety:** file system operations are serialized by a mutex, file and vnode reference counts are atomic, and unmapping in multithreaded processes flushes remote TLBs before pages are reused.
+- Verified by `/bin/kernel_test` and scripted interactive job control; `make test` runs its groups in parallel QEMU instances.
 
-1. **Dynamic Linking & Shared Libraries / ELF PIE:** Add `ld-musl` dynamic loader or PIE/ASLR support.
-2. **Interrupt-Driven I/O (PLIC):** Wire QEMU `virt` PLIC external interrupts for UART0, VirtIO-blk, and VirtIO-net to replace polling loops.
-3. **DNS Resolver & External TLS/HTTP Client:** Add UDP DNS resolution and external TCP/HTTP client utilities written in vLang.
+---
+
+## 7. Next Horizons (Post-Phase 9)
+
+The target is the mandatory part of **POSIX.1-2024** plus threads, `mmap`, and job control, measured with musl `libc-test` and the Open POSIX Test Suite. The user-facing goal is a complete Bash environment, then **fish**.
+
+1. **Phase 10, file system (vFS v3) and descriptors:** owner, timestamps, link count, and real permissions in inodes; symbolic and hard links; FIFOs; `/dev/fd` (needed by Bash process substitution), `/dev/zero`, `/dev/urandom`; descriptor-relative `*at` calls and `fchdir`; file locks; more than 512 inodes. Descriptors need per-use references so that a concurrent `close()` in another thread is safe.
+2. **Phase 11, Bash environment:** standalone core utilities (`ls`, `cat`, `mkdir`, `rm`, `mv`, `ln`, `chmod`, `date`, `sleep`, `ps`, `sed`, `awk`, ...), as vLang programs or a ported suite; standard options such as `head -2` and `wc -c` in the existing ones; `/etc/passwd`, `/etc/profile`, and a terminfo database.
+3. **Phase 12, memory management:** VMAs, demand paging, copy-on-write `fork`, shared and file-backed `mmap`, real `PROT_NONE`, stack growth, and `ENOMEM` instead of a panic when memory runs out.
+4. **Phase 13, terminals and IPC:** pseudo-terminals, multiple sessions with controlling terminals, Unix domain sockets, POSIX shared memory, semaphores, and timers.
+5. **Phase 14, fish:** port fish on top of phases 10-13. fish 3.7 is C++ and fits the existing `libc++` toolchain; fish 4 is written in Rust and needs a Rust target for vOS first.
+6. **Later:** full TCP (retransmission, congestion control, passive open over VirtIO-net), DNS, dynamic linking, and ASLR.
+
+Known simplifications to remove along the way: `statfs`, `fchmod`, `fsync`, and `setsockopt` report success without doing anything, and only one global console terminal exists.

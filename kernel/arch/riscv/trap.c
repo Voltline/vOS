@@ -3,11 +3,11 @@
 
 #include "trap.h"
 #include "kernel.h"
+#include "mm.h"
+#include "plic.h"
 #include "proc.h"
 #include "smp.h"
 #include "syscall.h"
-
-static volatile uint64_t ticks = 0;
 
 // sscratch protocol:
 //   - In U-mode: sscratch holds the current process's kernel stack top.
@@ -159,41 +159,83 @@ void timer_init(void)
 
 uint64_t timer_ticks(void)
 {
-    return ticks;
+    return read_time() / TIMER_INTERVAL;
+}
+
+// Deliver a user-mode fault as a signal.
+static void handle_user_fault(uint64_t scause, uint64_t stval)
+{
+    int sig = SIGSEGV;
+    int code = SEGV_MAPERR;
+    switch (scause) {
+    case 0: // Misaligned fetch, load, store
+    case 4:
+    case 6:
+        sig = SIGBUS;
+        code = BUS_ADRALN;
+        break;
+    case 1: // Access faults: no such physical memory
+    case 5:
+    case 7:
+        sig = SIGBUS;
+        code = BUS_ADRERR;
+        break;
+    case 2:
+        sig = SIGILL;
+        code = ILL_ILLOPC;
+        break;
+    case 3:
+        sig = SIGTRAP;
+        code = TRAP_BRKPT;
+        break;
+    default: // Page faults
+        if (vmm_translate(proc_current()->root_pt, stval & ~(PAGE_SIZE - 1), NULL, NULL)) {
+            code = SEGV_ACCERR;
+        }
+        break;
+    }
+    signal_force(sig, code, stval);
 }
 
 void handle_trap(struct trap_frame *f)
 {
     uint64_t scause = READ_CSR(scause);
     uint64_t stval = READ_CSR(stval);
+    bool from_user = (f->sstatus & SSTATUS_SPP) == 0;
 
     if (scause & SCAUSE_INTERRUPT_BIT) {
-        uint64_t irq = scause & ~SCAUSE_INTERRUPT_BIT;
-        if (irq == SCAUSE_IRQ_S_TIMER) {
-            if (smp_hartid() == smp_boot_hartid()) {
-                __atomic_fetch_add(&ticks, 1, __ATOMIC_RELAXED);
-                proc_tick(ticks);
-            }
+        switch (scause & ~SCAUSE_INTERRUPT_BIT) {
+        case SCAUSE_IRQ_S_TIMER:
             sbi_set_timer(read_time() + TIMER_INTERVAL);
-            proc_yield();
-            if ((f->sstatus & SSTATUS_SPP) == 0) {
-                signal_deliver(f);
+            proc_tick(from_user);
+            if (from_user) {
+                proc_yield();
             }
-            return;
+            break;
+        case SCAUSE_IRQ_S_SOFT:
+            // Sent to make this hart re-check for runnable processes or pending signals.
+            __asm__ __volatile__("csrc sip, %0" ::"r"(SIE_SSIE));
+            break;
+        case SCAUSE_IRQ_S_EXT:
+            plic_handle_irq();
+            break;
+        default:
+            PANIC("unexpected interrupt scause=%lx, sepc=%lx", scause, f->sepc);
         }
-        PANIC("unexpected interrupt irq=%lu, sepc=%lx, sstatus=%lx",
-              irq, f->sepc, f->sstatus);
-    }
-
-    if (scause == SCAUSE_EXC_ECALL_U) {
+    } else if (!from_user) {
+        PANIC("kernel fault scause=%lx, stval=%lx, sepc=%lx, sstatus=%lx (hart=%lu)",
+              scause, stval, f->sepc, f->sstatus, smp_hartid());
+    } else if (scause == SCAUSE_EXC_ECALL_U) {
+        struct process *p = proc_current();
+        p->in_syscall = true;
+        p->syscall_a0 = f->a0;
         f->sepc += 4; // Advance past the 4-byte ecall instruction.
         syscall_dispatch(f);
-        if ((f->sstatus & SSTATUS_SPP) == 0) {
-            signal_deliver(f);
-        }
-        return;
+    } else {
+        handle_user_fault(scause, stval);
     }
 
-    PANIC("unexpected exception scause=%lx, stval=%lx, sepc=%lx, sstatus=%lx (hart=%lu)",
-          scause, stval, f->sepc, f->sstatus, smp_hartid());
+    if (from_user) {
+        signal_deliver(f);
+    }
 }

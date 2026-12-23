@@ -18,6 +18,7 @@ USER_CPP_TEST_ELF   := $(BUILD_DIR)/user_cpp_test.elf
 USER_SMP_TEST_ELF   := $(BUILD_DIR)/user_smp_test.elf
 USER_NET_TEST_ELF   := $(BUILD_DIR)/user_net_test.elf
 USER_POSIX_TEST_ELF := $(BUILD_DIR)/user_posix_test.elf
+USER_KERNEL_TEST_ELF := $(BUILD_DIR)/user_kernel_test.elf
 USER_BASH_ELF       := $(BUILD_DIR)/user_bash.elf
 USER_L25_HELLO_ELF  := $(BUILD_DIR)/user_l25_hello.elf
 USER_VLANG_TOOL_ELF := $(BUILD_DIR)/user_vlang_tool.elf
@@ -63,7 +64,7 @@ COMMON_FLAGS := -std=c11 -O2 -g3 -Wall -Wextra -Werror \
                 --target=riscv64 -march=rv64imac -mabi=lp64 -mcmodel=medany \
                 -ffreestanding -nostdlib
 
-KERNEL_CFLAGS := $(COMMON_FLAGS) -I$(KERNEL_DIR)/include
+KERNEL_CFLAGS := $(COMMON_FLAGS) -MMD -MP -I$(KERNEL_DIR)/include
 USER_CFLAGS   := $(COMMON_FLAGS) -I$(USER_DIR)/include
 LDFLAGS       := -T $(LINKER_LD) -Map=$(KERNEL_MAP)
 
@@ -77,9 +78,13 @@ KERNEL_C_SRCS := \
 	$(KERNEL_DIR)/mm/vmm.c \
 	$(KERNEL_DIR)/mm/kheap.c \
 	$(KERNEL_DIR)/proc/proc.c \
+	$(KERNEL_DIR)/proc/sched.c \
+	$(KERNEL_DIR)/proc/signal.c \
 	$(KERNEL_DIR)/proc/elf.c \
 	$(KERNEL_DIR)/fs/vfs.c \
 	$(KERNEL_DIR)/fs/vfs_disk.c \
+	$(KERNEL_DIR)/drivers/plic.c \
+	$(KERNEL_DIR)/drivers/tty.c \
 	$(KERNEL_DIR)/drivers/virtio_blk.c \
 	$(KERNEL_DIR)/drivers/virtio_net.c \
 	$(KERNEL_DIR)/net/net.c
@@ -94,6 +99,7 @@ USER_ELFS := \
 	$(USER_SMP_TEST_ELF) \
 	$(USER_NET_TEST_ELF) \
 	$(USER_POSIX_TEST_ELF) \
+	$(USER_KERNEL_TEST_ELF) \
 	$(USER_BASH_ELF) \
 	$(USER_L25_HELLO_ELF) \
 	$(USER_VLANG_TOOL_ELF) \
@@ -187,6 +193,10 @@ $(USER_POSIX_TEST_ELF): $(USER_DIR)/apps/posix_test.c $(MUSL_LIBC) $(BUILTINS_LI
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=c11 -O2 -Wall -Wextra -Werror $< -o $@
 
+$(USER_KERNEL_TEST_ELF): $(USER_DIR)/apps/kernel_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) -std=c11 -O2 -Wall -Wextra -Werror $< -o $@
+
 $(USER_BASH_ELF): $(MUSL_LIBC) $(BUILTINS_LIB)
 	./toolchain/build_bash.sh $@
 
@@ -229,6 +239,7 @@ $(DISK_IMG): $(USER_ELFS) toolchain/mkvfs.py
 		--file /bin/smp_test=$(USER_SMP_TEST_ELF) \
 		--file /bin/net_test=$(USER_NET_TEST_ELF) \
 		--file /bin/posix_test=$(USER_POSIX_TEST_ELF) \
+		--file /bin/kernel_test=$(USER_KERNEL_TEST_ELF) \
 		--file /bin/bash=$(USER_BASH_ELF) \
 		--file /bin/l25_hello=$(USER_L25_HELLO_ELF) \
 		--file /bin/vlang_tool=$(USER_VLANG_TOOL_ELF) \
@@ -264,6 +275,8 @@ $(BUILD_DIR)/kernel/%.o: $(KERNEL_DIR)/%.c
 $(KERNEL_ELF): $(KERNEL_OBJS) $(LINKER_LD)
 	@mkdir -p $(dir $@)
 	$(LD_LLD) $(LDFLAGS) -o $@ $(KERNEL_OBJS)
+
+-include $(KERNEL_OBJS:.o=.d)
 
 run: $(KERNEL_ELF) $(DISK_IMG)
 	$(QEMU) -serial mon:stdio $(QEMU_FLAGS)

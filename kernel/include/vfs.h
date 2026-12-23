@@ -30,6 +30,11 @@
 #define TCSETS      0x5402UL
 #define TCSETSW     0x5403UL
 #define TCSETSF     0x5404UL
+#define TCSBRK      0x5409UL
+#define TCXONC      0x540AUL
+#define TCFLSH      0x540BUL
+#define TIOCSCTTY   0x540EUL
+#define TIOCGSID    0x5429UL
 #define TIOCGPGRP   0x540FUL
 #define TIOCSPGRP   0x5410UL
 #define TIOCGWINSZ  0x5413UL
@@ -37,6 +42,8 @@
 #define FIONREAD    0x541BUL
 
 // termios flags
+#define TERMIOS_INLCR  0000100U
+#define TERMIOS_IGNCR  0000200U
 #define TERMIOS_ICRNL  0000400U
 #define TERMIOS_OPOST  0000001U
 #define TERMIOS_ONLCR  0000004U
@@ -45,6 +52,11 @@
 #define TERMIOS_ECHO   0000010U
 #define TERMIOS_ECHOE  0000020U
 #define TERMIOS_ECHOK  0000040U
+#define TERMIOS_ECHONL 0000100U
+#define TERMIOS_NOFLSH 0000200U
+#define TERMIOS_TOSTOP 0000400U
+#define TERMIOS_ECHOCTL 0001000U
+#define TERMIOS_IEXTEN 0100000U
 
 struct linux_termios {
     uint32_t c_iflag;
@@ -129,8 +141,8 @@ struct linux_dirent64 {
 };
 
 struct vnode_ops {
-    ssize_t (*read)(struct vnode *vn, size_t offset, void *buf, size_t len);
-    ssize_t (*write)(struct vnode *vn, size_t offset, const void *buf, size_t len);
+    ssize_t (*read)(struct vnode *vn, size_t offset, void *buf, size_t len, int flags);
+    ssize_t (*write)(struct vnode *vn, size_t offset, const void *buf, size_t len, int flags);
     int (*truncate)(struct vnode *vn, size_t new_size);
     struct vnode *(*lookup)(struct vnode *dir, const char *name);
     struct vnode *(*create)(struct vnode *dir, const char *name, enum vnode_type type);
@@ -173,6 +185,8 @@ void vfs_close(struct file *f);
 struct file *vfs_dup(struct file *f);
 ssize_t vfs_read(struct file *f, void *buf, size_t len);
 ssize_t vfs_write(struct file *f, const void *buf, size_t len);
+ssize_t vfs_pread(struct file *f, void *buf, size_t len, size_t offset);
+ssize_t vfs_pwrite(struct file *f, const void *buf, size_t len, size_t offset);
 int64_t vfs_lseek(struct file *f, int64_t offset, int whence);
 int vfs_fstat(struct file *f, struct linux_stat *st);
 int vfs_stat(const char *path, struct linux_stat *st);
@@ -182,5 +196,4 @@ bool vfs_is_dir(const char *path);
 ssize_t vfs_getdents64(struct file *f, void *buf, size_t len);
 int vfs_read_file_all(const char *path, void **out_buf, size_t *out_size);
 void vfs_free_file_buf(void *buf, size_t size);
-int tty_ioctl(struct file *f, unsigned long req, vaddr_t arg_va, paddr_t root_pt);
 short vfs_poll_events(struct file *f, short events);

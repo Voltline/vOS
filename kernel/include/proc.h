@@ -19,6 +19,10 @@
 
 #define FD_CLOEXEC 1U
 #define WNOHANG    1
+#define WUNTRACED  2
+#define WEXITED    4
+#define WCONTINUED 8
+#define WNOWAIT    0x01000000
 
 // User virtual address layout (Sv39 low canonical half):
 //   0x00010000 .. brk_cur      : ELF segments + brk heap
@@ -31,13 +35,21 @@
 #define USER_STACK_TOP    0x40000000UL
 #define USER_SIGTRAMP_VA  0x40000000UL
 
-// Signal constants (Linux RISC-V)
-#define NSIG        64
+// Signal constants (Linux RISC-V). Signals are numbered 1..64; masks use bit (sig - 1).
+#define NSIG        65
+#define SIGMASK(s)  (1UL << ((s) - 1))
 #define SIG_DFL     0UL
 #define SIG_IGN     1UL
+#define SIGHUP      1
 #define SIGINT      2
+#define SIGQUIT     3
+#define SIGILL      4
+#define SIGTRAP     5
+#define SIGBUS      7
+#define SIGFPE      8
 #define SIGKILL     9
 #define SIGUSR1     10
+#define SIGSEGV     11
 #define SIGUSR2     12
 #define SIGPIPE     13
 #define SIGALRM     14
@@ -45,16 +57,48 @@
 #define SIGCHLD     17
 #define SIGCONT     18
 #define SIGSTOP     19
+#define SIGTSTP     20
+#define SIGTTIN     21
+#define SIGTTOU     22
 #define SIGURG      23
 #define SIGWINCH    28
 
-#define SA_RESTORER 0x04000000UL
-#define SA_NODEFER  0x40000000UL
+#define SIG_UNMASKABLE (SIGMASK(SIGKILL) | SIGMASK(SIGSTOP))
+#define SIG_STOP_MASK  (SIGMASK(SIGSTOP) | SIGMASK(SIGTSTP) | SIGMASK(SIGTTIN) | SIGMASK(SIGTTOU))
+
+#define SA_NOCLDSTOP 0x00000001UL
+#define SA_NOCLDWAIT 0x00000002UL
+#define SA_ONSTACK   0x08000000UL
+#define SA_RESTART   0x10000000UL
+#define SA_NODEFER   0x40000000UL
 #define SA_RESETHAND 0x80000000UL
+
+#define SS_ONSTACK 1
+#define SS_DISABLE 2
 
 #define SIG_BLOCK   0
 #define SIG_UNBLOCK 1
 #define SIG_SETMASK 2
+
+// siginfo si_code values
+#define SI_USER       0
+#define SI_KERNEL     0x80
+#define SI_TKILL      (-6)
+#define ILL_ILLOPC    1
+#define TRAP_BRKPT    1
+#define BUS_ADRALN    1
+#define BUS_ADRERR    2
+#define SEGV_MAPERR   1
+#define SEGV_ACCERR   2
+#define CLD_EXITED    1
+#define CLD_KILLED    2
+#define CLD_STOPPED   5
+#define CLD_CONTINUED 6
+
+// Kernel-internal results of interrupted syscalls; signal_deliver() turns them into a
+// transparent restart or -EINTR and they never reach user space.
+#define ERESTARTSYS    512 // Restart unless a handler without SA_RESTART runs
+#define ERESTARTNOHAND 514 // Restart only if no handler runs
 
 // Clone flags (Linux)
 #define CLONE_VM             0x00000100UL
@@ -70,6 +114,8 @@
 // Futex operations (Linux)
 #define FUTEX_WAIT           0
 #define FUTEX_WAKE           1
+#define FUTEX_REQUEUE        3
+#define FUTEX_CMP_REQUEUE    4
 #define FUTEX_WAIT_BITSET    9
 #define FUTEX_WAKE_BITSET    10
 #define FUTEX_PRIVATE_FLAG   128
@@ -81,6 +127,7 @@ enum proc_state {
     PROC_RUNNABLE,
     PROC_RUNNING,
     PROC_SLEEPING,
+    PROC_STOPPED,
     PROC_EXITED,
     PROC_ZOMBIE_THREAD,
 };
@@ -105,8 +152,14 @@ struct cpu_context {
 struct proc_sigaction {
     vaddr_t handler;
     uint64_t flags;
-    vaddr_t restorer;
     uint64_t mask;
+};
+
+struct ksiginfo {
+    int code;
+    int pid;
+    int status;
+    vaddr_t addr;
 };
 
 struct proc_group {
@@ -114,7 +167,21 @@ struct proc_group {
     int pgid;
     int sid;
     uint32_t umask;
-    int refcount;
+    int refcount;    // Process table slots referencing this group
+    int live;        // Threads that have not exited yet
+    bool dead;       // All threads exited; waitable by the parent
+    int exec_tid;    // Thread performing execve(); all others must exit
+    bool exiting;    // exit_group() or a fatal signal is in progress
+    int exit_status; // wait4()-encoded status
+    bool stopped;
+    int stop_sig;
+    bool stop_report; // Unreported WUNTRACED event
+    bool cont_report; // Unreported WCONTINUED event
+    uint64_t sig_pending;
+    struct ksiginfo siginfo[NSIG];
+    uint64_t itimer_deadline; // ITIMER_REAL, in ticks (0 = disarmed)
+    uint64_t itimer_interval;
+    uint64_t utime, stime, cutime, cstime; // In ticks
     struct spinlock lock;
     paddr_t root_pt;
     vaddr_t brk_base;
@@ -132,15 +199,36 @@ struct process {
     int parent_pid;
     bool is_thread;
     enum proc_state state;
-    int exit_code;
+    bool orphan;    // Reparented to init, which does not wait for it
+    bool auto_reap; // Exited with nobody to wait for it
     paddr_t root_pt;
     paddr_t kstack;
     struct proc_group *group;
     vaddr_t clear_child_tid;
+
+    // Sleep state (protected by the scheduler lock)
     uint64_t wait_chan;
     uint64_t wake_tick;
+    bool sleep_intr;
+    int wake_reason;
+
+    // Signal state
     uint64_t sig_pending;
     uint64_t sig_mask;
+    uint64_t saved_mask; // Mask to restore after sigsuspend/ppoll/pselect
+    bool restore_mask;
+    uint64_t sigwait_set;
+    struct ksiginfo siginfo[NSIG];
+    vaddr_t altstack_sp;
+    size_t altstack_size;
+
+    // Syscall restart state
+    bool in_syscall;
+    bool restarting;
+    uint64_t syscall_a0;
+    uint64_t restart_deadline;
+
+    uint64_t fp[33] __attribute__((aligned(16))); // f0..f31, fcsr
     struct cpu_context ctx;
     struct trap_frame *initial_tf;
 };
@@ -158,29 +246,54 @@ int proc_clone(struct trap_frame *parent_tf, uint64_t flags, vaddr_t child_stack
                vaddr_t ptid_va, uint64_t tls, vaddr_t ctid_va);
 int proc_execve(struct trap_frame *tf, const char *path, int argc, const char *const *argv,
                 int envc, const char *const *envp);
-int proc_wait(int target_pid, int *out_exit_code);
-int proc_wait_ex(int target_pid, int options, int *out_wstatus);
+int proc_wait(int target_pid, int options, int *out_wstatus, struct ksiginfo *info);
 int proc_setpgid(int pid, int pgid);
 int proc_getpgid(int pid);
 int proc_getsid(int pid);
 int proc_setsid(void);
 uint32_t proc_umask(uint32_t new_mask);
-void proc_yield(void);
-void proc_tick(uint64_t now_ticks);
-void proc_sleep_ticks(uint64_t ticks_to_sleep);
-long proc_futex_wait(vaddr_t uaddr, uint32_t expected, uint64_t timeout_ticks);
+long proc_futex_wait(vaddr_t uaddr, uint32_t expected, uint64_t deadline);
 long proc_futex_wake(vaddr_t uaddr, int max_wake);
-void proc_exit(int exit_code);
-void proc_exit_thread(int exit_code);
-void proc_exit_group(int exit_code);
-bool proc_has_runnable_user(void);
-int proc_get_exit_code(int pid, int *out_code);
+long proc_futex_requeue(vaddr_t uaddr, vaddr_t uaddr2, int max_wake, int max_requeue);
+void proc_exit_thread(int wstatus) __attribute__((noreturn));
+void proc_exit_group(int wstatus) __attribute__((noreturn));
+bool proc_exited(int pid, int *out_wstatus);
 
-// Signal API
-int proc_send_signal(int target_pid, int sig, bool by_tid);
+// Scheduler (kernel/proc/sched.c)
+void proc_yield(void);
+bool proc_run_one(void);  // Run one process from the idle context; false if none is runnable
+void proc_tick(bool from_user);
+// Sleep on `chan` until woken, releasing `lk` (may be NULL) atomically and re-acquiring it.
+// Returns 0, -ETIMEDOUT once `deadline` (ticks, 0 = none) passes, or, if `intr`, -EINTR.
+int proc_sleep(const void *chan, struct spinlock *lk, uint64_t deadline, bool intr);
+void proc_wakeup(const void *chan);
+// Wake `chan` sleepers and every poll()/select() caller.
+void proc_wakeup_io(const void *chan);
+uint64_t proc_poll_generation(void);
+int proc_poll_sleep(uint64_t generation, uint64_t deadline);
+
+// Sleeping lock for operations too long to spin on
+struct mutex {
+    struct spinlock lk;
+    bool held;
+};
+#define MUTEX_INIT(n) { .lk = SPINLOCK_INIT(n), .held = false }
+void mutex_lock(struct mutex *m);
+void mutex_unlock(struct mutex *m);
+
+// Signals (kernel/proc/signal.c)
+int proc_send_signal(int target_pid, int sig);
+int proc_send_thread_signal(int tgid, int tid, int sig);
 int proc_send_pgrp_signal(int pgid, int sig);
+void signal_force(int sig, int code, vaddr_t addr);
 void signal_deliver(struct trap_frame *f);
-long signal_return(struct trap_frame *f);
+void signal_return(struct trap_frame *f);
+bool signal_blocked_or_ignored(int sig);
+bool proc_pgrp_orphaned(int pgid);
+bool proc_pgrp_in_session(int pgid, int sid);
+long proc_sigtimedwait(uint64_t set, uint64_t deadline, struct ksiginfo *info);
+uint64_t proc_sigpending(void);
+void siginfo_to_user(uint32_t out[32], int sig, const struct ksiginfo *info);
 
 int proc_fd_alloc(struct process *p, struct file *f);
 int proc_fd_alloc_flags(struct process *p, struct file *f, uint8_t fd_flags);

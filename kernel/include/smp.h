@@ -15,7 +15,9 @@ struct cpu {
     struct process *idle;
     int noff;
     bool intena;
+    bool in_irq; // Handling a device interrupt; must not sleep
     volatile bool online;
+    volatile bool idle_waiting; // Parked in wfi; needs an IPI to notice new work
 };
 
 struct spinlock {
@@ -38,6 +40,10 @@ struct cpu *smp_cpu(void);
 struct cpu *smp_cpu_by_id(uint64_t hartid);
 uint64_t smp_boot_hartid(void);
 int smp_online_count(void);
+void smp_send_ipi(uint64_t hart_mask);
+void smp_idle(void);
+void smp_kick_others(void);
+void smp_tlb_shootdown(void);
 
 void push_off(void);
 void pop_off(void);

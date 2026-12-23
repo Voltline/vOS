@@ -1,0 +1,461 @@
+// FILE: user/apps/kernel_test.c
+// Regression tests for signals, FPU context, faults, job control, blocking I/O, and spawning.
+// Usage: kernel_test [case]; `kernel_test spin|hold` are helpers for interactive tests.
+
+#define _GNU_SOURCE
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <ucontext.h>
+#include <unistd.h>
+
+extern char **environ;
+
+#define CHECK(cond)                                                                    \
+    do {                                                                               \
+        if (!(cond)) {                                                                 \
+            printf("  %s:%d: %s (errno=%d)\n", __func__, __LINE__, #cond, errno);      \
+            return 1;                                                                  \
+        }                                                                              \
+    } while (0)
+
+static volatile sig_atomic_t hits;
+static void count(int sig) { (void)sig; hits++; }
+
+static void on_signal(int sig, void (*fn)(int), int flags)
+{
+    struct sigaction sa = {.sa_handler = fn, .sa_flags = flags};
+    sigaction(sig, &sa, NULL);
+}
+
+static double now(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+static void nap(int ms)
+{
+    struct timespec ts = {ms / 1000, ms % 1000 * 1000000L};
+    nanosleep(&ts, NULL);
+}
+
+static int wait_status(pid_t pid)
+{
+    int st = -1;
+    return waitpid(pid, &st, 0) == pid ? st : -1;
+}
+
+// Blocking a signal must hold exactly that signal until it is unblocked.
+static int t_mask(void)
+{
+    const int sigs[] = {SIGCHLD, SIGUSR1, SIGUSR2, SIGTERM, SIGRTMAX};
+    for (size_t i = 0; i < sizeof(sigs) / sizeof(*sigs); i++) {
+        sigset_t set, old, pend;
+        on_signal(sigs[i], count, 0);
+        sigemptyset(&set);
+        sigaddset(&set, sigs[i]);
+        CHECK(sigprocmask(SIG_BLOCK, &set, &old) == 0);
+        hits = 0;
+        CHECK(kill(getpid(), sigs[i]) == 0);
+        CHECK(hits == 0);
+        CHECK(sigpending(&pend) == 0 && sigismember(&pend, sigs[i]) == 1);
+        CHECK(sigprocmask(SIG_SETMASK, &old, NULL) == 0);
+        CHECK(hits == 1);
+        signal(sigs[i], SIG_DFL);
+    }
+    return 0;
+}
+
+static double fp_work(double seed, int rounds)
+{
+    double a = seed, b = seed * 1.5, c = 0.25, acc = 0;
+    for (int i = 0; i < rounds; i++) {
+        a = a * 1.0000001 + c;
+        b = b * 0.9999999 - c;
+        acc += a * b;
+    }
+    return acc;
+}
+
+// Processes and signal handlers doing FP work must not disturb each other's registers.
+static void fp_handler(int sig) { (void)sig; volatile double d = fp_work(9.0, 50); (void)d; hits++; }
+static int t_fpu(void)
+{
+    enum { N = 6, ROUNDS = 3000000 };
+    double expect[N];
+    for (int i = 0; i < N; i++) {
+        expect[i] = fp_work(i + 1.0, ROUNDS);
+    }
+    pid_t pids[N];
+    for (int i = 0; i < N; i++) {
+        if ((pids[i] = fork()) == 0) {
+            on_signal(SIGALRM, fp_handler, SA_RESTART);
+            struct itimerval tv = {{0, 10000}, {0, 10000}};
+            setitimer(ITIMER_REAL, &tv, NULL);
+            _exit(fp_work(i + 1.0, ROUNDS) == expect[i] ? 0 : 1);
+        }
+    }
+    int bad = 0;
+    for (int i = 0; i < N; i++) {
+        bad += wait_status(pids[i]) != 0;
+    }
+    CHECK(bad == 0);
+    return 0;
+}
+
+static void *volatile fault_addr;
+static volatile sig_atomic_t fault_code;
+static void on_segv(int sig, siginfo_t *si, void *uc)
+{
+    ucontext_t *ctx = (ucontext_t *)uc;
+    fault_addr = si->si_addr;
+    fault_code = si->si_code;
+    hits = sig;
+    ctx->uc_mcontext.__gregs[REG_PC] += 4; // Skip the faulting `sd`
+}
+static int recurse(volatile char *p, int depth)
+{
+    volatile char buf[4096];
+    buf[0] = *p;
+    return depth == 0 ? 0 : recurse(buf, depth - 1) + buf[0];
+}
+static void on_overflow(int sig) { (void)sig; _exit(42); }
+
+// Faults kill only the offending process, or run its handler with accurate siginfo.
+static int t_fault(void)
+{
+    pid_t pid = fork();
+    if (pid == 0) {
+        *(volatile int *)8 = 1;
+        _exit(0);
+    }
+    int st = wait_status(pid);
+    CHECK(WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV);
+
+    if ((pid = fork()) == 0) {
+        __asm__ volatile(".word 0");
+        _exit(0);
+    }
+    st = wait_status(pid);
+    CHECK(WIFSIGNALED(st) && WTERMSIG(st) == SIGILL);
+
+    struct sigaction sa = {.sa_sigaction = on_segv, .sa_flags = SA_SIGINFO};
+    CHECK(sigaction(SIGSEGV, &sa, NULL) == 0);
+    hits = 0;
+    __asm__ volatile(".option push\n.option norvc\nsd zero, 0(%0)\n.option pop" ::"r"(0x1230) : "memory");
+    CHECK(hits == SIGSEGV && fault_addr == (void *)0x1230 && fault_code == SEGV_MAPERR);
+    signal(SIGSEGV, SIG_DFL);
+
+    // Stack overflow is recoverable only on an alternate stack.
+    if ((pid = fork()) == 0) {
+        stack_t ss = {.ss_sp = malloc(SIGSTKSZ), .ss_size = SIGSTKSZ};
+        sigaltstack(&ss, NULL);
+        on_signal(SIGSEGV, on_overflow, SA_ONSTACK);
+        char c = 0;
+        _exit(recurse(&c, 100000));
+    }
+    st = wait_status(pid);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 42);
+    return 0;
+}
+
+static int t_status(void)
+{
+    const int codes[] = {0, 1, 127, 130, 143, 191, 255};
+    for (size_t i = 0; i < sizeof(codes) / sizeof(*codes); i++) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            _exit(codes[i]);
+        }
+        int st = wait_status(pid);
+        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == codes[i]);
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        for (;;) pause();
+    }
+    kill(pid, SIGTERM);
+    int st = wait_status(pid);
+    CHECK(WIFSIGNALED(st) && WTERMSIG(st) == SIGTERM);
+    return 0;
+}
+
+static int t_interrupt(void)
+{
+    int p[2];
+    char c;
+    CHECK(pipe(p) == 0);
+    // Without SA_RESTART a blocked read fails with EINTR.
+    on_signal(SIGALRM, count, 0);
+    struct itimerval once = {{0, 0}, {0, 50000}};
+    hits = 0;
+    setitimer(ITIMER_REAL, &once, NULL);
+    CHECK(read(p[0], &c, 1) == -1 && errno == EINTR && hits == 1);
+    // With SA_RESTART it resumes and returns data.
+    on_signal(SIGALRM, count, SA_RESTART);
+    pid_t pid = fork();
+    if (pid == 0) {
+        nap(150);
+        _exit(write(p[1], "x", 1) == 1 ? 0 : 1);
+    }
+    setitimer(ITIMER_REAL, &once, NULL);
+    CHECK(read(p[0], &c, 1) == 1 && c == 'x' && hits == 2);
+    CHECK(wait_status(pid) == 0);
+    // sigsuspend atomically swaps the mask and always reports EINTR.
+    sigset_t block, none;
+    sigemptyset(&none);
+    sigemptyset(&block);
+    sigaddset(&block, SIGUSR1);
+    on_signal(SIGUSR1, count, SA_RESTART);
+    sigprocmask(SIG_BLOCK, &block, NULL);
+    kill(getpid(), SIGUSR1);
+    hits = 0;
+    CHECK(sigsuspend(&none) == -1 && errno == EINTR && hits == 1);
+    kill(getpid(), SIGUSR1);
+    CHECK(hits == 1); // Blocked again
+    siginfo_t si;
+    CHECK(sigwaitinfo(&block, &si) == SIGUSR1 && si.si_pid == getpid());
+    struct timespec shortly = {0, 20000000};
+    CHECK(sigtimedwait(&block, NULL, &shortly) == -1 && errno == EAGAIN);
+    sigprocmask(SIG_UNBLOCK, &block, NULL);
+    // O_NONBLOCK and poll timeouts.
+    fcntl(p[0], F_SETFL, O_NONBLOCK);
+    CHECK(read(p[0], &c, 1) == -1 && errno == EAGAIN);
+    struct pollfd pf = {.fd = p[0], .events = POLLIN};
+    double t0 = now();
+    CHECK(poll(&pf, 1, 100) == 0);
+    CHECK(now() - t0 >= 0.09 && now() - t0 < 1.0);
+    close(p[1]);
+    CHECK(poll(&pf, 1, 1000) == 1 && (pf.revents & POLLHUP));
+    close(p[0]);
+    return 0;
+}
+
+static int t_pipe(void)
+{
+    int p[2];
+    CHECK(pipe(p) == 0);
+    // A short read must return immediately even if its size is a buffer multiple.
+    char buf[8192] = {0};
+    CHECK(write(p[1], buf, 1024) == 1024 && read(p[0], buf, 4096) == 1024);
+    close(p[0]);
+    on_signal(SIGPIPE, count, 0);
+    hits = 0;
+    CHECK(write(p[1], buf, 1) == -1 && errno == EPIPE && hits == 1);
+    close(p[1]);
+    signal(SIGPIPE, SIG_DFL);
+    // An endless writer dies from SIGPIPE once its reader goes away.
+    CHECK(pipe(p) == 0);
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(p[0]);
+        for (;;) (void)!write(p[1], buf, sizeof(buf));
+    }
+    close(p[1]);
+    CHECK(read(p[0], buf, 100) > 0);
+    close(p[0]);
+    int st = wait_status(pid);
+    CHECK(WIFSIGNALED(st) && WTERMSIG(st) == SIGPIPE);
+    return 0;
+}
+
+static void on_chld(int sig) { (void)sig; hits++; }
+static int t_jobs(void)
+{
+    on_signal(SIGCHLD, on_chld, SA_RESTART);
+    hits = 0;
+    pid_t pid = fork();
+    if (pid == 0) {
+        nap(200);
+        _exit(7);
+    }
+    nap(20);
+    int st = 0;
+    CHECK(kill(pid, SIGSTOP) == 0);
+    CHECK(waitpid(pid, &st, WUNTRACED) == pid && WIFSTOPPED(st) && WSTOPSIG(st) == SIGSTOP);
+    CHECK(waitpid(pid, &st, WNOHANG | WUNTRACED) == 0);
+    CHECK(kill(pid, SIGCONT) == 0);
+    CHECK(waitpid(pid, &st, WCONTINUED) == pid && WIFCONTINUED(st));
+    CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 7);
+    CHECK(hits >= 3);
+    // A stopped process can still be killed.
+    if ((pid = fork()) == 0) {
+        for (;;) pause();
+    }
+    kill(pid, SIGSTOP);
+    CHECK(waitpid(pid, &st, WUNTRACED) == pid);
+    kill(pid, SIGKILL);
+    CHECK(waitpid(pid, &st, 0) == pid && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL);
+    signal(SIGCHLD, SIG_DFL);
+    return 0;
+}
+
+static void *idle_thread(void *arg) { for (;;) pause(); return arg; }
+static void *quick_thread(void *arg) { return arg; }
+static int t_threads(void)
+{
+    // Churn through threads: exited stacks and slots must be recycled safely.
+    for (int i = 0; i < 300; i++) {
+        pthread_t t[4];
+        for (int k = 0; k < 4; k++) CHECK(pthread_create(&t[k], NULL, quick_thread, NULL) == 0);
+        for (int k = 0; k < 4; k++) CHECK(pthread_join(t[k], NULL) == 0);
+    }
+    // kill() delivers a process signal exactly once, whatever the thread count.
+    pthread_t idle[3];
+    for (int k = 0; k < 3; k++) CHECK(pthread_create(&idle[k], NULL, idle_thread, NULL) == 0);
+    on_signal(SIGUSR2, count, 0);
+    hits = 0;
+    kill(getpid(), SIGUSR2);
+    nap(50);
+    CHECK(hits == 1);
+    // execve() and exit() from a multithreaded process.
+    pid_t pid = fork();
+    if (pid == 0) {
+        pthread_t t;
+        pthread_create(&t, NULL, idle_thread, NULL);
+        execl("/bin/kernel_test", "kernel_test", "exit9", NULL);
+        _exit(1);
+    }
+    int st = wait_status(pid);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 9);
+    return 0;
+}
+
+static int t_spawn(void)
+{
+    // posix_spawn's child shares memory in musl; its descriptors must stay private.
+    int p[2];
+    CHECK(pipe(p) == 0);
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, p[1], 1);
+    posix_spawn_file_actions_addclose(&fa, p[0]);
+    pid_t pid;
+    char *argv[] = {"calc", "20", "+", "22", NULL};
+    CHECK(posix_spawn(&pid, "/bin/calc", &fa, NULL, argv, environ) == 0);
+    close(p[1]);
+    char buf[16] = {0};
+    CHECK(read(p[0], buf, sizeof(buf) - 1) > 0 && strncmp(buf, "42", 2) == 0);
+    CHECK(wait_status(pid) == 0);
+    close(p[0]);
+    CHECK(posix_spawn(&pid, "/bin/missing", NULL, NULL, argv, environ) == ENOENT);
+    // Orphans are reaped, so process slots do not run out.
+    for (int i = 0; i < 100; i++) {
+        if ((pid = fork()) == 0) {
+            if (fork() == 0) _exit(0);
+            _exit(0);
+        }
+        CHECK(pid > 0 && wait_status(pid) == 0);
+    }
+    return 0;
+}
+
+static int t_tcp(void)
+{
+    enum { TOTAL = 200000 };
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(19100)};
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(bind(srv, (struct sockaddr *)&a, sizeof(a)) == 0 && listen(srv, 4) == 0);
+    pid_t pid = fork();
+    if (pid == 0) {
+        int c = socket(AF_INET, SOCK_STREAM, 0);
+        if (connect(c, (struct sockaddr *)&a, sizeof(a)) != 0) _exit(1);
+        static unsigned char data[TOTAL];
+        for (int i = 0; i < TOTAL; i++) data[i] = (unsigned char)(i * 7 + (i >> 8));
+        for (int off = 0; off < TOTAL;) {
+            ssize_t n = write(c, data + off, (size_t)(TOTAL - off));
+            if (n <= 0) _exit(2);
+            off += (int)n;
+        }
+        shutdown(c, SHUT_WR);
+        char ok = 0;
+        _exit(read(c, &ok, 1) == 1 && ok == 'k' ? 0 : 3); // Half-close keeps the other direction
+    }
+    int c = accept(srv, NULL, NULL);
+    CHECK(c >= 0);
+    int got = 0, bad = 0;
+    unsigned char buf[3000];
+    ssize_t n;
+    while ((n = read(c, buf, sizeof(buf))) > 0) {
+        for (ssize_t i = 0; i < n; i++, got++) bad += buf[i] != (unsigned char)(got * 7 + (got >> 8));
+        if (got < 20000) nap(1); // Let the sender fill the window
+    }
+    CHECK(got == TOTAL && bad == 0);
+    CHECK(write(c, "k", 1) == 1);
+    CHECK(wait_status(pid) == 0);
+    close(c);
+    close(srv);
+    return 0;
+}
+
+// Sleeping must not consume CPU, and the wall clock must be plausible.
+static int t_time(void)
+{
+    CHECK(time(NULL) > 1700000000);
+    struct rusage r0, r1;
+    getrusage(RUSAGE_SELF, &r0);
+    double t0 = now();
+    nap(300);
+    double dt = now() - t0;
+    getrusage(RUSAGE_SELF, &r1);
+    CHECK(dt >= 0.3 && dt < 1.0);
+    long cpu_us = (r1.ru_utime.tv_sec - r0.ru_utime.tv_sec) * 1000000L + r1.ru_utime.tv_usec - r0.ru_utime.tv_usec;
+    CHECK(cpu_us < 100000);
+    return 0;
+}
+
+// User code must not be able to map over or reach kernel memory.
+static int t_protect(void)
+{
+    CHECK(mmap((void *)0x80200000UL, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED);
+    pid_t pid = fork();
+    if (pid == 0) {
+        _exit(*(volatile char *)0x80200000UL);
+    }
+    int st = wait_status(pid);
+    CHECK(WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV);
+    return 0;
+}
+
+static const struct { const char *name; int (*fn)(void); } tests[] = {
+    {"mask", t_mask}, {"fpu", t_fpu}, {"fault", t_fault}, {"status", t_status},
+    {"interrupt", t_interrupt}, {"pipe", t_pipe}, {"jobs", t_jobs}, {"threads", t_threads},
+    {"spawn", t_spawn}, {"tcp", t_tcp}, {"time", t_time}, {"protect", t_protect},
+};
+
+int main(int argc, char **argv)
+{
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    if (argc > 1 && strcmp(argv[1], "exit9") == 0) return 9;
+    if (argc > 1 && strcmp(argv[1], "spin") == 0) { puts("spinning"); for (;;) {} }
+    if (argc > 1 && strcmp(argv[1], "hold") == 0) { puts("holding"); nap(60000); return 0; }
+    int failed = 0, ran = 0;
+    for (size_t i = 0; i < sizeof(tests) / sizeof(*tests); i++) {
+        if (argc > 1 && strcmp(argv[1], tests[i].name) != 0) continue;
+        double t0 = now();
+        int bad = tests[i].fn();
+        printf("  %-10s %s (%.2fs)\n", tests[i].name, bad ? "FAIL" : "ok", now() - t0);
+        failed += bad;
+        ran++;
+    }
+    printf("[TEST] kernel_test: %s (%d/%d)\n", failed ? "FAIL" : "PASS", ran - failed, ran);
+    return failed != 0;
+}

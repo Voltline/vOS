@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Headless QEMU boot, VirtIO-blk vFS persistence, L25, musl, and shell smoke runner."""
+"""Headless QEMU smoke runner.
+
+Each group boots its own QEMU on a private copy of the disk image, so groups are
+independent and run in parallel. Usage: smoke.py [kernel.elf] [disk.img] [group...]
+"""
 
 import os
 import select
@@ -8,82 +12,10 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 
-
-BOOT1_COMMANDS = (
-    "uname\n"
-    "export TEST_VAR=vos-env-ok\n"
-    "env\n"
-    "ls /bin | grep sh | wc\n"
-    "musl_test alpha beta\n"
-    "mkdir /home/sub\n"
-    "cd /home/sub\n"
-    "pwd\n"
-    "echo persist-vFS-2026 > note.txt\n"
-    "mv note.txt ../renamed.txt\n"
-    "echo temp-del > trash.txt\n"
-    "rm trash.txt\n"
-    "cd ..\n"
-    "pwd\n"
-    "stat renamed.txt\n"
-    "wc < renamed.txt > /tmp/wc.out\n"
-    "cat /tmp/wc.out\n"
-    "cat renamed.txt\n"
-    "rmdir sub\n"
-    "mkdir /home/keep\n"
-    "echo kept-in-dir > /home/keep/info.txt\n"
-    "echo line-two >> /home/keep/info.txt\n"
-    "cat < /home/keep/info.txt | grep line-two | wc\n"
-    "touch /home/keep/empty.txt\n"
-    "cp /home/keep/info.txt /tmp/info_copy.txt\n"
-    "head -n 1 /tmp/info_copy.txt\n"
-    "tail -n 1 /tmp/info_copy.txt\n"
-    "cat /tmp/info_copy.txt | nl\n"
-    "tree /home\n"
-    "echo beta > /tmp/items.txt\n"
-    "echo alpha >> /tmp/items.txt\n"
-    "echo beta >> /tmp/items.txt\n"
-    "sort /tmp/items.txt | uniq -c\n"
-    "find /home -name empty\n"
-    "hexdump /home/renamed.txt\n"
-    "calc 6 x 7\n"
-    "cpp_test\n"
-    "smp_test\n"
-    "net_test\n"
-    "posix_test\n"
-    "bash --version | head -n 1\n"
-    "bash\n"
-    "arr=(10 20 30); sum=0; for x in \"${arr[@]}\"; do sum=$((sum + x)); done\n"
-    "add_calc() { calc \"$1\" + \"$2\"; }\n"
-    "res=$(add_calc 100 23)\n"
-    "echo \"BASH_OK:$sum:$res\"\n"
-    "if (echo vos-bash | grep bash | wc | grep 1 > /dev/null); then echo SUBSHELL_PIPE_OK; fi\n"
-    "printf '#!/bin/bash\\necho SHEBANG_OK:%s\\n' '$1' > /tmp/hi.sh\n"
-    "/tmp/hi.sh vOS52\n"
-    "exit\n"
-    "vlangc /home/calc.vl -emit-ir -o /tmp/calc.ll\n"
-    "grep target /tmp/calc.ll\n"
-    "grep __vlang_user_main /tmp/calc.ll | head -n 1\n"
-    "llc -mtriple=riscv64-unknown-linux-musl -march=riscv64 -mattr=+m,+a,+f,+d,+c -filetype=obj /tmp/calc.ll -o /tmp/calc.o\n"
-    "ld.lld -static --gc-sections /usr/lib/crt1.o /usr/lib/crti.o /tmp/calc.o /usr/lib/libl25rt.a /usr/lib/libc.a /usr/lib/libclang_rt.builtins.a /usr/lib/crtn.o -o /tmp/my_calc\n"
-    "/tmp/my_calc 100 + 234\n"
-    "vlangc /home/calc.vl -o /tmp/my_calc_1cmd\n"
-    "/tmp/my_calc_1cmd 500 + 277\n"
-    "vlang_tool hello-vlang\n"
-    "l25_hello\n"
-    "exit\n"
-)
-
-BOOT2_COMMANDS = (
-    "cat /home/renamed.txt\n"
-    "cat /home/keep/info.txt\n"
-    "stat /home/sub\n"
-    "cd /home/keep\n"
-    "cat ../renamed.txt\n"
-    "exit\n"
-)
-
-BOOT1_REQUIRED = [
+# Markers every boot must print.
+BOOT_REQUIRED = [
     "Welcome to vOS (RV64)!",
     "[INIT] PMM ready:",
     "[INIT] Sv39 VMM enabled:",
@@ -100,6 +32,53 @@ BOOT1_REQUIRED = [
     "[L25] hello from L25 on vOS RV64!",
     "[TEST] l25: PASS",
     "=== vOS Interactive Shell (/bin/sh) ===",
+    "[SH] bye",
+    "[TEST] kernel: PASS",
+]
+
+CORE_COMMANDS = [
+    "uname",
+    "export TEST_VAR=vos-env-ok",
+    "env",
+    "ls /bin | grep sh | wc",
+    "musl_test alpha beta",
+    "mkdir /home/sub",
+    "cd /home/sub",
+    "pwd",
+    "echo persist-vFS-2026 > note.txt",
+    "mv note.txt ../renamed.txt",
+    "echo temp-del > trash.txt",
+    "rm trash.txt",
+    "cd ..",
+    "pwd",
+    "stat renamed.txt",
+    "wc < renamed.txt > /tmp/wc.out",
+    "cat /tmp/wc.out",
+    "cat renamed.txt",
+    "rmdir sub",
+    "mkdir /home/keep",
+    "echo kept-in-dir > /home/keep/info.txt",
+    "echo line-two >> /home/keep/info.txt",
+    "cat < /home/keep/info.txt | grep line-two | wc",
+    "touch /home/keep/empty.txt",
+    "cp /home/keep/info.txt /tmp/info_copy.txt",
+    "head -n 1 /tmp/info_copy.txt",
+    "tail -n 1 /tmp/info_copy.txt",
+    "cat /tmp/info_copy.txt | nl",
+    "tree /home",
+    "echo beta > /tmp/items.txt",
+    "echo alpha >> /tmp/items.txt",
+    "echo beta >> /tmp/items.txt",
+    "sort /tmp/items.txt | uniq -c",
+    "find /home -name empty",
+    "hexdump /home/renamed.txt",
+    "calc 6 x 7",
+    "vlang_tool hello-vlang",
+    "l25_hello",
+    "exit",
+]
+
+CORE_REQUIRED = [
     "vOS vos-rv64 0.4.0 riscv64",
     "PATH=/bin",
     "TEST_VAR=vos-env-ok",
@@ -120,6 +99,32 @@ BOOT1_REQUIRED = [
     "/home/keep/empty.txt",
     "70 65 72 73 69 73 74 2d",
     "42",
+    "[VLANG] hello from vLang (.vl) on vOS RV64!",
+    "env=vos-env-ok even_sum=30 cls=pos",
+    "[VLANG] arg1=hello-vlang",
+    "[VLANG] file='vLang-on-vOS!' size=13",
+    "[TEST] vlang: PASS",
+]
+
+POSIX_COMMANDS = [
+    "cpp_test",
+    "smp_test",
+    "net_test",
+    "posix_test",
+    "bash --version | head -n 1",
+    "bash",
+    'arr=(10 20 30); sum=0; for x in "${arr[@]}"; do sum=$((sum + x)); done',
+    'add_calc() { calc "$1" + "$2"; }',
+    "res=$(add_calc 100 23)",
+    'echo "BASH_OK:$sum:$res"',
+    "if (echo vos-bash | grep bash | wc | grep 1 > /dev/null); then echo SUBSHELL_PIPE_OK; fi",
+    "printf '#!/bin/bash\\necho SHEBANG_OK:%s\\n' '$1' > /tmp/hi.sh",
+    "/tmp/hi.sh vOS52",
+    "exit",
+    "exit",
+]
+
+POSIX_REQUIRED = [
     "[CPP] hello from C++20 libc++ on vOS RV64!",
     "[TEST] cpp: PASS",
     "[SMP] pthreads=4 counter=10000 signals=2",
@@ -132,20 +137,38 @@ BOOT1_REQUIRED = [
     "BASH_OK:60:123",
     "SUBSHELL_PIPE_OK",
     "SHEBANG_OK:vOS52",
+]
+
+TOOLCHAIN_COMMANDS = [
+    "vlangc /home/calc.vl -emit-ir -o /tmp/calc.ll",
+    "grep target /tmp/calc.ll",
+    "grep __vlang_user_main /tmp/calc.ll | head -n 1",
+    "llc -mtriple=riscv64-unknown-linux-musl -march=riscv64 -mattr=+m,+a,+f,+d,+c -filetype=obj /tmp/calc.ll -o /tmp/calc.o",
+    "ld.lld -static --gc-sections /usr/lib/crt1.o /usr/lib/crti.o /tmp/calc.o /usr/lib/libl25rt.a /usr/lib/libc.a /usr/lib/libclang_rt.builtins.a /usr/lib/crtn.o -o /tmp/my_calc",
+    "/tmp/my_calc 100 + 234",
+    "vlangc /home/calc.vl -o /tmp/my_calc_1cmd",
+    "/tmp/my_calc_1cmd 500 + 277",
+    "exit",
+]
+
+TOOLCHAIN_REQUIRED = [
     'target triple = "riscv64-unknown-linux-musl"',
     "define i32 @__vlang_user_main()",
     "334",
     "777",
-    "[VLANG] hello from vLang (.vl) on vOS RV64!",
-    "env=vos-env-ok even_sum=30 cls=pos",
-    "[VLANG] arg1=hello-vlang",
-    "[VLANG] file='vLang-on-vOS!' size=13",
-    "[TEST] vlang: PASS",
-    "[SH] bye",
-    "[TEST] kernel: PASS",
 ]
 
-BOOT2_REQUIRED = [
+# Second boot of the core group's disk: verifies persistence across reboots.
+PERSIST_COMMANDS = [
+    "cat /home/renamed.txt",
+    "cat /home/keep/info.txt",
+    "stat /home/sub",
+    "cd /home/keep",
+    "cat ../renamed.txt",
+    "exit",
+]
+
+PERSIST_REQUIRED = [
     "=== vOS Interactive Shell (/bin/sh) ===",
     "persist-vFS-2026",
     "kept-in-dir",
@@ -155,111 +178,124 @@ BOOT2_REQUIRED = [
     "[TEST] kernel: PASS",
 ]
 
-FORBIDDEN_MARKERS = [
-    "PANIC:",
-    "FAIL",
+KERNEL_COMMANDS = ["kernel_test", "exit"]
+KERNEL_REQUIRED = ["[TEST] kernel_test: PASS"]
+
+# Real terminal job control. A (marker, text) step waits for new output containing the marker
+# before typing the text verbatim.
+JOBS_COMMANDS = [
+    "bash --norc",
+    ("bash-5.2#", "kernel_test spin\n"),
+    ("spinning", "\x03"),
+    ("bash-5.2#", "echo int=$?\n"),
+    ("int=130", "kernel_test hold\n"),
+    ("holding", "\x1a"),
+    ("Stopped", "jobs; echo tstp=$?\n"),
+    ("tstp=0", "bg %1\n"),
+    ("bash-5.2#", "fg %1\n"),
+    ("kernel_test hold", "\x03"),
+    ("bash-5.2#", "echo fg=$?\n"),
+    ("fg=130", "kernel_test hold & sleep_pid=$!\n"),
+    ("holding", "kill $sleep_pid; wait $sleep_pid; echo kill=$?\n"),
+    ("kill=143", "exit\n"),
+    ("vOS> ", "exit\n"),
 ]
+JOBS_REQUIRED = []
+
+GROUPS = {
+    "core": [(CORE_COMMANDS, CORE_REQUIRED), (PERSIST_COMMANDS, PERSIST_REQUIRED)],
+    "posix": [(POSIX_COMMANDS, POSIX_REQUIRED)],
+    "kernel": [(KERNEL_COMMANDS, KERNEL_REQUIRED)],
+    "jobs": [(JOBS_COMMANDS, JOBS_REQUIRED)],
+    "toolchain": [(TOOLCHAIN_COMMANDS, TOOLCHAIN_REQUIRED)],
+}
+
+FORBIDDEN_MARKERS = ["PANIC:", "FAIL"]
+BOOT_TIMEOUT = 60.0
+IDLE_TIMEOUT = 20.0  # Longest silent stretch in a healthy run is a few seconds
 
 
-def run_boot(kernel_elf: str, disk_img: str, commands: str, wait_idle: float) -> str:
-    cmd = [
-        "qemu-system-riscv64",
-        "-machine", "virt",
-        "-smp", "2",
-        "-m", "512M",
-        "-bios", "default",
-        "-nographic",
-        "--no-reboot",
-        "-drive", f"file={disk_img},format=raw,if=none,id=hd0",
-        "-device", "virtio-blk-device,drive=hd0",
-        "-netdev", "user,id=net0",
-        "-device", "virtio-net-device,netdev=net0",
-        "-kernel", kernel_elf,
-    ]
-
+def run_boot(kernel_elf: str, disk_img: str, commands: list) -> str:
     proc = subprocess.Popen(
-        cmd,
+        [
+            "qemu-system-riscv64",
+            "-machine", "virt",
+            "-smp", "2",
+            "-m", "512M",
+            "-bios", "default",
+            "-nographic",
+            "--no-reboot",
+            "-drive", f"file={disk_img},format=raw,if=none,id=hd0",
+            "-device", "virtio-blk-device,drive=hd0",
+            "-netdev", "user,id=net0",
+            "-device", "virtio-net-device,netdev=net0",
+            "-kernel", kernel_elf,
+        ],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
-
-    chunks = []
-    sent = False
-    deadline = time.monotonic() + 60.0
+    output = ""
+    steps = [c if isinstance(c, tuple) else ("", c + "\n") for c in commands]
+    steps[0] = ("vOS> ", steps[0][1])
+    seen = 0  # Output before this offset has been matched already
+    deadline = time.monotonic() + BOOT_TIMEOUT
+    last_output = time.monotonic()
     fd = proc.stdout.fileno()
-
     try:
-        while time.monotonic() < deadline:
+        while time.monotonic() < min(deadline, last_output + IDLE_TIMEOUT):
             ready, _, _ = select.select([fd], [], [], 0.1)
-            if ready:
-                data = os.read(fd, 4096)
-                if not data:
-                    break
-                chunks.append(data.decode("utf-8", errors="replace"))
-                full = "".join(chunks)
-                if not sent and "vOS> " in full:
-                    if wait_idle > 0:
-                        time.sleep(wait_idle)
-                    proc.stdin.write(commands.encode("utf-8"))
-                    proc.stdin.flush()
-                    sent = True
-                if "[TEST] kernel: PASS" in full:
-                    break
+            if not ready:
+                continue
+            data = os.read(fd, 65536)
+            if not data:
+                break
+            last_output = time.monotonic()
+            output += data.decode("utf-8", errors="replace")
+            while steps and (at := output.find(steps[0][0], seen)) >= 0:
+                marker, text = steps.pop(0)
+                seen = at + len(marker)
+                proc.stdin.write(text.encode())
+                proc.stdin.flush()
+            if "[TEST] kernel: PASS" in output or "PANIC:" in output:
+                break
+        else:
+            output += f"\n<waiting for {steps[0][0]!r}>" if steps else ""
+            output += "\n<timed out>\n"
     finally:
         proc.kill()
         proc.wait()
+    return output
 
-    return "".join(chunks)
 
-
-def check_output(label: str, output: str, required: list[str]) -> bool:
-    for bad in FORBIDDEN_MARKERS:
-        if bad in output:
-            print(output)
-            print(f"{label} FAILED: found forbidden marker {bad!r}", file=sys.stderr)
-            return False
-    missing = [m for m in required if m not in output]
-    if missing:
-        print(output)
-        print(f"{label} FAILED: missing markers {missing}", file=sys.stderr)
-        return False
-    return True
+def run_group(name: str, kernel_elf: str, disk_img: str) -> tuple[bool, str]:
+    start = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="vos_smoke_") as tmp:
+        disk = os.path.join(tmp, "disk.img")
+        shutil.copyfile(disk_img, disk)
+        for boot, (commands, required) in enumerate(GROUPS[name], 1):
+            output = run_boot(kernel_elf, disk, commands)
+            bad = [m for m in FORBIDDEN_MARKERS if m in output]
+            missing = [m for m in BOOT_REQUIRED + required if m not in output]
+            if bad or missing:
+                return False, (f"{output}\n{name} (boot {boot}) FAILED: "
+                               f"forbidden={bad} missing={missing}")
+    return True, f"{name}: PASS ({time.monotonic() - start:.1f}s)"
 
 
 def main() -> int:
     kernel_elf = sys.argv[1] if len(sys.argv) > 1 else "build/kernel.elf"
     disk_img = sys.argv[2] if len(sys.argv) > 2 else "build/disk.img"
-
-    with tempfile.NamedTemporaryFile(prefix="vos_disk_", suffix=".img", delete=False) as tf:
-        tmp_disk = tf.name
-    shutil.copyfile(disk_img, tmp_disk)
-
-    try:
-        out1 = run_boot(kernel_elf, tmp_disk, BOOT1_COMMANDS, wait_idle=0.25)
-        if not check_output("BOOT 1", out1, BOOT1_REQUIRED):
-            return 1
-
-        out2 = run_boot(kernel_elf, tmp_disk, BOOT2_COMMANDS, wait_idle=0.05)
-        if not check_output("BOOT 2 (PERSISTENCE)", out2, BOOT2_REQUIRED):
-            return 1
-
-        print("--- Boot 1 Summary ---")
-        for line in out1.splitlines():
-            if any(tag in line for tag in (
-                "Welcome to vOS", "[INIT]", "[MUSL]", "[L25]", "[TEST]",
-                "[SH]", "vOS> ", "vOS vos-rv64", "persist-vFS-2026",
-            )):
-                print(line)
-        print("--- Boot 2 Persistence Check ---")
-        for line in out2.splitlines():
-            if any(tag in line for tag in ("vOS> ", "persist-vFS-2026", "[SH]", "[TEST] kernel:")):
-                print(line)
-        print("SMOKE TEST PASSED (INCLUDING REBOOT PERSISTENCE)")
-        return 0
-    finally:
-        if os.path.exists(tmp_disk):
-            os.remove(tmp_disk)
+    names = sys.argv[3:] or list(GROUPS)
+    # Each guest has two harts, so cap concurrency at half of the host CPUs.
+    workers = max(1, min(len(names), (os.cpu_count() or 2) // 2))
+    ok = True
+    with ThreadPoolExecutor(workers) as pool:
+        for passed, report in pool.map(lambda n: run_group(n, kernel_elf, disk_img), names):
+            print(report)
+            ok = ok and passed
+    print("SMOKE TEST PASSED (INCLUDING REBOOT PERSISTENCE)" if ok else "SMOKE TEST FAILED")
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

@@ -19,7 +19,9 @@
 
 // scause values
 #define SCAUSE_INTERRUPT_BIT (1UL << 63)
+#define SCAUSE_IRQ_S_SOFT    1UL
 #define SCAUSE_IRQ_S_TIMER   5UL
+#define SCAUSE_IRQ_S_EXT     9UL
 #define SCAUSE_EXC_ECALL_U   8UL
 
 // QEMU virt aclint-mtimer frequency is 10 MHz -> 10 ms timeslice = 100,000 ticks.

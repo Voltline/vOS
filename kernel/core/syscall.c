@@ -7,10 +7,11 @@
 #include "net.h"
 #include "proc.h"
 #include "trap.h"
+#include "tty.h"
 #include "vfs.h"
 
 #define SYS_PATH_MAX   256
-#define SYS_IO_BUF_MAX 1024
+#define SYS_IO_BUF_MAX 4096
 #define TIMEBASE_HZ    10000000UL // QEMU virt 10 MHz mtimer
 
 struct sbiret sbi_call(
@@ -52,6 +53,64 @@ uint64_t read_time(void)
     uint64_t t;
     __asm__ __volatile__("rdtime %0" : "=r"(t));
     return t;
+}
+
+// ===== Time =====
+
+static uint64_t realtime_offset_ns = 0; // Wall-clock time at boot
+
+static uint64_t monotonic_ns(void)
+{
+    return read_time() * (1000000000UL / TIMEBASE_HZ);
+}
+
+static uint64_t clock_ns(int clock_id)
+{
+    switch (clock_id) {
+    case 0: // CLOCK_REALTIME
+    case 5: // CLOCK_REALTIME_COARSE
+        if (realtime_offset_ns == 0) {
+            // Goldfish RTC: reading the low word latches the high word.
+            volatile uint32_t *rtc = (volatile uint32_t *)MMIO_VA(0x00101000UL);
+            uint64_t lo = rtc[0];
+            uint64_t hi = rtc[1];
+            realtime_offset_ns = ((hi << 32) | lo) - monotonic_ns();
+        }
+        return realtime_offset_ns + monotonic_ns();
+    case 2:   // CLOCK_PROCESS_CPUTIME_ID
+    case 3: { // CLOCK_THREAD_CPUTIME_ID
+        const struct proc_group *g = proc_current()->group;
+        return (g->utime + g->stime) * 10000000UL;
+    }
+    default:
+        return monotonic_ns();
+    }
+}
+
+// Read a timespec as nanoseconds. Returns 0, -EFAULT, or -EINVAL.
+static int read_timespec(vaddr_t va, uint64_t *out_ns)
+{
+    struct timespec ts;
+    if (!copy_from_user(proc_current()->root_pt, &ts, va, sizeof(ts))) {
+        return -EFAULT;
+    }
+    if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000L) {
+        return -EINVAL;
+    }
+    uint64_t sec = (uint64_t)ts.tv_sec < 0xffffffffUL ? (uint64_t)ts.tv_sec : 0xffffffffUL;
+    *out_ns = sec * 1000000000UL + (uint64_t)ts.tv_nsec;
+    return 0;
+}
+
+// Convert a relative timeout to a tick deadline (never 0). A restarted syscall keeps its
+// original deadline, so stopping and continuing a process does not extend its sleep.
+static uint64_t deadline_after(uint64_t ns)
+{
+    struct process *p = proc_current();
+    if (!p->restarting) {
+        p->restart_deadline = (monotonic_ns() + ns + 9999999UL) / 10000000UL;
+    }
+    return p->restart_deadline;
 }
 
 static int resolve_user_path(struct process *p, int dirfd, vaddr_t path_va,
@@ -322,6 +381,8 @@ static long sys_pipe2(vaddr_t pipefd_va, int flags)
         return err;
     }
 
+    rf->flags |= flags & O_NONBLOCK;
+    wf->flags |= flags & O_NONBLOCK;
     uint8_t fd_flags = (flags & O_CLOEXEC) ? FD_CLOEXEC : 0;
     int rfd = proc_fd_alloc_flags(p, rf, fd_flags);
     if (rfd < 0) {
@@ -355,8 +416,8 @@ static long sys_getdents64(int fd, vaddr_t buf_va, size_t count)
     if (count == 0) {
         return 0;
     }
-    size_t cap = (count < SYS_IO_BUF_MAX) ? count : SYS_IO_BUF_MAX;
-    uint8_t kbuf[SYS_IO_BUF_MAX];
+    size_t cap = (count < 1024) ? count : 1024;
+    uint8_t kbuf[1024];
     ssize_t n = vfs_getdents64(f, kbuf, cap);
     if (n <= 0) {
         return (long)n;
@@ -376,67 +437,93 @@ static long sys_lseek(int fd, int64_t offset, int whence)
     return vfs_lseek(f, offset, whence);
 }
 
-static long sys_read(int fd, vaddr_t buf_va, size_t count)
+// Read into user memory. Files are read until `count` is satisfied; pipes, terminals, and
+// sockets return whatever a single operation yields.
+static long read_common(int fd, vaddr_t buf_va, size_t count, bool positioned, size_t offset)
 {
     struct process *p = proc_current();
     struct file *f = proc_fd_get(p, fd);
     if (!f) {
         return -EBADF;
     }
+    if (positioned && f->vnode->type != VNODE_FILE) {
+        return -ESPIPE;
+    }
     if (count == 0) {
         return 0;
     }
-
-    uint8_t kbuf[SYS_IO_BUF_MAX];
+    size_t buf_size = count < SYS_IO_BUF_MAX ? count : SYS_IO_BUF_MAX;
+    uint8_t *kbuf = (uint8_t *)kmalloc(buf_size);
     size_t total = 0;
-    while (total < count) {
-        size_t chunk = (count - total < sizeof(kbuf)) ? (count - total) : sizeof(kbuf);
-        ssize_t n = vfs_read(f, kbuf, chunk);
-        if (n < 0) {
-            return total > 0 ? (long)total : (long)n;
-        }
-        if (n == 0) {
+    long err = 0;
+    do {
+        size_t chunk = (count - total < buf_size) ? (count - total) : buf_size;
+        ssize_t n = positioned ? vfs_pread(f, kbuf, chunk, offset + total) : vfs_read(f, kbuf, chunk);
+        if (n <= 0) {
+            err = (long)n;
             break;
         }
         if (!copy_to_user(p->root_pt, buf_va + total, kbuf, (size_t)n)) {
-            return total > 0 ? (long)total : -EFAULT;
+            err = -EFAULT;
+            break;
+        }
+        total += (size_t)n;
+        if ((size_t)n < chunk) {
+            break;
+        }
+    } while (total < count && f->vnode->type == VNODE_FILE);
+    kfree(kbuf);
+    return total > 0 ? (long)total : err;
+}
+
+static long write_common(int fd, vaddr_t buf_va, size_t count, bool positioned, size_t offset)
+{
+    struct process *p = proc_current();
+    struct file *f = proc_fd_get(p, fd);
+    if (!f) {
+        return -EBADF;
+    }
+    if (positioned && f->vnode->type != VNODE_FILE) {
+        return -ESPIPE;
+    }
+    if (count == 0) {
+        return 0;
+    }
+    size_t buf_size = count < SYS_IO_BUF_MAX ? count : SYS_IO_BUF_MAX;
+    uint8_t *kbuf = (uint8_t *)kmalloc(buf_size);
+    size_t total = 0;
+    long err = 0;
+    while (total < count) {
+        size_t chunk = (count - total < buf_size) ? (count - total) : buf_size;
+        if (!copy_from_user(p->root_pt, kbuf, buf_va + total, chunk)) {
+            err = -EFAULT;
+            break;
+        }
+        ssize_t n = positioned ? vfs_pwrite(f, kbuf, chunk, offset + total) : vfs_write(f, kbuf, chunk);
+        if (n < 0) {
+            err = (long)n;
+            break;
         }
         total += (size_t)n;
         if ((size_t)n < chunk) {
             break;
         }
     }
-    return (long)total;
+    kfree(kbuf);
+    if (err == -EPIPE) {
+        proc_send_thread_signal(p->tgid, p->pid, SIGPIPE);
+    }
+    return total > 0 ? (long)total : err;
+}
+
+static long sys_read(int fd, vaddr_t buf_va, size_t count)
+{
+    return read_common(fd, buf_va, count, false, 0);
 }
 
 static long sys_write(int fd, vaddr_t buf_va, size_t count)
 {
-    struct process *p = proc_current();
-    struct file *f = proc_fd_get(p, fd);
-    if (!f) {
-        return -EBADF;
-    }
-    if (count == 0) {
-        return 0;
-    }
-
-    uint8_t kbuf[SYS_IO_BUF_MAX];
-    size_t total = 0;
-    while (total < count) {
-        size_t chunk = (count - total < sizeof(kbuf)) ? (count - total) : sizeof(kbuf);
-        if (!copy_from_user(p->root_pt, kbuf, buf_va + total, chunk)) {
-            return total > 0 ? (long)total : -EFAULT;
-        }
-        ssize_t n = vfs_write(f, kbuf, chunk);
-        if (n < 0) {
-            return total > 0 ? (long)total : (long)n;
-        }
-        total += (size_t)n;
-        if ((size_t)n < chunk) {
-            break;
-        }
-    }
-    return (long)total;
+    return write_common(fd, buf_va, count, false, 0);
 }
 
 static long sys_readv(int fd, vaddr_t iov_va, int iovcnt)
@@ -486,77 +573,21 @@ static long sys_writev(int fd, vaddr_t iov_va, int iovcnt)
             return total > 0 ? total : n;
         }
         total += n;
+        if ((size_t)n < iov.iov_len) {
+            break;
+        }
     }
     return total;
 }
 
 static long sys_pread64(int fd, vaddr_t buf_va, size_t count, int64_t offset)
 {
-    if (offset < 0) {
-        return -EINVAL;
-    }
-    struct process *p = proc_current();
-    struct file *f = proc_fd_get(p, fd);
-    if (!f || !f->vnode || !f->vnode->ops || !f->vnode->ops->read) {
-        return -EBADF;
-    }
-    if (count == 0) {
-        return 0;
-    }
-
-    uint8_t kbuf[SYS_IO_BUF_MAX];
-    size_t total = 0;
-    while (total < count) {
-        size_t chunk = (count - total < sizeof(kbuf)) ? (count - total) : sizeof(kbuf);
-        ssize_t n = f->vnode->ops->read(f->vnode, (size_t)offset + total, kbuf, chunk);
-        if (n < 0) {
-            return total > 0 ? (long)total : (long)n;
-        }
-        if (n == 0) {
-            break;
-        }
-        if (!copy_to_user(p->root_pt, buf_va + total, kbuf, (size_t)n)) {
-            return total > 0 ? (long)total : -EFAULT;
-        }
-        total += (size_t)n;
-        if ((size_t)n < chunk) {
-            break;
-        }
-    }
-    return (long)total;
+    return offset < 0 ? -EINVAL : read_common(fd, buf_va, count, true, (size_t)offset);
 }
 
 static long sys_pwrite64(int fd, vaddr_t buf_va, size_t count, int64_t offset)
 {
-    if (offset < 0) {
-        return -EINVAL;
-    }
-    struct process *p = proc_current();
-    struct file *f = proc_fd_get(p, fd);
-    if (!f || !f->vnode || !f->vnode->ops || !f->vnode->ops->write) {
-        return -EBADF;
-    }
-    if (count == 0) {
-        return 0;
-    }
-
-    uint8_t kbuf[SYS_IO_BUF_MAX];
-    size_t total = 0;
-    while (total < count) {
-        size_t chunk = (count - total < sizeof(kbuf)) ? (count - total) : sizeof(kbuf);
-        if (!copy_from_user(p->root_pt, kbuf, buf_va + total, chunk)) {
-            return total > 0 ? (long)total : -EFAULT;
-        }
-        ssize_t n = f->vnode->ops->write(f->vnode, (size_t)offset + total, kbuf, chunk);
-        if (n < 0) {
-            return total > 0 ? (long)total : (long)n;
-        }
-        total += (size_t)n;
-        if ((size_t)n < chunk) {
-            break;
-        }
-    }
-    return (long)total;
+    return offset < 0 ? -EINVAL : write_common(fd, buf_va, count, true, (size_t)offset);
 }
 
 static long sys_fstat(int fd, vaddr_t stat_va)
@@ -605,113 +636,161 @@ struct linux_pollfd {
     int16_t revents;
 };
 
-static long sys_ppoll(vaddr_t fds_va, size_t nfds, vaddr_t tmo_va)
+// Install a temporary signal mask for sigsuspend/ppoll/pselect. signal_deliver() restores the
+// original one, after any handler that the temporary mask lets through.
+static void set_temporary_mask(uint64_t mask)
 {
-    if (nfds > 64) {
-        return -EINVAL;
-    }
     struct process *p = proc_current();
-    struct linux_pollfd kfds[64];
-    if (nfds > 0 && !copy_from_user(p->root_pt, kfds, fds_va, nfds * sizeof(struct linux_pollfd))) {
-        return -EFAULT;
-    }
+    p->saved_mask = p->sig_mask;
+    p->restore_mask = true;
+    p->sig_mask = mask & ~SIG_UNMASKABLE;
+}
 
-    bool has_timeout = false;
-    uint64_t deadline = 0;
-    if (tmo_va != 0) {
-        struct timespec ts;
-        if (!copy_from_user(p->root_pt, &ts, tmo_va, sizeof(ts))) {
-            return -EFAULT;
-        }
-        has_timeout = true;
-        uint64_t ms = (ts.tv_sec > 0 ? (uint64_t)ts.tv_sec * 1000UL : 0) +
-                      (ts.tv_nsec > 0 ? (uint64_t)ts.tv_nsec / 1000000UL : 0);
-        deadline = timer_ticks() + ((ms + 9UL) / 10UL);
-    }
-
+// Wait until scan() finds a ready descriptor, `deadline` passes, or a signal arrives.
+static long poll_wait(int (*scan)(void *), void *arg, uint64_t deadline)
+{
     for (;;) {
-        int ready = 0;
-        for (size_t i = 0; i < nfds; i++) {
-            kfds[i].revents = 0;
-            if (kfds[i].fd < 0) {
-                continue;
-            }
-            struct file *f = proc_fd_get(p, kfds[i].fd);
-            if (!f) {
-                kfds[i].revents = POLLNVAL;
-                ready++;
-            } else {
-                short rev = vfs_poll_events(f, kfds[i].events);
-                if (rev != 0) {
-                    kfds[i].revents = rev;
-                    ready++;
-                }
-            }
-        }
-        if (ready > 0 || (has_timeout && timer_ticks() >= deadline)) {
-            if (nfds > 0 && !copy_to_user(p->root_pt, fds_va, kfds, nfds * sizeof(struct linux_pollfd))) {
-                return -EFAULT;
-            }
+        uint64_t generation = proc_poll_generation();
+        int ready = scan(arg);
+        if (ready != 0) {
             return ready;
         }
-        proc_yield();
+        int err = proc_poll_sleep(generation, deadline);
+        if (err == -ETIMEDOUT) {
+            return 0;
+        }
+        if (err != 0) {
+            return -ERESTARTNOHAND;
+        }
     }
 }
 
-static long sys_pselect6(int nfds, vaddr_t rfds_va, vaddr_t wfds_va, vaddr_t efds_va, vaddr_t tmo_va)
+static int parse_poll_args(vaddr_t tmo_va, vaddr_t mask_va, uint64_t *deadline)
 {
-    if (nfds < 0 || nfds > PROC_MAX_FDS) {
+    *deadline = 0;
+    if (tmo_va != 0) {
+        uint64_t ns = 0;
+        int err = read_timespec(tmo_va, &ns);
+        if (err != 0) {
+            return err;
+        }
+        *deadline = ns == 0 ? 1 : deadline_after(ns); // Tick 1 is always in the past
+    }
+    if (mask_va != 0) {
+        uint64_t mask = 0;
+        if (!copy_from_user(proc_current()->root_pt, &mask, mask_va, sizeof(mask))) {
+            return -EFAULT;
+        }
+        set_temporary_mask(mask);
+    }
+    return 0;
+}
+
+struct poll_args {
+    struct linux_pollfd *fds;
+    size_t n;
+};
+
+static int poll_scan(void *arg)
+{
+    struct poll_args *a = (struct poll_args *)arg;
+    int ready = 0;
+    for (size_t i = 0; i < a->n; i++) {
+        a->fds[i].revents = 0;
+        if (a->fds[i].fd >= 0) {
+            struct file *f = proc_fd_get(proc_current(), a->fds[i].fd);
+            a->fds[i].revents = f ? vfs_poll_events(f, a->fds[i].events) : POLLNVAL;
+        }
+        ready += a->fds[i].revents != 0;
+    }
+    return ready;
+}
+
+static long sys_ppoll(vaddr_t fds_va, size_t nfds, vaddr_t tmo_va, vaddr_t mask_va)
+{
+    if (nfds > 1024) {
         return -EINVAL;
     }
     struct process *p = proc_current();
-    uint64_t rmask = 0, wmask = 0;
-    if (rfds_va && !copy_from_user(p->root_pt, &rmask, rfds_va, sizeof(rmask))) return -EFAULT;
-    if (wfds_va && !copy_from_user(p->root_pt, &wmask, wfds_va, sizeof(wmask))) return -EFAULT;
+    size_t bytes = nfds * sizeof(struct linux_pollfd);
+    struct poll_args args = {.fds = kmalloc(bytes + 1), .n = nfds};
+    uint64_t deadline;
+    long ret = -EFAULT;
+    if (nfds == 0 || copy_from_user(p->root_pt, args.fds, fds_va, bytes)) {
+        ret = parse_poll_args(tmo_va, mask_va, &deadline);
+        if (ret == 0) {
+            ret = poll_wait(poll_scan, &args, deadline);
+        }
+        if (ret >= 0 && nfds > 0 && !copy_to_user(p->root_pt, fds_va, args.fds, bytes)) {
+            ret = -EFAULT;
+        }
+    }
+    kfree(args.fds);
+    return ret;
+}
 
-    bool has_timeout = false;
-    uint64_t deadline = 0;
-    if (tmo_va != 0) {
-        struct timespec ts;
-        if (!copy_from_user(p->root_pt, &ts, tmo_va, sizeof(ts))) {
+struct select_args {
+    int nfds;
+    uint64_t in[3]; // read, write, except
+    uint64_t out[3];
+};
+
+static int select_scan(void *arg)
+{
+    struct select_args *a = (struct select_args *)arg;
+    int ready = 0;
+    a->out[0] = a->out[1] = a->out[2] = 0;
+    for (int fd = 0; fd < a->nfds; fd++) {
+        uint64_t bit = 1UL << fd;
+        if (!((a->in[0] | a->in[1] | a->in[2]) & bit)) {
+            continue;
+        }
+        struct file *f = proc_fd_get(proc_current(), fd);
+        if (!f) {
+            return -EBADF;
+        }
+        short rev = vfs_poll_events(f, POLLIN | POLLOUT);
+        if ((a->in[0] & bit) && (rev & (POLLIN | POLLHUP | POLLERR))) {
+            a->out[0] |= bit;
+            ready++;
+        }
+        if ((a->in[1] & bit) && (rev & (POLLOUT | POLLERR))) {
+            a->out[1] |= bit;
+            ready++;
+        }
+    }
+    return ready;
+}
+
+static long sys_pselect6(int nfds, const vaddr_t set_vas[3], vaddr_t tmo_va, vaddr_t sig_va)
+{
+    if (nfds < 0) {
+        return -EINVAL;
+    }
+    struct process *p = proc_current();
+    struct select_args args = {.nfds = nfds < PROC_MAX_FDS ? nfds : PROC_MAX_FDS};
+    for (int i = 0; i < 3; i++) {
+        if (set_vas[i] && !copy_from_user(p->root_pt, &args.in[i], set_vas[i], sizeof(uint64_t))) {
             return -EFAULT;
         }
-        has_timeout = true;
-        uint64_t ms = (ts.tv_sec > 0 ? (uint64_t)ts.tv_sec * 1000UL : 0) +
-                      (ts.tv_nsec > 0 ? (uint64_t)ts.tv_nsec / 1000000UL : 0);
-        deadline = timer_ticks() + ((ms + 9UL) / 10UL);
     }
-
-    for (;;) {
-        uint64_t out_r = 0, out_w = 0, out_e = 0;
-        int ready = 0;
-        for (int fd = 0; fd < nfds; fd++) {
-            uint64_t bit = 1UL << fd;
-            if (!((rmask | wmask) & bit)) {
-                continue;
-            }
-            struct file *f = proc_fd_get(p, fd);
-            if (!f) {
-                return -EBADF;
-            }
-            short want = (short)(((rmask & bit) ? POLLIN : 0) | ((wmask & bit) ? POLLOUT : 0));
-            short rev = vfs_poll_events(f, want);
-            if (rev & (POLLIN | POLLHUP)) {
-                out_r |= bit;
-                ready++;
-            }
-            if (rev & POLLOUT) {
-                out_w |= bit;
-                ready++;
+    uint64_t sigarg[2] = {0, 0}; // {mask pointer, size}
+    if (sig_va && !copy_from_user(p->root_pt, sigarg, sig_va, sizeof(sigarg))) {
+        return -EFAULT;
+    }
+    uint64_t deadline;
+    long ret = parse_poll_args(tmo_va, sigarg[0], &deadline);
+    if (ret == 0) {
+        ret = poll_wait(select_scan, &args, deadline);
+    }
+    if (ret >= 0) {
+        for (int i = 0; i < 3; i++) {
+            if (set_vas[i] && !copy_to_user(p->root_pt, set_vas[i], &args.out[i], sizeof(uint64_t))) {
+                return -EFAULT;
             }
         }
-        if (ready > 0 || (has_timeout && timer_ticks() >= deadline)) {
-            if (rfds_va) copy_to_user(p->root_pt, rfds_va, &out_r, sizeof(out_r));
-            if (wfds_va) copy_to_user(p->root_pt, wfds_va, &out_w, sizeof(out_w));
-            if (efds_va) copy_to_user(p->root_pt, efds_va, &out_e, sizeof(out_e));
-            return ready;
-        }
-        proc_yield();
     }
+    return ret;
 }
 
 static long sys_gettimeofday(vaddr_t tv_va)
@@ -719,13 +798,11 @@ static long sys_gettimeofday(vaddr_t tv_va)
     if (!tv_va) {
         return 0;
     }
-    uint64_t t = read_time();
+    uint64_t ns = clock_ns(0);
     struct {
         int64_t tv_sec;
         int64_t tv_usec;
-    } tv;
-    tv.tv_sec = (int64_t)(t / TIMEBASE_HZ);
-    tv.tv_usec = (int64_t)((t % TIMEBASE_HZ) / (TIMEBASE_HZ / 1000000UL));
+    } tv = {(int64_t)(ns / 1000000000UL), (int64_t)(ns % 1000000000UL / 1000UL)};
     if (!copy_to_user(proc_current()->root_pt, tv_va, &tv, sizeof(tv))) {
         return -EFAULT;
     }
@@ -841,13 +918,7 @@ static long sys_brk(vaddr_t new_brk)
             vmm_map_page(p->root_pt, va, pa, PTE_R | PTE_W | PTE_U);
         }
     } else if (new_end < old_end) {
-        for (vaddr_t va = new_end; va < old_end; va += PAGE_SIZE) {
-            paddr_t pa = 0;
-            if (vmm_translate(p->root_pt, va, &pa, NULL)) {
-                vmm_unmap_page(p->root_pt, va);
-                free_page(pa);
-            }
-        }
+        vmm_unmap_user_range(p->root_pt, new_end, old_end - new_end, g->live > 1);
     }
 
     g->brk_cur = new_brk;
@@ -888,13 +959,16 @@ static long sys_mmap(vaddr_t addr, size_t len, int prot, int flags, int fd, int6
     spin_lock(&g->lock);
     vaddr_t base;
     if ((flags & MAP_FIXED) && addr != 0) {
-        if (!is_aligned(addr, PAGE_SIZE)) {
+        if (!is_aligned(addr, PAGE_SIZE) || addr >= USER_STACK_TOP ||
+            aligned_len > USER_STACK_TOP - addr) {
             spin_unlock(&g->lock);
             return -EINVAL;
         }
+        // Replace any existing mapping; the pages must not keep their old contents.
+        vmm_unmap_user_range(p->root_pt, addr, aligned_len, g->live > 1);
         base = addr;
     } else {
-        if (g->mmap_next + aligned_len >= USER_STACK_TOP - USER_STACK_SIZE) {
+        if (aligned_len >= USER_STACK_TOP || g->mmap_next + aligned_len >= USER_STACK_TOP - USER_STACK_SIZE) {
             spin_unlock(&g->lock);
             return -ENOMEM;
         }
@@ -903,20 +977,19 @@ static long sys_mmap(vaddr_t addr, size_t len, int prot, int flags, int fd, int6
     }
 
     for (size_t off = 0; off < aligned_len; off += PAGE_SIZE) {
-        paddr_t pa = 0;
-        if (!vmm_translate(p->root_pt, base + off, &pa, NULL)) {
-            pa = alloc_page();
-        }
-        if (backed) {
-            size_t file_off = (size_t)offset + off;
-            size_t to_read = (off + PAGE_SIZE <= len) ? PAGE_SIZE : (len - off);
-            if (to_read > 0) {
-                backed->vnode->ops->read(backed->vnode, file_off, (void *)(uintptr_t)pa, to_read);
-            }
-        }
-        vmm_map_page(p->root_pt, base + off, pa, pte_flags);
+        vmm_map_page(p->root_pt, base + off, alloc_page(), pte_flags);
     }
     spin_unlock(&g->lock);
+
+    // Fill file mappings without holding the spinlock: file reads may sleep.
+    for (size_t off = 0; backed && off < len; off += PAGE_SIZE) {
+        paddr_t pa = 0;
+        size_t chunk = (len - off < PAGE_SIZE) ? len - off : PAGE_SIZE;
+        if (!vmm_translate(p->root_pt, base + off, &pa, NULL) ||
+            vfs_pread(backed, (void *)(uintptr_t)pa, chunk, (size_t)offset + off) <= 0) {
+            break;
+        }
+    }
     return (long)base;
 }
 
@@ -944,6 +1017,9 @@ static long sys_mprotect(vaddr_t addr, size_t len, int prot)
         if (vmm_translate(p->root_pt, addr + off, &pa, &old_flags) && (old_flags & PTE_U)) {
             vmm_map_page(p->root_pt, addr + off, pa, pte_flags);
         }
+    }
+    if (g->live > 1) {
+        smp_tlb_shootdown();
     }
     spin_unlock(&g->lock);
     return 0;
@@ -974,7 +1050,8 @@ static long sys_uname(vaddr_t buf_va)
 
 static long sys_munmap(vaddr_t addr, size_t len)
 {
-    if (!is_aligned(addr, PAGE_SIZE) || len == 0) {
+    if (!is_aligned(addr, PAGE_SIZE) || len == 0 || addr >= USER_STACK_TOP ||
+        len > USER_STACK_TOP - addr) {
         return -EINVAL;
     }
 
@@ -982,62 +1059,91 @@ static long sys_munmap(vaddr_t addr, size_t len)
     struct proc_group *g = p->group;
     size_t aligned_len = align_up(len, PAGE_SIZE);
     spin_lock(&g->lock);
-    for (size_t off = 0; off < aligned_len; off += PAGE_SIZE) {
-        paddr_t pa = 0;
-        uint64_t flags = 0;
-        if (vmm_translate(p->root_pt, addr + off, &pa, &flags) && (flags & PTE_U)) {
-            vmm_unmap_page(p->root_pt, addr + off);
-            free_page(pa);
-        }
-    }
+    vmm_unmap_user_range(p->root_pt, addr, aligned_len, g->live > 1);
     spin_unlock(&g->lock);
     return 0;
 }
 
-static long sys_futex(vaddr_t uaddr, int op, uint32_t val, vaddr_t timeout_va)
+static long sys_futex(struct trap_frame *f)
 {
-    int cmd = op & FUTEX_CMD_MASK;
-    if (cmd == FUTEX_WAIT || cmd == FUTEX_WAIT_BITSET) {
-        uint64_t timeout_ticks = 0;
+    vaddr_t uaddr = f->a0;
+    int op = (int)f->a1;
+    uint32_t val = (uint32_t)f->a2;
+    vaddr_t timeout_va = f->a3;
+
+    switch (op & FUTEX_CMD_MASK) {
+    case FUTEX_WAIT:
+    case FUTEX_WAIT_BITSET: {
+        uint64_t deadline = 0;
         if (timeout_va != 0) {
-            struct timespec ts;
-            if (!copy_from_user(proc_current()->root_pt, &ts, timeout_va, sizeof(ts))) {
-                return -EFAULT;
+            uint64_t ns = 0;
+            int err = read_timespec(timeout_va, &ns);
+            if (err != 0) {
+                return err;
             }
-            if (ts.tv_sec < 0 || ts.tv_nsec < 0) {
-                return -EINVAL;
+            if ((op & FUTEX_CMD_MASK) == FUTEX_WAIT_BITSET) { // Absolute timeout
+                uint64_t now = clock_ns((op & FUTEX_CLOCK_REALTIME) ? 0 : 1);
+                ns = ns > now ? ns - now : 0;
             }
-            // Timer runs at 100 Hz (10 ms/tick).
-            uint64_t ms = (uint64_t)ts.tv_sec * 1000UL + (uint64_t)ts.tv_nsec / 1000000UL;
-            timeout_ticks = (ms + 9UL) / 10UL;
-            if (timeout_ticks == 0 && (ts.tv_sec > 0 || ts.tv_nsec > 0)) {
-                timeout_ticks = 1;
-            }
+            deadline = deadline_after(ns);
         }
-        return proc_futex_wait(uaddr, val, timeout_ticks);
+        long ret = proc_futex_wait(uaddr, val, deadline);
+        return ret != -EINTR ? ret : deadline ? -ERESTARTNOHAND : -ERESTARTSYS;
     }
-    if (cmd == FUTEX_WAKE || cmd == FUTEX_WAKE_BITSET) {
+    case FUTEX_WAKE:
+    case FUTEX_WAKE_BITSET:
         return proc_futex_wake(uaddr, (int)val);
+    case FUTEX_CMP_REQUEUE: {
+        uint32_t cur = 0;
+        if (!copy_from_user(proc_current()->root_pt, &cur, uaddr, sizeof(cur))) {
+            return -EFAULT;
+        }
+        if (cur != (uint32_t)f->a5) {
+            return -EAGAIN;
+        }
+        return proc_futex_requeue(uaddr, f->a4, (int)val, (int)f->a3);
     }
-    return -ENOSYS;
+    case FUTEX_REQUEUE:
+        return proc_futex_requeue(uaddr, f->a4, (int)val, (int)f->a3);
+    default:
+        return -ENOSYS;
+    }
 }
 
-static long sys_nanosleep(vaddr_t req_va)
+static long sys_clock_nanosleep(int clock_id, int flags, vaddr_t req_va, vaddr_t rem_va)
 {
-    struct timespec req;
-    if (!copy_from_user(proc_current()->root_pt, &req, req_va, sizeof(req))) {
-        return -EFAULT;
+    bool absolute = (flags & 1) != 0; // TIMER_ABSTIME
+    uint64_t ns = 0;
+    int err = read_timespec(req_va, &ns);
+    if (err != 0) {
+        return err;
     }
-    if (req.tv_sec < 0 || req.tv_nsec < 0 || req.tv_nsec >= 1000000000L) {
-        return -EINVAL;
+    if (absolute) {
+        uint64_t now = clock_ns(clock_id);
+        ns = ns > now ? ns - now : 0;
     }
-    uint64_t ms = (uint64_t)req.tv_sec * 1000UL + (uint64_t)req.tv_nsec / 1000000UL;
-    uint64_t ticks = (ms + 9UL) / 10UL;
-    if (ticks == 0 && (req.tv_sec > 0 || req.tv_nsec > 0)) {
-        ticks = 1;
+    if (ns == 0) {
+        proc_yield();
+        return 0;
     }
-    proc_sleep_ticks(ticks);
-    return 0;
+    uint64_t deadline = deadline_after(ns);
+    int why;
+    do {
+        why = proc_sleep(&proc_current()->wake_tick, NULL, deadline, true);
+    } while (why == 0);
+    if (why == -ETIMEDOUT) {
+        return 0;
+    }
+    if (rem_va != 0 && !absolute) {
+        uint64_t end = deadline * 10000000UL;
+        uint64_t now = monotonic_ns();
+        uint64_t left = end > now ? end - now : 0;
+        struct timespec rem = {(int64_t)(left / 1000000000UL), (int64_t)(left % 1000000000UL)};
+        if (!copy_to_user(proc_current()->root_pt, rem_va, &rem, sizeof(rem))) {
+            return -EFAULT;
+        }
+    }
+    return -ERESTARTNOHAND;
 }
 
 // Linux RV64 musl k_sigaction layout (no SA_RESTORER on RISC-V).
@@ -1075,7 +1181,6 @@ static long sys_rt_sigaction(int sig, vaddr_t act_va, vaddr_t oldact_va)
         }
         g->sigactions[sig].handler = act.handler;
         g->sigactions[sig].flags = act.flags;
-        g->sigactions[sig].restorer = 0;
         g->sigactions[sig].mask = act.mask;
     }
     spin_unlock(&g->lock);
@@ -1095,7 +1200,7 @@ static long sys_rt_sigprocmask(int how, vaddr_t set_va, vaddr_t oldset_va)
         if (!copy_from_user(p->root_pt, &set, set_va, sizeof(set))) {
             return -EFAULT;
         }
-        set &= ~((1UL << SIGKILL) | (1UL << SIGSTOP));
+        set &= ~SIG_UNMASKABLE;
         if (how == SIG_BLOCK) {
             p->sig_mask |= set;
         } else if (how == SIG_UNBLOCK) {
@@ -1109,14 +1214,166 @@ static long sys_rt_sigprocmask(int how, vaddr_t set_va, vaddr_t oldset_va)
     return 0;
 }
 
-static long sys_clock_gettime(vaddr_t tp_va)
+static long sys_rt_sigsuspend(vaddr_t mask_va)
 {
-    uint64_t t = read_time();
-    struct timespec ts;
-    ts.tv_sec = (int64_t)(t / TIMEBASE_HZ);
-    ts.tv_nsec = (int64_t)((t % TIMEBASE_HZ) * (1000000000UL / TIMEBASE_HZ));
+    uint64_t mask = 0;
+    if (!copy_from_user(proc_current()->root_pt, &mask, mask_va, sizeof(mask))) {
+        return -EFAULT;
+    }
+    set_temporary_mask(mask);
+    while (proc_sleep(&proc_current()->sig_mask, NULL, 0, true) == 0) {
+    }
+    return -ERESTARTNOHAND;
+}
 
-    if (!copy_to_user(proc_current()->root_pt, tp_va, &ts, sizeof(ts))) {
+static long sys_rt_sigtimedwait(vaddr_t set_va, vaddr_t info_va, vaddr_t tmo_va)
+{
+    paddr_t pt = proc_current()->root_pt;
+    uint64_t set = 0;
+    if (!copy_from_user(pt, &set, set_va, sizeof(set))) {
+        return -EFAULT;
+    }
+    uint64_t deadline = 0;
+    if (tmo_va != 0) {
+        uint64_t ns = 0;
+        int err = read_timespec(tmo_va, &ns);
+        if (err != 0) {
+            return err;
+        }
+        deadline = ns == 0 ? 1 : deadline_after(ns);
+    }
+    struct ksiginfo info;
+    long sig = proc_sigtimedwait(set, deadline, &info);
+    if (sig > 0 && info_va != 0) {
+        uint32_t out[32];
+        siginfo_to_user(out, (int)sig, &info);
+        if (!copy_to_user(pt, info_va, out, sizeof(out))) {
+            return -EFAULT;
+        }
+    }
+    return sig;
+}
+
+static long sys_sigaltstack(struct trap_frame *f, vaddr_t new_va, vaddr_t old_va)
+{
+    struct {
+        uint64_t sp;
+        int32_t flags;
+        uint32_t pad;
+        uint64_t size;
+    } ss;
+    struct process *p = proc_current();
+    bool active = p->altstack_size != 0 && f->sp > p->altstack_sp &&
+                  f->sp - p->altstack_sp <= p->altstack_size;
+    if (old_va != 0) {
+        memset(&ss, 0, sizeof(ss));
+        ss.sp = p->altstack_sp;
+        ss.size = p->altstack_size;
+        ss.flags = p->altstack_size == 0 ? SS_DISABLE : active ? SS_ONSTACK : 0;
+        if (!copy_to_user(p->root_pt, old_va, &ss, sizeof(ss))) {
+            return -EFAULT;
+        }
+    }
+    if (new_va != 0) {
+        if (!copy_from_user(p->root_pt, &ss, new_va, sizeof(ss))) {
+            return -EFAULT;
+        }
+        if (active) {
+            return -EPERM;
+        }
+        if (ss.flags & SS_DISABLE) {
+            ss.sp = ss.size = 0;
+        } else if (ss.size < 2048) {
+            return -ENOMEM;
+        }
+        p->altstack_sp = ss.sp;
+        p->altstack_size = ss.size;
+    }
+    return 0;
+}
+
+struct linux_itimerval {
+    int64_t interval_sec, interval_usec;
+    int64_t value_sec, value_usec;
+};
+
+static long sys_itimer(int which, vaddr_t new_va, vaddr_t old_va)
+{
+    if (which != 0) { // Only ITIMER_REAL
+        return -EINVAL;
+    }
+    struct process *p = proc_current();
+    struct proc_group *g = p->group;
+    struct linux_itimerval nv;
+    if (new_va != 0) {
+        if (!copy_from_user(p->root_pt, &nv, new_va, sizeof(nv))) {
+            return -EFAULT;
+        }
+        if (nv.interval_sec < 0 || nv.value_sec < 0 || (uint64_t)nv.interval_usec >= 1000000UL ||
+            (uint64_t)nv.value_usec >= 1000000UL) {
+            return -EINVAL;
+        }
+    }
+    uint64_t now = timer_ticks();
+    uint64_t left = g->itimer_deadline > now ? g->itimer_deadline - now : 0;
+    struct linux_itimerval ov = {
+        (int64_t)(g->itimer_interval / 100), (int64_t)(g->itimer_interval % 100 * 10000),
+        (int64_t)(left / 100), (int64_t)(left % 100 * 10000),
+    };
+    if (old_va != 0 && !copy_to_user(p->root_pt, old_va, &ov, sizeof(ov))) {
+        return -EFAULT;
+    }
+    if (new_va != 0) {
+        uint64_t value = (uint64_t)nv.value_sec * 100 + ((uint64_t)nv.value_usec + 9999) / 10000;
+        g->itimer_interval = (uint64_t)nv.interval_sec * 100 + ((uint64_t)nv.interval_usec + 9999) / 10000;
+        g->itimer_deadline = value ? now + value + 1 : 0;
+    }
+    return 0;
+}
+
+static long sys_clock_gettime(int clock_id, vaddr_t tp_va)
+{
+    if (clock_id < 0 || clock_id > 7) {
+        return -EINVAL;
+    }
+    uint64_t ns = clock_ns(clock_id);
+    struct timespec ts = {(int64_t)(ns / 1000000000UL), (int64_t)(ns % 1000000000UL)};
+    return copy_to_user(proc_current()->root_pt, tp_va, &ts, sizeof(ts)) ? 0 : -EFAULT;
+}
+
+static long sys_getrusage(int who, vaddr_t ru_va)
+{
+    const struct proc_group *g = proc_current()->group;
+    uint64_t ut = who == -1 ? g->cutime : g->utime;
+    uint64_t st = who == -1 ? g->cstime : g->stime;
+    int64_t ru[18] = {
+        (int64_t)(ut / 100), (int64_t)(ut % 100 * 10000),
+        (int64_t)(st / 100), (int64_t)(st % 100 * 10000),
+    };
+    return copy_to_user(proc_current()->root_pt, ru_va, ru, sizeof(ru)) ? 0 : -EFAULT;
+}
+
+static long sys_times(vaddr_t tms_va)
+{
+    const struct proc_group *g = proc_current()->group;
+    uint64_t t[4] = {g->utime, g->stime, g->cutime, g->cstime};
+    if (tms_va != 0 && !copy_to_user(proc_current()->root_pt, tms_va, t, sizeof(t))) {
+        return -EFAULT;
+    }
+    return (long)timer_ticks();
+}
+
+static long sys_getrlimit(int resource, vaddr_t old_va)
+{
+    uint64_t lim[2] = {~0UL, ~0UL};
+    if (resource == 3) { // RLIMIT_STACK
+        lim[0] = lim[1] = USER_STACK_SIZE;
+    } else if (resource == 6) { // RLIMIT_NPROC
+        lim[0] = lim[1] = PROC_MAX - SMP_MAX_HARTS;
+    } else if (resource == 7) { // RLIMIT_NOFILE
+        lim[0] = lim[1] = PROC_MAX_FDS;
+    }
+    if (old_va != 0 && !copy_to_user(proc_current()->root_pt, old_va, lim, sizeof(lim))) {
         return -EFAULT;
     }
     return 0;
@@ -1187,20 +1444,41 @@ out:
     return ret;
 }
 
-static long sys_wait4(int pid, vaddr_t wstatus_va, int options)
+static long sys_wait4(int pid, vaddr_t wstatus_va, int options, vaddr_t ru_va)
 {
     int wstatus = 0;
-    int child_pid = proc_wait_ex(pid, options, &wstatus);
-    if (child_pid <= 0) {
-        return child_pid;
+    long child = proc_wait(pid, (options & (WNOHANG | WUNTRACED | WCONTINUED)) | WEXITED, &wstatus, NULL);
+    if (child > 0 && wstatus_va != 0 &&
+        !copy_to_user(proc_current()->root_pt, wstatus_va, &wstatus, sizeof(wstatus))) {
+        return -EFAULT;
     }
-    if (wstatus_va != 0) {
-        int32_t ws = wstatus;
-        if (!copy_to_user(proc_current()->root_pt, wstatus_va, &ws, sizeof(ws))) {
+    if (child > 0 && ru_va != 0) {
+        long err = sys_getrusage(-1, ru_va);
+        return err != 0 ? err : child;
+    }
+    return child;
+}
+
+static long sys_waitid(int idtype, int id, vaddr_t info_va, int options)
+{
+    int target = idtype == 0 ? -1 : idtype == 1 ? id : idtype == 2 ? -id : -2;
+    if (idtype < 0 || idtype > 2 || !(options & (WEXITED | WUNTRACED | WCONTINUED))) {
+        return -EINVAL;
+    }
+    int wstatus = 0;
+    struct ksiginfo info = {0};
+    long child = proc_wait(target, options, &wstatus, &info);
+    if (child < 0) {
+        return child;
+    }
+    if (info_va != 0) {
+        uint32_t out[32];
+        siginfo_to_user(out, child > 0 ? SIGCHLD : 0, &info);
+        if (!copy_to_user(proc_current()->root_pt, info_va, out, sizeof(out))) {
             return -EFAULT;
         }
     }
-    return child_pid;
+    return 0;
 }
 
 // ===== POSIX Socket Syscalls =====
@@ -1213,7 +1491,7 @@ static long sys_socket(int domain, int type, int protocol)
         return err;
     }
     uint8_t fd_flags = (type & SOCK_CLOEXEC) ? FD_CLOEXEC : 0;
-    struct file *f = vfs_file_from_vnode(vn, O_RDWR);
+    struct file *f = vfs_file_from_vnode(vn, O_RDWR | (type & O_NONBLOCK));
     int fd = proc_fd_alloc_flags(proc_current(), f, fd_flags);
     if (fd < 0) {
         vfs_close(f);
@@ -1248,7 +1526,7 @@ static long sys_listen(int fd, int backlog)
     return net_socket_listen(f->vnode, backlog);
 }
 
-static long sys_accept(int fd, vaddr_t addr_va, vaddr_t addrlen_va)
+static long sys_accept(int fd, vaddr_t addr_va, vaddr_t addrlen_va, int flags)
 {
     struct process *p = proc_current();
     struct file *f = proc_fd_get(p, fd);
@@ -1257,12 +1535,12 @@ static long sys_accept(int fd, vaddr_t addr_va, vaddr_t addrlen_va)
     }
     struct sockaddr_in peer;
     int err = 0;
-    struct vnode *child_vn = net_socket_accept(f->vnode, &peer, &err);
+    struct vnode *child_vn = net_socket_accept(f->vnode, &peer, (f->flags & O_NONBLOCK) != 0, &err);
     if (!child_vn) {
         return err;
     }
-    struct file *cf = vfs_file_from_vnode(child_vn, O_RDWR);
-    int cfd = proc_fd_alloc(p, cf);
+    struct file *cf = vfs_file_from_vnode(child_vn, O_RDWR | (flags & O_NONBLOCK));
+    int cfd = proc_fd_alloc_flags(p, cf, (flags & SOCK_CLOEXEC) ? FD_CLOEXEC : 0);
     if (cfd < 0) {
         vfs_close(cf);
         return cfd;
@@ -1299,7 +1577,6 @@ static long sys_connect(int fd, vaddr_t addr_va, uint32_t addrlen)
 static long sys_sendto(int fd, vaddr_t buf_va, size_t len, int flags,
                        vaddr_t dest_va, uint32_t addrlen)
 {
-    (void)flags;
     struct process *p = proc_current();
     struct file *f = proc_fd_get(p, fd);
     if (!f) {
@@ -1324,15 +1601,18 @@ static long sys_sendto(int fd, vaddr_t buf_va, size_t len, int flags,
         kfree(kbuf);
         return -EFAULT;
     }
-    ssize_t n = net_socket_sendto(f->vnode, kbuf, len, dest_ptr);
+    ssize_t n = net_socket_sendto(f->vnode, kbuf, len, dest_ptr,
+                                  flags | ((f->flags & O_NONBLOCK) ? MSG_DONTWAIT : 0));
     kfree(kbuf);
+    if (n == -EPIPE && !(flags & MSG_NOSIGNAL)) {
+        proc_send_thread_signal(p->tgid, p->pid, SIGPIPE);
+    }
     return (long)n;
 }
 
 static long sys_recvfrom(int fd, vaddr_t buf_va, size_t len, int flags,
                          vaddr_t src_va, vaddr_t addrlen_va)
 {
-    (void)flags;
     struct process *p = proc_current();
     struct file *f = proc_fd_get(p, fd);
     if (!f) {
@@ -1347,7 +1627,8 @@ static long sys_recvfrom(int fd, vaddr_t buf_va, size_t len, int flags,
     uint8_t *kbuf = (uint8_t *)kmalloc(len);
     struct sockaddr_in src;
     memset(&src, 0, sizeof(src));
-    ssize_t n = net_socket_recvfrom(f->vnode, kbuf, len, &src);
+    ssize_t n = net_socket_recvfrom(f->vnode, kbuf, len, &src,
+                                    flags | ((f->flags & O_NONBLOCK) ? MSG_DONTWAIT : 0));
     if (n > 0) {
         if (!copy_to_user(p->root_pt, buf_va, kbuf, (size_t)n)) {
             kfree(kbuf);
@@ -1456,7 +1737,6 @@ void syscall_dispatch(struct trap_frame *f)
     case SYS_fchmodat:
     case SYS_fsync:
     case SYS_fdatasync:
-    case SYS_sigaltstack:
         ret = 0;
         break;
     case SYS_openat:
@@ -1492,11 +1772,13 @@ void syscall_dispatch(struct trap_frame *f)
     case SYS_pwrite64:
         ret = sys_pwrite64((int)f->a0, (vaddr_t)f->a1, (size_t)f->a2, (int64_t)f->a3);
         break;
-    case SYS_pselect6:
-        ret = sys_pselect6((int)f->a0, (vaddr_t)f->a1, (vaddr_t)f->a2, (vaddr_t)f->a3, (vaddr_t)f->a4);
+    case SYS_pselect6: {
+        const vaddr_t sets[3] = {f->a1, f->a2, f->a3};
+        ret = sys_pselect6((int)f->a0, sets, (vaddr_t)f->a4, (vaddr_t)f->a5);
         break;
+    }
     case SYS_ppoll:
-        ret = sys_ppoll((vaddr_t)f->a0, (size_t)f->a1, (vaddr_t)f->a2);
+        ret = sys_ppoll((vaddr_t)f->a0, (size_t)f->a1, (vaddr_t)f->a2, (vaddr_t)f->a3);
         break;
     case SYS_readlinkat:
         ret = sys_readlinkat((int)f->a0, (vaddr_t)f->a1);
@@ -1508,26 +1790,26 @@ void syscall_dispatch(struct trap_frame *f)
         ret = sys_fstat((int)f->a0, (vaddr_t)f->a1);
         break;
     case SYS_exit:
-        proc_exit_thread((int)f->a0);
+        proc_exit_thread(((int)f->a0 & 0xff) << 8);
         break;
     case SYS_exit_group:
-        proc_exit_group((int)f->a0);
+        proc_exit_group(((int)f->a0 & 0xff) << 8);
         break;
     case SYS_set_tid_address:
         proc_current()->clear_child_tid = (vaddr_t)f->a0;
         ret = (long)proc_current()->pid;
         break;
     case SYS_futex:
-        ret = sys_futex((vaddr_t)f->a0, (int)f->a1, (uint32_t)f->a2, (vaddr_t)f->a3);
+        ret = sys_futex(f);
         break;
     case SYS_nanosleep:
-        ret = sys_nanosleep((vaddr_t)f->a0);
+        ret = sys_clock_nanosleep(1, 0, (vaddr_t)f->a0, (vaddr_t)f->a1);
         break;
     case SYS_clock_gettime:
-        ret = sys_clock_gettime((vaddr_t)f->a1);
+        ret = sys_clock_gettime((int)f->a0, (vaddr_t)f->a1);
         break;
     case SYS_clock_nanosleep:
-        ret = sys_nanosleep((vaddr_t)f->a2);
+        ret = sys_clock_nanosleep((int)f->a0, (int)f->a1, (vaddr_t)f->a2, (vaddr_t)f->a3);
         break;
     case SYS_sched_getaffinity:
         ret = sys_sched_getaffinity((size_t)f->a1, (vaddr_t)f->a2);
@@ -1537,13 +1819,13 @@ void syscall_dispatch(struct trap_frame *f)
         ret = 0;
         break;
     case SYS_kill:
-        ret = proc_send_signal((int)f->a0, (int)f->a1, false);
+        ret = proc_send_signal((int)f->a0, (int)f->a1);
         break;
     case SYS_tkill:
-        ret = proc_send_signal((int)f->a0, (int)f->a1, true);
+        ret = proc_send_thread_signal(0, (int)f->a0, (int)f->a1);
         break;
     case SYS_tgkill:
-        ret = proc_send_signal((int)f->a1, (int)f->a2, true);
+        ret = proc_send_thread_signal((int)f->a0, (int)f->a1, (int)f->a2);
         break;
     case SYS_rt_sigaction:
         ret = sys_rt_sigaction((int)f->a0, (vaddr_t)f->a1, (vaddr_t)f->a2);
@@ -1552,16 +1834,31 @@ void syscall_dispatch(struct trap_frame *f)
         ret = sys_rt_sigprocmask((int)f->a0, (vaddr_t)f->a1, (vaddr_t)f->a2);
         break;
     case SYS_rt_sigpending: {
-        uint64_t pend = proc_current()->sig_pending;
+        uint64_t pend = proc_sigpending();
         ret = copy_to_user(proc_current()->root_pt, (vaddr_t)f->a0, &pend, sizeof(pend)) ? 0 : -EFAULT;
         break;
     }
     case SYS_rt_sigsuspend:
-        proc_yield();
-        ret = -EINTR;
+        ret = sys_rt_sigsuspend((vaddr_t)f->a0);
+        break;
+    case SYS_rt_sigtimedwait:
+        ret = sys_rt_sigtimedwait((vaddr_t)f->a0, (vaddr_t)f->a1, (vaddr_t)f->a2);
+        break;
+    case SYS_sigaltstack:
+        ret = sys_sigaltstack(f, (vaddr_t)f->a0, (vaddr_t)f->a1);
+        break;
+    case SYS_setitimer:
+        ret = sys_itimer((int)f->a0, (vaddr_t)f->a1, (vaddr_t)f->a2);
+        break;
+    case SYS_getitimer:
+        ret = sys_itimer((int)f->a0, 0, (vaddr_t)f->a1);
+        break;
+    case SYS_waitid:
+        ret = sys_waitid((int)f->a0, (int)f->a1, (vaddr_t)f->a2, (int)f->a3);
         break;
     case SYS_rt_sigreturn:
         signal_return(f);
+        proc_current()->in_syscall = false;
         return;
     case SYS_setgid:
     case SYS_setuid:
@@ -1577,12 +1874,9 @@ void syscall_dispatch(struct trap_frame *f)
         ret = 0;
         break;
     }
-    case SYS_times: {
-        uint64_t z[4] = {0, 0, 0, 0};
-        if (f->a0) copy_to_user(proc_current()->root_pt, (vaddr_t)f->a0, z, sizeof(z));
-        ret = (long)timer_ticks();
+    case SYS_times:
+        ret = sys_times((vaddr_t)f->a0);
         break;
-    }
     case SYS_setpgid:
         ret = proc_setpgid((int)f->a0, (int)f->a1);
         break;
@@ -1598,12 +1892,9 @@ void syscall_dispatch(struct trap_frame *f)
     case SYS_uname:
         ret = sys_uname((vaddr_t)f->a0);
         break;
-    case SYS_getrusage: {
-        uint8_t zero[144];
-        memset(zero, 0, sizeof(zero));
-        ret = copy_to_user(proc_current()->root_pt, (vaddr_t)f->a1, zero, sizeof(zero)) ? 0 : -EFAULT;
+    case SYS_getrusage:
+        ret = sys_getrusage((int)f->a0, (vaddr_t)f->a1);
         break;
-    }
     case SYS_umask:
         ret = (long)proc_umask((uint32_t)f->a0);
         break;
@@ -1627,7 +1918,8 @@ void syscall_dispatch(struct trap_frame *f)
         break;
     case SYS_accept:
     case SYS_accept4:
-        ret = sys_accept((int)f->a0, (vaddr_t)f->a1, (vaddr_t)f->a2);
+        ret = sys_accept((int)f->a0, (vaddr_t)f->a1, (vaddr_t)f->a2,
+                         sysno == SYS_accept4 ? (int)f->a3 : 0);
         break;
     case SYS_connect:
         ret = sys_connect((int)f->a0, (vaddr_t)f->a1, (uint32_t)f->a2);
@@ -1685,14 +1977,16 @@ void syscall_dispatch(struct trap_frame *f)
         break;
     case SYS_madvise:
     case SYS_membarrier:
-    case SYS_prlimit64:
         ret = 0;
+        break;
+    case SYS_prlimit64:
+        ret = sys_getrlimit((int)f->a1, (vaddr_t)f->a3);
         break;
     case SYS_getrandom:
         ret = sys_getrandom((vaddr_t)f->a0, (size_t)f->a1);
         break;
     case SYS_wait4:
-        ret = sys_wait4((int)f->a0, (vaddr_t)f->a1, (int)f->a2);
+        ret = sys_wait4((int)f->a0, (vaddr_t)f->a1, (int)f->a2, (vaddr_t)f->a3);
         break;
     case SYS_vos_spawn:
         ret = sys_vos_spawn_common((vaddr_t)f->a0, (vaddr_t)f->a1, 0);
@@ -1708,4 +2002,5 @@ void syscall_dispatch(struct trap_frame *f)
     }
 
     f->a0 = (uint64_t)ret;
+    proc_current()->restarting = false;
 }

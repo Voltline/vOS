@@ -6,9 +6,11 @@
 #include "kernel.h"
 #include "mm.h"
 #include "net.h"
+#include "plic.h"
 #include "proc.h"
 #include "smp.h"
 #include "trap.h"
+#include "tty.h"
 #include "vfs.h"
 #include "vfs_disk.h"
 #include "virtio.h"
@@ -134,12 +136,14 @@ void kernel_main(uint64_t boot_hartid)
     printf("[INIT] VFS ready (/dev, /tmp, /disk, /bin, /home mounted on vFS v2)\n");
 
     proc_init();
+    tty_init();
+    net_init();
+    plic_init_hart(boot_hartid);
     timer_init();
     smp_start_secondary_harts(smp_boot_hartid());
     printf("[INIT] SMP ready: %d hart(s) online (boot hart=%lu)\n",
            smp_online_count(), smp_boot_hartid());
 
-    net_init();
     if (net_ping_gateway()) {
         printf("[TEST] net-icmp: PASS (ping 10.0.2.2 reply ok)\n");
     }
@@ -150,22 +154,16 @@ void kernel_main(uint64_t boot_hartid)
         PANIC("kernel_main: failed to spawn /bin/init from disk (err=%d)", init_pid);
     }
 
-    while (proc_has_runnable_user() || timer_ticks() == 0) {
-        if (proc_has_runnable_user()) {
-            proc_yield();
-        } else {
-            WRITE_CSR(sstatus, READ_CSR(sstatus) | SSTATUS_SIE);
-            __asm__ __volatile__("wfi");
-        }
+    int init_status = 0;
+    while (!proc_exited(init_pid, &init_status)) {
+        smp_idle();
+    }
+    if (init_status != 0) {
+        PANIC("kernel_main: /bin/init exited abnormally (status=%x)", init_status);
     }
 
-    int init_exit = -1;
-    if (proc_get_exit_code(init_pid, &init_exit) != 0 || init_exit != 0) {
-        PANIC("kernel_main: /bin/init exited abnormally (code=%d)", init_exit);
-    }
-
-    printf("[TEST] kernel: PASS (init=%d, timer_ticks=%lu, free_pages=%lu/%lu)\n",
-           init_exit, timer_ticks(), pmm_free_pages(), pages_before_init);
+    printf("[TEST] kernel: PASS (timer_ticks=%lu, free_pages=%lu/%lu)\n",
+           timer_ticks(), pmm_free_pages(), pages_before_init);
 
     for (;;) {
         WRITE_CSR(sstatus, READ_CSR(sstatus) | SSTATUS_SIE);

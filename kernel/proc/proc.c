@@ -1,110 +1,83 @@
 // FILE: kernel/proc/proc.c
-// SMP process/thread management, fork, execve, shared proc_group, futex, signals, and scheduling
+// Process/thread lifecycle: spawn, fork, execve, wait, exit, FD tables, and process groups
 
-#include "proc.h"
+#include "proc_internal.h"
 #include "elf.h"
 #include "kernel.h"
 #include "mm.h"
 #include "smp.h"
 #include "syscall.h"
 
-static struct process procs[PROC_MAX];
-static struct spinlock proc_lock = SPINLOCK_INIT("proc");
+struct process procs[PROC_MAX];
 static int next_pid = 1;
-
-// User-space signal frame pushed onto the user stack when delivering a signal.
-struct vos_sigframe {
-    struct trap_frame saved_tf;
-    uint64_t saved_mask;
-    uint64_t _pad;
-};
-
-__attribute__((naked))
-static void switch_context(struct cpu_context *prev, struct cpu_context *next)
-{
-    __asm__ __volatile__(
-        "sd ra,  0(a0)\n"
-        "sd sp,  8(a0)\n"
-        "sd s0,  16(a0)\n"
-        "sd s1,  24(a0)\n"
-        "sd s2,  32(a0)\n"
-        "sd s3,  40(a0)\n"
-        "sd s4,  48(a0)\n"
-        "sd s5,  56(a0)\n"
-        "sd s6,  64(a0)\n"
-        "sd s7,  72(a0)\n"
-        "sd s8,  80(a0)\n"
-        "sd s9,  88(a0)\n"
-        "sd s10, 96(a0)\n"
-        "sd s11, 104(a0)\n"
-
-        "ld ra,  0(a1)\n"
-        "ld sp,  8(a1)\n"
-        "ld s0,  16(a1)\n"
-        "ld s1,  24(a1)\n"
-        "ld s2,  32(a1)\n"
-        "ld s3,  40(a1)\n"
-        "ld s4,  48(a1)\n"
-        "ld s5,  56(a1)\n"
-        "ld s6,  64(a1)\n"
-        "ld s7,  72(a1)\n"
-        "ld s8,  80(a1)\n"
-        "ld s9,  88(a1)\n"
-        "ld s10, 96(a1)\n"
-        "ld s11, 104(a1)\n"
-        "ret\n"
-    );
-}
 
 static void user_proc_trampoline(void)
 {
-    // Release proc_lock acquired by the previous context in proc_yield().
+    // Release proc_lock acquired by the context that switched to us. Interrupts stay
+    // disabled until trap_return() enters user mode.
+    smp_cpu()->intena = false;
     spin_unlock(&proc_lock);
     trap_return(proc_current()->initial_tf);
 }
 
-static void proc_reap_zombie_threads_locked(void)
+struct process *proc_find_locked(int tgid)
 {
     for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
         struct process *p = &procs[i];
-        if (p->state == PROC_ZOMBIE_THREAD) {
-            paddr_t ks = p->kstack;
-            struct proc_group *g = p->group;
-            bool destroy_group = false;
-            paddr_t destroy_pt = 0;
-            if (g) {
-                g->refcount--;
-                if (g->refcount <= 0) {
-                    destroy_group = true;
-                    destroy_pt = g->root_pt;
-                }
-            }
-            memset(p, 0, sizeof(*p));
-            p->state = PROC_UNUSED;
-            if (ks) {
-                free_pages(ks, PROC_KSTACK_PAGES);
-            }
-            if (destroy_group) {
-                for (int fd = 0; fd < PROC_MAX_FDS; fd++) {
-                    if (g->fds[fd]) {
-                        vfs_close(g->fds[fd]);
-                        g->fds[fd] = NULL;
-                    }
-                }
-                if (destroy_pt) {
-                    vmm_destroy_user_table(destroy_pt);
-                }
-                kfree(g);
-            }
+        if (p->state != PROC_UNUSED && !p->is_thread && p->tgid == tgid && p->group && tgid > 0) {
+            return p;
         }
     }
+    return NULL;
+}
+
+// Free the slot of a thread or fully exited process that no longer runs on any hart.
+static void release_slot_locked(struct process *p)
+{
+    paddr_t kstack = p->kstack;
+    struct proc_group *g = p->group;
+    memset(p, 0, sizeof(*p));
+    free_pages(kstack, PROC_KSTACK_PAGES);
+    if (--g->refcount == 0) {
+        kfree(g);
+    }
+}
+
+// Release exited threads, and exited processes nobody will wait for. A context that is still
+// current on some hart has not left its kernel stack yet and must be skipped.
+void proc_reap_locked(void)
+{
+    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
+        struct process *p = &procs[i];
+        if (p->state != PROC_ZOMBIE_THREAD &&
+            !(p->state == PROC_EXITED && p->auto_reap && p->group->dead)) {
+            continue;
+        }
+        bool current = false;
+        for (uint64_t h = 0; h < SMP_MAX_HARTS; h++) {
+            current = current || smp_cpu_by_id(h)->current == p;
+        }
+        if (!current) {
+            release_slot_locked(p);
+        }
+    }
+}
+
+static struct process *alloc_slot_locked(void)
+{
+    proc_reap_locked();
+    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
+        if (procs[i].state == PROC_UNUSED) {
+            memset(&procs[i], 0, sizeof(procs[i]));
+            return &procs[i];
+        }
+    }
+    return NULL;
 }
 
 void proc_init(void)
 {
     memset(procs, 0, sizeof(procs));
-    spin_init(&proc_lock, "proc");
-
     uint64_t h = smp_boot_hartid();
     struct cpu *c = smp_cpu_by_id(h);
     struct process *idle = &procs[h];
@@ -429,6 +402,7 @@ struct process *proc_spawn_elf(const void *elf_data, size_t elf_size,
     struct proc_group *g = (struct proc_group *)kzalloc(sizeof(struct proc_group));
     spin_init(&g->lock, "proc_group");
     g->refcount = 1;
+    g->live = 1;
     g->umask = 0022;
     g->root_pt = vmm_create_user_table();
 
@@ -452,14 +426,7 @@ struct process *proc_spawn_elf(const void *elf_data, size_t elf_size,
     paddr_t kstack = alloc_pages(PROC_KSTACK_PAGES);
 
     spin_lock(&proc_lock);
-    proc_reap_zombie_threads_locked();
-    struct process *p = NULL;
-    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
-        if (procs[i].state == PROC_UNUSED) {
-            p = &procs[i];
-            break;
-        }
-    }
+    struct process *p = alloc_slot_locked();
     if (!p) {
         spin_unlock(&proc_lock);
         free_pages(kstack, PROC_KSTACK_PAGES);
@@ -473,7 +440,6 @@ struct process *proc_spawn_elf(const void *elf_data, size_t elf_size,
         return NULL;
     }
 
-    memset(p, 0, sizeof(*p));
     p->pid = next_pid++;
     p->tgid = p->pid;
     p->parent_pid = parent_pid;
@@ -495,7 +461,7 @@ struct process *proc_spawn_elf(const void *elf_data, size_t elf_size,
     p->initial_tf = tf;
     p->ctx.ra = (uint64_t)(uintptr_t)user_proc_trampoline;
     p->ctx.sp = (uint64_t)(uintptr_t)tf;
-    p->state = PROC_RUNNABLE;
+    sched_wake_locked(p, 0);
     spin_unlock(&proc_lock);
 
     return p;
@@ -547,6 +513,7 @@ static int proc_fork_impl(struct trap_frame *parent_tf, uint64_t flags, vaddr_t 
     struct proc_group *cg = (struct proc_group *)kzalloc(sizeof(struct proc_group));
     spin_init(&cg->lock, "proc_group");
     cg->refcount = 1;
+    cg->live = 1;
 
     spin_lock(&pg->lock);
     cg->root_pt = vmm_clone_user_table(pg->root_pt);
@@ -569,14 +536,7 @@ static int proc_fork_impl(struct trap_frame *parent_tf, uint64_t flags, vaddr_t 
     paddr_t kstack = alloc_pages(PROC_KSTACK_PAGES);
 
     spin_lock(&proc_lock);
-    proc_reap_zombie_threads_locked();
-    struct process *child = NULL;
-    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
-        if (procs[i].state == PROC_UNUSED) {
-            child = &procs[i];
-            break;
-        }
-    }
+    struct process *child = alloc_slot_locked();
     if (!child) {
         spin_unlock(&proc_lock);
         free_pages(kstack, PROC_KSTACK_PAGES);
@@ -590,7 +550,6 @@ static int proc_fork_impl(struct trap_frame *parent_tf, uint64_t flags, vaddr_t 
         return -EAGAIN;
     }
 
-    memset(child, 0, sizeof(*child));
     child->pid = next_pid++;
     child->tgid = child->pid;
     child->parent_pid = parent->tgid;
@@ -599,6 +558,8 @@ static int proc_fork_impl(struct trap_frame *parent_tf, uint64_t flags, vaddr_t 
     child->root_pt = cg->root_pt;
     child->kstack = kstack;
     child->sig_mask = parent->sig_mask;
+    child->altstack_sp = parent->altstack_sp;
+    child->altstack_size = parent->altstack_size;
     cg->tgid = child->tgid;
     if (flags & CLONE_CHILD_CLEARTID) {
         child->clear_child_tid = ctid_va;
@@ -627,7 +588,8 @@ static int proc_fork_impl(struct trap_frame *parent_tf, uint64_t flags, vaddr_t 
         copy_to_user(child->root_pt, ctid_va, &child_pid, sizeof(child_pid));
     }
 
-    child->state = PROC_RUNNABLE;
+    fp_save(child->fp);
+    sched_wake_locked(child, 0);
     spin_unlock(&proc_lock);
     return child_pid;
 }
@@ -639,37 +601,32 @@ int proc_clone(struct trap_frame *parent_tf, uint64_t flags, vaddr_t child_stack
     if (!parent || !parent->group) {
         return -EINVAL;
     }
-    if (!(flags & CLONE_VM)) {
+    // vfork()/posix_spawn() children (CLONE_VM without CLONE_THREAD) get a private copy too:
+    // they must have their own descriptors, and their execve() must not affect the parent.
+    if (!(flags & CLONE_THREAD)) {
         return proc_fork_impl(parent_tf, flags, child_stack, ptid_va, tls, ctid_va);
     }
-    if (child_stack == 0) {
+    if (!(flags & CLONE_VM) || child_stack == 0) {
         return -EINVAL;
     }
 
     paddr_t kstack = alloc_pages(PROC_KSTACK_PAGES);
 
     spin_lock(&proc_lock);
-    proc_reap_zombie_threads_locked();
-    struct process *child = NULL;
-    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
-        if (procs[i].state == PROC_UNUSED) {
-            child = &procs[i];
-            break;
-        }
-    }
+    struct process *child = alloc_slot_locked();
     if (!child) {
         spin_unlock(&proc_lock);
         free_pages(kstack, PROC_KSTACK_PAGES);
         return -EAGAIN;
     }
 
-    memset(child, 0, sizeof(*child));
     child->pid = next_pid++;
-    child->tgid = (flags & CLONE_THREAD) ? parent->tgid : child->pid;
-    child->parent_pid = parent->tgid;
-    child->is_thread = (flags & CLONE_THREAD) != 0;
+    child->tgid = parent->tgid;
+    child->parent_pid = parent->parent_pid;
+    child->is_thread = true;
     child->group = parent->group;
     child->group->refcount++;
+    child->group->live++;
     child->root_pt = parent->root_pt;
     child->kstack = kstack;
     child->sig_mask = parent->sig_mask;
@@ -698,9 +655,37 @@ int proc_clone(struct trap_frame *parent_tf, uint64_t flags, vaddr_t child_stack
         copy_to_user(parent->root_pt, ctid_va, &child_tid, sizeof(child_tid));
     }
 
-    child->state = PROC_RUNNABLE;
+    fp_save(child->fp);
+    sched_wake_locked(child, 0);
     spin_unlock(&proc_lock);
     return child_tid;
+}
+
+// Make every other thread of the process exit, as execve() requires.
+static int stop_other_threads(void)
+{
+    struct process *p = proc_current();
+    struct proc_group *g = p->group;
+    if (p->is_thread) {
+        return -EAGAIN; // Only the main thread can keep the process ID
+    }
+    spin_lock(&proc_lock);
+    g->exec_tid = p->pid;
+    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
+        struct process *t = &procs[i];
+        if (t != p && t->group == g && t->state == PROC_SLEEPING && t->sleep_intr) {
+            sched_wake_locked(t, -EINTR);
+        }
+    }
+    if (g->live > 1) {
+        smp_kick_others();
+    }
+    while (g->live > 1) {
+        sched_sleep_locked((uint64_t)(uintptr_t)&g->live, 0, false);
+    }
+    g->exec_tid = 0;
+    spin_unlock(&proc_lock);
+    return 0;
 }
 
 int proc_execve(struct trap_frame *tf, const char *path, int argc, const char *const *argv,
@@ -772,6 +757,12 @@ int proc_execve(struct trap_frame *tf, const char *path, int argc, const char *c
         return -ENOEXEC;
     }
 
+    int thread_err = stop_other_threads();
+    if (thread_err != 0) {
+        vfs_free_file_buf(file_buf, file_size);
+        return thread_err;
+    }
+
     paddr_t new_root_pt = vmm_create_user_table();
     struct elf64_load_info info;
     elf64_load(new_root_pt, file_buf, file_size, &info);
@@ -809,6 +800,10 @@ int proc_execve(struct trap_frame *tf, const char *path, int argc, const char *c
     g->mmap_next = USER_MMAP_BASE;
     p->root_pt = new_root_pt;
     p->clear_child_tid = 0;
+    p->altstack_sp = 0;
+    p->altstack_size = 0;
+    memset(p->fp, 0, sizeof(p->fp));
+    fp_restore(p->fp);
     spin_unlock(&g->lock);
 
     // Switch hardware satp to the new page table before destroying the old one.
@@ -826,247 +821,75 @@ int proc_execve(struct trap_frame *tf, const char *path, int argc, const char *c
     return 0;
 }
 
-static void proc_switch_locked(void)
+// True if `p` is a child of the caller selected by a wait4()-style pid argument.
+static bool wait_matches(const struct process *p, int target, const struct process *cur)
 {
-    struct cpu *c = smp_cpu();
-    struct process *cur = c->current;
-    if (!cur) {
-        return;
+    if (p->state == PROC_UNUSED || p->is_thread || !p->group || p->parent_pid != cur->tgid ||
+        p->auto_reap) {
+        return false;
     }
-
-    proc_reap_zombie_threads_locked();
-
-    int cur_idx = (int)(cur - procs);
-    struct process *next = NULL;
-
-    for (int offset = 1; offset <= PROC_MAX; offset++) {
-        int idx = (cur_idx + offset) % PROC_MAX;
-        if (idx < SMP_MAX_HARTS) {
-            continue;
-        }
-        if (procs[idx].state == PROC_RUNNABLE) {
-            next = &procs[idx];
-            break;
-        }
+    if (target > 0) {
+        return p->tgid == target;
     }
-
-    if (!next) {
-        if (cur->state == PROC_RUNNING) {
-            return;
-        }
-        next = c->idle;
-    }
-
-    if (next == cur) {
-        return;
-    }
-
-    struct process *prev = cur;
-    if (prev->state == PROC_RUNNING) {
-        prev->state = PROC_RUNNABLE;
-    }
-    next->state = PROC_RUNNING;
-    c->current = next;
-
-    vmm_switch(next->root_pt);
-    switch_context(&prev->ctx, &next->ctx);
+    return target == -1 || p->group->pgid == (target == 0 ? cur->group->pgid : -target);
 }
 
-void proc_yield(void)
-{
-    spin_lock(&proc_lock);
-    proc_switch_locked();
-    spin_unlock(&proc_lock);
-}
-
-void proc_tick(uint64_t now_ticks)
-{
-    spin_lock(&proc_lock);
-    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
-        struct process *p = &procs[i];
-        if (p->state == PROC_SLEEPING && p->wake_tick != 0 && now_ticks >= p->wake_tick) {
-            p->wait_chan = 0;
-            p->wake_tick = 0;
-            p->state = PROC_RUNNABLE;
-        }
-    }
-    spin_unlock(&proc_lock);
-}
-
-void proc_sleep_ticks(uint64_t ticks_to_sleep)
-{
-    if (ticks_to_sleep == 0) {
-        proc_yield();
-        return;
-    }
-    spin_lock(&proc_lock);
-    struct process *p = proc_current();
-    p->wait_chan = 0;
-    p->wake_tick = timer_ticks() + ticks_to_sleep;
-    p->state = PROC_SLEEPING;
-    proc_switch_locked();
-    spin_unlock(&proc_lock);
-}
-
-long proc_futex_wait(vaddr_t uaddr, uint32_t expected, uint64_t timeout_ticks)
-{
-    struct process *p = proc_current();
-    paddr_t pa = 0;
-    if (!vmm_translate(p->root_pt, uaddr, &pa, NULL)) {
-        return -EFAULT;
-    }
-
-    spin_lock(&proc_lock);
-    uint32_t actual = 0;
-    if (!copy_from_user(p->root_pt, &actual, uaddr, sizeof(actual))) {
-        spin_unlock(&proc_lock);
-        return -EFAULT;
-    }
-    if (actual != expected) {
-        spin_unlock(&proc_lock);
-        return -EAGAIN;
-    }
-
-    uint64_t deadline = timeout_ticks ? (timer_ticks() + timeout_ticks) : 0;
-    p->wait_chan = (uint64_t)pa;
-    p->wake_tick = deadline;
-    p->state = PROC_SLEEPING;
-    proc_switch_locked();
-
-    bool timed_out = (deadline != 0 && timer_ticks() >= deadline && p->wait_chan == 0);
-    p->wait_chan = 0;
-    p->wake_tick = 0;
-    spin_unlock(&proc_lock);
-
-    return timed_out ? -ETIMEDOUT : 0;
-}
-
-static long futex_wake_pa_locked(paddr_t pa, int max_wake)
-{
-    long woken = 0;
-    for (int i = SMP_MAX_HARTS; i < PROC_MAX && woken < max_wake; i++) {
-        struct process *p = &procs[i];
-        if (p->state == PROC_SLEEPING && p->wait_chan == (uint64_t)pa) {
-            p->wait_chan = 0;
-            p->wake_tick = 0;
-            p->state = PROC_RUNNABLE;
-            woken++;
-        }
-    }
-    return woken;
-}
-
-long proc_futex_wake(vaddr_t uaddr, int max_wake)
-{
-    if (max_wake <= 0) {
-        return 0;
-    }
-    struct process *p = proc_current();
-    paddr_t pa = 0;
-    if (!vmm_translate(p->root_pt, uaddr, &pa, NULL)) {
-        return -EFAULT;
-    }
-    spin_lock(&proc_lock);
-    long woken = futex_wake_pa_locked(pa, max_wake);
-    spin_unlock(&proc_lock);
-    return woken;
-}
-
-int proc_wait_ex(int target_pid, int options, int *out_wstatus)
+int proc_wait(int target_pid, int options, int *out_wstatus, struct ksiginfo *info)
 {
     struct process *cur = proc_current();
-    int my_tgid = cur->tgid;
-    int my_pgid = cur->group ? cur->group->pgid : my_tgid;
-
+    spin_lock(&proc_lock);
     for (;;) {
-        spin_lock(&proc_lock);
-        proc_reap_zombie_threads_locked();
-        bool has_matching_child = false;
+        bool has_child = false;
         for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
             struct process *p = &procs[i];
-            if (p->state == PROC_UNUSED || p->is_thread || p->parent_pid != my_tgid) {
+            if (!wait_matches(p, target_pid, cur)) {
                 continue;
             }
-            if (target_pid > 0 && p->pid != target_pid) {
+            has_child = true;
+            struct proc_group *g = p->group;
+            int pid = p->tgid;
+            int status;
+            int code;
+            if (p->state == PROC_EXITED && g->dead && (options & WEXITED)) {
+                status = g->exit_status;
+                code = (status & 0x7f) ? CLD_KILLED : CLD_EXITED;
+                if (!(options & WNOWAIT)) {
+                    cur->group->cutime += g->utime + g->cutime;
+                    cur->group->cstime += g->stime + g->cstime;
+                    p->auto_reap = true; // Released once it has left its kernel stack
+                    proc_reap_locked();
+                }
+            } else if (g->stop_report && (options & WUNTRACED)) {
+                status = (g->stop_sig << 8) | 0x7f;
+                code = CLD_STOPPED;
+                g->stop_report = (options & WNOWAIT) != 0;
+            } else if (g->cont_report && (options & WCONTINUED)) {
+                status = 0xffff;
+                code = CLD_CONTINUED;
+                g->cont_report = (options & WNOWAIT) != 0;
+            } else {
                 continue;
             }
-            if (target_pid == 0 && (!p->group || p->group->pgid != my_pgid)) {
-                continue;
+            spin_unlock(&proc_lock);
+            *out_wstatus = status;
+            if (info) {
+                *info = (struct ksiginfo){
+                    .code = code,
+                    .pid = pid,
+                    .status = code == CLD_EXITED ? (status >> 8) & 0xff
+                            : code == CLD_KILLED ? status & 0x7f
+                            : code == CLD_STOPPED ? status >> 8 : SIGCONT,
+                };
             }
-            if (target_pid < -1 && (!p->group || p->group->pgid != -target_pid)) {
-                continue;
-            }
-            has_matching_child = true;
-            if (p->state == PROC_EXITED) {
-                bool sibling_alive = false;
-                for (int j = SMP_MAX_HARTS; j < PROC_MAX; j++) {
-                    if (j != i && procs[j].state != PROC_UNUSED &&
-                        procs[j].tgid == p->tgid) {
-                        sibling_alive = true;
-                        break;
-                    }
-                }
-                if (sibling_alive) {
-                    continue;
-                }
-
-                int pid = p->pid;
-                int code = p->exit_code;
-                paddr_t ks = p->kstack;
-                struct proc_group *g = p->group;
-                memset(p, 0, sizeof(*p));
-                p->state = PROC_UNUSED;
-                spin_unlock(&proc_lock);
-
-                if (out_wstatus) {
-                    if (code >= 128 && code < 192) {
-                        *out_wstatus = (code - 128) & 0x7f; // Terminated by signal
-                    } else {
-                        *out_wstatus = (code & 0xff) << 8;  // Normal exit
-                    }
-                }
-                if (g) {
-                    for (int fd = 0; fd < PROC_MAX_FDS; fd++) {
-                        if (g->fds[fd]) {
-                            vfs_close(g->fds[fd]);
-                            g->fds[fd] = NULL;
-                        }
-                    }
-                    if (g->root_pt) {
-                        vmm_destroy_user_table(g->root_pt);
-                    }
-                    kfree(g);
-                }
-                if (ks) {
-                    free_pages(ks, PROC_KSTACK_PAGES);
-                }
-                return pid;
-            }
+            return pid;
         }
-        spin_unlock(&proc_lock);
-
-        if (!has_matching_child) {
-            return -ECHILD;
-        }
-        if (options & WNOHANG) {
-            return 0;
-        }
-        proc_yield();
-    }
-}
-
-int proc_wait(int target_pid, int *out_exit_code)
-{
-    int wstatus = 0;
-    int pid = proc_wait_ex(target_pid, 0, &wstatus);
-    if (pid > 0 && out_exit_code) {
-        if ((wstatus & 0x7f) != 0) {
-            *out_exit_code = 128 + (wstatus & 0x7f);
-        } else {
-            *out_exit_code = (wstatus >> 8) & 0xff;
+        int ret = !has_child ? -ECHILD : (options & WNOHANG) ? 0
+                : sched_sleep_locked((uint64_t)(uintptr_t)cur->group, 0, true);
+        if (!has_child || (options & WNOHANG) || ret != 0) {
+            spin_unlock(&proc_lock);
+            return ret == -EINTR ? -ERESTARTSYS : ret;
         }
     }
-    return pid;
 }
 
 int proc_setpgid(int pid, int pgid)
@@ -1133,6 +956,9 @@ int proc_setsid(void)
     if (!cur || !cur->group) {
         return -EINVAL;
     }
+    if (cur->group->pgid == cur->tgid) {
+        return -EPERM;
+    }
     spin_lock(&proc_lock);
     cur->group->sid = cur->tgid;
     cur->group->pgid = cur->tgid;
@@ -1154,271 +980,102 @@ uint32_t proc_umask(uint32_t new_mask)
     return old;
 }
 
-void proc_exit_thread(int exit_code)
+// Hand children to init; those already dead or dying later are reaped automatically.
+static void reparent_children_locked(int tgid)
+{
+    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
+        struct process *p = &procs[i];
+        if (p->state == PROC_UNUSED || p->parent_pid != tgid || p->tgid == tgid) {
+            continue;
+        }
+        p->parent_pid = 1;
+        if (!p->is_thread) {
+            p->orphan = true;
+            p->auto_reap = p->auto_reap || (p->state == PROC_EXITED && p->group->dead);
+        }
+    }
+}
+
+// Exit the calling thread. The last thread out releases the process's resources.
+void proc_exit_thread(int wstatus)
 {
     struct process *p = proc_current();
+    struct proc_group *g = p->group;
 
-    if (p->clear_child_tid != 0 && p->root_pt) {
+    if (p->clear_child_tid != 0) {
         int zero = 0;
         copy_to_user(p->root_pt, p->clear_child_tid, &zero, sizeof(zero));
-        paddr_t pa = 0;
-        if (vmm_translate(p->root_pt, p->clear_child_tid, &pa, NULL)) {
-            spin_lock(&proc_lock);
-            futex_wake_pa_locked(pa, 1);
-            spin_unlock(&proc_lock);
-        }
+        proc_futex_wake(p->clear_child_tid, 1);
         p->clear_child_tid = 0;
     }
 
     spin_lock(&proc_lock);
-    p->exit_code = exit_code;
-    if (p->is_thread) {
-        p->state = PROC_ZOMBIE_THREAD;
-    } else {
-        // Close FDs if last thread in group.
-        if (p->group && p->group->refcount <= 1) {
-            struct proc_group *g = p->group;
-            spin_unlock(&proc_lock);
-            for (int fd = 0; fd < PROC_MAX_FDS; fd++) {
-                if (g->fds[fd]) {
-                    vfs_close(g->fds[fd]);
-                    g->fds[fd] = NULL;
-                }
-            }
-            spin_lock(&proc_lock);
-        }
-        // Notify parent with SIGCHLD.
-        int parent_pid = p->parent_pid;
-        for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
-            if (procs[i].state != PROC_UNUSED && !procs[i].is_thread &&
-                procs[i].tgid == parent_pid) {
-                procs[i].sig_pending |= (1UL << SIGCHLD);
-                break;
-            }
-        }
-        p->state = PROC_EXITED;
+    if (!p->is_thread && !g->exiting) {
+        g->exit_status = wstatus;
     }
-    proc_switch_locked();
+    bool last = --g->live == 0;
+    sched_wakeup_locked((uint64_t)(uintptr_t)&g->live);
     spin_unlock(&proc_lock);
+
+    if (last) {
+        for (int fd = 0; fd < PROC_MAX_FDS; fd++) {
+            if (g->fds[fd]) {
+                struct file *f = g->fds[fd];
+                g->fds[fd] = NULL;
+                vfs_close(f);
+            }
+        }
+        paddr_t root = g->root_pt;
+        p->root_pt = vmm_kernel_root();
+        g->root_pt = 0;
+        vmm_switch(p->root_pt);
+        vmm_destroy_user_table(root);
+    }
+
+    spin_lock(&proc_lock);
+    p->state = p->is_thread ? PROC_ZOMBIE_THREAD : PROC_EXITED;
+    if (last) {
+        g->dead = true;
+        g->stopped = false;
+        reparent_children_locked(p->tgid);
+        int status = g->exit_status;
+        bool killed = (status & 0x7f) != 0;
+        signal_notify_parent_locked(proc_find_locked(g->tgid), killed ? CLD_KILLED : CLD_EXITED,
+                                    killed ? status & 0x7f : (status >> 8) & 0xff);
+    }
+    sched_switch_locked();
     PANIC("proc_exit_thread: returned after exit");
 }
 
-void proc_exit_group(int exit_code)
+// Terminate every thread of the process. `wstatus` uses the wait4() encoding.
+void proc_exit_group(int wstatus)
 {
-    struct process *cur = proc_current();
-    int my_tgid = cur->tgid;
-
+    struct proc_group *g = proc_current()->group;
     spin_lock(&proc_lock);
-    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
-        struct process *p = &procs[i];
-        if (p != cur && p->state != PROC_UNUSED && p->tgid == my_tgid) {
-            p->sig_pending |= (1UL << SIGKILL);
-            if (p->state == PROC_SLEEPING) {
-                p->wait_chan = 0;
-                p->wake_tick = 0;
-                p->state = PROC_RUNNABLE;
+    if (!g->exiting) {
+        g->exiting = true;
+        g->exit_status = wstatus;
+        for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
+            struct process *p = &procs[i];
+            if (p->group == g && (p->state == PROC_STOPPED ||
+                                  (p->state == PROC_SLEEPING && p->sleep_intr))) {
+                sched_wake_locked(p, -EINTR);
             }
         }
+        smp_kick_others();
     }
     spin_unlock(&proc_lock);
-
-    proc_exit_thread(exit_code);
+    proc_exit_thread(wstatus);
 }
 
-void proc_exit(int exit_code)
-{
-    proc_exit_group(exit_code);
-}
-
-bool proc_has_runnable_user(void)
+bool proc_exited(int pid, int *out_wstatus)
 {
     spin_lock(&proc_lock);
-    bool alive = false;
-    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
-        enum proc_state st = procs[i].state;
-        if (st == PROC_RUNNABLE || st == PROC_RUNNING || st == PROC_SLEEPING) {
-            alive = true;
-            break;
-        }
+    struct process *p = proc_find_locked(pid);
+    bool dead = !p || p->group->dead;
+    if (p && dead) {
+        *out_wstatus = p->group->exit_status;
     }
     spin_unlock(&proc_lock);
-    return alive;
-}
-
-int proc_get_exit_code(int pid, int *out_code)
-{
-    spin_lock(&proc_lock);
-    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
-        if (procs[i].pid == pid && procs[i].state == PROC_EXITED) {
-            if (out_code) {
-                *out_code = procs[i].exit_code;
-            }
-            spin_unlock(&proc_lock);
-            return 0;
-        }
-    }
-    spin_unlock(&proc_lock);
-    return -1;
-}
-
-// ===== POSIX Signals =====
-
-int proc_send_pgrp_signal(int pgid, int sig)
-{
-    if (sig < 0 || sig >= NSIG || pgid <= 0) {
-        return -EINVAL;
-    }
-    spin_lock(&proc_lock);
-    bool found = false;
-    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
-        struct process *p = &procs[i];
-        if (p->state == PROC_UNUSED || p->state == PROC_EXITED ||
-            p->state == PROC_ZOMBIE_THREAD || !p->group) {
-            continue;
-        }
-        if (p->group->pgid == pgid) {
-            found = true;
-            if (sig > 0) {
-                p->sig_pending |= (1UL << sig);
-                if (p->state == PROC_SLEEPING) {
-                    p->wait_chan = 0;
-                    p->wake_tick = 0;
-                    p->state = PROC_RUNNABLE;
-                }
-            }
-        }
-    }
-    spin_unlock(&proc_lock);
-    return found ? 0 : -ESRCH;
-}
-
-int proc_send_signal(int target_pid, int sig, bool by_tid)
-{
-    if (sig < 0 || sig >= NSIG) {
-        return -EINVAL;
-    }
-    if (!by_tid) {
-        if (target_pid == 0) {
-            struct process *cur = proc_current();
-            return proc_send_pgrp_signal(cur && cur->group ? cur->group->pgid : 0, sig);
-        }
-        if (target_pid < -1) {
-            return proc_send_pgrp_signal(-target_pid, sig);
-        }
-    }
-
-    spin_lock(&proc_lock);
-    bool found = false;
-    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
-        struct process *p = &procs[i];
-        if (p->state == PROC_UNUSED || p->state == PROC_EXITED ||
-            p->state == PROC_ZOMBIE_THREAD) {
-            continue;
-        }
-        bool match = by_tid ? (p->pid == target_pid) : (p->tgid == target_pid);
-        if (match) {
-            found = true;
-            if (sig > 0) {
-                p->sig_pending |= (1UL << sig);
-                if (p->state == PROC_SLEEPING) {
-                    p->wait_chan = 0;
-                    p->wake_tick = 0;
-                    p->state = PROC_RUNNABLE;
-                }
-            }
-            if (by_tid) {
-                break;
-            }
-        }
-    }
-    spin_unlock(&proc_lock);
-    return found ? 0 : -ESRCH;
-}
-
-static bool sig_default_ignore(int sig)
-{
-    return sig == SIGCHLD || sig == SIGURG || sig == SIGWINCH || sig == SIGCONT;
-}
-
-void signal_deliver(struct trap_frame *f)
-{
-    struct process *p = proc_current();
-    if (!p || p->pid == 0 || !p->group) {
-        return;
-    }
-
-    uint64_t deliverable = p->sig_pending & ~p->sig_mask;
-    if (p->sig_pending & (1UL << SIGKILL)) {
-        deliverable |= (1UL << SIGKILL);
-    }
-    if (deliverable == 0) {
-        return;
-    }
-
-    int sig = 1;
-    while (sig < NSIG && !(deliverable & (1UL << sig))) {
-        sig++;
-    }
-    if (sig >= NSIG) {
-        return;
-    }
-
-    p->sig_pending &= ~(1UL << sig);
-
-    if (sig == SIGKILL) {
-        proc_exit_thread(128 + SIGKILL);
-        return;
-    }
-
-    struct proc_sigaction sa = p->group->sigactions[sig];
-    if (sa.handler == SIG_IGN) {
-        return;
-    }
-    if (sa.handler == SIG_DFL) {
-        if (sig_default_ignore(sig)) {
-            return;
-        }
-        proc_exit_group(128 + sig);
-        return;
-    }
-
-    if (sa.flags & SA_RESETHAND) {
-        p->group->sigactions[sig].handler = SIG_DFL;
-    }
-
-    vaddr_t frame_va = (f->sp - 128UL - sizeof(struct vos_sigframe)) & ~15UL;
-    struct vos_sigframe sf;
-    sf.saved_tf = *f;
-    sf.saved_mask = p->sig_mask;
-    sf._pad = 0;
-
-    if (!copy_to_user(p->root_pt, frame_va, &sf, sizeof(sf))) {
-        proc_exit_group(128 + sig);
-        return;
-    }
-
-    p->sig_mask |= sa.mask;
-    if (!(sa.flags & SA_NODEFER)) {
-        p->sig_mask |= (1UL << sig);
-    }
-
-    f->sp = frame_va;
-    f->a0 = (uint64_t)sig;
-    f->a1 = 0;
-    f->a2 = 0;
-    f->ra = USER_SIGTRAMP_VA;
-    f->sepc = sa.handler;
-}
-
-long signal_return(struct trap_frame *f)
-{
-    struct process *p = proc_current();
-    struct vos_sigframe sf;
-    if (!copy_from_user(p->root_pt, &sf, f->sp, sizeof(sf))) {
-        proc_exit_group(128 + 11);
-        return -EFAULT;
-    }
-    p->sig_mask = sf.saved_mask;
-    *f = sf.saved_tf;
-    return (long)f->a0;
+    return dead;
 }

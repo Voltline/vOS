@@ -12,6 +12,9 @@ struct trap_frame;
 #define SBI_EID_TIME           0x54494D45L // "TIME"
 #define SBI_EID_HSM            0x48534DL   // "HSM"
 #define SBI_FID_HSM_HART_START 0L
+#define SBI_EID_IPI            0x735049L   // "sPI"
+#define SBI_EID_RFENCE         0x52464E43L // "RFNC"
+#define SBI_FID_REMOTE_SFENCE_VMA 1L
 
 struct sbiret {
     long error;
@@ -62,6 +65,10 @@ uint64_t read_time(void);
 #define SYS_fsync           82
 #define SYS_fdatasync       83
 #define SYS_exit            93
+#define SYS_waitid          95
+#define SYS_getitimer       102
+#define SYS_setitimer       103
+#define SYS_rt_sigtimedwait 137
 #define SYS_exit_group      94
 #define SYS_set_tid_address 96
 #define SYS_futex           98
@@ -141,6 +148,7 @@ uint64_t read_time(void);
 #define MAP_ANONYMOUS 0x20
 
 // POSIX errno values
+#define EPERM     1
 #define ENOENT    2
 #define ESRCH     3
 #define EINTR     4

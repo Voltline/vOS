@@ -3,15 +3,19 @@
 
 #include "kernel.h"
 #include "mm.h"
+#include "smp.h"
 
 extern char __text_start[], __text_end[];
 extern char __rodata_start[], __rodata_end[];
 extern char __data_start[], __data_end[];
 extern char __free_ram[], __free_ram_end[];
 
-// QEMU virt MMIO base addresses (UART0 at 0x10000000, VirtIO0..7 at 0x10001000..0x10008000)
+// QEMU virt MMIO: goldfish RTC, PLIC (through the S-mode contexts of 4 harts), and (UART0 at 0x10000000, VirtIO0..7 at 0x10001000..0x10008000)
 #define VIRT_MMIO_BASE  0x10000000UL
 #define VIRT_MMIO_PAGES 9UL
+#define VIRT_RTC_BASE   0x00101000UL
+#define VIRT_PLIC_BASE  0x0c000000UL
+#define VIRT_PLIC_SIZE  0x00210000UL
 
 static paddr_t kernel_root_pt = 0;
 
@@ -62,12 +66,8 @@ paddr_t vmm_create_user_table(void)
     // All entries under L2[2] lack PTE_U, so U-mode cannot access them.
     upt[2] = kpt[2];
 
-    // Map QEMU virt MMIO pages (UART0 + VirtIO0..7) privately under L2[0] so user
-    // processes never share L1 tables for low user virtual addresses.
-    for (size_t i = 0; i < VIRT_MMIO_PAGES; i++) {
-        vaddr_t mmio = VIRT_MMIO_BASE + i * PAGE_SIZE;
-        vmm_map_page(user_root, mmio, mmio, PTE_R | PTE_W | PTE_G);
-    }
+    // Share L2 entry 3 (the MMIO window), which is likewise supervisor-only.
+    upt[3] = kpt[3];
     return user_root;
 }
 
@@ -120,8 +120,8 @@ paddr_t vmm_clone_user_table(paddr_t src_root)
     paddr_t dst_root = vmm_create_user_table();
     uint64_t *l2 = (uint64_t *)(uintptr_t)src_root;
     for (size_t i = 0; i < 512; i++) {
-        // L2[2] is the shared kernel RAM mapping (0x80000000..0xBFFFFFFF).
-        if (i == 2) {
+        // L2[2] (kernel RAM) and L2[3] (MMIO window) are shared.
+        if (i == 2 || i == 3) {
             continue;
         }
         uint64_t entry = l2[i];
@@ -141,8 +141,8 @@ void vmm_destroy_user_table(paddr_t root_pt)
     }
     uint64_t *l2 = (uint64_t *)(uintptr_t)root_pt;
     for (size_t i = 0; i < 512; i++) {
-        // L2[2] is the shared kernel RAM mapping (0x80000000..0xBFFFFFFF); do not free.
-        if (i == 2) {
+        // L2[2] (kernel RAM) and L2[3] (MMIO window) are shared; do not free.
+        if (i == 2 || i == 3) {
             continue;
         }
         uint64_t entry = l2[i];
@@ -218,6 +218,30 @@ void vmm_unmap_page(paddr_t root_pt, vaddr_t va)
     size_t idx0 = va_vpn(va, 0);
     pt[idx0] = 0;
     sfence_vma_page(va);
+}
+
+// Unmap and free user pages. When other threads may be running on `root_pt`, pages are
+// freed only after every hart has dropped its stale translations.
+void vmm_unmap_user_range(paddr_t root_pt, vaddr_t va, size_t size, bool shared)
+{
+    paddr_t batch[64];
+    size_t n = 0;
+    for (size_t off = 0; off < size; off += PAGE_SIZE) {
+        uint64_t flags = 0;
+        paddr_t pa = 0;
+        if (vmm_translate(root_pt, va + off, &pa, &flags) && (flags & PTE_U)) {
+            vmm_unmap_page(root_pt, va + off);
+            batch[n++] = pa;
+        }
+        if (n == 64 || (n > 0 && off + PAGE_SIZE >= size)) {
+            if (shared) {
+                smp_tlb_shootdown();
+            }
+            while (n > 0) {
+                free_page(batch[--n]);
+            }
+        }
+    }
 }
 
 bool vmm_translate(paddr_t root_pt, vaddr_t va, paddr_t *out_pa, uint64_t *out_flags)
@@ -344,9 +368,12 @@ void vmm_init(void)
     vmm_map_range(kernel_root_pt, free_ram, free_ram,
                   (size_t)(free_ram_end - free_ram), PTE_R | PTE_W | PTE_G);
 
-    // Identity-map QEMU virt MMIO pages (UART0 + VirtIO0..7).
-    vmm_map_range(kernel_root_pt, VIRT_MMIO_BASE, VIRT_MMIO_BASE,
+    vmm_map_range(kernel_root_pt, MMIO_VA(VIRT_MMIO_BASE), VIRT_MMIO_BASE,
                   VIRT_MMIO_PAGES * PAGE_SIZE, PTE_R | PTE_W | PTE_G);
+    vmm_map_range(kernel_root_pt, MMIO_VA(VIRT_RTC_BASE), VIRT_RTC_BASE,
+                  PAGE_SIZE, PTE_R | PTE_W | PTE_G);
+    vmm_map_range(kernel_root_pt, MMIO_VA(VIRT_PLIC_BASE), VIRT_PLIC_BASE,
+                  VIRT_PLIC_SIZE, PTE_R | PTE_W | PTE_G);
 
     vmm_switch(kernel_root_pt);
 }

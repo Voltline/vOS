@@ -4,9 +4,10 @@
 #include "virtio_net.h"
 #include "kernel.h"
 #include "mm.h"
+#include "plic.h"
 #include "smp.h"
 
-#define VIRTIO_MMIO_SLOT_BASE   0x10001000UL
+#define VIRTIO_MMIO_SLOT_BASE   MMIO_VA(0x10001000UL)
 #define VIRTIO_MMIO_SLOT_STRIDE 0x1000UL
 #define VIRTIO_MMIO_SLOT_COUNT  8
 
@@ -220,6 +221,8 @@ bool virtio_net_init(void)
 
         mmio_write32(base, REG_QUEUE_NOTIFY, 0);
 
+        tx_vq.avail->flags = 1; // VIRTQ_AVAIL_F_NO_INTERRUPT: transmit completion is polled
+        plic_enable_irq(PLIC_IRQ_VIRTIO0 + (uint32_t)i);
         net_base = base;
         net_hdr_len = (version == 2) ? 12 : 10;
         net_is_ready = true;
@@ -227,6 +230,13 @@ bool virtio_net_init(void)
     }
 
     return false;
+}
+
+void virtio_net_ack_irq(void)
+{
+    if (net_is_ready) {
+        mmio_write32(net_base, REG_INTERRUPT_ACK, mmio_read32(net_base, REG_INTERRUPT_STATUS));
+    }
 }
 
 bool virtio_net_ready(void)
@@ -265,11 +275,6 @@ int virtio_net_send(const void *eth_frame, size_t len)
         mb();
     }
     tx_vq.last_used_idx++;
-
-    uint32_t isr = mmio_read32(net_base, REG_INTERRUPT_STATUS);
-    if (isr) {
-        mmio_write32(net_base, REG_INTERRUPT_ACK, isr);
-    }
 
     spin_unlock(&net_dev_lock);
     return (int)len;
@@ -310,11 +315,6 @@ int virtio_net_recv(void *out_frame, size_t max_len)
         rx_vq.avail->idx++;
         mb();
         mmio_write32(net_base, REG_QUEUE_NOTIFY, 0);
-    }
-
-    uint32_t isr = mmio_read32(net_base, REG_INTERRUPT_STATUS);
-    if (isr) {
-        mmio_write32(net_base, REG_INTERRUPT_ACK, isr);
     }
 
     spin_unlock(&net_dev_lock);

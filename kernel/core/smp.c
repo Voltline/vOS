@@ -4,6 +4,7 @@
 #include "smp.h"
 #include "kernel.h"
 #include "mm.h"
+#include "plic.h"
 #include "proc.h"
 #include "syscall.h"
 #include "trap.h"
@@ -11,8 +12,8 @@
 static struct cpu cpus[SMP_MAX_HARTS];
 static uint64_t g_boot_hartid = 0;
 
-// Dedicated 8 KiB boot/idle stack per secondary hart
-static uint8_t secondary_stacks[SMP_MAX_HARTS][8192] __attribute__((aligned(16)));
+// Dedicated 16 KiB boot/idle stack per secondary hart
+static uint8_t secondary_stacks[SMP_MAX_HARTS][16384] __attribute__((aligned(16)));
 
 void smp_init_boot_hart(uint64_t hartid)
 {
@@ -55,6 +56,40 @@ int smp_online_count(void)
         }
     }
     return count;
+}
+
+void smp_send_ipi(uint64_t hart_mask)
+{
+    if (hart_mask) {
+        sbi_call((long)hart_mask, 0, 0, 0, 0, 0, 0, SBI_EID_IPI);
+    }
+}
+
+static uint64_t other_harts(void)
+{
+    uint64_t mask = 0;
+    uint64_t self = smp_hartid();
+    for (uint64_t h = 0; h < SMP_MAX_HARTS; h++) {
+        if (h != self && cpus[h].online) {
+            mask |= 1UL << h;
+        }
+    }
+    return mask;
+}
+
+// Make other harts trap so they notice newly pending signals.
+void smp_kick_others(void)
+{
+    smp_send_ipi(other_harts());
+}
+
+// Flush stale user translations on all other harts (handled by M-mode firmware).
+void smp_tlb_shootdown(void)
+{
+    uint64_t mask = other_harts();
+    if (mask) {
+        sbi_call((long)mask, 0, 0, -1, 0, 0, SBI_FID_REMOTE_SFENCE_VMA, SBI_EID_RFENCE);
+    }
 }
 
 void push_off(void)
@@ -107,18 +142,29 @@ static void secondary_main(uint64_t hartid)
     trap_init();
     vmm_switch(vmm_kernel_root());
     proc_init_secondary(hartid);
+    plic_init_hart(hartid);
     timer_init();
 
     __atomic_store_n(&cpus[hartid].online, true, __ATOMIC_RELEASE);
 
     for (;;) {
-        if (proc_has_runnable_user()) {
-            proc_yield();
-        } else {
-            WRITE_CSR(sstatus, READ_CSR(sstatus) | SSTATUS_SIE);
-            __asm__ __volatile__("wfi");
-        }
+        smp_idle();
     }
+}
+
+// One iteration of a hart's idle loop: run a process, or sleep until an interrupt.
+void smp_idle(void)
+{
+    WRITE_CSR(sstatus, READ_CSR(sstatus) & ~SSTATUS_SIE);
+    if (!proc_run_one()) {
+        // wfi also completes for interrupts that are pending while masked, so a wakeup
+        // between the check above and here is not lost.
+        __asm__ __volatile__("wfi");
+    }
+    // Open a window for pending interrupts to be taken.
+    WRITE_CSR(sstatus, READ_CSR(sstatus) | SSTATUS_SIE);
+    __asm__ __volatile__("nop");
+    WRITE_CSR(sstatus, READ_CSR(sstatus) & ~SSTATUS_SIE);
 }
 
 __attribute__((naked))

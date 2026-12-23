@@ -1,0 +1,516 @@
+// FILE: kernel/proc/signal.c
+// POSIX signals: generation, stop/continue, delivery on Linux-layout frames, and sigreturn
+
+#include "proc_internal.h"
+#include "kernel.h"
+#include "mm.h"
+#include "syscall.h"
+
+// ===== User ABI (matches Linux and musl on riscv64) =====
+
+struct rt_ucontext {
+    uint64_t uc_flags;
+    uint64_t uc_link;
+    uint64_t ss_sp;
+    int32_t ss_flags;
+    uint32_t ss_pad;
+    uint64_t ss_size;
+    uint64_t uc_sigmask[16];
+    uint64_t pad;
+    uint64_t gregs[32]; // pc, x1..x31
+    uint64_t fpregs[66]; // f0..f31, fcsr, then room for the Q extension
+} __attribute__((aligned(16)));
+
+struct rt_sigframe {
+    uint32_t info[32]; // siginfo_t
+    struct rt_ucontext uc;
+};
+
+// trap_frame word index of x1..x31
+static const uint8_t greg_index[32] = {
+    [1] = 0, [2] = 30, [3] = 1, [4] = 2, [5] = 3, [6] = 4, [7] = 5, [8] = 18, [9] = 19,
+    [10] = 10, [11] = 11, [12] = 12, [13] = 13, [14] = 14, [15] = 15, [16] = 16, [17] = 17,
+    [18] = 20, [19] = 21, [20] = 22, [21] = 23, [22] = 24, [23] = 25, [24] = 26, [25] = 27,
+    [26] = 28, [27] = 29, [28] = 6, [29] = 7, [30] = 8, [31] = 9,
+};
+
+void siginfo_to_user(uint32_t out[32], int sig, const struct ksiginfo *info)
+{
+    memset(out, 0, 128);
+    out[0] = (uint32_t)sig;
+    out[2] = (uint32_t)info->code;
+    if (info->addr != 0) {
+        memcpy(&out[4], &info->addr, sizeof(info->addr));
+    } else {
+        out[4] = (uint32_t)info->pid;
+        out[6] = (uint32_t)info->status;
+    }
+}
+
+// ===== Generation =====
+
+static bool default_ignored(int sig)
+{
+    return sig == SIGCHLD || sig == SIGURG || sig == SIGWINCH || sig == SIGCONT;
+}
+
+static bool is_ignored(const struct proc_group *g, int sig)
+{
+    vaddr_t h = g->sigactions[sig].handler;
+    return h == SIG_IGN || (h == SIG_DFL && default_ignored(sig));
+}
+
+bool signal_pending_locked(struct process *p)
+{
+    struct proc_group *g = p->group;
+    return g && (g->exiting || g->stopped || (g->exec_tid != 0 && g->exec_tid != p->pid) || ((p->sig_pending | g->sig_pending) & ~p->sig_mask) != 0);
+}
+
+static void interrupt_locked(struct process *p)
+{
+    if (p->state == PROC_SLEEPING && p->sleep_intr) {
+        sched_wake_locked(p, -EINTR);
+    }
+}
+
+static void resume_group_locked(struct proc_group *g)
+{
+    if (!g->stopped) {
+        return;
+    }
+    g->stopped = false;
+    g->stop_report = false;
+    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
+        if (procs[i].group == g && procs[i].state == PROC_STOPPED) {
+            sched_wake_locked(&procs[i], 0);
+        }
+    }
+}
+
+// Send `sig` to thread `target`, or to any thread of `g` if `target` is NULL.
+static void send_locked(struct process *target, struct proc_group *g, int sig,
+                        const struct ksiginfo *info)
+{
+    if (sig == 0 || g->dead) {
+        return;
+    }
+    uint64_t bit = SIGMASK(sig);
+
+    // init only receives signals it has installed handlers for.
+    if (g->tgid == 1 && g->sigactions[sig].handler == SIG_DFL) {
+        return;
+    }
+
+    uint64_t cancelled = (sig == SIGCONT) ? SIG_STOP_MASK : (bit & SIG_STOP_MASK) ? SIGMASK(SIGCONT) : 0;
+    if (cancelled) {
+        g->sig_pending &= ~cancelled;
+        for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
+            if (procs[i].group == g) {
+                procs[i].sig_pending &= ~cancelled;
+            }
+        }
+    }
+    if (sig == SIGCONT && g->stopped) {
+        resume_group_locked(g);
+        g->cont_report = true;
+        signal_notify_parent_locked(proc_find_locked(g->tgid), CLD_CONTINUED, SIGCONT);
+    }
+    if (sig == SIGKILL) {
+        resume_group_locked(g);
+    }
+
+    // Pick a thread to interrupt: one that does not block the signal, or waits for it.
+    struct process *chosen = NULL;
+    bool blocked = false;
+    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
+        struct process *p = &procs[i];
+        if (p->group != g || p->state == PROC_UNUSED || p->state == PROC_EXITED ||
+            p->state == PROC_ZOMBIE_THREAD || (target && p != target)) {
+            continue;
+        }
+        if (p->sigwait_set & bit) {
+            chosen = p;
+            blocked = true;
+            break;
+        }
+        if (p->sig_mask & bit) {
+            blocked = true;
+        } else if (!chosen || (chosen->state != PROC_SLEEPING && p->state == PROC_SLEEPING)) {
+            chosen = p;
+        }
+    }
+    if (is_ignored(g, sig) && !blocked) {
+        return;
+    }
+
+    uint64_t *pending = target ? &target->sig_pending : &g->sig_pending;
+    if (!(*pending & bit)) {
+        *pending |= bit;
+        (target ? target->siginfo : g->siginfo)[sig] = *info;
+    }
+    if (chosen) {
+        interrupt_locked(chosen);
+        if (chosen->state == PROC_RUNNING && chosen != proc_current()) {
+            smp_kick_others();
+        }
+    }
+}
+
+void signal_send_group_locked(struct proc_group *g, int sig, const struct ksiginfo *info)
+{
+    send_locked(NULL, g, sig, info);
+}
+
+void signal_notify_parent_locked(struct process *p, int code, int status)
+{
+    struct process *parent = p ? proc_find_locked(p->parent_pid) : NULL;
+    if (!parent) {
+        return;
+    }
+    struct proc_group *pg = parent->group;
+    const struct proc_sigaction *sa = &pg->sigactions[SIGCHLD];
+    bool exited = (code == CLD_EXITED || code == CLD_KILLED);
+    if (exited && (p->orphan || sa->handler == SIG_IGN || (sa->flags & SA_NOCLDWAIT))) {
+        p->auto_reap = true;
+    }
+    if (exited || !(sa->flags & SA_NOCLDSTOP)) {
+        struct ksiginfo info = {.code = code, .pid = p->tgid, .status = status};
+        signal_send_group_locked(pg, SIGCHLD, &info);
+    }
+    sched_wakeup_locked((uint64_t)(uintptr_t)pg);
+}
+
+static struct ksiginfo user_info(int code)
+{
+    struct process *cur = proc_current();
+    return (struct ksiginfo){.code = code, .pid = cur ? cur->tgid : 0};
+}
+
+static int send_matching(int tgid, int pgid, int sig)
+{
+    if (sig < 0 || sig >= NSIG) {
+        return -EINVAL;
+    }
+    struct ksiginfo info = user_info(SI_USER);
+    int self = proc_current()->tgid;
+    bool found = false;
+    spin_lock(&proc_lock);
+    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
+        struct process *p = &procs[i];
+        if (p->state == PROC_UNUSED || p->is_thread || !p->group) {
+            continue;
+        }
+        bool match = tgid > 0 ? p->tgid == tgid
+                   : pgid > 0 ? p->group->pgid == pgid
+                              : (p->tgid != 1 && p->tgid != self); // kill(-1, sig)
+        if (match) {
+            found = true;
+            send_locked(NULL, p->group, sig, &info);
+        }
+    }
+    spin_unlock(&proc_lock);
+    return found ? 0 : -ESRCH;
+}
+
+int proc_send_pgrp_signal(int pgid, int sig)
+{
+    return pgid > 0 ? send_matching(0, pgid, sig) : -EINVAL;
+}
+
+int proc_send_signal(int target_pid, int sig)
+{
+    if (target_pid > 0) {
+        return send_matching(target_pid, 0, sig);
+    }
+    if (target_pid == 0) {
+        return send_matching(0, proc_current()->group->pgid, sig);
+    }
+    return send_matching(0, target_pid == -1 ? 0 : -target_pid, sig);
+}
+
+int proc_send_thread_signal(int tgid, int tid, int sig)
+{
+    if (sig < 0 || sig >= NSIG || tid <= 0) {
+        return -EINVAL;
+    }
+    struct ksiginfo info = user_info(SI_TKILL);
+    int ret = -ESRCH;
+    spin_lock(&proc_lock);
+    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
+        struct process *p = &procs[i];
+        if (p->pid == tid && p->group && p->state != PROC_UNUSED && p->state != PROC_EXITED &&
+            p->state != PROC_ZOMBIE_THREAD && (tgid <= 0 || p->tgid == tgid)) {
+            send_locked(p, p->group, sig, &info);
+            ret = 0;
+            break;
+        }
+    }
+    spin_unlock(&proc_lock);
+    return ret;
+}
+
+// Raise a signal for a fault in the current thread. It cannot be blocked or ignored.
+void signal_force(int sig, int code, vaddr_t addr)
+{
+    struct process *p = proc_current();
+    spin_lock(&proc_lock);
+    if ((p->sig_mask & SIGMASK(sig)) || p->group->sigactions[sig].handler == SIG_IGN) {
+        p->group->sigactions[sig].handler = SIG_DFL;
+        p->sig_mask &= ~SIGMASK(sig);
+    }
+    p->sig_pending |= SIGMASK(sig);
+    p->siginfo[sig] = (struct ksiginfo){.code = code, .addr = addr};
+    spin_unlock(&proc_lock);
+}
+
+// ===== Queries used by the TTY for job control =====
+
+bool signal_blocked_or_ignored(int sig)
+{
+    struct process *p = proc_current();
+    return (p->sig_mask & SIGMASK(sig)) || p->group->sigactions[sig].handler == SIG_IGN;
+}
+
+// A process group is orphaned if no member has a parent in another group of the same session.
+static bool pgrp_orphaned_locked(int pgid)
+{
+    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
+        struct process *p = &procs[i];
+        if (p->state == PROC_UNUSED || p->is_thread || !p->group || p->group->dead ||
+            p->group->pgid != pgid) {
+            continue;
+        }
+        struct process *parent = proc_find_locked(p->parent_pid);
+        if (parent && parent->group->pgid != pgid && parent->group->sid == p->group->sid) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool proc_pgrp_orphaned(int pgid)
+{
+    spin_lock(&proc_lock);
+    bool ret = pgrp_orphaned_locked(pgid);
+    spin_unlock(&proc_lock);
+    return ret;
+}
+
+bool proc_pgrp_in_session(int pgid, int sid)
+{
+    bool ret = false;
+    spin_lock(&proc_lock);
+    for (int i = SMP_MAX_HARTS; i < PROC_MAX && !ret; i++) {
+        struct process *p = &procs[i];
+        ret = p->state != PROC_UNUSED && !p->is_thread && p->group &&
+              p->group->pgid == pgid && p->group->sid == sid;
+    }
+    spin_unlock(&proc_lock);
+    return ret;
+}
+
+uint64_t proc_sigpending(void)
+{
+    struct process *p = proc_current();
+    return (p->sig_pending | p->group->sig_pending) & p->sig_mask;
+}
+
+// ===== Delivery =====
+
+static int dequeue_locked(struct process *p, uint64_t allowed, struct ksiginfo *info)
+{
+    struct proc_group *g = p->group;
+    uint64_t ready = (p->sig_pending | g->sig_pending) & allowed;
+    if (!ready) {
+        return 0;
+    }
+    int sig = (ready & SIGMASK(SIGKILL)) ? SIGKILL : __builtin_ctzl(ready) + 1;
+    // Synchronous faults must be handled before asynchronous signals.
+    uint64_t faults = ready & p->sig_pending &
+        (SIGMASK(SIGSEGV) | SIGMASK(SIGBUS) | SIGMASK(SIGILL) | SIGMASK(SIGTRAP) | SIGMASK(SIGFPE));
+    if (sig != SIGKILL && faults) {
+        sig = __builtin_ctzl(faults) + 1;
+    }
+    if (p->sig_pending & SIGMASK(sig)) {
+        p->sig_pending &= ~SIGMASK(sig);
+        *info = p->siginfo[sig];
+    } else {
+        g->sig_pending &= ~SIGMASK(sig);
+        *info = g->siginfo[sig];
+    }
+    return sig;
+}
+
+long proc_sigtimedwait(uint64_t set, uint64_t deadline, struct ksiginfo *info)
+{
+    struct process *p = proc_current();
+    set &= ~SIG_UNMASKABLE;
+    spin_lock(&proc_lock);
+    long ret = dequeue_locked(p, set, info);
+    if (ret == 0) {
+        p->sigwait_set = set;
+        int why = sched_sleep_locked((uint64_t)(uintptr_t)&p->sigwait_set, deadline, true);
+        p->sigwait_set = 0;
+        ret = dequeue_locked(p, set, info);
+        if (ret == 0) {
+            ret = (why == -ETIMEDOUT) ? -EAGAIN : -EINTR;
+        }
+    }
+    spin_unlock(&proc_lock);
+    return ret;
+}
+
+static void restart_syscall(struct trap_frame *f, struct process *p)
+{
+    f->a0 = p->syscall_a0;
+    f->sepc -= 4;
+    p->restarting = true;
+}
+
+static bool push_frame(struct trap_frame *f, struct process *p, int sig,
+                       const struct proc_sigaction *sa, const struct ksiginfo *info, uint64_t mask)
+{
+    vaddr_t sp = f->sp;
+    bool on_alt = p->altstack_size != 0 && sp > p->altstack_sp &&
+                  sp - p->altstack_sp <= p->altstack_size;
+    if ((sa->flags & SA_ONSTACK) && p->altstack_size != 0 && !on_alt) {
+        sp = p->altstack_sp + p->altstack_size;
+    }
+    vaddr_t frame_va = (sp - sizeof(struct rt_sigframe)) & ~15UL;
+
+    struct rt_sigframe sf;
+    memset(&sf, 0, sizeof(sf));
+    siginfo_to_user(sf.info, sig, info);
+    sf.uc.ss_sp = p->altstack_sp;
+    sf.uc.ss_size = p->altstack_size;
+    sf.uc.ss_flags = p->altstack_size == 0 ? SS_DISABLE : on_alt ? SS_ONSTACK : 0;
+    sf.uc.uc_sigmask[0] = mask;
+    const uint64_t *regs = (const uint64_t *)(const void *)f;
+    sf.uc.gregs[0] = f->sepc;
+    for (int i = 1; i < 32; i++) {
+        sf.uc.gregs[i] = regs[greg_index[i]];
+    }
+    fp_save(sf.uc.fpregs);
+    if (!copy_to_user(p->root_pt, frame_va, &sf, sizeof(sf))) {
+        return false;
+    }
+
+    f->sp = frame_va;
+    f->ra = USER_SIGTRAMP_VA;
+    f->sepc = sa->handler;
+    f->a0 = (uint64_t)sig;
+    f->a1 = frame_va + offsetof(struct rt_sigframe, info);
+    f->a2 = frame_va + offsetof(struct rt_sigframe, uc);
+    return true;
+}
+
+static void stop_group_locked(struct process *p, int sig)
+{
+    struct proc_group *g = p->group;
+    g->stopped = true;
+    g->stop_sig = sig;
+    g->stop_report = true;
+    g->cont_report = false;
+    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
+        if (procs[i].group == g && &procs[i] != p) {
+            interrupt_locked(&procs[i]);
+        }
+    }
+    smp_kick_others();
+    signal_notify_parent_locked(proc_find_locked(g->tgid), CLD_STOPPED, sig);
+}
+
+// Act on pending signals before returning to user mode, and settle interrupted syscalls.
+void signal_deliver(struct trap_frame *f)
+{
+    struct process *p = proc_current();
+    struct proc_group *g = p->group;
+    if (!g) {
+        return;
+    }
+    long result = p->in_syscall ? (long)f->a0 : 0;
+    bool interrupted = result == -ERESTARTSYS || result == -ERESTARTNOHAND;
+
+    spin_lock(&proc_lock);
+    for (;;) {
+        if (g->exiting || (g->exec_tid != 0 && g->exec_tid != p->pid)) {
+            spin_unlock(&proc_lock);
+            proc_exit_thread(g->exit_status);
+        }
+        if (g->stopped) {
+            p->state = PROC_STOPPED;
+            sched_switch_locked();
+            continue;
+        }
+
+        struct ksiginfo info;
+        int sig = dequeue_locked(p, ~p->sig_mask | SIG_UNMASKABLE, &info);
+        if (sig == 0) {
+            break;
+        }
+        struct proc_sigaction sa = g->sigactions[sig];
+        if (sig != SIGKILL && sig != SIGSTOP && is_ignored(g, sig)) {
+            continue;
+        }
+        if (sa.handler == SIG_DFL || sig == SIGKILL || sig == SIGSTOP) {
+            if (SIGMASK(sig) & SIG_STOP_MASK) {
+                if (sig == SIGSTOP || !pgrp_orphaned_locked(g->pgid)) {
+                    stop_group_locked(p, sig);
+                }
+                continue;
+            }
+            spin_unlock(&proc_lock);
+            proc_exit_group(sig);
+        }
+
+        if (interrupted) {
+            if (result == -ERESTARTSYS && (sa.flags & SA_RESTART)) {
+                restart_syscall(f, p);
+            } else {
+                f->a0 = (uint64_t)-EINTR;
+            }
+        }
+        if (sa.flags & SA_RESETHAND) {
+            g->sigactions[sig].handler = SIG_DFL;
+        }
+        uint64_t mask = p->restore_mask ? p->saved_mask : p->sig_mask;
+        p->restore_mask = false;
+        if (!push_frame(f, p, sig, &sa, &info, mask)) {
+            spin_unlock(&proc_lock);
+            proc_exit_group(SIGSEGV);
+        }
+        p->sig_mask |= sa.mask;
+        if (!(sa.flags & SA_NODEFER)) {
+            p->sig_mask |= SIGMASK(sig);
+        }
+        p->sig_mask &= ~SIG_UNMASKABLE;
+        p->in_syscall = false;
+        spin_unlock(&proc_lock);
+        return;
+    }
+    if (interrupted) {
+        restart_syscall(f, p);
+    }
+    if (p->restore_mask) {
+        p->sig_mask = p->saved_mask;
+        p->restore_mask = false;
+    }
+    p->in_syscall = false;
+    spin_unlock(&proc_lock);
+}
+
+void signal_return(struct trap_frame *f)
+{
+    struct process *p = proc_current();
+    struct rt_sigframe sf;
+    if (!copy_from_user(p->root_pt, &sf, f->sp, sizeof(sf))) {
+        proc_exit_group(SIGSEGV);
+    }
+    uint64_t *regs = (uint64_t *)(void *)f;
+    f->sepc = sf.uc.gregs[0] & ~1UL;
+    for (int i = 1; i < 32; i++) {
+        regs[greg_index[i]] = sf.uc.gregs[i];
+    }
+    fp_restore(sf.uc.fpregs);
+    p->sig_mask = sf.uc.uc_sigmask[0] & ~SIG_UNMASKABLE;
+}
