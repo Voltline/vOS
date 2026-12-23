@@ -363,9 +363,13 @@ TOOLS_COMMANDS = [
              "synIDattr(synID(1,16,1),\"name\"), synIDattr(synID(2,5,1),\"name\")], \"/tmp/syn\")' -c 'qa!' </dev/null; "
              "echo T2=$(cat /tmp/syn | tr '\\n' ,)\n"),
     (PROMPT, "printf 'hi' | xxd | grep -q 6869 && echo T3=xxd; vi --version | grep -q 'VIM - Vi IMproved' && echo T4=vi\n"),
+    (PROMPT, "mkdir -p /tmp/www && echo T5=served > /tmp/www/index.html && httpd -p 127.0.0.1:8080 -h /tmp/www && "
+             "wget -q -O - http://127.0.0.1:8080/index.html; kill $(pidof httpd)\n"),
+    (PROMPT, "lsof -p $$ | grep -q /dev/console && echo T6=lsof; script -qc 'tty' /dev/null | grep -q /dev/pts/ && echo T7=script\n"),
+    (PROMPT, "printf abc | sha3sum | grep -q '^3a985da7' && echo T8=sha3; echo x | ts '%%Y' | grep -q '^20[0-9][0-9] x' && echo T9=ts\n"),
     (PROMPT, "exit\n"),
 ]
-TOOLS_REQUIRED = ["T1=indented", "T2=vlang,vlangKeyword,vlangFunction,vlangType,vlangStatement,", "T3=xxd", "T4=vi"]
+TOOLS_REQUIRED = ["T5=served", "T6=lsof", "T7=script", "T8=sha3", "T9=ts", "T1=indented", "T2=vlang,vlangKeyword,vlangFunction,vlangType,vlangStatement,", "T3=xxd", "T4=vi"]
 
 GROUPS = {
     "core": [(in_vsh(CORE_COMMANDS), CORE_REQUIRED), (in_vsh(PERSIST_COMMANDS), PERSIST_REQUIRED)],
