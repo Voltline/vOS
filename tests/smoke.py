@@ -34,6 +34,12 @@ BOOT1_COMMANDS = (
     "echo kept-in-dir > /home/keep/info.txt\n"
     "echo line-two >> /home/keep/info.txt\n"
     "cat < /home/keep/info.txt | grep line-two | wc\n"
+    "touch /home/keep/empty.txt\n"
+    "cp /home/keep/info.txt /tmp/info_copy.txt\n"
+    "head -n 1 /tmp/info_copy.txt\n"
+    "tail -n 1 /tmp/info_copy.txt\n"
+    "cat /tmp/info_copy.txt | nl\n"
+    "tree /home\n"
     "vlang_tool hello-vlang\n"
     "l25_hello\n"
     "exit\n"
@@ -73,6 +79,10 @@ BOOT1_REQUIRED = [
     "1 1 17",
     "persist-vFS-2026",
     "1 1 9",
+    "   1  kept-in-dir",
+    "   2  line-two",
+    "|- keep/",
+    "  |- empty.txt",
     "[VLANG] hello from vLang (.vl) on vOS RV64!",
     "env=vos-env-ok even_sum=30 cls=pos",
     "[VLANG] arg1=hello-vlang",

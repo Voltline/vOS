@@ -1,0 +1,27 @@
+/*
+ * touch.vl - Create empty file(s) if they do not exist (/bin/touch)
+ */
+
+import os;
+
+func main() -> int {
+    let argc = os.argc();
+    if (argc < 2) {
+        printf("usage: touch <file...>\n");
+        return 1;
+    }
+
+    let i = 1;
+    let status = 0;
+    while (i < argc) {
+        let path = os.argv(i);
+        if (os.exists(path) == 0) {
+            if (os.write_file(path, "") < 0) {
+                printf("touch: cannot create '%s'\n", path);
+                status = 1;
+            }
+        }
+        i += 1;
+    }
+    return status;
+}

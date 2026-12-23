@@ -14,9 +14,15 @@ USER_LD            := $(USER_DIR)/linker/user.ld
 USER_INIT_ELF      := $(BUILD_DIR)/user_init.elf
 USER_HELLO_ELF     := $(BUILD_DIR)/user_hello.elf
 USER_MUSL_TEST_ELF := $(BUILD_DIR)/user_musl_test.elf
-USER_L25_HELLO_ELF := $(BUILD_DIR)/user_l25_hello.elf
+USER_L25_HELLO_ELF  := $(BUILD_DIR)/user_l25_hello.elf
 USER_VLANG_TOOL_ELF := $(BUILD_DIR)/user_vlang_tool.elf
-USER_SH_ELF        := $(BUILD_DIR)/user_sh.elf
+USER_TOUCH_ELF      := $(BUILD_DIR)/user_touch.elf
+USER_CP_ELF         := $(BUILD_DIR)/user_cp.elf
+USER_HEAD_ELF       := $(BUILD_DIR)/user_head.elf
+USER_TAIL_ELF       := $(BUILD_DIR)/user_tail.elf
+USER_TREE_ELF       := $(BUILD_DIR)/user_tree.elf
+USER_NL_ELF         := $(BUILD_DIR)/user_nl.elf
+USER_SH_ELF         := $(BUILD_DIR)/user_sh.elf
 USER_WC_ELF        := $(BUILD_DIR)/user_wc.elf
 USER_GREP_ELF      := $(BUILD_DIR)/user_grep.elf
 
@@ -67,6 +73,12 @@ USER_ELFS := \
 	$(USER_MUSL_TEST_ELF) \
 	$(USER_L25_HELLO_ELF) \
 	$(USER_VLANG_TOOL_ELF) \
+	$(USER_TOUCH_ELF) \
+	$(USER_CP_ELF) \
+	$(USER_HEAD_ELF) \
+	$(USER_TAIL_ELF) \
+	$(USER_TREE_ELF) \
+	$(USER_NL_ELF) \
 	$(USER_SH_ELF) \
 	$(USER_WC_ELF) \
 	$(USER_GREP_ELF)
@@ -139,13 +151,23 @@ $(USER_VLANG_TOOL_ELF): $(USER_DIR)/apps/vlang_tool.vl $(L25RT_LIB)
 	@mkdir -p $(dir $@)
 	$(VLANG_VOS) $< -o $@
 
+$(BUILD_DIR)/user_%.elf: $(USER_DIR)/apps/%.vl $(L25RT_LIB)
+	@mkdir -p $(dir $@)
+	$(VLANG_VOS) $< -o $@
+
 $(DISK_IMG): $(USER_ELFS) toolchain/mkvfs.py
-	python3 toolchain/mkvfs.py -o $@ --size-mb 4 \
+	python3 toolchain/mkvfs.py -o $@ --size-mb 8 \
 		--file /bin/init=$(USER_INIT_ELF) \
 		--file /bin/hello=$(USER_HELLO_ELF) \
 		--file /bin/musl_test=$(USER_MUSL_TEST_ELF) \
 		--file /bin/l25_hello=$(USER_L25_HELLO_ELF) \
 		--file /bin/vlang_tool=$(USER_VLANG_TOOL_ELF) \
+		--file /bin/touch=$(USER_TOUCH_ELF) \
+		--file /bin/cp=$(USER_CP_ELF) \
+		--file /bin/head=$(USER_HEAD_ELF) \
+		--file /bin/tail=$(USER_TAIL_ELF) \
+		--file /bin/tree=$(USER_TREE_ELF) \
+		--file /bin/nl=$(USER_NL_ELF) \
 		--file /bin/sh=$(USER_SH_ELF) \
 		--file /bin/wc=$(USER_WC_ELF) \
 		--file /bin/grep=$(USER_GREP_ELF)

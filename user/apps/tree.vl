@@ -1,0 +1,66 @@
+/*
+ * tree.vl - Recursively display directory tree (/bin/tree)
+ * Usage: tree [path]
+ */
+
+import os;
+
+func print_indent(depth: int) -> void {
+    let i = 0;
+    while (i < depth) {
+        printf("  ");
+        i += 1;
+    }
+    return;
+}
+
+func walk_dir(path: string, depth: int) -> void {
+    let listing = os.list_dir(path);
+    let total = strlen(listing);
+    let start = 0;
+    let i = 0;
+
+    while (i <= total) {
+        if (i == total || listing.char_at(i) == 10) {
+            let elen = i - start;
+            if (elen > 0) {
+                let entry = listing.substr(start, elen);
+                print_indent(depth);
+                printf("|- %s\n", entry);
+
+                // Directory entries end with '/'
+                if (entry.char_at(elen - 1) == 47) {
+                    let clean_name = entry.substr(0, elen - 1);
+                    let child_path = "";
+                    if (path == "/") {
+                        child_path = "/" + clean_name;
+                    } else {
+                        child_path = path + "/" + clean_name;
+                    }
+                    if (depth < 6) {
+                        walk_dir(child_path, depth + 1);
+                    }
+                }
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    return;
+}
+
+func main() -> int {
+    let target = ".";
+    if (os.argc() >= 2) {
+        target = os.argv(1);
+    }
+    if (os.exists(target) == 0) {
+        printf("tree: cannot open '%s'\n", target);
+        return 1;
+    }
+    printf("%s\n", target);
+    if (os.is_dir(target) != 0) {
+        walk_dir(target, 0);
+    }
+    return 0;
+}

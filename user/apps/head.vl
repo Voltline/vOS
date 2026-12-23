@@ -1,0 +1,54 @@
+/*
+ * head.vl - Print the first N lines of a file or stdin (/bin/head)
+ * Usage: head [-n NUM] [file]
+ */
+
+import os;
+
+func print_head(content: string, max_lines: int) -> void {
+    let total = strlen(content);
+    let lines = 0;
+    let end = 0;
+
+    while (end < total && lines < max_lines) {
+        if (content.char_at(end) == 10) { // '\n'
+            lines += 1;
+        }
+        end += 1;
+    }
+
+    if (end > 0) {
+        let out = content.substr(0, end);
+        os.print(out);
+    }
+    return;
+}
+
+func main() -> int {
+    let argc = os.argc();
+    let max_lines = 10;
+    let file_idx = 1;
+
+    if (argc >= 3 && os.argv(1) == "-n") {
+        max_lines = os.stoi(os.argv(2));
+        if (max_lines < 0) {
+            max_lines = 0;
+        }
+        file_idx = 3;
+    }
+
+    if (file_idx >= argc) {
+        let content = os.read_stdin();
+        print_head(content, max_lines);
+        return 0;
+    }
+
+    let path = os.argv(file_idx);
+    if (os.exists(path) == 0) {
+        printf("head: cannot open '%s'\n", path);
+        return 1;
+    }
+    let content = os.read_file(path);
+    print_head(content, max_lines);
+    return 0;
+}

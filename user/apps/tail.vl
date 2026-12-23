@@ -1,0 +1,62 @@
+/*
+ * tail.vl - Print the last N lines of a file or stdin (/bin/tail)
+ * Usage: tail [-n NUM] [file]
+ */
+
+import os;
+
+func print_tail(content: string, max_lines: int) -> void {
+    let total = strlen(content);
+    if (total == 0 || max_lines <= 0) {
+        return;
+    }
+
+    let pos = total - 1;
+    // Ignore a single trailing newline when counting lines
+    if (content.char_at(pos) == 10) {
+        pos -= 1;
+    }
+
+    let lines = 0;
+    let start = 0;
+    while (pos >= 0) {
+        if (content.char_at(pos) == 10) {
+            lines += 1;
+            if (lines >= max_lines) {
+                start = pos + 1;
+                break;
+            }
+        }
+        pos -= 1;
+    }
+
+    let out = content.substr(start, total - start);
+    os.print(out);
+    return;
+}
+
+func main() -> int {
+    let argc = os.argc();
+    let max_lines = 10;
+    let file_idx = 1;
+
+    if (argc >= 3 && os.argv(1) == "-n") {
+        max_lines = os.stoi(os.argv(2));
+        file_idx = 3;
+    }
+
+    if (file_idx >= argc) {
+        let content = os.read_stdin();
+        print_tail(content, max_lines);
+        return 0;
+    }
+
+    let path = os.argv(file_idx);
+    if (os.exists(path) == 0) {
+        printf("tail: cannot open '%s'\n", path);
+        return 1;
+    }
+    let content = os.read_file(path);
+    print_tail(content, max_lines);
+    return 0;
+}
