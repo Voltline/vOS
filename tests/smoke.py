@@ -220,9 +220,8 @@ JOBS_COMMANDS = [
     ("kill=143", "exit\n"),
     # Full-screen programs and an unprivileged login
     (PROMPT, "seq 100 > /tmp/n; vi /tmp/n\n"),
-    ("/tmp/n 1/100", "ddihello "),  # Escape must arrive separately, or it reads as Alt-:
-    ("hello", "\x1b"),
-    ("- /tmp/n [Modified]", ":wq\n"),
+    ('"/tmp/n" 100L', "ddihello "),  # vi is Vim
+    ("hello", "\x0f:wq\n"),  # Ctrl-O runs :wq from insert mode, without Escape's timeout
     (PROMPT, "head -1 /tmp/n; echo lines=$(wc -l < /tmp/n)\n"),
     ("lines=99", "less /tmp/n\n"),
     ("hello 2", "G"),
