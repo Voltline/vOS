@@ -58,5 +58,6 @@ struct elf64_load_info {
 };
 
 // Load a static ELF64 RISC-V executable into root_pt and populate out_info.
+bool elf64_validate(const void *elf_data, size_t elf_size);
 void elf64_load(paddr_t root_pt, const void *elf_data, size_t elf_size,
                 struct elf64_load_info *out_info);

@@ -50,6 +50,17 @@ BOOT1_COMMANDS = (
     "cpp_test\n"
     "smp_test\n"
     "net_test\n"
+    "posix_test\n"
+    "bash --version | head -n 1\n"
+    "bash\n"
+    "arr=(10 20 30); sum=0; for x in \"${arr[@]}\"; do sum=$((sum + x)); done\n"
+    "add_calc() { calc \"$1\" + \"$2\"; }\n"
+    "res=$(add_calc 100 23)\n"
+    "echo \"BASH_OK:$sum:$res\"\n"
+    "if (echo vos-bash | grep bash | wc | grep 1 > /dev/null); then echo SUBSHELL_PIPE_OK; fi\n"
+    "printf '#!/bin/bash\\necho SHEBANG_OK:%s\\n' '$1' > /tmp/hi.sh\n"
+    "/tmp/hi.sh vOS52\n"
+    "exit\n"
     "vlangc /home/calc.vl -emit-ir -o /tmp/calc.ll\n"
     "grep target /tmp/calc.ll\n"
     "grep __vlang_user_main /tmp/calc.ll | head -n 1\n"
@@ -92,7 +103,7 @@ BOOT1_REQUIRED = [
     "vOS vos-rv64 0.4.0 riscv64",
     "PATH=/bin",
     "TEST_VAR=vos-env-ok",
-    "1 1 3",
+    "2 2 8",
     "argv1=alpha argv2=beta env:TEST_VAR=vos-env-ok",
     "/home/sub",
     "renamed.txt: type=file",
@@ -115,6 +126,12 @@ BOOT1_REQUIRED = [
     "[TEST] smp: PASS",
     "[NET] udp='hello-udp-vOS' tcp='echo:vLang-TCP'",
     "[TEST] net: PASS",
+    "[POSIX] tty=80x24 fork+execve+pipe+poll=42",
+    "[TEST] posix: PASS",
+    "GNU bash, version 5.2.37",
+    "BASH_OK:60:123",
+    "SUBSHELL_PIPE_OK",
+    "SHEBANG_OK:vOS52",
     'target triple = "riscv64-unknown-linux-musl"',
     "define i32 @__vlang_user_main()",
     "334",

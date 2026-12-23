@@ -14,7 +14,53 @@
 #define O_EXCL      00000200
 #define O_TRUNC     00001000
 #define O_APPEND    00002000
+#define O_NONBLOCK  00004000
 #define O_DIRECTORY 00200000
+#define O_CLOEXEC   02000000
+
+// poll events (Linux ABI)
+#define POLLIN      0x0001
+#define POLLOUT     0x0004
+#define POLLERR     0x0008
+#define POLLHUP     0x0010
+#define POLLNVAL    0x0020
+
+// TTY ioctl numbers (Linux ABI)
+#define TCGETS      0x5401UL
+#define TCSETS      0x5402UL
+#define TCSETSW     0x5403UL
+#define TCSETSF     0x5404UL
+#define TIOCGPGRP   0x540FUL
+#define TIOCSPGRP   0x5410UL
+#define TIOCGWINSZ  0x5413UL
+#define TIOCSWINSZ  0x5414UL
+#define FIONREAD    0x541BUL
+
+// termios flags
+#define TERMIOS_ICRNL  0000400U
+#define TERMIOS_OPOST  0000001U
+#define TERMIOS_ONLCR  0000004U
+#define TERMIOS_ISIG   0000001U
+#define TERMIOS_ICANON 0000002U
+#define TERMIOS_ECHO   0000010U
+#define TERMIOS_ECHOE  0000020U
+#define TERMIOS_ECHOK  0000040U
+
+struct linux_termios {
+    uint32_t c_iflag;
+    uint32_t c_oflag;
+    uint32_t c_cflag;
+    uint32_t c_lflag;
+    uint8_t  c_line;
+    uint8_t  c_cc[19];
+};
+
+struct linux_winsize {
+    uint16_t ws_row;
+    uint16_t ws_col;
+    uint16_t ws_xpixel;
+    uint16_t ws_ypixel;
+};
 
 #define AT_FDCWD      (-100)
 #define AT_REMOVEDIR  0x200
@@ -136,3 +182,5 @@ bool vfs_is_dir(const char *path);
 ssize_t vfs_getdents64(struct file *f, void *buf, size_t len);
 int vfs_read_file_all(const char *path, void **out_buf, size_t *out_size);
 void vfs_free_file_buf(void *buf, size_t size);
+int tty_ioctl(struct file *f, unsigned long req, vaddr_t arg_va, paddr_t root_pt);
+short vfs_poll_events(struct file *f, short events);

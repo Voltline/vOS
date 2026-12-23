@@ -17,6 +17,8 @@ USER_MUSL_TEST_ELF  := $(BUILD_DIR)/user_musl_test.elf
 USER_CPP_TEST_ELF   := $(BUILD_DIR)/user_cpp_test.elf
 USER_SMP_TEST_ELF   := $(BUILD_DIR)/user_smp_test.elf
 USER_NET_TEST_ELF   := $(BUILD_DIR)/user_net_test.elf
+USER_POSIX_TEST_ELF := $(BUILD_DIR)/user_posix_test.elf
+USER_BASH_ELF       := $(BUILD_DIR)/user_bash.elf
 USER_L25_HELLO_ELF  := $(BUILD_DIR)/user_l25_hello.elf
 USER_VLANG_TOOL_ELF := $(BUILD_DIR)/user_vlang_tool.elf
 USER_TOUCH_ELF      := $(BUILD_DIR)/user_touch.elf
@@ -91,6 +93,8 @@ USER_ELFS := \
 	$(USER_CPP_TEST_ELF) \
 	$(USER_SMP_TEST_ELF) \
 	$(USER_NET_TEST_ELF) \
+	$(USER_POSIX_TEST_ELF) \
+	$(USER_BASH_ELF) \
 	$(USER_L25_HELLO_ELF) \
 	$(USER_VLANG_TOOL_ELF) \
 	$(USER_TOUCH_ELF) \
@@ -179,6 +183,13 @@ $(USER_SMP_TEST_ELF): $(USER_DIR)/apps/smp_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=c11 -O2 -Wall -Wextra -Werror $< -o $@
 
+$(USER_POSIX_TEST_ELF): $(USER_DIR)/apps/posix_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) -std=c11 -O2 -Wall -Wextra -Werror $< -o $@
+
+$(USER_BASH_ELF): $(MUSL_LIBC) $(BUILTINS_LIB)
+	./toolchain/build_bash.sh $@
+
 $(USER_SH_ELF): $(USER_DIR)/apps/sh.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=c11 -O2 -Wall -Wextra -Werror $< -o $@
@@ -217,6 +228,8 @@ $(DISK_IMG): $(USER_ELFS) toolchain/mkvfs.py
 		--file /bin/cpp_test=$(USER_CPP_TEST_ELF) \
 		--file /bin/smp_test=$(USER_SMP_TEST_ELF) \
 		--file /bin/net_test=$(USER_NET_TEST_ELF) \
+		--file /bin/posix_test=$(USER_POSIX_TEST_ELF) \
+		--file /bin/bash=$(USER_BASH_ELF) \
 		--file /bin/l25_hello=$(USER_L25_HELLO_ELF) \
 		--file /bin/vlang_tool=$(USER_VLANG_TOOL_ELF) \
 		--file /bin/touch=$(USER_TOUCH_ELF) \

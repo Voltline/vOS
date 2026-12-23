@@ -92,6 +92,48 @@ static void free_pt_level(paddr_t pt_pa, int level)
     free_page(pt_pa);
 }
 
+static void clone_pt_level(paddr_t dst_root, paddr_t src_pt_pa, int level, vaddr_t va_prefix)
+{
+    uint64_t *pt = (uint64_t *)(uintptr_t)src_pt_pa;
+    for (size_t i = 0; i < 512; i++) {
+        uint64_t entry = pt[i];
+        if ((entry & PTE_V) == 0) {
+            continue;
+        }
+        vaddr_t va = va_prefix | ((uint64_t)i << (PAGE_SHIFT + level * 9));
+        paddr_t child_pa = pte_to_pa(entry);
+        if (pte_is_leaf(entry)) {
+            if (entry & PTE_U) {
+                paddr_t new_pa = alloc_page();
+                memcpy((void *)(uintptr_t)new_pa, (const void *)(uintptr_t)child_pa, PAGE_SIZE);
+                uint64_t flags = entry & (PTE_R | PTE_W | PTE_X | PTE_U | PTE_G);
+                vmm_map_page(dst_root, va, new_pa, flags);
+            }
+        } else if (level > 0) {
+            clone_pt_level(dst_root, child_pa, level - 1, va);
+        }
+    }
+}
+
+paddr_t vmm_clone_user_table(paddr_t src_root)
+{
+    paddr_t dst_root = vmm_create_user_table();
+    uint64_t *l2 = (uint64_t *)(uintptr_t)src_root;
+    for (size_t i = 0; i < 512; i++) {
+        // L2[2] is the shared kernel RAM mapping (0x80000000..0xBFFFFFFF).
+        if (i == 2) {
+            continue;
+        }
+        uint64_t entry = l2[i];
+        if ((entry & PTE_V) == 0 || pte_is_leaf(entry)) {
+            continue;
+        }
+        vaddr_t va_prefix = (uint64_t)i << (PAGE_SHIFT + 18);
+        clone_pt_level(dst_root, pte_to_pa(entry), 1, va_prefix);
+    }
+    return dst_root;
+}
+
 void vmm_destroy_user_table(paddr_t root_pt)
 {
     if (!root_pt || root_pt == kernel_root_pt) {

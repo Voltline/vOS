@@ -53,7 +53,36 @@ static void str_ncpy(char *dst, const char *src, size_t max_len)
     dst[i] = '\0';
 }
 
-// ===== Character Devices (/dev/console, /dev/null) =====
+// ===== Character Devices (/dev/console, /dev/tty, /dev/null) =====
+
+static struct linux_termios tty_termios = {
+    .c_iflag = TERMIOS_ICRNL,
+    .c_oflag = TERMIOS_OPOST | TERMIOS_ONLCR,
+    .c_cflag = 0000060U | 0000200U, // CS8 | CREAD
+    .c_lflag = TERMIOS_ISIG | TERMIOS_ICANON | TERMIOS_ECHO | TERMIOS_ECHOE | TERMIOS_ECHOK,
+    .c_line = 0,
+    .c_cc = {
+        [0] = 0x03, // VINTR  (^C)
+        [1] = 0x1c, // VQUIT  (^\)
+        [2] = 0x7f, // VERASE (DEL)
+        [3] = 0x15, // VKILL  (^U)
+        [4] = 0x04, // VEOF   (^D)
+        [5] = 0,    // VTIME
+        [6] = 1,    // VMIN
+        [8] = 0x11, // VSTART (^Q)
+        [9] = 0x13, // VSTOP  (^S)
+        [10] = 0x1a // VSUSP  (^Z)
+    },
+};
+
+static struct linux_winsize tty_winsize = {
+    .ws_row = 24,
+    .ws_col = 80,
+    .ws_xpixel = 0,
+    .ws_ypixel = 0,
+};
+
+static int tty_fg_pgid = 1;
 
 static int uart0_getc_blocking(void)
 {
@@ -61,7 +90,6 @@ static int uart0_getc_blocking(void)
         if ((*UART0_LSR) & UART_LSR_DR) {
             return (int)(*UART0_RBR);
         }
-        // Yield while waiting for serial input without enabling nested S-mode traps.
         proc_yield();
     }
 }
@@ -75,24 +103,72 @@ static ssize_t console_read(struct vnode *vn, size_t offset, void *buf, size_t l
     }
 
     char *out = (char *)buf;
-    size_t pos = 0;
+    bool canon = (tty_termios.c_lflag & TERMIOS_ICANON) != 0;
+    bool echo = (tty_termios.c_lflag & TERMIOS_ECHO) != 0;
+    bool isig = (tty_termios.c_lflag & TERMIOS_ISIG) != 0;
+    bool icrnl = (tty_termios.c_iflag & TERMIOS_ICRNL) != 0;
 
+    if (!canon) {
+        // Raw / non-canonical mode (used by GNU readline): read at least 1 byte immediately.
+        int ch = uart0_getc_blocking();
+        if (isig && ch == (int)tty_termios.c_cc[0]) {
+            if (tty_fg_pgid > 0) {
+                proc_send_pgrp_signal(tty_fg_pgid, SIGINT);
+            }
+            return -EINTR;
+        }
+        if (icrnl && ch == '\r') {
+            ch = '\n';
+        }
+        if (echo) {
+            putchar((char)ch);
+        }
+        out[0] = (char)ch;
+        size_t pos = 1;
+        // Drain any immediately queued bytes (e.g. escape sequences) without blocking.
+        while (pos < len && ((*UART0_LSR) & UART_LSR_DR)) {
+            int next = (int)(*UART0_RBR);
+            if (icrnl && next == '\r') {
+                next = '\n';
+            }
+            if (echo) {
+                putchar((char)next);
+            }
+            out[pos++] = (char)next;
+        }
+        return (ssize_t)pos;
+    }
+
+    size_t pos = 0;
     while (pos < len) {
         int ch = uart0_getc_blocking();
-        if (ch == 0x04) { // Ctrl-D -> EOF
+        if (isig && ch == (int)tty_termios.c_cc[0]) { // Ctrl-C
+            if (echo) {
+                puts("^C\n");
+            }
+            if (tty_fg_pgid > 0) {
+                proc_send_pgrp_signal(tty_fg_pgid, SIGINT);
+            }
+            return -EINTR;
+        }
+        if (ch == (int)tty_termios.c_cc[4]) { // Ctrl-D -> EOF
             break;
         }
-        if (ch == '\r') {
+        if (icrnl && ch == '\r') {
             ch = '\n';
         }
         if (ch == 0x7f || ch == '\b') { // Backspace / DEL
             if (pos > 0) {
                 pos--;
-                puts("\b \b");
+                if (echo) {
+                    puts("\b \b");
+                }
             }
             continue;
         }
-        putchar((char)ch);
+        if (echo) {
+            putchar((char)ch);
+        }
         out[pos++] = (char)ch;
         if (ch == '\n') {
             break;
@@ -890,7 +966,111 @@ void vfs_init(void)
     vfs_mkdir("/dev");
     vfs_mkdir("/tmp");
     register_chardev("/dev/console", &console_ops);
+    register_chardev("/dev/tty", &console_ops);
     register_chardev("/dev/null", &null_ops);
+}
+
+int tty_ioctl(struct file *f, unsigned long req, vaddr_t arg_va, paddr_t root_pt)
+{
+    if (!f || !f->vnode || f->vnode->type != VNODE_CHARDEV || f->vnode->ops != &console_ops) {
+        return -ENOTTY;
+    }
+
+    switch (req) {
+    case TCGETS:
+        if (!copy_to_user(root_pt, arg_va, &tty_termios, sizeof(tty_termios))) {
+            return -EFAULT;
+        }
+        return 0;
+    case TCSETS:
+    case TCSETSW:
+    case TCSETSF: {
+        struct linux_termios nt;
+        if (!copy_from_user(root_pt, &nt, arg_va, sizeof(nt))) {
+            return -EFAULT;
+        }
+        tty_termios = nt;
+        return 0;
+    }
+    case TIOCGPGRP: {
+        int32_t pgid = tty_fg_pgid;
+        if (!copy_to_user(root_pt, arg_va, &pgid, sizeof(pgid))) {
+            return -EFAULT;
+        }
+        return 0;
+    }
+    case TIOCSPGRP: {
+        int32_t pgid = 0;
+        if (!copy_from_user(root_pt, &pgid, arg_va, sizeof(pgid))) {
+            return -EFAULT;
+        }
+        if (pgid <= 0) {
+            return -EINVAL;
+        }
+        tty_fg_pgid = pgid;
+        return 0;
+    }
+    case TIOCGWINSZ:
+        if (!copy_to_user(root_pt, arg_va, &tty_winsize, sizeof(tty_winsize))) {
+            return -EFAULT;
+        }
+        return 0;
+    case TIOCSWINSZ: {
+        struct linux_winsize ws;
+        if (!copy_from_user(root_pt, &ws, arg_va, sizeof(ws))) {
+            return -EFAULT;
+        }
+        tty_winsize = ws;
+        return 0;
+    }
+    case FIONREAD: {
+        int32_t avail = ((*UART0_LSR) & UART_LSR_DR) ? 1 : 0;
+        if (!copy_to_user(root_pt, arg_va, &avail, sizeof(avail))) {
+            return -EFAULT;
+        }
+        return 0;
+    }
+    default:
+        return -ENOTTY;
+    }
+}
+
+short vfs_poll_events(struct file *f, short events)
+{
+    if (!f || !f->vnode) {
+        return POLLNVAL;
+    }
+    short revents = 0;
+    switch (f->vnode->type) {
+    case VNODE_CHARDEV:
+        if (f->vnode->ops == &console_ops) {
+            if ((events & POLLIN) && ((*UART0_LSR) & UART_LSR_DR)) {
+                revents |= POLLIN;
+            }
+            if (events & POLLOUT) {
+                revents |= POLLOUT;
+            }
+        } else {
+            revents |= (short)(events & (POLLIN | POLLOUT));
+        }
+        break;
+    case VNODE_PIPE: {
+        struct pipe_buf *pb = (struct pipe_buf *)f->vnode->priv;
+        if (pb) {
+            if ((events & POLLIN) && (pb->count > 0 || pb->write_closed)) {
+                revents |= (pb->count > 0) ? POLLIN : POLLHUP;
+            }
+            if ((events & POLLOUT) && pb->count < PIPE_BUF_SIZE && !pb->read_closed) {
+                revents |= POLLOUT;
+            }
+        }
+        break;
+    }
+    default:
+        revents |= (short)(events & (POLLIN | POLLOUT));
+        break;
+    }
+    return revents;
 }
 
 struct file *vfs_open(const char *path, int flags, int *out_err)

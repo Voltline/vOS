@@ -5,6 +5,39 @@
 #include "kernel.h"
 #include "mm.h"
 
+bool elf64_validate(const void *elf_data, size_t elf_size)
+{
+    if (!elf_data || elf_size < sizeof(struct elf64_ehdr)) {
+        return false;
+    }
+    const uint8_t *bytes = (const uint8_t *)elf_data;
+    const struct elf64_ehdr *ehdr = (const struct elf64_ehdr *)bytes;
+    if (ehdr->e_ident[0] != ELF_MAGIC0 || ehdr->e_ident[1] != ELF_MAGIC1 ||
+        ehdr->e_ident[2] != ELF_MAGIC2 || ehdr->e_ident[3] != ELF_MAGIC3) {
+        return false;
+    }
+    if (ehdr->e_ident[4] != ELFCLASS64 || ehdr->e_ident[5] != ELFDATA2LSB) {
+        return false;
+    }
+    if (ehdr->e_machine != EM_RISCV || ehdr->e_type != ET_EXEC) {
+        return false;
+    }
+    if (ehdr->e_phoff + (uint64_t)ehdr->e_phnum * ehdr->e_phentsize > elf_size) {
+        return false;
+    }
+    for (uint16_t i = 0; i < ehdr->e_phnum; i++) {
+        const struct elf64_phdr *phdr =
+            (const struct elf64_phdr *)(bytes + ehdr->e_phoff + (uint64_t)i * ehdr->e_phentsize);
+        if (phdr->p_type != PT_LOAD || phdr->p_memsz == 0) {
+            continue;
+        }
+        if (phdr->p_filesz > phdr->p_memsz || phdr->p_offset + phdr->p_filesz > elf_size) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void elf64_load(paddr_t root_pt, const void *elf_data, size_t elf_size,
                 struct elf64_load_info *out_info)
 {

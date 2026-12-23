@@ -35,8 +35,11 @@ uint64_t read_time(void);
 #define SYS_mkdirat         34
 #define SYS_unlinkat        35
 #define SYS_renameat        38
+#define SYS_statfs          43
+#define SYS_fstatfs         44
 #define SYS_truncate        45
 #define SYS_ftruncate       46
+#define SYS_faccessat       48
 #define SYS_chdir           49
 #define SYS_fchmod          52
 #define SYS_fchmodat        53
@@ -51,6 +54,8 @@ uint64_t read_time(void);
 #define SYS_writev          66
 #define SYS_pread64         67
 #define SYS_pwrite64        68
+#define SYS_pselect6        72
+#define SYS_ppoll           73
 #define SYS_readlinkat      78
 #define SYS_newfstatat      79
 #define SYS_fstat           80
@@ -69,10 +74,24 @@ uint64_t read_time(void);
 #define SYS_tkill           130
 #define SYS_tgkill          131
 #define SYS_sigaltstack     132
+#define SYS_rt_sigsuspend   133
 #define SYS_rt_sigaction    134
 #define SYS_rt_sigprocmask  135
+#define SYS_rt_sigpending   136
 #define SYS_rt_sigreturn    139
+#define SYS_setgid          144
+#define SYS_setuid          146
+#define SYS_getresuid       148
+#define SYS_getresgid       150
+#define SYS_times           153
+#define SYS_setpgid         154
+#define SYS_getpgid         155
+#define SYS_getsid          156
+#define SYS_setsid          157
 #define SYS_uname           160
+#define SYS_getrusage       165
+#define SYS_umask           166
+#define SYS_gettimeofday    169
 #define SYS_getpid          172
 #define SYS_getppid         173
 #define SYS_getuid          174
@@ -95,6 +114,7 @@ uint64_t read_time(void);
 #define SYS_brk             214
 #define SYS_munmap          215
 #define SYS_clone           220
+#define SYS_execve          221
 #define SYS_mmap            222
 #define SYS_mprotect        226
 #define SYS_madvise         233
@@ -102,7 +122,9 @@ uint64_t read_time(void);
 #define SYS_wait4           260
 #define SYS_prlimit64       261
 #define SYS_renameat2       276
+#define SYS_getrandom       278
 #define SYS_membarrier      283
+#define SYS_faccessat2      439
 
 // vOS native spawn extension (ADR-04)
 #define SYS_vos_spawn       400
@@ -123,6 +145,7 @@ uint64_t read_time(void);
 #define ESRCH     3
 #define EINTR     4
 #define EIO       5
+#define ENOEXEC   8
 #define EBADF     9
 #define ECHILD    10
 #define EAGAIN    11

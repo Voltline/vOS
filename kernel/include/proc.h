@@ -8,14 +8,17 @@
 #include "trap.h"
 #include "vfs.h"
 
-#define PROC_MAX          32
-#define PROC_MAX_FDS      32
-#define PROC_MAX_ARGS     32
-#define PROC_ARG_MAX_LEN  128
-#define PROC_MAX_ENVS     16
-#define PROC_ENV_MAX_LEN  128
+#define PROC_MAX          64
+#define PROC_MAX_FDS      64
+#define PROC_MAX_ARGS     128
+#define PROC_ARG_MAX_LEN  256
+#define PROC_MAX_ENVS     64
+#define PROC_ENV_MAX_LEN  256
 #define PROC_KSTACK_PAGES 4
 #define PROC_KSTACK_SIZE  (PROC_KSTACK_PAGES * 4096UL)
+
+#define FD_CLOEXEC 1U
+#define WNOHANG    1
 
 // User virtual address layout (Sv39 low canonical half):
 //   0x00010000 .. brk_cur      : ELF segments + brk heap
@@ -108,6 +111,9 @@ struct proc_sigaction {
 
 struct proc_group {
     int tgid;
+    int pgid;
+    int sid;
+    uint32_t umask;
     int refcount;
     struct spinlock lock;
     paddr_t root_pt;
@@ -116,6 +122,7 @@ struct proc_group {
     vaddr_t mmap_next;
     char cwd[VFS_PATH_MAX];
     struct file *fds[PROC_MAX_FDS];
+    uint8_t fd_flags[PROC_MAX_FDS];
     struct proc_sigaction sigactions[NSIG];
 };
 
@@ -149,7 +156,15 @@ int proc_spawn_path_env(const char *path, int argc, const char *const *argv,
                         int envc, const char *const *envp);
 int proc_clone(struct trap_frame *parent_tf, uint64_t flags, vaddr_t child_stack,
                vaddr_t ptid_va, uint64_t tls, vaddr_t ctid_va);
+int proc_execve(struct trap_frame *tf, const char *path, int argc, const char *const *argv,
+                int envc, const char *const *envp);
 int proc_wait(int target_pid, int *out_exit_code);
+int proc_wait_ex(int target_pid, int options, int *out_wstatus);
+int proc_setpgid(int pid, int pgid);
+int proc_getpgid(int pid);
+int proc_getsid(int pid);
+int proc_setsid(void);
+uint32_t proc_umask(uint32_t new_mask);
 void proc_yield(void);
 void proc_tick(uint64_t now_ticks);
 void proc_sleep_ticks(uint64_t ticks_to_sleep);
@@ -163,11 +178,17 @@ int proc_get_exit_code(int pid, int *out_code);
 
 // Signal API
 int proc_send_signal(int target_pid, int sig, bool by_tid);
+int proc_send_pgrp_signal(int pgid, int sig);
 void signal_deliver(struct trap_frame *f);
 long signal_return(struct trap_frame *f);
 
 int proc_fd_alloc(struct process *p, struct file *f);
+int proc_fd_alloc_flags(struct process *p, struct file *f, uint8_t fd_flags);
 struct file *proc_fd_get(struct process *p, int fd);
+int proc_fd_get_flags(struct process *p, int fd);
+int proc_fd_set_flags(struct process *p, int fd, uint8_t fd_flags);
 int proc_fd_close(struct process *p, int fd);
 int proc_fd_dup(struct process *p, int oldfd);
+int proc_fd_dup_min(struct process *p, int oldfd, int min_fd, bool cloexec);
 int proc_fd_dup2(struct process *p, int oldfd, int newfd);
+int proc_fd_dup3(struct process *p, int oldfd, int newfd, bool cloexec);
