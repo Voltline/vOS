@@ -380,14 +380,42 @@ The Makefile gains `ARCH ?= riscv64`, with per-architecture flags, linker script
 
 **Later:** a Raspberry Pi 4/5 or other real board (needs its own interrupt controller, UART, SD/eMMC or NVMe, and Ethernet drivers), and `x86_64`, which the architecture layer makes possible but nothing asks for.
 
+### Phase 20: Graphics (Planned)
+
+A windowed desktop for vOS, with the window server written in vLang. QEMU on the host already offers `virtio-gpu-device`, `virtio-keyboard-device`, `virtio-mouse-device`, and `virtio-tablet-device` on the RISC-V `virt` machine, all VirtIO-MMIO like the existing block and network drivers. Most of the IPC a display server needs is in place: Unix sockets that pass descriptors (`SCM_RIGHTS`), `MAP_SHARED`, `poll`, `timerfd`, `signalfd`, and `eventfd`. `epoll` comes from Phase 18.
+
+**Step 1: kernel drivers.**
+- A VirtIO-GPU driver in 2D mode: resources backed by guest pages, `TRANSFER_TO_HOST_2D` and `RESOURCE_FLUSH`, the cursor queue, and display-size change events. No 3D (virgl) yet.
+- `/dev/fb0` with the Linux fbdev ioctls (`FBIOGET_VSCREENINFO`, `FBIOGET_FSCREENINFO`, `FBIOPAN_DISPLAY`) and `mmap`, so existing fbdev software runs. A minimal DRM/KMS interface (dumb buffers, one CRTC, page flips with vblank events) follows once a client needs double buffering without tearing.
+- A VirtIO input driver exposing `/dev/input/event*` in the Linux evdev format (`struct input_event`, `EVIOCGNAME`, `EVIOCGBIT`, `EVIOCGRAB`), with absolute pointer events from the tablet so the host cursor maps one to one.
+- `memfd_create` with sealing (`F_ADD_SEALS`, `F_GET_SEALS`), so clients can share buffers that the server can trust not to shrink.
+- `make run-gui` starts QEMU with a display (`-device virtio-gpu-device -device virtio-keyboard-device -device virtio-tablet-device`); `make run` stays on the serial console. Tests take screenshots through the QEMU monitor (`screendump`) and compare known pixels.
+
+**Step 2: a framebuffer milestone.** A C test program draws to `/dev/fb0` and echoes evdev input, then SDL2's fbdev or kmsdrm backend and one SDL example run full screen. This proves the drivers before any window server exists.
+
+**Step 3: the window server, in vLang.**
+- One process owns the display and input devices. Clients connect over a Unix socket (`/run/vos-display`), and the protocol follows Wayland's model so a compatibility layer stays possible: objects with ids, requests and events, buffers shared as memfds with descriptors passed over the socket, damage rectangles, and frame callbacks.
+- The server composites windows with damage tracking, draws decorations, and handles focus, stacking, moving, resizing, and a cursor. It routes keyboard input with a keymap (US first, then a layout file) and pointer input to the window under the cursor.
+- A client library in vLang (and a C header for ported programs).
+- vLang will need what this asks for, such as byte buffers, structs laid out for `mmap`, and descriptor passing in the `os` module. Language changes go through a proposal first.
+
+**Step 4: programs.**
+- Text: FreeType with a bundled open-licence font (bitmap fonts first if FreeType waits), and a font cache in the client library.
+- A graphical terminal emulator (in vLang) on a pty, so fish, Vim, htop, and tmux run in windows.
+- An SDL2 backend for the window server, which brings ported SDL programs and games.
+- A launcher or panel, an image viewer, and a clock as small vLang examples.
+
+**Later:** a Wayland compatibility layer (libwayland and the core protocols translated to the native ones) for GTK and Qt, virgl 3D acceleration with Mesa, multiple displays, input methods, and the display on real hardware once Phase 19 or a RISC-V board brings native drivers.
+
+
 
 ---
 
-## 7. Next Horizons (Post-Phase 19)
+## 7. Next Horizons (Post-Phase 20)
 
 The target is the mandatory part of **POSIX.1-2024** plus threads, `mmap`, and job control, measured with musl `libc-test` and the Open POSIX Test Suite. The user-facing goals, a complete Bash environment and **fish**, are reached.
 
-1. **Phases 18 and 19** above.
+1. **Phases 18 to 20** above.
 2. **Faster native compiling.** Measured on 2026-12-23 under QEMU on an Apple Silicon host, for a program that includes `<iostream>`, `<vector>`, and `<string>` (80,431 lines after preprocessing): `clang++ --version` 1.5 s (1.2 s of it in the kernel), preprocessing 8.3 s, a full compile 20.6 s at `-O0` and 20.8 s at `-O2`, and linking 1.0 s. Parsing the headers costs nearly all of it. A precompiled header of the three headers takes 31 s and 16 MiB to build once, and brings the compile down to about 5 s. Most of the rest is TCG emulation, which only real RISC-V hardware removes. What vOS can do:
    - Rebuild clang at `-O2` with ThinLTO instead of `MinSizeRel`, and link a faster allocator (mimalloc) instead of musl's, accepting a larger binary.
    - Ship precompiled headers or a libc++ module for the standard library, and document `-include-pch`.
