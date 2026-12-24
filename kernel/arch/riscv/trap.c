@@ -2,6 +2,7 @@
 // Supervisor-mode trap entry, U/S-mode stack swap, timer IRQ, and exception dispatch (RV64)
 
 #include "trap.h"
+#include "net.h"
 #include "kernel.h"
 #include "mm.h"
 #include "plic.h"
@@ -221,6 +222,7 @@ void handle_trap(struct trap_frame *f)
         switch (scause & ~SCAUSE_INTERRUPT_BIT) {
         case SCAUSE_IRQ_S_TIMER:
             proc_tick();
+            net_timer_tick();
             if (from_user) {
                 proc_yield();
             }

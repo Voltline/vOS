@@ -1,4 +1,7 @@
 # Boot script: /sbin/init runs it with /bin/sh before the first login prompt.
 
+# The address, gateway, and name server come from DHCP; the kernel starts with QEMU's defaults.
+udhcpc -i eth0 -q -n -t 3 -T 1 > /dev/null 2>&1
+
 # Remote logins: `make run` forwards the host's 127.0.0.1:2323 to this port.
 telnetd -p 23

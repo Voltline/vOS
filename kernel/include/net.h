@@ -28,3 +28,6 @@ void net_init(void);
 bool net_poll(void);
 void net_handle_irq(void);
 bool net_ping_gateway(void);
+void net_timer_tick(void); // From the timer interrupt: TCP retransmissions and timeouts
+uint32_t net_get_loss(void); // Test fault injection: TCP segments dropped per thousand
+void net_set_loss(uint32_t permille);

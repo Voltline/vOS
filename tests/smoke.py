@@ -6,6 +6,9 @@ independent and run in parallel. Usage: smoke.py [kernel.elf] [disk.img] [group.
 """
 
 import codecs
+import hashlib
+import http.server
+import threading
 import os
 import select
 import shutil
@@ -396,7 +399,36 @@ TOOLS_COMMANDS = [
 TOOLS_REQUIRED = ["T5=served", "T6=lsof", "T7=script", "T8=sha3", "T9=ts", "T1=indented", "T2=vlang,vlangKeyword,vlangFunction,vlangType,vlangStatement,", "T3=xxd", "T4=vi"]
 
 # GNU make, tmux, and htop. Markers are split with "" so the echoed command line cannot match them.
+# A host HTTP server that the guest reaches at 10.0.2.2, for downloads over the external TCP path.
+HTTP_BLOB = hashlib.sha256(b"vOS").digest() * (6 << 20 >> 5)  # 6 MiB
+HTTP_SHA = hashlib.sha256(HTTP_BLOB).hexdigest()
+_http_port = []
+
+
+def http_port() -> int:
+    if not _http_port:
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(HTTP_BLOB)))
+                self.end_headers()
+                self.wfile.write(HTTP_BLOB)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        _http_port.append(server.server_address[1])
+    return _http_port[0]
+
+
 EXTRAS_COMMANDS = [
+    # DHCP through a packet socket configures eth0 and the default route again.
+    (PROMPT, "udhcpc -i eth0 -q -n -t 3 -T 1 2>&1 | grep -q 'lease of 10.0.2.15' && route -n | grep -q '^0.0.0.0 *10.0.2.2 ' && "
+             "ifconfig eth0 | grep -q 'inet addr:10.0.2.15' && echo X13=dh\"\"cp\n"),
+    # wget a large file from the host over the external TCP stack.
+    (PROMPT, lambda _: f"wget -q -O /tmp/big http://10.0.2.2:{http_port()}/big && sha256sum /tmp/big; rm -f /tmp/big\n"),
     # make: variables, a pattern rule whose recipe runs clang, and automatic variables.
     (PROMPT, "mkdir -p /tmp/mk && cd /tmp/mk && printf 'int seven(void) { return 7; }\\n' > seven.c && "
              "printf 'CC = clang\\nCFLAGS = -O1\\nOBJS = seven.o\\n%%.o: %%.c\\n\\t$(CC) $(CFLAGS) -c $< -o $@\\n"
@@ -428,7 +460,8 @@ EXTRAS_COMMANDS = [
     ("[exited]", "echo X12=rc$?\n"),
     ("X12=rc0", "exit\n"),
 ]
-EXTRAS_REQUIRED = ["X1=1-clang", "X2=uptodate", "X3=tmux", "X4=list", "X5=killed", "X6=version", "X7=htop", "X8=rc0", "X9=42", "X10=2", "[detached (from session a)]", "X11=1", "[exited]", "X12=rc0"]
+EXTRAS_REQUIRED = [
+    HTTP_SHA, "X13=dhcp", "X1=1-clang", "X2=uptodate", "X3=tmux", "X4=list", "X5=killed", "X6=version", "X7=htop", "X8=rc0", "X9=42", "X10=2", "[detached (from session a)]", "X11=1", "[exited]", "X12=rc0"]
 
 # Accounts: adduser and chpasswd, who may read and signal what, su with passwords, passwd, and
 # telnet logins from the host, which reach telnetd through QEMU's port forwarding.

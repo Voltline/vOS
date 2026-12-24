@@ -29,6 +29,8 @@
 #define SO_KEEPALIVE    9
 #define SO_OOBINLINE    10
 #define SO_LINGER       13
+#define SO_BINDTODEVICE 25
+#define SO_ATTACH_FILTER 26
 #define SO_REUSEPORT    15
 #define SO_PASSCRED     16
 #define SO_PEERCRED     17
@@ -678,8 +680,11 @@ long sys_socket(int domain, int type, int protocol)
     }
     struct vnode *vn = NULL;
     int base = type & SOCK_TYPE_MASK;
-    int err = domain == AF_UNIX ? unix_socket_create(base, protocol, &vn)
-            : domain == AF_INET ? net_socket_create(base, &vn) : -EAFNOSUPPORT;
+    int err = domain == AF_UNIX                     ? unix_socket_create(base, protocol, &vn)
+              : domain == AF_INET && base == SOCK_RAW ? net_raw_create(protocol, &vn)
+              : domain == AF_INET                     ? net_socket_create(base, &vn)
+              : domain == AF_PACKET                   ? net_packet_create(base, protocol, &vn)
+                                                      : -EAFNOSUPPORT;
     return err != 0 ? err : install(vn, type);
 }
 
@@ -843,6 +848,9 @@ long sys_setsockopt(int fd, int level, int opt, vaddr_t val_va, uint32_t len)
         uint64_t us = tv.sec > 0xffffffffL ? 0 : (uint64_t)tv.sec * 1000000UL + (uint64_t)tv.usec;
         *(opt == SO_RCVTIMEO ? &s->rcvtimeo : &s->sndtimeo) = us;
         return 0;
+    }
+    if (level == SOL_SOCKET && (opt == SO_BINDTODEVICE || opt == SO_ATTACH_FILTER)) {
+        return 0; // One interface besides lo, and no filtering: everything passes
     }
     int32_t val = 0;
     if (len < sizeof(val)) {

@@ -19,9 +19,13 @@
 //   Netmask  : 255.255.255.0
 //   Gateway  : 10.0.2.2
 //   Loopback : 127.0.0.1
-#define NET_LOCAL_IP   0x0a00020fU // 10.0.2.15 (host byte order)
-#define NET_NETMASK    0xffffff00U // 255.255.255.0
-#define NET_GATEWAY_IP 0x0a000202U // 10.0.2.2
+// Interface configuration (host byte order). ifconfig, route, and DHCP change it.
+static uint32_t net_ip = 0x0a00020fU;      // 10.0.2.15
+static uint32_t net_mask = 0xffffff00U;    // 255.255.255.0
+static uint32_t net_gateway = 0x0a000202U; // 10.0.2.2; 0 = no default route
+#define NET_LOCAL_IP   net_ip
+#define NET_NETMASK    net_mask
+#define NET_GATEWAY_IP net_gateway
 #define NET_LOOPBACK   0x7f000001U // 127.0.0.1
 
 #define ETH_TYPE_IPV4 0x0800U
@@ -131,6 +135,17 @@ struct arp_entry {
 
 static struct arp_entry arp_table[ARP_TABLE_SIZE];
 static uint8_t local_mac[6];
+
+static uint64_t eth_rx_packets, eth_rx_bytes, eth_tx_packets, eth_tx_bytes;
+static bool eth_up = true;
+
+static int net_xmit(const void *frame, size_t len)
+{
+    __atomic_fetch_add(&eth_tx_packets, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&eth_tx_bytes, len, __ATOMIC_RELAXED);
+    return virtio_net_send(frame, len);
+}
+
 static uint16_t ip_id_counter = 1;
 static volatile bool icmp_echo_got_reply = false;
 static volatile uint16_t icmp_echo_expect_seq = 0;
@@ -138,7 +153,7 @@ static volatile uint16_t icmp_echo_expect_seq = 0;
 // ===== Socket Table =====
 
 #define NET_MAX_SOCKETS     1024 // 328 bytes each; buffers are allocated on use
-#define NET_TCP_RX_SIZE     8192
+#define NET_TCP_RX_SIZE     65536
 #define NET_UDP_QUEUE_MAX   16
 #define NET_UDP_MAX_PAYLOAD 1472
 #define NET_ACCEPT_QUEUE    8
@@ -152,6 +167,60 @@ enum sock_state {
     SOCK_ST_SYN_RCVD, // Passive open: our SYN|ACK awaits the peer's ACK
     SOCK_ST_ESTABLISHED,
     SOCK_ST_CLOSED,
+};
+
+// TCP connection states, numbered as /proc/net/tcp shows them
+enum tcp_state {
+    TCP_ESTABLISHED = 1,
+    TCP_SYN_SENT,
+    TCP_SYN_RECV,
+    TCP_FIN_WAIT1,
+    TCP_FIN_WAIT2,
+    TCP_TIME_WAIT,
+    TCP_CLOSE,
+    TCP_CLOSE_WAIT,
+    TCP_LAST_ACK,
+    TCP_LISTEN,
+    TCP_CLOSING,
+};
+
+// A segment received ahead of a gap
+struct ooo_seg {
+    struct ooo_seg *next;
+    uint32_t seq;
+    uint32_t len;
+    bool fin;
+    uint8_t data[];
+};
+
+// Control block of an external TCP connection
+struct tcb {
+    enum tcp_state st;
+    uint32_t iss;
+    uint32_t snd_una, snd_nxt, snd_max; // snd_max: the highest sequence number sent
+    uint32_t snd_wnd, snd_wl1, snd_wl2;
+    uint8_t snd_wscale, rcv_wscale;
+    bool wscale_ok;
+    uint32_t mss;
+    uint32_t cwnd, ssthresh, recover;
+    bool in_recovery;
+    int dupacks;
+    uint64_t srtt, rttvar, rto; // Nanoseconds
+    bool have_rtt;
+    bool timing; // An RTT measurement of rtt_seq is running
+    uint32_t rtt_seq;
+    uint64_t rtt_start;
+    int retries;
+    uint64_t rtx_at;   // Retransmission or window probe, 0 = none
+    uint64_t close_at; // End of TIME_WAIT, or of an orphan's FIN_WAIT_2
+    // Unacknowledged and unsent data: s_len bytes from sequence number sbuf_seq, at s_head
+    uint8_t *sbuf;
+    uint32_t s_head, s_len, sbuf_seq;
+    bool fin_queued; // A FIN follows the data
+    uint32_t rcv_nxt;
+    struct ooo_seg *ooo;
+    uint32_t ooo_bytes;
+    bool ack_now; // An ACK is owed
 };
 
 struct udp_dgram {
@@ -180,15 +249,8 @@ struct net_socket {
     // Passive open in progress: the listening socket that gets the connection
     int listener_idx;
 
-    // External TCP sequence numbers
-    uint32_t tcp_seq;
-    uint32_t tcp_ack;
-
-    // Active open in progress: the SYN is sent again after `syn_resend` until `syn_expires`.
-    // `syn_timer` wakes waiters so that they do that.
-    uint64_t syn_resend, syn_expires;
-    uint64_t syn_backoff;
-    struct ktimer syn_timer;
+    struct tcb *tcb;     // External TCP connections
+    bool orphan;         // Closed by the application; the connection finishes on its own
     bool connect_failed; // A later connect() may try again
 
     // TCP stream RX ring buffer
@@ -319,7 +381,7 @@ static void send_arp_request(uint32_t target_ip_h)
     memset(arp->tha, 0, 6);
     arp->tpa = htonl(target_ip_h);
 
-    virtio_net_send(frame, sizeof(frame));
+    net_xmit(frame, sizeof(frame));
 }
 
 static void send_arp_reply(const uint8_t dst_mac[6], uint32_t dst_ip_h)
@@ -342,7 +404,7 @@ static void send_arp_reply(const uint8_t dst_mac[6], uint32_t dst_ip_h)
     memcpy(arp->tha, dst_mac, 6);
     arp->tpa = htonl(dst_ip_h);
 
-    virtio_net_send(frame, sizeof(frame));
+    net_xmit(frame, sizeof(frame));
 }
 
 // Wait for `chan` to change with net_lock held. Boot code has no process to put to sleep and
@@ -358,48 +420,11 @@ static int net_wait_locked(const void *chan, uint64_t deadline)
     return proc_sleep(chan, &net_lock, deadline, true);
 }
 
-static void syn_timer_fire(struct ktimer *t, uint64_t count)
-{
-    (void)count;
-    sched_wakeup_io_locked(t->arg);
-}
-
-// Finish an active open with net_lock held: `err` is 0 or why it failed.
-static void connect_done_locked(struct net_socket *s, int err)
-{
-    spin_lock(&proc_lock);
-    timer_cancel_locked(&s->syn_timer);
-    spin_unlock(&proc_lock);
-    s->state = err == 0 ? SOCK_ST_ESTABLISHED : SOCK_ST_CLOSED;
-    s->connect_failed = err != 0;
-    if (err != 0) {
-        s->base.error = err;
-    }
-    proc_wakeup_io(s);
-}
-
-// Time out an active open, or tell whether to send the SYN again. Needs net_lock.
-static bool connect_check_locked(struct net_socket *s)
-{
-    if (s->state != SOCK_ST_SYN_SENT) {
-        return false;
-    }
-    uint64_t now = monotonic_ns();
-    if (now >= s->syn_expires) {
-        connect_done_locked(s, ETIMEDOUT);
-        return false;
-    }
-    if (now < s->syn_resend) {
-        return false;
-    }
-    s->syn_backoff *= 2;
-    s->syn_resend = now + s->syn_backoff;
-    return true;
-}
-
-static void send_tcp_segment(struct net_socket *s, uint8_t flags, const void *data, size_t len);
 static void drop_socket_locked(struct net_socket *s);
 static int alloc_socket_locked(int type);
+struct packet_socket;
+static struct packet_socket *packet_sockets;
+static void packet_deliver_locked(const struct eth_hdr *eth, const uint8_t *payload, size_t len);
 
 static uint32_t next_hop_ip(uint32_t dst_ip_h)
 {
@@ -449,7 +474,9 @@ static int send_ipv4_packet(uint32_t dst_ip_h, uint8_t proto, const void *payloa
     }
 
     uint8_t dst_mac[6];
-    if (!resolve_next_hop_mac(dst_ip_h, dst_mac)) {
+    if (dst_ip_h == 0xffffffffU) {
+        memset(dst_mac, 0xff, 6); // Limited broadcast, e.g. DHCP
+    } else if (!resolve_next_hop_mac(dst_ip_h, dst_mac)) {
         return -1;
     }
 
@@ -474,48 +501,7 @@ static int send_ipv4_packet(uint32_t dst_ip_h, uint8_t proto, const void *payloa
     ip->csum = htons(inet_checksum(ip, sizeof(struct ipv4_hdr)));
 
     memcpy(frame + sizeof(struct eth_hdr) + sizeof(struct ipv4_hdr), payload, len);
-    return virtio_net_send(frame, sizeof(struct eth_hdr) + sizeof(struct ipv4_hdr) + len);
-}
-
-static void send_tcp_segment(struct net_socket *s, uint8_t flags, const void *data, size_t len)
-{
-    uint8_t seg[sizeof(struct tcp_hdr) + 1400];
-    if (len > 1400) {
-        len = 1400;
-    }
-    struct tcp_hdr *tcp = (struct tcp_hdr *)seg;
-    tcp->src_port = htons(s->local_port);
-    tcp->dst_port = htons(s->peer_port);
-    tcp->seq = htonl(s->tcp_seq);
-    tcp->ack = htonl(s->tcp_ack);
-    tcp->data_off = (uint8_t)((sizeof(struct tcp_hdr) / 4) << 4);
-    tcp->flags = flags;
-    tcp->window = htons((uint16_t)(NET_TCP_RX_SIZE - s->rx_count));
-    tcp->csum = 0;
-    tcp->urgent = 0;
-    if (len > 0 && data) {
-        memcpy(seg + sizeof(struct tcp_hdr), data, len);
-    }
-    size_t seg_len = sizeof(struct tcp_hdr) + len;
-    tcp->csum = htons(tcp_udp_checksum(NET_LOCAL_IP, s->peer_ip, IP_PROTO_TCP, seg, seg_len));
-    send_ipv4_packet(s->peer_ip, IP_PROTO_TCP, seg, seg_len);
-}
-
-// Queue received stream data. Returns how much fit; the caller must not acknowledge the rest.
-static size_t tcp_rx_push_locked(struct net_socket *s, const uint8_t *data, size_t len)
-{
-    if (!s->rx_buf) {
-        s->rx_buf = (uint8_t *)kmalloc(NET_TCP_RX_SIZE);
-    }
-    size_t space = NET_TCP_RX_SIZE - s->rx_count;
-    size_t n = len < space ? len : space;
-    for (size_t i = 0; i < n; i++) {
-        s->rx_buf[s->rx_tail] = data[i];
-        s->rx_tail = (s->rx_tail + 1) % NET_TCP_RX_SIZE;
-    }
-    s->rx_count += n;
-    proc_wakeup_io(s);
-    return n;
+    return net_xmit(frame, sizeof(struct eth_hdr) + sizeof(struct ipv4_hdr) + len);
 }
 
 static void handle_arp_packet(const uint8_t *pkt, size_t len)
@@ -608,12 +594,716 @@ static void handle_udp_packet(uint32_t src_ip_h, uint32_t dst_ip_h, const uint8_
     spin_unlock(&net_lock);
 }
 
-// A SYN for a listening socket: answer with SYN|ACK from a new socket, which waits for the
-// peer's ACK in SYN_RCVD. Too many pending connections, and the SYN is ignored: the peer sends
-// it again.
-static void passive_open_locked(uint32_t src_ip, uint16_t src_port, uint16_t dst_port, uint32_t seq,
-                                struct net_socket *snap, uint8_t *reply)
+// ===== TCP =====
+//
+// External connections keep a control block with RFC 793 states, RFC 6298 retransmission timers,
+// fast retransmit and NewReno recovery (RFC 5681/6582), out-of-order reassembly, window scaling
+// (RFC 7323), and zero-window probes. Loopback connections bypass all of this: each side writes
+// straight into the other's receive ring.
+
+#define TCP_SND_SIZE      65536U
+#define TCP_MSS           ((uint32_t)(VIRTIO_NET_MTU - sizeof(struct eth_hdr) - sizeof(struct ipv4_hdr) - sizeof(struct tcp_hdr)))
+#define TCP_MSS_DEFAULT   536U
+#define TCP_RCV_WSCALE    1
+#define TCP_RTO_INIT      (1000 * NSEC_PER_MSEC)
+#define TCP_RTO_MIN       (200 * NSEC_PER_MSEC)
+#define TCP_RTO_MAX       (60000 * NSEC_PER_MSEC)
+#define TCP_CLOCK_G       (10 * NSEC_PER_MSEC) // Clock granularity in the RTO formula
+#define TCP_SYN_RETRIES   5
+#define TCP_RETRIES       12
+#define TCP_TIME_WAIT_LEN (60000 * NSEC_PER_MSEC) // 2 MSL, as on Linux
+#define TCP_FIN_TIMEOUT   (60000 * NSEC_PER_MSEC) // For an orphan in FIN_WAIT_2
+#define TCP_OOO_MAX       NET_TCP_RX_SIZE
+
+static inline bool seq_lt(uint32_t a, uint32_t b)
 {
+    return (int32_t)(a - b) < 0;
+}
+
+static inline bool seq_leq(uint32_t a, uint32_t b)
+{
+    return (int32_t)(a - b) <= 0;
+}
+
+#define seq_gt(a, b)  seq_lt(b, a)
+#define seq_geq(a, b) seq_leq(b, a)
+
+// Segments are built under net_lock and sent after it is dropped, since sending may wait for ARP.
+struct tx_frame {
+    struct tx_frame *next;
+    uint32_t dst_ip;
+    size_t len;
+    uint8_t data[];
+};
+
+struct txq {
+    struct tx_frame *head;
+    struct tx_frame **tail;
+};
+
+static void txq_init(struct txq *q)
+{
+    q->head = NULL;
+    q->tail = &q->head;
+}
+
+// Fault injection for tests: drop this many TCP segments per thousand, both ways.
+static uint32_t net_loss_permille;
+static uint64_t loss_state = 0x9e3779b97f4a7c15UL;
+
+static bool net_lose(void)
+{
+    uint32_t permille = __atomic_load_n(&net_loss_permille, __ATOMIC_RELAXED);
+    if (permille == 0) {
+        return false;
+    }
+    uint64_t x = __atomic_load_n(&loss_state, __ATOMIC_RELAXED);
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    __atomic_store_n(&loss_state, x, __ATOMIC_RELAXED);
+    return x % 1000 < permille;
+}
+
+uint32_t net_get_loss(void)
+{
+    return net_loss_permille;
+}
+
+void net_set_loss(uint32_t permille)
+{
+    __atomic_store_n(&net_loss_permille, permille > 1000 ? 1000 : permille, __ATOMIC_RELAXED);
+}
+
+static void txq_flush(struct txq *q)
+{
+    while (q->head) {
+        struct tx_frame *f = q->head;
+        q->head = f->next;
+        if (!net_lose()) {
+            send_ipv4_packet(f->dst_ip, IP_PROTO_TCP, f->data, f->len);
+        }
+        kfree(f);
+    }
+    q->tail = &q->head;
+}
+
+// Queue a segment. `wscale` >= 0 adds the window-scale option to a SYN, which always carries MSS.
+// Data comes from the ring `ring` of TCP_SND_SIZE bytes, starting at `start`.
+static void tcp_send_raw(struct txq *q, uint16_t lport, uint32_t pip, uint16_t pport, uint32_t seq, uint32_t ack,
+                         uint8_t flags, uint16_t window, int wscale, const uint8_t *ring, uint32_t start, uint32_t len)
+{
+    size_t opt = !(flags & TCP_FLAG_SYN) ? 0 : wscale >= 0 ? 8 : 4;
+    size_t seg_len = sizeof(struct tcp_hdr) + opt + len;
+    struct tx_frame *f = (struct tx_frame *)kmalloc(sizeof(*f) + seg_len);
+    f->next = NULL;
+    f->dst_ip = pip;
+    f->len = seg_len;
+    struct tcp_hdr *th = (struct tcp_hdr *)f->data;
+    th->src_port = htons(lport);
+    th->dst_port = htons(pport);
+    th->seq = htonl(seq);
+    th->ack = (flags & TCP_FLAG_ACK) ? htonl(ack) : 0;
+    th->data_off = (uint8_t)(((sizeof(struct tcp_hdr) + opt) / 4) << 4);
+    th->flags = flags;
+    th->window = htons(window);
+    th->csum = 0;
+    th->urgent = 0;
+    uint8_t *o = f->data + sizeof(struct tcp_hdr);
+    if (opt) {
+        o[0] = 2; // MSS
+        o[1] = 4;
+        o[2] = (uint8_t)(TCP_MSS >> 8);
+        o[3] = (uint8_t)TCP_MSS;
+        if (opt == 8) {
+            o[4] = 1; // NOP
+            o[5] = 3; // Window scale
+            o[6] = 3;
+            o[7] = (uint8_t)wscale;
+        }
+    }
+    if (len > 0) {
+        start %= TCP_SND_SIZE;
+        uint32_t first = TCP_SND_SIZE - start < len ? TCP_SND_SIZE - start : len;
+        memcpy(o + opt, ring + start, first);
+        memcpy(o + opt + first, ring, len - first);
+    }
+    th->csum = htons(tcp_udp_checksum(NET_LOCAL_IP, pip, IP_PROTO_TCP, f->data, seg_len));
+    *q->tail = f;
+    q->tail = &f->next;
+}
+
+static void tcp_send_reset(struct txq *q, uint16_t lport, uint32_t pip, uint16_t pport, uint32_t seq, uint32_t ack,
+                           bool with_ack)
+{
+    tcp_send_raw(q, lport, pip, pport, seq, ack, TCP_FLAG_RST | (with_ack ? TCP_FLAG_ACK : 0), 0, -1, NULL, 0, 0);
+}
+
+// The receive window to advertise
+static uint16_t tcp_window_locked(const struct net_socket *s, bool syn)
+{
+    uint32_t space = NET_TCP_RX_SIZE - (uint32_t)s->rx_count;
+    if (!syn) {
+        space >>= s->tcb->rcv_wscale;
+    }
+    return (uint16_t)(space > 65535 ? 65535 : space);
+}
+
+static void tcp_emit_locked(struct net_socket *s, struct txq *q, uint32_t seq, uint8_t flags, uint32_t len)
+{
+    struct tcb *t = s->tcb;
+    bool syn = (flags & TCP_FLAG_SYN) != 0;
+    int wscale = syn && (t->st == TCP_SYN_SENT || t->wscale_ok) ? TCP_RCV_WSCALE : -1;
+    tcp_send_raw(q, s->local_port, s->peer_ip, s->peer_port, seq, t->rcv_nxt, flags, tcp_window_locked(s, syn), wscale,
+                 t->sbuf, t->s_head + (seq - t->sbuf_seq), len);
+}
+
+static struct ktimer tcp_ktimer;
+static uint64_t tcp_next_due = NO_DEADLINE;
+
+static void tcp_ktimer_fire(struct ktimer *t, uint64_t count)
+{
+    (void)t;
+    (void)count; // The interrupt itself runs net_timer_tick()
+}
+
+static void tcp_arm_locked(uint64_t when)
+{
+    if (when == 0 || when >= tcp_next_due) {
+        return;
+    }
+    __atomic_store_n(&tcp_next_due, when, __ATOMIC_RELAXED);
+    spin_lock(&proc_lock);
+    tcp_ktimer.fire = tcp_ktimer_fire;
+    timer_set_locked(&tcp_ktimer, CLOCK_MONOTONIC, true, when, 0);
+    spin_unlock(&proc_lock);
+}
+
+static void tcp_set_rtx(struct tcb *t, uint64_t when)
+{
+    t->rtx_at = when;
+    tcp_arm_locked(when);
+}
+
+static void tcp_set_close(struct tcb *t, uint64_t when)
+{
+    t->close_at = when;
+    tcp_arm_locked(when);
+}
+
+static uint32_t tcp_iss(void)
+{
+    static uint32_t counter;
+    counter += 64000;
+    return (uint32_t)(monotonic_ns() / 4000) + counter * 2654435761U;
+}
+
+static void tcp_free_ooo(struct tcb *t)
+{
+    while (t->ooo) {
+        struct ooo_seg *o = t->ooo;
+        t->ooo = o->next;
+        kfree(o);
+    }
+    t->ooo_bytes = 0;
+}
+
+static void tcb_free(struct tcb *t)
+{
+    if (t) {
+        tcp_free_ooo(t);
+        kfree(t->sbuf);
+        kfree(t);
+    }
+}
+
+static struct tcb *tcb_new(void)
+{
+    struct tcb *t = (struct tcb *)kzalloc(sizeof(*t));
+    t->iss = tcp_iss();
+    t->snd_una = t->iss;
+    t->snd_nxt = t->snd_max = t->sbuf_seq = t->iss + 1;
+    t->mss = TCP_MSS_DEFAULT;
+    t->cwnd = 10 * TCP_MSS; // RFC 6928 initial window
+    t->ssthresh = 0xffffffffU;
+    t->rto = TCP_RTO_INIT;
+    t->timing = true; // Time the handshake
+    t->rtt_seq = t->iss;
+    t->rtt_start = monotonic_ns();
+    return t;
+}
+
+// The connection is over: free its buffers, and the socket too if no descriptor refers to it.
+static void tcp_finish_locked(struct net_socket *s, int err)
+{
+    struct tcb *t = s->tcb;
+    if (t->st == TCP_SYN_SENT) {
+        s->connect_failed = true;
+    }
+    t->st = TCP_CLOSE;
+    t->rtx_at = t->close_at = 0;
+    tcp_free_ooo(t);
+    if (err) {
+        s->base.error = err;
+    }
+    s->state = SOCK_ST_CLOSED;
+    s->peer_closed = true;
+    proc_wakeup_io(s);
+    if (s->orphan) {
+        drop_socket_locked(s);
+    }
+}
+
+static void tcp_rtt_sample(struct tcb *t, uint64_t r)
+{
+    if (!t->have_rtt) {
+        t->srtt = r;
+        t->rttvar = r / 2;
+        t->have_rtt = true;
+    } else {
+        uint64_t delta = t->srtt > r ? t->srtt - r : r - t->srtt;
+        t->rttvar = (3 * t->rttvar + delta) / 4;
+        t->srtt = (7 * t->srtt + r) / 8;
+    }
+    uint64_t rto = t->srtt + (4 * t->rttvar > TCP_CLOCK_G ? 4 * t->rttvar : TCP_CLOCK_G);
+    t->rto = rto < TCP_RTO_MIN ? TCP_RTO_MIN : rto > TCP_RTO_MAX ? TCP_RTO_MAX : rto;
+}
+
+static bool tcp_can_send(enum tcp_state st)
+{
+    return st == TCP_ESTABLISHED || st == TCP_CLOSE_WAIT || st == TCP_FIN_WAIT1 || st == TCP_CLOSING ||
+           st == TCP_LAST_ACK;
+}
+
+// Send what the windows allow, then a pure ACK if one is owed and nothing carried it.
+static void tcp_output_locked(struct net_socket *s, struct txq *q)
+{
+    struct tcb *t = s->tcb;
+    bool sent = false;
+    uint32_t data_end = t->sbuf_seq + t->s_len;
+    while (tcp_can_send(t->st)) {
+        uint32_t flight = t->snd_nxt - t->snd_una;
+        uint32_t wnd = t->snd_wnd < t->cwnd ? t->snd_wnd : t->cwnd;
+        uint32_t room = wnd > flight ? wnd - flight : 0;
+        uint32_t avail = seq_lt(t->snd_nxt, data_end) ? data_end - t->snd_nxt : 0;
+        uint32_t len = avail < t->mss ? avail : t->mss;
+        len = len < room ? len : room;
+        bool fin = t->fin_queued && seq_leq(t->snd_nxt, data_end) && t->snd_nxt + len == data_end;
+        if (len == 0 && !fin) {
+            break;
+        }
+        if (len > 0 && len < t->mss && len < avail && flight > 0) {
+            break; // The window allows only part of a segment: wait for ACKs instead of a sliver
+        }
+        if (len > 0 && len < t->mss && flight > 0 && !s->base.nodelay && !t->fin_queued) {
+            break; // Nagle: one small segment in flight at a time
+        }
+        uint8_t flags = TCP_FLAG_ACK | (len > 0 && len == avail ? TCP_FLAG_PSH : 0) | (fin ? TCP_FLAG_FIN : 0);
+        tcp_emit_locked(s, q, t->snd_nxt, flags, len);
+        sent = true;
+        if (!t->timing && len > 0 && t->snd_nxt == t->snd_max) {
+            t->timing = true;
+            t->rtt_seq = t->snd_nxt;
+            t->rtt_start = monotonic_ns();
+        }
+        t->snd_nxt += len + (fin ? 1 : 0);
+        if (seq_gt(t->snd_nxt, t->snd_max)) {
+            t->snd_max = t->snd_nxt;
+        }
+        if (!t->rtx_at) {
+            tcp_set_rtx(t, monotonic_ns() + t->rto);
+        }
+        if (fin) {
+            break;
+        }
+    }
+    if (tcp_can_send(t->st) && t->snd_wnd == 0 && !t->rtx_at && seq_lt(t->snd_una, data_end)) {
+        tcp_set_rtx(t, monotonic_ns() + t->rto); // Probe the zero window
+    }
+    if (t->ack_now && !sent && t->st != TCP_CLOSE && t->st != TCP_SYN_SENT) {
+        tcp_emit_locked(s, q, t->snd_nxt, TCP_FLAG_ACK, 0);
+    }
+    t->ack_now = false;
+}
+
+// The application has no more to send: a FIN follows the queued data.
+static void tcp_close_send_locked(struct net_socket *s, struct txq *q)
+{
+    struct tcb *t = s->tcb;
+    if (t->fin_queued) {
+        return;
+    }
+    t->fin_queued = true;
+    if (t->st == TCP_ESTABLISHED) {
+        t->st = TCP_FIN_WAIT1;
+    } else if (t->st == TCP_CLOSE_WAIT) {
+        t->st = TCP_LAST_ACK;
+    }
+    tcp_output_locked(s, q);
+}
+
+static void tcp_timer_locked(struct net_socket *s, struct txq *q, uint64_t now)
+{
+    struct tcb *t = s->tcb;
+    if (t->close_at && now >= t->close_at) {
+        tcp_finish_locked(s, 0); // TIME_WAIT is over, or an orphan waited too long in FIN_WAIT_2
+        return;
+    }
+    if (!t->rtx_at || now < t->rtx_at) {
+        return;
+    }
+    t->rtx_at = 0;
+    bool syn = t->st == TCP_SYN_SENT || t->st == TCP_SYN_RECV;
+    uint32_t data_end = t->sbuf_seq + t->s_len;
+    bool probe = !syn && t->snd_wnd == 0 && seq_lt(t->snd_una, data_end);
+    if (++t->retries > (syn ? TCP_SYN_RETRIES : TCP_RETRIES)) {
+        if (t->st == TCP_SYN_RECV) {
+            drop_socket_locked(s);
+        } else {
+            tcp_finish_locked(s, ETIMEDOUT);
+        }
+        return;
+    }
+    t->rto = t->rto * 2 > TCP_RTO_MAX ? TCP_RTO_MAX : t->rto * 2;
+    t->timing = false; // Karn: no samples from retransmitted data
+    if (t->st == TCP_SYN_SENT) {
+        tcp_emit_locked(s, q, t->iss, TCP_FLAG_SYN, 0);
+    } else if (t->st == TCP_SYN_RECV) {
+        tcp_emit_locked(s, q, t->iss, TCP_FLAG_SYN | TCP_FLAG_ACK, 0);
+    } else if (probe) {
+        tcp_emit_locked(s, q, t->snd_una, TCP_FLAG_ACK, 1);
+        if (t->snd_nxt == t->snd_una) {
+            t->snd_nxt++;
+            if (seq_gt(t->snd_nxt, t->snd_max)) {
+                t->snd_max = t->snd_nxt;
+            }
+        }
+    } else if (tcp_can_send(t->st)) {
+        uint32_t flight = t->snd_max - t->snd_una;
+        t->ssthresh = flight / 2 > 2 * t->mss ? flight / 2 : 2 * t->mss;
+        t->cwnd = t->mss;
+        t->in_recovery = false;
+        t->dupacks = 0;
+        t->snd_nxt = t->snd_una; // Go back and resend from the first unacknowledged byte
+        tcp_output_locked(s, q);
+    }
+    if (!t->rtx_at && t->st != TCP_CLOSE && (syn || probe || t->snd_una != t->snd_max)) {
+        tcp_set_rtx(t, now + t->rto);
+    }
+}
+
+// Run due TCP timers. Called from the timer interrupt.
+void net_timer_tick(void)
+{
+    uint64_t now = monotonic_ns();
+    if (now < __atomic_load_n(&tcp_next_due, __ATOMIC_RELAXED)) {
+        return;
+    }
+    struct txq q;
+    txq_init(&q);
+    spin_lock(&net_lock);
+    __atomic_store_n(&tcp_next_due, NO_DEADLINE, __ATOMIC_RELAXED);
+    uint64_t next = NO_DEADLINE;
+    for (int i = 0; i < NET_MAX_SOCKETS; i++) {
+        struct net_socket *s = &sockets[i];
+        if (!s->in_use || !s->tcb || s->tcb->st == TCP_CLOSE) {
+            continue;
+        }
+        tcp_timer_locked(s, &q, now);
+        if (s->in_use && s->tcb && s->tcb->st != TCP_CLOSE) {
+            uint64_t a = s->tcb->rtx_at, b = s->tcb->close_at;
+            next = a && a < next ? a : next;
+            next = b && b < next ? b : next;
+        }
+    }
+    tcp_arm_locked(next);
+    spin_unlock(&net_lock);
+    txq_flush(&q);
+}
+
+static void tcp_parse_options(const struct tcp_hdr *th, size_t hdr_len, uint32_t *mss, int *wscale)
+{
+    const uint8_t *o = (const uint8_t *)th + sizeof(*th);
+    const uint8_t *end = (const uint8_t *)th + hdr_len;
+    *mss = TCP_MSS_DEFAULT;
+    *wscale = -1;
+    while (o < end && *o != 0) {
+        if (*o == 1) {
+            o++;
+            continue;
+        }
+        if (o + 1 >= end || o[1] < 2 || o + o[1] > end) {
+            break;
+        }
+        if (o[0] == 2 && o[1] == 4) {
+            *mss = (uint32_t)o[2] << 8 | o[3];
+        } else if (o[0] == 3 && o[1] == 3) {
+            *wscale = o[2] > 14 ? 14 : o[2];
+        }
+        o += o[1];
+    }
+}
+
+// Take the peer's options from its SYN.
+static void tcp_apply_syn_options(struct tcb *t, const struct tcp_hdr *th, size_t hdr_len)
+{
+    uint32_t mss;
+    int wscale;
+    tcp_parse_options(th, hdr_len, &mss, &wscale);
+    t->mss = mss < TCP_MSS ? (mss < 64 ? 64 : mss) : TCP_MSS;
+    t->cwnd = 10 * t->mss;
+    if (wscale >= 0) {
+        t->wscale_ok = true;
+        t->snd_wscale = (uint8_t)wscale;
+        t->rcv_wscale = TCP_RCV_WSCALE;
+    }
+}
+
+// Queue received stream data. Returns how much fit; the caller must not acknowledge the rest.
+static size_t tcp_rx_push_locked(struct net_socket *s, const uint8_t *data, size_t len)
+{
+    if (!s->rx_buf) {
+        s->rx_buf = (uint8_t *)kmalloc(NET_TCP_RX_SIZE);
+    }
+    size_t space = NET_TCP_RX_SIZE - s->rx_count;
+    size_t n = len < space ? len : space;
+    size_t first = NET_TCP_RX_SIZE - s->rx_tail < n ? NET_TCP_RX_SIZE - s->rx_tail : n;
+    memcpy(s->rx_buf + s->rx_tail, data, first);
+    memcpy(s->rx_buf, data + first, n - first);
+    s->rx_tail = (s->rx_tail + n) % NET_TCP_RX_SIZE;
+    s->rx_count += n;
+    if (n > 0) {
+        proc_wakeup_io(s);
+    }
+    return n;
+}
+
+static void tcp_fin_received_locked(struct net_socket *s)
+{
+    struct tcb *t = s->tcb;
+    t->rcv_nxt++;
+    s->peer_closed = true;
+    proc_wakeup_io(s);
+    bool fin_acked = t->fin_queued && t->snd_una == t->sbuf_seq + t->s_len + 1;
+    switch (t->st) {
+    case TCP_ESTABLISHED:
+        t->st = TCP_CLOSE_WAIT;
+        break;
+    case TCP_FIN_WAIT1:
+        t->st = fin_acked ? TCP_TIME_WAIT : TCP_CLOSING;
+        break;
+    case TCP_FIN_WAIT2:
+        t->st = TCP_TIME_WAIT;
+        break;
+    default:
+        break;
+    }
+    if (t->st == TCP_TIME_WAIT) {
+        t->rtx_at = 0;
+        tcp_set_close(t, monotonic_ns() + TCP_TIME_WAIT_LEN);
+    }
+}
+
+// Store a segment that arrived ahead of a gap, in sequence order.
+static void tcp_ooo_insert(struct tcb *t, uint32_t seq, const uint8_t *data, uint32_t len, bool fin)
+{
+    if (t->ooo_bytes + len > TCP_OOO_MAX) {
+        return; // The peer sends it again
+    }
+    struct ooo_seg **pp = &t->ooo;
+    while (*pp && seq_lt((*pp)->seq, seq)) {
+        pp = &(*pp)->next;
+    }
+    if (*pp && (*pp)->seq == seq && (*pp)->len >= len) {
+        return; // A duplicate
+    }
+    struct ooo_seg *o = (struct ooo_seg *)kmalloc(sizeof(*o) + len);
+    o->seq = seq;
+    o->len = len;
+    o->fin = fin;
+    memcpy(o->data, data, len);
+    o->next = *pp;
+    *pp = o;
+    t->ooo_bytes += len;
+}
+
+// Move stored segments that the newly received data made contiguous into the receive ring.
+static void tcp_ooo_drain_locked(struct net_socket *s)
+{
+    struct tcb *t = s->tcb;
+    while (t->ooo && seq_leq(t->ooo->seq, t->rcv_nxt)) {
+        struct ooo_seg *o = t->ooo;
+        uint32_t skip = t->rcv_nxt - o->seq;
+        if (skip < o->len) {
+            uint32_t want = o->len - skip;
+            uint32_t n = s->orphan ? want : (uint32_t)tcp_rx_push_locked(s, o->data + skip, want);
+            t->rcv_nxt += n;
+            if (n < want) {
+                return; // The ring is full; the rest stays queued
+            }
+        }
+        bool fin = o->fin && skip <= o->len;
+        t->ooo = o->next;
+        t->ooo_bytes -= o->len;
+        kfree(o);
+        if (fin) {
+            tcp_free_ooo(t);
+            tcp_fin_received_locked(s);
+            return;
+        }
+    }
+}
+
+static void tcp_data_locked(struct net_socket *s, uint32_t seq, const uint8_t *data, uint32_t len, bool fin)
+{
+    struct tcb *t = s->tcb;
+    t->ack_now = true;
+    if (t->st != TCP_ESTABLISHED && t->st != TCP_FIN_WAIT1 && t->st != TCP_FIN_WAIT2) {
+        if (t->st == TCP_TIME_WAIT && fin) {
+            tcp_set_close(t, monotonic_ns() + TCP_TIME_WAIT_LEN); // The peer missed our ACK
+        }
+        return; // The peer's FIN came already; this is a retransmission
+    }
+    if (seq_lt(seq, t->rcv_nxt)) {
+        uint32_t skip = t->rcv_nxt - seq;
+        if (skip > len || (skip == len && !fin)) {
+            return; // Old data
+        }
+        seq += skip;
+        data += skip;
+        len -= skip;
+    }
+    uint32_t window = NET_TCP_RX_SIZE - (uint32_t)s->rx_count;
+    if (seq != t->rcv_nxt) {
+        if (seq - t->rcv_nxt + len <= window + t->ooo_bytes && len > 0) {
+            tcp_ooo_insert(t, seq, data, len, fin); // Ahead of a gap: answered with a duplicate ACK
+        }
+        return;
+    }
+    uint32_t n = s->orphan ? len : (uint32_t)tcp_rx_push_locked(s, data, len);
+    t->rcv_nxt += n;
+    if (n < len) {
+        return; // Beyond the window: dropped, and sent again once the window opens
+    }
+    if (fin) {
+        tcp_free_ooo(t);
+        tcp_fin_received_locked(s);
+    } else {
+        tcp_ooo_drain_locked(s);
+    }
+}
+
+// Process the acknowledgement and window of a segment in a synchronized state.
+static void tcp_ack_locked(struct net_socket *s, struct txq *q, uint32_t seq, uint32_t ack, uint16_t raw_wnd,
+                           bool has_data)
+{
+    struct tcb *t = s->tcb;
+    if (seq_gt(ack, t->snd_max)) {
+        t->ack_now = true; // Acknowledges something never sent
+        return;
+    }
+    uint32_t wnd = (uint32_t)raw_wnd << t->snd_wscale;
+    bool window_changed = false;
+    if (seq_lt(t->snd_wl1, seq) || (t->snd_wl1 == seq && seq_leq(t->snd_wl2, ack))) {
+        window_changed = wnd != t->snd_wnd;
+        t->snd_wnd = wnd;
+        t->snd_wl1 = seq;
+        t->snd_wl2 = ack;
+    }
+    if (t->snd_wnd == 0) {
+        t->retries = 0; // The peer answers our window probes
+    }
+    uint64_t now = monotonic_ns();
+    if (seq_gt(ack, t->snd_una)) {
+        uint32_t acked = ack - t->snd_una;
+        if (t->timing && seq_gt(ack, t->rtt_seq)) {
+            tcp_rtt_sample(t, now - t->rtt_start);
+            t->timing = false;
+        }
+        uint32_t data_acked = acked < t->s_len ? acked : t->s_len;
+        t->s_head = (t->s_head + data_acked) % TCP_SND_SIZE;
+        t->s_len -= data_acked;
+        t->sbuf_seq += data_acked;
+        t->snd_una = ack;
+        if (seq_lt(t->snd_nxt, t->snd_una)) {
+            t->snd_nxt = t->snd_una;
+        }
+        t->retries = 0;
+        if (t->in_recovery) {
+            if (seq_geq(ack, t->recover)) {
+                uint32_t flight = t->snd_max - t->snd_una;
+                t->in_recovery = false;
+                t->cwnd = t->ssthresh < flight + t->mss ? t->ssthresh : flight + t->mss;
+            } else {
+                // NewReno partial ACK: the next hole is lost too
+                uint32_t left = t->sbuf_seq + t->s_len - t->snd_una;
+                tcp_emit_locked(s, q, t->snd_una, TCP_FLAG_ACK, left < t->mss ? left : t->mss);
+                t->cwnd = t->cwnd > acked ? t->cwnd - acked + t->mss : t->mss;
+            }
+        } else if (t->cwnd < t->ssthresh) {
+            t->cwnd += acked < t->mss ? acked : t->mss;
+        } else {
+            uint32_t inc = t->mss * t->mss / t->cwnd;
+            t->cwnd += inc ? inc : 1;
+        }
+        t->dupacks = 0;
+        t->rtx_at = 0;
+        if (t->snd_una != t->snd_max) {
+            tcp_set_rtx(t, now + t->rto);
+        }
+        proc_wakeup_io(s); // Room in the send buffer
+        bool fin_acked = t->fin_queued && t->snd_una == t->sbuf_seq + t->s_len + 1;
+        if (fin_acked && t->st == TCP_FIN_WAIT1) {
+            t->st = TCP_FIN_WAIT2;
+            if (s->orphan) {
+                tcp_set_close(t, now + TCP_FIN_TIMEOUT);
+            }
+        } else if (fin_acked && t->st == TCP_CLOSING) {
+            t->st = TCP_TIME_WAIT;
+            tcp_set_close(t, now + TCP_TIME_WAIT_LEN);
+        } else if (fin_acked && t->st == TCP_LAST_ACK) {
+            tcp_finish_locked(s, 0);
+        }
+    } else if (ack == t->snd_una && !has_data && !window_changed && t->snd_max != t->snd_una) {
+        uint32_t flight = t->snd_max - t->snd_una;
+        if (++t->dupacks == 3 && !t->in_recovery) {
+            // Fast retransmit (RFC 5681), then NewReno recovery until `recover` is acknowledged.
+            t->ssthresh = flight / 2 > 2 * t->mss ? flight / 2 : 2 * t->mss;
+            t->recover = t->snd_max;
+            t->in_recovery = true;
+            t->timing = false;
+            uint32_t left = t->sbuf_seq + t->s_len - t->snd_una;
+            if (left > 0) {
+                tcp_emit_locked(s, q, t->snd_una, TCP_FLAG_ACK, left < t->mss ? left : t->mss);
+            } else if (t->fin_queued) {
+                tcp_emit_locked(s, q, t->snd_una, TCP_FLAG_FIN | TCP_FLAG_ACK, 0);
+            }
+            t->cwnd = t->ssthresh + 3 * t->mss;
+        } else if (t->dupacks > 3 && t->in_recovery) {
+            t->cwnd += t->mss; // Each duplicate means a segment left the network
+        }
+    }
+}
+
+static struct net_socket *tcp_lookup_locked(uint16_t lport, uint32_t pip, uint16_t pport)
+{
+    for (int i = 0; i < NET_MAX_SOCKETS; i++) {
+        struct net_socket *s = &sockets[i];
+        if (s->in_use && s->tcb && s->tcb->st != TCP_CLOSE && s->local_port == lport && s->peer_ip == pip &&
+            s->peer_port == pport) {
+            return s;
+        }
+    }
+    return NULL;
+}
+
+// A SYN for a listening socket: answer with SYN|ACK from a new socket, which waits for the
+// peer's ACK in SYN_RECV. Too many pending connections, and the SYN is ignored: the peer sends
+// it again.
+static void passive_open_locked(struct txq *q, uint32_t src_ip, uint16_t src_port, uint16_t dst_port,
+                                const struct tcp_hdr *th, size_t hdr_len)
+{
+    uint32_t seq = ntohl(th->seq);
     int listener = -1;
     for (int i = 0; i < NET_MAX_SOCKETS; i++) {
         const struct net_socket *s = &sockets[i];
@@ -624,12 +1314,7 @@ static void passive_open_locked(uint32_t src_ip, uint16_t src_port, uint16_t dst
         }
     }
     if (listener < 0) {
-        memset(snap, 0, sizeof(*snap)); // Connection refused
-        snap->local_port = dst_port;
-        snap->peer_ip = src_ip;
-        snap->peer_port = src_port;
-        snap->tcp_ack = seq + 1;
-        *reply = TCP_FLAG_RST | TCP_FLAG_ACK;
+        tcp_send_reset(q, dst_port, src_ip, src_port, 0, seq + 1, true); // Connection refused
         return;
     }
     int pending = sockets[listener].accept_count;
@@ -647,43 +1332,137 @@ static void passive_open_locked(uint32_t src_ip, uint16_t src_port, uint16_t dst
     c->local_port = dst_port;
     c->peer_ip = src_ip;
     c->peer_port = src_port;
-    c->tcp_ack = seq + 1;
-    c->tcp_seq = 0x20000000U + (uint32_t)(timer_ticks() * 131U) + (uint32_t)idx * 7919U;
-    *snap = *c;
-    c->tcp_seq++; // The SYN takes one sequence number
-    *reply = TCP_FLAG_SYN | TCP_FLAG_ACK;
+    c->base.nodelay = sockets[listener].base.nodelay;
+    c->base.bool_opts = sockets[listener].base.bool_opts;
+    struct tcb *t = c->tcb = tcb_new();
+    t->st = TCP_SYN_RECV;
+    t->rcv_nxt = seq + 1;
+    t->snd_wnd = ntohs(th->window);
+    t->snd_wl1 = seq;
+    tcp_apply_syn_options(t, th, hdr_len);
+    tcp_emit_locked(c, q, t->iss, TCP_FLAG_SYN | TCP_FLAG_ACK, 0);
+    tcp_set_rtx(t, monotonic_ns() + t->rto);
 }
 
-// A segment for a socket in SYN_RCVD. Returns true once the handshake is complete and the
-// connection waits in the listener's accept queue.
-static bool passive_open_step_locked(struct net_socket *s, const struct tcp_hdr *th, struct net_socket *snap,
-                                     uint8_t *reply)
+// The ACK that completes a passive open. Returns false if the connection was dropped.
+static bool passive_open_done_locked(struct net_socket *s, struct txq *q)
 {
-    if (th->flags & TCP_FLAG_RST) {
-        drop_socket_locked(s);
-        return false;
-    }
-    if (th->flags & TCP_FLAG_SYN) { // Our SYN|ACK was lost; send it again
-        *snap = *s;
-        snap->tcp_seq--;
-        *reply = TCP_FLAG_SYN | TCP_FLAG_ACK;
-        return false;
-    }
-    if (!(th->flags & TCP_FLAG_ACK) || ntohl(th->ack) != s->tcp_seq) {
-        return false;
-    }
+    struct tcb *t = s->tcb;
     struct net_socket *l = &sockets[s->listener_idx];
     if (!l->in_use || l->state != SOCK_ST_LISTENING || l->local_port != s->local_port ||
         l->accept_count >= NET_ACCEPT_QUEUE) {
+        tcp_send_reset(q, s->local_port, s->peer_ip, s->peer_port, t->snd_nxt, 0, false);
         drop_socket_locked(s);
         return false;
     }
+    t->st = TCP_ESTABLISHED;
+    t->snd_una = t->iss + 1;
+    t->rtx_at = 0;
+    t->retries = 0;
     s->state = SOCK_ST_ESTABLISHED;
     l->accept_q[l->accept_tail] = (int)(s - sockets);
     l->accept_tail = (l->accept_tail + 1) % NET_ACCEPT_QUEUE;
     l->accept_count++;
     proc_wakeup_io(l);
     return true;
+}
+
+static void tcp_input_locked(struct net_socket *s, struct txq *q, const struct tcp_hdr *th, size_t hdr_len,
+                             const uint8_t *payload, uint32_t len)
+{
+    struct tcb *t = s->tcb;
+    uint32_t seq = ntohl(th->seq);
+    uint32_t ack = ntohl(th->ack);
+    uint8_t flags = th->flags;
+    uint16_t wnd = ntohs(th->window);
+
+    if (t->st == TCP_SYN_SENT) {
+        bool ack_ok = (flags & TCP_FLAG_ACK) && ack == t->iss + 1;
+        if ((flags & TCP_FLAG_ACK) && !ack_ok) {
+            if (!(flags & TCP_FLAG_RST)) {
+                tcp_send_reset(q, s->local_port, s->peer_ip, s->peer_port, ack, 0, false);
+            }
+            return;
+        }
+        if (flags & TCP_FLAG_RST) {
+            if (ack_ok) {
+                tcp_finish_locked(s, ECONNREFUSED);
+            }
+            return;
+        }
+        if ((flags & TCP_FLAG_SYN) && ack_ok) {
+            tcp_apply_syn_options(t, th, hdr_len);
+            t->rcv_nxt = seq + 1;
+            t->snd_una = ack;
+            t->snd_wnd = wnd; // Never scaled in a SYN
+            t->snd_wl1 = seq;
+            t->snd_wl2 = ack;
+            if (t->timing && t->retries == 0) {
+                tcp_rtt_sample(t, monotonic_ns() - t->rtt_start);
+            }
+            t->timing = false;
+            t->retries = 0;
+            t->rtx_at = 0;
+            t->st = TCP_ESTABLISHED;
+            s->state = SOCK_ST_ESTABLISHED;
+            t->ack_now = true;
+            proc_wakeup_io(s);
+            tcp_output_locked(s, q);
+        }
+        return;
+    }
+
+    if (t->st == TCP_SYN_RECV) {
+        if (flags & TCP_FLAG_RST) {
+            drop_socket_locked(s);
+            return;
+        }
+        if (flags & TCP_FLAG_SYN) { // Our SYN|ACK was lost; send it again
+            tcp_emit_locked(s, q, t->iss, TCP_FLAG_SYN | TCP_FLAG_ACK, 0);
+            return;
+        }
+        if (!(flags & TCP_FLAG_ACK) || ack != t->iss + 1) {
+            return;
+        }
+        if (t->timing && t->retries == 0) {
+            tcp_rtt_sample(t, monotonic_ns() - t->rtt_start);
+        }
+        t->timing = false;
+        t->snd_wnd = (uint32_t)wnd << t->snd_wscale;
+        t->snd_wl1 = seq;
+        t->snd_wl2 = ack;
+        if (!passive_open_done_locked(s, q)) {
+            return;
+        }
+        // Established; the ACK may carry data, handled below
+    }
+
+    if ((flags & TCP_FLAG_RST) && t->st == TCP_TIME_WAIT) {
+        return; // RFC 1337: a reset must not cut TIME_WAIT short
+    }
+    if (flags & TCP_FLAG_RST) {
+        uint32_t window = NET_TCP_RX_SIZE - (uint32_t)s->rx_count;
+        if (seq_geq(seq, t->rcv_nxt) && seq_lt(seq, t->rcv_nxt + (window ? window : 1))) {
+            tcp_finish_locked(s, t->st == TCP_CLOSE_WAIT ? EPIPE : ECONNRESET);
+        }
+        return;
+    }
+    if (flags & TCP_FLAG_SYN) {
+        t->ack_now = true; // RFC 5961 challenge ACK
+        tcp_output_locked(s, q);
+        return;
+    }
+    if (!(flags & TCP_FLAG_ACK)) {
+        return;
+    }
+    tcp_ack_locked(s, q, seq, ack, wnd, len > 0 || (flags & TCP_FLAG_FIN));
+    if (!s->in_use || s->tcb != t || t->st == TCP_CLOSE) {
+        return; // The ACK finished the connection
+    }
+    if (len > 0 || (flags & TCP_FLAG_FIN)) {
+        tcp_data_locked(s, seq, payload, len, (flags & TCP_FLAG_FIN) != 0);
+    }
+    tcp_output_locked(s, q);
 }
 
 static void handle_tcp_packet(uint32_t src_ip_h, const uint8_t *pkt, size_t len)
@@ -699,84 +1478,33 @@ static void handle_tcp_packet(uint32_t src_ip_h, const uint8_t *pkt, size_t len)
     uint16_t src_port = ntohs(th->src_port);
     uint16_t dst_port = ntohs(th->dst_port);
     uint32_t seq = ntohl(th->seq);
-    const uint8_t *payload = pkt + hdr_len;
-    size_t payload_len = len - hdr_len;
+    uint32_t payload_len = (uint32_t)(len - hdr_len);
+    uint8_t flags = th->flags;
 
-    bool need_ack = false;
-    uint8_t reply = 0; // Flags of a reply other than a plain ACK
-    struct net_socket snap;
-
+    struct txq q;
+    txq_init(&q);
     spin_lock(&net_lock);
-    bool matched = false;
-    for (int i = 0; i < NET_MAX_SOCKETS; i++) {
-        struct net_socket *s = &sockets[i];
-        if (!s->in_use || s->type != SOCK_STREAM || s->is_loopback || s->state == SOCK_ST_LISTENING) {
-            continue;
-        }
-        if (s->local_port == dst_port && s->peer_ip == src_ip_h && s->peer_port == src_port) {
-            matched = true;
-            if (s->state == SOCK_ST_SYN_RCVD) {
-                if (!passive_open_step_locked(s, th, &snap, &reply)) {
-                    break; // Still in the handshake, or dropped
-                }
-                // Established; the ACK may carry data, handled below
-            }
-            if (s->state == SOCK_ST_SYN_SENT && (th->flags & TCP_FLAG_RST)) {
-                connect_done_locked(s, ECONNREFUSED);
-            } else if (s->state == SOCK_ST_SYN_SENT && (th->flags & (TCP_FLAG_SYN | TCP_FLAG_ACK)) == (TCP_FLAG_SYN | TCP_FLAG_ACK)) {
-                s->tcp_seq++;
-                s->tcp_ack = seq + 1;
-                connect_done_locked(s, 0);
-                snap = *s;
-                need_ack = true;
-            } else if (s->state == SOCK_ST_ESTABLISHED) {
-                bool fin = (th->flags & TCP_FLAG_FIN) != 0;
-                if (payload_len > 0 || fin) {
-                    // Accept in-order data only; duplicates, gaps, and data beyond the
-                    // window are answered with the current ACK so the peer retransmits.
-                    if (seq == s->tcp_ack && !s->peer_closed) {
-                        size_t n = payload_len ? tcp_rx_push_locked(s, payload, payload_len) : 0;
-                        s->tcp_ack += (uint32_t)n;
-                        if (fin && n == payload_len) {
-                            s->tcp_ack++;
-                            s->peer_closed = true;
-                        }
-                    }
-                    snap = *s;
-                    need_ack = true;
-                }
-                if (th->flags & TCP_FLAG_RST) {
-                    s->peer_closed = true;
-                    s->state = SOCK_ST_CLOSED;
-                }
-            }
-            proc_wakeup_io(s);
-            break;
-        }
+    struct net_socket *s = tcp_lookup_locked(dst_port, src_ip_h, src_port);
+    if (s && s->tcb->st == TCP_TIME_WAIT && (flags & (TCP_FLAG_SYN | TCP_FLAG_ACK)) == TCP_FLAG_SYN &&
+        seq_gt(seq, s->tcb->rcv_nxt)) {
+        drop_socket_locked(s); // The peer reuses the port pair for a new connection
+        s = NULL;
     }
-    if (!matched && (th->flags & (TCP_FLAG_SYN | TCP_FLAG_ACK | TCP_FLAG_RST)) == TCP_FLAG_SYN) {
-        passive_open_locked(src_ip_h, src_port, dst_port, seq, &snap, &reply);
-    } else if (!matched && !(th->flags & TCP_FLAG_RST)) {
+    if (s) {
+        tcp_input_locked(s, &q, th, hdr_len, pkt + hdr_len, payload_len);
+    } else if ((flags & (TCP_FLAG_SYN | TCP_FLAG_ACK | TCP_FLAG_RST)) == TCP_FLAG_SYN) {
+        passive_open_locked(&q, src_ip_h, src_port, dst_port, th, hdr_len);
+    } else if (!(flags & TCP_FLAG_RST)) {
         // Nothing here has this connection: tell the peer, as RFC 793 asks.
-        memset(&snap, 0, sizeof(snap));
-        snap.local_port = dst_port;
-        snap.peer_ip = src_ip_h;
-        snap.peer_port = src_port;
-        if (th->flags & TCP_FLAG_ACK) {
-            snap.tcp_seq = ntohl(th->ack);
-            reply = TCP_FLAG_RST;
+        if (flags & TCP_FLAG_ACK) {
+            tcp_send_reset(&q, dst_port, src_ip_h, src_port, ntohl(th->ack), 0, false);
         } else {
-            snap.tcp_ack = seq + (uint32_t)payload_len + ((th->flags & TCP_FLAG_SYN) ? 1 : 0);
-            reply = TCP_FLAG_RST | TCP_FLAG_ACK;
+            tcp_send_reset(&q, dst_port, src_ip_h, src_port, 0,
+                           seq + payload_len + ((flags & TCP_FLAG_SYN) ? 1 : 0) + ((flags & TCP_FLAG_FIN) ? 1 : 0), true);
         }
     }
     spin_unlock(&net_lock);
-
-    if (reply) {
-        send_tcp_segment(&snap, reply, NULL, 0);
-    } else if (need_ack) {
-        send_tcp_segment(&snap, TCP_FLAG_ACK, NULL, 0);
-    }
+    txq_flush(&q);
 }
 
 // Process a batch of received frames. Returns false once the device queue is empty.
@@ -791,10 +1519,17 @@ bool net_poll(void)
         if (n < (int)sizeof(struct eth_hdr)) {
             return false;
         }
+        __atomic_fetch_add(&eth_rx_packets, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&eth_rx_bytes, (uint64_t)n, __ATOMIC_RELAXED);
         const struct eth_hdr *eth = (const struct eth_hdr *)frame;
         uint16_t etype = ntohs(eth->ethertype);
         const uint8_t *payload = frame + sizeof(struct eth_hdr);
         size_t plen = (size_t)n - sizeof(struct eth_hdr);
+        if (__atomic_load_n(&packet_sockets, __ATOMIC_RELAXED)) {
+            spin_lock(&net_lock);
+            packet_deliver_locked(eth, payload, plen);
+            spin_unlock(&net_lock);
+        }
 
         if (etype == ETH_TYPE_ARP) {
             handle_arp_packet(payload, plen);
@@ -820,7 +1555,7 @@ bool net_poll(void)
                 handle_icmp_packet(src_ip, l4, l4_len);
             } else if (ip->proto == IP_PROTO_UDP) {
                 handle_udp_packet(src_ip, dst_ip, l4, l4_len);
-            } else if (ip->proto == IP_PROTO_TCP) {
+            } else if (ip->proto == IP_PROTO_TCP && !net_lose()) {
                 handle_tcp_packet(src_ip, l4, l4_len);
             }
         }
@@ -885,6 +1620,672 @@ void net_init(void)
     }
 }
 
+// ===== Interfaces, routes, and /proc/net =====
+
+#define SIOCADDRT      0x890B
+#define SIOCDELRT      0x890C
+#define SIOCGIFNAME    0x8910
+#define SIOCGIFCONF    0x8912
+#define SIOCGIFFLAGS   0x8913
+#define SIOCSIFFLAGS   0x8914
+#define SIOCGIFADDR    0x8915
+#define SIOCSIFADDR    0x8916
+#define SIOCGIFDSTADDR 0x8917
+#define SIOCGIFBRDADDR 0x8919
+#define SIOCSIFBRDADDR 0x891a
+#define SIOCGIFNETMASK 0x891b
+#define SIOCSIFNETMASK 0x891c
+#define SIOCGIFMETRIC  0x891d
+#define SIOCGIFMTU     0x8921
+#define SIOCSIFMTU     0x8922
+#define SIOCGIFHWADDR  0x8927
+#define SIOCGIFINDEX   0x8933
+#define SIOCGIFTXQLEN  0x8942
+
+#define IFF_UP        0x1
+#define IFF_BROADCAST 0x2
+#define IFF_LOOPBACK  0x8
+#define IFF_RUNNING   0x40
+#define IFF_MULTICAST 0x1000
+#define RTF_UP        0x1
+#define RTF_GATEWAY   0x2
+
+#define ARPHRD_ETHER    1
+#define ARPHRD_LOOPBACK 772
+
+struct ifreq {
+    char name[16];
+    union {
+        struct sockaddr_in addr;
+        int16_t flags;
+        int32_t ivalue;
+        struct {
+            uint16_t family;
+            uint8_t data[14];
+        } hwaddr;
+        uint8_t pad[24];
+    };
+};
+
+struct ifconf {
+    int32_t len;
+    int32_t pad;
+    uint64_t buf;
+};
+
+struct rtentry {
+    uint64_t pad1;
+    struct sockaddr_in dst;
+    struct sockaddr_in gateway;
+    struct sockaddr_in genmask;
+    uint16_t flags;
+    uint8_t rest[62];
+};
+
+// Interface 1 is lo, 2 is eth0 when the device exists.
+static int if_by_name(const char *name)
+{
+    if (strcmp(name, "lo") == 0) {
+        return 1;
+    }
+    if (strcmp(name, "eth0") == 0 && virtio_net_ready()) {
+        return 2;
+    }
+    return 0;
+}
+
+static void if_fill(struct ifreq *r, int index, unsigned long req)
+{
+    bool lo = index == 1;
+    uint32_t ip = lo ? NET_LOOPBACK : NET_LOCAL_IP;
+    uint32_t mask = lo ? 0xff000000U : NET_NETMASK;
+    memset(&r->pad, 0, sizeof(r->pad));
+    switch (req) {
+    case SIOCGIFFLAGS:
+        r->flags = (int16_t)(lo ? IFF_UP | IFF_LOOPBACK | IFF_RUNNING
+                                : (eth_up ? IFF_UP | IFF_RUNNING : 0) | IFF_BROADCAST | IFF_MULTICAST);
+        break;
+    case SIOCGIFADDR:
+    case SIOCGIFDSTADDR:
+    case SIOCGIFNETMASK:
+    case SIOCGIFBRDADDR: {
+        uint32_t v = req == SIOCGIFNETMASK ? mask : req == SIOCGIFBRDADDR ? (lo ? 0 : ip | ~mask) : ip;
+        r->addr.sin_family = AF_INET;
+        r->addr.sin_addr = htonl(v);
+        break;
+    }
+    case SIOCGIFMTU:
+        r->ivalue = lo ? 65536 : 1500;
+        break;
+    case SIOCGIFTXQLEN:
+        r->ivalue = 1000;
+        break;
+    case SIOCGIFHWADDR:
+        r->hwaddr.family = lo ? ARPHRD_LOOPBACK : ARPHRD_ETHER;
+        if (!lo) {
+            memcpy(r->hwaddr.data, local_mac, 6);
+        }
+        break;
+    case SIOCGIFINDEX:
+        r->ivalue = index;
+        break;
+    default: // SIOCGIFMETRIC
+        break;
+    }
+}
+
+static bool net_user_copy_in(void *dst, vaddr_t va, size_t len)
+{
+    return copy_from_user(proc_current()->root_pt, dst, va, len);
+}
+
+static bool net_user_copy_out(vaddr_t va, const void *src, size_t len)
+{
+    return copy_to_user(proc_current()->root_pt, va, src, len);
+}
+
+// Interface and route ioctls, on any AF_INET or AF_PACKET socket
+static int net_if_ioctl(unsigned long req, vaddr_t arg_va)
+{
+    if (req == SIOCGIFCONF) {
+        struct ifconf ic;
+        if (!net_user_copy_in(&ic, arg_va, sizeof(ic))) {
+            return -EFAULT;
+        }
+        int count = virtio_net_ready() ? 2 : 1;
+        if (ic.buf == 0) {
+            ic.len = count * (int32_t)sizeof(struct ifreq);
+        } else {
+            int n = 0;
+            for (int i = 1; i <= count && (n + 1) * (int)sizeof(struct ifreq) <= ic.len; i++, n++) {
+                struct ifreq r;
+                memset(&r, 0, sizeof(r));
+                strcpy(r.name, i == 1 ? "lo" : "eth0");
+                if_fill(&r, i, SIOCGIFADDR);
+                if (!net_user_copy_out(ic.buf + (uint64_t)n * sizeof(r), &r, sizeof(r))) {
+                    return -EFAULT;
+                }
+            }
+            ic.len = n * (int32_t)sizeof(struct ifreq);
+        }
+        return net_user_copy_out(arg_va, &ic, sizeof(ic)) ? 0 : -EFAULT;
+    }
+    if (req == SIOCADDRT || req == SIOCDELRT) {
+        struct rtentry rt;
+        if (!net_user_copy_in(&rt, arg_va, sizeof(rt))) {
+            return -EFAULT;
+        }
+        if (proc_current()->group->euid != 0) {
+            return -EPERM;
+        }
+        // Only the default route can change: the subnet route follows the address.
+        if (rt.dst.sin_addr != 0 || rt.genmask.sin_addr != 0) {
+            return req == SIOCADDRT ? 0 : -ESRCH;
+        }
+        spin_lock(&net_lock);
+        int err = 0;
+        if (req == SIOCDELRT) {
+            err = NET_GATEWAY_IP ? 0 : -ESRCH;
+            NET_GATEWAY_IP = 0;
+        } else if (!(rt.flags & RTF_GATEWAY)) {
+            err = -ENETUNREACH;
+        } else {
+            NET_GATEWAY_IP = ntohl(rt.gateway.sin_addr);
+        }
+        spin_unlock(&net_lock);
+        return err;
+    }
+    struct ifreq r;
+    if (!net_user_copy_in(&r, arg_va, sizeof(r))) {
+        return -EFAULT;
+    }
+    if (req == SIOCGIFNAME) {
+        if (r.ivalue < 1 || r.ivalue > (virtio_net_ready() ? 2 : 1)) {
+            return -ENODEV;
+        }
+        memset(r.name, 0, sizeof(r.name));
+        strcpy(r.name, r.ivalue == 1 ? "lo" : "eth0");
+        return net_user_copy_out(arg_va, &r, sizeof(r)) ? 0 : -EFAULT;
+    }
+    r.name[15] = '\0';
+    int index = if_by_name(r.name);
+    if (index == 0) {
+        return -ENODEV;
+    }
+    switch (req) {
+    case SIOCGIFFLAGS:
+    case SIOCGIFADDR:
+    case SIOCGIFDSTADDR:
+    case SIOCGIFBRDADDR:
+    case SIOCGIFNETMASK:
+    case SIOCGIFMETRIC:
+    case SIOCGIFMTU:
+    case SIOCGIFHWADDR:
+    case SIOCGIFINDEX:
+    case SIOCGIFTXQLEN:
+        spin_lock(&net_lock);
+        if_fill(&r, index, req);
+        spin_unlock(&net_lock);
+        return net_user_copy_out(arg_va, &r, sizeof(r)) ? 0 : -EFAULT;
+    case SIOCSIFFLAGS:
+    case SIOCSIFADDR:
+    case SIOCSIFNETMASK:
+    case SIOCSIFBRDADDR:
+    case SIOCSIFMTU:
+        if (proc_current()->group->euid != 0) {
+            return -EPERM;
+        }
+        if (index == 1) {
+            return req == SIOCSIFFLAGS || req == SIOCSIFMTU ? 0 : -EINVAL; // lo is fixed
+        }
+        spin_lock(&net_lock);
+        if (req == SIOCSIFFLAGS) {
+            eth_up = (r.flags & IFF_UP) != 0;
+        } else if (req == SIOCSIFADDR) {
+            uint32_t ip = ntohl(r.addr.sin_addr);
+            NET_LOCAL_IP = ip;
+            // A new address brings its classful mask, as on Linux; the gateway must be on it.
+            NET_NETMASK = ip >> 24 < 128 ? 0xff000000U : ip >> 24 < 192 ? 0xffff0000U : 0xffffff00U;
+            if ((NET_GATEWAY_IP & NET_NETMASK) != (ip & NET_NETMASK)) {
+                NET_GATEWAY_IP = 0;
+            }
+        } else if (req == SIOCSIFNETMASK) {
+            NET_NETMASK = ntohl(r.addr.sin_addr);
+        }
+        spin_unlock(&net_lock);
+        return 0;
+    default:
+        return -ENOTTY;
+    }
+}
+
+struct ntext {
+    char *buf;
+    size_t len, max;
+};
+
+static void nt_char(struct ntext *t, char c)
+{
+    if (t->len < t->max) {
+        t->buf[t->len++] = c;
+    }
+}
+
+static void nt_str(struct ntext *t, const char *s)
+{
+    while (*s) {
+        nt_char(t, *s++);
+    }
+}
+
+// Decimal, right-aligned in `width` columns
+static void nt_num(struct ntext *t, uint64_t v, int width)
+{
+    char d[24];
+    int n = 0;
+    do {
+        d[n++] = (char)('0' + v % 10);
+        v /= 10;
+    } while (v);
+    for (int i = n; i < width; i++) {
+        nt_char(t, ' ');
+    }
+    while (n) {
+        nt_char(t, d[--n]);
+    }
+}
+
+static void nt_hex(struct ntext *t, uint64_t v, int digits)
+{
+    for (int i = digits - 1; i >= 0; i--) {
+        nt_char(t, "0123456789ABCDEF"[(v >> (4 * i)) & 0xf]);
+    }
+}
+
+static void nt_endpoint(struct ntext *t, uint32_t ip, uint16_t port)
+{
+    nt_hex(t, htonl(ip), 8);
+    nt_char(t, ':');
+    nt_hex(t, port, 4);
+}
+
+static void show_dev(struct ntext *t)
+{
+    nt_str(t, "Inter-|   Receive                                                |  Transmit\n");
+    nt_str(t, " face |bytes    packets errs drop fifo frame compressed multicast|"
+              "bytes    packets errs drop fifo colls carrier compressed\n");
+    const char *zeros6 = "    0    0    0     0          0         0 ";
+    nt_str(t, "    lo:");
+    nt_num(t, 0, 8);
+    nt_num(t, 0, 8);
+    nt_str(t, zeros6);
+    nt_num(t, 0, 8);
+    nt_num(t, 0, 8);
+    nt_str(t, "    0    0    0     0       0          0\n");
+    if (virtio_net_ready()) {
+        nt_str(t, "  eth0:");
+        nt_num(t, eth_rx_bytes, 8);
+        nt_num(t, eth_rx_packets, 8);
+        nt_str(t, zeros6);
+        nt_num(t, eth_tx_bytes, 8);
+        nt_num(t, eth_tx_packets, 8);
+        nt_str(t, "    0    0    0     0       0          0\n");
+    }
+}
+
+static void route_line(struct ntext *t, uint32_t dst, uint32_t gw, uint32_t flags, uint32_t mask)
+{
+    nt_str(t, "eth0\t");
+    nt_hex(t, htonl(dst), 8);
+    nt_char(t, '\t');
+    nt_hex(t, htonl(gw), 8);
+    nt_char(t, '\t');
+    nt_hex(t, flags, 4);
+    nt_str(t, "\t0\t0\t0\t");
+    nt_hex(t, htonl(mask), 8);
+    nt_str(t, "\t0\t0\t0\n");
+}
+
+static void show_route(struct ntext *t)
+{
+    nt_str(t, "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n");
+    if (virtio_net_ready() && NET_LOCAL_IP) {
+        route_line(t, NET_LOCAL_IP & NET_NETMASK, 0, RTF_UP, NET_NETMASK);
+        if (NET_GATEWAY_IP) {
+            route_line(t, 0, NET_GATEWAY_IP, RTF_UP | RTF_GATEWAY, 0);
+        }
+    }
+}
+
+static void show_sockets(struct ntext *t, int type)
+{
+    nt_str(t, "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n");
+    int line = 0;
+    for (int i = 0; i < NET_MAX_SOCKETS; i++) {
+        const struct net_socket *s = &sockets[i];
+        if (!s->in_use || s->type != type || (s->state == SOCK_ST_UNBOUND && type == SOCK_STREAM)) {
+            continue;
+        }
+        int st = type == SOCK_DGRAM ? TCP_CLOSE
+                 : s->tcb ? (int)s->tcb->st
+                 : s->state == SOCK_ST_LISTENING ? TCP_LISTEN
+                 : s->state == SOCK_ST_ESTABLISHED ? TCP_ESTABLISHED
+                                                   : TCP_CLOSE;
+        uint32_t txq = s->tcb ? s->tcb->s_len : 0;
+        uint32_t rxq = type == SOCK_STREAM ? (uint32_t)s->rx_count : (uint32_t)s->udp_count;
+        nt_num(t, (uint64_t)line++, 4);
+        nt_str(t, ": ");
+        nt_endpoint(t, s->local_ip, s->local_port);
+        nt_char(t, ' ');
+        nt_endpoint(t, s->state == SOCK_ST_LISTENING ? 0 : s->peer_ip, s->state == SOCK_ST_LISTENING ? 0 : s->peer_port);
+        nt_char(t, ' ');
+        nt_hex(t, (uint64_t)st, 2);
+        nt_char(t, ' ');
+        nt_hex(t, txq, 8);
+        nt_char(t, ':');
+        nt_hex(t, rxq, 8);
+        nt_str(t, " 00:00000000 00000000     0        0 ");
+        nt_num(t, (uint64_t)i + 1, 0);
+        nt_str(t, " 1 0000000000000000 100 0 0 10 0\n");
+    }
+}
+
+// Text of /proc/net/<name>, or -ENOENT
+ssize_t net_proc_show(const char *name, char *buf, size_t max)
+{
+    struct ntext t = {.buf = buf, .max = max};
+    spin_lock(&net_lock);
+    if (strcmp(name, "dev") == 0) {
+        show_dev(&t);
+    } else if (strcmp(name, "route") == 0) {
+        show_route(&t);
+    } else if (strcmp(name, "tcp") == 0) {
+        show_sockets(&t, SOCK_STREAM);
+    } else if (strcmp(name, "udp") == 0) {
+        show_sockets(&t, SOCK_DGRAM);
+    } else if (strcmp(name, "vos_loss") == 0) {
+        nt_num(&t, net_loss_permille, 0);
+        nt_char(&t, '\n');
+    } else {
+        spin_unlock(&net_lock);
+        return -ENOENT;
+    }
+    spin_unlock(&net_lock);
+    return (ssize_t)t.len;
+}
+
+// ===== Packet sockets (AF_PACKET, SOCK_DGRAM): what DHCP clients use before they have an address =====
+
+#define ETH_P_ALL         0x0003
+#define PACKET_QUEUE_MAX  16
+#define PACKET_MAX        1500
+
+struct sockaddr_ll {
+    uint16_t family;
+    uint16_t protocol; // Network byte order
+    int32_t ifindex;
+    uint16_t hatype;
+    uint8_t pkttype;
+    uint8_t halen;
+    uint8_t addr[8];
+};
+
+struct packet_frame {
+    uint16_t len;
+    uint16_t proto;
+    uint8_t pkttype;
+    uint8_t src[6];
+    uint8_t data[PACKET_MAX];
+};
+
+struct packet_socket {
+    struct socket base;
+    struct packet_socket *next;
+    uint16_t proto; // Host byte order; 0 receives nothing
+    struct packet_frame q[PACKET_QUEUE_MAX];
+    int head, count;
+};
+
+static const struct socket_ops packet_ops;
+
+static void packet_deliver_locked(const struct eth_hdr *eth, const uint8_t *payload, size_t len)
+{
+    uint16_t proto = ntohs(eth->ethertype);
+    bool broadcast = (eth->dst[0] & eth->dst[1] & eth->dst[2] & eth->dst[3] & eth->dst[4] & eth->dst[5]) == 0xff;
+    for (struct packet_socket *p = packet_sockets; p; p = p->next) {
+        if ((p->proto != proto && p->proto != ETH_P_ALL) || p->count == PACKET_QUEUE_MAX || len > PACKET_MAX) {
+            continue;
+        }
+        struct packet_frame *f = &p->q[(p->head + p->count++) % PACKET_QUEUE_MAX];
+        f->len = (uint16_t)len;
+        f->proto = proto;
+        f->pkttype = broadcast ? 1 : 0; // PACKET_BROADCAST or PACKET_HOST
+        memcpy(f->src, eth->src, 6);
+        memcpy(f->data, payload, len);
+        proc_wakeup_io(p);
+    }
+}
+
+static int packet_bind(struct socket *so, const struct socket_addr *addr)
+{
+    struct packet_socket *p = (struct packet_socket *)so;
+    const struct sockaddr_ll *ll = (const struct sockaddr_ll *)addr->raw;
+    if (addr->len < sizeof(*ll) || ll->family != AF_PACKET) {
+        return -EINVAL;
+    }
+    if (ll->ifindex != 0 && ll->ifindex != 2) {
+        return -ENODEV;
+    }
+    spin_lock(&net_lock);
+    if (ll->protocol) {
+        p->proto = ntohs(ll->protocol);
+    }
+    spin_unlock(&net_lock);
+    return 0;
+}
+
+static ssize_t packet_send(struct socket *so, const void *buf, size_t len, struct socket_msg *m)
+{
+    struct packet_socket *p = (struct packet_socket *)so;
+    const struct sockaddr_ll *ll = (const struct sockaddr_ll *)m->addr.raw;
+    if (m->addr.len < sizeof(*ll) || ll->family != AF_PACKET || ll->halen != 6) {
+        return -EDESTADDRREQ;
+    }
+    if (len > PACKET_MAX) {
+        return -EMSGSIZE;
+    }
+    if (!virtio_net_ready()) {
+        return -ENETDOWN;
+    }
+    uint8_t frame[VIRTIO_NET_MTU];
+    struct eth_hdr *eth = (struct eth_hdr *)frame;
+    memcpy(eth->dst, ll->addr, 6);
+    memcpy(eth->src, local_mac, 6);
+    eth->ethertype = ll->protocol ? ll->protocol : htons(p->proto);
+    memcpy(frame + sizeof(*eth), buf, len);
+    return net_xmit(frame, sizeof(*eth) + len) < 0 ? -EIO : (ssize_t)len;
+}
+
+static ssize_t packet_recv(struct socket *so, void *buf, size_t len, struct socket_msg *m)
+{
+    struct packet_socket *p = (struct packet_socket *)so;
+    spin_lock(&net_lock);
+    while (p->count == 0) {
+        int err = socket_wait(p, &net_lock, m->flags, m->deadline);
+        if (err != 0) {
+            spin_unlock(&net_lock);
+            return err;
+        }
+    }
+    struct packet_frame *f = &p->q[p->head];
+    size_t n = f->len < len ? f->len : len;
+    memcpy(buf, f->data, n);
+    if (n < f->len) {
+        m->out_flags |= MSG_TRUNC;
+        n = (m->flags & MSG_TRUNC) ? f->len : n;
+    }
+    struct sockaddr_ll *ll = (struct sockaddr_ll *)m->addr.raw;
+    memset(&m->addr, 0, sizeof(m->addr));
+    m->addr.len = sizeof(*ll);
+    ll->family = AF_PACKET;
+    ll->protocol = htons(f->proto);
+    ll->ifindex = 2;
+    ll->hatype = ARPHRD_ETHER;
+    ll->pkttype = f->pkttype;
+    ll->halen = 6;
+    memcpy(ll->addr, f->src, 6);
+    if (!(m->flags & MSG_PEEK)) {
+        p->head = (p->head + 1) % PACKET_QUEUE_MAX;
+        p->count--;
+    }
+    spin_unlock(&net_lock);
+    return (ssize_t)n;
+}
+
+static int packet_getname(struct socket *so, struct socket_addr *addr, bool peer)
+{
+    struct packet_socket *p = (struct packet_socket *)so;
+    if (peer) {
+        return -ENOTCONN;
+    }
+    struct sockaddr_ll *ll = (struct sockaddr_ll *)addr->raw;
+    memset(addr, 0, sizeof(*addr));
+    addr->len = sizeof(*ll);
+    ll->family = AF_PACKET;
+    ll->protocol = htons(p->proto);
+    ll->ifindex = 2;
+    ll->hatype = ARPHRD_ETHER;
+    ll->halen = 6;
+    memcpy(ll->addr, local_mac, 6);
+    return 0;
+}
+
+static int packet_unsupported(struct socket *so)
+{
+    (void)so;
+    return -EOPNOTSUPP;
+}
+
+static int packet_listen(struct socket *so, int backlog)
+{
+    (void)backlog;
+    return packet_unsupported(so);
+}
+
+static int packet_accept(struct socket *so, int flags, uint64_t deadline, struct vnode **out)
+{
+    (void)flags, (void)deadline, (void)out;
+    return packet_unsupported(so);
+}
+
+static int packet_connect(struct socket *so, const struct socket_addr *addr, int flags, uint64_t deadline)
+{
+    (void)addr, (void)flags, (void)deadline;
+    return packet_unsupported(so);
+}
+
+static int packet_shutdown(struct socket *so, int how)
+{
+    (void)how;
+    return packet_unsupported(so);
+}
+
+static bool packet_is_listening(struct socket *so)
+{
+    (void)so;
+    return false;
+}
+
+static const struct socket_ops packet_ops = {
+    .bind = packet_bind,
+    .listen = packet_listen,
+    .accept = packet_accept,
+    .connect = packet_connect,
+    .getname = packet_getname,
+    .shutdown = packet_shutdown,
+    .is_listening = packet_is_listening,
+    .send = packet_send,
+    .recv = packet_recv,
+};
+
+static void packet_release(struct vnode *vn)
+{
+    struct packet_socket *p = (struct packet_socket *)vn->priv;
+    spin_lock(&net_lock);
+    for (struct packet_socket **pp = &packet_sockets; *pp; pp = &(*pp)->next) {
+        if (*pp == p) {
+            *pp = p->next;
+            break;
+        }
+    }
+    spin_unlock(&net_lock);
+    kfree(p);
+    kfree(vn);
+}
+
+static short packet_poll(struct vnode *vn, int flags, short events)
+{
+    (void)flags;
+    struct packet_socket *p = (struct packet_socket *)vn->priv;
+    spin_lock(&net_lock);
+    short revents = (short)((p->count > 0 ? POLLIN : 0) | POLLOUT);
+    spin_unlock(&net_lock);
+    return (short)(revents & events);
+}
+
+static int packet_ioctl(struct vnode *vn, unsigned long req, vaddr_t arg_va)
+{
+    struct packet_socket *p = (struct packet_socket *)vn->priv;
+    if (req == FIONREAD) {
+        spin_lock(&net_lock);
+        int32_t n = p->count > 0 ? p->q[p->head].len : 0;
+        spin_unlock(&net_lock);
+        return socket_int_to_user(arg_va, n);
+    }
+    return net_if_ioctl(req, arg_va);
+}
+
+static const struct vnode_ops packet_vnode_ops = {
+    .release = packet_release,
+    .poll = packet_poll,
+    .ioctl = packet_ioctl,
+};
+
+// AF_INET SOCK_RAW: enough for the interface ioctls that tools issue on one; it carries no data.
+int net_raw_create(int protocol, struct vnode **out)
+{
+    if (proc_current()->group->euid != 0) {
+        return -EPERM;
+    }
+    struct packet_socket *p = (struct packet_socket *)kzalloc(sizeof(*p));
+    socket_init(&p->base, &packet_ops, AF_INET, 3, protocol);
+    spin_lock(&net_lock);
+    p->next = packet_sockets;
+    packet_sockets = p;
+    spin_unlock(&net_lock);
+    *out = socket_vnode(&p->base, &packet_vnode_ops);
+    return 0;
+}
+
+int net_packet_create(int type, int protocol, struct vnode **out)
+{
+    if (type != SOCK_DGRAM) {
+        return -ESOCKTNOSUPPORT;
+    }
+    if (proc_current()->group->euid != 0) {
+        return -EPERM;
+    }
+    struct packet_socket *p = (struct packet_socket *)kzalloc(sizeof(*p));
+    socket_init(&p->base, &packet_ops, AF_PACKET, type, protocol);
+    p->proto = ntohs((uint16_t)protocol);
+    spin_lock(&net_lock);
+    p->next = packet_sockets;
+    packet_sockets = p;
+    spin_unlock(&net_lock);
+    *out = socket_vnode(&p->base, &packet_vnode_ops);
+    return 0;
+}
+
 // ===== VFS Socket Operations =====
 
 static int alloc_socket_locked(int type)
@@ -899,6 +2300,13 @@ static int alloc_socket_locked(int type)
             s->state = SOCK_ST_UNBOUND;
             s->peer_idx = -1;
             return i;
+        }
+    }
+    // Full: reuse a connection in TIME_WAIT, as Linux does when its buckets run out.
+    for (int i = 0; i < NET_MAX_SOCKETS; i++) {
+        if (sockets[i].orphan && sockets[i].tcb && sockets[i].tcb->st == TCP_TIME_WAIT) {
+            drop_socket_locked(&sockets[i]);
+            return alloc_socket_locked(type);
         }
     }
     return -1;
@@ -943,6 +2351,7 @@ static void drop_socket_locked(struct net_socket *s)
     if (s->udp_q) {
         kfree(s->udp_q);
     }
+    tcb_free(s->tcb);
     memset(s, 0, sizeof(*s));
     s->peer_idx = -1;
 }
@@ -966,28 +2375,46 @@ static void drop_unaccepted_locked(struct net_socket *listener)
 static void sock_vnode_release(struct vnode *vn)
 {
     int idx = (int)((struct net_socket *)vn->priv - sockets);
-    bool send_fin = false;
-    struct net_socket snap;
+    struct txq q;
+    txq_init(&q);
 
     spin_lock(&net_lock);
     if (idx >= 0 && idx < NET_MAX_SOCKETS && sockets[idx].in_use) {
         struct net_socket *s = &sockets[idx];
-        spin_lock(&proc_lock);
-        timer_cancel_locked(&s->syn_timer);
-        spin_unlock(&proc_lock);
-        if (s->type == SOCK_STREAM && s->state == SOCK_ST_ESTABLISHED && !s->is_loopback && !s->tx_closed) {
-            snap = *s;
-            send_fin = true;
-        } else if (s->state == SOCK_ST_LISTENING) {
+        struct tcb *t = s->tcb;
+        bool lingering = s->base.linger[0] != 0;
+        if (s->state == SOCK_ST_LISTENING) {
             drop_unaccepted_locked(s);
         }
-        drop_socket_locked(s);
+        if (!t || t->st == TCP_CLOSE || t->st == TCP_SYN_SENT) {
+            drop_socket_locked(s);
+        } else if ((lingering && s->base.linger[1] == 0) || s->rx_count > 0) {
+            // An abortive close: SO_LINGER with no time, or unread data (RFC 2525)
+            tcp_send_reset(&q, s->local_port, s->peer_ip, s->peer_port, t->snd_nxt, t->rcv_nxt, true);
+            drop_socket_locked(s);
+        } else {
+            // The connection finishes on its own: queued data, our FIN, then TIME_WAIT.
+            s->orphan = true;
+            tcp_close_send_locked(s, &q);
+            if (t->st == TCP_FIN_WAIT2) {
+                tcp_set_close(t, monotonic_ns() + TCP_FIN_TIMEOUT);
+            }
+            if (lingering && proc_current()->pid != 0) {
+                // SO_LINGER with a time: close() waits until the peer has everything.
+                uint64_t deadline = monotonic_ns() + (uint64_t)s->base.linger[1] * 1000 * NSEC_PER_MSEC;
+                while (s->in_use && s->tcb == t && t->st != TCP_CLOSE && t->snd_una != t->snd_max) {
+                    spin_unlock(&net_lock);
+                    txq_flush(&q);
+                    spin_lock(&net_lock);
+                    if (proc_sleep(s, &net_lock, deadline, true) != 0) {
+                        break;
+                    }
+                }
+            }
+        }
     }
     spin_unlock(&net_lock);
-
-    if (send_fin) {
-        send_tcp_segment(&snap, TCP_FLAG_FIN | TCP_FLAG_ACK, NULL, 0);
-    }
+    txq_flush(&q);
     kfree(vn);
 }
 
@@ -1039,8 +2466,13 @@ static int net_bind(struct socket *so, const struct socket_addr *addr)
         port = alloc_ephemeral_port_locked();
     } else {
         for (int i = 0; i < NET_MAX_SOCKETS; i++) {
-            if (i != idx && sockets[i].in_use && sockets[i].type == s->type &&
-                sockets[i].local_port == port && sockets[i].state != SOCK_ST_ESTABLISHED) {
+            const struct net_socket *o = &sockets[i];
+            bool connection = o->state == SOCK_ST_ESTABLISHED || o->state == SOCK_ST_SYN_RCVD ||
+                              o->state == SOCK_ST_SYN_SENT;
+            // A connection, even one in TIME_WAIT, keeps its port from a new socket that lacks
+            // SO_REUSEADDR.
+            if (i != idx && o->in_use && o->type == s->type && o->local_port == port &&
+                (!connection || (s->type == SOCK_STREAM && !socket_reuseaddr(&s->base) && !o->is_loopback))) {
                 spin_unlock(&net_lock);
                 return -EADDRINUSE;
             }
@@ -1110,19 +2542,12 @@ static int connect_wait(struct net_socket *s, int flags, uint64_t deadline)
     int err = 0;
     spin_lock(&net_lock);
     while (s->state == SOCK_ST_SYN_SENT && err == 0) {
-        uint64_t until = deadline && deadline < s->syn_resend ? deadline : s->syn_resend;
-        err = net_wait_locked(s, until);
+        err = net_wait_locked(s, deadline);
         if (err == -ETIMEDOUT && deadline && monotonic_ns() >= deadline) {
             err = -EINPROGRESS; // SO_SNDTIMEO ran out; the connection goes on
-        } else if (err == -ETIMEDOUT || err == 0) {
+        } else if (err == -ETIMEDOUT) {
             err = 0;
-            if (connect_check_locked(s)) {
-                struct net_socket snap = *s;
-                spin_unlock(&net_lock);
-                send_tcp_segment(&snap, TCP_FLAG_SYN, NULL, 0);
-                spin_lock(&net_lock);
-            }
-        } else {
+        } else if (err != 0) {
             err = -EINTR; // Not restarted: a restarted call would find the connection in progress
         }
     }
@@ -1228,22 +2653,16 @@ static int net_connect(struct socket *so, const struct socket_addr *addr, int fl
     // External TCP active open via VirtIO-net
     s->is_loopback = false;
     s->local_ip = NET_LOCAL_IP;
-    s->tcp_seq = 0x10000000U + (uint32_t)(timer_ticks() * 131U);
-    s->tcp_ack = 0;
     s->state = SOCK_ST_SYN_SENT;
-    uint64_t now = monotonic_ns();
-    s->syn_backoff = 1000 * NSEC_PER_MSEC;
-    s->syn_resend = now + s->syn_backoff;
-    s->syn_expires = now + 20000 * NSEC_PER_MSEC;
-    s->syn_timer.fire = syn_timer_fire;
-    s->syn_timer.arg = s;
-    spin_lock(&proc_lock);
-    timer_set_locked(&s->syn_timer, CLOCK_MONOTONIC, false, s->syn_backoff, 500 * NSEC_PER_MSEC);
-    spin_unlock(&proc_lock);
-    struct net_socket snap = *s;
+    tcb_free(s->tcb);
+    struct tcb *t = s->tcb = tcb_new();
+    t->st = TCP_SYN_SENT;
+    struct txq q;
+    txq_init(&q);
+    tcp_emit_locked(s, &q, t->iss, TCP_FLAG_SYN, 0);
+    tcp_set_rtx(t, monotonic_ns() + t->rto);
     spin_unlock(&net_lock);
-
-    send_tcp_segment(&snap, TCP_FLAG_SYN, NULL, 0);
+    txq_flush(&q);
     return connect_wait(s, flags, deadline);
 }
 
@@ -1325,18 +2744,48 @@ static ssize_t net_send(struct socket *so, const void *buf, size_t len, struct s
         return (ssize_t)sent;
     }
 
+    // External: queue the data in the send buffer, which the peer's ACKs drain.
     size_t sent = 0;
+    ssize_t err = 0;
+    struct txq q;
+    txq_init(&q);
     while (sent < len) {
-        size_t chunk = (len - sent > 1400) ? 1400 : (len - sent);
-        struct net_socket snap = *s;
-        s->tcp_seq += (uint32_t)chunk;
+        struct tcb *t = s->tcb;
+        if (!t || t->st == TCP_CLOSE) {
+            int e = __atomic_exchange_n(&s->base.error, 0, __ATOMIC_RELAXED);
+            err = e ? -e : -EPIPE;
+            break;
+        }
+        if (t->fin_queued) {
+            err = -EPIPE;
+            break;
+        }
+        uint32_t space = TCP_SND_SIZE - t->s_len;
+        if (space == 0) {
+            err = socket_wait(s, &net_lock, m->flags, m->deadline);
+            if (err != 0) {
+                break;
+            }
+            continue;
+        }
+        if (!t->sbuf) {
+            t->sbuf = (uint8_t *)kmalloc(TCP_SND_SIZE);
+        }
+        uint32_t n = len - sent < space ? (uint32_t)(len - sent) : space;
+        uint32_t at = (t->s_head + t->s_len) % TCP_SND_SIZE;
+        uint32_t first = TCP_SND_SIZE - at < n ? TCP_SND_SIZE - at : n;
+        memcpy(t->sbuf + at, (const uint8_t *)buf + sent, first);
+        memcpy(t->sbuf, (const uint8_t *)buf + sent + first, n - first);
+        t->s_len += n;
+        sent += n;
+        tcp_output_locked(s, &q);
         spin_unlock(&net_lock);
-        send_tcp_segment(&snap, TCP_FLAG_PSH | TCP_FLAG_ACK, (const uint8_t *)buf + sent, chunk);
-        sent += chunk;
+        txq_flush(&q);
         spin_lock(&net_lock);
     }
     spin_unlock(&net_lock);
-    return (ssize_t)sent;
+    txq_flush(&q);
+    return sent > 0 ? (ssize_t)sent : err;
 }
 
 static ssize_t net_recv(struct socket *so, void *buf, size_t len, struct socket_msg *m)
@@ -1366,10 +2815,9 @@ static ssize_t net_recv(struct socket *so, void *buf, size_t len, struct socket_
         } else {
             if (s->rx_count > 0 && s->rx_buf) {
                 size_t copy_len = (s->rx_count < len) ? s->rx_count : len;
-                uint8_t *out = (uint8_t *)buf;
-                for (size_t i = 0; i < copy_len; i++) {
-                    out[i] = s->rx_buf[(s->rx_head + i) % NET_TCP_RX_SIZE];
-                }
+                size_t first = NET_TCP_RX_SIZE - s->rx_head < copy_len ? NET_TCP_RX_SIZE - s->rx_head : copy_len;
+                memcpy(buf, s->rx_buf + s->rx_head, first);
+                memcpy((uint8_t *)buf + first, s->rx_buf, copy_len - first);
                 bool window_was_full = s->rx_count > NET_TCP_RX_SIZE / 2;
                 if (!peek) {
                     s->rx_head = (s->rx_head + copy_len) % NET_TCP_RX_SIZE;
@@ -1377,11 +2825,14 @@ static ssize_t net_recv(struct socket *so, void *buf, size_t len, struct socket_
                     proc_wakeup_io(s); // A loopback peer may be waiting for space
                 }
                 set_addr(&m->addr, s->peer_ip, s->peer_port);
-                struct net_socket snap = *s;
-                spin_unlock(&net_lock);
-                if (!snap.is_loopback && window_was_full && !peek) {
-                    send_tcp_segment(&snap, TCP_FLAG_ACK, NULL, 0); // Reopen the window
+                struct txq q;
+                txq_init(&q);
+                if (s->tcb && window_was_full && !peek && s->tcb->st != TCP_CLOSE) {
+                    s->tcb->ack_now = true; // Reopen the window
+                    tcp_output_locked(s, &q);
                 }
+                spin_unlock(&net_lock);
+                txq_flush(&q);
                 return (ssize_t)copy_len;
             }
             if (s->state != SOCK_ST_ESTABLISHED && s->state != SOCK_ST_CLOSED) {
@@ -1389,8 +2840,9 @@ static ssize_t net_recv(struct socket *so, void *buf, size_t len, struct socket_
                 return -ENOTCONN;
             }
             if (s->peer_closed || s->state == SOCK_ST_CLOSED) {
+                int e = s->state == SOCK_ST_CLOSED ? __atomic_exchange_n(&s->base.error, 0, __ATOMIC_RELAXED) : 0;
                 spin_unlock(&net_lock);
-                return 0; // EOF
+                return -e; // A reset, or EOF
             }
         }
         int err = socket_wait(s, &net_lock, m->flags, m->deadline);
@@ -1425,20 +2877,20 @@ static int net_shutdown(struct socket *so, int how)
         s->peer_closed = true;
     }
     bool send_fin = (how & SHUT_SND) && !s->tx_closed && s->type == SOCK_STREAM;
-    struct net_socket snap = *s;
+    struct txq q;
+    txq_init(&q);
     if (send_fin) {
         s->tx_closed = true;
         if (s->is_loopback && s->peer_idx >= 0) {
             sockets[s->peer_idx].peer_closed = true;
             proc_wakeup_io(&sockets[s->peer_idx]);
+        } else if (s->tcb && s->tcb->st != TCP_CLOSE) {
+            tcp_close_send_locked(s, &q);
         }
-        s->tcp_seq++;
     }
     proc_wakeup_io(s);
     spin_unlock(&net_lock);
-    if (send_fin && !snap.is_loopback) {
-        send_tcp_segment(&snap, TCP_FLAG_FIN | TCP_FLAG_ACK, NULL, 0);
-    }
+    txq_flush(&q);
     return 0;
 }
 
@@ -1457,7 +2909,7 @@ static const struct socket_ops net_ops = {
 static int sock_vnode_ioctl(struct vnode *vn, unsigned long req, vaddr_t arg_va)
 {
     if (req != FIONREAD) {
-        return -ENOTTY;
+        return net_if_ioctl(req, arg_va);
     }
     struct net_socket *s = (struct net_socket *)vn->priv;
     spin_lock(&net_lock);
@@ -1471,12 +2923,6 @@ static short sock_vnode_poll(struct vnode *vn, int flags, short events)
     (void)flags;
     spin_lock(&net_lock);
     struct net_socket *s = (struct net_socket *)vn->priv;
-    if (connect_check_locked(s)) {
-        struct net_socket snap = *s;
-        spin_unlock(&net_lock);
-        send_tcp_segment(&snap, TCP_FLAG_SYN, NULL, 0);
-        spin_lock(&net_lock);
-    }
     short revents = s->base.error ? POLLERR : 0;
     if (s->type == SOCK_DGRAM) {
         revents = (short)((s->udp_count > 0 ? POLLIN : 0) | POLLOUT);
@@ -1492,8 +2938,13 @@ static short sock_vnode_poll(struct vnode *vn, int flags, short events)
         if (s->connect_failed) {
             revents |= POLLOUT; // Writable so that a non-blocking connect() learns the result
         }
-        if (s->state == SOCK_ST_ESTABLISHED &&
-            (!s->is_loopback || s->peer_idx < 0 || sockets[s->peer_idx].rx_count < NET_TCP_RX_SIZE)) {
+        if (s->state == SOCK_ST_ESTABLISHED && s->tcb) {
+            const struct tcb *t = s->tcb;
+            if ((t->st == TCP_ESTABLISHED || t->st == TCP_CLOSE_WAIT) && !t->fin_queued && t->s_len < TCP_SND_SIZE) {
+                revents |= POLLOUT;
+            }
+        } else if (s->state == SOCK_ST_ESTABLISHED &&
+                   (!s->is_loopback || s->peer_idx < 0 || sockets[s->peer_idx].rx_count < NET_TCP_RX_SIZE)) {
             revents |= POLLOUT;
         }
     }

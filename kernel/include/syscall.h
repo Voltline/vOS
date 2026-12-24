@@ -253,6 +253,8 @@ void system_reset(long type) __attribute__((noreturn));
 #define ENOBUFS      105
 #define EISCONN      106
 #define ENOTCONN     107
+#define ENETDOWN     100
+#define ENETUNREACH  101
 #define ETIMEDOUT    110
 #define ECONNREFUSED 111
 

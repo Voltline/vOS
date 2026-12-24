@@ -13,6 +13,8 @@ struct vnode_ops;
 
 #define AF_UNSPEC      0
 #define AF_UNIX        1
+#define AF_PACKET      17
+#define SOCK_RAW       3
 #define SOCK_SEQPACKET 5
 
 #define MSG_CTRUNC       0x0008
@@ -91,6 +93,11 @@ struct socket {
     struct ucred peer_cred;
 };
 
+static inline bool socket_reuseaddr(const struct socket *s)
+{
+    return (s->bool_opts >> 2) & 1; // SO_REUSEADDR
+}
+
 void socket_init(struct socket *s, const struct socket_ops *ops, int domain, int type, int protocol);
 struct vnode *socket_vnode(struct socket *s, const struct vnode_ops *ops);
 // Wait for `chan` as proc_sleep() does. Returns 0, or the error for a system call with `flags`
@@ -100,6 +107,9 @@ int socket_int_to_user(vaddr_t arg_va, int32_t value); // For ioctl()
 
 // Address families
 int net_socket_create(int type, struct vnode **out);
+int net_raw_create(int protocol, struct vnode **out);              // AF_INET SOCK_RAW, ioctls only
+int net_packet_create(int type, int protocol, struct vnode **out); // AF_PACKET
+ssize_t net_proc_show(const char *name, char *buf, size_t max);    // /proc/net/<name>
 int unix_socket_create(int type, int protocol, struct vnode **out);
 int unix_socket_pair(int type, int protocol, struct vnode *out[2]);
 

@@ -1,0 +1,22 @@
+#!/bin/sh
+# udhcpc runs this with deconfig, bound, renew, or nak. The address stays until a lease
+# replaces it, so a failed request leaves the boot configuration in place.
+case "$1" in
+bound|renew)
+    ifconfig "$interface" "$ip" netmask "${subnet:-255.255.255.0}"
+    if [ -n "$router" ]; then
+        route del default 2> /dev/null
+        for r in $router; do
+            route add default gw "$r" dev "$interface"
+            break
+        done
+    fi
+    if [ -n "$dns" ]; then
+        : > /etc/resolv.conf
+        for d in $dns; do
+            echo "nameserver $d" >> /etc/resolv.conf
+        done
+    fi
+    ;;
+esac
+exit 0

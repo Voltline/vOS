@@ -328,12 +328,15 @@ An audit after Phase 17 compared vOS with a general-purpose kernel. The items be
 - tmux stays on `poll`: tmux turns epoll off itself on Linux (`osdep-linux.c` sets `EVENT_NOEPOLL`, because Linux epoll rejects `/dev/null`).
 - Left for later: a per-vnode ready list with real edge tracking.
 
-**Step 3: TCP.**
-- Retransmission with RFC 6298 timers (SRTT, RTTVAR, RTO with exponential backoff) for data, SYN, SYN|ACK, and FIN.
-- Out-of-order segments kept instead of dropped, fast retransmit after three duplicate ACKs, and NewReno congestion control (RFC 5681/6582).
-- Real states for closing: FIN_WAIT, CLOSE_WAIT, LAST_ACK, and TIME_WAIT with 2MSL. Also `SO_REUSEADDR`, `SO_LINGER`, a window-scale option, and MSS from the route.
-- DHCP (a BusyBox `udhcpc` client in `/etc/rc`) instead of the fixed 10.0.2.15, with `SIOCSIFADDR`/`SIOCADDRT` ioctls and `/proc/net/route`.
-- Tests: transfers through a lossy link (QEMU `filter-*` objects, or a guestfwd proxy that drops segments), and `wget` of large files.
+**Step 3: TCP (done).** External connections have a control block (`struct tcb` in `kernel/net/net.c`); loopback connections still write straight into each other's receive ring.
+- Retransmission with RFC 6298 timers (SRTT, RTTVAR, an RTO of 200 ms to 60 s with exponential backoff, Karn's rule) for data, SYN, SYN|ACK, and FIN, driven from the timer interrupt (`net_timer_tick`). Twelve unanswered retransmissions end a connection with `ETIMEDOUT`, five for a SYN.
+- A 64 KiB send buffer per connection, so `write` returns once data is queued. Segments arriving out of order are kept and joined once the gap fills; duplicate ACKs trigger fast retransmit, then NewReno recovery (RFC 5681/6582) with slow start and congestion avoidance from a ten-segment initial window. Nagle's algorithm unless `TCP_NODELAY`, and zero-window probes.
+- All the closing states: FIN_WAIT_1/2, CLOSING, TIME_WAIT (60 s, which resets cannot cut short, RFC 1337), CLOSE_WAIT, and LAST_ACK. A closed socket finishes its connection on its own; a reset is sent instead when unread data remains or `SO_LINGER` has no time, and `SO_LINGER` with a time makes `close` wait. A connection, even in TIME_WAIT, holds its port against `bind` unless `SO_REUSEADDR`.
+- MSS (from the 1500-byte MTU, or less if the peer asks) and window scaling (RFC 7323) are negotiated in the SYN; the receive buffer grew to 64 KiB.
+- DHCP: `/etc/rc` runs BusyBox `udhcpc`, which talks through an `AF_PACKET` socket and configures the result with `ifconfig` and `route` (`/etc/udhcpc/default.script`). The kernel supports the interface ioctls (`SIOCGIFCONF`, `SIOC[GS]IFADDR`, `NETMASK`, `FLAGS`, `HWADDR`, `INDEX`, `MTU`) and `SIOCADDRT`/`SIOCDELRT` for the default route, and BusyBox now has `ifconfig`, `route`, `netstat`, and `udhcpc`. `/proc/net/dev`, `route`, `tcp`, and `udp` follow Linux's formats.
+- Tests: `kernel_test tcpnet` echoes 2 MiB through QEMU, then data with 2% and 5% of segments lost both ways (root writes the rate to `/proc/net/vos_loss`, a vOS addition), checks TIME_WAIT, `SO_REUSEADDR`, and `SO_LINGER`, and a refused connection. The `extras` group renews the DHCP lease and `wget`s a 6 MiB file from an HTTP server on the host.
+- How it differs from the plan: the drops come from the kernel's own injector instead of QEMU filters, which have no random-drop mode. Heavier loss works but is slow, because QEMU's user-mode TCP waits at least a second before it retransmits.
+- Left for later: SACK, timestamps, delayed ACKs, keepalive probes, `TCP_INFO`, and a hash table for connection lookup.
 
 **Step 4: `ptrace`.**
 - `PTRACE_TRACEME`, `ATTACH`/`SEIZE`, `PEEKDATA`/`POKEDATA`, `GETREGSET` for RISC-V general and FP registers, `SETREGSET`, `CONT`, `SYSCALL`, `SINGLESTEP` (emulated with a temporary breakpoint, since RISC-V has no single-step trap), `INTERRUPT`, `KILL`, and `DETACH`.

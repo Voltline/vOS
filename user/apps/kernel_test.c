@@ -411,6 +411,94 @@ static int t_tcp(void)
     return 0;
 }
 
+static int set_loss(int permille)
+{
+    FILE *f = fopen("/proc/net/vos_loss", "w");
+    if (!f) return -1;
+    fprintf(f, "%d\n", permille);
+    return fclose(f);
+}
+
+// Bulk data through QEMU's echo service (10.0.2.100:7) with segments lost both ways: the
+// stack must retransmit, reassemble, and close cleanly. Then a refused connection.
+static int t_tcpnet(void)
+{
+    static const struct { int loss, bytes; } runs[] = {{0, 2 << 20}, {20, 128 << 10}, {50, 64 << 10}};
+    double t0 = now();
+    uint16_t last_port = 0;
+    for (int k = 0; k < 3; k++) {
+        CHECK(set_loss(runs[k].loss) == 0);
+        int total = runs[k].bytes;
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(7)};
+        a.sin_addr.s_addr = htonl(0x0a000264);
+        CHECK(connect(fd, (struct sockaddr *)&a, sizeof(a)) == 0);
+        pid_t pid = fork();
+        if (pid == 0) {
+            unsigned char chunk[8192];
+            for (int off = 0; off < total;) {
+                int n = total - off < (int)sizeof(chunk) ? total - off : (int)sizeof(chunk);
+                for (int i = 0; i < n; i++) chunk[i] = (unsigned char)((off + i) * 13 + k + ((off + i) >> 9));
+                if (write(fd, chunk, (size_t)n) != n) _exit(2);
+                off += n;
+            }
+            _exit(shutdown(fd, SHUT_WR) == 0 ? 0 : 3);
+        }
+        int got = 0, bad = 0;
+        unsigned char buf[4096];
+        ssize_t n;
+        while ((n = read(fd, buf, sizeof(buf))) > 0) {
+            for (ssize_t i = 0; i < n; i++, got++) bad += buf[i] != (unsigned char)(got * 13 + k + (got >> 9));
+        }
+        if (got != total || bad) printf("    loss=%d got=%d of %d bad=%d n=%zd errno=%d\n", runs[k].loss, got, total, bad, n, errno);
+        CHECK(got == total && bad == 0);
+        CHECK(wait_status(pid) == 0);
+        struct sockaddr_in me;
+        socklen_t me_len = sizeof(me);
+        CHECK(getsockname(fd, (struct sockaddr *)&me, &me_len) == 0);
+        last_port = me.sin_port;
+        close(fd);
+        if (getenv("TCPNET_VERBOSE")) printf("    loss=%d bytes=%d %.2fs\n", runs[k].loss, total, now() - t0);
+        t0 = now();
+    }
+    CHECK(set_loss(0) == 0);
+    // Our side closed first, so the connections linger in TIME_WAIT (state 06).
+    FILE *f = fopen("/proc/net/tcp", "r");
+    CHECK(f != NULL);
+    char line[256];
+    int time_wait = 0;
+    while (fgets(line, sizeof(line), f)) time_wait += strstr(line, ":0007 06 ") != NULL;
+    fclose(f);
+    CHECK(time_wait == 3);
+    // A port held by a connection in TIME_WAIT is free only with SO_REUSEADDR.
+    struct sockaddr_in any = {.sin_family = AF_INET, .sin_port = last_port};
+    int b1 = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+    CHECK(bind(b1, (struct sockaddr *)&any, sizeof(any)) == -1 && errno == EADDRINUSE);
+    CHECK(setsockopt(b1, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) == 0);
+    CHECK(bind(b1, (struct sockaddr *)&any, sizeof(any)) == 0);
+    close(b1);
+    // SO_LINGER with no time resets the connection instead of entering TIME_WAIT.
+    int lf = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in echo = {.sin_family = AF_INET, .sin_port = htons(7)};
+    echo.sin_addr.s_addr = htonl(0x0a000264);
+    struct linger lg = {1, 0};
+    CHECK(connect(lf, (struct sockaddr *)&echo, sizeof(echo)) == 0 && write(lf, "x", 1) == 1);
+    CHECK(setsockopt(lf, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg)) == 0);
+    close(lf);
+    f = fopen("/proc/net/tcp", "r");
+    int conns = 0;
+    while (fgets(line, sizeof(line), f)) conns += strstr(line, ":0007 ") != NULL;
+    fclose(f);
+    CHECK(conns == 3);
+    // The host refuses port 1, and SLIRP passes that on as a reset.
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in r = {.sin_family = AF_INET, .sin_port = htons(1)};
+    r.sin_addr.s_addr = htonl(0x0a000202);
+    CHECK(connect(fd, (struct sockaddr *)&r, sizeof(r)) == -1 && errno == ECONNREFUSED);
+    close(fd);
+    return 0;
+}
+
 // Sleeping must not consume CPU, and the wall clock must be plausible.
 static int t_time(void)
 {
@@ -719,7 +807,7 @@ static const struct { const char *name; int (*fn)(void); } tests[] = {
     {"mask", t_mask}, {"fpu", t_fpu}, {"fault", t_fault}, {"status", t_status},
     {"interrupt", t_interrupt}, {"pipe", t_pipe}, {"jobs", t_jobs}, {"threads", t_threads},
     {"spawn", t_spawn}, {"tcp", t_tcp}, {"time", t_time}, {"protect", t_protect},
-    {"membarrier", t_membarrier}, {"capacity", t_capacity}, {"epoll", t_epoll},
+    {"membarrier", t_membarrier}, {"capacity", t_capacity}, {"epoll", t_epoll}, {"tcpnet", t_tcpnet},
 };
 
 int main(int argc, char **argv)
