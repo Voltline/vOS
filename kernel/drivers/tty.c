@@ -1,21 +1,11 @@
 // FILE: kernel/drivers/tty.c
-// Terminals: line discipline, job control, and the console on the NS16550A UART
+// Terminals: line discipline, job control, and the console on the platform UART
 
 #include "tty.h"
 #include "kernel.h"
 #include "mm.h"
-#include "plic.h"
 #include "proc.h"
 #include "syscall.h"
-
-#define UART_REG(n)   (*(volatile uint8_t *)(MMIO_VA(0x10000000UL) + (n)))
-#define UART_RBR      UART_REG(0)
-#define UART_THR      UART_REG(0)
-#define UART_IER      UART_REG(1)
-#define UART_LSR      UART_REG(5)
-#define UART_IER_RX   0x01U
-#define UART_LSR_DR   0x01U
-#define UART_LSR_THRE 0x20U
 
 enum {
     VINTR = 0, VQUIT, VERASE, VKILL, VEOF, VTIME, VMIN, VSTART = 8, VSTOP, VSUSP, VEOL,
@@ -68,13 +58,6 @@ struct vnode *tty_console_node(void)
 }
 
 // ===== Output =====
-
-static void uart_putc(char ch)
-{
-    while (!(UART_LSR & UART_LSR_THRE)) {
-    }
-    UART_THR = (uint8_t)ch;
-}
 
 static void put_raw(struct tty *t, char ch)
 {
@@ -295,11 +278,11 @@ bool tty_has_room(const struct tty *t)
 static void drain_uart(void)
 {
     bool any = false;
-    while (tty_has_room(&console) && (UART_LSR & UART_LSR_DR)) {
-        tty_input(&console, UART_RBR);
+    while (tty_has_room(&console) && uart_rx_ready()) {
+        tty_input(&console, uart_getc());
         any = true;
     }
-    UART_IER = tty_has_room(&console) ? UART_IER_RX : 0;
+    uart_rx_irq(tty_has_room(&console));
     if (any) {
         proc_wakeup_io(&console.in_queue);
     }
@@ -324,8 +307,8 @@ void tty_handle_irq(void)
 
 void tty_init(void)
 {
-    plic_enable_irq(PLIC_IRQ_UART0);
-    UART_IER = UART_IER_RX;
+    arch_irq_enable_line(IRQ_UART0);
+    uart_rx_irq(true);
 }
 
 // ===== Sessions and job control =====

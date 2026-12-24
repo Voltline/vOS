@@ -1,9 +1,9 @@
 // FILE: kernel/include/smp.h
-// Symmetric Multiprocessing (SMP) per-CPU state, spinlocks, and OpenSBI HSM
+// Symmetric Multiprocessing (SMP) per-CPU state and spinlocks
 
 #pragma once
 
-#include "common.h"
+#include "arch.h"
 
 #define SMP_MAX_HARTS 8
 
@@ -24,7 +24,7 @@ struct cpu {
     uint64_t timer_at;  // When the timer is programmed to interrupt
     bool in_irq; // Handling a device interrupt; must not sleep
     volatile bool online;
-    volatile bool idle_waiting; // Parked in wfi; needs an IPI to notice new work
+    volatile bool idle_waiting; // Parked waiting for an interrupt; needs an IPI to notice new work
     volatile uint64_t barrier_seen; // Last memory barrier request this hart has carried out
 };
 
@@ -37,8 +37,7 @@ struct spinlock {
 
 static inline uint64_t smp_hartid(void)
 {
-    uint64_t id;
-    __asm__ __volatile__("mv %0, tp" : "=r"(id));
+    uint64_t id = arch_cpu_id();
     return id < SMP_MAX_HARTS ? id : 0;
 }
 
@@ -53,7 +52,7 @@ void smp_idle(void);
 void smp_kick_others(void);
 void smp_tlb_shootdown(void);
 void smp_sync_instructions(void); // After writing code that any hart may execute
-// Make every other hart execute a full memory fence and fence.i, and wait until all have.
+// Make every other hart execute a full memory fence and instruction sync, and wait until all have.
 void smp_barrier_all(void);
 void smp_barrier_ack(void); // From the software interrupt handler
 

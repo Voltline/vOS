@@ -1,34 +1,12 @@
 // FILE: kernel/mm.h
-// Physical Memory Manager (PMM) and Sv39 Virtual Memory Manager (VMM)
+// Physical Memory Manager (PMM) and Virtual Memory Manager (VMM)
 
 #pragma once
 
-#include "common.h"
+#include "arch.h"
 
 #define PAGE_SIZE  4096UL
 #define PAGE_SHIFT 12
-
-// Sv39 Page Table Entry (PTE) flags
-#define PTE_V (1UL << 0) // Valid
-#define PTE_R (1UL << 1) // Readable
-#define PTE_W (1UL << 2) // Writable
-#define PTE_X (1UL << 3) // Executable
-#define PTE_U (1UL << 4) // User-mode accessible
-#define PTE_G (1UL << 5) // Global mapping
-#define PTE_A (1UL << 6) // Accessed
-#define PTE_D (1UL << 7) // Dirty
-
-#define PTE_TO_PA(e)   ((((e) >> 10) & 0xfffffffffffUL) << PAGE_SHIFT)
-#define PTE_FROM_PA(pa) (((pa) >> PAGE_SHIFT) << 10)
-
-#define SATP_MODE_SV39 (8UL << 60)
-
-// The kernel owns 0x80000000..0x200000000 in every address space (see proc.h): RAM is
-// identity-mapped from 0x80000000 up to RAM_MAX_END, and device registers sit in a 1 GiB window
-// after it.
-#define RAM_MAX_END     0x180000000UL // 4 GiB of RAM
-#define MMIO_WINDOW     0x180000000UL
-#define MMIO_VA(pa)     (MMIO_WINDOW + (pa))
 
 // Physical Memory Manager (4 KiB page frames)
 // Takes RAM from the device tree; the bitmap and reference counts go at its start.
@@ -46,7 +24,7 @@ uint32_t page_refs(paddr_t paddr);
 size_t pmm_total_pages(void);
 size_t pmm_free_pages(void);
 
-// Virtual Memory Manager (RISC-V Sv39)
+// Virtual Memory Manager (three-level page tables, 39-bit addresses)
 void vmm_init(void);
 paddr_t vmm_kernel_root(void);
 paddr_t vmm_create_table(void);

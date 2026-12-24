@@ -1,43 +1,14 @@
 // FILE: kernel/syscall.h
-// OpenSBI firmware calls and Linux-aligned RISC-V user syscall definitions
+// Linux generic (asm-generic/unistd.h) system call numbers and errno values
 
 #pragma once
 
-#include "common.h"
+#include "arch.h"
 
 struct trap_frame;
 
-// OpenSBI extension IDs
-#define SBI_EID_LEGACY_PUTCHAR 0x01L
-#define SBI_EID_TIME           0x54494D45L // "TIME"
-#define SBI_EID_HSM            0x48534DL   // "HSM"
-#define SBI_FID_HSM_HART_START 0L
-#define SBI_EID_IPI            0x735049L   // "sPI"
-#define SBI_EID_RFENCE         0x52464E43L // "RFNC"
-#define SBI_FID_REMOTE_FENCE_I    0L
-#define SBI_FID_REMOTE_SFENCE_VMA 1L
-
-struct sbiret {
-    long error;
-    long value;
-};
-
-struct sbiret sbi_call(
-    long arg0, long arg1, long arg2, long arg3,
-    long arg4, long arg5, long fid, long eid);
-
-void sbi_set_timer(uint64_t stime_value);
-struct sbiret sbi_hart_start(uint64_t hartid, paddr_t start_addr, uint64_t opaque);
-uint64_t read_time(void);
-
-#define SBI_EID_SRST           0x53525354L // "SRST"
-#define SBI_SRST_SHUTDOWN      0L
-#define SBI_SRST_COLD_REBOOT   1L
-
-void system_reset(long type) __attribute__((noreturn));
-
 #define VOS_RELEASE "0.4.0"
-#define VOS_VERSION "vOS RV64 Sv39"
+#define VOS_VERSION "vOS " ARCH_VERSION
 
 // Linux RISC-V (asm-generic/unistd.h) syscall numbers (ADR-03)
 #define SYS_getcwd          17

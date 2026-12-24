@@ -7,7 +7,7 @@
 #include "smp.h"
 
 // QEMU virt VirtIO MMIO bus slots: 8 slots of 4 KiB starting at 0x10001000.
-#define VIRTIO_MMIO_SLOT_BASE  MMIO_VA(0x10001000UL)
+#define VIRTIO_MMIO_SLOT_BASE  MMIO_VA(PLAT_VIRTIO_BASE)
 #define VIRTIO_MMIO_SLOT_STRIDE 0x1000UL
 #define VIRTIO_MMIO_SLOT_COUNT 8
 
@@ -114,7 +114,7 @@ static inline void mmio_write32(uintptr_t base, uint32_t off, uint32_t val)
 
 static inline void mb(void)
 {
-    __asm__ __volatile__("fence iorw, iorw" ::: "memory");
+    arch_io_mb();
 }
 
 bool virtio_blk_init(void)

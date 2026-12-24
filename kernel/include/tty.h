@@ -43,6 +43,12 @@ extern const struct vnode_ops tty_ops;  // The console and slaves
 extern const struct vnode_ops ctty_ops; // /dev/tty
 
 void tty_init(void);
+// The console UART (kernel/drivers/uart_*.c)
+void uart_putc(char ch);
+bool uart_rx_ready(void);
+uint8_t uart_getc(void);
+void uart_rx_irq(bool on);
+
 void tty_handle_irq(void);
 struct vnode *tty_console_node(void);
 void tty_setup(struct tty *t, const struct vnode_ops *ops, uint32_t mode, uint64_t rdev);

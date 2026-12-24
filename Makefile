@@ -1,4 +1,7 @@
-# vOS RV64 Kernel, Userland, and vFS Disk Image Makefile
+# vOS Kernel, Userland, and vFS Disk Image Makefile
+
+# Target architecture: the kernel's kernel/arch/$(ARCH)/ and the userland triple
+ARCH ?= riscv64
 
 BUILD_DIR  := build
 SYSROOT    := sysroot
@@ -8,7 +11,8 @@ USER_DIR   := user
 KERNEL_ELF := $(BUILD_DIR)/kernel.elf
 KERNEL_MAP := $(BUILD_DIR)/kernel.map
 DISK_IMG   := $(BUILD_DIR)/disk.img
-LINKER_LD  := $(KERNEL_DIR)/arch/riscv/kernel.ld
+ARCH_DIR   := $(KERNEL_DIR)/arch/$(ARCH)
+LINKER_LD  := $(ARCH_DIR)/kernel.ld
 
 USER_LD            := $(USER_DIR)/linker/user.ld
 USER_INIT_ELF      := $(BUILD_DIR)/user_init.elf
@@ -83,13 +87,23 @@ COMMON_FLAGS := -std=c11 -O2 -g3 -Wall -Wextra -Werror \
                 --target=riscv64 -march=rv64imac -mabi=lp64 -mcmodel=medany \
                 -ffreestanding -nostdlib
 
-KERNEL_CFLAGS := $(COMMON_FLAGS) -MMD -MP -I$(KERNEL_DIR)/include
+KERNEL_CFLAGS := $(COMMON_FLAGS) -MMD -MP -I$(KERNEL_DIR)/include -I$(ARCH_DIR)
 USER_CFLAGS   := $(COMMON_FLAGS) -I$(USER_DIR)/include
 LDFLAGS       := -T $(LINKER_LD) -Map=$(KERNEL_MAP)
 
+ARCH_C_SRCS_riscv64 := \
+	$(ARCH_DIR)/entry.c \
+	$(ARCH_DIR)/cpu.c \
+	$(ARCH_DIR)/sbi.c \
+	$(ARCH_DIR)/plic.c \
+	$(ARCH_DIR)/signal.c \
+	$(ARCH_DIR)/ptrace.c \
+	$(KERNEL_DIR)/drivers/uart_ns16550.c
+
 KERNEL_C_SRCS := \
-	$(KERNEL_DIR)/arch/riscv/trap.c \
+	$(ARCH_C_SRCS_$(ARCH)) \
 	$(KERNEL_DIR)/core/kernel.c \
+	$(KERNEL_DIR)/core/trap.c \
 	$(KERNEL_DIR)/core/common.c \
 	$(KERNEL_DIR)/core/fdt.c \
 	$(KERNEL_DIR)/core/smp.c \
@@ -117,7 +131,6 @@ KERNEL_C_SRCS := \
 	$(KERNEL_DIR)/fs/lock.c \
 	$(KERNEL_DIR)/fs/inotify.c \
 	$(KERNEL_DIR)/fs/mqueue.c \
-	$(KERNEL_DIR)/drivers/plic.c \
 	$(KERNEL_DIR)/drivers/tty.c \
 	$(KERNEL_DIR)/drivers/pty.c \
 	$(KERNEL_DIR)/drivers/virtio_blk.c \

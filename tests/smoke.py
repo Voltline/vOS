@@ -22,11 +22,13 @@ from concurrent.futures import ThreadPoolExecutor
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "toolchain"))
 import fsckvfs  # noqa: E402
 
+ARCH = os.environ.get("VOS_ARCH", "riscv64")
+
 # Markers every boot must print.
 BOOT_REQUIRED = [
-    "Welcome to vOS (RV64)!",
+    f"Welcome to vOS ({ARCH})!",
     "[INIT] PMM ready:",
-    "[INIT] Sv39 VMM enabled:",
+    "[INIT] VMM enabled:",
     "[TEST] mm: PASS",
     "[INIT] VirtIO-blk ready:",
     "[INIT] VFS ready (vFS v3 root, tmpfs on /tmp, devfs on /dev, procfs on /proc)",

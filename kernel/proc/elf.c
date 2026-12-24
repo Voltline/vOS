@@ -15,7 +15,7 @@ int elf64_inspect(struct vnode *vn, const uint8_t *header, size_t header_len, st
     if (header_len < sizeof(*eh) || eh->e_ident[0] != ELF_MAGIC0 || eh->e_ident[1] != ELF_MAGIC1 ||
         eh->e_ident[2] != ELF_MAGIC2 || eh->e_ident[3] != ELF_MAGIC3 ||
         eh->e_ident[4] != ELFCLASS64 || eh->e_ident[5] != ELFDATA2LSB ||
-        eh->e_machine != EM_RISCV || (eh->e_type != ET_EXEC && eh->e_type != ET_DYN) ||
+        eh->e_machine != ARCH_ELF_MACHINE || (eh->e_type != ET_EXEC && eh->e_type != ET_DYN) ||
         eh->e_phentsize != sizeof(struct elf64_phdr) || eh->e_phoff % 8 != 0 ||
         eh->e_phoff > header_len || (header_len - eh->e_phoff) / sizeof(struct elf64_phdr) < eh->e_phnum) {
         return -ENOEXEC;

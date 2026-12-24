@@ -25,7 +25,7 @@ static inline uint32_t rotl(uint32_t x, int n)
 
 static void chacha_block(uint32_t out[16])
 {
-    uint64_t t = read_time();
+    uint64_t t = arch_time();
     uint32_t in[16] = {
         0x61707865, 0x3320646e, 0x79622d32, 0x6b206574,
         key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7],

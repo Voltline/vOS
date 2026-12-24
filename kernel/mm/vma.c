@@ -101,9 +101,9 @@ static uint64_t *pte_walk(paddr_t root, vaddr_t va, bool create)
             if (table == 0) {
                 return NULL;
             }
-            *e = PTE_FROM_PA(table) | PTE_V;
+            *e = pte_table(table);
         }
-        pt = (uint64_t *)(uintptr_t)PTE_TO_PA(*e);
+        pt = (uint64_t *)(uintptr_t)pte_pa(*e);
     }
     return &pt[vpn(va, 0)];
 }
@@ -118,7 +118,7 @@ static vaddr_t skip_unpopulated(paddr_t root, vaddr_t va, vaddr_t end)
             va = (va | ((1UL << 30) - 1)) + 1;
             continue;
         }
-        uint64_t *l1 = (uint64_t *)(uintptr_t)PTE_TO_PA(e);
+        uint64_t *l1 = (uint64_t *)(uintptr_t)pte_pa(e);
         if (l1[vpn(va, 1)] == 0) {
             va = (va | ((1UL << 21) - 1)) + 1;
             continue;
@@ -137,18 +137,17 @@ static vaddr_t skip_unpopulated(paddr_t root, vaddr_t va, vaddr_t end)
 
 static uint64_t make_pte(paddr_t pa, int prot, bool writable)
 {
-    uint64_t e = PTE_FROM_PA(pa) | PTE_U | PTE_A;
-    if (prot == PROT_NONE) {
-        return e;
+    uint64_t flags = PTE_U | PTE_A;
+    if (prot != PROT_NONE) {
+        flags |= PTE_V | PTE_R; // Neither write-only nor execute-only pages are supported
+        if (prot & PROT_EXEC) {
+            flags |= PTE_X;
+        }
+        if ((prot & PROT_WRITE) && writable) {
+            flags |= PTE_W | PTE_D;
+        }
     }
-    e |= PTE_V | PTE_R; // Neither write-only nor execute-only pages are supported
-    if (prot & PROT_EXEC) {
-        e |= PTE_X;
-    }
-    if ((prot & PROT_WRITE) && writable) {
-        e |= PTE_W | PTE_D;
-    }
-    return e;
+    return pte_make(pa, flags);
 }
 
 static bool is_current(const struct mm *mm)
@@ -161,7 +160,7 @@ static bool is_current(const struct mm *mm)
 static void flush_tlb(const struct mm *mm)
 {
     if (is_current(mm)) {
-        __asm__ __volatile__("sfence.vma" ::: "memory");
+        arch_tlb_flush_all();
         if (proc_current()->group->live > 1) {
             smp_tlb_shootdown();
         }
@@ -174,7 +173,7 @@ static void zap_range(struct mm *mm, vaddr_t from, vaddr_t to)
     paddr_t batch[64];
     size_t n = 0;
     FOR_EACH_PTE(mm, va, pte, from, to) {
-        batch[n++] = PTE_TO_PA(*pte);
+        batch[n++] = pte_pa(*pte);
         *pte = 0;
         mm->resident_pages--;
         if (n == 64) {
@@ -329,7 +328,7 @@ static int fail(int *code, int sig, int why)
 // with anyone else.
 static int make_writable(struct mm *mm, struct vma *v, vaddr_t va, uint64_t *pte, int *code)
 {
-    paddr_t pa = PTE_TO_PA(*pte);
+    paddr_t pa = pte_pa(*pte);
     if (v->shared) {
         if (v->vn) {
             vfs_mark_page_dirty(v->vn, (v->offset + (va - v->start)) / PAGE_SIZE);
@@ -357,8 +356,8 @@ static void set_pte(struct mm *mm, uint64_t *pte, uint64_t value)
     mm->minflt++;
     mm->peak_resident = mm->resident_pages > mm->peak_resident ? mm->resident_pages : mm->peak_resident;
     if (is_current(mm)) {
-        __asm__ __volatile__("sfence.vma" ::: "memory");
-        if (value & PTE_X) {
+        arch_tlb_flush_all();
+        if (pte_flags(value) & PTE_X) {
             smp_sync_instructions();
         }
     }
@@ -451,11 +450,11 @@ static int fault_locked(struct mm *mm, vaddr_t va, int access, int *code)
             set_pte(mm, pte, make_pte(pa, v->prot, true));
         }
     }
-    if (write && !(*pte & PTE_W)) {
+    if (write && !(pte_flags(*pte) & PTE_W)) {
         return make_writable(mm, v, va, pte, code);
     }
     if (is_current(mm)) {
-        __asm__ __volatile__("sfence.vma" ::: "memory"); // Another thread may have resolved it
+        arch_tlb_flush_all(); // Another thread may have resolved it
     }
     return 0;
 }
@@ -479,7 +478,7 @@ bool mm_write(struct mm *mm, vaddr_t va, const void *buf, size_t len)
         if (ok) {
             size_t off = va % PAGE_SIZE;
             size_t n = PAGE_SIZE - off < len ? PAGE_SIZE - off : len;
-            paddr_t pa = PTE_TO_PA(*pte_walk(mm->root_pt, va, false));
+            paddr_t pa = pte_pa(*pte_walk(mm->root_pt, va, false));
             memcpy((uint8_t *)(uintptr_t)pa + off, src, n);
             va += n;
             src += n;
@@ -509,7 +508,7 @@ long mm_access(struct mm *mm, vaddr_t va, void *buf, size_t len, bool write)
             break;
         }
         uint64_t *pte = pte_walk(mm->root_pt, va & ~(PAGE_SIZE - 1), false);
-        paddr_t pa = PTE_TO_PA(*pte);
+        paddr_t pa = pte_pa(*pte);
         if (force && page_refs(pa) > 1) {
             paddr_t copy = alloc_user_page();
             if (copy == 0) {
@@ -617,7 +616,7 @@ bool mm_futex_key(struct mm *mm, vaddr_t va, uint64_t *key)
     bool ok = (va & 3) == 0 && fault_locked(mm, va, PROT_READ, &code) == 0;
     if (ok) {
         const struct vma *v = find_vma(mm, va);
-        *key = v->shared ? PTE_TO_PA(*pte_walk(mm->root_pt, va, false)) | va % PAGE_SIZE
+        *key = v->shared ? pte_pa(*pte_walk(mm->root_pt, va, false)) | va % PAGE_SIZE
                          : 1UL << 63 | (uint64_t)(mm->id & 0x1ffffffU) << 38 | va;
     }
     mutex_unlock(&mm->lock);
@@ -630,9 +629,7 @@ struct mm *mm_create(void)
 {
     if (sigtramp_page == 0) {
         sigtramp_page = alloc_page();
-        uint32_t *code = (uint32_t *)(uintptr_t)sigtramp_page;
-        code[0] = 0x08b00893U; // li a7, SYS_rt_sigreturn
-        code[1] = 0x00000073U; // ecall
+        arch_sigtramp_code((void *)(uintptr_t)sigtramp_page);
     }
     paddr_t root = vmm_create_user_table();
     if (root == 0) {
@@ -668,9 +665,9 @@ static void free_tables(paddr_t table, int level)
             continue;
         }
         if (level > 0) {
-            free_tables(PTE_TO_PA(pt[i]), level - 1);
+            free_tables(pte_pa(pt[i]), level - 1);
         } else {
-            free_page(PTE_TO_PA(pt[i]));
+            free_page(pte_pa(pt[i]));
         }
     }
     free_page(table);
@@ -690,7 +687,7 @@ void mm_destroy(struct mm *mm)
     uint64_t *l2 = (uint64_t *)(uintptr_t)mm->root_pt;
     for (size_t i = 0; i < 512; i++) {
         if (l2[i] != 0 && !vmm_is_kernel_slot(i)) {
-            free_tables(PTE_TO_PA(l2[i]), 1);
+            free_tables(pte_pa(l2[i]), 1);
         }
     }
     free_page(mm->root_pt);
@@ -732,9 +729,9 @@ struct mm *mm_fork(struct mm *parent)
                 break;
             }
             if (!v->shared) {
-                *pte &= ~(PTE_W | PTE_D);
+                *pte = pte_make(pte_pa(*pte), pte_flags(*pte) & ~(PTE_W | PTE_D));
             }
-            page_get(PTE_TO_PA(*pte));
+            page_get(pte_pa(*pte));
             *to = *pte;
             child->resident_pages++;
         }
@@ -947,10 +944,10 @@ long mm_mprotect(struct mm *mm, vaddr_t addr, size_t len, int prot)
         }
         v->prot = prot;
         FOR_EACH_PTE(mm, va, pte, v->start, v->end) {
-            paddr_t pa = PTE_TO_PA(*pte);
+            paddr_t pa = pte_pa(*pte);
             // Keep write access only where no copy or dirty marking is needed; other pages
             // regain it through a fault.
-            bool writable = v->shared ? (*pte & PTE_W) != 0 : page_refs(pa) == 1;
+            bool writable = v->shared ? (pte_flags(*pte) & PTE_W) != 0 : page_refs(pa) == 1;
             *pte = make_pte(pa, prot, writable);
         }
     }

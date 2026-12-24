@@ -27,13 +27,12 @@
 #define WCONTINUED 8
 #define WNOWAIT    0x01000000
 
-// User virtual address layout (Sv39 low canonical half):
-//   0x00_00010000 ..               program, followed by the brk heap
-//   0x00_80000000 .. 0x02_00000000 kernel (RAM and device registers), not accessible
+// User virtual address layout (the low 256 GiB of a 39-bit address space):
+//   0x00_00010000 ..               program, followed by the brk heap (below USER_BRK_LIMIT)
+//   RAM_BASE      .. 0x02_00000000 kernel (RAM and device registers, platform.h), not accessible
 //   0x02_00000000 ..               mmap region
 //   0x3f_ff7fe000 .. 0x3f_ffffe000 stack (populated on demand)
 //   0x3f_ffffe000                  signal return trampoline
-#define USER_BRK_LIMIT    0x80000000UL
 #define USER_MMAP_BASE    0x200000000UL
 #define USER_STACK_TOP    0x3fffffe000UL
 #define USER_STACK_SIZE   (8UL * 1024 * 1024)
@@ -141,22 +140,6 @@ enum proc_state {
     PROC_ZOMBIE_THREAD,
 };
 
-struct cpu_context {
-    uint64_t ra;
-    uint64_t sp;
-    uint64_t s0;
-    uint64_t s1;
-    uint64_t s2;
-    uint64_t s3;
-    uint64_t s4;
-    uint64_t s5;
-    uint64_t s6;
-    uint64_t s7;
-    uint64_t s8;
-    uint64_t s9;
-    uint64_t s10;
-    uint64_t s11;
-};
 
 struct proc_sigaction {
     vaddr_t handler;
@@ -302,7 +285,7 @@ struct process {
     uint64_t syscall_a0;
     uint64_t restart_deadline;
 
-    uint64_t fp[33] __attribute__((aligned(16))); // f0..f31, fcsr
+    uint64_t fp[ARCH_FP_WORDS] __attribute__((aligned(16))); // Saved user FP registers
     // ptrace (protected by proc_lock)
     int tracer;              // Process ID of the tracer, 0 if not traced
     uint32_t ptrace_opts;    // PTRACE_O_*

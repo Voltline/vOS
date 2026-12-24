@@ -1,5 +1,5 @@
-// FILE: kernel/vmm.c
-// RISC-V Sv39 three-level virtual memory management
+// FILE: kernel/mm/vmm.c
+// Kernel page tables: three levels of 512 entries, 39-bit addresses, identity-mapped RAM
 
 #include "kernel.h"
 #include "mm.h"
@@ -10,43 +10,11 @@ extern char __text_start[], __text_end[];
 extern char __rodata_start[], __rodata_end[];
 extern char __data_start[], __data_end[];
 
-// QEMU virt MMIO: goldfish RTC, PLIC (through the S-mode contexts of 4 harts), and (UART0 at 0x10000000, VirtIO0..7 at 0x10001000..0x10008000)
-#define VIRT_MMIO_BASE  0x10000000UL
-#define VIRT_MMIO_PAGES 9UL
-#define VIRT_RTC_BASE   0x00101000UL
-#define VIRT_PLIC_BASE  0x0c000000UL
-#define VIRT_PLIC_SIZE  0x00210000UL
-
 static paddr_t kernel_root_pt = 0;
-
-static inline uint64_t pte_make(paddr_t pa, uint64_t flags)
-{
-    return ((pa >> PAGE_SHIFT) << 10) | flags;
-}
-
-static inline paddr_t pte_to_pa(uint64_t pte)
-{
-    return ((pte >> 10) & 0x00000fffffffffffUL) << PAGE_SHIFT;
-}
-
-static inline bool pte_is_leaf(uint64_t pte)
-{
-    return (pte & (PTE_R | PTE_W | PTE_X)) != 0;
-}
 
 static inline size_t va_vpn(vaddr_t va, int level)
 {
     return (size_t)((va >> (PAGE_SHIFT + level * 9)) & 0x1ffUL);
-}
-
-static inline void sfence_vma(void)
-{
-    __asm__ __volatile__("sfence.vma" ::: "memory");
-}
-
-static inline void sfence_vma_page(vaddr_t va)
-{
-    __asm__ __volatile__("sfence.vma %0, zero" ::"r"(va) : "memory");
 }
 
 paddr_t vmm_create_table(void)
@@ -56,8 +24,8 @@ paddr_t vmm_create_table(void)
 
 bool vmm_is_kernel_slot(size_t index)
 {
-    // 1 GiB slots of RAM from 0x80000000, and the MMIO window.
-    return (index >= 2 && index < RAM_MAX_END >> 30) || index == MMIO_WINDOW >> 30;
+    // 1 GiB slots of RAM from RAM_BASE, and the MMIO window.
+    return (index >= RAM_BASE >> 30 && index < RAM_MAX_END >> 30) || index == MMIO_WINDOW >> 30;
 }
 
 // Create a root page table for a user address space. The kernel stays mapped, inaccessible to
@@ -90,16 +58,16 @@ void vmm_map_page(paddr_t root_pt, vaddr_t va, paddr_t pa, uint64_t flags)
     for (int level = 2; level > 0; level--) {
         size_t idx = va_vpn(va, level);
         uint64_t entry = pt[idx];
-        if ((entry & PTE_V) == 0) {
+        if (!pte_valid(entry)) {
             paddr_t next_pt = alloc_page();
-            pt[idx] = pte_make(next_pt, PTE_V);
+            pt[idx] = pte_table(next_pt);
             pt = (uint64_t *)(uintptr_t)next_pt;
         } else {
             if (pte_is_leaf(entry)) {
                 PANIC("vmm_map_page: encountered superpage leaf at level %d for va=%lx",
                       level, va);
             }
-            pt = (uint64_t *)(uintptr_t)pte_to_pa(entry);
+            pt = (uint64_t *)(uintptr_t)pte_pa(entry);
         }
     }
 
@@ -107,7 +75,7 @@ void vmm_map_page(paddr_t root_pt, vaddr_t va, paddr_t pa, uint64_t flags)
     // Set Accessed (and Dirty for writable pages) proactively for portability.
     uint64_t leaf_flags = flags | PTE_V | PTE_A | ((flags & PTE_W) ? PTE_D : 0);
     pt[idx0] = pte_make(pa, leaf_flags);
-    sfence_vma_page(va);
+    arch_tlb_flush_page(va);
 }
 
 void vmm_map_range(paddr_t root_pt, vaddr_t va, paddr_t pa, size_t size, uint64_t flags)
@@ -130,15 +98,15 @@ void vmm_unmap_page(paddr_t root_pt, vaddr_t va)
     for (int level = 2; level > 0; level--) {
         size_t idx = va_vpn(va, level);
         uint64_t entry = pt[idx];
-        if ((entry & PTE_V) == 0 || pte_is_leaf(entry)) {
+        if (!pte_valid(entry) || pte_is_leaf(entry)) {
             return;
         }
-        pt = (uint64_t *)(uintptr_t)pte_to_pa(entry);
+        pt = (uint64_t *)(uintptr_t)pte_pa(entry);
     }
 
     size_t idx0 = va_vpn(va, 0);
     pt[idx0] = 0;
-    sfence_vma_page(va);
+    arch_tlb_flush_page(va);
 }
 
 bool vmm_translate(paddr_t root_pt, vaddr_t va, paddr_t *out_pa, uint64_t *out_flags)
@@ -147,21 +115,21 @@ bool vmm_translate(paddr_t root_pt, vaddr_t va, paddr_t *out_pa, uint64_t *out_f
     for (int level = 2; level >= 0; level--) {
         size_t idx = va_vpn(va, level);
         uint64_t entry = pt[idx];
-        if ((entry & PTE_V) == 0) {
+        if (!pte_valid(entry)) {
             return false;
         }
         if (pte_is_leaf(entry)) {
-            paddr_t base_pa = pte_to_pa(entry);
+            paddr_t base_pa = pte_pa(entry);
             uint64_t page_mask = (1UL << (PAGE_SHIFT + level * 9)) - 1;
             if (out_pa) {
                 *out_pa = (base_pa & ~page_mask) | (va & page_mask);
             }
             if (out_flags) {
-                *out_flags = entry & 0xffUL;
+                *out_flags = pte_flags(entry) & 0xffUL;
             }
             return true;
         }
-        pt = (uint64_t *)(uintptr_t)pte_to_pa(entry);
+        pt = (uint64_t *)(uintptr_t)pte_pa(entry);
     }
     return false;
 }
@@ -171,9 +139,7 @@ void vmm_switch(paddr_t root_pt)
     if (!is_aligned(root_pt, PAGE_SIZE)) {
         PANIC("vmm_switch: unaligned root page table %lx", root_pt);
     }
-    sfence_vma();
-    WRITE_CSR(satp, SATP_MODE_SV39 | (root_pt >> PAGE_SHIFT));
-    sfence_vma();
+    arch_mmu_switch(root_pt);
 }
 
 paddr_t vmm_kernel_root(void)
@@ -271,12 +237,11 @@ void vmm_init(void)
     vmm_map_range(kernel_root_pt, free_ram, free_ram,
                   (size_t)(free_ram_end - free_ram), PTE_R | PTE_W | PTE_G);
 
-    vmm_map_range(kernel_root_pt, MMIO_VA(VIRT_MMIO_BASE), VIRT_MMIO_BASE,
-                  VIRT_MMIO_PAGES * PAGE_SIZE, PTE_R | PTE_W | PTE_G);
-    vmm_map_range(kernel_root_pt, MMIO_VA(VIRT_RTC_BASE), VIRT_RTC_BASE,
-                  PAGE_SIZE, PTE_R | PTE_W | PTE_G);
-    vmm_map_range(kernel_root_pt, MMIO_VA(VIRT_PLIC_BASE), VIRT_PLIC_BASE,
-                  VIRT_PLIC_SIZE, PTE_R | PTE_W | PTE_G);
+    static const struct { paddr_t base; size_t size; } devices[] = {PLAT_MMIO_REGIONS};
+    for (size_t i = 0; i < sizeof(devices) / sizeof(devices[0]); i++) {
+        vmm_map_range(kernel_root_pt, MMIO_VA(devices[i].base), devices[i].base, devices[i].size,
+                      PTE_R | PTE_W | PTE_G | PTE_DEVICE);
+    }
 
     vmm_switch(kernel_root_pt);
 }

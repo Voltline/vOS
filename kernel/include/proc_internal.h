@@ -20,8 +20,8 @@ void sched_wakeup_io_locked(const void *chan);
 void sched_deadline_locked(uint64_t deadline); // Interrupt at `deadline` at the latest
 int sched_sleep_locked(uint64_t chan, uint64_t deadline, bool intr);
 
-void fp_save(uint64_t *fp);
-void fp_restore(const uint64_t *fp);
+void arch_fp_save(uint64_t *fp);
+void arch_fp_restore(const uint64_t *fp);
 
 bool signal_pending_locked(struct process *p);
 void signal_send_group_locked(struct proc_group *g, int sig, const struct ksiginfo *info);

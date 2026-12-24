@@ -1,14 +1,12 @@
-// FILE: kernel/trap.c
-// Supervisor-mode trap entry, U/S-mode stack swap, timer IRQ, and exception dispatch (RV64)
+// FILE: kernel/arch/riscv64/entry.c
+// Supervisor-mode trap entry and exit, the U/S-mode stack swap, and decoding of trap causes
 
 #include "trap.h"
-#include "net.h"
 #include "kernel.h"
-#include "mm.h"
 #include "plic.h"
-#include "proc.h"
 #include "smp.h"
-#include "syscall.h"
+
+void handle_trap(struct trap_frame *f);
 
 // sscratch protocol:
 //   - In U-mode: sscratch holds the current process's kernel stack top.
@@ -145,70 +143,40 @@ void trap_return(struct trap_frame *f)
     );
 }
 
-void trap_init(void)
+void arch_trap_init(void)
 {
     WRITE_CSR(sscratch, 0);
     WRITE_CSR(stvec, (uintptr_t)kernel_entry);
 }
 
-void timer_init(void)
+void arch_timer_init(void)
 {
-    struct cpu *c = smp_cpu();
-    c->next_tick = c->timer_at = read_time() + TIMER_INTERVAL;
-    sbi_set_timer(c->timer_at);
     WRITE_CSR(sie, READ_CSR(sie) | SIE_STIE);
     WRITE_CSR(sstatus, READ_CSR(sstatus) | SSTATUS_SIE);
 }
 
-uint64_t timer_ticks(void)
+static enum user_fault fault_kind(uint64_t scause)
 {
-    return read_time() / TIMER_INTERVAL;
-}
-
-// Resolve a page fault, or deliver a user-mode exception as a signal.
-static void handle_user_fault(struct trap_frame *f, uint64_t scause, uint64_t stval)
-{
-    int sig = SIGSEGV;
-    int code = SEGV_MAPERR;
     switch (scause) {
     case 0: // Misaligned fetch, load, store
     case 4:
     case 6:
-        sig = SIGBUS;
-        code = BUS_ADRALN;
-        break;
+        return FAULT_ALIGN;
     case 1: // Access faults: no such physical memory
     case 5:
     case 7:
-        sig = SIGBUS;
-        code = BUS_ADRERR;
-        break;
+        return FAULT_BUS;
     case 2:
-        sig = SIGILL;
-        code = ILL_ILLOPC;
-        break;
+        return FAULT_ILLEGAL;
     case 3:
-        if (ptrace_step_trap(f)) {
-            return;
-        }
-        sig = SIGTRAP;
-        code = TRAP_BRKPT;
-        break;
-    default: { // Page faults: 12 = fetch, 13 = load, 15 = store
-        int access = scause == 12 ? PROT_EXEC : scause == 15 ? PROT_WRITE : PROT_READ;
-        sig = mm_fault(proc_current()->group->mm, stval, access, &code);
-        if (sig == 0) {
-            return;
-        }
-        if (sig == SIGKILL) {
-            printf("[MM] out of memory: killed process %d (%s)\n", proc_current()->tgid,
-                   proc_current()->group->comm);
-            proc_exit_group(SIGKILL);
-        }
-        break;
+        return FAULT_BREAKPOINT;
+    case 12:
+        return FAULT_PAGE_EXEC;
+    case 15:
+        return FAULT_PAGE_WRITE;
+    default: // 13: load page fault
+        return FAULT_PAGE_READ;
     }
-    }
-    signal_force(sig, code, stval);
 }
 
 void handle_trap(struct trap_frame *f)
@@ -216,19 +184,12 @@ void handle_trap(struct trap_frame *f)
     uint64_t scause = READ_CSR(scause);
     uint64_t stval = READ_CSR(stval);
     bool from_user = (f->sstatus & SSTATUS_SPP) == 0;
-    if (from_user) {
-        proc_account(TIME_USER);
-        smp_cpu()->in_user = false;
-    }
+    trap_enter(f, from_user);
 
     if (scause & SCAUSE_INTERRUPT_BIT) {
         switch (scause & ~SCAUSE_INTERRUPT_BIT) {
         case SCAUSE_IRQ_S_TIMER:
-            proc_tick();
-            net_timer_tick();
-            if (from_user) {
-                proc_yield();
-            }
+            trap_timer(from_user);
             break;
         case SCAUSE_IRQ_S_SOFT:
             // Sent to make this hart re-check for runnable processes or pending signals, or to
@@ -246,23 +207,11 @@ void handle_trap(struct trap_frame *f)
         PANIC("kernel fault scause=%lx, stval=%lx, sepc=%lx, sstatus=%lx (hart=%lu)",
               scause, stval, f->sepc, f->sstatus, smp_hartid());
     } else if (scause == SCAUSE_EXC_ECALL_U) {
-        struct process *p = proc_current();
-        p->in_syscall = true;
-        p->syscall_a0 = f->a0;
         f->sepc += 4; // Advance past the 4-byte ecall instruction.
-        if (!p->tracer || ptrace_syscall_entry(f)) {
-            syscall_dispatch(f);
-        }
-        if (p->tracer) {
-            ptrace_syscall_exit(f);
-        }
+        trap_syscall(f);
     } else {
-        handle_user_fault(f, scause, stval);
+        trap_user_fault(f, fault_kind(scause), stval);
     }
 
-    if (from_user) {
-        signal_deliver(f);
-        proc_account(TIME_SYS);
-        smp_cpu()->in_user = true;
-    }
+    trap_exit(f, from_user);
 }

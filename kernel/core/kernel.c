@@ -1,12 +1,11 @@
 // FILE: kernel/core/kernel.c
-// vOS RV64 kernel entry point (loads /sbin/init from persistent vFS over VirtIO-blk)
+// vOS kernel entry point (loads /sbin/init from persistent vFS over VirtIO-blk)
 
 #include "common.h"
 #include "format.h"
 #include "kernel.h"
 #include "mm.h"
 #include "net.h"
-#include "plic.h"
 #include "proc.h"
 #include "random.h"
 #include "smp.h"
@@ -83,17 +82,17 @@ static void mm_self_test(void)
     kfree(h1);
     kfree(h2);
 
-    printf("[TEST] mm: PASS (free=%lu/%lu pages, satp=%lx)\n",
-           pmm_free_pages(), pmm_total_pages(), READ_CSR(satp));
+    printf("[TEST] mm: PASS (free=%lu/%lu pages, mmu=%lx)\n",
+           pmm_free_pages(), pmm_total_pages(), arch_mmu_root_reg());
 }
 
 void kernel_main(uint64_t boot_hartid, const uint8_t *dtb)
 {
     memset(__bss, 0, (size_t)(__bss_end - __bss));
     smp_init_boot_hart(boot_hartid);
-    printf("%s\n\nWelcome to vOS (RV64)!\n%s", GREEN, CLEAR);
+    printf("%s\n\nWelcome to vOS (" ARCH_NAME ")!\n%s", GREEN, CLEAR);
 
-    trap_init();
+    arch_trap_init();
 
     // Seed the random number generator from the device tree, which includes a fresh rng-seed.
     // It is only reachable until paging is enabled.
@@ -107,8 +106,8 @@ void kernel_main(uint64_t boot_hartid, const uint8_t *dtb)
            pmm_total_pages(), (pmm_total_pages() * PAGE_SIZE) / (1024 * 1024));
 
     vmm_init();
-    printf("[INIT] Sv39 VMM enabled: root_pt=%lx, satp=%lx\n",
-           vmm_kernel_root(), READ_CSR(satp));
+    printf("[INIT] VMM enabled: root_pt=%lx, mmu=%lx\n",
+           vmm_kernel_root(), arch_mmu_root_reg());
 
     kheap_init();
     mm_self_test();
@@ -131,7 +130,7 @@ void kernel_main(uint64_t boot_hartid, const uint8_t *dtb)
 
     tty_init();
     net_init();
-    plic_init_hart(boot_hartid);
+    arch_irq_init_cpu(boot_hartid);
     timer_init();
     smp_start_secondary_harts(smp_boot_hartid());
     printf("[INIT] SMP ready: %d hart(s) online (boot hart=%lu)\n",
@@ -158,17 +157,5 @@ void kernel_main(uint64_t boot_hartid, const uint8_t *dtb)
     printf("[TEST] kernel: PASS (timer_ticks=%lu, free_pages=%lu/%lu)\n",
            timer_ticks(), pmm_free_pages(), pages_before_init);
 
-    system_reset(SBI_SRST_SHUTDOWN);
-}
-
-__attribute__((section(".text.boot")))
-__attribute__((naked))
-void boot(void)
-{
-    // OpenSBI enters with a0 = hartid, a1 = dtb. Keep both for kernel_main().
-    __asm__ __volatile__(
-        "mv tp, a0\n"
-        "la sp, __stack_top\n"
-        "j kernel_main\n"
-    );
+    arch_system_reset(false);
 }

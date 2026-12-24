@@ -4,10 +4,9 @@
 #include "virtio_net.h"
 #include "kernel.h"
 #include "mm.h"
-#include "plic.h"
 #include "smp.h"
 
-#define VIRTIO_MMIO_SLOT_BASE   MMIO_VA(0x10001000UL)
+#define VIRTIO_MMIO_SLOT_BASE   MMIO_VA(PLAT_VIRTIO_BASE)
 #define VIRTIO_MMIO_SLOT_STRIDE 0x1000UL
 #define VIRTIO_MMIO_SLOT_COUNT  8
 
@@ -122,7 +121,7 @@ static inline uint8_t mmio_read8(uintptr_t base, uint32_t off)
 
 static inline void mb(void)
 {
-    __asm__ __volatile__("fence iorw, iorw" ::: "memory");
+    arch_io_mb();
 }
 
 static bool setup_vq(uintptr_t base, uint32_t version, uint32_t qidx, struct net_vq *vq)
@@ -222,7 +221,7 @@ bool virtio_net_init(void)
         mmio_write32(base, REG_QUEUE_NOTIFY, 0);
 
         tx_vq.avail->flags = 1; // VIRTQ_AVAIL_F_NO_INTERRUPT: transmit completion is polled
-        plic_enable_irq(PLIC_IRQ_VIRTIO0 + (uint32_t)i);
+        arch_irq_enable_line(IRQ_VIRTIO0 + (uint32_t)i);
         net_base = base;
         net_hdr_len = (version == 2) ? 12 : 10;
         net_is_ready = true;

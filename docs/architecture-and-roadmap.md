@@ -181,7 +181,7 @@ To maintain clear separation between kernel internals, user space, third-party r
 ```
 vOS/
 ├── docs/                  # Architecture specs, ABI docs, and roadmaps
-├── kernel/                # Kernel source (arch/riscv, mm, proc, fs, drivers, syscall)
+├── kernel/                # Kernel source (arch/riscv64, core, mm, proc, fs, drivers, net)
 ├── user/                  # Native user-space programs (init, shell, vLang utilities)
 ├── libs/                  # Internal libraries (libvos, vLang runtime bindings)
 ├── third_party/           # Submodules or build recipes (musl, compiler-rt, etc.)
@@ -378,22 +378,70 @@ An audit after Phase 17 compared vOS with a general-purpose kernel. The items be
 
 **Deliberately later:** capabilities, namespaces, cgroups, and seccomp (containers); loadable modules; `io_uring`, `bpf`, and `perf_event_open`; drivers for real hardware (PCI, NVMe, USB) and booting outside QEMU; suspend.
 
-### Phase 19: AArch64 Port (Planned)
+### Phase 19: AArch64 Port (In Progress)
 
 vOS runs only on RISC-V 64. On an Apple Silicon host that means TCG emulation; an AArch64 build would run under QEMU with HVF (or any KVM host) at close to native speed, which also fixes most of the slow native compiling, and it opens the way to real ARM boards. RISC-V stays a first-class target: both architectures are built and smoke-tested.
 
-**Step 1: an architecture layer, on RISC-V alone.** About 90 uses of RISC-V instructions and registers sit outside `kernel/arch/riscv/`, in `smp.c`, `syscall.c`, `vmm.c`, `sched.c`, `signal.c`, `kernel.c`, `vma.c`, and headers. Move them behind `kernel/include/arch.h`:
-- trap frames, user register access, and the system call ABI (number and arguments);
-- page-table entry formats, TLB and cache maintenance, and switching the address space;
-- interrupt enable/disable, the per-hart pointer, IPIs, the timer, and idle;
-- context switching, the user entry path, signal frames (`ucontext_t`/`mcontext_t`), and `ptrace` register sets;
-- booting secondary harts and powering off.
-The Makefile gains `ARCH ?= riscv64`, with per-architecture flags, linker script, QEMU command, and sysroot. This step changes no behaviour, and every smoke group must still pass.
+**Survey (2026-12-24).**
+- Outside `kernel/arch/riscv/` (313 lines), RISC-V shows up in about 330 places:
+  - `syscall.c` (215, nearly all `f->a0`…`f->a7` trap-frame accesses);
+  - `vmm.c` (24, PTE format and `satp`);
+  - `smp.c` (21: `tp`, SBI IPIs, remote fences, and hart start; `fence.i`; `wfi`);
+  - `signal.c` (14, the signal frame);
+  - `vma.c` (14, PTE bits);
+  - `ptrace.c` (11, register sets);
+  - `proc.c` (11, the user entry registers);
+  - `kernel.c` (7);
+  - `sched.c` (6: context switch, FP save, SBI timer);
+  - a few headers.
+- The rest of the kernel (about 25,000 lines) is already architecture-neutral.
+- AArch64 Linux uses the same generic system call table as RISC-V (`asm-generic/unistd.h`), with the same `stat`, `timespec`, and socket layouts. System call numbers and almost all of `syscall.c` stay shared. What differs:
+  - the signal frame (`sigcontext` with FP/SIMD records);
+  - the `ptrace` register sets (`user_pt_regs`);
+  - `HWCAP`, the ELF machine (`EM_AARCH64`, 183), and `riscv_flush_icache`.
+- Nothing needs downloading.
+  - The host already has `qemu-system-aarch64`, and Homebrew LLVM 23 targets AArch64.
+  - All third-party sources (musl, LLVM, BusyBox, bash, fish, Vim, gdb, Linux 6.12 headers) are in `build/third_party`.
+  - Rebuilding them for AArch64 costs build time only. On-device clang is the longest build.
+
+**Design decisions.**
+- `kernel/arch/riscv64/` and `kernel/arch/aarch64/` each provide the same interface, `kernel/include/arch.h`:
+  - boot entry and linker script;
+  - trap entry and exit, and the trap frame with accessors (`arch_syscall_nr`, `arch_syscall_arg`, `arch_set_return`, user PC/SP/TLS);
+  - context switch and lazy FP;
+  - MMU (PTE encoding from architecture-neutral flags, TLB maintenance, address-space switch);
+  - instruction-cache synchronisation (`fence.i` on RISC-V; `dc cvau`/`ic ivau` on AArch64);
+  - per-CPU pointer, IPIs, CPU start, idle, timer, and the interrupt controller (PLIC or GICv3);
+  - console UART (8250 or PL011);
+  - signal frames, `ptrace` register sets, `HWCAP`, and power off.
+- **AArch64 uses a 39-bit address space** (4 KiB granule, three levels, `T0SZ = 25`), the same as Sv39. User layout, ASLR ranges, and `mm` code stay identical. 48 bits can come later if needed.
+- The kernel keeps its identity map of RAM. On QEMU `virt`, AArch64 RAM starts at `0x40000000` instead of `0x80000000`, so the RAM base, its limit, and `USER_BRK_LIMIT` (which equals the RAM base) come from each platform's `platform.h` and linker script.
+- Builds go to `build/` for RISC-V, unchanged, so the running `build/disk.img` keeps working, and to `build/aarch64/` for AArch64. `ARCH ?= riscv64` selects the target. The toolchain scripts and `vos-cc`/`vos-cxx`/CMake files take the triple from `ARCH`.
+
+**Step 1: an architecture layer, on RISC-V alone (done).** Everything RISC-V-specific now sits in `kernel/arch/riscv64/`, behind `kernel/include/arch.h`. No instruction, CSR, SBI call, or register name is left in the portable kernel.
+- `arch_impl.h` holds the inline part:
+  - the trap frame and `cpu_context`;
+  - the system call ABI (`arch_syscall_nr`, `arch_syscall_arg`, `arch_syscall_set_ret`) and user PC/SP/TLS access;
+  - interrupt masking, the per-CPU id, barriers, and instruction sync;
+  - the time base with `arch_ticks_to_ns`/`arch_ns_to_ticks`, because the AArch64 generic timer does not divide 1 GHz evenly;
+  - PTEs built from neutral flags (`pte_make`, `pte_table`, `pte_pa`, `pte_flags`), TLB flushes, and `arch_mmu_switch`.
+- `platform.h` holds the QEMU `virt` memory map: RAM base and limit, the MMIO window, device addresses and IRQs, `PLAT_MMIO_REGIONS`, and `USER_BRK_LIMIT`.
+- `sigframe.h` holds the `rt_sigframe`/`ucontext` layout.
+- The arch C files:
+  - `entry.c`: trap entry and exit; it decodes `scause` into calls to the portable `core/trap.c` (`trap_syscall`, `trap_user_fault`, `trap_timer`, `trap_device_irq`);
+  - `cpu.c`: boot, context switch, and FP;
+  - `sbi.c`: console, timer, IPIs, remote fences, hart start, reset, and the RTC;
+  - `plic.c`;
+  - `signal.c`: frame save and restore, handler entry, and the trampoline;
+  - `ptrace.c`: register sets and the planted `c.ebreak` single step.
+- The NS16550 UART moved out of `tty.c` into `drivers/uart_ns16550.c`.
+- The Makefile takes `ARCH ?= riscv64` and uses `kernel/arch/$(ARCH)/` for sources, include path, and linker script. The per-architecture build directory, toolchain triple, and QEMU command come with Step 2.
+- Behaviour is unchanged: the same boot log apart from the `[INIT] VMM enabled:` and `Welcome to vOS (riscv64)!` lines, and every smoke group passes.
 
 **Step 2: the AArch64 kernel.**
 - Boot at EL1 from QEMU `virt` (`-kernel` with the Linux arm64 image header), read memory and devices from the device tree.
 - Exception vectors (`VBAR_EL1`), synchronous exceptions and `svc` (`x8` holds the number, `x0`–`x5` the arguments, as in Linux's generic table), IRQs, and faults from `ESR_EL1`/`FAR_EL1`.
-- 4 KiB pages with a 4-level, 48-bit layout (`TTBR0_EL1` for users, `TTBR1_EL1` for the kernel), ASIDs, access and dirty handling, and break-before-make when changing live entries.
+- 4 KiB pages with three levels and 39-bit addresses (`T0SZ = 25`), as decided above; the identity-mapped kernel shares `TTBR0_EL1` with users the way it shares `satp` today. Access and dirty handling, and break-before-make when changing live entries.
 - GICv3 interrupts, the generic timer (`CNTV_*`), PSCI for starting cores and power off, and the PL011 UART.
 - FP/SIMD state saved lazily, as on RISC-V.
 - VirtIO-MMIO for block and network devices needs only the device-tree addresses.

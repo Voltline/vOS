@@ -1,7 +1,6 @@
 // FILE: kernel/proc/ptrace.c
 // ptrace(): tracer and tracee bookkeeping, the stops of a tracee, and access to its registers
-// and memory. RISC-V has no hardware single step, so PTRACE_SINGLESTEP plants a c.ebreak at the
-// next instruction.
+// and memory. Register layouts and single-stepping are the architecture's (kernel/arch/).
 
 #include "kernel.h"
 #include "mm.h"
@@ -10,26 +9,10 @@
 
 #define NT_PRSTATUS 1
 #define NT_PRFPREG  2
-#define REGS_SIZE   (32 * 8)  // struct user_regs_struct: pc, then x1..x31
-#define FPREGS_SIZE (33 * 8)  // struct __riscv_d_ext_state: f0..f31 and fcsr
-#define C_EBREAK    0x9002U
-
-// Trap frame offsets of x1..x31, in units of 8 bytes
-static const uint8_t reg_slot[32] = {
-    [1] = 0, [2] = 30, [3] = 1, [4] = 2, [5] = 3, [6] = 4, [7] = 5, [8] = 18, [9] = 19,
-    [10] = 10, [11] = 11, [12] = 12, [13] = 13, [14] = 14, [15] = 15, [16] = 16, [17] = 17,
-    [18] = 20, [19] = 21, [20] = 22, [21] = 23, [22] = 24, [23] = 25, [24] = 26, [25] = 27,
-    [26] = 28, [27] = 29, [28] = 6, [29] = 7, [30] = 8, [31] = 9,
-};
 
 static struct trap_frame *user_frame(const struct process *p)
 {
     return (struct trap_frame *)(uintptr_t)(p->kstack + PROC_KSTACK_SIZE - sizeof(struct trap_frame));
-}
-
-static uint64_t get_reg(const struct trap_frame *f, unsigned r)
-{
-    return r == 0 ? 0 : ((const uint64_t *)(const void *)f)[reg_slot[r & 31]];
 }
 
 struct process *proc_find_task_locked(int tid)
@@ -109,8 +92,8 @@ bool ptrace_syscall_entry(struct trap_frame *f)
         ptrace_stop_locked(p, sig << 8 | 0x7f, PTRACE_STOP_SYSCALL);
     }
     spin_unlock(&proc_lock);
-    p->syscall_a0 = f->a0; // The tracer may have changed the arguments
-    return (long)f->a7 != -1;
+    p->syscall_a0 = arch_syscall_arg(f, 0); // The tracer may have changed the arguments
+    return arch_syscall_nr(f) != -1;
 }
 
 void ptrace_syscall_exit(struct trap_frame *f)
@@ -254,84 +237,15 @@ long proc_mem_access(int tid, vaddr_t va, void *buf, size_t len, bool write)
 
 // ===== Single step =====
 
-static int64_t sext(uint64_t v, int bits)
-{
-    return (int64_t)(v << (64 - bits)) >> (64 - bits);
-}
-
-// Where the instruction at f->sepc goes next, evaluating branches with the current registers.
-static vaddr_t next_pc(const struct trap_frame *f, uint32_t insn)
-{
-    vaddr_t pc = f->sepc;
-    if ((insn & 3) != 3) { // Compressed
-        uint32_t c = insn & 0xffff;
-        uint32_t op = c & 3;
-        uint32_t funct3 = c >> 13;
-        if (op == 1 && funct3 == 5) { // c.j
-            uint64_t imm = ((c >> 1) & 0x800) | ((c >> 7) & 0x10) | ((c >> 1) & 0x300) | ((c << 2) & 0x400) |
-                           ((c >> 1) & 0x40) | ((c << 1) & 0x80) | ((c >> 2) & 0xe) | ((c << 3) & 0x20);
-            return pc + (vaddr_t)sext(imm, 12);
-        }
-        if (op == 1 && funct3 >= 6) { // c.beqz, c.bnez
-            uint64_t imm = ((c >> 4) & 0x100) | ((c >> 7) & 0x18) | ((c << 1) & 0xc0) | ((c >> 2) & 6) |
-                           ((c << 3) & 0x20);
-            bool zero = get_reg(f, 8 + ((c >> 7) & 7)) == 0;
-            return zero == (funct3 == 6) ? pc + (vaddr_t)sext(imm, 9) : pc + 2;
-        }
-        if (op == 2 && funct3 == 4 && ((c >> 2) & 31) == 0 && ((c >> 7) & 31) != 0) { // c.jr, c.jalr
-            return get_reg(f, (c >> 7) & 31) & ~1UL;
-        }
-        return pc + 2;
-    }
-    uint32_t opcode = insn & 0x7f;
-    unsigned rs1 = (insn >> 15) & 31;
-    unsigned rs2 = (insn >> 20) & 31;
-    if (opcode == 0x6f) { // jal
-        uint64_t imm = ((uint64_t)(insn >> 31) << 20) | ((insn >> 21) & 0x3ff) << 1 | ((insn >> 20) & 1) << 11 |
-                       (insn & 0xff000);
-        return pc + (vaddr_t)sext(imm, 21);
-    }
-    if (opcode == 0x67) { // jalr
-        return (get_reg(f, rs1) + (vaddr_t)sext(insn >> 20, 12)) & ~1UL;
-    }
-    if (opcode == 0x63) { // Branches
-        uint64_t imm = ((uint64_t)(insn >> 31) << 12) | ((insn >> 25) & 0x3f) << 5 | ((insn >> 8) & 0xf) << 1 |
-                       ((insn >> 7) & 1) << 11;
-        uint64_t a = get_reg(f, rs1);
-        uint64_t b = get_reg(f, rs2);
-        bool taken;
-        switch ((insn >> 12) & 7) {
-        case 0: taken = a == b; break;
-        case 1: taken = a != b; break;
-        case 4: taken = (int64_t)a < (int64_t)b; break;
-        case 5: taken = (int64_t)a >= (int64_t)b; break;
-        case 6: taken = a < b; break;
-        case 7: taken = a >= b; break;
-        default: taken = false; break;
-        }
-        return taken ? pc + (vaddr_t)sext(imm, 13) : pc + 4;
-    }
-    return pc + 4;
-}
-
-// Take out a single-step breakpoint that is still planted.
-static void unplant(struct process *t, struct mm *mm)
-{
-    if (t->stepping) {
-        mm_access(mm, t->step_addr, &t->step_insn, sizeof(t->step_insn), true);
-        t->stepping = false;
-    }
-}
+// ===== Single step =====
 
 bool ptrace_step_trap(struct trap_frame *f)
 {
-    struct process *p = proc_current();
-    if (!p->stepping || f->sepc != p->step_addr) {
+    if (!arch_step_hit(f)) {
         return false;
     }
-    unplant(p, p->group->mm);
-    if (p->tracer) {
-        signal_force(SIGTRAP, TRAP_TRACE, f->sepc);
+    if (proc_current()->tracer) {
+        signal_force(SIGTRAP, TRAP_TRACE, arch_user_pc(f));
     }
     return true;
 }
@@ -388,7 +302,7 @@ static long regset(int pid, int type, vaddr_t iov_va, bool set)
     if (!copy_from_user(cur->root_pt, iov, iov_va, sizeof(iov))) {
         return -EFAULT;
     }
-    size_t size = type == NT_PRSTATUS ? REGS_SIZE : type == NT_PRFPREG ? FPREGS_SIZE : 0;
+    size_t size = arch_regset_size(type);
     if (size == 0) {
         return -EINVAL;
     }
@@ -396,7 +310,7 @@ static long regset(int pid, int type, vaddr_t iov_va, bool set)
         return -EINVAL; // Whole 8-byte slots only, which is how gdb learns the FP register width
     }
     size = iov[1] < size ? iov[1] : size;
-    uint64_t regs[33] = {0};
+    uint64_t regs[ARCH_REGSET_WORDS] = {0};
     if (set && !copy_from_user(cur->root_pt, regs, iov[0], size)) {
         return -EFAULT;
     }
@@ -407,29 +321,10 @@ static long regset(int pid, int type, vaddr_t iov_va, bool set)
         return -ESRCH;
     }
     struct trap_frame *f = user_frame(t);
-    uint64_t *slots = (uint64_t *)(void *)f;
-    if (type == NT_PRFPREG) {
-        if (set) {
-            memcpy(t->fp, regs, size);
-        } else {
-            memcpy(regs, t->fp, size);
-        }
-    } else if (set) {
-        uint64_t all[32];
-        all[0] = f->sepc;
-        for (int i = 1; i < 32; i++) {
-            all[i] = slots[reg_slot[i]];
-        }
-        memcpy(all, regs, size);
-        f->sepc = all[0];
-        for (int i = 1; i < 32; i++) {
-            slots[reg_slot[i]] = all[i];
-        }
+    if (set) {
+        arch_regset_set(type, f, t->fp, regs, size);
     } else {
-        regs[0] = f->sepc;
-        for (int i = 1; i < 32; i++) {
-            regs[i] = slots[reg_slot[i]];
-        }
+        arch_regset_get(type, f, t->fp, regs);
     }
     spin_unlock(&proc_lock);
     iov[1] = size;
@@ -491,20 +386,10 @@ static long restart(long request, int pid, uint64_t data)
         return -ESRCH;
     }
     // Only the tracer touches a stopped tracee's breakpoint.
-    unplant(t, mm);
-    if (request == PTRACE_SINGLESTEP) {
-        uint32_t insn = 0;
-        if (mm_access(mm, frame.sepc, &insn, 2, false) != 2 ||
-            ((insn & 3) == 3 && mm_access(mm, frame.sepc + 2, (uint8_t *)&insn + 2, 2, false) != 2)) {
-            mm_destroy(mm);
-            return -EIO;
-        }
-        vaddr_t next = next_pc(&frame, insn);
-        uint16_t bp = C_EBREAK;
-        if (mm_access(mm, next, &t->step_insn, 2, false) == 2 && mm_access(mm, next, &bp, 2, true) == 2) {
-            t->step_addr = next;
-            t->stepping = true;
-        }
+    arch_step_cancel(t, mm);
+    if (request == PTRACE_SINGLESTEP && arch_step_prepare(t, mm, &frame) < 0) {
+        mm_destroy(mm);
+        return -EIO;
     }
     mm_destroy(mm);
 

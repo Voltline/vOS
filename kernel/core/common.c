@@ -48,7 +48,7 @@ int strcmp(const char *s1, const char *s2)
 
 void putchar(char ch)
 {
-    sbi_call((long)(unsigned char)ch, 0, 0, 0, 0, 0, 0, 1); // Legacy SBI Console Putchar
+    arch_console_putc(ch);
 }
 
 void puts(const char *s)

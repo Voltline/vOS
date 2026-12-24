@@ -512,7 +512,6 @@ static void proc_init_stdio(struct proc_group *g)
 
 #define ADDR_NO_RANDOMIZE 0x0040000
 #define PIE_BASE          0x00400000UL // Where position-independent executables go without ASLR
-#define HWCAP_RV64GC      0x112dUL     // Bits for the extensions I, M, A, F, D, and C
 
 // Release a process that was never started.
 static void discard_group(struct proc_group *g)
@@ -621,7 +620,7 @@ static vaddr_t setup_user_stack(struct mm *mm, int argc, const char *const *argv
     frame[idx++] = AT_ENTRY;
     frame[idx++] = info->entry;
     frame[idx++] = AT_HWCAP;
-    frame[idx++] = HWCAP_RV64GC;
+    frame[idx++] = ARCH_HWCAP;
     frame[idx++] = AT_CLKTCK;
     frame[idx++] = 100;
     frame[idx++] = AT_EXECFN;
@@ -800,9 +799,7 @@ static struct cred_ids group_ids(const struct proc_group *g)
 static void enter_program(struct trap_frame *tf, const struct program *prog)
 {
     memset(tf, 0, sizeof(*tf));
-    tf->sp = prog->sp;
-    tf->sepc = prog->entry;
-    tf->sstatus = SSTATUS_SPIE | SSTATUS_FS_INITIAL;
+    arch_user_entry(tf, prog->entry, prog->sp);
 }
 
 int proc_spawn_path_env(const char *path, int argc, const char *const *argv,
@@ -874,8 +871,7 @@ int proc_spawn_path_env(const char *path, int argc, const char *const *argv,
     struct trap_frame *tf = (struct trap_frame *)(p->kstack + PROC_KSTACK_SIZE - sizeof(struct trap_frame));
     enter_program(tf, &prog);
     p->initial_tf = tf;
-    p->ctx.ra = (uint64_t)(uintptr_t)user_proc_trampoline;
-    p->ctx.sp = (uint64_t)(uintptr_t)tf;
+    arch_context_init(&p->ctx, user_proc_trampoline, (uintptr_t)tf);
     int pid = p->pid;
     sched_wake_locked(p, 0);
     spin_unlock(&proc_lock);
@@ -978,16 +974,15 @@ static int proc_fork_impl(struct trap_frame *parent_tf, uint64_t flags, vaddr_t 
     struct trap_frame *tf = (struct trap_frame *)(kstack + PROC_KSTACK_SIZE - sizeof(struct trap_frame));
     *tf = *parent_tf;
     if (child_stack != 0) {
-        tf->sp = child_stack;
+        arch_set_user_sp(tf, child_stack);
     }
     if (flags & CLONE_SETTLS) {
-        tf->tp = tls;
+        arch_set_user_tls(tf, tls);
     }
-    tf->a0 = 0; // Child returns 0 from fork/clone
+    arch_syscall_set_ret(tf, 0); // Child returns 0 from fork/clone
     child->initial_tf = tf;
-    child->ctx.ra = (uint64_t)(uintptr_t)user_proc_trampoline;
-    child->ctx.sp = (uint64_t)(uintptr_t)tf;
-    fp_save(child->fp);
+    arch_context_init(&child->ctx, user_proc_trampoline, (uintptr_t)tf);
+    arch_fp_save(child->fp);
     ptrace_attach_child_locked(parent, child, flags);
     sched_wake_locked(child, 0);
     spin_unlock(&proc_lock);
@@ -1050,17 +1045,16 @@ int proc_clone(struct trap_frame *parent_tf, uint64_t flags, vaddr_t child_stack
     uintptr_t kstack_top = (uintptr_t)child->kstack + PROC_KSTACK_SIZE;
     struct trap_frame *tf = (struct trap_frame *)(kstack_top - sizeof(struct trap_frame));
     *tf = *parent_tf;
-    tf->sp = child_stack;
-    tf->a0 = 0;
+    arch_set_user_sp(tf, child_stack);
+    arch_syscall_set_ret(tf, 0);
     if (flags & CLONE_SETTLS) {
-        tf->tp = tls;
+        arch_set_user_tls(tf, tls);
     }
 
     child->initial_tf = tf;
-    child->ctx.ra = (uint64_t)(uintptr_t)user_proc_trampoline;
-    child->ctx.sp = (uint64_t)(uintptr_t)tf;
+    arch_context_init(&child->ctx, user_proc_trampoline, (uintptr_t)tf);
 
-    fp_save(child->fp);
+    arch_fp_save(child->fp);
     ptrace_attach_child_locked(parent, child, flags);
     sched_wake_locked(child, 0);
     spin_unlock(&proc_lock);
@@ -1216,7 +1210,7 @@ static int execve_depth(struct trap_frame *tf, const char *path, int argc, const
     p->altstack_sp = 0;
     p->altstack_size = 0;
     memset(p->fp, 0, sizeof(p->fp));
-    fp_restore(p->fp);
+    arch_fp_restore(p->fp);
     spin_unlock(&g->lock);
 
     spin_lock(&proc_lock);

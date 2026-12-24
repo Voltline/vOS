@@ -1,5 +1,5 @@
 // FILE: kernel/syscall.c
-// OpenSBI ecall wrappers and Linux-aligned RISC-V user syscall dispatcher
+// The Linux-compatible system call dispatcher
 
 #include "epoll.h"
 #include "syscall.h"
@@ -15,53 +15,6 @@
 
 #define SYS_IO_BUF_MAX 4096
 #define MAX_RW_COUNT_SYS 0x7ffff000UL // Most one read or write transfers, as on Linux
-
-struct sbiret sbi_call(
-    long arg0, long arg1, long arg2, long arg3,
-    long arg4, long arg5, long fid, long eid)
-{
-    register long a0 __asm__("a0") = arg0;
-    register long a1 __asm__("a1") = arg1;
-    register long a2 __asm__("a2") = arg2;
-    register long a3 __asm__("a3") = arg3;
-    register long a4 __asm__("a4") = arg4;
-    register long a5 __asm__("a5") = arg5;
-    register long a6 __asm__("a6") = fid;
-    register long a7 __asm__("a7") = eid;
-
-    __asm__ __volatile__(
-        "ecall"
-        : "=r"(a0), "=r"(a1)
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
-          "r"(a4), "r"(a5), "r"(a6), "r"(a7)
-        : "memory"
-    );
-    return (struct sbiret){.error = a0, .value = a1};
-}
-
-void sbi_set_timer(uint64_t stime_value)
-{
-    sbi_call((long)stime_value, 0, 0, 0, 0, 0, 0, SBI_EID_TIME);
-}
-
-struct sbiret sbi_hart_start(uint64_t hartid, paddr_t start_addr, uint64_t opaque)
-{
-    return sbi_call((long)hartid, (long)start_addr, (long)opaque,
-                    0, 0, 0, SBI_FID_HSM_HART_START, SBI_EID_HSM);
-}
-
-void system_reset(long type)
-{
-    sbi_call(type, 0, 0, 0, 0, 0, 0, SBI_EID_SRST);
-    PANIC("system_reset: not supported by the firmware");
-}
-
-uint64_t read_time(void)
-{
-    uint64_t t;
-    __asm__ __volatile__("rdtime %0" : "=r"(t));
-    return t;
-}
 
 // ===== Files and directories =====
 
@@ -1672,7 +1625,7 @@ static long sys_uname(vaddr_t buf_va)
     strcpy(uts.nodename, hostname);
     strcpy(uts.release, VOS_RELEASE);
     strcpy(uts.version, VOS_VERSION);
-    strcpy(uts.machine, "riscv64");
+    strcpy(uts.machine, ARCH_NAME);
     strcpy(uts.domainname, "local");
     if (!copy_to_user(proc_current()->root_pt, buf_va, &uts, sizeof(uts))) {
         return -EFAULT;
@@ -1682,10 +1635,10 @@ static long sys_uname(vaddr_t buf_va)
 
 static long sys_futex(struct trap_frame *f)
 {
-    vaddr_t uaddr = f->a0;
-    int op = (int)f->a1;
-    uint32_t val = (uint32_t)f->a2;
-    vaddr_t timeout_va = f->a3;
+    vaddr_t uaddr = arch_syscall_arg(f, 0);
+    int op = (int)arch_syscall_arg(f, 1);
+    uint32_t val = (uint32_t)arch_syscall_arg(f, 2);
+    vaddr_t timeout_va = arch_syscall_arg(f, 3);
 
     switch (op & FUTEX_CMD_MASK) {
     case FUTEX_WAIT:
@@ -1714,13 +1667,13 @@ static long sys_futex(struct trap_frame *f)
         if (!copy_from_user(proc_current()->root_pt, &cur, uaddr, sizeof(cur))) {
             return -EFAULT;
         }
-        if (cur != (uint32_t)f->a5) {
+        if (cur != (uint32_t)arch_syscall_arg(f, 5)) {
             return -EAGAIN;
         }
-        return proc_futex_requeue(uaddr, f->a4, (int)val, (int)f->a3);
+        return proc_futex_requeue(uaddr, arch_syscall_arg(f, 4), (int)val, (int)arch_syscall_arg(f, 3));
     }
     case FUTEX_REQUEUE:
-        return proc_futex_requeue(uaddr, f->a4, (int)val, (int)f->a3);
+        return proc_futex_requeue(uaddr, arch_syscall_arg(f, 4), (int)val, (int)arch_syscall_arg(f, 3));
     default:
         return -ENOSYS;
     }
@@ -1848,8 +1801,8 @@ static long sys_sigaltstack(struct trap_frame *f, vaddr_t new_va, vaddr_t old_va
         uint64_t size;
     } ss;
     struct process *p = proc_current();
-    bool active = p->altstack_size != 0 && f->sp > p->altstack_sp &&
-                  f->sp - p->altstack_sp <= p->altstack_size;
+    vaddr_t sp = arch_user_sp(f);
+    bool active = p->altstack_size != 0 && sp > p->altstack_sp && sp - p->altstack_sp <= p->altstack_size;
     if (old_va != 0) {
         memset(&ss, 0, sizeof(ss));
         ss.sp = p->altstack_sp;
@@ -1890,8 +1843,8 @@ static long sys_getrusage(int who, vaddr_t ru_va)
     }
     uint64_t ut = who == RUSAGE_CHILDREN ? g->cutime : who == RUSAGE_THREAD ? p->utime : g->utime;
     uint64_t st = who == RUSAGE_CHILDREN ? g->cstime : who == RUSAGE_THREAD ? p->stime : g->stime;
-    ut /= TIMEBASE_HZ / 1000000UL;
-    st /= TIMEBASE_HZ / 1000000UL;
+    ut = arch_ticks_to_ns(ut) / 1000;
+    st = arch_ticks_to_ns(st) / 1000;
     int64_t ru[18] = {
         (int64_t)(ut / 1000000UL), (int64_t)(ut % 1000000UL),
         (int64_t)(st / 1000000UL), (int64_t)(st % 1000000UL),
@@ -1921,7 +1874,7 @@ static long sys_times(vaddr_t tms_va)
     const struct proc_group *g = proc_current()->group;
     uint64_t t[4] = {g->utime, g->stime, g->cutime, g->cstime};
     for (int i = 0; i < 4; i++) {
-        t[i] /= TIMER_INTERVAL;
+        t[i] /= ARCH_TICK_INTERVAL;
     }
     if (tms_va != 0 && !copy_to_user(proc_current()->root_pt, tms_va, t, sizeof(t))) {
         return -EFAULT;
@@ -1962,10 +1915,10 @@ static long sys_reboot(uint32_t magic, uint32_t cmd)
     }
     switch (cmd) {
     case 0x01234567U: // LINUX_REBOOT_CMD_RESTART
-        system_reset(SBI_SRST_COLD_REBOOT);
+        arch_system_reset(true);
     case 0xcdef0123U: // LINUX_REBOOT_CMD_HALT
     case 0x4321fedcU: // LINUX_REBOOT_CMD_POWER_OFF
-        system_reset(SBI_SRST_SHUTDOWN);
+        arch_system_reset(false);
     case 0x89abcdefU: // Ctrl-Alt-Del configuration
     case 0:
         return 0;
@@ -1995,7 +1948,7 @@ enum {
 
 // Every barrier interrupts all other harts, which covers what each command promises: the
 // private ones (threads of this process), the global ones (all processes), and SYNC_CORE (the
-// interrupted harts also execute fence.i).
+// interrupted harts also synchronize their instruction fetch).
 static long sys_membarrier(int cmd, unsigned flags)
 {
     struct proc_group *g = proc_current()->group;
@@ -2146,98 +2099,100 @@ static long sys_waitid(int idtype, int id, vaddr_t info_va, int options)
 
 void syscall_dispatch(struct trap_frame *f)
 {
-    long sysno = (long)f->a7;
+    long sysno = arch_syscall_nr(f);
+    const uint64_t a0 = arch_syscall_arg(f, 0), a1 = arch_syscall_arg(f, 1), a2 = arch_syscall_arg(f, 2);
+    const uint64_t a3 = arch_syscall_arg(f, 3), a4 = arch_syscall_arg(f, 4), a5 = arch_syscall_arg(f, 5);
     long ret = -ENOSYS;
 
     switch (sysno) {
     case SYS_getcwd:
-        ret = sys_getcwd((vaddr_t)f->a0, (size_t)f->a1);
+        ret = sys_getcwd((vaddr_t)a0, (size_t)a1);
         break;
     case SYS_dup:
-        ret = sys_dup((int)f->a0);
+        ret = sys_dup((int)a0);
         break;
     case SYS_dup3:
-        ret = sys_dup3((int)f->a0, (int)f->a1, (int)f->a2);
+        ret = sys_dup3((int)a0, (int)a1, (int)a2);
         break;
     case SYS_fcntl:
-        ret = sys_fcntl((int)f->a0, (int)f->a1, f->a2);
+        ret = sys_fcntl((int)a0, (int)a1, a2);
         break;
     case SYS_ioctl:
-        ret = sys_ioctl((int)f->a0, (unsigned long)f->a1, (vaddr_t)f->a2);
+        ret = sys_ioctl((int)a0, (unsigned long)a1, (vaddr_t)a2);
         break;
     case SYS_mkdirat:
-        ret = sys_mkdirat((int)f->a0, (vaddr_t)f->a1, (uint32_t)f->a2);
+        ret = sys_mkdirat((int)a0, (vaddr_t)a1, (uint32_t)a2);
         break;
     case SYS_unlinkat:
-        ret = sys_unlinkat((int)f->a0, (vaddr_t)f->a1, (int)f->a2);
+        ret = sys_unlinkat((int)a0, (vaddr_t)a1, (int)a2);
         break;
     case SYS_renameat:
     case SYS_renameat2:
-        ret = sys_renameat2((int)f->a0, (vaddr_t)f->a1, (int)f->a2, (vaddr_t)f->a3,
-                            sysno == SYS_renameat2 ? (uint32_t)f->a4 : 0);
+        ret = sys_renameat2((int)a0, (vaddr_t)a1, (int)a2, (vaddr_t)a3,
+                            sysno == SYS_renameat2 ? (uint32_t)a4 : 0);
         break;
     case SYS_statfs:
-        ret = sys_statfs((vaddr_t)f->a0, (vaddr_t)f->a1);
+        ret = sys_statfs((vaddr_t)a0, (vaddr_t)a1);
         break;
     case SYS_fstatfs:
-        ret = sys_fstatfs((int)f->a0, (vaddr_t)f->a1);
+        ret = sys_fstatfs((int)a0, (vaddr_t)a1);
         break;
     case SYS_mknodat:
-        ret = sys_mknodat((int)f->a0, (vaddr_t)f->a1, (uint32_t)f->a2, f->a3);
+        ret = sys_mknodat((int)a0, (vaddr_t)a1, (uint32_t)a2, a3);
         break;
     case SYS_symlinkat:
-        ret = sys_symlinkat((vaddr_t)f->a0, (int)f->a1, (vaddr_t)f->a2);
+        ret = sys_symlinkat((vaddr_t)a0, (int)a1, (vaddr_t)a2);
         break;
     case SYS_linkat:
-        ret = sys_linkat((int)f->a0, (vaddr_t)f->a1, (int)f->a2, (vaddr_t)f->a3, (int)f->a4);
+        ret = sys_linkat((int)a0, (vaddr_t)a1, (int)a2, (vaddr_t)a3, (int)a4);
         break;
     case SYS_fchdir:
-        ret = sys_fchdir((int)f->a0);
+        ret = sys_fchdir((int)a0);
         break;
     case SYS_flock: {
-        struct file *file = proc_fd_get(proc_current(), (int)f->a0);
-        ret = file ? lock_flock(file, (int)f->a1) : -EBADF;
+        struct file *file = proc_fd_get(proc_current(), (int)a0);
+        ret = file ? lock_flock(file, (int)a1) : -EBADF;
         break;
     }
     case SYS_fchmod: {
-        struct vattr attr = {.set_mode = true, .mode = (uint32_t)f->a1};
-        ret = set_attr_at((int)f->a0, 0, 0, &attr, false);
+        struct vattr attr = {.set_mode = true, .mode = (uint32_t)a1};
+        ret = set_attr_at((int)a0, 0, 0, &attr, false);
         break;
     }
     case SYS_fchmodat: {
-        struct vattr attr = {.set_mode = true, .mode = (uint32_t)f->a2};
-        ret = f->a1 ? set_attr_at((int)f->a0, (vaddr_t)f->a1, 0, &attr, false) : -EFAULT;
+        struct vattr attr = {.set_mode = true, .mode = (uint32_t)a2};
+        ret = a1 ? set_attr_at((int)a0, (vaddr_t)a1, 0, &attr, false) : -EFAULT;
         break;
     }
     case SYS_fchown:
-        ret = sys_chown((int)f->a0, 0, (uint32_t)f->a1, (uint32_t)f->a2, 0);
+        ret = sys_chown((int)a0, 0, (uint32_t)a1, (uint32_t)a2, 0);
         break;
     case SYS_fchownat:
-        ret = f->a1 ? sys_chown((int)f->a0, (vaddr_t)f->a1, (uint32_t)f->a2, (uint32_t)f->a3, (int)f->a4)
+        ret = a1 ? sys_chown((int)a0, (vaddr_t)a1, (uint32_t)a2, (uint32_t)a3, (int)a4)
                     : -EFAULT;
         break;
     case SYS_utimensat:
-        ret = sys_utimensat((int)f->a0, (vaddr_t)f->a1, (vaddr_t)f->a2, (int)f->a3);
+        ret = sys_utimensat((int)a0, (vaddr_t)a1, (vaddr_t)a2, (int)a3);
         break;
     case SYS_truncate:
-        ret = sys_truncate((vaddr_t)f->a0, (int64_t)f->a1);
+        ret = sys_truncate((vaddr_t)a0, (int64_t)a1);
         break;
     case SYS_ftruncate:
-        ret = sys_ftruncate((int)f->a0, (int64_t)f->a1);
+        ret = sys_ftruncate((int)a0, (int64_t)a1);
         break;
     case SYS_faccessat:
     case SYS_faccessat2:
-        ret = sys_faccessat((int)f->a0, (vaddr_t)f->a1, (int)f->a2,
-                            sysno == SYS_faccessat2 ? (int)f->a3 : 0);
+        ret = sys_faccessat((int)a0, (vaddr_t)a1, (int)a2,
+                            sysno == SYS_faccessat2 ? (int)a3 : 0);
         break;
     case SYS_chdir:
-        ret = sys_chdir((vaddr_t)f->a0);
+        ret = sys_chdir((vaddr_t)a0);
         break;
     case SYS_fsync:
     case SYS_fdatasync:
         // write() goes straight to disk; only changes made through mappings are pending.
     {
-        struct file *file = proc_fd_get(proc_current(), (int)f->a0);
+        struct file *file = proc_fd_get(proc_current(), (int)a0);
         ret = file ? 0 : -EBADF;
         if (file) {
             vfs_sync_pages(file->vnode);
@@ -2248,317 +2203,317 @@ void syscall_dispatch(struct trap_frame *f)
         ret = 0;
         break;
     case SYS_openat:
-        ret = sys_openat((int)f->a0, (vaddr_t)f->a1, (int)f->a2, (uint32_t)f->a3);
+        ret = sys_openat((int)a0, (vaddr_t)a1, (int)a2, (uint32_t)a3);
         break;
     case SYS_close:
-        ret = sys_close((int)f->a0);
+        ret = sys_close((int)a0);
         break;
     case SYS_pipe2:
-        ret = sys_pipe2((vaddr_t)f->a0, (int)f->a1);
+        ret = sys_pipe2((vaddr_t)a0, (int)a1);
         break;
     case SYS_getdents64:
-        ret = sys_getdents64((int)f->a0, (vaddr_t)f->a1, (size_t)f->a2);
+        ret = sys_getdents64((int)a0, (vaddr_t)a1, (size_t)a2);
         break;
     case SYS_lseek:
-        ret = sys_lseek((int)f->a0, (int64_t)f->a1, (int)f->a2);
+        ret = sys_lseek((int)a0, (int64_t)a1, (int)a2);
         break;
     case SYS_read:
-        ret = sys_read((int)f->a0, (vaddr_t)f->a1, (size_t)f->a2);
+        ret = sys_read((int)a0, (vaddr_t)a1, (size_t)a2);
         break;
     case SYS_write:
-        ret = sys_write((int)f->a0, (vaddr_t)f->a1, (size_t)f->a2);
+        ret = sys_write((int)a0, (vaddr_t)a1, (size_t)a2);
         break;
     case SYS_readv:
-        ret = sys_readv((int)f->a0, (vaddr_t)f->a1, (int)f->a2);
+        ret = sys_readv((int)a0, (vaddr_t)a1, (int)a2);
         break;
     case SYS_writev:
-        ret = sys_writev((int)f->a0, (vaddr_t)f->a1, (int)f->a2);
+        ret = sys_writev((int)a0, (vaddr_t)a1, (int)a2);
         break;
     case SYS_pread64:
-        ret = sys_pread64((int)f->a0, (vaddr_t)f->a1, (size_t)f->a2, (int64_t)f->a3);
+        ret = sys_pread64((int)a0, (vaddr_t)a1, (size_t)a2, (int64_t)a3);
         break;
     case SYS_pwrite64:
-        ret = sys_pwrite64((int)f->a0, (vaddr_t)f->a1, (size_t)f->a2, (int64_t)f->a3);
+        ret = sys_pwrite64((int)a0, (vaddr_t)a1, (size_t)a2, (int64_t)a3);
         break;
     case SYS_pselect6: {
-        const vaddr_t sets[3] = {f->a1, f->a2, f->a3};
-        ret = sys_pselect6((int)f->a0, sets, (vaddr_t)f->a4, (vaddr_t)f->a5);
+        const vaddr_t sets[3] = {a1, a2, a3};
+        ret = sys_pselect6((int)a0, sets, (vaddr_t)a4, (vaddr_t)a5);
         break;
     }
     case SYS_mq_open:
     case SYS_mq_unlink: {
         char *name = NULL;
-        ret = get_path((vaddr_t)f->a0, &name);
+        ret = get_path((vaddr_t)a0, &name);
         if (ret == 0) {
-            ret = sysno == SYS_mq_open ? mq_open_kernel(name, (int)f->a1, (uint32_t)f->a2, (vaddr_t)f->a3)
+            ret = sysno == SYS_mq_open ? mq_open_kernel(name, (int)a1, (uint32_t)a2, (vaddr_t)a3)
                                        : mq_unlink_kernel(name);
             kfree(name);
         }
         break;
     }
     case SYS_mq_timedsend:
-        ret = mq_timedsend_kernel((int)f->a0, (vaddr_t)f->a1, (size_t)f->a2, (unsigned)f->a3, (vaddr_t)f->a4);
+        ret = mq_timedsend_kernel((int)a0, (vaddr_t)a1, (size_t)a2, (unsigned)a3, (vaddr_t)a4);
         break;
     case SYS_mq_timedreceive:
-        ret = mq_timedreceive_kernel((int)f->a0, (vaddr_t)f->a1, (size_t)f->a2, (vaddr_t)f->a3, (vaddr_t)f->a4);
+        ret = mq_timedreceive_kernel((int)a0, (vaddr_t)a1, (size_t)a2, (vaddr_t)a3, (vaddr_t)a4);
         break;
     case SYS_mq_notify:
-        ret = mq_notify_kernel((int)f->a0, (vaddr_t)f->a1);
+        ret = mq_notify_kernel((int)a0, (vaddr_t)a1);
         break;
     case SYS_mq_getsetattr:
-        ret = mq_getsetattr_kernel((int)f->a0, (vaddr_t)f->a1, (vaddr_t)f->a2);
+        ret = mq_getsetattr_kernel((int)a0, (vaddr_t)a1, (vaddr_t)a2);
         break;
     case SYS_shmget:
-        ret = ipc_shmget((int32_t)f->a0, (size_t)f->a1, (int)f->a2);
+        ret = ipc_shmget((int32_t)a0, (size_t)a1, (int)a2);
         break;
     case SYS_shmat:
-        ret = ipc_shmat((int)f->a0, (vaddr_t)f->a1, (int)f->a2);
+        ret = ipc_shmat((int)a0, (vaddr_t)a1, (int)a2);
         break;
     case SYS_shmdt:
-        ret = ipc_shmdt((vaddr_t)f->a0);
+        ret = ipc_shmdt((vaddr_t)a0);
         break;
     case SYS_shmctl:
-        ret = ipc_shmctl((int)f->a0, (int)f->a1, (vaddr_t)f->a2);
+        ret = ipc_shmctl((int)a0, (int)a1, (vaddr_t)a2);
         break;
     case SYS_msgget:
-        ret = ipc_msgget((int32_t)f->a0, (int)f->a1);
+        ret = ipc_msgget((int32_t)a0, (int)a1);
         break;
     case SYS_msgsnd:
-        ret = ipc_msgsnd((int)f->a0, (vaddr_t)f->a1, (size_t)f->a2, (int)f->a3);
+        ret = ipc_msgsnd((int)a0, (vaddr_t)a1, (size_t)a2, (int)a3);
         break;
     case SYS_msgrcv:
-        ret = ipc_msgrcv((int)f->a0, (vaddr_t)f->a1, (size_t)f->a2, (int64_t)f->a3, (int)f->a4);
+        ret = ipc_msgrcv((int)a0, (vaddr_t)a1, (size_t)a2, (int64_t)a3, (int)a4);
         break;
     case SYS_msgctl:
-        ret = ipc_msgctl((int)f->a0, (int)f->a1, (vaddr_t)f->a2);
+        ret = ipc_msgctl((int)a0, (int)a1, (vaddr_t)a2);
         break;
     case SYS_semget:
-        ret = ipc_semget((int32_t)f->a0, (int)f->a1, (int)f->a2);
+        ret = ipc_semget((int32_t)a0, (int)a1, (int)a2);
         break;
     case SYS_semop:
-        ret = ipc_semtimedop((int)f->a0, (vaddr_t)f->a1, (size_t)f->a2, 0);
+        ret = ipc_semtimedop((int)a0, (vaddr_t)a1, (size_t)a2, 0);
         break;
     case SYS_semtimedop:
-        ret = ipc_semtimedop((int)f->a0, (vaddr_t)f->a1, (size_t)f->a2, (vaddr_t)f->a3);
+        ret = ipc_semtimedop((int)a0, (vaddr_t)a1, (size_t)a2, (vaddr_t)a3);
         break;
     case SYS_semctl:
-        ret = ipc_semctl((int)f->a0, (int)f->a1, (int)f->a2, f->a3);
+        ret = ipc_semctl((int)a0, (int)a1, (int)a2, a3);
         break;
     case SYS_mount:
-        ret = sys_mount((vaddr_t)f->a0, (vaddr_t)f->a1, (vaddr_t)f->a2, (unsigned long)f->a3, (vaddr_t)f->a4);
+        ret = sys_mount((vaddr_t)a0, (vaddr_t)a1, (vaddr_t)a2, (unsigned long)a3, (vaddr_t)a4);
         break;
     case SYS_umount2:
-        ret = sys_umount2((vaddr_t)f->a0, (int)f->a1);
+        ret = sys_umount2((vaddr_t)a0, (int)a1);
         break;
     case SYS_pivot_root:
         ret = -EINVAL; // vOS has one mount namespace, whose root stays
         break;
     case SYS_chroot:
-        ret = sys_chroot((vaddr_t)f->a0);
+        ret = sys_chroot((vaddr_t)a0);
         break;
     case SYS_inotify_init1:
-        ret = inotify_init1((int)f->a0);
+        ret = inotify_init1((int)a0);
         break;
     case SYS_inotify_add_watch:
-        ret = sys_inotify_add_watch((int)f->a0, (vaddr_t)f->a1, (uint32_t)f->a2);
+        ret = sys_inotify_add_watch((int)a0, (vaddr_t)a1, (uint32_t)a2);
         break;
     case SYS_inotify_rm_watch:
-        ret = sys_inotify_rm_watch((int)f->a0, (int)f->a1);
+        ret = sys_inotify_rm_watch((int)a0, (int)a1);
         break;
     case SYS_splice:
-        ret = sys_splice((int)f->a0, (vaddr_t)f->a1, (int)f->a2, (vaddr_t)f->a3, (size_t)f->a4, (unsigned)f->a5);
+        ret = sys_splice((int)a0, (vaddr_t)a1, (int)a2, (vaddr_t)a3, (size_t)a4, (unsigned)a5);
         break;
     case SYS_copy_file_range:
-        ret = sys_copy_file_range((int)f->a0, (vaddr_t)f->a1, (int)f->a2, (vaddr_t)f->a3, (size_t)f->a4,
-                                  (unsigned)f->a5);
+        ret = sys_copy_file_range((int)a0, (vaddr_t)a1, (int)a2, (vaddr_t)a3, (size_t)a4,
+                                  (unsigned)a5);
         break;
     case SYS_sendfile:
-        ret = sys_sendfile((int)f->a0, (int)f->a1, (vaddr_t)f->a2, (size_t)f->a3);
+        ret = sys_sendfile((int)a0, (int)a1, (vaddr_t)a2, (size_t)a3);
         break;
     case SYS_epoll_create1:
-        ret = sys_epoll_create1((int)f->a0);
+        ret = sys_epoll_create1((int)a0);
         break;
     case SYS_epoll_ctl:
-        ret = sys_epoll_ctl((int)f->a0, (int)f->a1, (int)f->a2, (vaddr_t)f->a3);
+        ret = sys_epoll_ctl((int)a0, (int)a1, (int)a2, (vaddr_t)a3);
         break;
     case SYS_epoll_pwait:
-        ret = epoll_wait_common((int)f->a0, (vaddr_t)f->a1, (int)f->a2,
-                                (int)f->a3 < 0 ? -1 : (int64_t)(int)f->a3 * 1000000, (vaddr_t)f->a4,
-                                (size_t)f->a5);
+        ret = epoll_wait_common((int)a0, (vaddr_t)a1, (int)a2,
+                                (int)a3 < 0 ? -1 : (int64_t)(int)a3 * 1000000, (vaddr_t)a4,
+                                (size_t)a5);
         break;
     case SYS_epoll_pwait2:
-        ret = sys_epoll_pwait2((int)f->a0, (vaddr_t)f->a1, (int)f->a2, (vaddr_t)f->a3, (vaddr_t)f->a4,
-                               (size_t)f->a5);
+        ret = sys_epoll_pwait2((int)a0, (vaddr_t)a1, (int)a2, (vaddr_t)a3, (vaddr_t)a4,
+                               (size_t)a5);
         break;
     case SYS_ppoll:
-        ret = sys_ppoll((vaddr_t)f->a0, (size_t)f->a1, (vaddr_t)f->a2, (vaddr_t)f->a3);
+        ret = sys_ppoll((vaddr_t)a0, (size_t)a1, (vaddr_t)a2, (vaddr_t)a3);
         break;
     case SYS_readlinkat:
-        ret = sys_readlinkat((int)f->a0, (vaddr_t)f->a1, (vaddr_t)f->a2, (size_t)f->a3);
+        ret = sys_readlinkat((int)a0, (vaddr_t)a1, (vaddr_t)a2, (size_t)a3);
         break;
     case SYS_newfstatat:
-        ret = sys_newfstatat((int)f->a0, (vaddr_t)f->a1, (vaddr_t)f->a2, (int)f->a3);
+        ret = sys_newfstatat((int)a0, (vaddr_t)a1, (vaddr_t)a2, (int)a3);
         break;
     case SYS_fstat:
-        ret = sys_fstat((int)f->a0, (vaddr_t)f->a1);
+        ret = sys_fstat((int)a0, (vaddr_t)a1);
         break;
     case SYS_exit:
-        proc_exit_thread(((int)f->a0 & 0xff) << 8);
+        proc_exit_thread(((int)a0 & 0xff) << 8);
         break;
     case SYS_exit_group:
-        proc_exit_group(((int)f->a0 & 0xff) << 8);
+        proc_exit_group(((int)a0 & 0xff) << 8);
         break;
     case SYS_set_tid_address:
-        proc_current()->clear_child_tid = (vaddr_t)f->a0;
+        proc_current()->clear_child_tid = (vaddr_t)a0;
         ret = (long)proc_current()->pid;
         break;
     case SYS_futex:
         ret = sys_futex(f);
         break;
     case SYS_nanosleep:
-        ret = sys_clock_nanosleep(1, 0, (vaddr_t)f->a0, (vaddr_t)f->a1);
+        ret = sys_clock_nanosleep(1, 0, (vaddr_t)a0, (vaddr_t)a1);
         break;
     case SYS_clock_gettime:
-        ret = sys_clock_gettime((int)f->a0, (vaddr_t)f->a1);
+        ret = sys_clock_gettime((int)a0, (vaddr_t)a1);
         break;
     case SYS_clock_settime:
-        ret = sys_clock_settime((int)f->a0, (vaddr_t)f->a1);
+        ret = sys_clock_settime((int)a0, (vaddr_t)a1);
         break;
     case SYS_clock_getres:
-        ret = sys_clock_getres((int)f->a0, (vaddr_t)f->a1);
+        ret = sys_clock_getres((int)a0, (vaddr_t)a1);
         break;
     case SYS_setpriority:
-        ret = proc_priority((int)f->a0, (int)f->a1, true, (int)f->a2);
+        ret = proc_priority((int)a0, (int)a1, true, (int)a2);
         break;
     case SYS_getpriority:
-        ret = proc_priority((int)f->a0, (int)f->a1, false, 0);
+        ret = proc_priority((int)a0, (int)a1, false, 0);
         break;
     case SYS_reboot:
-        ret = sys_reboot((uint32_t)f->a0, (uint32_t)f->a2);
+        ret = sys_reboot((uint32_t)a0, (uint32_t)a2);
         break;
     case SYS_sethostname:
-        ret = sys_sethostname((vaddr_t)f->a0, (size_t)f->a1);
+        ret = sys_sethostname((vaddr_t)a0, (size_t)a1);
         break;
     case SYS_sysinfo:
-        ret = sys_sysinfo((vaddr_t)f->a0);
+        ret = sys_sysinfo((vaddr_t)a0);
         break;
     case SYS_clock_nanosleep:
-        ret = sys_clock_nanosleep((int)f->a0, (int)f->a1, (vaddr_t)f->a2, (vaddr_t)f->a3);
+        ret = sys_clock_nanosleep((int)a0, (int)a1, (vaddr_t)a2, (vaddr_t)a3);
         break;
     case SYS_getcpu: {
         uint32_t cpu = (uint32_t)smp_hartid(), node = 0;
         paddr_t pt = proc_current()->root_pt;
-        ret = (f->a0 && !copy_to_user(pt, (vaddr_t)f->a0, &cpu, 4)) ||
-              (f->a1 && !copy_to_user(pt, (vaddr_t)f->a1, &node, 4)) ? -EFAULT : 0;
+        ret = (a0 && !copy_to_user(pt, (vaddr_t)a0, &cpu, 4)) ||
+              (a1 && !copy_to_user(pt, (vaddr_t)a1, &node, 4)) ? -EFAULT : 0;
         break;
     }
     case SYS_sched_getaffinity:
-        ret = sys_sched_getaffinity((int)f->a0, (size_t)f->a1, (vaddr_t)f->a2);
+        ret = sys_sched_getaffinity((int)a0, (size_t)a1, (vaddr_t)a2);
         break;
     case SYS_sched_setaffinity:
-        ret = sys_sched_setaffinity((int)f->a0, (size_t)f->a1, (vaddr_t)f->a2);
+        ret = sys_sched_setaffinity((int)a0, (size_t)a1, (vaddr_t)a2);
         break;
     case SYS_sched_setscheduler:
-        ret = sys_sched_setscheduler((int)f->a0, (int)f->a1, (vaddr_t)f->a2);
+        ret = sys_sched_setscheduler((int)a0, (int)a1, (vaddr_t)a2);
         break;
     case SYS_sched_setparam: {
         int prio = 0;
-        ret = !f->a1 ? -EINVAL : !copy_from_user(proc_current()->root_pt, &prio, (vaddr_t)f->a1, sizeof(prio)) ? -EFAULT
-                                : proc_sched_set((int)f->a0, -1, prio);
+        ret = !a1 ? -EINVAL : !copy_from_user(proc_current()->root_pt, &prio, (vaddr_t)a1, sizeof(prio)) ? -EFAULT
+                                : proc_sched_set((int)a0, -1, prio);
         break;
     }
     case SYS_sched_getscheduler:
-        ret = sys_sched_getparam((int)f->a0, 0, true);
+        ret = sys_sched_getparam((int)a0, 0, true);
         break;
     case SYS_sched_getparam:
-        ret = f->a1 ? sys_sched_getparam((int)f->a0, (vaddr_t)f->a1, false) : -EINVAL;
+        ret = a1 ? sys_sched_getparam((int)a0, (vaddr_t)a1, false) : -EINVAL;
         break;
     case SYS_sched_get_priority_max:
-        ret = f->a0 == 1 || f->a0 == 2 ? 99 : (f->a0 == 0 || f->a0 == 3 || f->a0 == 5) ? 0 : -EINVAL;
+        ret = a0 == 1 || a0 == 2 ? 99 : (a0 == 0 || a0 == 3 || a0 == 5) ? 0 : -EINVAL;
         break;
     case SYS_sched_get_priority_min:
-        ret = f->a0 == 1 || f->a0 == 2 ? 1 : (f->a0 == 0 || f->a0 == 3 || f->a0 == 5) ? 0 : -EINVAL;
+        ret = a0 == 1 || a0 == 2 ? 1 : (a0 == 0 || a0 == 3 || a0 == 5) ? 0 : -EINVAL;
         break;
     case SYS_sched_rr_get_interval:
-        ret = sys_sched_rr_get_interval((int)f->a0, (vaddr_t)f->a1);
+        ret = sys_sched_rr_get_interval((int)a0, (vaddr_t)a1);
         break;
     case SYS_sched_yield:
         proc_yield();
         ret = 0;
         break;
     case SYS_kill:
-        ret = proc_send_signal((int)f->a0, (int)f->a1);
+        ret = proc_send_signal((int)a0, (int)a1);
         break;
     case SYS_tkill:
-        ret = proc_send_thread_signal(0, (int)f->a0, (int)f->a1);
+        ret = proc_send_thread_signal(0, (int)a0, (int)a1);
         break;
     case SYS_tgkill:
-        ret = proc_send_thread_signal((int)f->a0, (int)f->a1, (int)f->a2);
+        ret = proc_send_thread_signal((int)a0, (int)a1, (int)a2);
         break;
     case SYS_rt_sigaction:
-        ret = sys_rt_sigaction((int)f->a0, (vaddr_t)f->a1, (vaddr_t)f->a2);
+        ret = sys_rt_sigaction((int)a0, (vaddr_t)a1, (vaddr_t)a2);
         break;
     case SYS_rt_sigprocmask:
-        ret = sys_rt_sigprocmask((int)f->a0, (vaddr_t)f->a1, (vaddr_t)f->a2);
+        ret = sys_rt_sigprocmask((int)a0, (vaddr_t)a1, (vaddr_t)a2);
         break;
     case SYS_rt_sigpending: {
         uint64_t pend = proc_sigpending();
-        ret = copy_to_user(proc_current()->root_pt, (vaddr_t)f->a0, &pend, sizeof(pend)) ? 0 : -EFAULT;
+        ret = copy_to_user(proc_current()->root_pt, (vaddr_t)a0, &pend, sizeof(pend)) ? 0 : -EFAULT;
         break;
     }
     case SYS_rt_sigsuspend:
-        ret = sys_rt_sigsuspend((vaddr_t)f->a0);
+        ret = sys_rt_sigsuspend((vaddr_t)a0);
         break;
     case SYS_rt_sigtimedwait:
-        ret = sys_rt_sigtimedwait((vaddr_t)f->a0, (vaddr_t)f->a1, (vaddr_t)f->a2);
+        ret = sys_rt_sigtimedwait((vaddr_t)a0, (vaddr_t)a1, (vaddr_t)a2);
         break;
     case SYS_rt_sigqueueinfo:
-        ret = sys_rt_sigqueueinfo((int)f->a0, 0, (int)f->a1, (vaddr_t)f->a2);
+        ret = sys_rt_sigqueueinfo((int)a0, 0, (int)a1, (vaddr_t)a2);
         break;
     case SYS_rt_tgsigqueueinfo:
-        ret = (int)f->a1 > 0 ? sys_rt_sigqueueinfo((int)f->a0, (int)f->a1, (int)f->a2, (vaddr_t)f->a3) : -EINVAL;
+        ret = (int)a1 > 0 ? sys_rt_sigqueueinfo((int)a0, (int)a1, (int)a2, (vaddr_t)a3) : -EINVAL;
         break;
     case SYS_sigaltstack:
-        ret = sys_sigaltstack(f, (vaddr_t)f->a0, (vaddr_t)f->a1);
+        ret = sys_sigaltstack(f, (vaddr_t)a0, (vaddr_t)a1);
         break;
     case SYS_setitimer:
-        ret = sys_itimer((int)f->a0, (vaddr_t)f->a1, (vaddr_t)f->a2);
+        ret = sys_itimer((int)a0, (vaddr_t)a1, (vaddr_t)a2);
         break;
     case SYS_getitimer:
-        ret = sys_itimer((int)f->a0, 0, (vaddr_t)f->a1);
+        ret = sys_itimer((int)a0, 0, (vaddr_t)a1);
         break;
     case SYS_timer_create:
-        ret = sys_timer_create((int)f->a0, (vaddr_t)f->a1, (vaddr_t)f->a2);
+        ret = sys_timer_create((int)a0, (vaddr_t)a1, (vaddr_t)a2);
         break;
     case SYS_timer_settime:
-        ret = sys_timer_settime((int)f->a0, (int)f->a1, (vaddr_t)f->a2, (vaddr_t)f->a3);
+        ret = sys_timer_settime((int)a0, (int)a1, (vaddr_t)a2, (vaddr_t)a3);
         break;
     case SYS_timer_gettime:
-        ret = sys_timer_gettime((int)f->a0, (vaddr_t)f->a1);
+        ret = sys_timer_gettime((int)a0, (vaddr_t)a1);
         break;
     case SYS_timer_getoverrun:
-        ret = sys_timer_getoverrun((int)f->a0);
+        ret = sys_timer_getoverrun((int)a0);
         break;
     case SYS_timer_delete:
-        ret = sys_timer_delete((int)f->a0);
+        ret = sys_timer_delete((int)a0);
         break;
     case SYS_eventfd2:
-        ret = sys_eventfd2((uint32_t)f->a0, (int)f->a1);
+        ret = sys_eventfd2((uint32_t)a0, (int)a1);
         break;
     case SYS_signalfd4:
-        ret = sys_signalfd4((int)f->a0, (vaddr_t)f->a1, (size_t)f->a2, (int)f->a3);
+        ret = sys_signalfd4((int)a0, (vaddr_t)a1, (size_t)a2, (int)a3);
         break;
     case SYS_timerfd_create:
-        ret = sys_timerfd_create((int)f->a0, (int)f->a1);
+        ret = sys_timerfd_create((int)a0, (int)a1);
         break;
     case SYS_timerfd_settime:
-        ret = sys_timerfd_settime((int)f->a0, (int)f->a1, (vaddr_t)f->a2, (vaddr_t)f->a3);
+        ret = sys_timerfd_settime((int)a0, (int)a1, (vaddr_t)a2, (vaddr_t)a3);
         break;
     case SYS_timerfd_gettime:
-        ret = sys_timerfd_gettime((int)f->a0, (vaddr_t)f->a1);
+        ret = sys_timerfd_gettime((int)a0, (vaddr_t)a1);
         break;
     case SYS_waitid:
-        ret = sys_waitid((int)f->a0, (int)f->a1, (vaddr_t)f->a2, (int)f->a3);
+        ret = sys_waitid((int)a0, (int)a1, (vaddr_t)a2, (int)a3);
         break;
     case SYS_rt_sigreturn:
         signal_return(f);
@@ -2566,52 +2521,52 @@ void syscall_dispatch(struct trap_frame *f)
         return;
     case SYS_setuid:
     case SYS_setgid:
-        ret = sys_setid(sysno == SYS_setgid, (uint32_t)f->a0);
+        ret = sys_setid(sysno == SYS_setgid, (uint32_t)a0);
         break;
     case SYS_setreuid:
     case SYS_setregid:
-        ret = sys_setreid(sysno == SYS_setregid, (uint32_t)f->a0, (uint32_t)f->a1);
+        ret = sys_setreid(sysno == SYS_setregid, (uint32_t)a0, (uint32_t)a1);
         break;
     case SYS_setresuid:
     case SYS_setresgid:
-        ret = sys_setresid(sysno == SYS_setresgid, (uint32_t)f->a0, (uint32_t)f->a1, (uint32_t)f->a2);
+        ret = sys_setresid(sysno == SYS_setresgid, (uint32_t)a0, (uint32_t)a1, (uint32_t)a2);
         break;
     case SYS_getresuid:
     case SYS_getresgid:
-        ret = sys_getresid(sysno == SYS_getresgid, (vaddr_t)f->a0, (vaddr_t)f->a1, (vaddr_t)f->a2);
+        ret = sys_getresid(sysno == SYS_getresgid, (vaddr_t)a0, (vaddr_t)a1, (vaddr_t)a2);
         break;
     case SYS_getgroups:
-        ret = sys_getgroups((int)f->a0, (vaddr_t)f->a1);
+        ret = sys_getgroups((int)a0, (vaddr_t)a1);
         break;
     case SYS_setgroups:
-        ret = sys_setgroups((int)f->a0, (vaddr_t)f->a1);
+        ret = sys_setgroups((int)a0, (vaddr_t)a1);
         break;
     case SYS_times:
-        ret = sys_times((vaddr_t)f->a0);
+        ret = sys_times((vaddr_t)a0);
         break;
     case SYS_setpgid:
-        ret = proc_setpgid((int)f->a0, (int)f->a1);
+        ret = proc_setpgid((int)a0, (int)a1);
         break;
     case SYS_getpgid:
-        ret = proc_getpgid((int)f->a0);
+        ret = proc_getpgid((int)a0);
         break;
     case SYS_getsid:
-        ret = proc_getsid((int)f->a0);
+        ret = proc_getsid((int)a0);
         break;
     case SYS_setsid:
         ret = proc_setsid();
         break;
     case SYS_uname:
-        ret = sys_uname((vaddr_t)f->a0);
+        ret = sys_uname((vaddr_t)a0);
         break;
     case SYS_getrusage:
-        ret = sys_getrusage((int)f->a0, (vaddr_t)f->a1);
+        ret = sys_getrusage((int)a0, (vaddr_t)a1);
         break;
     case SYS_umask:
-        ret = (long)proc_umask((uint32_t)f->a0);
+        ret = (long)proc_umask((uint32_t)a0);
         break;
     case SYS_gettimeofday:
-        ret = sys_gettimeofday((vaddr_t)f->a0);
+        ret = sys_gettimeofday((vaddr_t)a0);
         break;
     case SYS_getpid:
         ret = (long)proc_current()->tgid;
@@ -2620,59 +2575,59 @@ void syscall_dispatch(struct trap_frame *f)
         ret = (long)proc_current()->pid;
         break;
     case SYS_socket:
-        ret = sys_socket((int)f->a0, (int)f->a1, (int)f->a2);
+        ret = sys_socket((int)a0, (int)a1, (int)a2);
         break;
     case SYS_socketpair:
-        ret = sys_socketpair((int)f->a0, (int)f->a1, (int)f->a2, (vaddr_t)f->a3);
+        ret = sys_socketpair((int)a0, (int)a1, (int)a2, (vaddr_t)a3);
         break;
     case SYS_bind:
-        ret = sys_bind((int)f->a0, (vaddr_t)f->a1, (uint32_t)f->a2);
+        ret = sys_bind((int)a0, (vaddr_t)a1, (uint32_t)a2);
         break;
     case SYS_listen:
-        ret = sys_listen((int)f->a0, (int)f->a1);
+        ret = sys_listen((int)a0, (int)a1);
         break;
     case SYS_accept:
     case SYS_accept4:
-        ret = sys_accept((int)f->a0, (vaddr_t)f->a1, (vaddr_t)f->a2,
-                         sysno == SYS_accept4 ? (int)f->a3 : 0);
+        ret = sys_accept((int)a0, (vaddr_t)a1, (vaddr_t)a2,
+                         sysno == SYS_accept4 ? (int)a3 : 0);
         break;
     case SYS_connect:
-        ret = sys_connect((int)f->a0, (vaddr_t)f->a1, (uint32_t)f->a2);
+        ret = sys_connect((int)a0, (vaddr_t)a1, (uint32_t)a2);
         break;
     case SYS_getsockname:
-        ret = sys_getsockname((int)f->a0, (vaddr_t)f->a1, (vaddr_t)f->a2, false);
+        ret = sys_getsockname((int)a0, (vaddr_t)a1, (vaddr_t)a2, false);
         break;
     case SYS_getpeername:
-        ret = sys_getsockname((int)f->a0, (vaddr_t)f->a1, (vaddr_t)f->a2, true);
+        ret = sys_getsockname((int)a0, (vaddr_t)a1, (vaddr_t)a2, true);
         break;
     case SYS_sendto:
-        ret = sys_sendto((int)f->a0, (vaddr_t)f->a1, (size_t)f->a2,
-                         (int)f->a3, (vaddr_t)f->a4, (uint32_t)f->a5);
+        ret = sys_sendto((int)a0, (vaddr_t)a1, (size_t)a2,
+                         (int)a3, (vaddr_t)a4, (uint32_t)a5);
         break;
     case SYS_recvfrom:
-        ret = sys_recvfrom((int)f->a0, (vaddr_t)f->a1, (size_t)f->a2,
-                           (int)f->a3, (vaddr_t)f->a4, (vaddr_t)f->a5);
+        ret = sys_recvfrom((int)a0, (vaddr_t)a1, (size_t)a2,
+                           (int)a3, (vaddr_t)a4, (vaddr_t)a5);
         break;
     case SYS_sendmsg:
-        ret = sys_sendmsg((int)f->a0, (vaddr_t)f->a1, (int)f->a2);
+        ret = sys_sendmsg((int)a0, (vaddr_t)a1, (int)a2);
         break;
     case SYS_recvmsg:
-        ret = sys_recvmsg((int)f->a0, (vaddr_t)f->a1, (int)f->a2);
+        ret = sys_recvmsg((int)a0, (vaddr_t)a1, (int)a2);
         break;
     case SYS_sendmmsg:
-        ret = sys_sendmmsg((int)f->a0, (vaddr_t)f->a1, (uint32_t)f->a2, (int)f->a3);
+        ret = sys_sendmmsg((int)a0, (vaddr_t)a1, (uint32_t)a2, (int)a3);
         break;
     case SYS_recvmmsg:
-        ret = sys_recvmmsg((int)f->a0, (vaddr_t)f->a1, (uint32_t)f->a2, (int)f->a3, (vaddr_t)f->a4);
+        ret = sys_recvmmsg((int)a0, (vaddr_t)a1, (uint32_t)a2, (int)a3, (vaddr_t)a4);
         break;
     case SYS_setsockopt:
-        ret = sys_setsockopt((int)f->a0, (int)f->a1, (int)f->a2, (vaddr_t)f->a3, (uint32_t)f->a4);
+        ret = sys_setsockopt((int)a0, (int)a1, (int)a2, (vaddr_t)a3, (uint32_t)a4);
         break;
     case SYS_getsockopt:
-        ret = sys_getsockopt((int)f->a0, (int)f->a1, (int)f->a2, (vaddr_t)f->a3, (vaddr_t)f->a4);
+        ret = sys_getsockopt((int)a0, (int)a1, (int)a2, (vaddr_t)a3, (vaddr_t)a4);
         break;
     case SYS_shutdown:
-        ret = sys_shutdown((int)f->a0, (int)f->a1);
+        ret = sys_shutdown((int)a0, (int)a1);
         break;
     case SYS_getppid:
         ret = (long)proc_current()->parent_pid;
@@ -2690,16 +2645,16 @@ void syscall_dispatch(struct trap_frame *f)
         ret = (long)proc_current()->group->egid;
         break;
     case SYS_brk:
-        ret = (long)mm_brk(proc_current()->group->mm, (vaddr_t)f->a0);
+        ret = (long)mm_brk(proc_current()->group->mm, (vaddr_t)a0);
         break;
     case SYS_munmap:
-        ret = mm_munmap(proc_current()->group->mm, (vaddr_t)f->a0, (size_t)f->a1);
+        ret = mm_munmap(proc_current()->group->mm, (vaddr_t)a0, (size_t)a1);
         break;
     case SYS_mremap:
-        ret = mm_mremap(proc_current()->group->mm, (vaddr_t)f->a0, (size_t)f->a1, (size_t)f->a2, (int)f->a3);
+        ret = mm_mremap(proc_current()->group->mm, (vaddr_t)a0, (size_t)a1, (size_t)a2, (int)a3);
         break;
     case SYS_msync:
-        ret = mm_msync(proc_current()->group->mm, (vaddr_t)f->a0, (size_t)f->a1);
+        ret = mm_msync(proc_current()->group->mm, (vaddr_t)a0, (size_t)a1);
         break;
     case SYS_mlock:
     case SYS_munlock:
@@ -2708,15 +2663,15 @@ void syscall_dispatch(struct trap_frame *f)
         ret = 0; // Pages are never swapped out
         break;
     case SYS_clone: {
-        uint64_t flags = f->a0;
-        ret = proc_clone(f, flags, (vaddr_t)f->a1, (vaddr_t)f->a2, f->a3, (vaddr_t)f->a4);
+        uint64_t flags = a0;
+        ret = proc_clone(f, flags, (vaddr_t)a1, (vaddr_t)a2, a3, (vaddr_t)a4);
         if (ret > 0 && proc_current()->tracer) {
             ptrace_note_clone(flags, (int)ret);
         }
         break;
     }
     case SYS_execve:
-        ret = sys_execve(f, (vaddr_t)f->a0, (vaddr_t)f->a1, (vaddr_t)f->a2);
+        ret = sys_execve(f, (vaddr_t)a0, (vaddr_t)a1, (vaddr_t)a2);
         if (ret == 0) {
             if (proc_current()->tracer) {
                 ptrace_note_exec(proc_current()->pid);
@@ -2727,63 +2682,63 @@ void syscall_dispatch(struct trap_frame *f)
     case SYS_personality: {
         struct proc_group *g = proc_current()->group;
         ret = g->personality;
-        if ((uint32_t)f->a0 != 0xffffffffU) {
-            g->personality = (uint32_t)f->a0;
+        if ((uint32_t)a0 != 0xffffffffU) {
+            g->personality = (uint32_t)a0;
         }
         break;
     }
     case SYS_ptrace:
-        ret = proc_ptrace((long)f->a0, (int)f->a1, (vaddr_t)f->a2, f->a3);
+        ret = proc_ptrace((long)a0, (int)a1, (vaddr_t)a2, a3);
         break;
     case SYS_process_vm_readv:
     case SYS_process_vm_writev:
-        ret = proc_process_vm((int)f->a0, (vaddr_t)f->a1, (size_t)f->a2, (vaddr_t)f->a3, (size_t)f->a4, f->a5,
+        ret = proc_process_vm((int)a0, (vaddr_t)a1, (size_t)a2, (vaddr_t)a3, (size_t)a4, a5,
                               sysno == SYS_process_vm_writev);
         break;
     case SYS_mmap:
-        ret = sys_mmap((vaddr_t)f->a0, (size_t)f->a1, (int)f->a2, (int)f->a3, (int)f->a4, (int64_t)f->a5);
+        ret = sys_mmap((vaddr_t)a0, (size_t)a1, (int)a2, (int)a3, (int)a4, (int64_t)a5);
         break;
     case SYS_mprotect:
-        ret = mm_mprotect(proc_current()->group->mm, (vaddr_t)f->a0, (size_t)f->a1, (int)f->a2);
+        ret = mm_mprotect(proc_current()->group->mm, (vaddr_t)a0, (size_t)a1, (int)a2);
         break;
     case SYS_madvise:
-        ret = mm_madvise(proc_current()->group->mm, (vaddr_t)f->a0, (size_t)f->a1, (int)f->a2);
+        ret = mm_madvise(proc_current()->group->mm, (vaddr_t)a0, (size_t)a1, (int)a2);
         break;
     case SYS_membarrier:
-        ret = sys_membarrier((int)f->a0, (unsigned)f->a1);
+        ret = sys_membarrier((int)a0, (unsigned)a1);
         break;
     case SYS_prctl:
-        ret = sys_prctl((int)f->a0, f->a1);
+        ret = sys_prctl((int)a0, a1);
         break;
     case SYS_prlimit64:
-        ret = sys_prlimit64((int)f->a0, (int)f->a1, (vaddr_t)f->a2, (vaddr_t)f->a3);
+        ret = sys_prlimit64((int)a0, (int)a1, (vaddr_t)a2, (vaddr_t)a3);
         break;
     case SYS_getrandom:
-        ret = sys_getrandom((vaddr_t)f->a0, (size_t)f->a1);
+        ret = sys_getrandom((vaddr_t)a0, (size_t)a1);
         break;
     case SYS_wait4:
-        ret = sys_wait4((int)f->a0, (vaddr_t)f->a1, (int)f->a2, (vaddr_t)f->a3);
+        ret = sys_wait4((int)a0, (vaddr_t)a1, (int)a2, (vaddr_t)a3);
         break;
     case SYS_vos_spawn:
-        ret = sys_vos_spawn_common((vaddr_t)f->a0, (vaddr_t)f->a1, 0);
+        ret = sys_vos_spawn_common((vaddr_t)a0, (vaddr_t)a1, 0);
         break;
     case SYS_vos_spawn_ex:
-        ret = sys_vos_spawn_common((vaddr_t)f->a0, (vaddr_t)f->a1, (vaddr_t)f->a2);
+        ret = sys_vos_spawn_common((vaddr_t)a0, (vaddr_t)a1, (vaddr_t)a2);
         break;
     default: {
         // Report each missing call once: programs that probe for one may retry it in a loop.
         static uint64_t reported[8];
         uint64_t bit = 1UL << (sysno % 64);
         if (sysno < 0 || sysno >= 512 || !(__atomic_fetch_or(&reported[sysno / 64], bit, __ATOMIC_RELAXED) & bit)) {
-            printf("[SYSCALL] unimplemented sysno=%ld (pid=%d, sepc=%lx)\n",
-                   sysno, proc_current()->pid, f->sepc);
+            printf("[SYSCALL] unimplemented sysno=%ld (pid=%d, pc=%lx)\n",
+                   sysno, proc_current()->pid, arch_user_pc(f));
         }
         ret = -ENOSYS;
         break;
     }
     }
 
-    f->a0 = (uint64_t)ret;
+    arch_syscall_set_ret(f, (uint64_t)ret);
     proc_current()->restarting = false;
     proc_release_held();
 }

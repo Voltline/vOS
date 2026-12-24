@@ -1,10 +1,9 @@
 // FILE: kernel/core/smp.c
-// SMP per-CPU management, interrupt-safe spinlocks, and OpenSBI HSM secondary hart bring-up
+// SMP per-CPU management, interrupt-safe spinlocks, and secondary CPU bring-up
 
 #include "smp.h"
 #include "kernel.h"
 #include "mm.h"
-#include "plic.h"
 #include "proc.h"
 #include "syscall.h"
 #include "trap.h"
@@ -26,7 +25,7 @@ void smp_init_boot_hart(uint64_t hartid)
         cpus[i].hartid = i;
     }
     cpus[hartid].online = true;
-    __asm__ __volatile__("mv tp, %0" :: "r"(hartid));
+    arch_set_cpu_id(hartid);
 }
 
 struct cpu *smp_cpu(void)
@@ -60,9 +59,7 @@ int smp_online_count(void)
 
 void smp_send_ipi(uint64_t hart_mask)
 {
-    if (hart_mask) {
-        sbi_call((long)hart_mask, 0, 0, 0, 0, 0, 0, SBI_EID_IPI);
-    }
+    arch_send_ipi(hart_mask);
 }
 
 static uint64_t other_harts(void)
@@ -83,22 +80,16 @@ void smp_kick_others(void)
     smp_send_ipi(other_harts());
 }
 
-// Flush stale user translations on all other harts (handled by M-mode firmware).
+// Flush stale user translations on all other harts.
 void smp_tlb_shootdown(void)
 {
-    uint64_t mask = other_harts();
-    if (mask) {
-        sbi_call((long)mask, 0, 0, -1, 0, 0, SBI_FID_REMOTE_SFENCE_VMA, SBI_EID_RFENCE);
-    }
+    arch_remote_tlb_flush(other_harts());
 }
 
 void smp_sync_instructions(void)
 {
-    __asm__ __volatile__("fence.i" ::: "memory");
-    uint64_t mask = other_harts();
-    if (mask) {
-        sbi_call((long)mask, 0, 0, 0, 0, 0, SBI_FID_REMOTE_FENCE_I, SBI_EID_RFENCE);
-    }
+    arch_icache_sync_local();
+    arch_remote_icache_sync(other_harts());
 }
 
 static volatile uint64_t barrier_gen;
@@ -108,7 +99,8 @@ static volatile uint64_t barrier_gen;
 void smp_barrier_ack(void)
 {
     uint64_t gen = __atomic_load_n(&barrier_gen, __ATOMIC_ACQUIRE);
-    __asm__ __volatile__("fence rw, rw\n\tfence.i" ::: "memory");
+    arch_mb();
+    arch_icache_sync_local();
     __atomic_store_n(&smp_cpu()->barrier_seen, gen, __ATOMIC_RELEASE);
 }
 
@@ -117,7 +109,7 @@ void smp_barrier_ack(void)
 // the scheduler's locks, which order memory as well.
 void smp_barrier_all(void)
 {
-    __asm__ __volatile__("fence rw, rw" ::: "memory");
+    arch_mb();
     uint64_t gen = __atomic_add_fetch(&barrier_gen, 1, __ATOMIC_ACQ_REL);
     uint64_t mask = other_harts();
     smp_send_ipi(mask);
@@ -126,16 +118,17 @@ void smp_barrier_all(void)
             smp_barrier_ack(); // Two harts doing this at once must not wait for each other
         }
     }
-    __asm__ __volatile__("fence rw, rw\n\tfence.i" ::: "memory");
+    arch_mb();
+    arch_icache_sync_local();
 }
 
 void push_off(void)
 {
-    uint64_t sstatus = READ_CSR(sstatus);
-    WRITE_CSR(sstatus, sstatus & ~SSTATUS_SIE);
+    bool enabled = arch_irq_enabled();
+    arch_irq_disable();
     struct cpu *c = smp_cpu();
     if (c->noff == 0) {
-        c->intena = (sstatus & SSTATUS_SIE) != 0;
+        c->intena = enabled;
     }
     c->noff++;
 }
@@ -148,7 +141,7 @@ void pop_off(void)
     }
     c->noff--;
     if (c->noff == 0 && c->intena) {
-        WRITE_CSR(sstatus, READ_CSR(sstatus) | SSTATUS_SIE);
+        arch_irq_enable();
     }
 }
 
@@ -172,14 +165,13 @@ void spin_unlock(struct spinlock *lk)
     pop_off();
 }
 
-__attribute__((used))
-static void secondary_main(uint64_t hartid)
+void secondary_main(uint64_t hartid)
 {
-    __asm__ __volatile__("mv tp, %0" :: "r"(hartid));
-    trap_init();
+    arch_set_cpu_id(hartid);
+    arch_trap_init();
     vmm_switch(vmm_kernel_root());
     proc_init_secondary(hartid);
-    plic_init_hart(hartid);
+    arch_irq_init_cpu(hartid);
     timer_init();
 
     __atomic_store_n(&cpus[hartid].online, true, __ATOMIC_RELEASE);
@@ -192,27 +184,16 @@ static void secondary_main(uint64_t hartid)
 // One iteration of a hart's idle loop: run a process, or sleep until an interrupt.
 void smp_idle(void)
 {
-    WRITE_CSR(sstatus, READ_CSR(sstatus) & ~SSTATUS_SIE);
+    arch_irq_disable();
     if (!proc_run_one()) {
-        // wfi also completes for interrupts that are pending while masked, so a wakeup
+        // Waiting also completes for interrupts that are pending while masked, so a wakeup
         // between the check above and here is not lost.
-        __asm__ __volatile__("wfi");
+        arch_wait_for_interrupt();
     }
     // Open a window for pending interrupts to be taken.
-    WRITE_CSR(sstatus, READ_CSR(sstatus) | SSTATUS_SIE);
-    __asm__ __volatile__("nop");
-    WRITE_CSR(sstatus, READ_CSR(sstatus) & ~SSTATUS_SIE);
-}
-
-__attribute__((naked))
-static void secondary_boot(void)
-{
-    // OpenSBI HSM enters with a0 = hartid, a1 = opaque (top of secondary stack).
-    __asm__ __volatile__(
-        "mv tp, a0\n"
-        "mv sp, a1\n"
-        "j secondary_main\n"
-    );
+    arch_irq_enable();
+    arch_nop();
+    arch_irq_disable();
 }
 
 void smp_start_secondary_harts(uint64_t boot_hartid)
@@ -222,8 +203,7 @@ void smp_start_secondary_harts(uint64_t boot_hartid)
             continue;
         }
         uint64_t stack_top = (uint64_t)(uintptr_t)&secondary_stacks[h][sizeof(secondary_stacks[h])];
-        struct sbiret r = sbi_hart_start(h, (paddr_t)(uintptr_t)secondary_boot, stack_top);
-        if (r.error == 0) {
+        if (arch_start_cpu(h, stack_top)) {
             // Wait briefly for secondary hart to come online
             for (volatile uint64_t spin = 0; spin < 5000000UL; spin++) {
                 if (__atomic_load_n(&cpus[h].online, __ATOMIC_ACQUIRE)) {

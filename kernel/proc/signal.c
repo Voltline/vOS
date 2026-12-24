@@ -1,38 +1,12 @@
 // FILE: kernel/proc/signal.c
 // POSIX signals: generation, stop/continue, delivery on Linux-layout frames, and sigreturn
+// (the frame layout is the architecture's sigframe.h)
 
 #include "proc_internal.h"
 #include "kernel.h"
 #include "mm.h"
 #include "syscall.h"
-
-// ===== User ABI (matches Linux and musl on riscv64) =====
-
-struct rt_ucontext {
-    uint64_t uc_flags;
-    uint64_t uc_link;
-    uint64_t ss_sp;
-    int32_t ss_flags;
-    uint32_t ss_pad;
-    uint64_t ss_size;
-    uint64_t uc_sigmask[16];
-    uint64_t pad;
-    uint64_t gregs[32]; // pc, x1..x31
-    uint64_t fpregs[66]; // f0..f31, fcsr, then room for the Q extension
-} __attribute__((aligned(16)));
-
-struct rt_sigframe {
-    uint32_t info[32]; // siginfo_t
-    struct rt_ucontext uc;
-};
-
-// trap_frame word index of x1..x31
-static const uint8_t greg_index[32] = {
-    [1] = 0, [2] = 30, [3] = 1, [4] = 2, [5] = 3, [6] = 4, [7] = 5, [8] = 18, [9] = 19,
-    [10] = 10, [11] = 11, [12] = 12, [13] = 13, [14] = 14, [15] = 15, [16] = 16, [17] = 17,
-    [18] = 20, [19] = 21, [20] = 22, [21] = 23, [22] = 24, [23] = 25, [24] = 26, [25] = 27,
-    [26] = 28, [27] = 29, [28] = 6, [29] = 7, [30] = 8, [31] = 9,
-};
+#include "sigframe.h"
 
 void siginfo_to_user(uint32_t out[32], int sig, const struct ksiginfo *info)
 {
@@ -551,15 +525,15 @@ long proc_sigtimedwait(uint64_t set, uint64_t deadline, struct ksiginfo *info)
 
 static void restart_syscall(struct trap_frame *f, struct process *p)
 {
-    f->a0 = p->syscall_a0;
-    f->sepc -= 4;
+    arch_syscall_set_arg0(f, p->syscall_a0);
+    arch_set_user_pc(f, arch_user_pc(f) - ARCH_SYSCALL_INSN_SIZE);
     p->restarting = true;
 }
 
 static bool push_frame(struct trap_frame *f, struct process *p, int sig,
                        const struct proc_sigaction *sa, const struct ksiginfo *info, uint64_t mask)
 {
-    vaddr_t sp = f->sp;
+    vaddr_t sp = arch_user_sp(f);
     bool on_alt = p->altstack_size != 0 && sp > p->altstack_sp &&
                   sp - p->altstack_sp <= p->altstack_size;
     if ((sa->flags & SA_ONSTACK) && p->altstack_size != 0 && !on_alt) {
@@ -574,22 +548,12 @@ static bool push_frame(struct trap_frame *f, struct process *p, int sig,
     sf.uc.ss_size = p->altstack_size;
     sf.uc.ss_flags = p->altstack_size == 0 ? SS_DISABLE : on_alt ? SS_ONSTACK : 0;
     sf.uc.uc_sigmask[0] = mask;
-    const uint64_t *regs = (const uint64_t *)(const void *)f;
-    sf.uc.gregs[0] = f->sepc;
-    for (int i = 1; i < 32; i++) {
-        sf.uc.gregs[i] = regs[greg_index[i]];
-    }
-    fp_save(sf.uc.fpregs);
+    arch_sigframe_save(&sf, f);
     if (!copy_to_user(p->root_pt, frame_va, &sf, sizeof(sf))) {
         return false;
     }
 
-    f->sp = frame_va;
-    f->ra = USER_SIGTRAMP_VA;
-    f->sepc = sa->handler;
-    f->a0 = (uint64_t)sig;
-    f->a1 = frame_va + offsetof(struct rt_sigframe, info);
-    f->a2 = frame_va + offsetof(struct rt_sigframe, uc);
+    arch_signal_enter(f, frame_va, sa->handler, sig);
     return true;
 }
 
@@ -618,7 +582,7 @@ void signal_deliver(struct trap_frame *f)
     if (!g) {
         return;
     }
-    long result = p->in_syscall ? (long)f->a0 : 0;
+    long result = p->in_syscall ? (long)arch_syscall_ret(f) : 0;
     bool interrupted = result == -ERESTARTSYS || result == -ERESTARTNOHAND;
 
     spin_lock(&proc_lock);
@@ -695,7 +659,7 @@ void signal_deliver(struct trap_frame *f)
             if (result == -ERESTARTSYS && (sa.flags & SA_RESTART)) {
                 restart_syscall(f, p);
             } else {
-                f->a0 = (uint64_t)-EINTR;
+                arch_syscall_set_ret(f, (uint64_t)-EINTR);
             }
         }
         if (sa.flags & SA_RESETHAND) {
@@ -730,14 +694,9 @@ void signal_return(struct trap_frame *f)
 {
     struct process *p = proc_current();
     struct rt_sigframe sf;
-    if (!copy_from_user(p->root_pt, &sf, f->sp, sizeof(sf))) {
+    if (!copy_from_user(p->root_pt, &sf, arch_user_sp(f), sizeof(sf))) {
         proc_exit_group(SIGSEGV);
     }
-    uint64_t *regs = (uint64_t *)(void *)f;
-    f->sepc = sf.uc.gregs[0] & ~1UL;
-    for (int i = 1; i < 32; i++) {
-        regs[greg_index[i]] = sf.uc.gregs[i];
-    }
-    fp_restore(sf.uc.fpregs);
+    arch_sigframe_restore(f, &sf);
     p->sig_mask = sf.uc.uc_sigmask[0] & ~SIG_UNMASKABLE;
 }

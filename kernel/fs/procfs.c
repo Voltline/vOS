@@ -68,7 +68,7 @@ static void put_hundredths(struct text *t, uint64_t v, const char *end)
 
 static uint64_t to_ticks(uint64_t timebase_units)
 {
-    return timebase_units / TIMER_INTERVAL;
+    return timebase_units / ARCH_TICK_INTERVAL;
 }
 
 static void show_meminfo(struct text *t)

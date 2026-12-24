@@ -25,17 +25,13 @@ static uint64_t realtime_offset; // Wall-clock time at boot, in nanoseconds
 
 uint64_t monotonic_ns(void)
 {
-    return read_time() * (NSEC_PER_SEC / TIMEBASE_HZ);
+    return arch_ticks_to_ns(arch_time());
 }
 
 static uint64_t realtime_base(void)
 {
     if (realtime_offset == 0) {
-        // Goldfish RTC: reading the low word latches the high word.
-        volatile uint32_t *rtc = (volatile uint32_t *)MMIO_VA(0x00101000UL);
-        uint64_t lo = rtc[0];
-        uint64_t hi = rtc[1];
-        realtime_offset = ((hi << 32) | lo) - monotonic_ns();
+        realtime_offset = arch_rtc_ns() - monotonic_ns();
     }
     return realtime_offset;
 }
@@ -57,7 +53,7 @@ static bool clock_counts(int clock, const struct process *p)
 static uint64_t running_slices(int clock, int *running)
 {
     uint64_t sum = 0;
-    uint64_t now = read_time();
+    uint64_t now = arch_time();
     struct cpu *self = smp_cpu();
     *running = 0;
     for (uint64_t h = 0; h < SMP_MAX_HARTS; h++) {
@@ -93,7 +89,7 @@ static bool cpu_clock_locked(int clock, uint64_t *ns)
         uint64_t sys = thread ? p->stime : p->group->stime;
         int running;
         uint64_t slices = running_slices(clock, &running);
-        *ns = ((user_only ? user : user + sys) + slices) * (NSEC_PER_SEC / TIMEBASE_HZ);
+        *ns = arch_ticks_to_ns((user_only ? user : user + sys) + slices);
         return true;
     }
     return false;
@@ -233,7 +229,7 @@ long sys_clock_getres(int id, vaddr_t res_va)
 {
     int clock;
     int err = resolve_clock(id, &clock);
-    return err != 0 || res_va == 0 ? err : write_timespec(res_va, NSEC_PER_SEC / TIMEBASE_HZ);
+    return err != 0 || res_va == 0 ? err : write_timespec(res_va, arch_ticks_to_ns(1) ? arch_ticks_to_ns(1) : 1);
 }
 
 // ===== Sleeping =====
