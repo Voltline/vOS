@@ -541,15 +541,20 @@ static bool push_frame(struct trap_frame *f, struct process *p, int sig,
     }
     vaddr_t frame_va = (sp - sizeof(struct rt_sigframe)) & ~15UL;
 
-    struct rt_sigframe sf;
-    memset(&sf, 0, sizeof(sf));
-    siginfo_to_user(sf.info, sig, info);
-    sf.uc.ss_sp = p->altstack_sp;
-    sf.uc.ss_size = p->altstack_size;
-    sf.uc.ss_flags = p->altstack_size == 0 ? SS_DISABLE : on_alt ? SS_ONSTACK : 0;
-    sf.uc.uc_sigmask[0] = mask;
-    arch_sigframe_save(&sf, f);
-    if (!copy_to_user(p->root_pt, frame_va, &sf, sizeof(sf))) {
+    // Frames with room for vector registers are too large for the kernel stack.
+    struct rt_sigframe *sf = kzalloc(sizeof(*sf));
+    if (!sf) {
+        return false;
+    }
+    siginfo_to_user(sf->info, sig, info);
+    sf->uc.ss_sp = p->altstack_sp;
+    sf->uc.ss_size = p->altstack_size;
+    sf->uc.ss_flags = p->altstack_size == 0 ? SS_DISABLE : on_alt ? SS_ONSTACK : 0;
+    sf->uc.uc_sigmask[0] = mask;
+    arch_sigframe_save(sf, f);
+    bool ok = copy_to_user(p->root_pt, frame_va, sf, sizeof(*sf));
+    kfree(sf);
+    if (!ok) {
         return false;
     }
 
@@ -693,10 +698,12 @@ void signal_deliver(struct trap_frame *f)
 void signal_return(struct trap_frame *f)
 {
     struct process *p = proc_current();
-    struct rt_sigframe sf;
-    if (!copy_from_user(p->root_pt, &sf, arch_user_sp(f), sizeof(sf))) {
+    struct rt_sigframe *sf = kzalloc(sizeof(*sf));
+    if (!sf || !copy_from_user(p->root_pt, sf, arch_user_sp(f), sizeof(*sf))) {
+        kfree(sf);
         proc_exit_group(SIGSEGV);
     }
-    arch_sigframe_restore(f, &sf);
-    p->sig_mask = sf.uc.uc_sigmask[0] & ~SIG_UNMASKABLE;
+    arch_sigframe_restore(f, sf);
+    p->sig_mask = sf->uc.uc_sigmask[0] & ~SIG_UNMASKABLE;
+    kfree(sf);
 }

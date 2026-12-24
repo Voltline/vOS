@@ -202,6 +202,7 @@ struct trap_frame;
 #define SYS_renameat2       276
 #define SYS_getrandom       278
 #define SYS_membarrier      283
+#define SYS_riscv_flush_icache 259 // RISC-V only (arch_specific_syscall + 15)
 #define SYS_epoll_pwait2    441
 #define SYS_prctl           167
 #define SYS_faccessat2      439

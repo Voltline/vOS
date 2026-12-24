@@ -136,6 +136,19 @@ static int t_cow(void)
     return 0;
 }
 
+// Machine code for "return 42", "return 7", and the return itself
+#if defined(__aarch64__)
+#define INSN_RET_42 0x52800540U // mov w0, #42
+#define INSN_RET_7  0x528000e0U // mov w0, #7
+#define INSN_RET    0xd65f03c0U // ret
+#define SYNC_CODE(p, n) __builtin___clear_cache((char *)(p), (char *)(p) + (n))
+#elif defined(__riscv)
+#define INSN_RET_42 0x02a00513U // li a0, 42
+#define INSN_RET_7  0x00700513U // li a0, 7
+#define INSN_RET    0x00008067U // ret
+#define SYNC_CODE(p, n) ((void)(p), (void)(n)) // The kernel does it in mprotect()
+#endif
+
 static int t_protect(void)
 {
     char *p = anon(4 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE);
@@ -161,13 +174,17 @@ static int t_protect(void)
     CHECK(q == p && q[0] == 0);
     // Pages can be made executable after being written.
     unsigned *code = anon(PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE);
-    code[0] = 0x02a00513; // li a0, 42
-    code[1] = 0x00008067; // ret
-    CHECK(mprotect(code, PAGE, PROT_READ | PROT_EXEC) == 0 && ((int (*)(void))code)() == 42);
+    code[0] = INSN_RET_42;
+    code[1] = INSN_RET;
+    CHECK(mprotect(code, PAGE, PROT_READ | PROT_EXEC) == 0);
+    SYNC_CODE(code, 8);
+    CHECK(((int (*)(void))code)() == 42);
     DIES(poke, code, SIGSEGV);
     CHECK(mprotect(code, PAGE, PROT_READ | PROT_WRITE) == 0);
-    code[0] = 0x00700513; // li a0, 7
-    CHECK(mprotect(code, PAGE, PROT_READ | PROT_EXEC) == 0 && ((int (*)(void))code)() == 7);
+    code[0] = INSN_RET_7;
+    CHECK(mprotect(code, PAGE, PROT_READ | PROT_EXEC) == 0);
+    SYNC_CODE(code, 8);
+    CHECK(((int (*)(void))code)() == 7);
     close(fd);
     return 0;
 }

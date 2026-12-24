@@ -4,6 +4,7 @@
 #pragma once
 
 #include "common.h"
+#include "arch_impl.h"
 
 // Open flags (Linux asm-generic/fcntl.h)
 #define O_RDONLY    00000000
@@ -16,8 +17,8 @@
 #define O_TRUNC     00001000
 #define O_APPEND    00002000
 #define O_NONBLOCK  00004000
-#define O_DIRECTORY 00200000
-#define O_NOFOLLOW  00400000
+#define O_DIRECTORY ARCH_O_DIRECTORY // These two differ between architectures
+#define O_NOFOLLOW  ARCH_O_NOFOLLOW
 #define O_PATH      010000000
 #define O_CLOEXEC   02000000
 

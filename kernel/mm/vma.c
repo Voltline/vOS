@@ -355,6 +355,9 @@ static void set_pte(struct mm *mm, uint64_t *pte, uint64_t value)
     mm->resident_pages++;
     mm->minflt++;
     mm->peak_resident = mm->resident_pages > mm->peak_resident ? mm->resident_pages : mm->peak_resident;
+    if (pte_flags(value) & PTE_X) {
+        arch_code_written(pte_pa(value), PAGE_SIZE);
+    }
     if (is_current(mm)) {
         arch_tlb_flush_all();
         if (pte_flags(value) & PTE_X) {
@@ -529,6 +532,7 @@ long mm_access(struct mm *mm, vaddr_t va, void *buf, size_t len, bool write)
             memcpy(p + done, mem, n);
         }
         if (write && (v->prot & PROT_EXEC)) {
+            arch_code_written((paddr_t)(uintptr_t)mem, n);
             smp_sync_instructions();
         }
         va += n;

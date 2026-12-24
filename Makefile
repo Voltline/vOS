@@ -3,12 +3,21 @@
 # Target architecture: the kernel's kernel/arch/$(ARCH)/ and the userland triple
 ARCH ?= riscv64
 
+# RISC-V builds go to build/ and sysroot/; other architectures to build/<arch>/.
+ifeq ($(ARCH),riscv64)
 BUILD_DIR  := build
 SYSROOT    := sysroot
+else
+BUILD_DIR  := build/$(ARCH)
+SYSROOT    := $(BUILD_DIR)/sysroot
+endif
+export VOS_ARCH := $(ARCH)
+export VOS_SYSROOT := $(abspath $(SYSROOT))
 KERNEL_DIR := kernel
 USER_DIR   := user
 
 KERNEL_ELF := $(BUILD_DIR)/kernel.elf
+KERNEL_IMG := $(BUILD_DIR)/kernel.img # Linux arm64 Image, for AArch64
 KERNEL_MAP := $(BUILD_DIR)/kernel.map
 DISK_IMG   := $(BUILD_DIR)/disk.img
 ARCH_DIR   := $(KERNEL_DIR)/arch/$(ARCH)
@@ -81,10 +90,18 @@ CC := $(shell if [ -x /opt/homebrew/opt/llvm/bin/clang ]; then echo /opt/homebre
 endif
 
 LD_LLD ?= $(shell if [ -x /opt/homebrew/opt/lld/bin/ld.lld ]; then echo /opt/homebrew/opt/lld/bin/ld.lld; elif [ -x /opt/homebrew/opt/llvm/bin/ld.lld ]; then echo /opt/homebrew/opt/llvm/bin/ld.lld; else echo ld.lld; fi)
-QEMU ?= qemu-system-riscv64
+OBJCOPY ?= $(dir $(CC))llvm-objcopy
 
-COMMON_FLAGS := -std=c11 -O2 -g3 -Wall -Wextra -Werror \
-                --target=riscv64 -march=rv64imac -mabi=lp64 -mcmodel=medany \
+ifeq ($(ARCH),aarch64)
+QEMU ?= qemu-system-aarch64
+# The kernel never touches FP/SIMD registers, so user state stays live across traps.
+TARGET_FLAGS := --target=aarch64-unknown-none-elf -mgeneral-regs-only -mno-outline-atomics
+else
+QEMU ?= qemu-system-riscv64
+TARGET_FLAGS := --target=riscv64 -march=rv64imac -mabi=lp64 -mcmodel=medany
+endif
+
+COMMON_FLAGS := -std=c11 -O2 -g3 -Wall -Wextra -Werror $(TARGET_FLAGS) \
                 -ffreestanding -nostdlib
 
 KERNEL_CFLAGS := $(COMMON_FLAGS) -MMD -MP -I$(KERNEL_DIR)/include -I$(ARCH_DIR)
@@ -99,6 +116,15 @@ ARCH_C_SRCS_riscv64 := \
 	$(ARCH_DIR)/signal.c \
 	$(ARCH_DIR)/ptrace.c \
 	$(KERNEL_DIR)/drivers/uart_ns16550.c
+
+ARCH_C_SRCS_aarch64 := \
+	$(ARCH_DIR)/cpu.c \
+	$(ARCH_DIR)/entry.c \
+	$(ARCH_DIR)/gic.c \
+	$(ARCH_DIR)/platform.c \
+	$(ARCH_DIR)/signal.c \
+	$(ARCH_DIR)/ptrace.c \
+	$(KERNEL_DIR)/drivers/uart_pl011.c
 
 KERNEL_C_SRCS := \
 	$(ARCH_C_SRCS_$(ARCH)) \
@@ -187,18 +213,28 @@ TELNET_PORT ?= 2323
 # Harts and memory for `make run`; the kernel supports up to 8 harts and uses up to 4 GiB.
 SMP ?= 2
 MEM ?= 512M
+QEMU_DEVICES := -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
+                -device virtio-blk-device,drive=hd0 \
+                -netdev user,id=net0,hostfwd=tcp:127.0.0.1:$(TELNET_PORT)-:23 \
+                -device virtio-net-device,netdev=net0
+ifeq ($(ARCH),aarch64)
+# On an Apple Silicon host, run at native speed under the Hypervisor framework.
+ACCEL ?= $(shell [ "$$(uname -sm)" = "Darwin arm64" ] && echo hvf || echo tcg)
+QEMU_CPU := $(if $(filter hvf kvm,$(ACCEL)),host,cortex-a76)
+QEMU_FLAGS := -machine virt,gic-version=3 -accel $(ACCEL) -cpu $(QEMU_CPU) -smp $(SMP) -m $(MEM) \
+              -nographic --no-reboot $(QEMU_DEVICES) -kernel $(KERNEL_IMG)
+QEMU_KERNEL := $(KERNEL_IMG)
+else
 QEMU_FLAGS := -machine virt -smp $(SMP) -m $(MEM) -bios default -nographic --no-reboot \
-              -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
-              -device virtio-blk-device,drive=hd0 \
-              -netdev user,id=net0,hostfwd=tcp:127.0.0.1:$(TELNET_PORT)-:23 \
-              -device virtio-net-device,netdev=net0 \
-              -kernel $(KERNEL_ELF)
+              $(QEMU_DEVICES) -kernel $(KERNEL_ELF)
+QEMU_KERNEL := $(KERNEL_ELF)
+endif
 
 .PHONY: all kernel disk musl libcxx llvm vlangrt objs run test clean distclean
 
 all: kernel disk
 
-kernel: $(KERNEL_ELF)
+kernel: $(QEMU_KERNEL)
 
 disk: $(DISK_IMG)
 
@@ -355,6 +391,7 @@ $(USER_VLANGC_ELF): $(LLVM_CORE_LIB) $(VLANG_COMPILER_SRC)
 $(USER_LLC_ELF) $(USER_LLD_ELF): $(LLVM_CORE_LIB)
 	./toolchain/build_llc_lld_target.sh $(USER_LLC_ELF) $(USER_LLD_ELF)
 
+ifeq ($(ARCH),riscv64)
 $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 	python3 toolchain/mkvfs.py -o $@ --size-mb 512 \
 		--file /sbin/init=$(USER_INIT_ELF) \
@@ -434,6 +471,25 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--symlink /etc/mtab=/proc/mounts \
 		--tree /root=$(USER_DIR)/root \
 		--file /home/calc.vl=$(USER_DIR)/apps/calc.vl
+else
+# Bring-up image for a new architecture: the C test programs, run by test_init.
+ARCH_TESTS := musl_test posix_test smp_test kernel_test mm_test fs_test timer_test unix_test pty_test
+ARCH_TEST_ELFS := $(ARCH_TESTS:%=$(BUILD_DIR)/user_%.elf)
+
+$(BUILD_DIR)/user_test_init.elf: $(USER_DIR)/apps/test_init.c $(MUSL_LIBC) $(BUILTINS_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) -std=c11 -O2 -Wall -Wextra -Werror $< -o $@
+
+$(DISK_IMG): $(BUILD_DIR)/user_test_init.elf $(ARCH_TEST_ELFS) $(USER_ETC) toolchain/mkvfs.py
+	python3 toolchain/mkvfs.py -o $@ --size-mb 128 \
+		--file /sbin/init=$(BUILD_DIR)/user_test_init.elf \
+		$(foreach t,$(ARCH_TESTS),--file /usr/vos/bin/$(t)=$(BUILD_DIR)/user_$(t).elf) \
+		--tree /etc=$(USER_DIR)/etc \
+		--mode /etc/shadow=0600 \
+		--mode /etc/gshadow=0600 \
+		--symlink /etc/mtab=/proc/mounts \
+		--tree /root=$(USER_DIR)/root
+endif
 
 $(BUILD_DIR)/kernel/%.o: $(KERNEL_DIR)/%.c
 	@mkdir -p $(dir $@)
@@ -443,9 +499,12 @@ $(KERNEL_ELF): $(KERNEL_OBJS) $(LINKER_LD)
 	@mkdir -p $(dir $@)
 	$(LD_LLD) $(LDFLAGS) -o $@ $(KERNEL_OBJS)
 
+$(KERNEL_IMG): $(KERNEL_ELF)
+	$(OBJCOPY) -O binary $< $@
+
 -include $(KERNEL_OBJS:.o=.d)
 
-run: $(KERNEL_ELF) $(DISK_IMG)
+run: $(QEMU_KERNEL) $(DISK_IMG)
 	$(QEMU) -serial mon:stdio $(QEMU_FLAGS)
 
 test: $(KERNEL_ELF) $(DISK_IMG)

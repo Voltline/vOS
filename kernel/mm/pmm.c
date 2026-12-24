@@ -11,7 +11,7 @@ extern char __free_ram[];
 // RAM beyond what the kernel maps is left unused.
 #define PMM_RAM_LIMIT RAM_MAX_END
 // Without a device tree, use only the first 128 MiB, which every supported machine has.
-#define PMM_FALLBACK_END 0x88000000UL
+#define PMM_FALLBACK_END (RAM_BASE + 0x8000000UL)
 
 // The bitmap and reference counts live at the start of free RAM, sized for the RAM found.
 static uint8_t *page_bitmap;
@@ -43,17 +43,15 @@ void pmm_init(const uint8_t *dtb)
     paddr_t start = align_up((paddr_t)(uintptr_t)__free_ram, PAGE_SIZE);
     paddr_t end = PMM_FALLBACK_END;
     struct fdt_memory mem;
-    if (fdt_read_memory(dtb, &mem)) {
+    bool have_dt = fdt_read_memory(dtb, &mem);
+    if (have_dt) {
         end = mem.ram_base + mem.ram_size;
-        // Stop below anything reserved above the kernel, such as the DTB near the top of RAM.
+        // Start above anything reserved where free RAM begins; ranges further up (such as the
+        // DTB) are marked in use once the bitmap exists.
         for (size_t i = 0; i < mem.reserved_count; i++) {
             paddr_t lo = mem.reserved[i].base, hi = lo + mem.reserved[i].size;
-            if (hi > start && lo < end) {
-                if (lo <= start) {
-                    start = align_up(hi, PAGE_SIZE);
-                } else {
-                    end = lo;
-                }
+            if (hi > start && lo <= start) {
+                start = align_up(hi, PAGE_SIZE);
             }
         }
     } else {
@@ -78,6 +76,22 @@ void pmm_init(const uint8_t *dtb)
     ram_base = start + meta;
     total_pages = (size_t)((end - ram_base) / PAGE_SIZE);
     free_pages_count = total_pages;
+
+    for (size_t i = 0; have_dt && i < mem.reserved_count; i++) {
+        paddr_t lo = mem.reserved[i].base & ~(PAGE_SIZE - 1);
+        paddr_t hi = align_up(mem.reserved[i].base + mem.reserved[i].size, PAGE_SIZE);
+        if (lo < ram_base && hi > start) {
+            PANIC("pmm_init: reserved range %lx..%lx overlaps the page bitmap", lo, hi);
+        }
+        for (paddr_t pa = lo < ram_base ? ram_base : lo; pa < hi && pa < end; pa += PAGE_SIZE) {
+            size_t idx = (size_t)((pa - ram_base) / PAGE_SIZE);
+            if (!bitmap_test(idx)) {
+                bitmap_set(idx);
+                page_ref[idx] = 1;
+                free_pages_count--;
+            }
+        }
+    }
 }
 
 void pmm_range(paddr_t *start, paddr_t *end)

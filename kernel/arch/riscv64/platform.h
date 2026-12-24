@@ -18,6 +18,7 @@
 #define PLAT_RTC_BASE     0x00101000UL // Goldfish RTC
 #define PLAT_VIRTIO_BASE  0x10001000UL // 8 VirtIO-MMIO slots of 4 KiB
 #define PLAT_VIRTIO_SLOTS 8
+#define PLAT_VIRTIO_STRIDE 0x1000UL
 #define PLAT_PLIC_BASE    0x0c000000UL
 #define PLAT_PLIC_SIZE    0x00210000UL // Through the S-mode contexts of 4 harts
 

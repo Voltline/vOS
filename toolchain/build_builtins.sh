@@ -1,6 +1,6 @@
 #!/bin/bash
 # FILE: toolchain/build_builtins.sh
-# Cross-compile LLVM compiler-rt builtins (RV64 / lp64d) into vOS sysroot/usr/lib
+# Cross-compile LLVM compiler-rt builtins into the vOS sysroot (VOS_ARCH: riscv64 or aarch64)
 
 set -euo pipefail
 
@@ -8,8 +8,15 @@ LLVM_TAG="llvmorg-19.1.7"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 WORK_DIR="${ROOT_DIR}/build/third_party"
 CRT_REPO="${WORK_DIR}/llvm-compiler-rt"
-OBJ_DIR="${WORK_DIR}/builtins-obj"
-SYSROOT_LIB="${ROOT_DIR}/sysroot/usr/lib"
+VOS_ARCH="${VOS_ARCH:-riscv64}"
+if [ "${VOS_ARCH}" = "riscv64" ]; then
+    OBJ_DIR="${WORK_DIR}/builtins-obj"
+    SYSROOT="${ROOT_DIR}/sysroot"
+else
+    OBJ_DIR="${WORK_DIR}/builtins-obj-${VOS_ARCH}"
+    SYSROOT="${ROOT_DIR}/build/${VOS_ARCH}/sysroot"
+fi
+SYSROOT_LIB="${SYSROOT}/usr/lib"
 
 if [ -x /opt/homebrew/opt/llvm/bin/clang ]; then
     LLVM_BIN="/opt/homebrew/opt/llvm/bin"
@@ -20,13 +27,12 @@ fi
 CC="${LLVM_BIN}/clang"
 AR="${LLVM_BIN}/llvm-ar"
 
-CFLAGS=(
-    --target=riscv64-unknown-linux-musl
-    -march=rv64gc -mabi=lp64d -mcmodel=medany
-    -O2 -fno-stack-protector -ffreestanding -nostdinc
-    -isystem "${ROOT_DIR}/sysroot/usr/include"
-    -D__riscv_xlen=64
-)
+case "${VOS_ARCH}" in
+    riscv64) CFLAGS=(--target=riscv64-unknown-linux-musl -march=rv64gc -mabi=lp64d -mcmodel=medany -D__riscv_xlen=64) ;;
+    aarch64) CFLAGS=(--target=aarch64-unknown-linux-musl -mno-outline-atomics) ;;
+    *) echo "unknown VOS_ARCH ${VOS_ARCH}" >&2; exit 1 ;;
+esac
+CFLAGS+=(-O2 -fno-stack-protector -ffreestanding -nostdinc -isystem "${SYSROOT}/usr/include")
 
 mkdir -p "${WORK_DIR}" "${OBJ_DIR}" "${SYSROOT_LIB}"
 
@@ -42,7 +48,7 @@ BUILTINS_DIR="${CRT_REPO}/compiler-rt/lib/builtins"
 
 # Core RV64 quad-precision (IEEE 754 binary128 / long double) and 128-bit integer builtins
 SRCS=(
-    riscv/fp_mode.c
+    ${VOS_ARCH/riscv64/riscv}/fp_mode.c
     addtf3.c subtf3.c multf3.c divtf3.c comparetf2.c
     extenddftf2.c extendsftf2.c trunctfdf2.c trunctfsf2.c
     floatsitf.c floatunsitf.c floatditf.c floatunditf.c
@@ -52,8 +58,12 @@ SRCS=(
     multi3.c divti3.c udivti3.c modti3.c umodti3.c udivmodti4.c
     clzdi2.c ctzdi2.c popcountdi2.c bswapdi2.c bswapsi2.c
 )
+# __clear_cache(), for code written at run time: AArch64 does the cache maintenance in user mode
+if [ "${VOS_ARCH}" = "aarch64" ]; then
+    SRCS+=(clear_cache.c)
+fi
 
-echo "==> Compiling ${#SRCS[@]} compiler-rt builtins for RV64"
+echo "==> Compiling ${#SRCS[@]} compiler-rt builtins for ${VOS_ARCH}"
 OBJS=()
 for src in "${SRCS[@]}"; do
     obj="${OBJ_DIR}/$(basename "${src%.c}").o"

@@ -1679,12 +1679,18 @@ static long sys_futex(struct trap_frame *f)
     }
 }
 
-// Linux RV64 musl k_sigaction layout (no SA_RESTORER on RISC-V).
+// The kernel's struct sigaction. Where it has sa_restorer, handlers still return through the
+// kernel's own trampoline at USER_SIGTRAMP_VA, which does the same thing.
 struct linux_rt_sigaction {
     uint64_t handler;
     uint64_t flags;
+#ifdef ARCH_SA_RESTORER
+    uint64_t restorer;
+#endif
     uint64_t mask;
-    uint64_t unused;
+#ifndef ARCH_SA_RESTORER
+    uint64_t unused; // Room musl's k_sigaction leaves without sa_restorer
+#endif
 };
 
 static long sys_rt_sigaction(int sig, vaddr_t act_va, vaddr_t oldact_va)
@@ -2707,6 +2713,12 @@ void syscall_dispatch(struct trap_frame *f)
     case SYS_membarrier:
         ret = sys_membarrier((int)a0, (unsigned)a1);
         break;
+#ifdef ARCH_RISCV_FLUSH_ICACHE
+    case SYS_riscv_flush_icache: // __clear_cache(): make code this process wrote executable
+        smp_sync_instructions();
+        ret = 0;
+        break;
+#endif
     case SYS_prctl:
         ret = sys_prctl((int)a0, a1);
         break;

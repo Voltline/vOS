@@ -302,7 +302,7 @@ struct process {
     uint32_t stop_gen_seen;  // Group stop already reported to the tracer
     uint64_t ptrace_msg;     // PTRACE_GETEVENTMSG
     struct ksiginfo ptrace_info;
-    vaddr_t step_addr;       // Software single step: breakpoint at the next instruction
+    vaddr_t step_addr;       // Single step on RISC-V: breakpoint at the next instruction
     uint16_t step_insn;      // The instruction bytes it replaced
     bool stepping;
     bool ptrace_interrupt;   // PTRACE_INTERRUPT: enter an event stop as soon as possible

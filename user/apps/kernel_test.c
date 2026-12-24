@@ -140,6 +140,23 @@ static int t_fpu(void)
     return 0;
 }
 
+// The few places that depend on the architecture
+#if defined(__aarch64__)
+#define UC_PC(ctx) ((ctx)->uc_mcontext.pc)
+#define STORE_ZERO_TO(addr) __asm__ volatile("str xzr, [%0]" ::"r"(addr) : "memory")
+#define REGSET_WORDS 34 // user_pt_regs: x0..x30, sp, pc, pstate
+#define REG_PC_IDX 32
+#define REG_NR_IDX 8
+#define REG_RET_IDX 0
+#elif defined(__riscv)
+#define UC_PC(ctx) ((ctx)->uc_mcontext.__gregs[REG_PC])
+#define STORE_ZERO_TO(addr) __asm__ volatile(".option push\n.option norvc\nsd zero, 0(%0)\n.option pop" ::"r"(addr) : "memory")
+#define REGSET_WORDS 32 // pc, x1..x31
+#define REG_PC_IDX 0
+#define REG_NR_IDX 17 // a7
+#define REG_RET_IDX 10 // a0
+#endif
+
 static void *volatile fault_addr;
 static volatile sig_atomic_t fault_code;
 static void on_segv(int sig, siginfo_t *si, void *uc)
@@ -148,7 +165,7 @@ static void on_segv(int sig, siginfo_t *si, void *uc)
     fault_addr = si->si_addr;
     fault_code = si->si_code;
     hits = sig;
-    ctx->uc_mcontext.__gregs[REG_PC] += 4; // Skip the faulting `sd`
+    UC_PC(ctx) += 4; // Skip the faulting store
 }
 static int recurse(volatile char *p, int depth)
 {
@@ -179,7 +196,7 @@ static int t_fault(void)
     struct sigaction sa = {.sa_sigaction = on_segv, .sa_flags = SA_SIGINFO};
     CHECK(sigaction(SIGSEGV, &sa, NULL) == 0);
     hits = 0;
-    __asm__ volatile(".option push\n.option norvc\nsd zero, 0(%0)\n.option pop" ::"r"(0x1230) : "memory");
+    STORE_ZERO_TO(0x1230UL);
     CHECK(hits == SIGSEGV && fault_addr == (void *)0x1230 && fault_code == SEGV_MAPERR);
     signal(SIGSEGV, SIG_DFL);
 
@@ -834,15 +851,15 @@ static pid_t traced_child(int (*body)(void))
     return pid;
 }
 
-static int get_regs(pid_t pid, unsigned long regs[32])
+static int get_regs(pid_t pid, unsigned long regs[REGSET_WORDS])
 {
-    struct iovec iov = {regs, 32 * sizeof(long)};
-    return ptrace(PTRACE_GETREGSET, pid, (void *)1, &iov) == 0 && iov.iov_len == 32 * sizeof(long) ? 0 : -1;
+    struct iovec iov = {regs, REGSET_WORDS * sizeof(long)};
+    return ptrace(PTRACE_GETREGSET, pid, (void *)1, &iov) == 0 && iov.iov_len == REGSET_WORDS * sizeof(long) ? 0 : -1;
 }
 
-static int set_regs(pid_t pid, unsigned long regs[32])
+static int set_regs(pid_t pid, unsigned long regs[REGSET_WORDS])
 {
-    struct iovec iov = {regs, 32 * sizeof(long)};
+    struct iovec iov = {regs, REGSET_WORDS * sizeof(long)};
     return ptrace(PTRACE_SETREGSET, pid, (void *)1, &iov);
 }
 
@@ -879,7 +896,7 @@ static int fork_body(void)
 static int t_ptrace(void)
 {
     int st;
-    unsigned long regs[32];
+    unsigned long regs[REGSET_WORDS];
 
     // Memory, registers, and syscall stops
     pid_t pid = traced_child(syscalls_body);
@@ -929,20 +946,20 @@ static int t_ptrace(void)
         stops++;
         if (entry) {
             entries++;
-            if (regs[17] == SYS_getppid && !rewrote) {
-                regs[17] = SYS_getpid;
+            if (regs[REG_NR_IDX] == SYS_getppid && !rewrote) {
+                regs[REG_NR_IDX] = SYS_getpid;
                 CHECK(set_regs(pid, regs) == 0);
                 rewrote = true;
             }
-        } else if (rewrote && regs[17] == SYS_getpid && !checked) {
-            CHECK((long)regs[10] == pid); // getppid() ran as getpid()
+        } else if (rewrote && regs[REG_NR_IDX] == SYS_getpid && !checked) {
+            CHECK((long)regs[REG_RET_IDX] == pid); // getppid() ran as getpid()
             checked = true;
         }
         entry = !entry;
     }
     CHECK(WEXITSTATUS(st) == 7 && rewrote && stops >= 5 && stops == entries * 2 - 1); // exit_group() never returns
 
-    // Software single step through a loop
+    // Single step through a loop
     pid = traced_child(step_body);
     CHECK(waitpid(pid, &st, 0) == pid && WIFSTOPPED(st));
     unsigned long last = 0;
@@ -954,8 +971,8 @@ static int t_ptrace(void)
             break;
         }
         CHECK(WIFSTOPPED(st) && WSTOPSIG(st) == SIGTRAP);
-        CHECK(get_regs(pid, regs) == 0 && regs[0] != last);
-        last = regs[0];
+        CHECK(get_regs(pid, regs) == 0 && regs[REG_PC_IDX] != last);
+        last = regs[REG_PC_IDX];
     }
     CHECK(WEXITSTATUS(st) == 0 && steps > 40); // The loop ran correctly, one instruction at a time
 
@@ -995,7 +1012,7 @@ static int t_ptrace(void)
     CHECK(ptrace(PTRACE_ATTACH, pid, 0, 0) == 0);
     CHECK(ptrace(PTRACE_ATTACH, pid, 0, 0) == -1 && errno == EPERM);
     CHECK(waitpid(pid, &st, 0) == pid && WIFSTOPPED(st) && WSTOPSIG(st) == SIGSTOP);
-    CHECK(get_regs(pid, regs) == 0 && regs[0] != 0);
+    CHECK(get_regs(pid, regs) == 0 && regs[REG_PC_IDX] != 0);
     CHECK(ptrace(PTRACE_DETACH, pid, 0, 0) == 0);
     CHECK(ptrace(PTRACE_CONT, pid, 0, 0) == -1 && errno == ESRCH);
     kill(pid, SIGTERM);

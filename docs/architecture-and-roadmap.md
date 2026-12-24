@@ -435,16 +435,42 @@ vOS runs only on RISC-V 64. On an Apple Silicon host that means TCG emulation; a
   - `signal.c`: frame save and restore, handler entry, and the trampoline;
   - `ptrace.c`: register sets and the planted `c.ebreak` single step.
 - The NS16550 UART moved out of `tty.c` into `drivers/uart_ns16550.c`.
-- The Makefile takes `ARCH ?= riscv64` and uses `kernel/arch/$(ARCH)/` for sources, include path, and linker script. The per-architecture build directory, toolchain triple, and QEMU command come with Step 2.
+- The Makefile takes `ARCH ?= riscv64` and uses `kernel/arch/$(ARCH)/` for sources, include path, and linker script.
 - Behaviour is unchanged: the same boot log apart from the `[INIT] VMM enabled:` and `Welcome to vOS (riscv64)!` lines, and every smoke group passes.
 
-**Step 2: the AArch64 kernel.**
-- Boot at EL1 from QEMU `virt` (`-kernel` with the Linux arm64 image header), read memory and devices from the device tree.
-- Exception vectors (`VBAR_EL1`), synchronous exceptions and `svc` (`x8` holds the number, `x0`–`x5` the arguments, as in Linux's generic table), IRQs, and faults from `ESR_EL1`/`FAR_EL1`.
-- 4 KiB pages with three levels and 39-bit addresses (`T0SZ = 25`), as decided above; the identity-mapped kernel shares `TTBR0_EL1` with users the way it shares `satp` today. Access and dirty handling, and break-before-make when changing live entries.
-- GICv3 interrupts, the generic timer (`CNTV_*`), PSCI for starting cores and power off, and the PL011 UART.
-- FP/SIMD state saved lazily, as on RISC-V.
-- VirtIO-MMIO for block and network devices needs only the device-tree addresses.
+**Step 2: the AArch64 kernel (done).** `kernel/arch/aarch64/` implements `arch.h` for QEMU `virt` with `gic-version=3`. It boots under TCG and, on Apple Silicon, under HVF.
+- **Boot (`cpu.c`).** The kernel is a Linux arm64 Image: `build/aarch64/kernel.img`, made by `llvm-objcopy`, with `text_offset` 2 MiB, so it is linked at `0x40200000`. QEMU enters at EL1 with the MMU off and `x0` holding the device tree. A static `boot_l1` table maps RAM and the MMIO window as 1 GiB blocks, and the MMU is on before any C code runs. `vmm_init()` then builds the real 4 KiB tables, as on RISC-V.
+- **MMU.** 39-bit addresses (`T0SZ = 25`), three levels, `TTBR0_EL1` only, no ASIDs: a TLB flush on every switch, as with `satp`.
+  - `pte_make()` encodes the neutral flags as AP, PXN/UXN, AF, nG, and AttrIndx (normal or device memory). R, D, and "leaf" live in software bits, so `pte_flags()` reads back exactly what was set.
+  - Entries without the valid bit keep their address and flags for `PROT_NONE`.
+- **Traps (`entry.c`).** The `VBAR_EL1` vectors share one save path. `SP_EL1` stays the thread's kernel stack, and `TPIDR_EL0` (user TLS) is part of the frame. `TPIDR_EL1` holds the CPU number. ESR decoding maps SVC, data and instruction aborts, alignment faults, BRK, and software step to the portable `trap_*` calls.
+- **FP/SIMD.** The kernel is built with `-mgeneral-regs-only`, so user registers stay live across traps. `arch_fp_save()` stores `q0`–`q31`, FPSR, and FPCR in the layout of `user_fpsimd_state`.
+- **Interrupts and time.**
+  - GICv3 (`gic.c`): device SPIs go to the boot CPU; each CPU's redistributor takes SGI 0 (IPIs) and the virtual timer (PPI 27); the CPU interface is the `ICC_*` system registers.
+  - The time base is `CNTFRQ_EL0` (62.5 MHz under TCG, 24 MHz under HVF). Tick/ns conversion multiplies by a 32.32 fixed-point factor.
+- **Platform (`platform.c`).**
+  - PSCI over `hvc` starts CPUs and powers off or resets.
+  - The PL031 RTC gives wall-clock time, and the PL011 UART (`drivers/uart_pl011.c`) is the console.
+  - TLB and I-cache invalidation are broadcast (`tlbi vmalle1is`, `ic ialluis`), so no IPIs are needed. When the kernel writes code (file pages, ptrace pokes), `arch_code_written()` cleans the data cache first.
+- **User ABI.**
+  - Signal frames and `ptrace` register sets use the Linux arm64 layouts: `sigcontext` with an `fpsimd_context` record and a frame record for unwinders; `user_pt_regs` and `user_fpsimd_state`.
+  - `struct sigaction` has `sa_restorer`.
+  - `O_DIRECTORY` and `O_NOFOLLOW` take AArch64's values. musl always passes `O_LARGEFILE`, which the generic values would read as `O_NOFOLLOW`.
+  - `PTRACE_SINGLESTEP` uses the hardware software-step exception. `MDSCR_EL1.SS` is set only while a stepping thread returns to user mode.
+- **Portable changes.**
+  - Signal frames are allocated on the heap, because the AArch64 frame (4.7 KiB) is too large for the kernel stack.
+  - `pmm_init()` marks reserved ranges inside RAM (QEMU's DTB sits 128 MiB into RAM) as in use, instead of ending RAM below them.
+  - VirtIO slot count and stride come from `platform.h` (32 slots of 512 bytes on AArch64).
+  - RISC-V gained `riscv_flush_icache` (system call 259) for `__clear_cache()`.
+- **Builds and tests.**
+  - `make ARCH=aarch64` builds everything under `build/aarch64/`, including its own musl and compiler-rt sysroot; `toolchain/vos-cc`, `build_musl.sh`, and `build_builtins.sh` take `VOS_ARCH`.
+  - Until Step 3, the disk image is a bring-up image: `/sbin/init` is `user/apps/test_init.c`, which runs the C test programs and powers off.
+  - With 1, 2, and 4 CPUs, under TCG and HVF, `musl_test`, `smp_test`, `timer_test`, and `unix_test` pass, and so do 28 of the 30 `kernel_test` cases (ptrace single step, signals, threads, FPU, epoll, TCP, IPC, mounts), 9 of 10 in `mm_test`, and 22 of 24 in `fs_test`.
+  - What fails needs programs Step 3 brings: BusyBox `true`, bash, fish, the vLang `calc`, and the dynamic linker.
+  - `make ARCH=aarch64 run` uses `-accel hvf -cpu host` on Apple Silicon, otherwise `-accel tcg -cpu cortex-a76`.
+- **Left for later.**
+  - Break-before-make when a live entry changes its page (copy-on-write). QEMU and the Apple cores tolerate it.
+  - The `NT_ARM_TLS` and `NT_ARM_SYSTEM_CALL` regsets: gdb wants the first. The system call number is still taken from `x8` after a ptrace stop.
 
 **Step 3: userland.** musl, libc++, compiler-rt, BusyBox, bash, ncurses, fish, Vim, make, tmux, htop, clang, and lld all support `aarch64-unknown-linux-musl`. The build scripts take the triple from `ARCH` instead of hard-coding `riscv64`, and `vos-cc`/`vos-cxx` and the CMake toolchain file get an AArch64 twin. vLang already emits LLVM IR: `vlangc` passes its `-mtriple`/`-march` from `--target` instead of fixing them to RISC-V, and `libvlangrt` is built for both.
 

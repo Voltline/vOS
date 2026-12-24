@@ -1,6 +1,6 @@
 #!/bin/bash
 # FILE: toolchain/build_musl.sh
-# Cross-compile static RV64 musl libc into vOS sysroot/usr
+# Cross-compile static musl libc into the vOS sysroot (VOS_ARCH: riscv64 or aarch64)
 
 set -euo pipefail
 
@@ -15,8 +15,14 @@ MUSL_URLS=(
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 WORK_DIR="${ROOT_DIR}/build/third_party"
 SRC_DIR="${WORK_DIR}/musl-${MUSL_VERSION}"
-BUILD_DIR="${WORK_DIR}/musl-build"
-SYSROOT_DIR="${ROOT_DIR}/sysroot"
+VOS_ARCH="${VOS_ARCH:-riscv64}"
+if [ "${VOS_ARCH}" = "riscv64" ]; then
+    BUILD_DIR="${WORK_DIR}/musl-build"
+    SYSROOT_DIR="${ROOT_DIR}/sysroot"
+else
+    BUILD_DIR="${WORK_DIR}/musl-build-${VOS_ARCH}"
+    SYSROOT_DIR="${ROOT_DIR}/build/${VOS_ARCH}/sysroot"
+fi
 
 if [ -x /opt/homebrew/opt/llvm/bin/clang ]; then
     LLVM_BIN="/opt/homebrew/opt/llvm/bin"
@@ -30,7 +36,11 @@ else
     LLD_BIN="$(command -v ld.lld)"
 fi
 
-CC_CMD="${LLVM_BIN}/clang --target=riscv64-unknown-linux-musl -march=rv64gc -mabi=lp64d -mcmodel=medany -fuse-ld=${LLD_BIN}"
+case "${VOS_ARCH}" in
+    riscv64) CC_CMD="${LLVM_BIN}/clang --target=riscv64-unknown-linux-musl -march=rv64gc -mabi=lp64d -mcmodel=medany -fuse-ld=${LLD_BIN}" ;;
+    aarch64) CC_CMD="${LLVM_BIN}/clang --target=aarch64-unknown-linux-musl -mno-outline-atomics -fuse-ld=${LLD_BIN}" ;;
+    *) echo "unknown VOS_ARCH ${VOS_ARCH}" >&2; exit 1 ;;
+esac
 
 mkdir -p "${WORK_DIR}" "${BUILD_DIR}" "${SYSROOT_DIR}"
 
@@ -56,10 +66,10 @@ if [ ! -d "${SRC_DIR}" ]; then
     tar -xzf "${WORK_DIR}/${MUSL_TARBALL}" -C "${WORK_DIR}"
 fi
 
-echo "==> Configuring musl ${MUSL_VERSION} (riscv64 static)"
+echo "==> Configuring musl ${MUSL_VERSION} (${VOS_ARCH} static)"
 cd "${BUILD_DIR}"
 "${SRC_DIR}/configure" \
-    --target=riscv64-linux-musl \
+    --target=${VOS_ARCH}-linux-musl \
     --prefix=/usr \
     --disable-shared \
     --enable-static \

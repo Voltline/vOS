@@ -1223,9 +1223,7 @@ static int execve_depth(struct trap_frame *tf, const char *path, int argc, const
     spin_unlock(&proc_lock);
     mm_destroy(old_mm);
 
-    uint64_t kernel_tp = tf->kernel_tp;
-    enter_program(tf, &prog);
-    tf->kernel_tp = kernel_tp;
+    enter_program(tf, &prog); // trap_return() fills in the kernel's own registers
     return 0;
 }
 

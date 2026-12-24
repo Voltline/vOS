@@ -10,6 +10,9 @@
 #define ARCH_ELF_MACHINE 243        // EM_RISCV
 #define ARCH_HWCAP       0x112dUL   // Bits for the extensions I, M, A, F, D, and C
 #define ARCH_SYSCALL_INSN_SIZE 4    // ecall
+#define ARCH_O_DIRECTORY 00200000   // The generic open(2) flag values
+#define ARCH_O_NOFOLLOW  00400000
+#define ARCH_RISCV_FLUSH_ICACHE 1   // System call 259, riscv_flush_icache
 
 // ===== Control and status registers =====
 
@@ -163,6 +166,8 @@ static inline void arch_mb(void) { __asm__ __volatile__("fence rw, rw" ::: "memo
 static inline void arch_io_mb(void) { __asm__ __volatile__("fence iorw, iorw" ::: "memory"); }
 // Make code written by this hart visible to its own instruction fetch
 static inline void arch_icache_sync_local(void) { __asm__ __volatile__("fence.i" ::: "memory"); }
+// The kernel wrote code through its own mapping (nothing to do: no data cache maintenance)
+static inline void arch_code_written(paddr_t pa, size_t len) { (void)pa; (void)len; }
 
 // ===== Time: the `time` CSR counts at the platform timebase =====
 
