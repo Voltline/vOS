@@ -11,6 +11,7 @@
 #include "tty.h"
 
 struct process *proc_list;
+static struct process *proc_list_tail;
 int proc_count;
 static struct process idle_procs[SMP_MAX_HARTS];
 int proc_last_pid = 0;
@@ -60,6 +61,8 @@ static void release_slot_locked(struct process *p)
     }
     if (p->next_proc) {
         p->next_proc->prev_proc = p->prev_proc;
+    } else {
+        proc_list_tail = p->prev_proc;
     }
     proc_count--;
     kfree(p);
@@ -103,11 +106,15 @@ static struct process *alloc_slot_locked(void)
     if (!p) {
         return NULL;
     }
-    p->next_proc = proc_list;
-    if (proc_list) {
-        proc_list->prev_proc = p;
+    // Oldest first, as the slots of the former table were: signal delivery prefers earlier
+    // threads, so a process signal reaches the main thread when it can take it.
+    p->prev_proc = proc_list_tail;
+    if (proc_list_tail) {
+        proc_list_tail->next_proc = p;
+    } else {
+        proc_list = p;
     }
-    proc_list = p;
+    proc_list_tail = p;
     proc_count++;
     return p;
 }

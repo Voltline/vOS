@@ -1,6 +1,7 @@
 // FILE: kernel/fs/vfs.c
 // Virtual file system: path walking, permissions, mounts, and open files
 
+#include "epoll.h"
 #include "vfs.h"
 #include "kernel.h"
 #include "mm.h"
@@ -1081,6 +1082,18 @@ struct file *vfs_dup(struct file *f)
     return f;
 }
 
+struct file *vfs_tryget(struct file *f)
+{
+    int refs = __atomic_load_n(&f->refcount, __ATOMIC_RELAXED);
+    while (refs > 0) {
+        if (__atomic_compare_exchange_n(&f->refcount, &refs, refs + 1, false, __ATOMIC_ACQUIRE,
+                                        __ATOMIC_RELAXED)) {
+            return f;
+        }
+    }
+    return NULL;
+}
+
 void vfs_close(struct file *f)
 {
     if (!f) {
@@ -1093,6 +1106,9 @@ void vfs_close(struct file *f)
             unref();
         }
         return;
+    }
+    if (__atomic_load_n(&f->epitems, __ATOMIC_ACQUIRE)) {
+        epoll_file_closed(f);
     }
     if (vn->locks) {
         lock_release_file(vn, f);

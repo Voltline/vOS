@@ -6,7 +6,7 @@
 #include "proc.h"
 
 // Lock order: tty / net / pipe / mutex locks -> proc_lock -> pmm / kheap.
-// Every process and thread except the idle contexts, newest first (protected by proc_lock).
+// Every process and thread except the idle contexts, oldest first (protected by proc_lock).
 extern struct process *proc_list;
 extern int proc_count;
 #define for_each_proc(p) for (struct process *p = proc_list; p; p = p->next_proc)

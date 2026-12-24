@@ -42,6 +42,9 @@ void system_reset(long type) __attribute__((noreturn));
 // Linux RISC-V (asm-generic/unistd.h) syscall numbers (ADR-03)
 #define SYS_getcwd          17
 #define SYS_eventfd2        19
+#define SYS_epoll_create1   20
+#define SYS_epoll_ctl       21
+#define SYS_epoll_pwait     22
 #define SYS_dup             23
 #define SYS_dup3            24
 #define SYS_fcntl           25
@@ -68,6 +71,7 @@ void system_reset(long type) __attribute__((noreturn));
 #define SYS_writev          66
 #define SYS_pread64         67
 #define SYS_pwrite64        68
+#define SYS_sendfile        71
 #define SYS_pselect6        72
 #define SYS_ppoll           73
 #define SYS_signalfd4       74
@@ -186,6 +190,7 @@ void system_reset(long type) __attribute__((noreturn));
 #define SYS_renameat2       276
 #define SYS_getrandom       278
 #define SYS_membarrier      283
+#define SYS_epoll_pwait2    441
 #define SYS_prctl           167
 #define SYS_faccessat2      439
 

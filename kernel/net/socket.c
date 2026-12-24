@@ -187,6 +187,7 @@ struct user_buf {
     size_t index; // Position of the next copy
     size_t offset;
     size_t total;
+    bool kernel; // iov_base points into the kernel, as for sendfile()
 };
 
 static int get_iovec(struct user_buf *ub, vaddr_t iov_va, size_t count)
@@ -218,7 +219,13 @@ static bool copy_user_buf(struct user_buf *ub, uint8_t *buf, size_t len, bool st
         const struct iovec *iov = &ub->iov[ub->index];
         size_t n = iov->iov_len - ub->offset < len ? iov->iov_len - ub->offset : len;
         vaddr_t va = iov->iov_base + ub->offset;
-        if (n > 0 && !(store ? to_user(va, buf, n) : from_user(buf, va, n))) {
+        if (ub->kernel && n > 0) {
+            if (store) {
+                memcpy((void *)(uintptr_t)va, buf, n);
+            } else {
+                memcpy(buf, (const void *)(uintptr_t)va, n);
+            }
+        } else if (n > 0 && !(store ? to_user(va, buf, n) : from_user(buf, va, n))) {
             return false;
         }
         buf += n;
@@ -326,6 +333,13 @@ long socket_rw(struct file *f, vaddr_t buf_va, size_t len, bool write)
     struct iovec iov = {.iov_base = buf_va, .iov_len = len < MAX_RW_COUNT ? len : MAX_RW_COUNT};
     struct user_buf ub = {.iov = &iov, .count = 1, .total = iov.iov_len};
     return transfer(f, &ub, write);
+}
+
+long socket_write_kernel(struct file *f, const void *buf, size_t len)
+{
+    struct iovec iov = {.iov_base = (vaddr_t)(uintptr_t)buf, .iov_len = len < MAX_RW_COUNT ? len : MAX_RW_COUNT};
+    struct user_buf ub = {.iov = &iov, .count = 1, .total = iov.iov_len, .kernel = true};
+    return transfer(f, &ub, true);
 }
 
 long socket_rwv(struct file *f, vaddr_t iov_va, int iovcnt, bool write)

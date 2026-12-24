@@ -106,6 +106,7 @@ KERNEL_C_SRCS := \
 	$(KERNEL_DIR)/fs/procfs.c \
 	$(KERNEL_DIR)/fs/pipe.c \
 	$(KERNEL_DIR)/fs/eventfd.c \
+	$(KERNEL_DIR)/fs/epoll.c \
 	$(KERNEL_DIR)/fs/lock.c \
 	$(KERNEL_DIR)/drivers/plic.c \
 	$(KERNEL_DIR)/drivers/tty.c \

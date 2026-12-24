@@ -265,11 +265,14 @@ struct vnode {
     int running;              // Program mappings; the file may not be modified meanwhile
 };
 
+struct epitem;
+
 struct file {
     struct vnode *vnode;
     size_t offset;
     int flags;
     int refcount;
+    struct epitem *epitems; // epoll items watching this file (protected by the epoll lock)
 };
 
 struct vattr {
@@ -327,6 +330,7 @@ size_t vfs_page_cache_size(void);
 struct file *vfs_file_from_vnode(struct vnode *vn, int flags); // Consumes the vnode reference
 void vfs_close(struct file *f);
 struct file *vfs_dup(struct file *f);
+struct file *vfs_tryget(struct file *f); // A new reference, or NULL if the last one is gone
 ssize_t vfs_read(struct file *f, void *buf, size_t len);
 ssize_t vfs_write(struct file *f, const void *buf, size_t len);
 ssize_t vfs_pread(struct file *f, void *buf, size_t len, size_t offset);

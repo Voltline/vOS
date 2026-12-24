@@ -106,6 +106,7 @@ int unix_socket_pair(int type, int protocol, struct vnode *out[2]);
 // read()/write() families on a socket
 long socket_rw(struct file *f, vaddr_t buf_va, size_t len, bool write);
 long socket_rwv(struct file *f, vaddr_t iov_va, int iovcnt, bool write);
+long socket_write_kernel(struct file *f, const void *buf, size_t len); // For sendfile()
 
 long sys_socket(int domain, int type, int protocol);
 long sys_socketpair(int domain, int type, int protocol, vaddr_t fds_va);

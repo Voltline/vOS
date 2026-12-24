@@ -11,13 +11,16 @@
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/select.h>
+#include <sys/sendfile.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
@@ -550,11 +553,173 @@ static int t_capacity(void)
     return 0;
 }
 
+static int ep_wait(int ep, struct epoll_event *ev, int max, int ms)
+{
+    int n;
+    do n = epoll_wait(ep, ev, max, ms); while (n < 0 && errno == EINTR && ms != -2);
+    return n;
+}
+
+static void on_alarm(int sig) { (void)sig; hits++; }
+
+static int t_epoll(void)
+{
+    struct epoll_event ev, out[64];
+    CHECK(epoll_create1(12345) == -1 && errno == EINVAL);
+    int ep = epoll_create1(EPOLL_CLOEXEC);
+    CHECK(ep >= 0 && (fcntl(ep, F_GETFD) & FD_CLOEXEC));
+    int a[2], b[2], c[2];
+    CHECK(pipe(a) == 0 && pipe(b) == 0 && pipe(c) == 0);
+
+    // Level-triggered: reported while data is there.
+    ev.events = EPOLLIN;
+    ev.data.u64 = 0x1122334455667788ULL;
+    CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, a[0], &ev) == 0);
+    CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, a[0], &ev) == -1 && errno == EEXIST);
+    CHECK(epoll_wait(ep, out, 64, 0) == 0);
+    CHECK(write(a[1], "xy", 2) == 2);
+    CHECK(epoll_wait(ep, out, 64, 0) == 1 && out[0].events == EPOLLIN && out[0].data.u64 == 0x1122334455667788ULL);
+    CHECK(epoll_wait(ep, out, 64, 0) == 1);
+    char buf[64];
+    CHECK(read(a[0], buf, sizeof(buf)) == 2 && epoll_wait(ep, out, 64, 0) == 0);
+
+    // Edge-triggered: once per change, including readiness present when it is added.
+    CHECK(write(b[1], "1", 1) == 1);
+    ev.events = EPOLLIN | EPOLLET;
+    ev.data.fd = b[0];
+    CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, b[0], &ev) == 0);
+    CHECK(epoll_wait(ep, out, 64, 0) == 1 && out[0].data.fd == b[0]);
+    CHECK(epoll_wait(ep, out, 64, 0) == 0);
+    CHECK(write(b[1], "2", 1) == 1);
+    CHECK(epoll_wait(ep, out, 64, 0) == 1 && out[0].data.fd == b[0]);
+    CHECK(read(b[0], buf, sizeof(buf)) == 2 && epoll_wait(ep, out, 64, 0) == 0);
+
+    // One-shot: disabled after one report until EPOLL_CTL_MOD.
+    ev.events = EPOLLIN | EPOLLONESHOT;
+    ev.data.fd = c[0];
+    CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, c[0], &ev) == 0);
+    CHECK(write(c[1], "z", 1) == 1);
+    CHECK(epoll_wait(ep, out, 64, 0) == 1 && out[0].data.fd == c[0]);
+    CHECK(epoll_wait(ep, out, 64, 0) == 0);
+    CHECK(epoll_ctl(ep, EPOLL_CTL_MOD, c[0], &ev) == 0);
+    CHECK(epoll_wait(ep, out, 64, 0) == 1);
+    CHECK(epoll_ctl(ep, EPOLL_CTL_DEL, c[0], NULL) == 0 && epoll_wait(ep, out, 64, 0) == 0);
+    CHECK(epoll_ctl(ep, EPOLL_CTL_DEL, c[0], NULL) == -1 && errno == ENOENT);
+    CHECK(epoll_ctl(ep, EPOLL_CTL_MOD, c[0], &ev) == -1 && errno == ENOENT);
+
+    // Writable ends, hang-ups, and what cannot be added.
+    ev.events = EPOLLOUT;
+    ev.data.fd = c[1];
+    CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, c[1], &ev) == 0);
+    CHECK(epoll_wait(ep, out, 64, 0) == 1 && out[0].events == EPOLLOUT);
+    CHECK(epoll_ctl(ep, EPOLL_CTL_DEL, c[1], NULL) == 0);
+    int file = open("/etc/passwd", O_RDONLY);
+    CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, file, &ev) == -1 && errno == EPERM);
+    close(file);
+    CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, ep, &ev) == -1 && errno == EINVAL);
+    CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, 999, &ev) == -1 && errno == EBADF);
+    CHECK(epoll_ctl(a[0], EPOLL_CTL_ADD, c[0], &ev) == -1 && errno == EINVAL);
+    ev.events = EPOLLIN;
+    ev.data.fd = c[0];
+    CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, c[0], &ev) == 0);
+    close(c[1]);
+    CHECK(epoll_wait(ep, out, 64, 0) == 1 && (out[0].events & EPOLLHUP));
+    // Closing the last descriptor of a file removes its item; a duplicate keeps it.
+    int dup_c = dup(c[0]);
+    close(c[0]);
+    CHECK(epoll_wait(ep, out, 64, 0) == 1);
+    close(dup_c);
+    CHECK(epoll_wait(ep, out, 64, 0) == 0);
+    CHECK(pipe(c) == 0);
+    ev.data.fd = c[0];
+    CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, c[0], &ev) == 0);
+
+    // Nested instances: readable when an item is ready, and no loops.
+    int outer = epoll_create1(0);
+    ev.events = EPOLLIN;
+    ev.data.fd = ep;
+    CHECK(epoll_ctl(outer, EPOLL_CTL_ADD, ep, &ev) == 0);
+    CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, outer, &ev) == -1 && errno == ELOOP);
+    CHECK(epoll_wait(outer, out, 64, 0) == 0);
+    CHECK(write(a[1], "q", 1) == 1);
+    CHECK(epoll_wait(outer, out, 64, 0) == 1 && out[0].data.fd == ep);
+    struct pollfd pfd = {.fd = ep, .events = POLLIN};
+    CHECK(poll(&pfd, 1, 0) == 1 && pfd.revents == POLLIN);
+    CHECK(read(a[0], buf, sizeof(buf)) == 1);
+    close(outer);
+
+    // Blocking: woken by another process, by a timeout, and by a signal.
+    pid_t pid = fork();
+    if (pid == 0) {
+        nap(100);
+        _exit(write(c[1], "w", 1) == 1 ? 0 : 1);
+    }
+    double t0 = now();
+    CHECK(ep_wait(ep, out, 64, -1) == 1 && out[0].data.fd == c[0] && now() - t0 > 0.05);
+    CHECK(wait_status(pid) == 0 && read(c[0], buf, sizeof(buf)) == 1);
+    t0 = now();
+    CHECK(epoll_wait(ep, out, 64, 80) == 0 && now() - t0 > 0.07);
+    sigset_t alrm;
+    sigemptyset(&alrm);
+    sigaddset(&alrm, SIGALRM);
+    sigprocmask(SIG_UNBLOCK, &alrm, NULL); // Earlier cases may leave it blocked
+    on_signal(SIGALRM, on_alarm, 0);
+    struct itimerval it = {.it_value = {0, 50000}};
+    CHECK(setitimer(ITIMER_REAL, &it, NULL) == 0);
+    CHECK(epoll_wait(ep, out, 64, -1) == -1 && errno == EINTR);
+    on_signal(SIGALRM, SIG_DFL, 0);
+
+    // Many descriptors: every ready one is reported, a few at a time in turn.
+    enum { PIPES = 400 };
+    static int fds[PIPES][2];
+    int big = epoll_create1(0);
+    for (int i = 0; i < PIPES; i++) {
+        CHECK(pipe(fds[i]) == 0);
+        ev.events = EPOLLIN;
+        ev.data.u32 = (uint32_t)i;
+        CHECK(epoll_ctl(big, EPOLL_CTL_ADD, fds[i][0], &ev) == 0);
+        if (i % 8 == 0) CHECK(write(fds[i][1], "m", 1) == 1);
+    }
+    CHECK(epoll_wait(big, out, 64, 0) == PIPES / 8);
+    static bool seen[PIPES];
+    int distinct = 0;
+    for (int round = 0; round < PIPES / 8 / 5; round++) {
+        int n = epoll_wait(big, out, 5, 0);
+        CHECK(n == 5);
+        for (int i = 0; i < n; i++) {
+            if (!seen[out[i].data.u32]) distinct++;
+            seen[out[i].data.u32] = true;
+        }
+    }
+    CHECK(distinct == PIPES / 8);
+    for (int i = 0; i < PIPES; i++) close(fds[i][0]), close(fds[i][1]);
+    CHECK(epoll_wait(big, out, 64, 0) == 0);
+    close(big);
+    CHECK(epoll_wait(ep, out, 0, 0) == -1 && errno == EINVAL);
+
+    // sendfile() from a file to a pipe at an offset, and to a socket from the file position.
+    int src = open("/tmp/sendfile.txt", O_RDWR | O_CREAT | O_TRUNC, 0600);
+    CHECK(src >= 0 && write(src, "0123456789", 10) == 10);
+    off_t off = 3;
+    CHECK(sendfile(a[1], src, &off, 4) == 4 && off == 7 && lseek(src, 0, SEEK_CUR) == 10);
+    CHECK(read(a[0], buf, sizeof(buf)) == 4 && memcmp(buf, "3456", 4) == 0);
+    int sv[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0 && lseek(src, 8, SEEK_SET) == 8);
+    CHECK(sendfile(sv[0], src, NULL, 100) == 2 && lseek(src, 0, SEEK_CUR) == 10);
+    CHECK(read(sv[1], buf, sizeof(buf)) == 2 && memcmp(buf, "89", 2) == 0);
+    CHECK(sendfile(sv[0], a[0], NULL, 1) == -1 && errno == EINVAL);
+    close(sv[0]), close(sv[1]), close(src);
+    unlink("/tmp/sendfile.txt");
+    close(ep);
+    close(a[0]), close(a[1]), close(b[0]), close(b[1]), close(c[0]), close(c[1]);
+    return 0;
+}
+
 static const struct { const char *name; int (*fn)(void); } tests[] = {
     {"mask", t_mask}, {"fpu", t_fpu}, {"fault", t_fault}, {"status", t_status},
     {"interrupt", t_interrupt}, {"pipe", t_pipe}, {"jobs", t_jobs}, {"threads", t_threads},
     {"spawn", t_spawn}, {"tcp", t_tcp}, {"time", t_time}, {"protect", t_protect},
-    {"membarrier", t_membarrier}, {"capacity", t_capacity},
+    {"membarrier", t_membarrier}, {"capacity", t_capacity}, {"epoll", t_epoll},
 };
 
 int main(int argc, char **argv)

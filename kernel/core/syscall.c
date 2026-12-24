@@ -1,6 +1,7 @@
 // FILE: kernel/syscall.c
 // OpenSBI ecall wrappers and Linux-aligned RISC-V user syscall dispatcher
 
+#include "epoll.h"
 #include "syscall.h"
 #include "kernel.h"
 #include "mm.h"
@@ -12,6 +13,7 @@
 #include "vfs.h"
 
 #define SYS_IO_BUF_MAX 4096
+#define MAX_RW_COUNT_SYS 0x7ffff000UL // Most one read or write transfers, as on Linux
 
 struct sbiret sbi_call(
     long arg0, long arg1, long arg2, long arg3,
@@ -755,6 +757,63 @@ static long write_common(int fd, vaddr_t buf_va, size_t count, bool positioned, 
     return total > 0 ? (long)total : err;
 }
 
+// sendfile(2): copy from a file to any writable descriptor without user buffers.
+static long sys_sendfile(int out_fd, int in_fd, vaddr_t off_va, size_t count)
+{
+    struct process *p = proc_current();
+    struct file *in = proc_fd_get(p, in_fd);
+    struct file *out = proc_fd_get(p, out_fd);
+    if (!in || !out || (in->flags & O_ACCMODE) == O_WRONLY || (out->flags & O_ACCMODE) == O_RDONLY) {
+        return -EBADF;
+    }
+    if (in->vnode->type != VNODE_FILE || (out->flags & O_APPEND)) {
+        return -EINVAL;
+    }
+    int64_t pos = (int64_t)in->offset;
+    if (off_va && !copy_from_user(p->root_pt, &pos, off_va, sizeof(pos))) {
+        return -EFAULT;
+    }
+    if (pos < 0) {
+        return -EINVAL;
+    }
+    count = count < MAX_RW_COUNT_SYS ? count : MAX_RW_COUNT_SYS;
+    size_t buf_size = count < SYS_IO_BUF_MAX ? count : SYS_IO_BUF_MAX;
+    uint8_t *kbuf = count ? kmalloc(buf_size) : NULL;
+    size_t total = 0;
+    long err = 0;
+    while (total < count) {
+        size_t chunk = count - total < buf_size ? count - total : buf_size;
+        ssize_t n = vfs_pread(in, kbuf, chunk, (size_t)pos + total);
+        if (n <= 0) {
+            err = n;
+            break;
+        }
+        ssize_t w = out->vnode->type == VNODE_SOCKET ? socket_write_kernel(out, kbuf, (size_t)n)
+                                                     : vfs_write(out, kbuf, (size_t)n);
+        if (w < 0) {
+            err = w;
+            break;
+        }
+        total += (size_t)w;
+        if (w < n) {
+            break;
+        }
+    }
+    kfree(kbuf);
+    pos += (int64_t)total;
+    if (off_va) {
+        if (!copy_to_user(p->root_pt, off_va, &pos, sizeof(pos))) {
+            return -EFAULT;
+        }
+    } else {
+        in->offset = (size_t)pos;
+    }
+    if (err == -EPIPE && total == 0) {
+        proc_send_thread_signal(p->tgid, p->pid, SIGPIPE);
+    }
+    return total > 0 ? (long)total : err;
+}
+
 static long sys_read(int fd, vaddr_t buf_va, size_t count)
 {
     return read_common(fd, buf_va, count, false, 0);
@@ -986,9 +1045,120 @@ static int poll_scan(void *arg)
     return ready;
 }
 
+// ===== epoll =====
+
+#define EPOLL_BATCH 1024 // Events returned by one call at most
+
+static long sys_epoll_create1(int flags)
+{
+    if (flags & ~O_CLOEXEC) {
+        return -EINVAL;
+    }
+    struct file *f = epoll_create();
+    if (!f) {
+        return -ENOMEM;
+    }
+    int fd = proc_fd_alloc_flags(proc_current(), f, (flags & O_CLOEXEC) ? FD_CLOEXEC : 0);
+    if (fd < 0) {
+        vfs_close(f);
+    }
+    return fd;
+}
+
+static long sys_epoll_ctl(int epfd, int op, int fd, vaddr_t event_va)
+{
+    struct process *p = proc_current();
+    struct epoll_event ev = {0};
+    if (op != EPOLL_CTL_DEL && !copy_from_user(p->root_pt, &ev, event_va, sizeof(ev))) {
+        return -EFAULT;
+    }
+    struct file *epf = proc_fd_get(p, epfd);
+    struct file *target = proc_fd_get(p, fd);
+    if (!epf || !target) {
+        return -EBADF;
+    }
+    return epoll_ctl(epf, op, fd, target, op == EPOLL_CTL_DEL ? NULL : &ev);
+}
+
+struct epoll_wait_args {
+    struct file *epf;
+    struct epoll_event *events;
+    int max;
+};
+
+static int epoll_wait_scan(void *arg)
+{
+    struct epoll_wait_args *a = (struct epoll_wait_args *)arg;
+    return epoll_scan(a->epf, a->events, a->max);
+}
+
+// epoll_pwait() and epoll_pwait2(): `timeout_ns` < 0 waits without a deadline.
+static long epoll_wait_common(int epfd, vaddr_t events_va, int maxevents, int64_t timeout_ns,
+                              vaddr_t mask_va, size_t mask_size)
+{
+    struct process *p = proc_current();
+    if (maxevents <= 0 || maxevents > (int)(0x7fffffff / sizeof(struct epoll_event))) {
+        return -EINVAL;
+    }
+    struct file *epf = proc_fd_get(p, epfd);
+    if (!epf) {
+        return -EBADF;
+    }
+    if (!epoll_is_instance(epf->vnode)) {
+        return -EINVAL;
+    }
+    if (mask_va != 0) {
+        uint64_t mask = 0;
+        if (mask_size != sizeof(mask)) {
+            return -EINVAL;
+        }
+        if (!copy_from_user(p->root_pt, &mask, mask_va, sizeof(mask))) {
+            return -EFAULT;
+        }
+        set_temporary_mask(mask);
+    }
+    struct epoll_wait_args args = {.epf = epf, .max = maxevents < EPOLL_BATCH ? maxevents : EPOLL_BATCH};
+    args.events = kmalloc((size_t)args.max * sizeof(struct epoll_event));
+    if (!args.events) {
+        return -ENOMEM;
+    }
+    uint64_t deadline = timeout_ns < 0 ? 0 : timeout_ns == 0 ? 1 : deadline_after((uint64_t)timeout_ns);
+    long ret = poll_wait(epoll_wait_scan, &args, deadline);
+    if (ret == -ERESTARTNOHAND) {
+        ret = -EINTR; // Linux never restarts epoll_wait
+    }
+    if (ret > 0) {
+        // The user structure is 16 bytes: events, padding, data.
+        for (long i = 0; i < ret; i++) {
+            uint64_t raw[2] = {args.events[i].events, args.events[i].data};
+            if (!copy_to_user(p->root_pt, events_va + (vaddr_t)i * sizeof(raw), raw, sizeof(raw))) {
+                ret = -EFAULT;
+                break;
+            }
+        }
+    }
+    kfree(args.events);
+    return ret;
+}
+
+static long sys_epoll_pwait2(int epfd, vaddr_t events_va, int maxevents, vaddr_t tmo_va,
+                             vaddr_t mask_va, size_t mask_size)
+{
+    int64_t timeout_ns = -1;
+    if (tmo_va != 0) {
+        uint64_t ns = 0;
+        int err = read_timespec(tmo_va, &ns);
+        if (err != 0) {
+            return err;
+        }
+        timeout_ns = (int64_t)ns;
+    }
+    return epoll_wait_common(epfd, events_va, maxevents, timeout_ns, mask_va, mask_size);
+}
+
 static long sys_ppoll(vaddr_t fds_va, size_t nfds, vaddr_t tmo_va, vaddr_t mask_va)
 {
-    if (nfds > 1024) {
+    if (nfds > PROC_MAX_FDS) {
         return -EINVAL;
     }
     struct process *p = proc_current();
@@ -1831,6 +2001,24 @@ void syscall_dispatch(struct trap_frame *f)
         ret = sys_pselect6((int)f->a0, sets, (vaddr_t)f->a4, (vaddr_t)f->a5);
         break;
     }
+    case SYS_sendfile:
+        ret = sys_sendfile((int)f->a0, (int)f->a1, (vaddr_t)f->a2, (size_t)f->a3);
+        break;
+    case SYS_epoll_create1:
+        ret = sys_epoll_create1((int)f->a0);
+        break;
+    case SYS_epoll_ctl:
+        ret = sys_epoll_ctl((int)f->a0, (int)f->a1, (int)f->a2, (vaddr_t)f->a3);
+        break;
+    case SYS_epoll_pwait:
+        ret = epoll_wait_common((int)f->a0, (vaddr_t)f->a1, (int)f->a2,
+                                (int)f->a3 < 0 ? -1 : (int64_t)(int)f->a3 * 1000000, (vaddr_t)f->a4,
+                                (size_t)f->a5);
+        break;
+    case SYS_epoll_pwait2:
+        ret = sys_epoll_pwait2((int)f->a0, (vaddr_t)f->a1, (int)f->a2, (vaddr_t)f->a3, (vaddr_t)f->a4,
+                               (size_t)f->a5);
+        break;
     case SYS_ppoll:
         ret = sys_ppoll((vaddr_t)f->a0, (size_t)f->a1, (vaddr_t)f->a2, (vaddr_t)f->a3);
         break;
@@ -2153,11 +2341,17 @@ void syscall_dispatch(struct trap_frame *f)
     case SYS_vos_spawn_ex:
         ret = sys_vos_spawn_common((vaddr_t)f->a0, (vaddr_t)f->a1, (vaddr_t)f->a2);
         break;
-    default:
-        printf("[SYSCALL] unimplemented sysno=%ld (pid=%d, sepc=%lx)\n",
-               sysno, proc_current()->pid, f->sepc);
+    default: {
+        // Report each missing call once: programs that probe for one may retry it in a loop.
+        static uint64_t reported[8];
+        uint64_t bit = 1UL << (sysno % 64);
+        if (sysno < 0 || sysno >= 512 || !(__atomic_fetch_or(&reported[sysno / 64], bit, __ATOMIC_RELAXED) & bit)) {
+            printf("[SYSCALL] unimplemented sysno=%ld (pid=%d, sepc=%lx)\n",
+                   sysno, proc_current()->pid, f->sepc);
+        }
         ret = -ENOSYS;
         break;
+    }
     }
 
     f->a0 = (uint64_t)ret;
