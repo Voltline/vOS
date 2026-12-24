@@ -514,6 +514,12 @@ A windowed desktop for vOS, with the window server written in vLang. QEMU on the
 
 **Step 2: a framebuffer milestone.** A C test program draws to `/dev/fb0` and echoes evdev input, then SDL2's fbdev or kmsdrm backend and one SDL example run full screen. This proves the drivers before any window server exists.
 
+**Step 2, as built.**
+- SDL2 has no fbdev backend, and KMSDRM needs libdrm, GBM, and EGL, so vOS has its own: `toolchain/sdl/SDL_vosfbvideo.c`, the `vosfb` video driver. It reports one display at the framebuffer's size. Every window sits at the origin with mouse and keyboard focus, and a window surface is a shadow buffer that `SDL_UpdateWindowSurface` copies to the mapped `/dev/fb0` before `FBIOPAN_DISPLAY`. Input goes through SDL's own evdev layer (keymaps, text input, and the tablet scaled to the display). Without udev, that layer left device discovery as a TODO; a patch scans `/dev/input/event*` and classifies each device by its capabilities.
+- `toolchain/build_sdl.sh` fetches SDL2 2.32.10 (7.6 MB, SHA-256 pinned), patches the driver in, and builds it with CMake as static `libSDL2.a`, `libSDL2main.a`, and `libSDL2_test.a` in the sysroot. Everything that needs X11, Wayland, OpenGL, udev, D-Bus, or a sound server is off; audio has only the dummy and disk drivers. The headers and libraries are also on the disk, so `cc -I/usr/include/SDL2 prog.c -lSDL2 -lm` builds SDL programs on vOS itself.
+- On the disk: SDL's `testsprite2` and `testdraw2` examples (`/usr/lib/sdl2-examples`, linked from `/usr/bin`) and `sdl_demo` (`user/apps/sdl_demo.c`), which bounces squares full screen and echoes key, text, and pointer events.
+- The `gui` smoke group runs `sdl_demo` and checks the screen through `screendump`. It injects a key and pointer motion for SDL, runs `testsprite2` for seven seconds, and compiles an SDL program on the device.
+
 **Step 3: the window server, in vLang.**
 - One process owns the display and input devices. Clients connect over a Unix socket (`/run/vos-display`), and the protocol follows Wayland's model so a compatibility layer stays possible: objects with ids, requests and events, buffers shared as memfds with descriptors passed over the socket, damage rectangles, and frame callbacks.
 - The server composites windows with damage tracking, draws decorations, and handles focus, stacking, moving, resizing, and a cursor. It routes keyboard input with a keymap (US first, then a layout file) and pointer input to the window under the cursor.

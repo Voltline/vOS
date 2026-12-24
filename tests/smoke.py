@@ -402,7 +402,7 @@ CLANG_COMMANDS = [
     (PROMPT, "exit\n"),
 ]
 CLANG_REQUIRED = ["K1=42", "K2=22", "K3=42", "K4=gdb", "K5=42"]
-SLOW_GROUPS = {"clang": (300.0, 120.0)}  # Boot and idle limits in seconds
+SLOW_GROUPS = {"clang": (300.0, 120.0), "gui": (300.0, 120.0)}  # Boot and idle limits in seconds
 
 # Everyday tools; markers are split with "" so the echoed command line cannot match them. Vim edits a vLang file on the console: the plugin indents it and highlights it.
 TOOLS_COMMANDS = [
@@ -605,9 +605,18 @@ def qmp(*commands: dict) -> list:
 def read_ppm(path: str) -> tuple:
     with open(path, "rb") as f:
         data = f.read()
-    fields = data.split(maxsplit=4)  # P6, width, height, maxval, pixels
+    # P6, width, height, and maxval, each followed by one whitespace byte; split() would also eat
+    # pixel bytes that happen to be whitespace.
+    fields, at = [], 0
+    while len(fields) < 4:
+        end = at
+        while data[end] not in b" \t\n\r":
+            end += 1
+        if end > at:
+            fields.append(data[at:end])
+        at = end + 1
     assert fields[0] == b"P6"
-    return int(fields[1]), int(fields[2]), fields[4]
+    return int(fields[1]), int(fields[2]), data[at:]
 
 
 def check_screen(_port: int) -> str:
@@ -625,6 +634,31 @@ def check_screen(_port: int) -> str:
             (0, 0): (128, 128, 128)}
     bad = [f"{x},{y}={at(x, y)}" for (x, y), rgb in want.items() if at(x, y) != rgb]
     return f"echo SHOT={'$((40+2))' if not bad else 'bad:' + ';'.join(bad).replace(' ', '')} {w}x{h}\n"
+
+
+def check_sdl_screen(_port: int) -> str:
+    """After sdl_demo: it leaves the whole screen in its background color."""
+    shot = os.path.join(os.path.dirname(QMP_PATH), "sdl.ppm")
+    reply = qmp({"execute": "screendump", "arguments": {"filename": shot}})[0]
+    if "error" in reply:
+        return "echo SDLSHOT=error\n"
+    w, h, pixels = read_ppm(shot)
+    spots = [(10, 10), (w // 2, h // 2), (w - 5, h - 5)]
+    bad = [f"{x},{y}={tuple(pixels[(y * w + x) * 3:(y * w + x) * 3 + 3])}".replace(" ", "") for x, y in spots
+           if tuple(pixels[(y * w + x) * 3:(y * w + x) * 3 + 3]) != (0x20, 0x40, 0x80)]
+    return f"echo SDLSHOT={'$((40+2))' if not bad else 'bad:' + ';'.join(bad)}\n"
+
+
+SDL_HELLO = [  # Written line by line with echo, so no line may hold a single quote
+    "#include <SDL.h>",
+    "#include <stdio.h>",
+    "int main(void) {",
+    "    if (SDL_Init(SDL_INIT_VIDEO) != 0) return 1;",
+    "    printf(\"HELLO=%s%c\", SDL_GetCurrentVideoDriver(), 10);",
+    "    SDL_Quit();",
+    "    return 0;",
+    "}",
+]
 
 
 def inject_input(_port: int) -> str:
@@ -646,13 +680,22 @@ GUI_COMMANDS = [
     (PROMPT, "fbtest cursor\n"),
     (PROMPT, "fbtest input 20\n"),
     ("INPUT READY", inject_input),
+    (PROMPT, "sdl_demo --frames 60\n"),
+    ("SDL DONE", check_sdl_screen),
+    (PROMPT, "sdl_demo --input 20\n"),
+    ("SDL READY", inject_input),
+    (PROMPT, "; ".join(f"echo '{line}' >> /tmp/h.c" for line in SDL_HELLO) +
+             "; cc -I/usr/include/SDL2 /tmp/h.c -lSDL2 -lm -o /tmp/h && /tmp/h\n"),
+    (PROMPT, "timeout 7 testsprite2 --info video; echo TS=$?\n"),
     (PROMPT, "mm_test memfd\n"),
     (PROMPT, "exit\n"),
 ]
 GUI_REQUIRED = ["[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[TEST] fbtest draw: PASS", "SHOT=42",
                 "[TEST] fbtest cursor: PASS", "[TEST] fbtest input: PASS", "type 1 code 30 value 1",
                 "type 3 code 0 value 16384", "QEMU Virtio Keyboard", "[TEST] mm_test: PASS (1/1)",
-                "crw-rw----    1 root     video      29,   0", "44(video),105(input)"]
+                "crw-rw----    1 root     video      29,   0", "44(video),105(input)",
+                "SDL driver=vosfb window=1280x800 display=1280x800", "SDLSHOT=42", "SDL KEY A down",
+                "SDL TEXT a", "SDL MOTION 640 200", "SDL input: ok", "HELLO=vosfb", "INFO: Video driver: vosfb", "frames per second", "TS=0"]
 GUI_GROUPS = {"gui"}
 
 GROUPS = {

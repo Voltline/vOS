@@ -39,6 +39,9 @@ USER_DYN_TEST_ELF := $(BUILD_DIR)/user_dyn_test.elf
 USER_PTY_TEST_ELF   := $(BUILD_DIR)/user_pty_test.elf
 USER_MM_TEST_ELF    := $(BUILD_DIR)/user_mm_test.elf
 USER_FBTEST_ELF     := $(BUILD_DIR)/user_fbtest.elf
+USER_SDL_DEMO_ELF   := $(BUILD_DIR)/user_sdl_demo.elf
+SDL_EXAMPLES        := $(BUILD_DIR)/sdl-examples
+SDL_STAMP           := $(SDL_EXAMPLES)/testsprite2
 USER_FS_TEST_ELF    := $(BUILD_DIR)/user_fs_test.elf
 USER_TIMER_TEST_ELF := $(BUILD_DIR)/user_timer_test.elf
 USER_UNIX_TEST_ELF  := $(BUILD_DIR)/user_unix_test.elf
@@ -197,6 +200,7 @@ USER_ELFS := \
 	$(USER_TIMER_TEST_ELF) \
 	$(USER_MM_TEST_ELF) \
 	$(USER_FBTEST_ELF) \
+	$(USER_SDL_DEMO_ELF) \
 	$(USER_PTY_TEST_ELF) \
 	$(USER_UNIX_TEST_ELF) \
 	$(USER_BASH_ELF) \
@@ -354,6 +358,16 @@ $(USER_FBTEST_ELF): $(USER_DIR)/apps/fbtest.c $(USER_DIR)/include/vos_fb.h $(USE
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -D__EXPORTED_HEADERS__ \
 		-idirafter $(BUILD_DIR)/linux-headers/include $< -o $@
 
+# SDL2 with the vOS framebuffer driver, as a static library in the sysroot, and its examples
+$(SDL_STAMP): toolchain/build_sdl.sh toolchain/sdl/SDL_vosfbvideo.c $(MUSL_LIBC) $(BUILTINS_LIB) $(USER_DEBUG_STAMP)
+	./toolchain/build_sdl.sh
+	touch $@
+
+$(USER_SDL_DEMO_ELF): $(USER_DIR)/apps/sdl_demo.c $(SDL_STAMP)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I$(SYSROOT)/usr/include/SDL2 $< \
+		-L$(SYSROOT)/usr/lib -lSDL2 -lm -o $@
+
 $(USER_FS_TEST_ELF): $(USER_DIR)/apps/fs_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=c11 -O2 -Wall -Wextra -Werror $< -o $@
@@ -462,6 +476,16 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /usr/vos/bin/timer_test=$(USER_TIMER_TEST_ELF) \
 		--file /usr/vos/bin/mm_test=$(USER_MM_TEST_ELF) \
 		--file /usr/vos/bin/fbtest=$(USER_FBTEST_ELF) \
+		--file /usr/vos/bin/sdl_demo=$(USER_SDL_DEMO_ELF) \
+		--file /usr/lib/sdl2-examples/testsprite2=$(SDL_EXAMPLES)/testsprite2 \
+		--file /usr/lib/sdl2-examples/testdraw2=$(SDL_EXAMPLES)/testdraw2 \
+		--file /usr/lib/sdl2-examples/icon.bmp=$(SDL_EXAMPLES)/icon.bmp \
+		--mode /usr/lib/sdl2-examples/testsprite2=0755 \
+		--mode /usr/lib/sdl2-examples/testdraw2=0755 \
+		--symlink /usr/bin/testsprite2=/usr/lib/sdl2-examples/testsprite2 \
+		--symlink /usr/bin/testdraw2=/usr/lib/sdl2-examples/testdraw2 \
+		--file /usr/lib/libSDL2.a=$(SYSROOT)/usr/lib/libSDL2.a \
+		--file /usr/lib/libSDL2main.a=$(SYSROOT)/usr/lib/libSDL2main.a \
 		--file /usr/vos/bin/unix_test=$(USER_UNIX_TEST_ELF) \
 		--file /usr/vos/bin/boot_test=$(USER_BOOT_TEST_ELF) \
 		--file /usr/vos/bin/vlang_hello=$(USER_VLANG_HELLO_ELF) \
