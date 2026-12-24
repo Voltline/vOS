@@ -153,7 +153,8 @@ void signal_ignore_pending(struct proc_group *g, int sig)
 bool signal_pending_locked(struct process *p)
 {
     struct proc_group *g = p->group;
-    return g && (g->exiting || g->stopped || (g->exec_tid != 0 && g->exec_tid != p->pid) || ((p->pending.set | g->pending.set) & ~p->sig_mask) != 0);
+    bool stop = g && g->stopped && !(p->tracer && p->stop_gen_seen == g->stop_gen && !p->ptrace_listen);
+    return g && (g->exiting || stop || p->ptrace_interrupt || (g->exec_tid != 0 && g->exec_tid != p->pid) || ((p->pending.set | g->pending.set) & ~p->sig_mask) != 0);
 }
 
 static void interrupt_locked(struct process *p)
@@ -208,6 +209,11 @@ static int send_locked(struct process *target, struct proc_group *g, int sig,
     }
     if (sig == SIGKILL) {
         resume_group_locked(g);
+        for_each_proc(q) {
+            if (q->group == g && q->state == PROC_STOPPED) {
+                sched_wake_locked(q, 0); // Tracees in a ptrace stop
+            }
+        }
     }
 
     // Pick a thread to interrupt: one that does not block the signal, or waits for it.
@@ -255,6 +261,11 @@ static int send_locked(struct process *target, struct proc_group *g, int sig,
 void signal_send_group_locked(struct proc_group *g, int sig, const struct ksiginfo *info)
 {
     send_locked(NULL, g, sig, info, NULL);
+}
+
+int signal_send_thread_locked(struct process *p, int sig, const struct ksiginfo *info)
+{
+    return send_locked(p, p->group, sig, info, NULL);
 }
 
 void signal_send_timer_locked(struct proc_group *g, int tid, struct sigqueued *q)
@@ -586,6 +597,7 @@ static void stop_group_locked(struct process *p, int sig)
 {
     struct proc_group *g = p->group;
     g->stopped = true;
+    g->stop_gen++;
     g->stop_sig = sig;
     g->stop_report = true;
     g->cont_report = false;
@@ -615,16 +627,54 @@ void signal_deliver(struct trap_frame *f)
             spin_unlock(&proc_lock);
             proc_exit_thread(g->exit_status);
         }
-        if (g->stopped) {
-            p->state = PROC_STOPPED;
-            sched_switch_locked();
+        if (p->tracer && p->ptrace_interrupt) {
+            p->ptrace_interrupt = false;
+            p->ptrace_listen = false;
+            ptrace_stop_locked(p, (SIGTRAP | PTRACE_EVENT_STOP << 8) << 8 | 0x7f, PTRACE_STOP_EVENT);
             continue;
+        }
+        if (g->stopped) {
+            if (p->tracer && p->stop_gen_seen != g->stop_gen) {
+                // A tracee reports the group stop, then runs on if the tracer resumes it.
+                p->stop_gen_seen = g->stop_gen;
+                int event = p->ptrace_seized ? PTRACE_EVENT_STOP : 0;
+                ptrace_stop_locked(p, (g->stop_sig | event << 8) << 8 | 0x7f, PTRACE_STOP_GROUP);
+                continue;
+            }
+            if (!p->tracer || p->ptrace_listen) {
+                p->state = PROC_STOPPED;
+                sched_switch_locked();
+                continue;
+            }
+        } else {
+            p->ptrace_listen = false;
         }
 
         struct ksiginfo info;
         int sig = signal_dequeue_locked(p, ~p->sig_mask | SIG_UNMASKABLE, &info);
         if (sig == 0) {
             break;
+        }
+        if (p->tracer && sig != SIGKILL) {
+            // Signal-delivery stop: the tracer may suppress or replace the signal.
+            p->ptrace_info = info;
+            p->ptrace_info_sig = sig;
+            ptrace_stop_locked(p, sig << 8 | 0x7f, PTRACE_STOP_SIGNAL);
+            int chosen = p->ptrace_sig;
+            if (chosen == 0) {
+                continue;
+            }
+            info = chosen == p->ptrace_info_sig ? p->ptrace_info
+                                                : (struct ksiginfo){.code = SI_USER, .pid = p->tracer};
+            sig = chosen;
+            if (p->sig_mask & SIGMASK(sig) & ~SIG_UNMASKABLE) {
+                queue_signal_locked(&p->pending, sig, &info);
+                continue;
+            }
+            if (sig == SIGKILL) {
+                spin_unlock(&proc_lock);
+                proc_exit_group(SIGKILL);
+            }
         }
         struct proc_sigaction sa = g->sigactions[sig];
         if (sig != SIGKILL && sig != SIGSTOP && is_ignored(g, sig)) {

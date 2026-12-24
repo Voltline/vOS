@@ -348,6 +348,7 @@ struct vnode *tmpfs_create_anonymous(size_t size); // Unnamed file behind shared
 #define DEV_ZERO_RDEV (1UL << 8 | 5UL)
 struct vnode *devfs_create_root(void);
 struct vnode *procfs_create_root(void);
+bool procfs_is_mem(const struct vnode *vn); // /proc/PID/mem, whose I/O must not hold fs_mutex
 
 // kernel/fs/pipe.c
 extern const struct vnode_ops pipe_ops;

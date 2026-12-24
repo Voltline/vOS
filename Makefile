@@ -28,6 +28,7 @@ USER_BASH_ELF       := $(BUILD_DIR)/user_bash.elf
 USER_FISH_ELF       := $(BUILD_DIR)/fish-bin/fish
 USER_VIM_ELF        := $(BUILD_DIR)/vim-bin/vim
 USER_TOOLS_STAMP    := $(BUILD_DIR)/tools-bin/htop
+USER_DEBUG_STAMP    := $(BUILD_DIR)/debug-bin/gdb
 CLANG_STAMP         := $(BUILD_DIR)/clang-root/bin/clang
 USER_VLANG_HELLO_ELF  := $(BUILD_DIR)/user_vlang_hello.elf
 USER_VLANG_TOOL_ELF := $(BUILD_DIR)/user_vlang_tool.elf
@@ -97,6 +98,7 @@ KERNEL_C_SRCS := \
 	$(KERNEL_DIR)/proc/proc.c \
 	$(KERNEL_DIR)/proc/sched.c \
 	$(KERNEL_DIR)/proc/signal.c \
+	$(KERNEL_DIR)/proc/ptrace.c \
 	$(KERNEL_DIR)/proc/timer.c \
 	$(KERNEL_DIR)/proc/elf.c \
 	$(KERNEL_DIR)/fs/vfs.c \
@@ -124,6 +126,7 @@ USER_ELFS := \
 	$(USER_FISH_ELF) \
 	$(USER_VIM_ELF) \
 	$(USER_TOOLS_STAMP) \
+	$(USER_DEBUG_STAMP) \
 	$(CLANG_STAMP) \
 	$(USER_BOOT_TEST_ELF) \
 	$(USER_HELLO_ELF) \
@@ -276,6 +279,10 @@ $(USER_BASH_ELF): toolchain/build_bash.sh $(MUSL_LIBC) $(BUILTINS_LIB)
 $(USER_TOOLS_STAMP): toolchain/build_tools.sh $(USER_BASH_ELF)
 	./toolchain/build_tools.sh
 
+# strace, gdb, and gdbserver
+$(USER_DEBUG_STAMP): toolchain/build_debug.sh toolchain/install_linux_headers.py $(USER_BASH_ELF)
+	./toolchain/build_debug.sh
+
 # clang and clang++ that run on vOS, with the C++ headers and libraries for /usr
 $(CLANG_STAMP): toolchain/build_clang_target.sh $(LIBCXX_LIB)
 	./toolchain/build_clang_target.sh
@@ -329,6 +336,9 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /usr/bin/make=$(BUILD_DIR)/tools-bin/make \
 		--file /usr/bin/tmux=$(BUILD_DIR)/tools-bin/tmux \
 		--file /usr/bin/htop=$(BUILD_DIR)/tools-bin/htop \
+		--file /usr/bin/strace=$(BUILD_DIR)/debug-bin/strace \
+		--file /usr/bin/gdb=$(BUILD_DIR)/debug-bin/gdb \
+		--file /usr/bin/gdbserver=$(BUILD_DIR)/debug-bin/gdbserver \
 		--tree /usr=$(BUILD_DIR)/clang-root \
 		--symlink /usr/bin/clang++=clang \
 		--symlink /usr/bin/cc=clang \

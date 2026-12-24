@@ -18,6 +18,8 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/mman.h>
+#include <sys/ptrace.h>
+#include <sys/uio.h>
 #include <sys/resource.h>
 #include <sys/select.h>
 #include <sys/sendfile.h>
@@ -803,11 +805,208 @@ static int t_epoll(void)
     return 0;
 }
 
+// ===== ptrace =====
+
+static volatile long traced_word = 5;
+
+// A child that stops itself under ptrace, then runs `body`.
+static pid_t traced_child(int (*body)(void))
+{
+    pid_t pid = fork();
+    if (pid == 0) {
+        ptrace(PTRACE_TRACEME, 0, 0, 0);
+        raise(SIGSTOP);
+        _exit(body());
+    }
+    return pid;
+}
+
+static int get_regs(pid_t pid, unsigned long regs[32])
+{
+    struct iovec iov = {regs, 32 * sizeof(long)};
+    return ptrace(PTRACE_GETREGSET, pid, (void *)1, &iov) == 0 && iov.iov_len == 32 * sizeof(long) ? 0 : -1;
+}
+
+static int set_regs(pid_t pid, unsigned long regs[32])
+{
+    struct iovec iov = {regs, 32 * sizeof(long)};
+    return ptrace(PTRACE_SETREGSET, pid, (void *)1, &iov);
+}
+
+static int syscalls_body(void)
+{
+    long r = syscall(SYS_getppid); // The tracer turns this into getpid()
+    return traced_word == 42 && r == getpid() ? 7 : 1;
+}
+
+static int step_body(void)
+{
+    volatile int x = 0;
+    for (int i = 0; i < 10; i++) {
+        x += i;
+    }
+    return x == 45 ? 0 : 1;
+}
+
+static int exec_body(void)
+{
+    execl("/usr/vos/bin/kernel_test", "kernel_test", "exit9", (char *)NULL);
+    return 1;
+}
+
+static int fork_body(void)
+{
+    pid_t g = fork();
+    if (g == 0) {
+        _exit(3);
+    }
+    return wait_status(g) == 3 << 8 ? 4 : 1;
+}
+
+static int t_ptrace(void)
+{
+    int st;
+    unsigned long regs[32];
+
+    // Memory, registers, and syscall stops
+    pid_t pid = traced_child(syscalls_body);
+    CHECK(waitpid(pid, &st, 0) == pid && WIFSTOPPED(st) && WSTOPSIG(st) == SIGSTOP);
+    char path[64], line[128];
+    snprintf(path, sizeof(path), "/proc/%d/status", pid);
+    FILE *f = fopen(path, "r");
+    int tracer = -1;
+    bool tracing_stop = false;
+    while (f && fgets(line, sizeof(line), f)) {
+        sscanf(line, "TracerPid: %d", &tracer);
+        tracing_stop |= strstr(line, "t (tracing stop)") != NULL;
+    }
+    if (f) fclose(f);
+    CHECK(tracer == getpid() && tracing_stop);
+    errno = 0;
+    CHECK(ptrace(PTRACE_PEEKDATA, pid, (void *)&traced_word, 0) == 5 && errno == 0);
+    CHECK(ptrace(PTRACE_POKEDATA, pid, (void *)&traced_word, (void *)42L) == 0);
+    long words[2] = {0, 0};
+    struct iovec mine = {words, sizeof(words)}, theirs = {(void *)&traced_word, sizeof(long)};
+    CHECK(process_vm_readv(pid, &mine, 1, &theirs, 1, 0) == sizeof(long) && words[0] == 42);
+    snprintf(path, sizeof(path), "/proc/%d/mem", pid);
+    int mem = open(path, O_RDONLY);
+    long word = 0;
+    CHECK(mem >= 0 && pread(mem, &word, sizeof(word), (off_t)(uintptr_t)&traced_word) == sizeof(word) && word == 42);
+    close(mem);
+    snprintf(path, sizeof(path), "/proc/%d/maps", pid);
+    f = fopen(path, "r");
+    bool maps_stack = false;
+    while (f && fgets(line, sizeof(line), f)) {
+        maps_stack |= strstr(line, "[stack]") != NULL;
+    }
+    if (f) fclose(f);
+    CHECK(maps_stack);
+    CHECK(ptrace(PTRACE_SETOPTIONS, pid, 0, (void *)(PTRACE_O_TRACESYSGOOD | PTRACE_O_EXITKILL)) == 0);
+    CHECK(ptrace(PTRACE_GETSIGINFO, pid, 0, &(siginfo_t){0}) == 0);
+    int stops = 0, entries = 0;
+    bool entry = true, rewrote = false, checked = false;
+    for (;;) {
+        CHECK(ptrace(PTRACE_SYSCALL, pid, 0, 0) == 0);
+        CHECK(waitpid(pid, &st, 0) == pid);
+        if (WIFEXITED(st)) {
+            break;
+        }
+        CHECK(WIFSTOPPED(st) && WSTOPSIG(st) == (SIGTRAP | 0x80));
+        CHECK(get_regs(pid, regs) == 0);
+        stops++;
+        if (entry) {
+            entries++;
+            if (regs[17] == SYS_getppid && !rewrote) {
+                regs[17] = SYS_getpid;
+                CHECK(set_regs(pid, regs) == 0);
+                rewrote = true;
+            }
+        } else if (rewrote && regs[17] == SYS_getpid && !checked) {
+            CHECK((long)regs[10] == pid); // getppid() ran as getpid()
+            checked = true;
+        }
+        entry = !entry;
+    }
+    CHECK(WEXITSTATUS(st) == 7 && rewrote && stops >= 5 && stops == entries * 2 - 1); // exit_group() never returns
+
+    // Software single step through a loop
+    pid = traced_child(step_body);
+    CHECK(waitpid(pid, &st, 0) == pid && WIFSTOPPED(st));
+    unsigned long last = 0;
+    int steps = 0;
+    for (;; steps++) {
+        CHECK(ptrace(PTRACE_SINGLESTEP, pid, 0, 0) == 0);
+        CHECK(waitpid(pid, &st, 0) == pid);
+        if (WIFEXITED(st)) {
+            break;
+        }
+        CHECK(WIFSTOPPED(st) && WSTOPSIG(st) == SIGTRAP);
+        CHECK(get_regs(pid, regs) == 0 && regs[0] != last);
+        last = regs[0];
+    }
+    CHECK(WEXITSTATUS(st) == 0 && steps > 40); // The loop ran correctly, one instruction at a time
+
+    // Exec and fork events
+    pid = traced_child(exec_body);
+    CHECK(waitpid(pid, &st, 0) == pid && WIFSTOPPED(st));
+    CHECK(ptrace(PTRACE_SETOPTIONS, pid, 0, (void *)PTRACE_O_TRACEEXEC) == 0);
+    CHECK(ptrace(PTRACE_CONT, pid, 0, 0) == 0);
+    CHECK(waitpid(pid, &st, 0) == pid && WIFSTOPPED(st) && st >> 8 == (SIGTRAP | PTRACE_EVENT_EXEC << 8));
+    CHECK(ptrace(PTRACE_CONT, pid, 0, 0) == 0);
+    CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 9);
+
+    pid = traced_child(fork_body);
+    CHECK(waitpid(pid, &st, 0) == pid && WIFSTOPPED(st));
+    CHECK(ptrace(PTRACE_SETOPTIONS, pid, 0, (void *)PTRACE_O_TRACEFORK) == 0);
+    CHECK(ptrace(PTRACE_CONT, pid, 0, 0) == 0);
+    CHECK(waitpid(pid, &st, 0) == pid && WIFSTOPPED(st) && st >> 8 == (SIGTRAP | PTRACE_EVENT_FORK << 8));
+    unsigned long grandchild = 0;
+    CHECK(ptrace(PTRACE_GETEVENTMSG, pid, 0, &grandchild) == 0 && grandchild > (unsigned long)pid);
+    CHECK(waitpid((pid_t)grandchild, &st, __WALL) == (pid_t)grandchild && WIFSTOPPED(st) && WSTOPSIG(st) == SIGSTOP);
+    CHECK(ptrace(PTRACE_CONT, (pid_t)grandchild, 0, 0) == 0);
+    CHECK(waitpid((pid_t)grandchild, &st, __WALL) == (pid_t)grandchild && WIFEXITED(st) && WEXITSTATUS(st) == 3);
+    CHECK(ptrace(PTRACE_CONT, pid, 0, 0) == 0);
+    // The grandchild's exit brings SIGCHLD, which the tracer passes on.
+    siginfo_t si;
+    CHECK(waitpid(pid, &st, 0) == pid && WIFSTOPPED(st) && WSTOPSIG(st) == SIGCHLD);
+    CHECK(ptrace(PTRACE_GETSIGINFO, pid, 0, &si) == 0 && si.si_signo == SIGCHLD && si.si_code == CLD_EXITED);
+    CHECK(ptrace(PTRACE_CONT, pid, 0, (void *)SIGCHLD) == 0);
+    CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 4);
+
+    // Attaching to a running process, and detaching again
+    pid = fork();
+    if (pid == 0) {
+        for (;;) pause();
+    }
+    nap(20);
+    CHECK(ptrace(PTRACE_ATTACH, pid, 0, 0) == 0);
+    CHECK(ptrace(PTRACE_ATTACH, pid, 0, 0) == -1 && errno == EPERM);
+    CHECK(waitpid(pid, &st, 0) == pid && WIFSTOPPED(st) && WSTOPSIG(st) == SIGSTOP);
+    CHECK(get_regs(pid, regs) == 0 && regs[0] != 0);
+    CHECK(ptrace(PTRACE_DETACH, pid, 0, 0) == 0);
+    CHECK(ptrace(PTRACE_CONT, pid, 0, 0) == -1 && errno == ESRCH);
+    kill(pid, SIGTERM);
+    CHECK(waitpid(pid, &st, 0) == pid && WIFSIGNALED(st) && WTERMSIG(st) == SIGTERM);
+
+    // PTRACE_SEIZE and PTRACE_INTERRUPT
+    pid = fork();
+    if (pid == 0) {
+        for (;;) pause();
+    }
+    CHECK(ptrace(PTRACE_SEIZE, pid, 0, (void *)PTRACE_O_EXITKILL) == 0);
+    CHECK(ptrace(PTRACE_INTERRUPT, pid, 0, 0) == 0);
+    CHECK(waitpid(pid, &st, 0) == pid && WIFSTOPPED(st) && st >> 8 == (SIGTRAP | PTRACE_EVENT_STOP << 8));
+    CHECK(ptrace(PTRACE_KILL, pid, 0, 0) == 0);
+    CHECK(waitpid(pid, &st, 0) == pid && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL);
+    return 0;
+}
+
 static const struct { const char *name; int (*fn)(void); } tests[] = {
     {"mask", t_mask}, {"fpu", t_fpu}, {"fault", t_fault}, {"status", t_status},
     {"interrupt", t_interrupt}, {"pipe", t_pipe}, {"jobs", t_jobs}, {"threads", t_threads},
     {"spawn", t_spawn}, {"tcp", t_tcp}, {"time", t_time}, {"protect", t_protect},
     {"membarrier", t_membarrier}, {"capacity", t_capacity}, {"epoll", t_epoll}, {"tcpnet", t_tcpnet},
+    {"ptrace", t_ptrace},
 };
 
 int main(int argc, char **argv)

@@ -1229,9 +1229,11 @@ int vfs_openat(struct vnode *at, const char *path, int flags, uint32_t mode, str
     return 0;
 }
 
+// Files whose I/O runs under fs_mutex. /proc/PID/mem is not one: reading another process's
+// memory may fault in pages of its files, which takes fs_mutex itself.
 static bool is_fs_vnode(const struct vnode *vn)
 {
-    return vn->type == VNODE_FILE || vn->type == VNODE_DIR;
+    return (vn->type == VNODE_FILE || vn->type == VNODE_DIR) && !(vn->dev == DEV_PROC && procfs_is_mem(vn));
 }
 
 ssize_t vfs_pread(struct file *f, void *buf, size_t len, size_t offset)

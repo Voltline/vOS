@@ -2302,14 +2302,38 @@ void syscall_dispatch(struct trap_frame *f)
     case SYS_munlockall:
         ret = 0; // Pages are never swapped out
         break;
-    case SYS_clone:
-        ret = proc_clone(f, f->a0, (vaddr_t)f->a1, (vaddr_t)f->a2, f->a3, (vaddr_t)f->a4);
+    case SYS_clone: {
+        uint64_t flags = f->a0;
+        ret = proc_clone(f, flags, (vaddr_t)f->a1, (vaddr_t)f->a2, f->a3, (vaddr_t)f->a4);
+        if (ret > 0 && proc_current()->tracer) {
+            ptrace_note_clone(flags, (int)ret);
+        }
         break;
+    }
     case SYS_execve:
         ret = sys_execve(f, (vaddr_t)f->a0, (vaddr_t)f->a1, (vaddr_t)f->a2);
         if (ret == 0) {
+            if (proc_current()->tracer) {
+                ptrace_note_exec(proc_current()->pid);
+            }
             return;
         }
+        break;
+    case SYS_personality: {
+        struct proc_group *g = proc_current()->group;
+        ret = g->personality;
+        if ((uint32_t)f->a0 != 0xffffffffU) {
+            g->personality = (uint32_t)f->a0;
+        }
+        break;
+    }
+    case SYS_ptrace:
+        ret = proc_ptrace((long)f->a0, (int)f->a1, (vaddr_t)f->a2, f->a3);
+        break;
+    case SYS_process_vm_readv:
+    case SYS_process_vm_writev:
+        ret = proc_process_vm((int)f->a0, (vaddr_t)f->a1, (size_t)f->a2, (vaddr_t)f->a3, (size_t)f->a4, f->a5,
+                              sysno == SYS_process_vm_writev);
         break;
     case SYS_mmap:
         ret = sys_mmap((vaddr_t)f->a0, (size_t)f->a1, (int)f->a2, (int)f->a3, (int)f->a4, (int64_t)f->a5);

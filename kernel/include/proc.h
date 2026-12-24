@@ -201,6 +201,7 @@ struct proc_group {
     uint32_t umask;
     bool execed;     // Has called execve(), so its parent can no longer move it
     bool no_ctty;    // Gave up its controlling terminal with TIOCNOTTY; inherited by fork()
+    uint32_t personality; // personality(); ADDR_NO_RANDOMIZE turns address randomization off
     uint32_t membarrier_registered; // MEMBARRIER_CMD_REGISTER_* commands; cleared by execve()
     int refcount;    // Process table slots referencing this group
     int live;        // Threads that have not exited yet
@@ -213,6 +214,8 @@ struct proc_group {
     bool stop_report; // Unreported WUNTRACED event
     bool orphan_watch; // Stopped when a process of its session began to exit
     bool cont_report; // Unreported WCONTINUED event
+    uint32_t stop_gen; // Counts group stops, which tracees report once each
+    struct ptrace_notice *notices; // Exits of tracees for this process to collect with wait4()
     struct sigpending pending;
     struct ktimer itimers[ITIMER_COUNT];
     struct posix_timer *timers;
@@ -282,6 +285,26 @@ struct process {
     uint64_t restart_deadline;
 
     uint64_t fp[33] __attribute__((aligned(16))); // f0..f31, fcsr
+    // ptrace (protected by proc_lock)
+    int tracer;              // Process ID of the tracer, 0 if not traced
+    uint32_t ptrace_opts;    // PTRACE_O_*
+    bool ptrace_seized;      // Attached with PTRACE_SEIZE
+    bool ptrace_stopped;     // In a ptrace stop until the tracer resumes it
+    bool ptrace_report;      // The stop has not been reported by wait4() yet
+    bool ptrace_listen;      // Resumed by PTRACE_LISTEN: stays in its group stop
+    uint8_t ptrace_resume;   // How the tracer last resumed it: PTRACE_CONT, _SYSCALL, ...
+    uint8_t ptrace_kind;     // PTRACE_STOP_*
+    int ptrace_status;       // wait4() status of the stop
+    int ptrace_sig;          // Signal to deliver once resumed from a signal-delivery stop
+    int ptrace_info_sig;     // Signal described by ptrace_info
+    int ptrace_event;        // Event stop to enter on the way back to user mode
+    uint32_t stop_gen_seen;  // Group stop already reported to the tracer
+    uint64_t ptrace_msg;     // PTRACE_GETEVENTMSG
+    struct ksiginfo ptrace_info;
+    vaddr_t step_addr;       // Software single step: breakpoint at the next instruction
+    uint16_t step_insn;      // The instruction bytes it replaced
+    bool stepping;
+    bool ptrace_interrupt;   // PTRACE_INTERRUPT: enter an event stop as soon as possible
     struct cpu_context ctx;
     struct trap_frame *initial_tf;
 
@@ -311,6 +334,61 @@ long proc_futex_requeue(vaddr_t uaddr, vaddr_t uaddr2, int max_wake, int max_req
 void proc_exit_thread(int wstatus) __attribute__((noreturn));
 void proc_exit_group(int wstatus) __attribute__((noreturn));
 bool proc_exited(int pid, int *out_wstatus);
+
+// ptrace (kernel/proc/ptrace.c)
+#define PTRACE_TRACEME     0
+#define PTRACE_PEEKTEXT    1
+#define PTRACE_PEEKDATA    2
+#define PTRACE_PEEKUSER    3
+#define PTRACE_POKETEXT    4
+#define PTRACE_POKEDATA    5
+#define PTRACE_POKEUSER    6
+#define PTRACE_CONT        7
+#define PTRACE_KILL        8
+#define PTRACE_SINGLESTEP  9
+#define PTRACE_ATTACH      16
+#define PTRACE_DETACH      17
+#define PTRACE_SYSCALL     24
+#define PTRACE_SETOPTIONS  0x4200
+#define PTRACE_GETEVENTMSG 0x4201
+#define PTRACE_GETSIGINFO  0x4202
+#define PTRACE_SETSIGINFO  0x4203
+#define PTRACE_GETREGSET   0x4204
+#define PTRACE_SETREGSET   0x4205
+#define PTRACE_SEIZE       0x4206
+#define PTRACE_INTERRUPT   0x4207
+#define PTRACE_LISTEN      0x4208
+#define PTRACE_O_TRACESYSGOOD 0x01
+#define PTRACE_O_TRACEFORK    0x02
+#define PTRACE_O_TRACEVFORK   0x04
+#define PTRACE_O_TRACECLONE   0x08
+#define PTRACE_O_TRACEEXEC    0x10
+#define PTRACE_O_TRACEVFORKDONE 0x20
+#define PTRACE_O_TRACEEXIT    0x40
+#define PTRACE_O_EXITKILL     0x100000
+#define PTRACE_O_MASK         0x10007f
+#define PTRACE_EVENT_FORK  1
+#define PTRACE_EVENT_VFORK 2
+#define PTRACE_EVENT_CLONE 3
+#define PTRACE_EVENT_EXEC  4
+#define PTRACE_EVENT_EXIT  6
+#define PTRACE_EVENT_STOP  128
+enum { PTRACE_STOP_SIGNAL = 1, PTRACE_STOP_GROUP, PTRACE_STOP_SYSCALL, PTRACE_STOP_EVENT };
+#define CLONE_VFORK 0x00004000UL
+#define CLD_TRAPPED 4
+#define TRAP_TRACE  2
+
+long proc_ptrace(long request, int pid, vaddr_t addr, uint64_t data);
+bool ptrace_syscall_entry(struct trap_frame *f); // False if the tracer cancelled the call
+void ptrace_syscall_exit(struct trap_frame *f);
+bool ptrace_step_trap(struct trap_frame *f);     // True if a breakpoint of a single step hit
+void ptrace_note_clone(uint64_t flags, int child);
+void ptrace_note_exec(int old_tid);
+bool ptrace_may_access(const struct process *target); // ptrace attach and /proc/PID/mem permission
+// Read or write the memory of thread `tid`'s process for /proc/PID/mem. Returns bytes copied.
+long proc_mem_access(int tid, vaddr_t va, void *buf, size_t len, bool write);
+long proc_process_vm(int pid, vaddr_t local_va, size_t local_count, vaddr_t remote_va,
+                     size_t remote_count, uint64_t flags, bool write);
 
 // Scheduler (kernel/proc/sched.c)
 void proc_yield(void);

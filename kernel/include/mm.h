@@ -81,7 +81,10 @@ struct file;
 
 struct mm *mm_create(void);          // NULL when out of memory
 struct mm *mm_fork(struct mm *mm);   // Copy-on-write duplicate; NULL when out of memory
-void mm_destroy(struct mm *mm);
+void mm_destroy(struct mm *mm);     // Drops a reference
+void mm_get(struct mm *mm);
+long mm_access(struct mm *mm, vaddr_t va, void *buf, size_t len, bool write);
+size_t mm_maps(struct mm *mm, char *buf, size_t size, const char *exe);
 paddr_t mm_root(const struct mm *mm);
 void mm_usage(const struct mm *mm, size_t *mapped, size_t *resident); // In pages
 void mm_set_brk(struct mm *mm, vaddr_t base);

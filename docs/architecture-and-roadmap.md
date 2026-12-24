@@ -338,11 +338,16 @@ An audit after Phase 17 compared vOS with a general-purpose kernel. The items be
 - How it differs from the plan: the drops come from the kernel's own injector instead of QEMU filters, which have no random-drop mode. Heavier loss works but is slow, because QEMU's user-mode TCP waits at least a second before it retransmits.
 - Left for later: SACK, timestamps, delayed ACKs, keepalive probes, `TCP_INFO`, and a hash table for connection lookup.
 
-**Step 4: `ptrace`.**
-- `PTRACE_TRACEME`, `ATTACH`/`SEIZE`, `PEEKDATA`/`POKEDATA`, `GETREGSET` for RISC-V general and FP registers, `SETREGSET`, `CONT`, `SYSCALL`, `SINGLESTEP` (emulated with a temporary breakpoint, since RISC-V has no single-step trap), `INTERRUPT`, `KILL`, and `DETACH`.
-- Ptrace stops and their `waitpid` statuses, and event options (`TRACEFORK`, `TRACECLONE`, `TRACEEXEC`, `TRACESYSGOOD`).
-- Access checks: same user and not set-user-ID, or root.
-- Port strace and gdb (gdb also needs `/proc/PID/maps` and `/proc/PID/mem`).
+**Step 4: `ptrace` (done).** `kernel/proc/ptrace.c`, with the stops hooked into signal delivery, the syscall path, `clone`, and `execve`.
+- Requests: `TRACEME`, `ATTACH`, `SEIZE`, `PEEKTEXT`/`PEEKDATA`, `POKETEXT`/`POKEDATA`, `GETREGSET`/`SETREGSET` (`NT_PRSTATUS` and `NT_PRFPREG`), `GETSIGINFO`/`SETSIGINFO`, `SETOPTIONS`, `GETEVENTMSG`, `CONT`, `SYSCALL`, `SINGLESTEP`, `LISTEN`, `INTERRUPT`, `KILL`, and `DETACH`. `PEEKUSER` gives `EIO`, as on Linux for RISC-V.
+- Stops, each with its Linux `waitpid` status: signal-delivery (the tracer may drop or replace the signal), group stops (as `PTRACE_EVENT_STOP` for seized tracees), syscall entry and exit (the tracer may rewrite the call, or cancel it with number -1), and `FORK`/`VFORK`/`CLONE`/`EXEC` events with `TRACESYSGOOD` and `EXITKILL`. New children of a tracee with those options start traced and stopped. Tracers collect the stops, and the exits of threads and of processes that are not their children, with `wait4`.
+- RISC-V has no single-step trap, so `SINGLESTEP` decodes the instruction (branches with the current registers, jumps, compressed forms) and plants a `c.ebreak` at the next one, removed when it hits or when the tracer resumes the tracee another way.
+- Writes into a tracee's code go to a private copy of the page and synchronize instruction caches on every hart. Address spaces are reference-counted, so a tracer's access cannot race with the tracee's exit.
+- `/proc/PID/maps`, `/proc/PID/mem` (read and write), `/proc/PID/task/TID/`, and `TracerPid:` and the `t (tracing stop)` state in `status`. Also `process_vm_readv`/`process_vm_writev` and `personality()` (stored; it takes effect with address randomization in step 5).
+- Access checks: root, or the same user, effective, and saved IDs. A process cannot trace itself, its own threads, or init.
+- Ported **strace 6.12** and **gdb 15.2** with gdbserver (`toolchain/build_debug.sh`). Both build against the Linux 6.12 user-space API headers, which `toolchain/install_linux_headers.py` installs from the kernel source into `build/linux-headers`. gdb uses GMP and MPFR and has the TUI. Two build fixes: gdb's `enum-flags.h` uses `std::underlying_type` (clang 20+ rejects the old cast), and `__STDC_ISO_10646__` is passed to the compiler so gdb uses musl's `iconv`.
+- Tests: `kernel_test ptrace` (memory, `/proc/PID/mem` and `maps`, rewriting a syscall, single-stepping a loop to its exit, exec and fork events with the grandchild's stops, attach and detach, seize and interrupt), strace following a shell (`tools` group), and a gdb session with a breakpoint, backtrace, `finish`, `next`, and `stepi` on a program compiled by clang on vOS (`clang` group).
+- Left for later: hardware watchpoints (RISC-V debug triggers are not available to S-mode under QEMU), `PTRACE_GET_SYSCALL_INFO`, `PTRACE_O_TRACEEXIT`, seccomp stops, and `/proc/PID/auxv`. strace falls back to reading registers.
 
 **Step 5: dynamic linking.**
 - The ELF loader honours `PT_INTERP` and maps musl's `ld-musl-riscv64.so.1` with an auxiliary vector (`AT_BASE`, `AT_PHDR`, `AT_ENTRY`).

@@ -166,7 +166,7 @@ uint64_t timer_ticks(void)
 }
 
 // Resolve a page fault, or deliver a user-mode exception as a signal.
-static void handle_user_fault(uint64_t scause, uint64_t stval)
+static void handle_user_fault(struct trap_frame *f, uint64_t scause, uint64_t stval)
 {
     int sig = SIGSEGV;
     int code = SEGV_MAPERR;
@@ -188,6 +188,9 @@ static void handle_user_fault(uint64_t scause, uint64_t stval)
         code = ILL_ILLOPC;
         break;
     case 3:
+        if (ptrace_step_trap(f)) {
+            return;
+        }
         sig = SIGTRAP;
         code = TRAP_BRKPT;
         break;
@@ -247,9 +250,14 @@ void handle_trap(struct trap_frame *f)
         p->in_syscall = true;
         p->syscall_a0 = f->a0;
         f->sepc += 4; // Advance past the 4-byte ecall instruction.
-        syscall_dispatch(f);
+        if (!p->tracer || ptrace_syscall_entry(f)) {
+            syscall_dispatch(f);
+        }
+        if (p->tracer) {
+            ptrace_syscall_exit(f);
+        }
     } else {
-        handle_user_fault(scause, stval);
+        handle_user_fault(f, scause, stval);
     }
 
     if (from_user) {

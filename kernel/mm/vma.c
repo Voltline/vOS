@@ -43,6 +43,7 @@ struct mm {
     size_t mapped_pages;
     size_t resident_pages;
     uint32_t id; // Distinguishes private futexes
+    int users;   // References: the process, and tracers or /proc readers meanwhile
 };
 
 static uint64_t committed_pages;
@@ -484,6 +485,123 @@ bool mm_write(struct mm *mm, vaddr_t va, const void *buf, size_t len)
     return ok;
 }
 
+// Read or write memory of another process, for ptrace and /proc/PID/mem. Writes go through to
+// private mappings without write permission, such as code that gets a breakpoint, on a private
+// copy of the page. Returns the bytes copied, or -EIO if there were none.
+long mm_access(struct mm *mm, vaddr_t va, void *buf, size_t len, bool write)
+{
+    uint8_t *p = (uint8_t *)buf;
+    size_t done = 0;
+    mutex_lock(&mm->lock);
+    while (done < len) {
+        struct vma *v = find_vma(mm, va);
+        if (!v || v->prot == PROT_NONE || (write && v->shared && !(v->prot & PROT_WRITE))) {
+            break;
+        }
+        bool force = write && !(v->prot & PROT_WRITE);
+        int code;
+        if (fault_locked(mm, va, write && !force ? PROT_WRITE : PROT_READ, &code) != 0) {
+            break;
+        }
+        uint64_t *pte = pte_walk(mm->root_pt, va & ~(PAGE_SIZE - 1), false);
+        paddr_t pa = PTE_TO_PA(*pte);
+        if (force && page_refs(pa) > 1) {
+            paddr_t copy = alloc_user_page();
+            if (copy == 0) {
+                break;
+            }
+            memcpy((void *)(uintptr_t)copy, (const void *)(uintptr_t)pa, PAGE_SIZE);
+            *pte = make_pte(copy, v->prot, false);
+            flush_tlb(mm);
+            free_page(pa);
+            pa = copy;
+        }
+        size_t off = va % PAGE_SIZE;
+        size_t n = PAGE_SIZE - off < len - done ? PAGE_SIZE - off : len - done;
+        uint8_t *mem = (uint8_t *)(uintptr_t)pa + off;
+        if (write) {
+            memcpy(mem, p + done, n);
+        } else {
+            memcpy(p + done, mem, n);
+        }
+        if (write && (v->prot & PROT_EXEC)) {
+            smp_sync_instructions();
+        }
+        va += n;
+        done += n;
+    }
+    mutex_unlock(&mm->lock);
+    return done > 0 ? (long)done : -EIO;
+}
+
+static void put_c(char *buf, size_t size, size_t *len, char c)
+{
+    if (*len < size) {
+        buf[(*len)++] = c;
+    }
+}
+
+static void put_s(char *buf, size_t size, size_t *len, const char *str)
+{
+    while (*str) {
+        put_c(buf, size, len, *str++);
+    }
+}
+
+// `v` in base `base`, at least `width` digits
+static void put_u(char *buf, size_t size, size_t *len, uint64_t v, unsigned base, int width)
+{
+    char d[24];
+    int n = 0;
+    do {
+        d[n++] = "0123456789abcdef"[v % base];
+        v /= base;
+    } while (v);
+    while (n < width) {
+        d[n++] = '0';
+    }
+    while (n > 0) {
+        put_c(buf, size, len, d[--n]);
+    }
+}
+
+// Lines of /proc/PID/maps. `exe` names the mappings of the program.
+size_t mm_maps(struct mm *mm, char *buf, size_t size, const char *exe)
+{
+    size_t len = 0;
+    mutex_lock(&mm->lock);
+    for (struct vma *v = mm->vmas; v; v = v->next) {
+        const char *name = v->program && exe ? exe
+                         : v->start == USER_SIGTRAMP_VA ? "[vdso]"
+                         : v->end == USER_STACK_TOP ? "[stack]"
+                         : !v->vn && mm->brk_base && v->start >= mm->brk_base && v->end <= USER_BRK_LIMIT ? "[heap]"
+                                                                                                        : "";
+        put_u(buf, size, &len, v->start, 16, 8);
+        put_c(buf, size, &len, '-');
+        put_u(buf, size, &len, v->end, 16, 8);
+        put_c(buf, size, &len, ' ');
+        put_c(buf, size, &len, v->prot & PROT_READ ? 'r' : '-');
+        put_c(buf, size, &len, v->prot & PROT_WRITE ? 'w' : '-');
+        put_c(buf, size, &len, v->prot & PROT_EXEC ? 'x' : '-');
+        put_c(buf, size, &len, v->shared ? 's' : 'p');
+        put_c(buf, size, &len, ' ');
+        put_u(buf, size, &len, v->vn ? v->offset : 0, 16, 8);
+        put_c(buf, size, &len, ' ');
+        put_u(buf, size, &len, v->vn ? (v->vn->dev >> 8) & 0xff : 0, 16, 2);
+        put_c(buf, size, &len, ':');
+        put_u(buf, size, &len, v->vn ? v->vn->dev & 0xff : 0, 16, 2);
+        put_c(buf, size, &len, ' ');
+        put_u(buf, size, &len, v->vn ? v->vn->ino : 0, 10, 1);
+        if (name[0]) {
+            put_s(buf, size, &len, "                          ");
+            put_s(buf, size, &len, name);
+        }
+        put_c(buf, size, &len, '\n');
+    }
+    mutex_unlock(&mm->lock);
+    return len;
+}
+
 // Futexes in shared mappings are identified by physical address, so that processes agree on
 // them. Private ones use the virtual address, because copy-on-write may move the page.
 bool mm_futex_key(struct mm *mm, vaddr_t va, uint64_t *key)
@@ -517,6 +635,7 @@ struct mm *mm_create(void)
     struct mm *mm = (struct mm *)kzalloc(sizeof(struct mm));
     spin_init(&mm->lock.lk, "mm");
     mm->root_pt = root;
+    mm->users = 1;
     mm->id = __atomic_add_fetch(&next_mm_id, 1, __ATOMIC_RELAXED);
 
     struct vma *v = (struct vma *)kzalloc(sizeof(*v));
@@ -550,9 +669,17 @@ static void free_tables(paddr_t table, int level)
     free_page(table);
 }
 
-// The address space must not be active on any hart.
+void mm_get(struct mm *mm)
+{
+    __atomic_add_fetch(&mm->users, 1, __ATOMIC_RELAXED);
+}
+
+// Drop a reference. The last one frees the address space, which must not be active on any hart.
 void mm_destroy(struct mm *mm)
 {
+    if (__atomic_sub_fetch(&mm->users, 1, __ATOMIC_ACQ_REL) > 0) {
+        return;
+    }
     uint64_t *l2 = (uint64_t *)(uintptr_t)mm->root_pt;
     for (size_t i = 0; i < 512; i++) {
         if (l2[i] != 0 && !vmm_is_kernel_slot(i)) {

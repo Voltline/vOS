@@ -24,7 +24,11 @@ static void user_proc_trampoline(void)
     // disabled until trap_return() enters user mode.
     smp_cpu()->intena = false;
     spin_unlock(&proc_lock);
-    trap_return(proc_current()->initial_tf);
+    struct process *p = proc_current();
+    if (p->tracer) {
+        signal_deliver(p->initial_tf); // A new tracee stops before its first instruction
+    }
+    trap_return(p->initial_tf);
 }
 
 struct process *proc_find_locked(int tgid)
@@ -829,6 +833,7 @@ static int proc_fork_impl(struct trap_frame *parent_tf, uint64_t flags, vaddr_t 
     cg->pgid = pg->pgid;
     cg->sid = pg->sid;
     cg->no_ctty = pg->no_ctty;
+    cg->personality = pg->personality;
     memcpy(cg->sigactions, pg->sigactions, sizeof(cg->sigactions));
     fd_table_init(cg, pg->fd_cap, pg->nofile_cur, pg->nofile_max);
     for (int fd = 0; fd < pg->fd_cap; fd++) {
@@ -883,6 +888,7 @@ static int proc_fork_impl(struct trap_frame *parent_tf, uint64_t flags, vaddr_t 
     child->ctx.ra = (uint64_t)(uintptr_t)user_proc_trampoline;
     child->ctx.sp = (uint64_t)(uintptr_t)tf;
     fp_save(child->fp);
+    ptrace_attach_child_locked(parent, child, flags);
     sched_wake_locked(child, 0);
     spin_unlock(&proc_lock);
     return child_pid;
@@ -952,6 +958,7 @@ int proc_clone(struct trap_frame *parent_tf, uint64_t flags, vaddr_t child_stack
     child->ctx.sp = (uint64_t)(uintptr_t)tf;
 
     fp_save(child->fp);
+    ptrace_attach_child_locked(parent, child, flags);
     sched_wake_locked(child, 0);
     spin_unlock(&proc_lock);
     return child_tid;
@@ -1139,12 +1146,59 @@ static bool wait_matches(const struct process *p, int target, const struct proce
     return target == -1 || p->group->pgid == (target == 0 ? cur->group->pgid : -target);
 }
 
+// The same for a tracee `p` (NULL for one that has exited) with thread ID `tid`.
+static bool tracee_matches(const struct process *p, int tid, int target, const struct process *cur)
+{
+    if (target > 0 || target == -1) {
+        return target == -1 || tid == target;
+    }
+    return p && p->group->pgid == (target == 0 ? cur->group->pgid : -target);
+}
+
 int proc_wait(int target_pid, int options, int *out_wstatus, struct ksiginfo *info)
 {
     struct process *cur = proc_current();
     spin_lock(&proc_lock);
     for (;;) {
         bool has_child = false;
+        // Tracees first: their stops, then the exits they left notices of.
+        for_each_proc(p) {
+            if (p->tracer != cur->tgid || p->state == PROC_UNUSED || !tracee_matches(p, p->pid, target_pid, cur)) {
+                continue;
+            }
+            has_child = true;
+            if (p->ptrace_stopped && p->ptrace_report) {
+                int pid = p->pid;
+                int status = p->ptrace_status;
+                p->ptrace_report = (options & WNOWAIT) != 0;
+                spin_unlock(&proc_lock);
+                *out_wstatus = status;
+                if (info) {
+                    *info = (struct ksiginfo){.code = CLD_TRAPPED, .pid = pid, .status = (status >> 8) & 0xff};
+                }
+                return pid;
+            }
+        }
+        for (struct ptrace_notice **np = &cur->group->notices; *np; np = &(*np)->next) {
+            struct ptrace_notice *n = *np;
+            if (!tracee_matches(NULL, n->pid, target_pid, cur)) {
+                continue;
+            }
+            int pid = n->pid;
+            int status = n->status;
+            if (!(options & WNOWAIT)) {
+                *np = n->next;
+                kfree(n);
+            }
+            spin_unlock(&proc_lock);
+            *out_wstatus = status;
+            if (info) {
+                bool killed = (status & 0x7f) != 0;
+                *info = (struct ksiginfo){.code = killed ? CLD_KILLED : CLD_EXITED, .pid = pid,
+                                          .status = killed ? status & 0x7f : (status >> 8) & 0xff};
+            }
+            return pid;
+        }
         for_each_proc(p) {
             if (!wait_matches(p, target_pid, cur)) {
                 continue;
@@ -1392,7 +1446,11 @@ void proc_exit_thread(int wstatus)
 
     spin_lock(&proc_lock);
     p->state = p->is_thread ? PROC_ZOMBIE_THREAD : PROC_EXITED;
+    if (p->tracer) {
+        ptrace_exit_locked(p, p->is_thread || !last ? wstatus : g->exit_status);
+    }
     if (last) {
+        ptrace_tracer_exit_locked(g);
         signal_mark_stopped_groups_locked(g->sid);
         g->dead = true;
         g->stopped = false;

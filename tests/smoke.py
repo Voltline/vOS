@@ -375,9 +375,16 @@ CLANG_COMMANDS = [
     (PROMPT, "mkdir -p /tmp/k3 && cd /tmp/k3 && printf 'int add(int a, int b) { return a + b; }\\n' > add.c && "
              "printf 'int add(int, int);\\nint printf(const char *, ...);\\nint main(void) { printf(\"K3=%%d\\\\n\", add(40, 2)); }\\n' > main.c && "
              "printf 'k3: main.o add.o\\n\\t$(CC) -o $@ $^\\n%%.o: %%.c\\n\\t$(CC) -c -O2 $<\\n' > Makefile && make -s && ./k3; cd\n"),
+    # gdb on a program built with debug information: a breakpoint, a backtrace, and stepping.
+    (PROMPT, "printf 'int sq(int x)\\n{\\n    return x * x;\\n}\\nint main(int argc, char **argv)\\n{\\n    int r = sq(argc + 2);\\n    return r;\\n}\\n' > /tmp/k4.c"
+             " && clang -g -O0 /tmp/k4.c -o /tmp/k4 && gdb -q -batch -ex 'break sq' -ex run -ex bt -ex finish -ex next "
+             "-ex 'print r' -ex stepi -ex continue --args /tmp/k4 a b > /tmp/k4.out 2>&1; "
+             "grep -q 'Breakpoint 1, sq (x=5) at /tmp/k4.c:3' /tmp/k4.out && grep -q '^#1 .* in main (argc=3' /tmp/k4.out && "
+             "grep -q 'Value returned is .* = 25' /tmp/k4.out && grep -q 'exited with code 031' /tmp/k4.out && "
+             "! grep -q 'could not convert' /tmp/k4.out && echo K4=g\"\"db\n"),
     (PROMPT, "exit\n"),
 ]
-CLANG_REQUIRED = ["K1=42", "K2=22", "K3=42"]
+CLANG_REQUIRED = ["K1=42", "K2=22", "K3=42", "K4=gdb"]
 SLOW_GROUPS = {"clang": (300.0, 120.0)}  # Boot and idle limits in seconds
 
 # Everyday tools; markers are split with "" so the echoed command line cannot match them. Vim edits a vLang file on the console: the plugin indents it and highlights it.
@@ -393,10 +400,12 @@ TOOLS_COMMANDS = [
     (PROMPT, "mkdir -p /tmp/www && echo T5=ser\"\"ved > /tmp/www/index.html && httpd -p 127.0.0.1:8080 -h /tmp/www && "
              "wget -q -O - http://127.0.0.1:8080/index.html; kill $(pidof httpd)\n"),
     (PROMPT, "lsof -p $$ | grep -q /dev/console && echo T6=ls\"\"of; script -qc 'tty' /dev/null | grep -q /dev/pts/ && echo T7=scr\"\"ipt\n"),
+    (PROMPT, "strace -f -o /tmp/st sh -c 'cat /etc/hostname > /dev/null' && [ $(grep -c 'execve(' /tmp/st) -ge 2 ] && "
+             "grep -q 'openat(AT_FDCWD, \"/etc/hostname\", O_RDONLY' /tmp/st && grep -q '+++ exited with 0 +++' /tmp/st && echo T10=str\"\"ace\n"),
     (PROMPT, "printf abc | sha3sum -a 256 | grep -q '^3a985da7' && echo T8=sh\"\"a3; echo x | ts '%Y' | grep -q '^20[0-9][0-9] x' && echo T9=t\"\"s\n"),
     (PROMPT, "exit\n"),
 ]
-TOOLS_REQUIRED = ["T5=served", "T6=lsof", "T7=script", "T8=sha3", "T9=ts", "T1=indented", "T2=vlang,vlangKeyword,vlangFunction,vlangType,vlangStatement,", "T3=xxd", "T4=vi"]
+TOOLS_REQUIRED = ["T10=strace", "T5=served", "T6=lsof", "T7=script", "T8=sha3", "T9=ts", "T1=indented", "T2=vlang,vlangKeyword,vlangFunction,vlangType,vlangStatement,", "T3=xxd", "T4=vi"]
 
 # GNU make, tmux, and htop. Markers are split with "" so the echoed command line cannot match them.
 # A host HTTP server that the guest reaches at 10.0.2.2, for downloads over the external TCP path.

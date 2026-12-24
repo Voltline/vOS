@@ -42,3 +42,17 @@ void signal_mark_stopped_groups_locked(int sid);
 // Sends SIGHUP and SIGCONT to marked groups that are orphaned now, and clears the marks.
 void signal_orphaned_groups_locked(void);
 bool pgrp_in_session_locked(int pgid, int sid);
+
+// ptrace (kernel/proc/ptrace.c)
+struct ptrace_notice {
+    struct ptrace_notice *next;
+    int pid;
+    int status;
+};
+// Stop the calling thread for its tracer until it is resumed. May not return if it is killed.
+void ptrace_stop_locked(struct process *p, int status, int kind);
+void ptrace_attach_child_locked(struct process *parent, struct process *child, uint64_t flags);
+void ptrace_exit_locked(struct process *p, int status); // A traced thread exits
+void ptrace_tracer_exit_locked(struct proc_group *g);    // Detach the tracees of an exiting process
+int signal_send_thread_locked(struct process *p, int sig, const struct ksiginfo *info);
+struct process *proc_find_task_locked(int tid); // Any live thread

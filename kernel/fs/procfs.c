@@ -172,6 +172,9 @@ static char state_letter(const struct process *p)
     if (p->group->dead) {
         return 'Z';
     }
+    if (p->ptrace_stopped) {
+        return 't';
+    }
     if (p->group->stopped) {
         return 'T';
     }
@@ -232,10 +235,14 @@ static void show_pid_status(struct text *t, struct process *p)
     put_str(t, "Name:\t");
     put_str(t, g->comm);
     put_str(t, "\nState:\t");
-    put_char(t, state_letter(p));
+    char state = state_letter(p);
+    put_char(t, state);
+    put_str(t, state == 'R' ? " (running)" : state == 'S' ? " (sleeping)" : state == 'T' ? " (stopped)"
+             : state == 't' ? " (tracing stop)" : " (zombie)");
     put_field(t, "\nTgid:\t", (uint64_t)p->tgid, "\n");
-    put_field(t, "Pid:\t", (uint64_t)p->tgid, "\n");
+    put_field(t, "Pid:\t", (uint64_t)p->pid, "\n");
     put_field(t, "PPid:\t", (uint64_t)p->parent_pid, "\n");
+    put_field(t, "TracerPid:\t", (uint64_t)p->tracer, "\n");
     const uint32_t ids[2][3] = {{g->uid, g->euid, g->suid}, {g->gid, g->egid, g->sgid}};
     for (int i = 0; i < 2; i++) {
         put_field(t, i == 0 ? "Uid:\t" : "Gid:\t", ids[i][0], "\t");
@@ -309,7 +316,14 @@ static const struct proc_file pid_files[] = {
     {"exe", S_IFLNK | 0777, NULL, show_pid_exe},
     {"cwd", S_IFLNK | 0777, NULL, NULL},
     {"fd", S_IFDIR | 0500, NULL, NULL},
+    {"maps", S_IFREG | 0444, NULL, NULL},
+    {"mem", S_IFREG | 0600, NULL, NULL},
+    {"task", S_IFDIR | 0555, NULL, NULL},
 };
+#define PID_FD   8
+#define PID_MAPS 9
+#define PID_MEM  10
+#define PID_TASK 11
 
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 
@@ -351,6 +365,14 @@ static const struct vnode_ops proc_root_ops;
 static const struct vnode_ops proc_fd_ops;
 static const struct vnode_ops proc_pid_ops;
 static const struct vnode_ops proc_net_ops;
+static const struct vnode_ops proc_task_ops;
+
+// A process, or one of its threads
+static struct process *find_locked(int pid)
+{
+    struct process *p = proc_find_locked(pid);
+    return p ? p : proc_find_task_locked(pid);
+}
 
 static struct proc_node *node_of(struct vnode *vn)
 {
@@ -385,13 +407,14 @@ static struct vnode *get_node(int pid, uint32_t file, uint32_t mode)
             c->vn.ops = c->vn.type != VNODE_DIR ? &proc_file_ops
                         : file == FILE_DIR  ? &proc_pid_ops
                         : file == FILE_NET  ? &proc_net_ops
+                        : file == PID_TASK  ? &proc_task_ops
                                             : &proc_fd_ops;
             n = c;
         }
     }
     if (n && pid != 0) { // Show the process's owner
         spin_lock(&proc_lock);
-        struct process *p = proc_find_locked(pid);
+        struct process *p = find_locked(pid);
         if (p) {
             n->vn.uid = p->group->euid;
             n->vn.gid = p->group->egid;
@@ -404,7 +427,7 @@ static struct vnode *get_node(int pid, uint32_t file, uint32_t mode)
 static bool process_exists(int pid)
 {
     spin_lock(&proc_lock);
-    bool found = proc_find_locked(pid) != NULL;
+    bool found = find_locked(pid) != NULL;
     spin_unlock(&proc_lock);
     return found;
 }
@@ -414,7 +437,7 @@ static struct vnode *get_fd_vnode(int pid, int fd)
 {
     struct vnode *vn = NULL;
     spin_lock(&proc_lock);
-    struct process *p = proc_find_locked(pid);
+    struct process *p = find_locked(pid);
     if (p) {
         spin_lock(&p->group->lock);
         struct proc_group *g = p->group;
@@ -466,6 +489,27 @@ static ssize_t proc_read(struct vnode *vn, size_t offset, void *buf, size_t len,
         } else {
             t.len = (size_t)got;
         }
+    } else if (n->pid != 0 && n->file == PID_MEM) {
+        kfree(t.buf);
+        return proc_mem_access(n->pid, offset, buf, len, false);
+    } else if (n->pid != 0 && n->file == PID_MAPS) {
+        spin_lock(&proc_lock);
+        struct process *p = find_locked(n->pid);
+        struct mm *mm = p && p->group->mm && may_inspect_locked(p) ? p->group->mm : NULL;
+        char exe[128] = {0};
+        if (mm) {
+            mm_get(mm);
+            for (size_t i = 0; p->group->exe_path && p->group->exe_path[i] && i < sizeof(exe) - 1; i++) {
+                exe[i] = p->group->exe_path[i];
+            }
+        }
+        spin_unlock(&proc_lock);
+        if (mm) {
+            t.len = mm_maps(mm, t.buf, TEXT_MAX, exe);
+            mm_destroy(mm);
+        } else {
+            err = p ? -EACCES : -ESRCH;
+        }
     } else if (n->file >= FILE_FD0) {
         int fd = (int)(n->file - FILE_FD0);
         struct vnode *target = get_fd_vnode(n->pid, fd);
@@ -482,7 +526,7 @@ static ssize_t proc_read(struct vnode *vn, size_t offset, void *buf, size_t len,
             pf->show(&t);
         } else {
             spin_lock(&proc_lock);
-            struct process *p = proc_find_locked(n->pid);
+            struct process *p = find_locked(n->pid);
             if (!p) {
                 err = -ESRCH;
             } else if (vn->type == VNODE_SYMLINK && !may_inspect_locked(p)) {
@@ -584,11 +628,64 @@ static ssize_t fd_getdents64(struct vnode *dir, size_t *offset, void *buf, size_
     return (ssize_t)used;
 }
 
+static struct vnode *task_lookup(struct vnode *dir, const char *name)
+{
+    int tgid = node_of(dir)->pid;
+    int tid = 0;
+    const char *c = name;
+    while (*c >= '0' && *c <= '9' && tid < 100000000) {
+        tid = tid * 10 + (*c++ - '0');
+    }
+    spin_lock(&proc_lock);
+    struct process *p = *c == '\0' && name[0] != '0' ? find_locked(tid) : NULL;
+    bool ok = p && p->tgid == tgid;
+    spin_unlock(&proc_lock);
+    return ok ? get_node(tid, FILE_DIR, S_IFDIR | 0555) : NULL;
+}
+
+// Offsets are thread IDs + 1, so listing resumes in the right place.
+bool procfs_is_mem(const struct vnode *vn)
+{
+    const struct proc_node *n = node_of((struct vnode *)(uintptr_t)vn);
+    return vn->ops == &proc_file_ops && n->pid != 0 && n->file == PID_MEM;
+}
+
+static ssize_t task_getdents64(struct vnode *dir, size_t *offset, void *buf, size_t len)
+{
+    int tgid = node_of(dir)->pid;
+    size_t used = 0;
+    for (;;) {
+        int next = 0;
+        spin_lock(&proc_lock);
+        for_each_proc(p) {
+            if (p->tgid == tgid && p->group && p->state != PROC_UNUSED && p->state != PROC_ZOMBIE_THREAD &&
+                (size_t)p->pid >= *offset && (next == 0 || p->pid < next)) {
+                next = p->pid;
+            }
+        }
+        spin_unlock(&proc_lock);
+        if (next == 0) {
+            break;
+        }
+        char digits[12];
+        struct text t = {.buf = digits};
+        put_num(&t, (uint64_t)next);
+        if (!vfs_emit_dirent(buf, len, &used, node_ino(next, FILE_DIR), next + 1, S_IFDIR, digits, t.len)) {
+            break;
+        }
+        *offset = (size_t)next + 1;
+    }
+    return (ssize_t)used;
+}
+
 static ssize_t proc_write(struct vnode *vn, size_t offset, const void *buf, size_t len, int flags)
 {
     (void)offset;
     (void)flags;
     const struct proc_node *n = node_of(vn);
+    if (n->pid != 0 && n->file == PID_MEM) {
+        return proc_mem_access(n->pid, offset, (void *)(uintptr_t)buf, len, true);
+    }
     if (n->pid != 0 || n->file != FILE_NET0 + 4) { // Only vos_loss
         return -EACCES;
     }
@@ -738,6 +835,7 @@ static const struct vnode_ops proc_file_ops = {.read = proc_read, .write = proc_
 static const struct vnode_ops proc_net_ops = {.lookup = net_lookup, .getdents64 = net_getdents64};
 static const struct vnode_ops proc_pid_ops = {.lookup = pid_lookup, .getdents64 = pid_getdents64};
 static const struct vnode_ops proc_fd_ops = {.lookup = fd_lookup, .getdents64 = fd_getdents64};
+static const struct vnode_ops proc_task_ops = {.lookup = task_lookup, .getdents64 = task_getdents64};
 static const struct vnode_ops proc_root_ops = {
     .lookup = root_lookup,
     .getdents64 = root_getdents64,
