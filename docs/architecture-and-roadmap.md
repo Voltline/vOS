@@ -407,15 +407,35 @@ A windowed desktop for vOS, with the window server written in vLang. QEMU on the
 
 **Later:** a Wayland compatibility layer (libwayland and the core protocols translated to the native ones) for GTK and Qt, virgl 3D acceleration with Mesa, multiple displays, input methods, and the display on real hardware once Phase 19 or a RISC-V board brings native drivers.
 
+### Phase 21: Vitra, a 3D Graphics Engine (Planned)
+
+**Vitra** (Latin for panes of glass) is vOS's own rendering API, in the role OpenGL plays elsewhere: applications describe geometry, textures, and shaders, and Vitra draws them into a window of the Phase 20 window server. It is a library first (`libvitra`, with a C header `vitra.h` and a vLang module `vitra`; C names use the `vitra_` prefix), and the window server composites with it once it is fast enough.
+
+**Step 1: the API and a software rasterizer.**
+- An explicit, modern API rather than OpenGL's global state machine: a device and a swap chain bound to a window surface, buffers and textures, pipeline objects that fix shaders, vertex layout, blending, depth, and culling up front, command lists recorded by the application and submitted to a queue, and fences.
+- A tile-based software rasterizer: clipping, perspective-correct interpolation, depth and stencil, blending, mipmapped bilinear and trilinear sampling, and MSAA 4x. Tiles run on all harts.
+- Output goes to a shared memfd buffer of the window server, or to `/dev/fb0` full screen.
+
+**Step 2: shaders.**
+- Shaders are written in a small vLang dialect (vertex and fragment entry points; vector and matrix types such as `vec4` and `mat4`; `uniform`, `in`, and `out`). `vlangc` compiles them to LLVM IR, and Vitra JIT-compiles that IR for the CPU with a vectorized loop over pixels, as Mesa's llvmpipe does. The dialect is a language change and goes through a vLang proposal first.
+- Until the JIT exists, shaders are native functions compiled ahead of time and linked into the program.
+
+**Step 3: tools and examples.** A triangle, a textured spinning cube, a model viewer for OBJ and glTF files, text rendering with glyph atlases from FreeType, a frame-time overlay, and screenshot-based tests that compare rendered frames against reference images.
+
+**Step 4: GPU back ends.** virgl (QEMU's `virtio-gpu-gl`) by translating Vitra pipelines to Gallium TGSI, or Venus for Vulkan on the host, and native drivers once vOS boots on real hardware.
+
+**Later:** an OpenGL ES 2.0/3.0 compatibility layer on Vitra, so ported programs and SDL2's renderer can use it, then compute shaders.
+
+
 
 
 ---
 
-## 7. Next Horizons (Post-Phase 20)
+## 7. Next Horizons (Post-Phase 21)
 
 The target is the mandatory part of **POSIX.1-2024** plus threads, `mmap`, and job control, measured with musl `libc-test` and the Open POSIX Test Suite. The user-facing goals, a complete Bash environment and **fish**, are reached.
 
-1. **Phases 18 to 20** above.
+1. **Phases 18 to 21** above.
 2. **Faster native compiling.** Measured on 2026-12-23 under QEMU on an Apple Silicon host, for a program that includes `<iostream>`, `<vector>`, and `<string>` (80,431 lines after preprocessing): `clang++ --version` 1.5 s (1.2 s of it in the kernel), preprocessing 8.3 s, a full compile 20.6 s at `-O0` and 20.8 s at `-O2`, and linking 1.0 s. Parsing the headers costs nearly all of it. A precompiled header of the three headers takes 31 s and 16 MiB to build once, and brings the compile down to about 5 s. Most of the rest is TCG emulation, which only real RISC-V hardware removes. What vOS can do:
    - Rebuild clang at `-O2` with ThinLTO instead of `MinSizeRel`, and link a faster allocator (mimalloc) instead of musl's, accepting a larger binary.
    - Ship precompiled headers or a libc++ module for the standard library, and document `-include-pch`.
