@@ -294,7 +294,7 @@ vOS/
 
 - **Vim 9.1** (`toolchain/build_vim.sh`): huge features with the built-in terminal, against the static ncurses. Its runtime files, without spell files, translations, and tests, are in `/usr/share/vim/vim91`, and `/usr/share/vim/vimrc` turns on syntax highlighting and filetype plugins. `vi`, `view`, and `vimdiff` start Vim; `xxd` comes with it.
 - **vLang in Vim:** the vLang repository's `editors/vim` plugin (filetype detection, highlighting including `f"..."` interpolation, indentation, comment settings) is part of the runtime, so `.vl` files are highlighted out of the box.
-- **clang and clang++ 19** (`toolchain/build_clang_target.sh`) run on vOS: a single-threaded build with only the RISC-V backend that defaults to `ld.lld`, compiler-rt, libunwind, and libc++ and links statically. `/usr` holds the compiler's headers, builtins, `crtbegin`/`crtend`, the libc++ libraries, and musl's headers and libraries; `cc` and `c++` name clang. A C program compiles and links in about 1.5 s under QEMU, C++ with the standard library in about 20 s.
+- **clang and clang++ 19** (`toolchain/build_clang_target.sh`) run on vOS: a single-threaded build with only its architecture's backend that defaults to `ld.lld`, compiler-rt, libunwind, and libc++ and links statically. `/usr` holds the compiler's headers, builtins, `crtbegin`/`crtend`, the libc++ libraries, and musl's headers and libraries; `cc` and `c++` name clang. A C program compiles and links in about 1.5 s under QEMU, C++ with the standard library in about 20 s.
 - **More tools:** GNU make 4.4.1, tmux 3.5a (with a static libevent), and htop 3.3.0 (`toolchain/build_tools.sh`) in `/usr/bin`; BusyBox adds `wget`, `httpd`, `telnet`, `nslookup`, `lsof`, `script`, `hexedit`, `ts`, and `sha3sum`. ncurses has built-in entries for `xterm-256color`, `screen`, and `tmux`, since there is no terminfo database. htop is patched to read `/proc/PID/stat` when there is no `task` directory and to survive a NaN CPU share; BusyBox `script` uses `/dev/ptmx`. The kernel adds `prctl` for the process name (`PR_SET_NAME`/`PR_GET_NAME`), which tmux sets.
 - fish is the login shell of root and `vos` (`/etc/fish/conf.d/vos.fish` does what `/etc/profile` does for bash), while `/bin/sh` stays bash for scripts and `system()`; init names the shell `-fish` so it starts as a login shell. Smoke boots wait for the fish prompt and then `exec bash -l`, since the steps are written for bash. The disk image is 512 MiB. New smoke groups: `tools` (Vim editing a vLang file, the new applets), `extras` (make, a detached tmux session, htop's process list) and `clang` (C, C++ with exceptions and the standard library, make driving clang), which has longer time limits.
 
@@ -464,17 +464,28 @@ vOS runs only on RISC-V 64. On an Apple Silicon host that means TCG emulation; a
   - RISC-V gained `riscv_flush_icache` (system call 259) for `__clear_cache()`.
 - **Builds and tests.**
   - `make ARCH=aarch64` builds everything under `build/aarch64/`, including its own musl and compiler-rt sysroot; `toolchain/vos-cc`, `build_musl.sh`, and `build_builtins.sh` take `VOS_ARCH`.
-  - Until Step 3, the disk image is a bring-up image: `/sbin/init` is `user/apps/test_init.c`, which runs the C test programs and powers off.
+  - Until Step 3, the disk image was a bring-up image (now `make bringup`): `/sbin/init` is `user/apps/test_init.c`, which runs the C test programs and powers off.
   - With 1, 2, and 4 CPUs, under TCG and HVF, `musl_test`, `smp_test`, `timer_test`, and `unix_test` pass, and so do 28 of the 30 `kernel_test` cases (ptrace single step, signals, threads, FPU, epoll, TCP, IPC, mounts), 9 of 10 in `mm_test`, and 22 of 24 in `fs_test`.
-  - What fails needs programs Step 3 brings: BusyBox `true`, bash, fish, the vLang `calc`, and the dynamic linker.
+  - What failed needed programs that Step 3 brought: BusyBox `true`, bash, fish, the vLang `calc`, and the dynamic linker.
   - `make ARCH=aarch64 run` uses `-accel hvf -cpu host` on Apple Silicon, otherwise `-accel tcg -cpu cortex-a76`.
 - **Left for later.**
   - Break-before-make when a live entry changes its page (copy-on-write). QEMU and the Apple cores tolerate it.
   - The `NT_ARM_TLS` and `NT_ARM_SYSTEM_CALL` regsets: gdb wants the first. The system call number is still taken from `x8` after a ptrace stop.
 
-**Step 3: userland.** musl, libc++, compiler-rt, BusyBox, bash, ncurses, fish, Vim, make, tmux, htop, clang, and lld all support `aarch64-unknown-linux-musl`. The build scripts take the triple from `ARCH` instead of hard-coding `riscv64`, and `vos-cc`/`vos-cxx` and the CMake toolchain file get an AArch64 twin. vLang already emits LLVM IR: `vlangc` passes its `-mtriple`/`-march` from `--target` instead of fixing them to RISC-V, and `libvlangrt` is built for both.
+**Step 3: userland (done).** `make ARCH=aarch64` builds the same disk image as on RISC-V, and all 17 smoke groups pass on it, under HVF and under TCG.
+- `toolchain/arch.sh`, which every build script sources, turns `VOS_ARCH` into the target triple, the ISA flags, the sysroot, the output directory, the Linux name of the architecture, and the LLVM back end. RISC-V keeps `build/` and `sysroot/`; other architectures use `build/<arch>/`, with build trees in `build/third_party` suffixed by architecture.
+  - BusyBox and Vim build in their source trees, so AArch64 unpacks its own copies.
+  - CMake builds take `toolchain/vos-aarch64.cmake`, whose compilers are `vos-cc-aarch64` and `vos-cxx-aarch64`: `vos-cc` and `vos-cxx` with the architecture fixed, since ninja runs them without the build script's environment.
+  - `install_linux_headers.py` takes the architecture, for the `asm` headers and the system call ABIs (`renameat` on arm64).
+- Built for AArch64: musl (static and shared, the shared one as `/lib/ld-musl-aarch64.so.1`), libc++, compiler-rt, BusyBox, ncurses, bash, PCRE2, fish, Vim, make, libevent, tmux, htop, strace, gdb and gdbserver, LLVM's libraries, llc, lld, clang, `libvlangrt`, the native `vlangc`, and every vLang program. The host `vlangc` takes `--target aarch64-unknown-linux-musl`; on vOS it runs `/bin/llc` and `/bin/ld.lld`, which vLang now does on AArch64 too.
+- Two fixes to `vos-cc` for both architectures: `-r` (a partial link, which BusyBox's build uses) no longer adds the start files and libc, and the compiler's own headers (`arm_neon.h` and the like) come after musl's, since `-nostdinc` drops them.
+- The raw system call header `user/include/vos_syscall.h` and `vsh` work on both.
+- `tests/smoke.py` boots the QEMU of `VOS_ARCH` (`make ARCH=aarch64 test` passes it), under HVF on Apple Silicon unless `VOS_ACCEL` says otherwise. No test needed an architecture-specific check beyond the triple and `uname -m`.
+- The C-only bring-up image of Step 2 stays as `make bringup` (`build/<arch>/disk-bringup.img`), for the next architecture.
+- Smoke times for three groups running side by side, on an M-series host with the other load closed: the `clang` group (C and C++ compiled and run on vOS) takes 6.2 s on AArch64 under HVF, 26.9 s on AArch64 under TCG, and 43.7 s on RISC-V; `toolchain` (vlangc, llc, and lld on vOS) 3.5 s, 12.2 s, and 18.5 s.
+- Building the AArch64 userland from scratch takes about an hour on an 8-core host, most of it LLVM and clang. llc/lld and clang have separate build trees, so LLVM's libraries are compiled twice; one tree for all three would save about a quarter.
 
-**Step 4: tests and speed.** The smoke suite runs on both architectures (`make ARCH=aarch64 test`), with architecture-specific checks only in the `kernel` and `mm` groups. `make run` on an Apple Silicon host uses `-accel hvf -cpu host`. The clang++ measurements in Section 7 are repeated, and the result recorded.
+**Step 4: tests and speed.** The smoke suite and `make run` on both architectures came with Steps 2 and 3. Left: the clang++ measurements of Section 7 repeated on AArch64 under HVF and recorded there, and one LLVM build tree for llc, lld, and clang.
 
 **Later:** a Raspberry Pi 4/5 or other real board (needs its own interrupt controller, UART, SD/eMMC or NVMe, and Ethernet drivers), and `x86_64`, which the architecture layer makes possible but nothing asks for.
 

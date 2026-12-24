@@ -1,25 +1,26 @@
 #!/bin/bash
 # FILE: toolchain/build_debug.sh
-# Cross-compile the debugging tools for vOS RV64 into build/debug-bin: strace, and gdb with
+# Cross-compile the debugging tools for vOS (VOS_ARCH) into <out>/debug-bin: strace, and gdb with
 # gdbserver. Both need the Linux user-space API headers, which are installed from the kernel
-# source into build/linux-headers (not the sysroot, whose few hand-written linux/ headers serve
+# source into <out>/linux-headers (not the sysroot, whose few hand-written linux/ headers serve
 # BusyBox).
 
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+source "${ROOT_DIR}/toolchain/arch.sh"
 THIRD_PARTY="${ROOT_DIR}/build/third_party"
-SYSROOT_USR="${ROOT_DIR}/sysroot/usr"
+SYSROOT_USR="${VOS_SYSROOT}/usr"
 VOS_CC="${ROOT_DIR}/toolchain/vos-cc"
 VOS_CXX="${ROOT_DIR}/toolchain/vos-cxx"
-OUT_BIN="${ROOT_DIR}/build/debug-bin"
-LINUX_HEADERS="${ROOT_DIR}/build/linux-headers/include"
+OUT_BIN="${VOS_OUT}/debug-bin"
+LINUX_HEADERS="${VOS_OUT}/linux-headers/include"
 JOBS="${JOBS:-8}"
 GNU_MIRROR="${GNU_MIRROR:-https://ftp.gnu.org/gnu}"
 AR="/opt/homebrew/opt/llvm/bin/llvm-ar"
 RANLIB="/opt/homebrew/opt/llvm/bin/llvm-ranlib"
 STRIP="/opt/homebrew/opt/llvm/bin/llvm-strip"
-HOST=riscv64-unknown-linux-musl
+HOST="${VOS_TRIPLE}"
 
 LINUX_VER=6.12
 LINUX_SHA256=b1a2562be56e42afb3f8489d4c2a7ac472ac23098f1ef1c1e40da601f54625eb
@@ -31,7 +32,7 @@ MPFR_VER=4.2.1
 MPFR_SHA256=277807353a6726978996945af13e52829e3abd7a9a5b7fb2793894e18f1fcbb2
 GDB_VER=15.2
 GDB_SHA256=83350ccd35b5b5a0cba6b334c41294ea968158c573940904f00b92f76345314d
-DEPS="${ROOT_DIR}/build/debug-deps" # Static libraries only gdb uses
+DEPS="${VOS_OUT}/debug-deps" # Static libraries only gdb uses
 
 # Flags meant for the host compiler must not reach the cross builds.
 unset CPPFLAGS LDFLAGS CFLAGS CXXFLAGS PKG_CONFIG_PATH
@@ -61,8 +62,9 @@ LINUX_SRC="${THIRD_PARTY}/linux-${LINUX_VER}"
 fetch "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${LINUX_VER}.tar.xz" "${LINUX_SRC}.tar.xz" "${LINUX_SHA256}"
 if [ ! -f "${LINUX_HEADERS}/asm/unistd_64.h" ]; then
     tar -xf "${LINUX_SRC}.tar.xz" -C "${THIRD_PARTY}" "linux-${LINUX_VER}/include/uapi" \
-        "linux-${LINUX_VER}/arch/riscv/include/uapi" "linux-${LINUX_VER}/scripts/syscall.tbl"
-    python3 "${ROOT_DIR}/toolchain/install_linux_headers.py" "${LINUX_SRC}" "${LINUX_HEADERS}" "${LINUX_VER}"
+        "linux-${LINUX_VER}/arch/${VOS_LINUX_ARCH}/include/uapi" "linux-${LINUX_VER}/scripts/syscall.tbl"
+    python3 "${ROOT_DIR}/toolchain/install_linux_headers.py" "${LINUX_SRC}" "${LINUX_HEADERS}" "${LINUX_VER}" \
+        "${VOS_LINUX_ARCH}"
 fi
 
 # ===== strace =====
@@ -70,9 +72,9 @@ STRACE_SRC="${THIRD_PARTY}/strace-${STRACE_VER}"
 fetch "https://github.com/strace/strace/releases/download/v${STRACE_VER}/strace-${STRACE_VER}.tar.xz" \
     "${STRACE_SRC}.tar.xz" "${STRACE_SHA256}"
 unpack "${STRACE_SRC}.tar.xz"
-mkdir -p "${STRACE_SRC}/rv64"
+mkdir -p "${STRACE_SRC}/${VOS_TAG}"
 (
-    cd "${STRACE_SRC}/rv64"
+    cd "${STRACE_SRC}/${VOS_TAG}"
     [ -f Makefile ] || ../configure "${CROSS[@]}" --prefix=/usr --enable-mpers=no --disable-gcc-Werror \
         CFLAGS=-O2 CPPFLAGS="-I${LINUX_HEADERS}"
     make -j "${JOBS}" -C src
@@ -84,9 +86,9 @@ GMP_SRC="${THIRD_PARTY}/gmp-${GMP_VER}"
 fetch "${GNU_MIRROR}/gmp/gmp-${GMP_VER}.tar.xz" "${GMP_SRC}.tar.xz" "${GMP_SHA256}"
 unpack "${GMP_SRC}.tar.xz"
 if [ ! -f "${DEPS}/lib/libgmp.a" ]; then
-    mkdir -p "${GMP_SRC}/rv64"
+    mkdir -p "${GMP_SRC}/${VOS_TAG}"
     (
-        cd "${GMP_SRC}/rv64"
+        cd "${GMP_SRC}/${VOS_TAG}"
         ../configure "${CROSS[@]}" --prefix="${DEPS}" --disable-shared --enable-static --disable-assembly \
             CFLAGS=-O2
         make -j "${JOBS}"
@@ -99,9 +101,9 @@ MPFR_SRC="${THIRD_PARTY}/mpfr-${MPFR_VER}"
 fetch "${GNU_MIRROR}/mpfr/mpfr-${MPFR_VER}.tar.xz" "${MPFR_SRC}.tar.xz" "${MPFR_SHA256}"
 unpack "${MPFR_SRC}.tar.xz"
 if [ ! -f "${DEPS}/lib/libmpfr.a" ]; then
-    mkdir -p "${MPFR_SRC}/rv64"
+    mkdir -p "${MPFR_SRC}/${VOS_TAG}"
     (
-        cd "${MPFR_SRC}/rv64"
+        cd "${MPFR_SRC}/${VOS_TAG}"
         ../configure "${CROSS[@]}" --prefix="${DEPS}" --disable-shared --enable-static --with-gmp="${DEPS}" \
             CFLAGS=-O2
         make -j "${JOBS}"
@@ -118,9 +120,9 @@ unpack "${GDB_SRC}.tar.xz"
 grep -q 'vOS: underlying_type' "${GDB_SRC}/gdbsupport/enum-flags.h" || perl -0pi -e \
     's|  DIAGNOSTIC_PUSH\n  DIAGNOSTIC_IGNORE_ENUM_CONSTEXPR_CONVERSION\n  typedef typename\n    integer_for_size<sizeof \(T\), static_cast<bool>\(T \(-1\) < T \(0\)\)>::type\n    type;\n  DIAGNOSTIC_POP\n|  typedef typename std::underlying_type<T>::type type; /* vOS: underlying_type */\n|' \
     "${GDB_SRC}/gdbsupport/enum-flags.h"
-mkdir -p "${GDB_SRC}/rv64"
+mkdir -p "${GDB_SRC}/${VOS_TAG}"
 (
-    cd "${GDB_SRC}/rv64"
+    cd "${GDB_SRC}/${VOS_TAG}"
     NCURSES_FLAGS="-I${SYSROOT_USR}/include/ncurses -I${SYSROOT_USR}/include"
     # musl announces a UCS-4 wchar_t in stdc-predef.h, which clang does not include. Without it
     # gdb falls back to a stub iconv that cannot convert identifiers.

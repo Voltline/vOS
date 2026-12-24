@@ -1,6 +1,6 @@
 #!/bin/bash
 # FILE: toolchain/vlang-vos
-# Cross-compile a vLang source file (.vl) into a static RV64 ELF64 binary for vOS
+# Cross-compile a vLang source file (.vl) into a static ELF64 binary for vOS (VOS_ARCH)
 #
 # Usage:
 #   toolchain/vlang-vos <input.vl> -o <output.elf>
@@ -16,6 +16,7 @@ INPUT="$1"
 OUTPUT="$3"
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+source "${ROOT_DIR}/toolchain/arch.sh"
 VLANG_DIR="${VLANG_DIR:-${ROOT_DIR}/../vLang}"
 VLANGC="${VLANGC:-${VLANG_DIR}/vlangc}"
 VOS_CC="${ROOT_DIR}/toolchain/vos-cc"
@@ -25,7 +26,7 @@ if [ ! -x "${VLANGC}" ]; then
     exit 1
 fi
 
-if [ ! -f "${ROOT_DIR}/sysroot/usr/lib/libvlangrt.a" ]; then
+if [ ! -f "${VOS_SYSROOT}/usr/lib/libvlangrt.a" ]; then
     "${ROOT_DIR}/toolchain/build_vlangrt.sh"
 fi
 
@@ -33,5 +34,5 @@ TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/vos_ll_XXXXXX")"
 TMP_LL="${TMP_DIR}/out.ll"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
-"${VLANGC}" "${INPUT}" --target riscv64-unknown-linux-musl -emit-ir -o "${TMP_LL}"
-"${VOS_CC}" -O2 "${TMP_LL}" "${ROOT_DIR}/sysroot/usr/lib/libvlangrt.a" -o "${OUTPUT}"
+"${VLANGC}" "${INPUT}" --target "${VOS_TRIPLE}" -emit-ir -o "${TMP_LL}"
+"${VOS_CC}" -O2 "${TMP_LL}" "${VOS_SYSROOT}/usr/lib/libvlangrt.a" -o "${OUTPUT}"

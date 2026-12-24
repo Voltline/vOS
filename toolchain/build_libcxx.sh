@@ -1,21 +1,24 @@
 #!/bin/bash
 # FILE: toolchain/build_libcxx.sh
-# Cross-compile LLVM libunwind, libc++abi, and libc++ (RV64 / lp64d / musl / single-threaded)
-# into vOS sysroot/usr/{include/c++/v1,lib}.
+# Cross-compile LLVM libunwind, libc++abi, and libc++ (musl, VOS_ARCH: riscv64 or aarch64)
+# into the vOS sysroot's usr/{include/c++/v1,lib}.
 
 set -euo pipefail
 
 LLVM_TAG="llvmorg-19.1.7"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+source "${ROOT_DIR}/toolchain/arch.sh"
 WORK_DIR="${ROOT_DIR}/build/third_party"
 RT_REPO="${WORK_DIR}/llvm-runtimes"
 OBJ_DIR="${WORK_DIR}/libcxx-obj"
+[ "${VOS_ARCH}" = riscv64 ] || OBJ_DIR="${WORK_DIR}/libcxx-obj-${VOS_TAG}"
 # LIBCXX_PIC=DIR builds position-independent archives into DIR instead, for the shared C++
 # library (toolchain/build_shared_libs.sh), and leaves the sysroot alone.
 if [ -n "${LIBCXX_PIC:-}" ]; then
     OBJ_DIR="${WORK_DIR}/libcxx-pic-obj"
+    [ "${VOS_ARCH}" = riscv64 ] || OBJ_DIR="${WORK_DIR}/libcxx-pic-obj-${VOS_TAG}"
 fi
-SYSROOT="${ROOT_DIR}/sysroot"
+SYSROOT="${VOS_SYSROOT}"
 SYSROOT_INC="${SYSROOT}/usr/include"
 SYSROOT_CXX_INC="${SYSROOT_INC}/c++/v1"
 SYSROOT_LIB="${SYSROOT}/usr/lib"
@@ -89,8 +92,7 @@ EOF
 fi
 
 TARGET_FLAGS=(
-    --target=riscv64-unknown-linux-musl
-    -march=rv64gc -mabi=lp64d -mcmodel=medany
+    "${VOS_TARGET_FLAGS[@]}"
     -O2 -fno-stack-protector -ffunction-sections -fdata-sections -Qunused-arguments
     -nostdinc -nostdinc++
     -isystem "${SYSROOT_CXX_INC}"
@@ -103,7 +105,7 @@ if [ -n "${LIBCXX_PIC:-}" ]; then
 fi
 
 # 2. Build libunwind.a
-echo "==> Building libunwind.a (RV64)"
+echo "==> Building libunwind.a (${VOS_ARCH})"
 UNWIND_DIR="${RT_REPO}/libunwind/src"
 UNWIND_DEFS=(
     -D_LIBUNWIND_IS_NATIVE_ONLY
@@ -135,7 +137,7 @@ rm -f "${SYSROOT_LIB}/libunwind.a"
 "${AR}" rcs "${SYSROOT_LIB}/libunwind.a" "${UNWIND_OBJS[@]}"
 
 # 3. Build libc++abi.a
-echo "==> Building libc++abi.a (RV64)"
+echo "==> Building libc++abi.a (${VOS_ARCH})"
 CXXABI_DIR="${RT_REPO}/libcxxabi/src"
 CXXABI_SRCS=(
     abort_message.cpp
@@ -188,7 +190,7 @@ rm -f "${SYSROOT_LIB}/libc++abi.a"
 "${AR}" rcs "${SYSROOT_LIB}/libc++abi.a" "${CXXABI_OBJS[@]}"
 
 # 4. Build libc++.a
-echo "==> Building libc++.a (RV64)"
+echo "==> Building libc++.a (${VOS_ARCH})"
 CXX_DIR="${RT_REPO}/libcxx/src"
 CXX_SRCS=(
     algorithm.cpp

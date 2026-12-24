@@ -60,7 +60,7 @@ int main(int argc, char **argv)
     int ld_lines = 0;
     while (maps && fgets(line, sizeof(line), maps)) {
         lib_lines += strstr(line, "libdyntest.so") != NULL;
-        ld_lines += strstr(line, "ld-musl-riscv64.so.1") != NULL;
+        ld_lines += strstr(line, "/lib/ld-musl-") != NULL;
     }
     if (maps) {
         fclose(maps);

@@ -1,5 +1,5 @@
 // FILE: user/apps/vsh.c
-// Minimal first-party shell (/bin/vsh; Bash is the system shell) linked against RV64 musl libc
+// Minimal first-party shell (/bin/vsh; Bash is the system shell) linked against musl libc
 // Supports pipelines (|), redirection (<, >, >>), PATH lookup, export/env, and POSIX FS built-ins.
 
 #define _DEFAULT_SOURCE
@@ -30,23 +30,12 @@ static int env_count = 0;
 static inline long vos_spawn_ex(const char *path, const char *const *argv,
                                 const char *const *envp)
 {
-    register long a0 __asm__("a0") = (long)path;
-    register long a1 __asm__("a1") = (long)argv;
-    register long a2 __asm__("a2") = (long)envp;
-    register long a7 __asm__("a7") = SYS_vos_spawn_ex;
-    __asm__ __volatile__("ecall" : "+r"(a0) : "r"(a1), "r"(a2), "r"(a7) : "memory");
-    return a0;
+    return syscall(SYS_vos_spawn_ex, path, argv, envp);
 }
 
 static inline long vos_wait4(int pid, int *wstatus)
 {
-    register long a0 __asm__("a0") = pid;
-    register long a1 __asm__("a1") = (long)wstatus;
-    register long a2 __asm__("a2") = 0;
-    register long a3 __asm__("a3") = 0;
-    register long a7 __asm__("a7") = SYS_wait4;
-    __asm__ __volatile__("ecall" : "+r"(a0) : "r"(a1), "r"(a2), "r"(a3), "r"(a7) : "memory");
-    return a0;
+    return syscall(SYS_wait4, pid, wstatus, 0, 0);
 }
 
 // ===== Environment Variable Management =====

@@ -1,21 +1,22 @@
 #!/bin/bash
 # FILE: toolchain/build_tools.sh
-# Cross-compile everyday tools for vOS RV64 into build/tools-bin: GNU make, tmux (with a static
+# Cross-compile everyday tools for vOS (VOS_ARCH) into <out>/tools-bin: GNU make, tmux (with a static
 # libevent), and htop. They use the static ncurses that build_bash.sh installs.
 
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+source "${ROOT_DIR}/toolchain/arch.sh"
 THIRD_PARTY="${ROOT_DIR}/build/third_party"
-SYSROOT_USR="${ROOT_DIR}/sysroot/usr"
+SYSROOT_USR="${VOS_SYSROOT}/usr"
 VOS_CC="${ROOT_DIR}/toolchain/vos-cc"
-OUT_BIN="${ROOT_DIR}/build/tools-bin"
+OUT_BIN="${VOS_OUT}/tools-bin"
 JOBS="${JOBS:-8}"
 GNU_MIRROR="${GNU_MIRROR:-https://ftp.gnu.org/gnu}"
 AR="/opt/homebrew/opt/llvm/bin/llvm-ar"
 RANLIB="/opt/homebrew/opt/llvm/bin/llvm-ranlib"
 STRIP="/opt/homebrew/opt/llvm/bin/llvm-strip"
-HOST=riscv64-unknown-linux-musl
+HOST="${VOS_TRIPLE}"
 
 MAKE_VER=4.4.1
 MAKE_SHA256=dd16fb1d67bfab79a72f5e8390735c49e3e8e70b4945a15ab1f81ddb78658fb3
@@ -55,9 +56,9 @@ mkdir -p "${THIRD_PARTY}" "${OUT_BIN}"
 MAKE_SRC="${THIRD_PARTY}/make-${MAKE_VER}"
 fetch "${GNU_MIRROR}/make/make-${MAKE_VER}.tar.gz" "${MAKE_SRC}.tar.gz" "${MAKE_SHA256}"
 unpack "${MAKE_SRC}.tar.gz"
-mkdir -p "${MAKE_SRC}/rv64"
+mkdir -p "${MAKE_SRC}/${VOS_TAG}"
 (
-    cd "${MAKE_SRC}/rv64"
+    cd "${MAKE_SRC}/${VOS_TAG}"
     [ -f Makefile ] || ../configure "${CROSS[@]}" --prefix=/usr --disable-nls --without-guile CFLAGS=-O2
     make -j "${JOBS}"
     cp make "${OUT_BIN}/make"
@@ -69,9 +70,9 @@ fetch "https://github.com/libevent/libevent/releases/download/release-${LIBEVENT
     "${LIBEVENT_SRC}.tar.gz" "${LIBEVENT_SHA256}"
 unpack "${LIBEVENT_SRC}.tar.gz"
 if [ ! -f "${SYSROOT_USR}/lib/libevent_core.a" ]; then
-    mkdir -p "${LIBEVENT_SRC}/rv64"
+    mkdir -p "${LIBEVENT_SRC}/${VOS_TAG}"
     (
-        cd "${LIBEVENT_SRC}/rv64"
+        cd "${LIBEVENT_SRC}/${VOS_TAG}"
         ../configure "${CROSS[@]}" --prefix="${SYSROOT_USR}" --disable-shared --enable-static \
             --disable-openssl --disable-samples --disable-libevent-regress --disable-debug-mode CFLAGS=-O2
         make -j "${JOBS}"
@@ -83,9 +84,9 @@ fi
 TMUX_SRC="${THIRD_PARTY}/tmux-${TMUX_VER}"
 fetch "https://github.com/tmux/tmux/releases/download/${TMUX_VER}/tmux-${TMUX_VER}.tar.gz" "${TMUX_SRC}.tar.gz" "${TMUX_SHA256}"
 unpack "${TMUX_SRC}.tar.gz"
-mkdir -p "${TMUX_SRC}/rv64"
+mkdir -p "${TMUX_SRC}/${VOS_TAG}"
 (
-    cd "${TMUX_SRC}/rv64"
+    cd "${TMUX_SRC}/${VOS_TAG}"
     [ -f Makefile ] || ../configure "${CROSS[@]}" --prefix=/usr --sysconfdir=/etc --enable-static \
         CFLAGS="-O2 ${NCURSES_FLAGS}" \
         LIBEVENT_CORE_CFLAGS="-I${SYSROOT_USR}/include" LIBEVENT_CORE_LIBS="-L${SYSROOT_USR}/lib -levent_core" \
@@ -110,9 +111,9 @@ grep -q 'vOS: no task' "${HTOP_SRC}/linux/LinuxProcessTable.c" || perl -0pi -e \
 grep -q 'vOS: NaN' "${HTOP_SRC}/Process.c" || perl -0pi -e \
     's|   if \(percentage < 99\.9F\) \{\n|   if (!(percentage >= 99.9F)) { /* vOS: NaN must not reach the width */\n|' \
     "${HTOP_SRC}/Process.c"
-mkdir -p "${HTOP_SRC}/rv64"
+mkdir -p "${HTOP_SRC}/${VOS_TAG}"
 (
-    cd "${HTOP_SRC}/rv64"
+    cd "${HTOP_SRC}/${VOS_TAG}"
     [ -f Makefile ] || ../configure "${CROSS[@]}" --prefix=/usr --enable-static --disable-unicode \
         --disable-sensors --disable-capabilities --disable-delayacct --disable-affinity --disable-unwind \
         CFLAGS="-O2 ${NCURSES_FLAGS}" LDFLAGS="-L${SYSROOT_USR}/lib" \

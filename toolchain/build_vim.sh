@@ -1,18 +1,19 @@
 #!/bin/bash
 # FILE: toolchain/build_vim.sh
-# Cross-compile Vim for vOS RV64 against the static ncurses that build_bash.sh installs. The binary
-# goes to build/vim-bin/vim and the runtime files to build/vim-root, which the disk image takes as
+# Cross-compile Vim for vOS (VOS_ARCH) against the static ncurses that build_bash.sh installs. The binary
+# goes to <out>/vim-bin/vim and the runtime files to <out>/vim-root, which the disk image takes as
 # /usr/share/vim: vim91 holds the runtime, with vLang's plugin from $VLANG_DIR/editors/vim added,
 # and vimrc is the system-wide configuration.
 
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+source "${ROOT_DIR}/toolchain/arch.sh"
 THIRD_PARTY="${ROOT_DIR}/build/third_party"
-SYSROOT_USR="${ROOT_DIR}/sysroot/usr"
+SYSROOT_USR="${VOS_SYSROOT}/usr"
 VOS_CC="${ROOT_DIR}/toolchain/vos-cc"
-OUT_BIN="${ROOT_DIR}/build/vim-bin"
-OUT_ROOT="${ROOT_DIR}/build/vim-root"
+OUT_BIN="${VOS_OUT}/vim-bin"
+OUT_ROOT="${VOS_OUT}/vim-root"
 VLANG_DIR="${VLANG_DIR:-${ROOT_DIR}/../vLang}"
 JOBS="${JOBS:-8}"
 STRIP="$(command -v /opt/homebrew/opt/llvm/bin/llvm-strip || command -v llvm-strip || command -v strip)"
@@ -32,8 +33,15 @@ fetch() {
 
 mkdir -p "${THIRD_PARTY}"
 VIM_SRC="${THIRD_PARTY}/vim-${VIM_VER}"
-fetch "https://github.com/vim/vim/archive/refs/tags/v${VIM_VER}.tar.gz" "${VIM_SRC}.tar.gz" "${VIM_SHA256}"
-[ -d "${VIM_SRC}" ] || tar -xzf "${VIM_SRC}.tar.gz" -C "${THIRD_PARTY}"
+fetch "https://github.com/vim/vim/archive/refs/tags/v${VIM_VER}.tar.gz" "${THIRD_PARTY}/vim-${VIM_VER}.tar.gz" "${VIM_SHA256}"
+VIM_TAR="${VIM_SRC}.tar.gz"
+# Vim builds in its source tree, so each architecture gets its own copy.
+UNPACK="${THIRD_PARTY}"
+if [ "${VOS_ARCH}" != riscv64 ]; then
+    UNPACK="${THIRD_PARTY}/vim-${VOS_TAG}"
+    VIM_SRC="${UNPACK}/vim-${VIM_VER}"
+fi
+[ -d "${VIM_SRC}" ] || { mkdir -p "${UNPACK}"; tar -xzf "${VIM_TAR}" -C "${UNPACK}"; }
 
 # Vim builds in its source tree. The vim_cv_* results are checks that would run a program.
 cd "${VIM_SRC}/src"
@@ -41,7 +49,7 @@ cd "${VIM_SRC}/src"
 unset CPPFLAGS LDFLAGS CFLAGS
 if [ ! -f auto/config.status ] || [ "${VIM_RECONFIGURE:-0}" = 1 ]; then
     ./configure \
-        --host=riscv64-unknown-linux-musl \
+        --host="${VOS_TRIPLE}" \
         --build="$(uname -m)-apple-darwin" \
         --prefix=/usr \
         --with-features=huge \
@@ -68,7 +76,7 @@ if [ ! -f auto/config.status ] || [ "${VIM_RECONFIGURE:-0}" = 1 ]; then
         LDFLAGS="-L${SYSROOT_USR}/lib" \
         vim_cv_uname_output=Linux \
         vim_cv_uname_r_output=6.0 \
-        vim_cv_uname_m_output=riscv64 \
+        vim_cv_uname_m_output="${VOS_ARCH}" \
         vim_cv_toupper_broken=no \
         vim_cv_terminfo=yes \
         vim_cv_tgetent=zero \

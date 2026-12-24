@@ -1,18 +1,19 @@
 #!/bin/bash
 # FILE: toolchain/build_llc_lld_target.sh
-# Cross-compile minimal single-threaded RV64 llc (RISC-V backend) and ld.lld (ELF)
+# Cross-compile minimal single-threaded llc (with the VOS_ARCH back end only) and ld.lld (ELF)
 # for native end-to-end self-hosting inside vOS.
 
 set -euo pipefail
 
 LLVM_TAG="llvmorg-19.1.7"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+source "${ROOT_DIR}/toolchain/arch.sh"
 WORK_DIR="${ROOT_DIR}/build/third_party"
 LLVM_REPO="${WORK_DIR}/llvm-runtimes"
 NATIVE_BUILD="${WORK_DIR}/llvm-native-tblgen"
-TARGET_BUILD="${WORK_DIR}/llvm-rv64-build"
-OUT_LLC="${1:-${ROOT_DIR}/build/user_llc.elf}"
-OUT_LLD="${2:-${ROOT_DIR}/build/user_lld.elf}"
+TARGET_BUILD="${WORK_DIR}/llvm-${VOS_TAG}-build"
+OUT_LLC="${1:-${VOS_OUT}/user_llc.elf}"
+OUT_LLD="${2:-${VOS_OUT}/user_lld.elf}"
 
 if [ -x /Library/Developer/CommandLineTools/usr/bin/git ]; then
     GIT_BIN="/Library/Developer/CommandLineTools/usr/bin/git"
@@ -42,14 +43,14 @@ if [ ! -x "${TBLGEN_BIN}" ]; then
 fi
 
 # 2. Reconfigure cross-build with lld enabled and tools enabled (we only build llc & lld targets)
-echo "==> Configuring RV64 LLVM (RISCV) + lld cross-build"
+echo "==> Configuring ${VOS_ARCH} LLVM (${VOS_LLVM_TARGET}) + lld cross-build"
 "${CMAKE_BIN}" -G Ninja -S "${LLVM_REPO}/llvm" -B "${TARGET_BUILD}" \
-    -DCMAKE_TOOLCHAIN_FILE="${ROOT_DIR}/toolchain/vos-riscv64.cmake" \
+    -DCMAKE_TOOLCHAIN_FILE="${VOS_CMAKE_TOOLCHAIN}" \
     -DCMAKE_BUILD_TYPE=MinSizeRel \
     -DLLVM_TABLEGEN="${TBLGEN_BIN}" \
-    -DLLVM_HOST_TRIPLE="riscv64-unknown-linux-musl" \
-    -DLLVM_DEFAULT_TARGET_TRIPLE="riscv64-unknown-linux-musl" \
-    -DLLVM_TARGETS_TO_BUILD="RISCV" \
+    -DLLVM_HOST_TRIPLE="${VOS_TRIPLE}" \
+    -DLLVM_DEFAULT_TARGET_TRIPLE="${VOS_TRIPLE}" \
+    -DLLVM_TARGETS_TO_BUILD="${VOS_LLVM_TARGET}" \
     -DLLVM_ENABLE_PROJECTS="lld" \
     -DLLVM_ENABLE_THREADS=OFF \
     -DLLVM_ENABLE_PIC=OFF \
@@ -76,7 +77,7 @@ echo "==> Configuring RV64 LLVM (RISCV) + lld cross-build"
     -DHAVE_MALLINFO=0 \
     -DHAVE_MALLINFO2=0
 
-echo "==> Building native RV64 llc and lld"
+echo "==> Building native ${VOS_ARCH} llc and lld"
 "${NINJA_BIN}" -C "${TARGET_BUILD}" -j "${JOBS}" llc lld
 
 mkdir -p "$(dirname "${OUT_LLC}")" "$(dirname "${OUT_LLD}")"
@@ -88,5 +89,5 @@ if [ -x "${STRIP_BIN}" ]; then
     "${STRIP_BIN}" --strip-debug "${OUT_LLD}"
 fi
 
-echo "==> Built native RV64 llc and ld.lld:"
+echo "==> Built native ${VOS_ARCH} llc and ld.lld:"
 ls -lh "${OUT_LLC}" "${OUT_LLD}"

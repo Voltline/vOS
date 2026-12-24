@@ -96,10 +96,14 @@ ifeq ($(ARCH),aarch64)
 QEMU ?= qemu-system-aarch64
 # The kernel never touches FP/SIMD registers, so user state stays live across traps.
 TARGET_FLAGS := --target=aarch64-unknown-none-elf -mgeneral-regs-only -mno-outline-atomics
+USER_TARGET  := --target=aarch64-unknown-linux-musl -mno-outline-atomics
 else
 QEMU ?= qemu-system-riscv64
 TARGET_FLAGS := --target=riscv64 -march=rv64imac -mabi=lp64 -mcmodel=medany
+USER_TARGET  := --target=riscv64-unknown-linux-musl -march=rv64gc -mabi=lp64d
 endif
+# musl's dynamic linker, which is also its libc.so
+LDSO := /lib/ld-musl-$(ARCH).so.1
 
 COMMON_FLAGS := -std=c11 -O2 -g3 -Wall -Wextra -Werror $(TARGET_FLAGS) \
                 -ffreestanding -nostdlib
@@ -230,7 +234,7 @@ QEMU_FLAGS := -machine virt -smp $(SMP) -m $(MEM) -bios default -nographic --no-
 QEMU_KERNEL := $(KERNEL_ELF)
 endif
 
-.PHONY: all kernel disk musl libcxx llvm vlangrt objs run test clean distclean
+.PHONY: all kernel disk bringup musl libcxx llvm vlangrt objs run test clean distclean
 
 all: kernel disk
 
@@ -313,14 +317,14 @@ $(SHARED_STAMP): toolchain/build_shared_libs.sh $(MUSL_LIBC) $(LIBCXX_LIB)
 	./toolchain/build_shared_libs.sh
 
 # Linked like on Linux: position-independent, with the dynamic linker as the interpreter.
-DYN_CC = $(CC) --target=riscv64-unknown-linux-musl -march=rv64gc -mabi=lp64d -nostdinc \
+DYN_CC = $(CC) $(USER_TARGET) -nostdinc \
 	-isystem $(SYSROOT)/usr/include --ld-path=$(LD_LLD) -nostdlib
 
 $(USER_DYN_LIB): $(USER_DIR)/apps/dyn_lib.c $(SHARED_STAMP)
 	$(DYN_CC) -O2 -fPIC -shared -Wl,-soname,libdyntest.so $< -L$(SHARED_LIBS) -lc -o $@
 
 $(USER_DYN_TEST_ELF): $(USER_DIR)/apps/dyn_test.c $(USER_DYN_LIB)
-	$(DYN_CC) -std=c11 -O2 -Wall -Wextra -Werror -fPIE -pie -Wl,--dynamic-linker=/lib/ld-musl-riscv64.so.1 \
+	$(DYN_CC) -std=c11 -O2 -Wall -Wextra -Werror -fPIE -pie -Wl,--dynamic-linker=$(LDSO) \
 		$(SYSROOT)/usr/lib/Scrt1.o $(SYSROOT)/usr/lib/crti.o $< $(USER_DYN_LIB) -L$(SHARED_LIBS) -lc \
 		$(SYSROOT)/usr/lib/libclang_rt.builtins.a $(SYSROOT)/usr/lib/crtn.o -o $@
 
@@ -391,7 +395,6 @@ $(USER_VLANGC_ELF): $(LLVM_CORE_LIB) $(VLANG_COMPILER_SRC)
 $(USER_LLC_ELF) $(USER_LLD_ELF): $(LLVM_CORE_LIB)
 	./toolchain/build_llc_lld_target.sh $(USER_LLC_ELF) $(USER_LLD_ELF)
 
-ifeq ($(ARCH),riscv64)
 $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 	python3 toolchain/mkvfs.py -o $@ --size-mb 512 \
 		--file /sbin/init=$(USER_INIT_ELF) \
@@ -435,10 +438,10 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /usr/vos/bin/posix_test=$(USER_POSIX_TEST_ELF) \
 		--file /usr/vos/bin/kernel_test=$(USER_KERNEL_TEST_ELF) \
 		--file /usr/vos/bin/dyn_test=$(USER_DYN_TEST_ELF) \
-		--file /lib/ld-musl-riscv64.so.1=$(SHARED_LIBS)/libc.so \
-		--mode /lib/ld-musl-riscv64.so.1=0755 \
-		--symlink /usr/lib/libc.so=/lib/ld-musl-riscv64.so.1 \
-		--symlink /usr/bin/ldd=/lib/ld-musl-riscv64.so.1 \
+		--file $(LDSO)=$(SHARED_LIBS)/libc.so \
+		--mode $(LDSO)=0755 \
+		--symlink /usr/lib/libc.so=$(LDSO) \
+		--symlink /usr/bin/ldd=$(LDSO) \
 		--file /usr/lib/libc++.so.1=$(SHARED_LIBS)/libc++.so.1 \
 		--symlink /usr/lib/libc++.so=libc++.so.1 \
 		--file /usr/lib/libdyntest.so=$(USER_DYN_LIB) \
@@ -471,8 +474,10 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--symlink /etc/mtab=/proc/mounts \
 		--tree /root=$(USER_DIR)/root \
 		--file /home/calc.vl=$(USER_DIR)/apps/calc.vl
-else
-# Bring-up image for a new architecture: the C test programs, run by test_init.
+
+# A bring-up image for a new architecture (`make bringup`): only the C test programs, which
+# test_init runs before it powers off. It needs musl and nothing else of the userland.
+BRINGUP_IMG := $(BUILD_DIR)/disk-bringup.img
 ARCH_TESTS := musl_test posix_test smp_test kernel_test mm_test fs_test timer_test unix_test pty_test
 ARCH_TEST_ELFS := $(ARCH_TESTS:%=$(BUILD_DIR)/user_%.elf)
 
@@ -480,7 +485,9 @@ $(BUILD_DIR)/user_test_init.elf: $(USER_DIR)/apps/test_init.c $(MUSL_LIBC) $(BUI
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=c11 -O2 -Wall -Wextra -Werror $< -o $@
 
-$(DISK_IMG): $(BUILD_DIR)/user_test_init.elf $(ARCH_TEST_ELFS) $(USER_ETC) toolchain/mkvfs.py
+bringup: $(BRINGUP_IMG)
+
+$(BRINGUP_IMG): $(BUILD_DIR)/user_test_init.elf $(ARCH_TEST_ELFS) $(USER_ETC) toolchain/mkvfs.py
 	python3 toolchain/mkvfs.py -o $@ --size-mb 128 \
 		--file /sbin/init=$(BUILD_DIR)/user_test_init.elf \
 		$(foreach t,$(ARCH_TESTS),--file /usr/vos/bin/$(t)=$(BUILD_DIR)/user_$(t).elf) \
@@ -489,7 +496,6 @@ $(DISK_IMG): $(BUILD_DIR)/user_test_init.elf $(ARCH_TEST_ELFS) $(USER_ETC) toolc
 		--mode /etc/gshadow=0600 \
 		--symlink /etc/mtab=/proc/mounts \
 		--tree /root=$(USER_DIR)/root
-endif
 
 $(BUILD_DIR)/kernel/%.o: $(KERNEL_DIR)/%.c
 	@mkdir -p $(dir $@)
@@ -507,8 +513,8 @@ $(KERNEL_IMG): $(KERNEL_ELF)
 run: $(QEMU_KERNEL) $(DISK_IMG)
 	$(QEMU) -serial mon:stdio $(QEMU_FLAGS)
 
-test: $(KERNEL_ELF) $(DISK_IMG)
-	python3 tests/smoke.py $(KERNEL_ELF) $(DISK_IMG)
+test: $(QEMU_KERNEL) $(DISK_IMG)
+	python3 tests/smoke.py $(QEMU_KERNEL) $(DISK_IMG)
 
 clean:
 	rm -rf $(BUILD_DIR)/kernel $(BUILD_DIR)/user $(KERNEL_ELF) $(KERNEL_MAP) $(DISK_IMG) $(USER_ELFS)

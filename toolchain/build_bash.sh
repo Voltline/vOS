@@ -1,7 +1,7 @@
 #!/bin/bash
 # FILE: toolchain/build_bash.sh
 # Cross-compile full ncurses (termcap/terminfo with built-in fallbacks) and
-# full GNU Bash 5.2.37 (with readline, history, job control, arrays) for vOS RV64.
+# full GNU Bash 5.2.37 (with readline, history, job control, arrays) for vOS (VOS_ARCH).
 
 set -euo pipefail
 
@@ -10,10 +10,11 @@ set -euo pipefail
 unset CPPFLAGS LDFLAGS CFLAGS CXXFLAGS MAKEFLAGS MFLAGS
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+source "${ROOT_DIR}/toolchain/arch.sh"
 THIRD_PARTY="${ROOT_DIR}/build/third_party"
-SYSROOT_USR="${ROOT_DIR}/sysroot/usr"
+SYSROOT_USR="${VOS_SYSROOT}/usr"
 VOS_CC="${ROOT_DIR}/toolchain/vos-cc"
-OUT_ELF="${1:-${ROOT_DIR}/build/user_bash.elf}"
+OUT_ELF="${1:-${VOS_OUT}/user_bash.elf}"
 GNU_MIRROR="${GNU_MIRROR:-https://ftp.gnu.org/gnu}"
 JOBS="${JOBS:-8}"
 
@@ -33,7 +34,7 @@ mkdir -p "${THIRD_PARTY}" "$(dirname "${OUT_ELF}")"
 NCURSES_VER="6.5"
 NCURSES_TAR="${THIRD_PARTY}/ncurses-${NCURSES_VER}.tar.gz"
 NCURSES_SRC="${THIRD_PARTY}/ncurses-${NCURSES_VER}"
-NCURSES_BLD="${THIRD_PARTY}/ncurses-rv64-build"
+NCURSES_BLD="${THIRD_PARTY}/ncurses-${VOS_TAG}-build"
 
 if [ ! -f "${SYSROOT_USR}/lib/libncurses.a" ]; then
     if [ ! -f "${NCURSES_TAR}" ]; then
@@ -45,11 +46,11 @@ if [ ! -f "${SYSROOT_USR}/lib/libncurses.a" ]; then
     fi
     rm -rf "${NCURSES_BLD}"
     mkdir -p "${NCURSES_BLD}"
-    echo "==> Configuring & building static RV64 ncurses ${NCURSES_VER}"
+    echo "==> Configuring & building static ${VOS_ARCH} ncurses ${NCURSES_VER}"
     (
         cd "${NCURSES_BLD}"
         "${NCURSES_SRC}/configure" \
-            --host=riscv64-unknown-linux-musl \
+            --host="${VOS_TRIPLE}" \
             --prefix="${SYSROOT_USR}" \
             --with-normal \
             --without-shared \
@@ -79,7 +80,7 @@ fi
 BASH_VER="5.2.37"
 BASH_TAR="${THIRD_PARTY}/bash-${BASH_VER}.tar.gz"
 BASH_SRC="${THIRD_PARTY}/bash-${BASH_VER}"
-BASH_BLD="${THIRD_PARTY}/bash-rv64-build"
+BASH_BLD="${THIRD_PARTY}/bash-${VOS_TAG}-build"
 
 if [ ! -f "${BASH_TAR}" ]; then
     echo "==> Downloading GNU Bash ${BASH_VER}"
@@ -92,11 +93,11 @@ fi
 rm -rf "${BASH_BLD}"
 mkdir -p "${BASH_BLD}"
 
-echo "==> Configuring & building full static RV64 GNU Bash ${BASH_VER}"
+echo "==> Configuring & building full static ${VOS_ARCH} GNU Bash ${BASH_VER}"
 (
     cd "${BASH_BLD}"
     "${BASH_SRC}/configure" \
-        --host=riscv64-unknown-linux-musl \
+        --host="${VOS_TRIPLE}" \
         --prefix=/usr \
         --without-bash-malloc \
         --enable-readline \
@@ -139,5 +140,5 @@ if [ -x "${STRIP}" ]; then
     "${STRIP}" --strip-debug "${OUT_ELF}"
 fi
 
-echo "==> Built full native RV64 GNU Bash ${BASH_VER}:"
+echo "==> Built full GNU Bash ${BASH_VER} for ${VOS_ARCH}:"
 ls -lh "${OUT_ELF}"

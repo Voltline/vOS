@@ -10,12 +10,8 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-VOS_ARCH="${VOS_ARCH:-riscv64}"
-if [ "${VOS_ARCH}" = "riscv64" ]; then
-    SYSROOT="${VOS_SYSROOT:-${ROOT_DIR}/sysroot}"
-else
-    SYSROOT="${VOS_SYSROOT:-${ROOT_DIR}/build/${VOS_ARCH}/sysroot}"
-fi
+source "${ROOT_DIR}/toolchain/arch.sh"
+SYSROOT="${VOS_SYSROOT}"
 
 if [ -x /opt/homebrew/opt/llvm/bin/clang ]; then
     LLVM_BIN="/opt/homebrew/opt/llvm/bin"
@@ -33,31 +29,38 @@ fi
 
 CLANG="${LLVM_BIN}/clang"
 
-case "${VOS_ARCH}" in
-    riscv64) ARCH_FLAGS=(--target=riscv64-unknown-linux-musl -march=rv64gc -mabi=lp64d -mcmodel=medany) ;;
-    aarch64) ARCH_FLAGS=(--target=aarch64-unknown-linux-musl -mno-outline-atomics) ;;
-    *) echo "vos-cc: unknown VOS_ARCH ${VOS_ARCH}" >&2; exit 1 ;;
-esac
+# -nostdinc also drops the compiler's own headers (arm_neon.h, ...); they come after musl's.
+RESOURCE_INC=("${LLVM_BIN}"/../lib/clang/*/include)
 
 TARGET_FLAGS=(
-    "${ARCH_FLAGS[@]}"
+    "${VOS_TARGET_FLAGS[@]}"
     -fno-stack-protector
     -Qunused-arguments
     -nostdinc
     -isystem "${SYSROOT}/usr/include"
+    -idirafter "${RESOURCE_INC[0]}"
 )
 
 COMPILE_ONLY=0
+RELOCATABLE=0
 for arg in "$@"; do
     case "$arg" in
         -c|-S|-E)
             COMPILE_ONLY=1
+            ;;
+        -r)
+            RELOCATABLE=1
             ;;
     esac
 done
 
 if [ "${COMPILE_ONLY}" -eq 1 ]; then
     exec "${CLANG}" "${TARGET_FLAGS[@]}" "$@"
+fi
+
+# A partial link (ld -r) combines objects only: no start files, no libraries.
+if [ "${RELOCATABLE}" -eq 1 ]; then
+    exec "${CLANG}" "${TARGET_FLAGS[@]}" --ld-path="${LLD_BIN}" -nostdlib "$@"
 fi
 
 # Full static link against vOS musl sysroot + LLVM compiler-rt builtins

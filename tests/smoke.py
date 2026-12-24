@@ -2,7 +2,8 @@
 """Headless QEMU smoke runner.
 
 Each group boots its own QEMU on a private copy of the disk image, so groups are
-independent and run in parallel. Usage: smoke.py [kernel.elf] [disk.img] [group...]
+independent and run in parallel. Usage: smoke.py [kernel] [disk.img] [group...]
+VOS_ARCH=aarch64 selects AArch64, whose kernel is the Image (build/aarch64/kernel.img).
 """
 
 import codecs
@@ -22,7 +23,12 @@ from concurrent.futures import ThreadPoolExecutor
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "toolchain"))
 import fsckvfs  # noqa: E402
 
-ARCH = os.environ.get("VOS_ARCH", "riscv64")
+ARCH = os.environ.get("VOS_ARCH", "riscv64")  # The Makefile passes ARCH as VOS_ARCH
+TRIPLE = f"{ARCH}-unknown-linux-musl"
+LLC_ARCH_FLAGS = {
+    "riscv64": "-march=riscv64 -mattr=+m,+a,+f,+d,+c",
+    "aarch64": "-march=aarch64",
+}[ARCH]
 
 # Markers every boot must print.
 BOOT_REQUIRED = [
@@ -105,7 +111,7 @@ CORE_REQUIRED = [
     "[TEST] musl: PASS",
     "[TEST] vlang_hello: PASS",
     "[SH] bye",
-    "vOS vos 0.4.0 riscv64",
+    f"vOS vos 0.4.0 {ARCH}",
     "PATH=/usr/vos/bin:/bin",
     "TEST_VAR=vos-env-ok",
     "        1         1         4",
@@ -176,7 +182,7 @@ TOOLCHAIN_COMMANDS = [
     "vlangc /home/calc.vl -emit-ir -o /tmp/calc.ll",
     "grep target /tmp/calc.ll",
     "grep __vlang_user_main /tmp/calc.ll | head -n 1",
-    "llc -mtriple=riscv64-unknown-linux-musl -march=riscv64 -mattr=+m,+a,+f,+d,+c -filetype=obj /tmp/calc.ll -o /tmp/calc.o",
+    f"llc -mtriple={TRIPLE} {LLC_ARCH_FLAGS} -filetype=obj /tmp/calc.ll -o /tmp/calc.o",
     "ld.lld -static --gc-sections /usr/lib/crt1.o /usr/lib/crti.o /tmp/calc.o /usr/lib/libvlangrt.a /usr/lib/libc.a /usr/lib/libclang_rt.builtins.a /usr/lib/crtn.o -o /tmp/my_calc",
     "/tmp/my_calc 100 + 234",
     "vlangc /home/calc.vl -o /tmp/my_calc_1cmd",
@@ -185,7 +191,7 @@ TOOLCHAIN_COMMANDS = [
 ]
 
 TOOLCHAIN_REQUIRED = [
-    'target triple = "riscv64-unknown-linux-musl"',
+    f'target triple = "{TRIPLE}"',
     "define i32 @__vlang_user_main()",
     "334",
     "777",
@@ -267,7 +273,7 @@ FS_REBOOT = (in_vsh(["fs_test persist-check", "exit"]), ["[TEST] fs persist-chec
 BASH_CHECKS = [
     ("echo $0 $SHELL $HOME $TERM $LANG", "bash /bin/fish /root xterm C.UTF-8"),  # bash runs under the fish login
     ("sh -c 'echo $0; readlink /bin/sh'| tr '\\n' ' '", "sh bash "),
-    ("cat /etc/hostname; hostname; uname -sm", "vos vos vOS riscv64"),
+    ("cat /etc/hostname; hostname; uname -sm", f"vos vos vOS {ARCH}"),
     ("id; su vos -c id", "uid=0(root) gid=0(root) groups=0(root) uid=1000(vos) gid=1000(vos) groups=1000(vos),100(users)"),
     ("cd /tmp; mkdir -p a/b/c; touch a/b/c/f; ln -s b a/l; ls -F a; rm -r a; ls -d a 2>&1", "b/ l@ ls: a: No such file or directory"),
     ("umask 022; echo hi >x; chmod 640 x; chown vos:users x; ls -l x | awk '{print $1, $3, $4}'", "-rw-r----- vos users"),
@@ -595,18 +601,26 @@ BOOT_TIMEOUT = 60.0
 IDLE_TIMEOUT = 20.0  # Longest silent stretch in a healthy run is a few seconds
 
 
+def qemu_machine() -> list:
+    """The QEMU program and machine for ARCH; the kernel goes in with -kernel either way."""
+    if ARCH == "aarch64":
+        # Native speed under the Hypervisor framework on Apple Silicon, else emulation
+        native = os.uname().sysname == "Darwin" and os.uname().machine == "arm64"
+        accel = os.environ.get("VOS_ACCEL", "hvf" if native else "tcg")
+        cpu = "host" if accel in ("hvf", "kvm") else "cortex-a76"
+        return ["qemu-system-aarch64", "-machine", "virt,gic-version=3", "-accel", accel, "-cpu", cpu]
+    return ["qemu-system-riscv64", "-machine", "virt", "-bios", "default"]
+
+
 def run_boot(kernel_elf: str, disk_img: str, commands: list, timeouts: tuple = (BOOT_TIMEOUT, IDLE_TIMEOUT)) -> str:
     commands = BOOT_PREFIX + list(commands) + BOOT_SUFFIX
     with socket.socket() as probe:  # A free host port for telnet into the guest
         probe.bind(("127.0.0.1", 0))
         telnet_port = probe.getsockname()[1]
     proc = subprocess.Popen(
-        [
-            "qemu-system-riscv64",
-            "-machine", "virt",
+        qemu_machine() + [
             "-smp", os.environ.get("VOS_SMP", "2"),  # Harts and memory can be varied per run
             "-m", os.environ.get("VOS_MEM", "512M"),
-            "-bios", "default",
             "-nographic",
             "--no-reboot",
             "-drive", f"file={disk_img},format=raw,if=none,id=hd0",

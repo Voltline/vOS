@@ -1,17 +1,18 @@
 #!/bin/bash
 # FILE: toolchain/build_fish.sh
-# Cross-compile PCRE2 (32-bit code units, static) and fish 3.7.1 for vOS RV64. The binaries go
-# to build/fish-bin and the runtime files (functions, completions) to build/fish-root, which the
+# Cross-compile PCRE2 (32-bit code units, static) and fish 3.7.1 for vOS (VOS_ARCH). The binaries
+# go to <out>/fish-bin and the runtime files (functions, completions) to <out>/fish-root, which the
 # disk image takes as /usr/share/fish and /etc/fish.
 
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+source "${ROOT_DIR}/toolchain/arch.sh"
 THIRD_PARTY="${ROOT_DIR}/build/third_party"
-SYSROOT_USR="${ROOT_DIR}/sysroot/usr"
-TOOLCHAIN_FILE="${ROOT_DIR}/toolchain/vos-riscv64.cmake"
-OUT_BIN="${ROOT_DIR}/build/fish-bin"
-OUT_ROOT="${ROOT_DIR}/build/fish-root"
+SYSROOT_USR="${VOS_SYSROOT}/usr"
+TOOLCHAIN_FILE="${VOS_CMAKE_TOOLCHAIN}"
+OUT_BIN="${VOS_OUT}/fish-bin"
+OUT_ROOT="${VOS_OUT}/fish-root"
 JOBS="${JOBS:-8}"
 STRIP="$(command -v /opt/homebrew/opt/llvm/bin/llvm-strip || command -v llvm-strip || command -v strip)"
 
@@ -34,7 +35,7 @@ mkdir -p "${THIRD_PARTY}"
 
 # ===== 1. PCRE2 =====
 PCRE2_SRC="${THIRD_PARTY}/pcre2-${PCRE2_VER}"
-PCRE2_BLD="${THIRD_PARTY}/pcre2-rv64-build"
+PCRE2_BLD="${THIRD_PARTY}/pcre2-${VOS_TAG}-build"
 if [ ! -f "${SYSROOT_USR}/lib/libpcre2-32.a" ]; then
     fetch "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-${PCRE2_VER}/pcre2-${PCRE2_VER}.tar.bz2" \
         "${PCRE2_SRC}.tar.bz2" "${PCRE2_SHA256}"
@@ -56,7 +57,7 @@ fi
 
 # ===== 2. fish =====
 FISH_SRC="${THIRD_PARTY}/fish-${FISH_VER}"
-FISH_BLD="${THIRD_PARTY}/fish-rv64-build"
+FISH_BLD="${THIRD_PARTY}/fish-${VOS_TAG}-build"
 fetch "https://github.com/fish-shell/fish-shell/releases/download/${FISH_VER}/fish-${FISH_VER}.tar.xz" \
     "${FISH_SRC}.tar.xz" "${FISH_SHA256}"
 [ -d "${FISH_SRC}" ] || tar -xJf "${FISH_SRC}.tar.xz" -C "${THIRD_PARTY}"

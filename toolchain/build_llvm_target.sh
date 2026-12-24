@@ -1,17 +1,18 @@
 #!/bin/bash
 # FILE: toolchain/build_llvm_target.sh
 # Cross-compile minimal single-threaded LLVM 19.1.7 core libraries (IR + BitWriter + Support)
-# for vOS RV64 (musl + libc++ static sysroot) to host native vlangc on vOS.
+# for vOS (VOS_ARCH; musl + libc++ static sysroot) to host native vlangc on vOS.
 
 set -euo pipefail
 
 LLVM_TAG="llvmorg-19.1.7"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+source "${ROOT_DIR}/toolchain/arch.sh"
 WORK_DIR="${ROOT_DIR}/build/third_party"
 LLVM_REPO="${WORK_DIR}/llvm-runtimes"
 NATIVE_BUILD="${WORK_DIR}/llvm-native-tblgen"
-TARGET_BUILD="${WORK_DIR}/llvm-rv64-build"
-LLVM_PREFIX="${ROOT_DIR}/sysroot/usr/llvm"
+TARGET_BUILD="${WORK_DIR}/llvm-${VOS_TAG}-build"
+LLVM_PREFIX="${VOS_SYSROOT}/usr/llvm"
 
 if [ -x /Library/Developer/CommandLineTools/usr/bin/git ]; then
     GIT_BIN="/Library/Developer/CommandLineTools/usr/bin/git"
@@ -73,15 +74,15 @@ if [ ! -x "${TBLGEN_BIN}" ]; then
     "${NINJA_BIN}" -C "${NATIVE_BUILD}" -j "${JOBS}" llvm-tblgen
 fi
 
-# 3. Cross-compile minimal single-threaded LLVM core libraries for vOS RV64
-echo "==> Configuring cross-compiled LLVM core libraries for vOS RV64"
+# 3. Cross-compile minimal single-threaded LLVM core libraries for vOS
+echo "==> Configuring cross-compiled LLVM core libraries for vOS ${VOS_ARCH}"
 "${CMAKE_BIN}" -G Ninja -S "${LLVM_REPO}/llvm" -B "${TARGET_BUILD}" \
-    -DCMAKE_TOOLCHAIN_FILE="${ROOT_DIR}/toolchain/vos-riscv64.cmake" \
+    -DCMAKE_TOOLCHAIN_FILE="${VOS_CMAKE_TOOLCHAIN}" \
     -DCMAKE_BUILD_TYPE=MinSizeRel \
     -DLLVM_TABLEGEN="${TBLGEN_BIN}" \
-    -DLLVM_HOST_TRIPLE="riscv64-unknown-linux-musl" \
-    -DLLVM_DEFAULT_TARGET_TRIPLE="riscv64-unknown-linux-musl" \
-    -DLLVM_TARGETS_TO_BUILD="RISCV" \
+    -DLLVM_HOST_TRIPLE="${VOS_TRIPLE}" \
+    -DLLVM_DEFAULT_TARGET_TRIPLE="${VOS_TRIPLE}" \
+    -DLLVM_TARGETS_TO_BUILD="${VOS_LLVM_TARGET}" \
     -DLLVM_ENABLE_THREADS=OFF \
     -DLLVM_ENABLE_PIC=OFF \
     -DLLVM_ENABLE_ZLIB=OFF \
@@ -107,17 +108,17 @@ echo "==> Configuring cross-compiled LLVM core libraries for vOS RV64"
     -DHAVE_MALLINFO=0 \
     -DHAVE_MALLINFO2=0
 
-echo "==> Building RV64 LLVM core libraries (LLVMBitWriter, LLVMCore, LLVMTargetParser, LLVMSupport)"
+echo "==> Building ${VOS_ARCH} LLVM core libraries (LLVMBitWriter, LLVMCore, LLVMTargetParser, LLVMSupport)"
 "${NINJA_BIN}" -C "${TARGET_BUILD}" -j "${JOBS}" \
     LLVMBitWriter LLVMCore LLVMRemarks LLVMBitstreamReader LLVMBinaryFormat LLVMTargetParser LLVMSupport LLVMDemangle
 
 # 4. Stage headers and static libraries into sysroot/usr/llvm
-echo "==> Installing RV64 LLVM headers and static libraries into ${LLVM_PREFIX}"
+echo "==> Installing ${VOS_ARCH} LLVM headers and static libraries into ${LLVM_PREFIX}"
 rm -rf "${LLVM_PREFIX}/include" "${LLVM_PREFIX}/lib"
 mkdir -p "${LLVM_PREFIX}/include" "${LLVM_PREFIX}/lib"
 cp -R "${LLVM_REPO}/llvm/include/." "${LLVM_PREFIX}/include/"
 cp -R "${TARGET_BUILD}/include/." "${LLVM_PREFIX}/include/"
 cp "${TARGET_BUILD}/lib"/libLLVM*.a "${LLVM_PREFIX}/lib/"
 
-echo "==> Built RV64 LLVM libraries:"
+echo "==> Built ${VOS_ARCH} LLVM libraries:"
 ls -lh "${LLVM_PREFIX}/lib"/libLLVM*.a

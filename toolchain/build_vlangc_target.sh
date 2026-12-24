@@ -1,14 +1,16 @@
 #!/bin/bash
 # FILE: toolchain/build_vlangc_target.sh
-# Cross-compile native RV64 vlangc for vOS using vos-cxx and RV64 LLVM 19.1.7 core libraries
+# Cross-compile a native vlangc for vOS (VOS_ARCH) with vos-cxx and the LLVM 19.1.7 core libraries
+# built for vOS
 
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+source "${ROOT_DIR}/toolchain/arch.sh"
 VLANG_DIR="${VLANG_DIR:-${ROOT_DIR}/../vLang}"
-LLVM_PREFIX="${ROOT_DIR}/sysroot/usr/llvm"
-OBJ_DIR="${ROOT_DIR}/build/third_party/vlangc-rv64-obj"
-OUT_ELF="${1:-${ROOT_DIR}/build/user_vlangc.elf}"
+LLVM_PREFIX="${VOS_SYSROOT}/usr/llvm"
+OBJ_DIR="${ROOT_DIR}/build/third_party/vlangc-${VOS_TAG}-obj"
+OUT_ELF="${1:-${VOS_OUT}/user_vlangc.elf}"
 VOS_CXX="${ROOT_DIR}/toolchain/vos-cxx"
 JOBS="${JOBS:-8}"
 
@@ -47,7 +49,7 @@ CXXFLAGS=(
     -I"${VLANG_DIR}"
 )
 
-echo "==> Cross-compiling ${#SRCS[@]} vlangc translation units for vOS RV64"
+echo "==> Cross-compiling ${#SRCS[@]} vlangc translation units for vOS ${VOS_ARCH}"
 OBJS=()
 PIDS=()
 for src in "${SRCS[@]}"; do
@@ -64,7 +66,7 @@ for pid in "${PIDS[@]}"; do
     wait "${pid}"
 done
 
-echo "==> Linking native RV64 vlangc -> ${OUT_ELF}"
+echo "==> Linking native ${VOS_ARCH} vlangc -> ${OUT_ELF}"
 "${VOS_CXX}" -Os -Wl,--gc-sections \
     "${OBJS[@]}" \
     -Wl,--start-group \
@@ -89,5 +91,5 @@ if [ -x /opt/homebrew/opt/llvm/bin/llvm-strip ]; then
     /opt/homebrew/opt/llvm/bin/llvm-strip --strip-debug "${OUT_ELF}"
 fi
 
-echo "==> Built native RV64 vlangc:"
+echo "==> Built native ${VOS_ARCH} vlangc:"
 ls -lh "${OUT_ELF}"

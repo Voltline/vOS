@@ -1,5 +1,5 @@
 // FILE: user/vos_syscall.h
-// Minimal RV64 Linux-aligned user-space syscall wrappers (pre-musl bootstrap)
+// Minimal Linux-aligned user-space syscall wrappers (pre-musl bootstrap), RISC-V and AArch64
 
 #pragma once
 
@@ -72,17 +72,29 @@ struct linux_stat {
 
 static inline long syscall6(long sysno, long a0, long a1, long a2, long a3, long a4, long a5)
 {
+#if defined(__aarch64__)
+    register long r_a0 __asm__("x0") = a0;
+    register long r_a1 __asm__("x1") = a1;
+    register long r_a2 __asm__("x2") = a2;
+    register long r_a3 __asm__("x3") = a3;
+    register long r_a4 __asm__("x4") = a4;
+    register long r_a5 __asm__("x5") = a5;
+    register long r_nr __asm__("x8") = sysno;
+#define VOS_SYSCALL_INSN "svc #0"
+#else
     register long r_a0 __asm__("a0") = a0;
     register long r_a1 __asm__("a1") = a1;
     register long r_a2 __asm__("a2") = a2;
     register long r_a3 __asm__("a3") = a3;
     register long r_a4 __asm__("a4") = a4;
     register long r_a5 __asm__("a5") = a5;
-    register long r_a7 __asm__("a7") = sysno;
+    register long r_nr __asm__("a7") = sysno;
+#define VOS_SYSCALL_INSN "ecall"
+#endif
     __asm__ __volatile__(
-        "ecall"
+        VOS_SYSCALL_INSN
         : "+r"(r_a0)
-        : "r"(r_a1), "r"(r_a2), "r"(r_a3), "r"(r_a4), "r"(r_a5), "r"(r_a7)
+        : "r"(r_a1), "r"(r_a2), "r"(r_a3), "r"(r_a4), "r"(r_a5), "r"(r_nr)
         : "memory"
     );
     return r_a0;

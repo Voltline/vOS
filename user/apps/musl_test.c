@@ -71,7 +71,7 @@ int main(int argc, char **argv)
         return 5;
     }
 
-    // 4. Verify hardware FPU (rv64gc / lp64d) + snprintf formatting
+    // 4. Verify the hardware FPU + snprintf formatting
     volatile double a = 3.5;
     volatile double b = 2.0;
     double c = a * b + 0.25;

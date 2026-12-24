@@ -1,14 +1,16 @@
 #!/bin/bash
 # FILE: toolchain/build_vlangrt.sh
-# Cross-compile the vLang runtime library (libvlangrt.a) for vOS RV64 musl sysroot
+# Cross-compile the vLang runtime library (libvlangrt.a) into the vOS sysroot (VOS_ARCH)
 
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+source "${ROOT_DIR}/toolchain/arch.sh"
 VLANG_DIR="${VLANG_DIR:-${ROOT_DIR}/../vLang}"
 RUNTIME_DIR="${VLANG_DIR}/runtime"
 OBJ_DIR="${ROOT_DIR}/build/third_party/vlangrt-obj"
-SYSROOT_LIB="${ROOT_DIR}/sysroot/usr/lib"
+[ "${VOS_ARCH}" = riscv64 ] || OBJ_DIR="${OBJ_DIR}-${VOS_TAG}"
+SYSROOT_LIB="${VOS_SYSROOT}/usr/lib"
 VOS_CC="${ROOT_DIR}/toolchain/vos-cc"
 
 if [ -x /opt/homebrew/opt/llvm/bin/llvm-ar ]; then

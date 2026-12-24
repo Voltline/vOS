@@ -1,12 +1,13 @@
 #!/bin/bash
 # FILE: toolchain/vos-cxx
-# LLVM/Clang++ + LLD cross-compilation wrapper targeting vOS RV64
+# LLVM/Clang++ + LLD cross-compilation wrapper targeting vOS (VOS_ARCH: riscv64 or aarch64)
 # (static libc++ + libc++abi + libunwind + musl + compiler-rt builtins)
 
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-SYSROOT="${VOS_SYSROOT:-${ROOT_DIR}/sysroot}"
+source "${ROOT_DIR}/toolchain/arch.sh"
+SYSROOT="${VOS_SYSROOT}"
 
 if [ -x /opt/homebrew/opt/llvm/bin/clang++ ]; then
     LLVM_BIN="/opt/homebrew/opt/llvm/bin"
@@ -24,17 +25,18 @@ fi
 
 CLANGXX="${LLVM_BIN}/clang++"
 
+# -nostdinc also drops the compiler's own headers (arm_neon.h, ...); they come after musl's.
+RESOURCE_INC=("${LLVM_BIN}"/../lib/clang/*/include)
+
 TARGET_FLAGS=(
-    --target=riscv64-unknown-linux-musl
-    -march=rv64gc
-    -mabi=lp64d
-    -mcmodel=medany
+    "${VOS_TARGET_FLAGS[@]}"
     -fno-stack-protector
     -Qunused-arguments
     -nostdinc
     -nostdinc++
     -isystem "${SYSROOT}/usr/include/c++/v1"
     -isystem "${SYSROOT}/usr/include"
+    -idirafter "${RESOURCE_INC[0]}"
 )
 
 COMPILE_ONLY=0

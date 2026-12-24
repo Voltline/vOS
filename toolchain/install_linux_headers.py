@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # FILE: toolchain/install_linux_headers.py
-# Install the RISC-V user-space API headers of a Linux source tree, as "make headers_install"
+# Install the user-space API headers of a Linux source tree for one architecture, as "make headers_install"
 # does, without the kernel's build system: copy include/uapi and the architecture's headers,
 # strip kernel-only annotations, and generate the asm wrappers and linux/version.h.
 #
-# Usage: install_linux_headers.py LINUX_SRC OUT_INCLUDE_DIR VERSION
+# Usage: install_linux_headers.py LINUX_SRC OUT_INCLUDE_DIR VERSION [ARCH]
+# ARCH is the kernel's name for it: riscv (the default) or arm64.
 
 import os
 import re
@@ -12,6 +13,9 @@ import shutil
 import sys
 
 src, out, version = sys.argv[1], sys.argv[2], sys.argv[3]
+arch = sys.argv[4] if len(sys.argv) > 4 else 'riscv'
+# The system call ABIs of arch/<arch>/kernel/Makefile.syscalls (syscall_abis_64)
+ABIS = {'riscv': {'riscv', 'rlimit', 'memfd_secret'}, 'arm64': {'renameat', 'rlimit', 'memfd_secret'}}
 
 SUBST = [
     (re.compile(r'([\s(])(__user|__force|__iomem)\s'), r'\1'),
@@ -44,11 +48,12 @@ def tree(base, dest):
 if os.path.isdir(out):
     shutil.rmtree(out)
 tree(os.path.join(src, 'include/uapi'), out)
-tree(os.path.join(src, 'arch/riscv/include/uapi'), out)
+tree(os.path.join(src, 'arch', arch, 'include/uapi'), out)
 
-# Headers every architecture must have; those RISC-V does not provide come from asm-generic.
+# Headers every architecture must have; those the architecture does not provide come from
+# asm-generic.
 wanted = []
-for kbuild in ('include/uapi/asm-generic/Kbuild', 'arch/riscv/include/uapi/asm/Kbuild'):
+for kbuild in ('include/uapi/asm-generic/Kbuild', 'arch/%s/include/uapi/asm/Kbuild' % arch):
     with open(os.path.join(src, kbuild)) as f:
         wanted += re.findall(r'^(?:mandatory|generic)-y\s*\+=\s*(\S+\.h)', f.read(), re.M)
 for name in wanted:
@@ -57,8 +62,8 @@ for name in wanted:
         with open(dest, 'w') as f:
             f.write('#include <asm-generic/%s>\n' % name)
 
-# System call numbers, generated from the common table for the ABIs of 64-bit RISC-V
-abis = {'common', '64', 'riscv', 'rlimit', 'memfd_secret'}
+# System call numbers, generated from the common table for the architecture's 64-bit ABIs
+abis = {'common', '64'} | ABIS[arch]
 calls = []
 with open(os.path.join(src, 'scripts/syscall.tbl')) as f:
     for line in f:

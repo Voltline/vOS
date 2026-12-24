@@ -10,14 +10,21 @@ set -euo pipefail
 unset CFLAGS CPPFLAGS LDFLAGS MAKEFLAGS MFLAGS MAKELEVEL
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+source "${ROOT_DIR}/toolchain/arch.sh"
 THIRD_PARTY="${ROOT_DIR}/build/third_party"
-OUT_ELF="${1:-${ROOT_DIR}/build/user_busybox.elf}"
+OUT_ELF="${1:-${VOS_OUT}/user_busybox.elf}"
 JOBS="${JOBS:-8}"
 
 VER="1.37.0"
 SHA256="3311dff32e746499f4df0d5df04d7eb396382d7e108bb9250e7b519b837043a4"
 TAR="${THIRD_PARTY}/busybox-${VER}.tar.bz2"
 SRC="${THIRD_PARTY}/busybox-${VER}"
+# BusyBox builds in its source tree, so each architecture gets its own copy.
+UNPACK="${THIRD_PARTY}"
+if [ "${VOS_ARCH}" != riscv64 ]; then
+    UNPACK="${THIRD_PARTY}/busybox-${VOS_TAG}"
+    SRC="${UNPACK}/busybox-${VER}"
+fi
 
 if [ -x /opt/homebrew/opt/llvm/bin/llvm-ar ]; then
     LLVM_BIN="/opt/homebrew/opt/llvm/bin/"
@@ -36,12 +43,13 @@ if ! echo "${SHA256}  ${TAR}" | shasum -a 256 -c - >/dev/null; then
     exit 1
 fi
 if [ ! -d "${SRC}" ]; then
-    tar -xjf "${TAR}" -C "${THIRD_PARTY}"
+    mkdir -p "${UNPACK}"
+    tar -xjf "${TAR}" -C "${UNPACK}"
 fi
 
 cd "${SRC}"
 MAKE_ARGS=(
-    ARCH=riscv
+    ARCH="${VOS_LINUX_ARCH}"
     HOSTCC=cc
     HOSTCFLAGS="-w -O1"
     CC="${ROOT_DIR}/toolchain/vos-cc"
@@ -55,7 +63,7 @@ MAKE_ARGS=(
 )
 
 # musl ships no kernel headers. udhcpc needs the classic BPF and packet-socket definitions.
-LINUX_INC="${ROOT_DIR}/sysroot/usr/include/linux"
+LINUX_INC="${VOS_SYSROOT}/usr/include/linux"
 mkdir -p "${LINUX_INC}"
 cat > "${LINUX_INC}/filter.h" <<'EOF'
 #ifndef _LINUX_FILTER_H

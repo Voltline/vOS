@@ -1,0 +1,5 @@
+#!/bin/bash
+# FILE: toolchain/vos-cxx-aarch64
+# vos-cxx for AArch64, for build systems that take a compiler path and keep no environment.
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+VOS_ARCH=aarch64 VOS_SYSROOT="${ROOT_DIR}/build/aarch64/sysroot" exec "${ROOT_DIR}/toolchain/vos-cxx" "$@"

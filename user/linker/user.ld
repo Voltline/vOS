@@ -1,5 +1,5 @@
 /* FILE: user/user.ld */
-/* Minimal RV64 static user executable linker script */
+/* Minimal static user executable linker script (any architecture) */
 
 ENTRY(_start)
 
