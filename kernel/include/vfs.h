@@ -382,6 +382,14 @@ uint32_t inotify_cookie(void);
 long inotify_init1(int flags);
 long inotify_add_watch(struct file *f, struct vnode *target, uint32_t mask);
 long inotify_rm_watch(struct file *f, int wd);
+
+// POSIX message queues (kernel/fs/mqueue.c); names come without the leading slash
+long mq_open_kernel(const char *name, int flags, uint32_t mode, vaddr_t attr_va);
+long mq_unlink_kernel(const char *name);
+long mq_timedsend_kernel(int fd, vaddr_t buf_va, size_t len, unsigned prio, vaddr_t ts_va);
+long mq_timedreceive_kernel(int fd, vaddr_t buf_va, size_t len, vaddr_t prio_va, vaddr_t ts_va);
+long mq_notify_kernel(int fd, vaddr_t sev_va);
+long mq_getsetattr_kernel(int fd, vaddr_t new_va, vaddr_t old_va);
 bool procfs_is_mem(const struct vnode *vn); // /proc/PID/mem, whose I/O must not hold fs_mutex
 
 // kernel/fs/pipe.c

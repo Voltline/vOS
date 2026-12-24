@@ -18,6 +18,12 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/inotify.h>
+#include <sys/ipc.h>
+#include <sys/msg.h>
+#include <sys/sem.h>
+#include <sys/shm.h>
+#include <mqueue.h>
+#include <sched.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
@@ -1286,19 +1292,276 @@ static int t_splice(void)
     return 0;
 }
 
+static int on_cpu(void)
+{
+    unsigned cpu = 99;
+    return syscall(SYS_getcpu, &cpu, NULL, NULL) == 0 ? (int)cpu : -1;
+}
+
+static int t_affinity(void)
+{
+    cpu_set_t all, one;
+    CHECK(sched_getaffinity(0, sizeof(all), &all) == 0 && CPU_ISSET(0, &all));
+    int n = CPU_COUNT(&all);
+    for (int cpu = 0; cpu < n && cpu < 2; cpu++) {
+        CPU_ZERO(&one);
+        CPU_SET(cpu, &one);
+        CHECK(sched_setaffinity(0, sizeof(one), &one) == 0);
+        for (int i = 0; i < 20; i++) {
+            CHECK(on_cpu() == cpu);
+            sched_yield();
+        }
+        cpu_set_t got;
+        CHECK(sched_getaffinity(0, sizeof(got), &got) == 0 && CPU_COUNT(&got) == 1 && CPU_ISSET(cpu, &got));
+    }
+    CPU_ZERO(&one);
+    CHECK(sched_setaffinity(0, sizeof(one), &one) == -1 && errno == EINVAL);
+    CHECK(sched_setaffinity(0, sizeof(all), &all) == 0);
+    CHECK(sched_getaffinity(0, sizeof(one), &one) == 0 && CPU_EQUAL(&one, &all));
+    CHECK(sched_getaffinity(999999, sizeof(one), &one) == -1 && errno == ESRCH);
+    return 0;
+}
+
+static int user_rt(void)
+{
+    if (setuid(1000) != 0) return 2;
+    struct sched_param sp = {.sched_priority = 5};
+    if (syscall(SYS_sched_setscheduler, 0, SCHED_FIFO, &sp) != -1 || errno != EPERM) return 1;
+    sp.sched_priority = 0;
+    return syscall(SYS_sched_setscheduler, 0, SCHED_BATCH, &sp) == 0 ? 0 : 3;
+}
+
+static int t_sched(void)
+{
+    struct sched_param sp = {.sched_priority = 10};
+    CHECK(syscall(SYS_sched_getscheduler, 0) == SCHED_OTHER);
+    CHECK(syscall(SYS_sched_get_priority_max, SCHED_FIFO) == 99 && syscall(SYS_sched_get_priority_min, SCHED_RR) == 1);
+    CHECK(syscall(SYS_sched_get_priority_max, SCHED_OTHER) == 0);
+    CHECK(syscall(SYS_sched_setscheduler, 0, SCHED_FIFO, &sp) == 0);
+    CHECK(syscall(SYS_sched_getscheduler, 0) == SCHED_FIFO);
+    sp.sched_priority = 0;
+    CHECK(syscall(SYS_sched_getparam, 0, &sp) == 0 && sp.sched_priority == 10);
+    // A child inherits the policy
+    pid_t pid = fork();
+    if (pid == 0) _exit(syscall(SYS_sched_getscheduler, 0) == SCHED_FIFO ? 0 : 1);
+    int st;
+    CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    sp.sched_priority = 20;
+    CHECK(syscall(SYS_sched_setscheduler, 0, SCHED_RR, &sp) == 0 && syscall(SYS_sched_getscheduler, 0) == SCHED_RR);
+    struct timespec q;
+    CHECK(syscall(SYS_sched_rr_get_interval, 0, &q) == 0 && (q.tv_sec > 0 || q.tv_nsec > 0));
+    sp.sched_priority = 0;
+    CHECK(syscall(SYS_sched_setscheduler, 0, SCHED_FIFO, &sp) == -1 && errno == EINVAL);
+    CHECK(syscall(SYS_sched_setscheduler, 0, 42, &sp) == -1 && errno == EINVAL);
+    CHECK(syscall(SYS_sched_setscheduler, 0, SCHED_OTHER, &sp) == 0 && syscall(SYS_sched_getscheduler, 0) == SCHED_OTHER);
+    CHECK(in_child(user_rt) == 0);
+    return 0;
+}
+
+static int touch_pages(void)
+{
+    char *m = mmap(NULL, 64 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    for (int i = 0; i < 64; i++) m[i * 4096] = 1;
+    return 0;
+}
+
+static int t_rusage(void)
+{
+    struct rusage a, b;
+    CHECK(getrusage(RUSAGE_SELF, &a) == 0 && a.ru_maxrss > 0);
+    touch_pages();
+    nap(20);
+    CHECK(getrusage(RUSAGE_SELF, &b) == 0);
+    CHECK(b.ru_minflt >= a.ru_minflt + 64 && b.ru_maxrss >= a.ru_maxrss && b.ru_nvcsw > a.ru_nvcsw);
+    CHECK(getrusage(RUSAGE_THREAD, &b) == 0 && b.ru_nvcsw > 0);
+    CHECK(getrusage(RUSAGE_CHILDREN, &a) == 0);
+    CHECK(in_child(touch_pages) == 0);
+    CHECK(getrusage(RUSAGE_CHILDREN, &b) == 0 && b.ru_minflt >= a.ru_minflt + 64 && b.ru_maxrss >= 256);
+    CHECK(getrusage(42, &b) == -1 && errno == EINVAL);
+    return 0;
+}
+
+static int t_shm(void)
+{
+    int id = shmget(IPC_PRIVATE, 8192, IPC_CREAT | 0600);
+    CHECK(id >= 0);
+    char *p = shmat(id, NULL, 0);
+    CHECK(p != (void *)-1);
+    strcpy(p, "parent");
+    struct shmid_ds ds;
+    CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_segsz == 8192 && ds.shm_nattch == 1 && ds.shm_cpid == getpid());
+    pid_t pid = fork();
+    if (pid == 0) {
+        struct shmid_ds c;
+        if (shmctl(id, IPC_STAT, &c) != 0 || c.shm_nattch != 2) _exit(1);
+        strcpy(p + 4096, "inherited");
+        char *q = shmat(id, NULL, SHM_RDONLY);
+        if (q == (void *)-1 || strcmp(q, "parent") != 0) _exit(2);
+        _exit(0);
+    }
+    int st;
+    CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    CHECK(strcmp(p + 4096, "inherited") == 0);
+    CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_nattch == 1);
+    // A keyed segment is found again, and IPC_EXCL refuses a second creation
+    key_t key = 0x5eed;
+    int k = shmget(key, 4096, IPC_CREAT | IPC_EXCL | 0600);
+    CHECK(k >= 0 && shmget(key, 4096, 0) == k);
+    CHECK(shmget(key, 4096, IPC_CREAT | IPC_EXCL | 0600) == -1 && errno == EEXIST);
+    CHECK(shmget(key, 1 << 20, 0) == -1 && errno == EINVAL);
+    CHECK(shmctl(k, IPC_RMID, NULL) == 0 && shmget(key, 4096, 0) == -1 && errno == ENOENT);
+    // Removal waits for the last detach
+    CHECK(shmctl(id, IPC_RMID, NULL) == 0);
+    CHECK(strcmp(p, "parent") == 0 && shmctl(id, IPC_STAT, &ds) == 0 && (ds.shm_perm.mode & 01000));
+    CHECK(shmdt(p) == 0 && shmctl(id, IPC_STAT, &ds) == -1 && errno == EINVAL);
+    CHECK(shmdt(p) == -1 && errno == EINVAL);
+    struct shm_info info;
+    CHECK(shmctl(0, SHM_INFO, (struct shmid_ds *)&info) >= 0);
+    return 0;
+}
+
+struct kmsg { long type; char text[32]; };
+
+static int t_msg(void)
+{
+    int q = msgget(IPC_PRIVATE, IPC_CREAT | 0600);
+    CHECK(q >= 0);
+    struct kmsg m = {1, "one"};
+    CHECK(msgsnd(q, &m, 4, 0) == 0);
+    m = (struct kmsg){3, "three"};
+    CHECK(msgsnd(q, &m, 6, 0) == 0);
+    m = (struct kmsg){2, "two"};
+    CHECK(msgsnd(q, &m, 4, 0) == 0);
+    struct msqid_ds ds;
+    CHECK(msgctl(q, IPC_STAT, &ds) == 0 && ds.msg_qnum == 3 && ds.msg_cbytes == 14 && ds.msg_lspid == getpid());
+    CHECK(msgrcv(q, &m, sizeof(m.text), 2, 0) == 4 && m.type == 2 && strcmp(m.text, "two") == 0);
+    CHECK(msgrcv(q, &m, 2, 3, 0) == -1 && errno == E2BIG);
+    CHECK(msgrcv(q, &m, 2, 3, MSG_NOERROR) == 2 && m.type == 3 && memcmp(m.text, "th", 2) == 0);
+    CHECK(msgrcv(q, &m, sizeof(m.text), -5, 0) == 4 && m.type == 1);
+    CHECK(msgrcv(q, &m, sizeof(m.text), 0, IPC_NOWAIT) == -1 && errno == ENOMSG);
+    pid_t pid = fork();
+    if (pid == 0) {
+        struct kmsg r;
+        if (msgrcv(q, &r, sizeof(r.text), 7, 0) != 5 || strcmp(r.text, "late") != 0) _exit(1);
+        _exit(msgrcv(q, &r, sizeof(r.text), 0, 0) == -1 && errno == EIDRM ? 0 : 2);
+    }
+    nap(50);
+    m = (struct kmsg){7, "late"};
+    CHECK(msgsnd(q, &m, 5, 0) == 0);
+    nap(50);
+    CHECK(msgctl(q, IPC_RMID, NULL) == 0);
+    int st;
+    CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    CHECK(msgsnd(q, &m, 5, 0) == -1 && errno == EINVAL);
+    return 0;
+}
+
+static int t_sem(void)
+{
+    int s = semget(IPC_PRIVATE, 2, IPC_CREAT | 0600);
+    CHECK(s >= 0);
+    CHECK(semctl(s, 0, SETVAL, 1) == 0 && semctl(s, 1, SETVAL, 2) == 0);
+    unsigned short vals[2];
+    CHECK(semctl(s, 0, GETALL, vals) == 0 && vals[0] == 1 && vals[1] == 2);
+    struct sembuf down = {0, -1, 0}, nowait = {0, -1, IPC_NOWAIT};
+    CHECK(semop(s, &down, 1) == 0 && semctl(s, 0, GETVAL) == 0);
+    CHECK(semop(s, &nowait, 1) == -1 && errno == EAGAIN);
+    struct sembuf zero = {1, 0, 0};
+    struct timespec ts = {0, 50 * 1000000};
+    CHECK(semtimedop(s, &zero, 1, &ts) == -1 && errno == EAGAIN);
+    // Several operations happen together or not at all
+    struct sembuf both[2] = {{1, -2, IPC_NOWAIT}, {0, -1, IPC_NOWAIT}};
+    CHECK(semop(s, both, 2) == -1 && errno == EAGAIN && semctl(s, 1, GETVAL) == 2);
+    // A child blocks until the parent posts; SEM_UNDO puts its take back at exit
+    pid_t pid = fork();
+    if (pid == 0) {
+        struct sembuf take = {0, -1, SEM_UNDO};
+        _exit(semop(s, &take, 1) == 0 && semctl(s, 0, GETVAL) == 0 ? 0 : 1);
+    }
+    nap(50);
+    CHECK(semctl(s, 0, GETNCNT) == 1);
+    struct sembuf up = {0, 1, 0};
+    CHECK(semop(s, &up, 1) == 0);
+    int st;
+    CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    CHECK(semctl(s, 0, GETVAL) == 1 && semctl(s, 0, GETPID) > 0);
+    struct semid_ds ds;
+    CHECK(semctl(s, 0, IPC_STAT, &ds) == 0 && ds.sem_nsems == 2);
+    CHECK(semctl(s, 0, SETVAL, 40000) == -1 && errno == ERANGE);
+    CHECK(semctl(s, 0, IPC_RMID) == 0 && semop(s, &up, 1) == -1 && errno == EINVAL);
+    return 0;
+}
+
+static volatile sig_atomic_t mq_signals;
+static void mq_count(int sig) { (void)sig; mq_signals++; }
+
+static int t_mqueue(void)
+{
+    mq_unlink("/kmq");
+    struct mq_attr attr = {.mq_maxmsg = 4, .mq_msgsize = 64};
+    mqd_t q = mq_open("/kmq", O_CREAT | O_EXCL | O_RDWR, 0600, &attr);
+    CHECK(q != (mqd_t)-1);
+    CHECK(mq_open("/kmq", O_CREAT | O_EXCL | O_RDWR, 0600, &attr) == (mqd_t)-1 && errno == EEXIST);
+    CHECK(mq_send(q, "low", 4, 1) == 0 && mq_send(q, "high", 5, 5) == 0 && mq_send(q, "low2", 5, 1) == 0);
+    char buf[64];
+    unsigned prio;
+    CHECK(mq_receive(q, buf, 10, &prio) == -1 && errno == EMSGSIZE);
+    CHECK(mq_receive(q, buf, sizeof(buf), &prio) == 5 && prio == 5 && strcmp(buf, "high") == 0);
+    CHECK(mq_receive(q, buf, sizeof(buf), &prio) == 4 && strcmp(buf, "low") == 0);
+    struct mq_attr got;
+    CHECK(mq_getattr(q, &got) == 0 && got.mq_maxmsg == 4 && got.mq_msgsize == 64 && got.mq_curmsgs == 1);
+    CHECK(mq_receive(q, buf, sizeof(buf), &prio) == 5 && strcmp(buf, "low2") == 0);
+    struct mq_attr nb = {.mq_flags = O_NONBLOCK};
+    CHECK(mq_setattr(q, &nb, NULL) == 0);
+    CHECK(mq_receive(q, buf, sizeof(buf), NULL) == -1 && errno == EAGAIN);
+    nb.mq_flags = 0;
+    CHECK(mq_setattr(q, &nb, NULL) == 0);
+    struct timespec past;
+    clock_gettime(CLOCK_REALTIME, &past);
+    CHECK(mq_timedreceive(q, buf, sizeof(buf), NULL, &past) == -1 && errno == ETIMEDOUT);
+    // A message arriving in the empty queue raises the registered signal once
+    on_signal(SIGUSR2, mq_count, SA_RESTART);
+    struct sigevent ev = {.sigev_notify = SIGEV_SIGNAL, .sigev_signo = SIGUSR2};
+    CHECK(mq_notify(q, &ev) == 0 && mq_notify(q, &ev) == -1 && errno == EBUSY);
+    pid_t pid = fork();
+    if (pid == 0) {
+        mqd_t w = mq_open("/kmq", O_WRONLY);
+        _exit(w != (mqd_t)-1 && mq_send(w, "ping", 5, 0) == 0 ? 0 : 1);
+    }
+    int st;
+    CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    for (int i = 0; i < 50 && !mq_signals; i++) nap(5);
+    CHECK(mq_signals == 1);
+    // Full queue: a nonblocking send fails, and poll sees readability
+    for (int i = 0; i < 3; i++) CHECK(mq_send(q, "x", 1, 0) == 0);
+    struct pollfd pf = {.fd = q, .events = POLLIN | POLLOUT};
+    CHECK(poll(&pf, 1, 0) == 1 && pf.revents == POLLIN);
+    CHECK(mq_timedsend(q, "y", 1, 0, &past) == -1 && errno == ETIMEDOUT);
+    CHECK(mq_unlink("/kmq") == 0 && mq_open("/kmq", O_RDWR) == (mqd_t)-1 && errno == ENOENT);
+    CHECK(mq_receive(q, buf, sizeof(buf), NULL) == 5 && strcmp(buf, "ping") == 0); // Still usable
+    CHECK(mq_close(q) == 0);
+    on_signal(SIGUSR2, SIG_DFL, 0);
+    return 0;
+}
+
 static const struct { const char *name; int (*fn)(void); } tests[] = {
     {"mask", t_mask}, {"fpu", t_fpu}, {"fault", t_fault}, {"status", t_status},
     {"interrupt", t_interrupt}, {"pipe", t_pipe}, {"jobs", t_jobs}, {"threads", t_threads},
     {"spawn", t_spawn}, {"tcp", t_tcp}, {"time", t_time}, {"protect", t_protect},
     {"membarrier", t_membarrier}, {"capacity", t_capacity}, {"epoll", t_epoll}, {"tcpnet", t_tcpnet},
     {"ptrace", t_ptrace}, {"aslr", t_aslr}, {"mount", t_mount}, {"chroot", t_chroot}, {"mknod", t_mknod},
-    {"inotify", t_inotify}, {"splice", t_splice},
+    {"inotify", t_inotify}, {"splice", t_splice}, {"affinity", t_affinity}, {"sched", t_sched},
+    {"rusage", t_rusage}, {"shm", t_shm}, {"msg", t_msg}, {"sem", t_sem}, {"mqueue", t_mqueue},
 };
 
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc > 1 && strcmp(argv[1], "exit9") == 0) return 9;
+    if (argc > 1 && strcmp(argv[1], "ipcobjs") == 0) { // Keyed objects for ipcs and ipcrm to find
+        return shmget(0x1234, 4096, IPC_CREAT | 0640) < 0 || msgget(0x1235, IPC_CREAT | 0600) < 0 ||
+               semget(0x1236, 3, IPC_CREAT | 0600) < 0;
+    }
     if (argc > 1 && strcmp(argv[1], "spin") == 0) { puts("spinning"); for (;;) {} }
     if (argc > 1 && strcmp(argv[1], "hold") == 0) { puts("holding"); nap(60000); return 0; }
     int failed = 0, ran = 0;

@@ -310,7 +310,7 @@ vOS/
 
 ---
 
-### Phase 18: Closing the Kernel Gaps (In Progress)
+### Phase 18: Closing the Kernel Gaps (Done)
 
 An audit after Phase 17 compared vOS with a general-purpose kernel. The items below are ordered by what they unblock; each lands with smoke tests and, where it helps, a ported program that depends on it. Work items within a step are independent unless noted.
 
@@ -369,10 +369,12 @@ An audit after Phase 17 compared vOS with a general-purpose kernel. The items be
 - Tests: `kernel_test mount`, `chroot`, `mknod`, `inotify`, and `splice`, and in the `extras` group a tmpfs mounted and unmounted from the shell with `df`, `inotifyd`, a device node, and `setarch -R`.
 - How it differs from the plan: vFS images on further VirtIO disks need the disk driver and vFS to support more than one instance, and `pivot_root` needs mount namespaces, so both wait (`pivot_root` gives `EINVAL`). Mount flags are recorded and shown but not enforced (`ro`, `nosuid`, `nodev`, `noexec`). A directory watch reports changes of the directory itself, not `IN_MODIFY`/`IN_OPEN`/`IN_CLOSE_*` of the files in it, because vOS files do not know their parent. Bind mounts and `tee` are not there yet.
 
-**Step 7: IPC and scheduling.**
-- POSIX message queues (`mq_open` and friends, on an mqueue file system) and System V IPC (`shmget`/`shmat`, `msgget`, `semget`/`semop` with `SEM_UNDO`), with permission checks and `ipcs`/`ipcrm`.
-- `sched_setaffinity`/`sched_getaffinity`, and `SCHED_FIFO`/`SCHED_RR` with priorities for root.
-- `getrusage` with real per-process counts, and utmp/wtmp written by `login` (the kernel part is none; musl needs its utmpx functions filled in).
+**Step 7: IPC and scheduling (done).**
+- System V IPC in `kernel/proc/ipc.c`: shared memory (`shmget`/`shmat`/`shmdt`/`shmctl`, backed by an anonymous tmpfs file mapped `MAP_SHARED`; attachments are inherited by `fork`, dropped by `exec` and exit, and counted in `shm_nattch`; `IPC_RMID` waits for the last detach), message queues (`msgget`/`msgsnd`/`msgrcv`/`msgctl`, with type selection, `MSG_NOERROR`, `MSG_EXCEPT`, and blocking on full or empty queues), and semaphore sets (`semget`/`semop`/`semtimedop`/`semctl`, with atomic multi-operation updates, `GETNCNT`/`GETZCNT`, and `SEM_UNDO` applied at exit). Owner and mode bits are checked, `IPC_RMID` wakes waiters with `EIDRM`, and `IPC_INFO`/`*_INFO`/`*_STAT` feed BusyBox `ipcs`; `ipcrm` removes objects. Each kind has 32 slots.
+- POSIX message queues in `kernel/fs/mqueue.c` (`mq_open`, `mq_unlink`, `mq_timedsend`, `mq_timedreceive`, `mq_getsetattr`, `mq_notify` with `SIGEV_SIGNAL`/`SIGEV_NONE`): prioritized, pollable descriptors with real-time deadlines and `O_NONBLOCK`.
+- Scheduling: `sched_setaffinity`/`sched_getaffinity` (a thread runs only on harts in its mask, and moves at once when its own mask excludes the current hart; `getcpu` reports the hart), and `SCHED_FIFO`/`SCHED_RR` priorities 1–99 for root, which always run before normal threads (FIFO keeps the hart until it blocks or a higher priority arrives); `SCHED_BATCH`/`SCHED_IDLE` are accepted as normal. Policy and mask are inherited. BusyBox `taskset` and `chrt` work.
+- `getrusage` for `RUSAGE_SELF`, `RUSAGE_THREAD`, and `RUSAGE_CHILDREN`, with CPU times, peak resident set (`ru_maxrss`), page faults (`ru_minflt`), and voluntary and involuntary context switches; `wait4` reports the child's.
+- Differences from Linux: no mqueue file system to mount (queues are not visible under `/dev/mqueue`), `mq_notify` has no `SIGEV_THREAD` (musl does that over netlink), no `MSG_COPY`, `SHM_LOCK`, or `SHM_HUGETLB`, and `ru_majflt` is always 0. utmp/wtmp is left out: musl's utmpx functions are stubs, and nothing in vOS reads the files yet.
 
 **Deliberately later:** capabilities, namespaces, cgroups, and seccomp (containers); loadable modules; `io_uring`, `bpf`, and `perf_event_open`; drivers for real hardware (PCI, NVMe, USB) and booting outside QEMU; suspend.
 

@@ -100,6 +100,15 @@ void proc_reap_locked(void)
     }
 }
 
+// Keep the getrusage() counts of an address space the process leaves.
+static void retire_mm_stats(struct proc_group *g, const struct mm *mm)
+{
+    uint64_t minflt, peak;
+    mm_fault_stats(mm, &minflt, &peak);
+    g->minflt += minflt;
+    g->maxrss_pages = peak > g->maxrss_pages ? peak : g->maxrss_pages;
+}
+
 static struct process *alloc_slot_locked(void)
 {
     proc_reap_locked();
@@ -514,6 +523,7 @@ static void discard_group(struct proc_group *g)
     fd_table_free(g);
     vnode_put(g->cwd);
     vnode_put(g->root);
+    ipc_drop_attachments(g);
     if (g->mm) {
         mm_destroy(g->mm);
     }
@@ -912,6 +922,7 @@ static int proc_fork_impl(struct trap_frame *parent_tf, uint64_t flags, vaddr_t 
     cg->start_tick = timer_ticks();
     cg->mm = mm;
     inherit_identity(cg, pg);
+    ipc_fork(cg, pg);
     copy_program(cg, pg);
     spin_lock(&pg->lock);
     cg->pgid = pg->pgid;
@@ -954,6 +965,9 @@ static int proc_fork_impl(struct trap_frame *parent_tf, uint64_t flags, vaddr_t 
     child->root_pt = mm_root(mm);
     child->kstack = kstack;
     child->sig_mask = parent->sig_mask;
+    child->cpu_mask = parent->cpu_mask;
+    child->policy = parent->policy;
+    child->rt_priority = parent->rt_priority;
     child->altstack_sp = parent->altstack_sp;
     child->altstack_size = parent->altstack_size;
     cg->tgid = child->tgid;
@@ -1026,6 +1040,9 @@ int proc_clone(struct trap_frame *parent_tf, uint64_t flags, vaddr_t child_stack
     child->root_pt = parent->root_pt;
     child->kstack = kstack;
     child->sig_mask = parent->sig_mask;
+    child->cpu_mask = parent->cpu_mask;
+    child->policy = parent->policy;
+    child->rt_priority = parent->rt_priority;
     if (flags & CLONE_CHILD_CLEARTID) {
         child->clear_child_tid = ctid_va;
     }
@@ -1203,7 +1220,9 @@ static int execve_depth(struct trap_frame *tf, const char *path, int argc, const
     spin_unlock(&g->lock);
 
     spin_lock(&proc_lock);
+    ipc_drop_attachments(g); // Before the mappings go
     struct mm *old_mm = g->mm;
+    retire_mm_stats(g, old_mm);
     g->mm = prog.mm;
     p->root_pt = mm_root(prog.mm);
     vmm_switch(p->root_pt);
@@ -1303,6 +1322,12 @@ int proc_wait(int target_pid, int options, int *out_wstatus, struct ksiginfo *in
                 if (!(options & WNOWAIT)) {
                     cur->group->cutime += g->utime + g->cutime;
                     cur->group->cstime += g->stime + g->cstime;
+                    struct proc_group *pg = cur->group;
+                    pg->cminflt += g->minflt + g->cminflt;
+                    pg->cnvcsw += g->nvcsw + g->cnvcsw;
+                    pg->cnivcsw += g->nivcsw + g->cnivcsw;
+                    uint64_t peak = g->maxrss_pages > g->cmaxrss_pages ? g->maxrss_pages : g->cmaxrss_pages;
+                    pg->cmaxrss_pages = peak > pg->cmaxrss_pages ? peak : pg->cmaxrss_pages;
                     p->auto_reap = true; // Released once it has left its kernel stack
                     proc_reap_locked();
                 }
@@ -1526,8 +1551,10 @@ void proc_exit_thread(int wstatus)
         g->cwd = NULL;
         vnode_put(g->root);
         g->root = NULL;
+        ipc_exit(g);
         spin_lock(&proc_lock);
         struct mm *mm = g->mm;
+        retire_mm_stats(g, mm);
         g->mm = NULL;
         p->root_pt = vmm_kernel_root();
         vmm_switch(p->root_pt);

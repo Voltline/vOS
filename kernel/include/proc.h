@@ -226,6 +226,10 @@ struct proc_group {
     int timer_count;
     int next_timer_id;
     uint64_t utime, stime, cutime, cstime; // In timebase units
+    // getrusage(): faults and peak resident pages of address spaces the process has left
+    // behind (exec, exit), context switches of all threads, and the same for waited-for children
+    uint64_t minflt, maxrss_pages, nvcsw, nivcsw;
+    uint64_t cminflt, cmaxrss_pages, cnvcsw, cnivcsw;
     uint64_t start_tick;
     int nice;
     char comm[16];   // Program name
@@ -236,6 +240,8 @@ struct proc_group {
     struct mm *mm; // NULL once the process has exited; changes hold proc_lock
     struct vnode *cwd; // Referenced; NULL means the root directory
     struct vnode *root; // chroot(); referenced, NULL means the real root
+    struct shm_attach *shm_attach; // System V shared memory attached (kernel/proc/ipc.c)
+    struct sem_undo *sem_undo;     // SEM_UNDO adjustments owed at exit
     uint32_t uid, euid, suid;
     uint32_t gid, egid, sgid;
     int ngroups;
@@ -261,6 +267,13 @@ struct process {
     struct proc_group *group;
     vaddr_t clear_child_tid;
     uint64_t utime, stime; // In timebase units
+    uint64_t nvcsw, nivcsw; // Voluntary and involuntary context switches
+
+    // Scheduling: allowed harts (0: all), policy (SCHED_OTHER, SCHED_FIFO, SCHED_RR), and the
+    // real-time priority, 1 to 99 for FIFO and RR. Protected by proc_lock.
+    uint64_t cpu_mask;
+    int policy;
+    int rt_priority;
 
     // Sleep state (protected by the scheduler lock)
     uint64_t wait_chan;
@@ -333,6 +346,25 @@ int proc_getsid(int pid);
 int proc_setsid(void);
 uint32_t proc_umask(uint32_t new_mask);
 long proc_priority(int which, int who, bool set, int nice);
+long proc_sched_setaffinity(int tid, uint64_t mask);
+// System V IPC (kernel/proc/ipc.c)
+long ipc_shmget(int32_t key, size_t size, int flags);
+long ipc_shmat(int id, vaddr_t addr, int flags);
+long ipc_shmdt(vaddr_t addr);
+long ipc_shmctl(int id, int cmd, vaddr_t buf_va);
+long ipc_msgget(int32_t key, int flags);
+long ipc_msgsnd(int id, vaddr_t msgp, size_t len, int flags);
+long ipc_msgrcv(int id, vaddr_t msgp, size_t len, int64_t type, int flags);
+long ipc_msgctl(int id, int cmd, vaddr_t buf_va);
+long ipc_semget(int32_t key, int nsems, int flags);
+long ipc_semtimedop(int id, vaddr_t sops_va, size_t nops, vaddr_t timeout_va);
+long ipc_semctl(int id, int num, int cmd, uint64_t arg);
+void ipc_fork(struct proc_group *child, struct proc_group *parent);
+void ipc_drop_attachments(struct proc_group *g);
+void ipc_exit(struct proc_group *g);
+long proc_sched_getaffinity(int tid, uint64_t *mask);
+long proc_sched_set(int tid, int policy, int priority);
+long proc_sched_get(int tid, int *policy, int *priority);
 long proc_futex_wait(vaddr_t uaddr, uint32_t expected, uint64_t deadline);
 long proc_futex_wake(vaddr_t uaddr, int max_wake);
 long proc_futex_requeue(vaddr_t uaddr, vaddr_t uaddr2, int max_wake, int max_requeue);

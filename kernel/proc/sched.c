@@ -91,19 +91,43 @@ void fp_restore(const uint64_t *fp)
     );
 }
 
+#define SCHED_FIFO 1
+
+static bool may_run_here(const struct process *p)
+{
+    return p->cpu_mask == 0 || (p->cpu_mask & (1UL << smp_hartid()));
+}
+
+static bool candidate(const struct process *p, int prio)
+{
+    return p->state == PROC_RUNNABLE && p->rt_priority == prio && may_run_here(p);
+}
+
+// The next thread for this hart, or NULL to keep `cur` (if it is still running) or idle.
+// Real-time threads go first, highest priority first; SCHED_FIFO ones keep the hart until they
+// block or something more important arrives, and SCHED_RR ones and everything else take turns
+// in list order after `cur`. Idle contexts are not in the list, so they start from the head.
 static struct process *pick_next_locked(struct process *cur)
 {
-    // Round robin: the runnable process after `cur` in the list, wrapping around. Idle contexts
-    // are not in the list, so they start from the head.
     bool listed = cur->kstack != 0;
+    bool cur_runs = listed && cur->state == PROC_RUNNING && may_run_here(cur);
+    int prio = cur_runs ? cur->rt_priority : 0;
+    for (struct process *p = proc_list; p; p = p->next_proc) {
+        if (p->state == PROC_RUNNABLE && p->rt_priority > prio && may_run_here(p)) {
+            prio = p->rt_priority;
+        }
+    }
+    if (cur_runs && prio > 0 && cur->rt_priority == prio && cur->policy == SCHED_FIFO) {
+        return NULL;
+    }
     for (struct process *p = listed ? cur->next_proc : proc_list; p; p = p->next_proc) {
-        if (p->state == PROC_RUNNABLE) {
+        if (candidate(p, prio)) {
             return p;
         }
     }
     for (struct process *p = proc_list; p && listed; p = p->next_proc) {
-        if (p->state == PROC_RUNNABLE) {
-            return p;
+        if (candidate(p, prio)) {
+            return p; // Possibly `cur` itself, woken again before it switched away
         }
         if (p == cur) {
             break;
@@ -144,7 +168,7 @@ void sched_switch_locked(void)
     struct process *prev = c->current;
     struct process *next = pick_next_locked(prev);
     if (!next) {
-        if (prev->state == PROC_RUNNING) {
+        if (prev->state == PROC_RUNNING && (prev == c->idle || may_run_here(prev))) {
             return;
         }
         next = c->idle;
@@ -153,6 +177,15 @@ void sched_switch_locked(void)
         PANIC("sched_switch: pid %d switched with %d locks held", prev->pid, c->noff);
     }
 
+    if (prev != c->idle && prev != next) {
+        if (prev->state == PROC_RUNNING) {
+            prev->nivcsw++;
+            prev->group->nivcsw++;
+        } else {
+            prev->nvcsw++;
+            prev->group->nvcsw++;
+        }
+    }
     if (prev->state == PROC_RUNNING) {
         prev->state = PROC_RUNNABLE;
     }
@@ -233,7 +266,7 @@ void sched_wake_locked(struct process *p, int reason)
     p->state = PROC_RUNNABLE;
     for (uint64_t h = 0; h < SMP_MAX_HARTS; h++) {
         struct cpu *c = smp_cpu_by_id(h);
-        if (c->idle_waiting) {
+        if (c->idle_waiting && (p->cpu_mask == 0 || (p->cpu_mask & (1UL << h)))) {
             c->idle_waiting = false;
             if (h != smp_hartid()) {
                 smp_send_ipi(1UL << h);
@@ -391,6 +424,106 @@ void proc_tick(void)
     c->timer_at = NO_DEADLINE;
     arm_timer_locked();
     spin_unlock(&proc_lock);
+}
+
+// ===== Scheduling policy and affinity =====
+
+#define SCHED_OTHER 0
+#define SCHED_RR    2
+#define SCHED_BATCH 3
+#define SCHED_IDLE  5
+
+static uint64_t online_mask(void)
+{
+    int n = smp_online_count();
+    n = n <= 0 ? 1 : n;
+    return n >= 64 ? ~0UL : (1UL << n) - 1;
+}
+
+// The thread `tid` (0: the caller) if the caller may change it, with proc_lock held.
+static struct process *sched_target_locked(int tid, bool change, long *err)
+{
+    struct process *p = tid == 0 ? proc_current() : tid > 0 ? proc_find_task_locked(tid) : NULL;
+    *err = tid < 0 ? -EINVAL : !p ? -ESRCH : 0;
+    if (p && change) {
+        const struct proc_group *me = proc_current()->group;
+        if (me->euid != 0 && me->euid != p->group->uid && me->euid != p->group->euid) {
+            *err = -EPERM;
+        }
+    }
+    return *err == 0 ? p : NULL;
+}
+
+long proc_sched_setaffinity(int tid, uint64_t mask)
+{
+    mask &= online_mask();
+    if (mask == 0) {
+        return -EINVAL;
+    }
+    long err;
+    spin_lock(&proc_lock);
+    struct process *p = sched_target_locked(tid, true, &err);
+    if (p) {
+        p->cpu_mask = mask == online_mask() ? 0 : mask;
+    }
+    bool move = p == proc_current() && !may_run_here(p);
+    if (move) {
+        sched_switch_locked(); // Continue on an allowed hart
+    }
+    spin_unlock(&proc_lock);
+    return err;
+}
+
+long proc_sched_getaffinity(int tid, uint64_t *mask)
+{
+    long err;
+    spin_lock(&proc_lock);
+    struct process *p = sched_target_locked(tid, false, &err);
+    if (p) {
+        *mask = p->cpu_mask ? p->cpu_mask & online_mask() : online_mask();
+    }
+    spin_unlock(&proc_lock);
+    return err;
+}
+
+// sched_setscheduler() with `policy` >= 0, sched_setparam() with policy -1
+long proc_sched_set(int tid, int policy, int priority)
+{
+    long err;
+    spin_lock(&proc_lock);
+    struct process *p = sched_target_locked(tid, true, &err);
+    if (p) {
+        int pol = policy < 0 ? p->policy : policy & ~0x40000000; // SCHED_RESET_ON_FORK
+        bool rt = pol == SCHED_FIFO || pol == SCHED_RR;
+        if (pol != SCHED_OTHER && pol != SCHED_BATCH && pol != SCHED_IDLE && !rt) {
+            err = -EINVAL;
+        } else if (rt ? priority < 1 || priority > 99 : priority != 0) {
+            err = -EINVAL;
+        } else if (proc_current()->group->euid != 0 && (rt || p->rt_priority > 0)) {
+            err = -EPERM; // Real-time scheduling, or leaving it, is for root
+        } else {
+            p->policy = rt ? pol : SCHED_OTHER;
+            p->rt_priority = rt ? priority : 0;
+        }
+    }
+    spin_unlock(&proc_lock);
+    if (err == 0) {
+        proc_yield(); // Let a thread that now goes first run
+    }
+    return err;
+}
+
+long proc_sched_get(int tid, int *policy, int *priority)
+{
+    long err;
+    spin_lock(&proc_lock);
+    struct process *p = sched_target_locked(tid, false, &err);
+    if (p) {
+        *policy = p->policy;
+        *priority = p->rt_priority;
+    }
+    spin_unlock(&proc_lock);
+    return err;
 }
 
 void mutex_lock(struct mutex *m)

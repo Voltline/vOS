@@ -3,6 +3,7 @@
 
 #include "epoll.h"
 #include "syscall.h"
+#include "smp.h"
 #include "kernel.h"
 #include "mm.h"
 #include "proc.h"
@@ -507,20 +508,64 @@ static long sys_setgroups(int size, vaddr_t list_va)
     return 0;
 }
 
-static long sys_sched_getaffinity(size_t cpusetsize, vaddr_t mask_va)
+static long sys_sched_getaffinity(int tid, size_t cpusetsize, vaddr_t mask_va)
 {
-    if (cpusetsize < sizeof(uint64_t)) {
+    if (cpusetsize < sizeof(uint64_t) || cpusetsize % sizeof(uint64_t) != 0) {
         return -EINVAL;
     }
-    int n = smp_online_count();
-    if (n <= 0) {
-        n = 1;
+    uint64_t mask = 0;
+    long err = proc_sched_getaffinity(tid, &mask);
+    if (err != 0) {
+        return err;
     }
-    uint64_t mask = (n >= 64) ? ~0UL : ((1UL << n) - 1UL);
     if (!copy_to_user(proc_current()->root_pt, mask_va, &mask, sizeof(mask))) {
         return -EFAULT;
     }
     return (long)sizeof(mask);
+}
+
+static long sys_sched_setaffinity(int tid, size_t cpusetsize, vaddr_t mask_va)
+{
+    uint64_t mask = 0;
+    if (cpusetsize < sizeof(uint64_t) ? cpusetsize == 0 : false) {
+        return -EINVAL;
+    }
+    size_t n = cpusetsize < sizeof(mask) ? cpusetsize : sizeof(mask);
+    if (!copy_from_user(proc_current()->root_pt, &mask, mask_va, n)) {
+        return -EFAULT;
+    }
+    return proc_sched_setaffinity(tid, mask);
+}
+
+static long sys_sched_setscheduler(int tid, int policy, vaddr_t param_va)
+{
+    int prio = 0;
+    if (!param_va || !copy_from_user(proc_current()->root_pt, &prio, param_va, sizeof(prio))) {
+        return param_va ? -EFAULT : -EINVAL;
+    }
+    return policy < 0 ? -EINVAL : proc_sched_set(tid, policy, prio);
+}
+
+static long sys_sched_getparam(int tid, vaddr_t param_va, bool want_policy)
+{
+    int policy = 0;
+    int prio = 0;
+    long err = proc_sched_get(tid, &policy, &prio);
+    if (err != 0 || want_policy) {
+        return err != 0 ? err : policy;
+    }
+    return copy_to_user(proc_current()->root_pt, param_va, &prio, sizeof(prio)) ? 0 : -EFAULT;
+}
+
+static long sys_sched_rr_get_interval(int tid, vaddr_t ts_va)
+{
+    int policy, prio;
+    long err = proc_sched_get(tid, &policy, &prio);
+    int64_t ts[2] = {0, policy == 1 ? 0 : 10000000}; // FIFO has no time slice; others one tick
+    if (err != 0) {
+        return err;
+    }
+    return copy_to_user(proc_current()->root_pt, ts_va, ts, sizeof(ts)) ? 0 : -EFAULT;
 }
 
 static long sys_openat(int dirfd, vaddr_t path_va, int flags, uint32_t mode)
@@ -1832,20 +1877,43 @@ static long sys_sigaltstack(struct trap_frame *f, vaddr_t new_va, vaddr_t old_va
     return 0;
 }
 
+#define RUSAGE_SELF     0
+#define RUSAGE_CHILDREN (-1)
+#define RUSAGE_THREAD   1
+
 static long sys_getrusage(int who, vaddr_t ru_va)
 {
-    const struct proc_group *g = proc_current()->group;
-    uint64_t ut = (who == -1 ? g->cutime : g->utime) / (TIMEBASE_HZ / 1000000UL);
-    uint64_t st = (who == -1 ? g->cstime : g->stime) / (TIMEBASE_HZ / 1000000UL);
+    struct process *p = proc_current();
+    const struct proc_group *g = p->group;
+    if (who != RUSAGE_SELF && who != RUSAGE_CHILDREN && who != RUSAGE_THREAD) {
+        return -EINVAL;
+    }
+    uint64_t ut = who == RUSAGE_CHILDREN ? g->cutime : who == RUSAGE_THREAD ? p->utime : g->utime;
+    uint64_t st = who == RUSAGE_CHILDREN ? g->cstime : who == RUSAGE_THREAD ? p->stime : g->stime;
+    ut /= TIMEBASE_HZ / 1000000UL;
+    st /= TIMEBASE_HZ / 1000000UL;
     int64_t ru[18] = {
         (int64_t)(ut / 1000000UL), (int64_t)(ut % 1000000UL),
         (int64_t)(st / 1000000UL), (int64_t)(st % 1000000UL),
     };
-    size_t mapped;
-    size_t resident;
-    mm_usage(g->mm, &mapped, &resident);
-    ru[4] = (int64_t)(resident * (PAGE_SIZE / 1024)); // ru_maxrss (current, not peak)
-    return copy_to_user(proc_current()->root_pt, ru_va, ru, sizeof(ru)) ? 0 : -EFAULT;
+    uint64_t minflt = 0, peak = 0;
+    if (who == RUSAGE_CHILDREN) {
+        minflt = g->cminflt;
+        peak = g->cmaxrss_pages;
+        ru[16] = (int64_t)g->cnvcsw;
+        ru[17] = (int64_t)g->cnivcsw;
+    } else {
+        mm_fault_stats(g->mm, &minflt, &peak);
+        if (who == RUSAGE_SELF) {
+            minflt += g->minflt;
+        }
+        peak = peak > g->maxrss_pages ? peak : g->maxrss_pages;
+        ru[16] = (int64_t)(who == RUSAGE_THREAD ? p->nvcsw : g->nvcsw);
+        ru[17] = (int64_t)(who == RUSAGE_THREAD ? p->nivcsw : g->nivcsw);
+    }
+    ru[4] = (int64_t)(peak * (PAGE_SIZE / 1024)); // ru_maxrss in KiB
+    ru[8] = (int64_t)minflt;                      // ru_minflt; vOS counts no major faults
+    return copy_to_user(p->root_pt, ru_va, ru, sizeof(ru)) ? 0 : -EFAULT;
 }
 
 static long sys_times(vaddr_t tms_va)
@@ -2217,6 +2285,65 @@ void syscall_dispatch(struct trap_frame *f)
         ret = sys_pselect6((int)f->a0, sets, (vaddr_t)f->a4, (vaddr_t)f->a5);
         break;
     }
+    case SYS_mq_open:
+    case SYS_mq_unlink: {
+        char *name = NULL;
+        ret = get_path((vaddr_t)f->a0, &name);
+        if (ret == 0) {
+            ret = sysno == SYS_mq_open ? mq_open_kernel(name, (int)f->a1, (uint32_t)f->a2, (vaddr_t)f->a3)
+                                       : mq_unlink_kernel(name);
+            kfree(name);
+        }
+        break;
+    }
+    case SYS_mq_timedsend:
+        ret = mq_timedsend_kernel((int)f->a0, (vaddr_t)f->a1, (size_t)f->a2, (unsigned)f->a3, (vaddr_t)f->a4);
+        break;
+    case SYS_mq_timedreceive:
+        ret = mq_timedreceive_kernel((int)f->a0, (vaddr_t)f->a1, (size_t)f->a2, (vaddr_t)f->a3, (vaddr_t)f->a4);
+        break;
+    case SYS_mq_notify:
+        ret = mq_notify_kernel((int)f->a0, (vaddr_t)f->a1);
+        break;
+    case SYS_mq_getsetattr:
+        ret = mq_getsetattr_kernel((int)f->a0, (vaddr_t)f->a1, (vaddr_t)f->a2);
+        break;
+    case SYS_shmget:
+        ret = ipc_shmget((int32_t)f->a0, (size_t)f->a1, (int)f->a2);
+        break;
+    case SYS_shmat:
+        ret = ipc_shmat((int)f->a0, (vaddr_t)f->a1, (int)f->a2);
+        break;
+    case SYS_shmdt:
+        ret = ipc_shmdt((vaddr_t)f->a0);
+        break;
+    case SYS_shmctl:
+        ret = ipc_shmctl((int)f->a0, (int)f->a1, (vaddr_t)f->a2);
+        break;
+    case SYS_msgget:
+        ret = ipc_msgget((int32_t)f->a0, (int)f->a1);
+        break;
+    case SYS_msgsnd:
+        ret = ipc_msgsnd((int)f->a0, (vaddr_t)f->a1, (size_t)f->a2, (int)f->a3);
+        break;
+    case SYS_msgrcv:
+        ret = ipc_msgrcv((int)f->a0, (vaddr_t)f->a1, (size_t)f->a2, (int64_t)f->a3, (int)f->a4);
+        break;
+    case SYS_msgctl:
+        ret = ipc_msgctl((int)f->a0, (int)f->a1, (vaddr_t)f->a2);
+        break;
+    case SYS_semget:
+        ret = ipc_semget((int32_t)f->a0, (int)f->a1, (int)f->a2);
+        break;
+    case SYS_semop:
+        ret = ipc_semtimedop((int)f->a0, (vaddr_t)f->a1, (size_t)f->a2, 0);
+        break;
+    case SYS_semtimedop:
+        ret = ipc_semtimedop((int)f->a0, (vaddr_t)f->a1, (size_t)f->a2, (vaddr_t)f->a3);
+        break;
+    case SYS_semctl:
+        ret = ipc_semctl((int)f->a0, (int)f->a1, (int)f->a2, f->a3);
+        break;
     case SYS_mount:
         ret = sys_mount((vaddr_t)f->a0, (vaddr_t)f->a1, (vaddr_t)f->a2, (unsigned long)f->a3, (vaddr_t)f->a4);
         break;
@@ -2318,8 +2445,42 @@ void syscall_dispatch(struct trap_frame *f)
     case SYS_clock_nanosleep:
         ret = sys_clock_nanosleep((int)f->a0, (int)f->a1, (vaddr_t)f->a2, (vaddr_t)f->a3);
         break;
+    case SYS_getcpu: {
+        uint32_t cpu = (uint32_t)smp_hartid(), node = 0;
+        paddr_t pt = proc_current()->root_pt;
+        ret = (f->a0 && !copy_to_user(pt, (vaddr_t)f->a0, &cpu, 4)) ||
+              (f->a1 && !copy_to_user(pt, (vaddr_t)f->a1, &node, 4)) ? -EFAULT : 0;
+        break;
+    }
     case SYS_sched_getaffinity:
-        ret = sys_sched_getaffinity((size_t)f->a1, (vaddr_t)f->a2);
+        ret = sys_sched_getaffinity((int)f->a0, (size_t)f->a1, (vaddr_t)f->a2);
+        break;
+    case SYS_sched_setaffinity:
+        ret = sys_sched_setaffinity((int)f->a0, (size_t)f->a1, (vaddr_t)f->a2);
+        break;
+    case SYS_sched_setscheduler:
+        ret = sys_sched_setscheduler((int)f->a0, (int)f->a1, (vaddr_t)f->a2);
+        break;
+    case SYS_sched_setparam: {
+        int prio = 0;
+        ret = !f->a1 ? -EINVAL : !copy_from_user(proc_current()->root_pt, &prio, (vaddr_t)f->a1, sizeof(prio)) ? -EFAULT
+                                : proc_sched_set((int)f->a0, -1, prio);
+        break;
+    }
+    case SYS_sched_getscheduler:
+        ret = sys_sched_getparam((int)f->a0, 0, true);
+        break;
+    case SYS_sched_getparam:
+        ret = f->a1 ? sys_sched_getparam((int)f->a0, (vaddr_t)f->a1, false) : -EINVAL;
+        break;
+    case SYS_sched_get_priority_max:
+        ret = f->a0 == 1 || f->a0 == 2 ? 99 : (f->a0 == 0 || f->a0 == 3 || f->a0 == 5) ? 0 : -EINVAL;
+        break;
+    case SYS_sched_get_priority_min:
+        ret = f->a0 == 1 || f->a0 == 2 ? 1 : (f->a0 == 0 || f->a0 == 3 || f->a0 == 5) ? 0 : -EINVAL;
+        break;
+    case SYS_sched_rr_get_interval:
+        ret = sys_sched_rr_get_interval((int)f->a0, (vaddr_t)f->a1);
         break;
     case SYS_sched_yield:
         proc_yield();

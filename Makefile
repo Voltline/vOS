@@ -103,6 +103,7 @@ KERNEL_C_SRCS := \
 	$(KERNEL_DIR)/proc/sched.c \
 	$(KERNEL_DIR)/proc/signal.c \
 	$(KERNEL_DIR)/proc/ptrace.c \
+	$(KERNEL_DIR)/proc/ipc.c \
 	$(KERNEL_DIR)/proc/timer.c \
 	$(KERNEL_DIR)/proc/elf.c \
 	$(KERNEL_DIR)/fs/vfs.c \
@@ -115,6 +116,7 @@ KERNEL_C_SRCS := \
 	$(KERNEL_DIR)/fs/epoll.c \
 	$(KERNEL_DIR)/fs/lock.c \
 	$(KERNEL_DIR)/fs/inotify.c \
+	$(KERNEL_DIR)/fs/mqueue.c \
 	$(KERNEL_DIR)/drivers/plic.c \
 	$(KERNEL_DIR)/drivers/tty.c \
 	$(KERNEL_DIR)/drivers/pty.c \

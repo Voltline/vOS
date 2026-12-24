@@ -44,6 +44,8 @@ struct mm {
     size_t resident_pages;
     uint32_t id; // Distinguishes private futexes
     vaddr_t mmap_base; // Where mmap() starts looking for free space; randomized per exec
+    uint64_t minflt;   // Pages mapped in by faults
+    size_t peak_resident;
     int users;   // References: the process, and tracers or /proc readers meanwhile
 };
 
@@ -352,6 +354,8 @@ static void set_pte(struct mm *mm, uint64_t *pte, uint64_t value)
 {
     *pte = value;
     mm->resident_pages++;
+    mm->minflt++;
+    mm->peak_resident = mm->resident_pages > mm->peak_resident ? mm->resident_pages : mm->peak_resident;
     if (is_current(mm)) {
         __asm__ __volatile__("sfence.vma" ::: "memory");
         if (value & PTE_X) {
@@ -753,6 +757,12 @@ void mm_usage(const struct mm *mm, size_t *mapped, size_t *resident)
 {
     *mapped = mm->mapped_pages;
     *resident = mm->resident_pages;
+}
+
+void mm_fault_stats(const struct mm *mm, uint64_t *minflt, uint64_t *peak_pages)
+{
+    *minflt = mm ? mm->minflt : 0;
+    *peak_pages = mm ? (mm->peak_resident > mm->resident_pages ? mm->peak_resident : mm->resident_pages) : 0;
 }
 
 void mm_set_mmap_base(struct mm *mm, vaddr_t base)
