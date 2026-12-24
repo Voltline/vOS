@@ -20,7 +20,7 @@ if [ ! -d "${VLANG_DIR}/src" ]; then
 fi
 
 if [ ! -f "${LLVM_PREFIX}/lib/libLLVMCore.a" ]; then
-    "${ROOT_DIR}/toolchain/build_llvm_target.sh"
+    "${ROOT_DIR}/toolchain/build_llvm_tree.sh"
 fi
 
 # Ensure flex/bison generated parser.tab.cpp, parser.tab.hpp, lexer.cpp are up to date

@@ -261,8 +261,14 @@ $(BUILTINS_LIB): $(MUSL_LIBC)
 $(LIBCXX_LIB): $(MUSL_LIBC) $(BUILTINS_LIB)
 	./toolchain/build_libcxx.sh
 
-$(LLVM_CORE_LIB): $(LIBCXX_LIB)
-	./toolchain/build_llvm_target.sh
+# llc, lld, clang, and the LLVM libraries the native vlangc links come from one LLVM build tree.
+LLVM_STAMP := $(BUILD_DIR)/llvm-tree.stamp
+$(LLVM_STAMP): toolchain/build_llvm_tree.sh $(LIBCXX_LIB)
+	./toolchain/build_llvm_tree.sh
+	touch $@
+
+$(LLVM_CORE_LIB) $(USER_LLC_ELF) $(USER_LLD_ELF) $(CLANG_STAMP): $(LLVM_STAMP)
+	touch $@
 
 $(VLANGC): $(VLANG_COMPILER_SRC)
 	env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u MAKEFLAGS -u MFLAGS $(MAKE) -C $(VLANG_DIR) vlangc
@@ -361,10 +367,6 @@ $(USER_TOOLS_STAMP): toolchain/build_tools.sh $(USER_BASH_ELF)
 $(USER_DEBUG_STAMP): toolchain/build_debug.sh toolchain/install_linux_headers.py $(USER_BASH_ELF)
 	./toolchain/build_debug.sh
 
-# clang and clang++ that run on vOS, with the C++ headers and libraries for /usr
-$(CLANG_STAMP): toolchain/build_clang_target.sh $(LIBCXX_LIB)
-	./toolchain/build_clang_target.sh
-
 # Vim takes the vLang syntax plugin from the vLang repository.
 $(USER_VIM_ELF): toolchain/build_vim.sh user/vim/vimrc $(wildcard $(VLANG_DIR)/editors/vim/*/*.vim) $(USER_BASH_ELF)
 	./toolchain/build_vim.sh
@@ -391,9 +393,6 @@ $(BUILD_DIR)/user_%.elf: $(USER_DIR)/apps/%.vl $(USER_DIR)/apps/cli.vl $(VLANGRT
 
 $(USER_VLANGC_ELF): $(LLVM_CORE_LIB) $(VLANG_COMPILER_SRC)
 	./toolchain/build_vlangc_target.sh $@
-
-$(USER_LLC_ELF) $(USER_LLD_ELF): $(LLVM_CORE_LIB)
-	./toolchain/build_llc_lld_target.sh $(USER_LLC_ELF) $(USER_LLD_ELF)
 
 $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 	python3 toolchain/mkvfs.py -o $@ --size-mb 512 \

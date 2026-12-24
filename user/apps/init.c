@@ -18,6 +18,7 @@
 #include <sys/ioctl.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
@@ -106,19 +107,39 @@ static void run_rc(void)
     }
 }
 
-// Copies /etc/issue to the console, as getty does before the login prompt.
+// Copies /etc/issue to the console, as getty does before the login prompt, with getty's escapes
+// for the system: \s (name), \n (host name), \r (release), and \m (machine).
 static void print_issue(void)
 {
     int fd = open("/etc/issue", O_RDONLY);
     if (fd < 0) {
         return;
     }
-    char buf[512];
-    ssize_t n;
-    while ((n = read(fd, buf, sizeof(buf))) > 0) {
-        (void)!write(1, buf, (size_t)n);
-    }
+    char text[4096];
+    ssize_t len = read(fd, text, sizeof(text));
     close(fd);
+    struct utsname u;
+    if (len <= 0 || uname(&u) < 0) {
+        return;
+    }
+    for (ssize_t i = 0; i < len; i++) {
+        const char *field = NULL;
+        if (text[i] == '\\' && i + 1 < len) {
+            switch (text[i + 1]) {
+            case 's': field = u.sysname; break;
+            case 'n': field = u.nodename; break;
+            case 'r': field = u.release; break;
+            case 'm': field = u.machine; break;
+            case '\\': field = "\\"; break;
+            }
+        }
+        if (field) {
+            (void)!write(1, field, strlen(field));
+            i++;
+        } else {
+            (void)!write(1, &text[i], 1);
+        }
+    }
 }
 
 // Starts a session on the console: /bin/login, or root's shell if there is no login program.
