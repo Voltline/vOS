@@ -10,6 +10,11 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 WORK_DIR="${ROOT_DIR}/build/third_party"
 RT_REPO="${WORK_DIR}/llvm-runtimes"
 OBJ_DIR="${WORK_DIR}/libcxx-obj"
+# LIBCXX_PIC=DIR builds position-independent archives into DIR instead, for the shared C++
+# library (toolchain/build_shared_libs.sh), and leaves the sysroot alone.
+if [ -n "${LIBCXX_PIC:-}" ]; then
+    OBJ_DIR="${WORK_DIR}/libcxx-pic-obj"
+fi
 SYSROOT="${ROOT_DIR}/sysroot"
 SYSROOT_INC="${SYSROOT}/usr/include"
 SYSROOT_CXX_INC="${SYSROOT_INC}/c++/v1"
@@ -44,6 +49,7 @@ if [ ! -d "${RT_REPO}/libcxx" ]; then
 fi
 
 # 1. Install C++ & ABI headers into sysroot/usr/include/c++/v1
+if [ -z "${LIBCXX_PIC:-}" ]; then
 echo "==> Installing libc++, libc++abi, and libunwind headers into ${SYSROOT_CXX_INC}"
 mkdir -p "${SYSROOT_INC}/linux"
 cat > "${SYSROOT_INC}/linux/futex.h" <<'EOF'
@@ -80,6 +86,7 @@ cat > "${SYSROOT_CXX_INC}/__config_site" <<'EOF'
 
 #endif // _LIBCPP___CONFIG_SITE
 EOF
+fi
 
 TARGET_FLAGS=(
     --target=riscv64-unknown-linux-musl
@@ -89,6 +96,11 @@ TARGET_FLAGS=(
     -isystem "${SYSROOT_CXX_INC}"
     -isystem "${SYSROOT_INC}"
 )
+if [ -n "${LIBCXX_PIC:-}" ]; then
+    TARGET_FLAGS+=(-fPIC)
+    SYSROOT_LIB="${LIBCXX_PIC}"
+    mkdir -p "${SYSROOT_LIB}"
+fi
 
 # 2. Build libunwind.a
 echo "==> Building libunwind.a (RV64)"

@@ -43,6 +43,7 @@ struct mm {
     size_t mapped_pages;
     size_t resident_pages;
     uint32_t id; // Distinguishes private futexes
+    vaddr_t mmap_base; // Where mmap() starts looking for free space; randomized per exec
     int users;   // References: the process, and tracers or /proc readers meanwhile
 };
 
@@ -301,7 +302,7 @@ static bool user_range_ok(vaddr_t start, size_t len)
 
 static vaddr_t find_gap(struct mm *mm, size_t len)
 {
-    vaddr_t at = USER_MMAP_BASE;
+    vaddr_t at = mm->mmap_base;
     for (struct vma *v = mm->vmas; v; v = v->next) {
         if (v->end <= at) {
             continue;
@@ -571,7 +572,8 @@ size_t mm_maps(struct mm *mm, char *buf, size_t size, const char *exe)
     size_t len = 0;
     mutex_lock(&mm->lock);
     for (struct vma *v = mm->vmas; v; v = v->next) {
-        const char *name = v->program && exe ? exe
+        const char *name = v->vn && v->vn->path ? v->vn->path
+                         : v->program && exe ? exe
                          : v->start == USER_SIGTRAMP_VA ? "[vdso]"
                          : v->end == USER_STACK_TOP ? "[stack]"
                          : !v->vn && mm->brk_base && v->start >= mm->brk_base && v->end <= USER_BRK_LIMIT ? "[heap]"
@@ -636,6 +638,7 @@ struct mm *mm_create(void)
     spin_init(&mm->lock.lk, "mm");
     mm->root_pt = root;
     mm->users = 1;
+    mm->mmap_base = USER_MMAP_BASE;
     mm->id = __atomic_add_fetch(&next_mm_id, 1, __ATOMIC_RELAXED);
 
     struct vma *v = (struct vma *)kzalloc(sizeof(*v));
@@ -707,6 +710,7 @@ struct mm *mm_fork(struct mm *parent)
     bool ok = true;
     mutex_lock(&parent->lock);
     child->brk_base = parent->brk_base;
+    child->mmap_base = parent->mmap_base;
     child->brk_cur = parent->brk_cur;
     for (struct vma *v = parent->vmas; v && ok; v = v->next) {
         if (v->start == USER_SIGTRAMP_VA) {
@@ -749,6 +753,20 @@ void mm_usage(const struct mm *mm, size_t *mapped, size_t *resident)
 {
     *mapped = mm->mapped_pages;
     *resident = mm->resident_pages;
+}
+
+void mm_set_mmap_base(struct mm *mm, vaddr_t base)
+{
+    mm->mmap_base = base;
+}
+
+// Free space of `len` bytes in the mmap region, or 0
+vaddr_t mm_find_gap(struct mm *mm, size_t len)
+{
+    mutex_lock(&mm->lock);
+    vaddr_t at = find_gap(mm, len);
+    mutex_unlock(&mm->lock);
+    return at;
 }
 
 void mm_set_brk(struct mm *mm, vaddr_t base)

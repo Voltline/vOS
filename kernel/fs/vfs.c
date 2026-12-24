@@ -291,6 +291,8 @@ void vnode_put_locked(struct vnode *vn)
 {
     if (drop_ref(vn)) {
         cache_drop_from(vn, 0);
+        kfree(vn->path);
+        vn->path = NULL;
         vn->ops->release(vn);
     }
 }
@@ -304,6 +306,8 @@ void vnode_put(struct vnode *vn)
             mutex_lock(&fs_mutex);
         }
         cache_drop_from(vn, 0);
+        kfree(vn->path);
+        vn->path = NULL;
         vn->ops->release(vn);
         if (fs) {
             mutex_unlock(&fs_mutex);
@@ -1187,11 +1191,40 @@ static int open_locked(struct vnode *at, const char *path, int flags, uint32_t m
     return err;
 }
 
+// Remember the absolute path of a regular file the first time it is opened under its own name,
+// not through a symbolic link.
+static void note_path_locked(struct vnode *vn, struct vnode *at, const char *path)
+{
+    if (vn->type != VNODE_FILE || vn->path || vn->dev == DEV_PROC) { // procfs recycles its nodes
+        return;
+    }
+    struct walk w;
+    if (walk_path(at, path, false, &w) != 0 || w.vn != vn) {
+        return;
+    }
+    char *buf = (char *)kmalloc(VFS_PATH_MAX + VFS_NAME_MAX + 2);
+    int len = vfs_dir_path_locked(w.dir, buf, VFS_PATH_MAX);
+    if (len > 0) {
+        size_t end = (size_t)len - 1;
+        if (end > 1) {
+            buf[end++] = '/';
+        }
+        size_t n = str_len(w.last) + 1;
+        memcpy(buf + end, w.last, n);
+        vn->path = (char *)kmalloc(end + n);
+        memcpy(vn->path, buf, end + n);
+    }
+    kfree(buf);
+}
+
 int vfs_openat(struct vnode *at, const char *path, int flags, uint32_t mode, struct file **out)
 {
     struct vnode *vn = NULL;
     mutex_lock(&fs_mutex);
     int err = open_locked(at, path, flags, mode, &vn);
+    if (err == 0) {
+        note_path_locked(vn, at, path);
+    }
     mutex_unlock(&fs_mutex);
     if (err != 0) {
         return err;
@@ -1423,6 +1456,13 @@ int vfs_open_program(const char *path, uint8_t *header, size_t *header_len, stru
             full[end++] = '/';
         }
         memcpy(full + end, w.last, str_len(w.last) + 1);
+    }
+    struct walk direct;
+    bool named = walk_path(NULL, path, false, &direct) == 0 && direct.vn == vn; // Not via a symlink
+    if (named && full[0] && vn->type == VNODE_FILE && !vn->path && vn->dev != DEV_PROC) {
+        size_t n = str_len(full) + 1;
+        vn->path = (char *)kmalloc(n);
+        memcpy(vn->path, full, n);
     }
     mutex_unlock(&fs_mutex);
     err = vn->type != VNODE_FILE ? -EACCES : check_access(vn, X_OK);

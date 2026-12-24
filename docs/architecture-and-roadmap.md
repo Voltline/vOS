@@ -347,13 +347,17 @@ An audit after Phase 17 compared vOS with a general-purpose kernel. The items be
 - Access checks: root, or the same user, effective, and saved IDs. A process cannot trace itself, its own threads, or init.
 - Ported **strace 6.12** and **gdb 15.2** with gdbserver (`toolchain/build_debug.sh`). Both build against the Linux 6.12 user-space API headers, which `toolchain/install_linux_headers.py` installs from the kernel source into `build/linux-headers`. gdb uses GMP and MPFR and has the TUI. Two build fixes: gdb's `enum-flags.h` uses `std::underlying_type` (clang 20+ rejects the old cast), and `__STDC_ISO_10646__` is passed to the compiler so gdb uses musl's `iconv`.
 - Tests: `kernel_test ptrace` (memory, `/proc/PID/mem` and `maps`, rewriting a syscall, single-stepping a loop to its exit, exec and fork events with the grandchild's stops, attach and detach, seize and interrupt), strace following a shell (`tools` group), and a gdb session with a breakpoint, backtrace, `finish`, `next`, and `stepi` on a program compiled by clang on vOS (`clang` group).
-- Left for later: hardware watchpoints (RISC-V debug triggers are not available to S-mode under QEMU), `PTRACE_GET_SYSCALL_INFO`, `PTRACE_O_TRACEEXIT`, seccomp stops, and `/proc/PID/auxv`. strace falls back to reading registers.
+- Left for later: hardware watchpoints (RISC-V debug triggers are not available to S-mode under QEMU), `PTRACE_GET_SYSCALL_INFO`, `PTRACE_O_TRACEEXIT`, and seccomp stops. strace falls back to reading registers.
 
-**Step 5: dynamic linking.**
-- The ELF loader honours `PT_INTERP` and maps musl's `ld-musl-riscv64.so.1` with an auxiliary vector (`AT_BASE`, `AT_PHDR`, `AT_ENTRY`).
-- File-backed private mappings share clean pages through the page cache, so shared libraries cost memory once.
-- Build musl, libc++, and ncurses as shared libraries as well. Static binaries keep working.
-- ASLR: randomise the stack, `mmap` base, and PIE load address from `getrandom`'s source; `personality(ADDR_NO_RANDOMIZE)` turns it off.
+**Step 5: dynamic linking and ASLR (done).**
+- The ELF loader (`kernel/proc/elf.c`) takes position-independent executables (`ET_DYN`) as well as static ones, and honours `PT_INTERP`: the dynamic linker goes to a free place in the `mmap` region, and the program starts there. The auxiliary vector adds `AT_BASE`, `AT_ENTRY`, `AT_FLAGS`, `AT_HWCAP` (RV64GC), `AT_CLKTCK`, and `AT_EXECFN`, and `/proc/PID/auxv` shows it.
+- musl 1.2.5 and libc++ are also built as shared libraries (`toolchain/build_shared_libs.sh`): `/lib/ld-musl-riscv64.so.1` is musl's `libc.so` and the dynamic linker in one, with `/usr/lib/libc.so` and `/usr/bin/ldd` linked to it, and `/usr/lib/libc++.so.1` contains libc++, libc++abi, and libunwind. The shared musl needs the complex-multiplication builtins (`__muldc3` and friends), which the build compiles from compiler-rt. `dlopen`, `dlsym`, and `LD_LIBRARY_PATH` work.
+- clang and clang++ on vOS link dynamically by default, like on Linux; `-static` still gives a static program. Everything prebuilt in the image stays static.
+- File mappings already shared clean pages through the page cache (read faults map cache pages, and writes copy them), so a library costs memory once.
+- ASLR on every `execve`: position-independent programs within 1 GiB from 4 MiB up (18 bits), the `mmap` region and with it the dynamic linker and libraries within 16 GiB (22 bits), the heap start (13 bits), and the stack top (up to 64 KiB in 16-byte steps). `personality(ADDR_NO_RANDOMIZE)` turns it off and is inherited across `execve`.
+- `/proc/PID/maps` names the files of mappings: the kernel keeps the absolute path a regular file was first opened or executed by (not through a symbolic link).
+- Tests: `dyn_test`, a position-independent program that links `libdyntest.so`, loads it again with `dlopen`, and checks the auxiliary vector and `/proc/self/maps`; `kernel_test aslr`, which runs it twice with and twice without randomization; and in the `clang` group a shared library and a program built on vOS, `ldd`, and `-static`.
+- How it differs from the plan: ncurses stays static only, as nothing in the image links it dynamically. Left for later: `vm.overcommit`-style limits on randomization, `PT_GNU_RELRO` enforcement by the kernel (musl does it with `mprotect`), and a `setarch` command (BusyBox lacks one).
 
 **Step 6: file systems and devices.**
 - `mount` and `umount2` for tmpfs, procfs, devfs, and vFS images on additional VirtIO disks. A mount table backs `/proc/mounts` and `/etc/mtab`. `chroot`, then `pivot_root`.
@@ -452,7 +456,7 @@ The target is the mandatory part of **POSIX.1-2024** plus threads, `mmap`, and j
 2. **Faster native compiling.** Measured on 2026-12-23 under QEMU on an Apple Silicon host, for a program that includes `<iostream>`, `<vector>`, and `<string>` (80,431 lines after preprocessing): `clang++ --version` 1.5 s (1.2 s of it in the kernel), preprocessing 8.3 s, a full compile 20.6 s at `-O0` and 20.8 s at `-O2`, and linking 1.0 s. Parsing the headers costs nearly all of it. A precompiled header of the three headers takes 31 s and 16 MiB to build once, and brings the compile down to about 5 s. Most of the rest is TCG emulation, which only real RISC-V hardware removes. What vOS can do:
    - Rebuild clang at `-O2` with ThinLTO instead of `MinSizeRel`, and link a faster allocator (mimalloc) instead of musl's, accepting a larger binary.
    - Ship precompiled headers or a libc++ module for the standard library, and document `-include-pch`.
-   - Share clean executable pages in the page cache between runs (Phase 18, Step 5), so starting the 49 MiB clang no longer faults it all in from disk again.
+   - Keep clang's pages in the page cache between runs (they are shared already, Phase 18, Step 5, but the cache may drop them), so starting the 49 MiB clang does not fault it all in from disk again.
    - `make -j` over more harts (Phase 18, Step 1), and threads in clang.
    - A terminfo database.
 3. **fish 4:** it is written in Rust and needs a Rust target for vOS first.

@@ -18,6 +18,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/mman.h>
+#include <sys/personality.h>
 #include <sys/ptrace.h>
 #include <sys/uio.h>
 #include <sys/resource.h>
@@ -1001,12 +1002,52 @@ static int t_ptrace(void)
     return 0;
 }
 
+// Run `dyn_test layout`, a dynamically linked program that prints where its parts are, into `out`.
+static int layout_of(char *out, size_t size, bool fixed)
+{
+    int p[2];
+    if (pipe(p) != 0) return -1;
+    pid_t pid = fork();
+    if (pid == 0) {
+        dup2(p[1], 1);
+        if (fixed) personality(ADDR_NO_RANDOMIZE);
+        execl("/usr/vos/bin/dyn_test", "dyn_test", "layout", (char *)NULL);
+        _exit(127);
+    }
+    close(p[1]);
+    ssize_t n = 0, got;
+    while ((got = read(p[0], out + n, size - 1 - (size_t)n)) > 0) n += got;
+    out[n] = '\0';
+    close(p[0]);
+    int st;
+    return waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0 && n > 20 ? 0 : -1;
+}
+
+static int t_aslr(void)
+{
+    char a[160], b[160], c[160], d[160];
+    CHECK(layout_of(a, sizeof(a), false) == 0 && layout_of(b, sizeof(b), false) == 0);
+    unsigned long fa[5], fb[5];
+    CHECK(sscanf(a, "%lx %lx %lx %lx %lx", &fa[0], &fa[1], &fa[2], &fa[3], &fa[4]) == 5);
+    CHECK(sscanf(b, "%lx %lx %lx %lx %lx", &fb[0], &fb[1], &fb[2], &fb[3], &fb[4]) == 5);
+    // Program, stack, heap, mmap region, and dynamic linker all move (a coincidence in one is
+    // possible, in three or more it is not)
+    int moved = 0;
+    for (int i = 0; i < 5; i++) moved += fa[i] != fb[i];
+    CHECK(moved >= 3);
+    // personality(ADDR_NO_RANDOMIZE) is inherited across exec and turns it off
+    CHECK(layout_of(c, sizeof(c), true) == 0 && layout_of(d, sizeof(d), true) == 0);
+    CHECK(strcmp(c, d) == 0);
+    CHECK(personality(0xffffffff) == 0);
+    return 0;
+}
+
 static const struct { const char *name; int (*fn)(void); } tests[] = {
     {"mask", t_mask}, {"fpu", t_fpu}, {"fault", t_fault}, {"status", t_status},
     {"interrupt", t_interrupt}, {"pipe", t_pipe}, {"jobs", t_jobs}, {"threads", t_threads},
     {"spawn", t_spawn}, {"tcp", t_tcp}, {"time", t_time}, {"protect", t_protect},
     {"membarrier", t_membarrier}, {"capacity", t_capacity}, {"epoll", t_epoll}, {"tcpnet", t_tcpnet},
-    {"ptrace", t_ptrace},
+    {"ptrace", t_ptrace}, {"aslr", t_aslr},
 };
 
 int main(int argc, char **argv)

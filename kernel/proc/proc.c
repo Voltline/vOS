@@ -488,12 +488,22 @@ static void proc_init_stdio(struct proc_group *g)
 #define AT_PHENT  4
 #define AT_PHNUM  5
 #define AT_PAGESZ 6
+#define AT_BASE   7
+#define AT_FLAGS  8
+#define AT_ENTRY  9
+#define AT_HWCAP  16
+#define AT_CLKTCK 17
 #define AT_UID    11
 #define AT_EUID   12
 #define AT_GID    13
 #define AT_EGID   14
 #define AT_SECURE 23
 #define AT_RANDOM 25
+#define AT_EXECFN 31
+
+#define ADDR_NO_RANDOMIZE 0x0040000
+#define PIE_BASE          0x00400000UL // Where position-independent executables go without ASLR
+#define HWCAP_RV64GC      0x112dUL     // Bits for the extensions I, M, A, F, D, and C
 
 // Release a process that was never started.
 static void discard_group(struct proc_group *g)
@@ -519,13 +529,15 @@ struct cred_ids {
 // Returns the initial stack pointer, or 0 when out of memory.
 static vaddr_t setup_user_stack(struct mm *mm, int argc, const char *const *argv,
                                 int envc, const char *const *envp,
-                                const struct elf64_load_info *info, const struct cred_ids *ids)
+                                const struct elf64_load_info *info, vaddr_t interp_base,
+                                const struct cred_ids *ids, vaddr_t stack_offset,
+                                uint64_t *auxv_out, uint16_t *auxv_words)
 {
     if (mm_map_program(mm, USER_STACK_TOP - USER_STACK_SIZE, USER_STACK_TOP, PROT_READ | PROT_WRITE,
                        NULL, 0, USER_STACK_TOP) != 0) {
         return 0;
     }
-    vaddr_t sp = USER_STACK_TOP;
+    vaddr_t sp = USER_STACK_TOP - stack_offset;
     bool ok = true;
 
     uint8_t rand_bytes[16];
@@ -571,7 +583,7 @@ static vaddr_t setup_user_stack(struct mm *mm, int argc, const char *const *argv
         ok = ok && mm_write(mm, sp, arg, len);
     }
 
-    size_t max_slots = (size_t)argc + (size_t)envc + 32;
+    size_t max_slots = (size_t)argc + (size_t)envc + 48; // argc, both lists with their NULLs, and 17 auxv pairs
     uint64_t *frame = (uint64_t *)kmalloc(max_slots * sizeof(uint64_t));
     int idx = 0;
     frame[idx++] = (uint64_t)argc;
@@ -591,6 +603,18 @@ static vaddr_t setup_user_stack(struct mm *mm, int argc, const char *const *argv
     frame[idx++] = info->phnum;
     frame[idx++] = AT_PAGESZ;
     frame[idx++] = PAGE_SIZE;
+    frame[idx++] = AT_BASE;
+    frame[idx++] = interp_base;
+    frame[idx++] = AT_FLAGS;
+    frame[idx++] = 0;
+    frame[idx++] = AT_ENTRY;
+    frame[idx++] = info->entry;
+    frame[idx++] = AT_HWCAP;
+    frame[idx++] = HWCAP_RV64GC;
+    frame[idx++] = AT_CLKTCK;
+    frame[idx++] = 100;
+    frame[idx++] = AT_EXECFN;
+    frame[idx++] = argv_vas[0];
     const uint64_t id_aux[][2] = {
         {AT_UID, ids->uid},
         {AT_EUID, ids->euid},
@@ -606,6 +630,10 @@ static vaddr_t setup_user_stack(struct mm *mm, int argc, const char *const *argv
     frame[idx++] = random_va;
     frame[idx++] = AT_NULL;
     frame[idx++] = 0;
+    *auxv_words = 0;
+    for (int i = argc + envc + 3; i < idx && *auxv_words < PROC_AUXV_WORDS; i++) {
+        auxv_out[(*auxv_words)++] = frame[i];
+    }
 
     size_t frame_bytes = (size_t)idx * sizeof(uint64_t);
     sp = (sp - frame_bytes) & ~15UL;
@@ -676,23 +704,74 @@ struct program {
     struct mm *mm;
     vaddr_t entry;
     vaddr_t sp;
+    uint64_t auxv[PROC_AUXV_WORDS]; // For /proc/PID/auxv
+    uint16_t auxv_words;
 };
 
-// Build the address space of a program without affecting the caller.
+// Map the dynamic linker `path` into `mm` at a free place of the mmap region. Sets `*base` and
+// `*entry` to where it went and where it starts.
+static int load_interp(struct mm *mm, const char *path, vaddr_t *base, vaddr_t *entry)
+{
+    uint8_t *header = (uint8_t *)kmalloc(PAGE_SIZE);
+    size_t header_len = 0;
+    struct vnode *vn = NULL;
+    char *real_path = NULL;
+    int err = vfs_open_program(path, header, &header_len, &vn, &real_path);
+    if (err == 0) {
+        struct elf64_load_info info;
+        err = elf64_inspect(vn, header, header_len, &info);
+        if (err == 0 && (info.type != ET_DYN || info.interp[0])) {
+            err = -ELIBBAD;
+        }
+        vaddr_t at = err == 0 ? mm_find_gap(mm, info.hi - info.lo) : 0;
+        if (err == 0 && at == 0) {
+            err = -ENOMEM;
+        }
+        if (err == 0) {
+            err = elf64_map(mm, vn, header, at - info.lo, &info);
+            *base = info.bias;
+            *entry = info.entry;
+        }
+        vnode_put(vn);
+        kfree(real_path);
+    }
+    kfree(header);
+    return err == -ENOENT ? -ENOENT : err;
+}
+
+// Build the address space of a program without affecting the caller. Unless `randomize` is false,
+// the stack, the mmap region, the heap, and position-independent programs go to random places.
 static int load_program(struct program *prog, struct vnode *vn, const uint8_t *header, size_t header_len,
                         int argc, const char *const *argv, int envc, const char *const *envp,
-                        const struct cred_ids *ids)
+                        const struct cred_ids *ids, bool randomize)
 {
     struct elf64_load_info info;
+    int err = elf64_inspect(vn, header, header_len, &info);
+    if (err != 0) {
+        return err;
+    }
     prog->mm = mm_create();
     if (!prog->mm) {
         return -ENOMEM;
     }
-    int err = elf64_map(prog->mm, vn, header, header_len, &info);
+    uint64_t r[4] = {0};
+    if (randomize) {
+        random_bytes(r, sizeof(r));
+    }
+    // 18 bits for the program (1 GiB), 22 for mmap (16 GiB), 13 for the heap (32 MiB), and up to
+    // 64 KiB of the stack in 16-byte steps.
+    vaddr_t bias = info.type == ET_DYN ? PIE_BASE + (r[0] % (1UL << 18)) * PAGE_SIZE - info.lo : 0;
+    mm_set_mmap_base(prog->mm, USER_MMAP_BASE + (r[1] % (1UL << 22)) * PAGE_SIZE);
+    err = elf64_map(prog->mm, vn, header, bias, &info);
+    vaddr_t interp_base = 0;
+    prog->entry = info.entry;
+    if (err == 0 && info.interp[0]) {
+        err = load_interp(prog->mm, info.interp, &interp_base, &prog->entry);
+    }
     if (err == 0) {
-        mm_set_brk(prog->mm, info.brk_base);
-        prog->entry = info.entry;
-        prog->sp = setup_user_stack(prog->mm, argc, argv, envc, envp, &info, ids);
+        mm_set_brk(prog->mm, info.brk_base + (r[2] % (1UL << 13)) * PAGE_SIZE);
+        prog->sp = setup_user_stack(prog->mm, argc, argv, envc, envp, &info, interp_base, ids,
+                                    (r[3] % 4096) * 16, prog->auxv, &prog->auxv_words);
         err = prog->sp ? 0 : -ENOMEM;
     }
     if (err != 0) {
@@ -731,7 +810,8 @@ int proc_spawn_path_env(const char *path, int argc, const char *const *argv,
     struct program prog;
     int err = vfs_open_program(path, header, &header_len, &vn, &exe_path);
     if (err == 0) {
-        err = load_program(&prog, vn, header, header_len, argc, argv, envc, envp, &ids);
+        bool randomize = !cur->group || !(cur->group->personality & ADDR_NO_RANDOMIZE);
+        err = load_program(&prog, vn, header, header_len, argc, argv, envc, envp, &ids, randomize);
         vnode_put(vn);
         if (err != 0) {
             kfree(exe_path);
@@ -750,6 +830,8 @@ int proc_spawn_path_env(const char *path, int argc, const char *const *argv,
     g->umask = 0022;
     g->start_tick = timer_ticks();
     g->mm = prog.mm;
+    memcpy(g->auxv, prog.auxv, sizeof(g->auxv));
+    g->auxv_words = prog.auxv_words;
     set_program(g, path, exe_path, argc, argv);
     if (cur->group) {
         inherit_identity(g, cur->group);
@@ -834,6 +916,8 @@ static int proc_fork_impl(struct trap_frame *parent_tf, uint64_t flags, vaddr_t 
     cg->sid = pg->sid;
     cg->no_ctty = pg->no_ctty;
     cg->personality = pg->personality;
+    memcpy(cg->auxv, pg->auxv, sizeof(cg->auxv));
+    cg->auxv_words = pg->auxv_words;
     memcpy(cg->sigactions, pg->sigactions, sizeof(cg->sigactions));
     fd_table_init(cg, pg->fd_cap, pg->nofile_cur, pg->nofile_max);
     for (int fd = 0; fd < pg->fd_cap; fd++) {
@@ -1067,7 +1151,8 @@ static int execve_depth(struct trap_frame *tf, const char *path, int argc, const
     ids.euid = (vn->mode & S_ISUID) ? vn->uid : ids.euid;
     ids.egid = (vn->mode & S_ISGID) ? vn->gid : ids.egid;
     struct program prog;
-    err = load_program(&prog, vn, file_buf, file_size, argc, argv, envc, envp, &ids);
+    err = load_program(&prog, vn, file_buf, file_size, argc, argv, envc, envp, &ids,
+                       !(g->personality & ADDR_NO_RANDOMIZE));
     kfree(file_buf);
     vnode_put(vn);
     if (err == 0 && (err = stop_other_threads()) != 0) {
@@ -1081,6 +1166,8 @@ static int execve_depth(struct trap_frame *tf, const char *path, int argc, const
     // Nothing can fail from here on.
     g->execed = true;
     g->membarrier_registered = 0;
+    memcpy(g->auxv, prog.auxv, sizeof(g->auxv));
+    g->auxv_words = prog.auxv_words;
     timers_release(g, false);
     g->euid = g->suid = ids.euid;
     g->egid = g->sgid = ids.egid;

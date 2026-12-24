@@ -280,6 +280,14 @@ static void show_pid_cmdline(struct text *t, struct process *p)
     }
 }
 
+static void show_pid_auxv(struct text *t, struct process *p)
+{
+    const uint8_t *bytes = (const uint8_t *)p->group->auxv;
+    for (size_t i = 0; i < p->group->auxv_words * sizeof(uint64_t); i++) {
+        put_char(t, (char)bytes[i]);
+    }
+}
+
 static void show_pid_exe(struct text *t, struct process *p)
 {
     put_str(t, p->group->exe_path ? p->group->exe_path : "");
@@ -319,6 +327,7 @@ static const struct proc_file pid_files[] = {
     {"maps", S_IFREG | 0444, NULL, NULL},
     {"mem", S_IFREG | 0600, NULL, NULL},
     {"task", S_IFDIR | 0555, NULL, NULL},
+    {"auxv", S_IFREG | 0400, NULL, show_pid_auxv},
 };
 #define PID_FD   8
 #define PID_MAPS 9

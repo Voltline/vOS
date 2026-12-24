@@ -13,9 +13,11 @@
 #define ELFCLASS64 2
 #define ELFDATA2LSB 1
 #define ET_EXEC    2
+#define ET_DYN     3
 #define EM_RISCV   243
 
-#define PT_LOAD 1
+#define PT_LOAD   1
+#define PT_INTERP 3
 
 #define PF_X 0x1
 #define PF_W 0x2
@@ -50,16 +52,21 @@ struct elf64_phdr {
 } __attribute__((packed));
 
 struct elf64_load_info {
-    vaddr_t entry;
+    uint16_t type;     // ET_EXEC or ET_DYN
+    vaddr_t lo, hi;    // Page-aligned extent of the segments, before relocation
+    vaddr_t bias;      // Added to every address of an ET_DYN file
+    vaddr_t entry;     // These are relocated
     vaddr_t brk_base;
     vaddr_t phdr_va;
     uint16_t phent;
     uint16_t phnum;
+    char interp[128];  // PT_INTERP, or empty
 };
 
 struct mm;
 struct vnode;
 
-// Map the program in `vn`, whose first bytes are in `header`. Returns 0 or a negative errno.
-int elf64_map(struct mm *mm, struct vnode *vn, const uint8_t *header, size_t header_len,
-              struct elf64_load_info *out);
+// Check the ELF file in `vn`, whose first bytes are in `header`, and describe it in `out`.
+int elf64_inspect(struct vnode *vn, const uint8_t *header, size_t header_len, struct elf64_load_info *out);
+// Map the segments of an inspected file, relocated by `bias` (0 for ET_EXEC).
+int elf64_map(struct mm *mm, struct vnode *vn, const uint8_t *header, vaddr_t bias, struct elf64_load_info *info);

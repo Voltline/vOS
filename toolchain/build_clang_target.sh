@@ -110,9 +110,11 @@ for part in crtbegin crtend; do
     "${ROOT_DIR}/toolchain/vos-cc" -c -O2 -fno-lto -fPIC -DCRT_HAS_INITFINI_ARRAY -DEH_USE_FRAME_REGISTRY=0 \
         "${CRT_SRC}/${part}.c" -o "${RES}/lib/${TRIPLE}/clang_rt.${part}.o"
 done
-# Static linking is the only kind vOS has.
-printf '%s\n' '-static' > "${OUT_ROOT}/bin/${TRIPLE}-clang.cfg"
-printf '%s\n' '-static' > "${OUT_ROOT}/bin/${TRIPLE}-clang++.cfg"
+# Programs link dynamically against /usr/lib/libc.so (the dynamic linker) like on Linux; -static
+# still gives a static one.
+for drv in clang clang++; do
+    printf '%s\n' '# vOS: dynamic linking by default; pass -static for a static program' > "${OUT_ROOT}/bin/${TRIPLE}-${drv}.cfg"
+done
 # clang++ links -lc++ only, so libc++.a is a linker script that adds libc++abi.
 cp "${SYSROOT_USR}/lib/libc++.a" "${OUT_ROOT}/lib/libc++_static.a"
 cp "${SYSROOT_USR}/lib/libc++abi.a" "${SYSROOT_USR}/lib/libunwind.a" "${OUT_ROOT}/lib/"

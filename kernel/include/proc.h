@@ -194,6 +194,8 @@ struct sigpending {
 
 #define ITIMER_COUNT 3 // ITIMER_REAL, ITIMER_VIRTUAL, ITIMER_PROF
 
+#define PROC_AUXV_WORDS 40
+
 struct proc_group {
     int tgid;
     int pgid;
@@ -202,6 +204,8 @@ struct proc_group {
     bool execed;     // Has called execve(), so its parent can no longer move it
     bool no_ctty;    // Gave up its controlling terminal with TIOCNOTTY; inherited by fork()
     uint32_t personality; // personality(); ADDR_NO_RANDOMIZE turns address randomization off
+    uint64_t auxv[PROC_AUXV_WORDS]; // The auxiliary vector of the program, for /proc/PID/auxv
+    uint16_t auxv_words;
     uint32_t membarrier_registered; // MEMBARRIER_CMD_REGISTER_* commands; cleared by execve()
     int refcount;    // Process table slots referencing this group
     int live;        // Threads that have not exited yet

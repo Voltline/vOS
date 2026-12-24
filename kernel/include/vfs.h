@@ -263,6 +263,7 @@ struct vnode {
     struct file_lock *locks;
     struct page_cache *cache; // Pages of mapped files
     int running;              // Program mappings; the file may not be modified meanwhile
+    char *path;               // Absolute path a regular file was first opened by, for /proc/PID/maps
 };
 
 struct epitem;

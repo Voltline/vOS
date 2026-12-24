@@ -19,6 +19,10 @@ USER_SMP_TEST_ELF   := $(BUILD_DIR)/user_smp_test.elf
 USER_NET_TEST_ELF   := $(BUILD_DIR)/user_net_test.elf
 USER_POSIX_TEST_ELF := $(BUILD_DIR)/user_posix_test.elf
 USER_KERNEL_TEST_ELF := $(BUILD_DIR)/user_kernel_test.elf
+SHARED_LIBS  := $(BUILD_DIR)/shared-libs
+SHARED_STAMP := $(SHARED_LIBS)/libc++.so.1
+USER_DYN_LIB := $(BUILD_DIR)/libdyntest.so
+USER_DYN_TEST_ELF := $(BUILD_DIR)/user_dyn_test.elf
 USER_PTY_TEST_ELF   := $(BUILD_DIR)/user_pty_test.elf
 USER_MM_TEST_ELF    := $(BUILD_DIR)/user_mm_test.elf
 USER_FS_TEST_ELF    := $(BUILD_DIR)/user_fs_test.elf
@@ -136,6 +140,9 @@ USER_ELFS := \
 	$(USER_NET_TEST_ELF) \
 	$(USER_POSIX_TEST_ELF) \
 	$(USER_KERNEL_TEST_ELF) \
+	$(SHARED_STAMP) \
+	$(USER_DYN_LIB) \
+	$(USER_DYN_TEST_ELF) \
 	$(USER_FS_TEST_ELF) \
 	$(USER_TIMER_TEST_ELF) \
 	$(USER_MM_TEST_ELF) \
@@ -250,6 +257,21 @@ $(USER_KERNEL_TEST_ELF): $(USER_DIR)/apps/kernel_test.c $(MUSL_LIBC) $(BUILTINS_
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=c11 -O2 -Wall -Wextra -Werror $< -o $@
 
+$(SHARED_STAMP): toolchain/build_shared_libs.sh $(MUSL_LIBC) $(LIBCXX_LIB)
+	./toolchain/build_shared_libs.sh
+
+# Linked like on Linux: position-independent, with the dynamic linker as the interpreter.
+DYN_CC = $(CC) --target=riscv64-unknown-linux-musl -march=rv64gc -mabi=lp64d -nostdinc \
+	-isystem $(SYSROOT)/usr/include --ld-path=$(LD_LLD) -nostdlib
+
+$(USER_DYN_LIB): $(USER_DIR)/apps/dyn_lib.c $(SHARED_STAMP)
+	$(DYN_CC) -O2 -fPIC -shared -Wl,-soname,libdyntest.so $< -L$(SHARED_LIBS) -lc -o $@
+
+$(USER_DYN_TEST_ELF): $(USER_DIR)/apps/dyn_test.c $(USER_DYN_LIB)
+	$(DYN_CC) -std=c11 -O2 -Wall -Wextra -Werror -fPIE -pie -Wl,--dynamic-linker=/lib/ld-musl-riscv64.so.1 \
+		$(SYSROOT)/usr/lib/Scrt1.o $(SYSROOT)/usr/lib/crti.o $< $(USER_DYN_LIB) -L$(SHARED_LIBS) -lc \
+		$(SYSROOT)/usr/lib/libclang_rt.builtins.a $(SYSROOT)/usr/lib/crtn.o -o $@
+
 $(USER_PTY_TEST_ELF): $(USER_DIR)/apps/pty_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=c11 -O2 -Wall -Wextra -Werror $< -o $@
@@ -359,6 +381,15 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /usr/vos/bin/os_test=$(BUILD_DIR)/user_os_test.elf \
 		--file /usr/vos/bin/posix_test=$(USER_POSIX_TEST_ELF) \
 		--file /usr/vos/bin/kernel_test=$(USER_KERNEL_TEST_ELF) \
+		--file /usr/vos/bin/dyn_test=$(USER_DYN_TEST_ELF) \
+		--file /lib/ld-musl-riscv64.so.1=$(SHARED_LIBS)/libc.so \
+		--mode /lib/ld-musl-riscv64.so.1=0755 \
+		--symlink /usr/lib/libc.so=/lib/ld-musl-riscv64.so.1 \
+		--symlink /usr/bin/ldd=/lib/ld-musl-riscv64.so.1 \
+		--file /usr/lib/libc++.so.1=$(SHARED_LIBS)/libc++.so.1 \
+		--symlink /usr/lib/libc++.so=libc++.so.1 \
+		--file /usr/lib/libdyntest.so=$(USER_DYN_LIB) \
+		--file /usr/lib/Scrt1.o=$(SYSROOT)/usr/lib/Scrt1.o \
 		--file /usr/vos/bin/fs_test=$(USER_FS_TEST_ELF) \
 		--file /usr/vos/bin/pty_test=$(USER_PTY_TEST_ELF) \
 		--file /usr/vos/bin/timer_test=$(USER_TIMER_TEST_ELF) \

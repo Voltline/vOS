@@ -382,9 +382,17 @@ CLANG_COMMANDS = [
              "grep -q 'Breakpoint 1, sq (x=5) at /tmp/k4.c:3' /tmp/k4.out && grep -q '^#1 .* in main (argc=3' /tmp/k4.out && "
              "grep -q 'Value returned is .* = 25' /tmp/k4.out && grep -q 'exited with code 031' /tmp/k4.out && "
              "! grep -q 'could not convert' /tmp/k4.out && echo K4=g\"\"db\n"),
+    # Dynamic linking: programs link libc.so and libc++.so.1 by default, -static still works, and
+    # a shared library built on vOS loads from LD_LIBRARY_PATH.
+    (PROMPT, "cd /tmp && printf 'int k5(void) { return 42; }\\n' > k5lib.c && clang -O2 -fPIC -shared k5lib.c -o libk5.so && "
+             "printf 'int printf(const char *, ...);\\nint k5(void);\\nint main(void) { printf(\"K5=%%d\\\\n\", k5()); }\\n' > k5.c && "
+             "clang -O2 k5.c -L. -lk5 -o k5 && clang -static -O2 /tmp/k1.c -o k1s -lm && "
+             "ldd /tmp/k2 | grep -q 'libc++.so.1 => /usr/lib/libc++.so.1' && ldd /tmp/k1 | grep -q libc.so && "
+             "! ldd k1s > /dev/null 2>&1 && ./k1s | grep -q K1=42 && /usr/vos/bin/dyn_test | grep -q PASS && "
+             "LD_LIBRARY_PATH=/tmp ./k5; cd\n"),
     (PROMPT, "exit\n"),
 ]
-CLANG_REQUIRED = ["K1=42", "K2=22", "K3=42", "K4=gdb"]
+CLANG_REQUIRED = ["K1=42", "K2=22", "K3=42", "K4=gdb", "K5=42"]
 SLOW_GROUPS = {"clang": (300.0, 120.0)}  # Boot and idle limits in seconds
 
 # Everyday tools; markers are split with "" so the echoed command line cannot match them. Vim edits a vLang file on the console: the plugin indents it and highlights it.

@@ -88,6 +88,8 @@ size_t mm_maps(struct mm *mm, char *buf, size_t size, const char *exe);
 paddr_t mm_root(const struct mm *mm);
 void mm_usage(const struct mm *mm, size_t *mapped, size_t *resident); // In pages
 void mm_set_brk(struct mm *mm, vaddr_t base);
+void mm_set_mmap_base(struct mm *mm, vaddr_t base);
+vaddr_t mm_find_gap(struct mm *mm, size_t len);
 // Resolve a page fault. Returns 0, or the signal to raise with its si_code.
 int mm_fault(struct mm *mm, vaddr_t va, int access, int *code);
 bool mm_write(struct mm *mm, vaddr_t va, const void *buf, size_t len);

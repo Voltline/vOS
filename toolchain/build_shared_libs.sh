@@ -1,0 +1,57 @@
+#!/bin/bash
+# FILE: toolchain/build_shared_libs.sh
+# Build the shared libraries of vOS into build/shared-libs: musl's libc.so, which is also the
+# dynamic linker /lib/ld-musl-riscv64.so.1, and libc++.so.1 with libc++abi and libunwind inside.
+# The static libraries in the sysroot, which everything else links, are not touched.
+
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+WORK_DIR="${ROOT_DIR}/build/third_party"
+OUT="${ROOT_DIR}/build/shared-libs"
+SYSROOT_USR="${ROOT_DIR}/sysroot/usr"
+LLVM_BIN="/opt/homebrew/opt/llvm/bin"
+LLD_BIN="/opt/homebrew/opt/lld/bin/ld.lld"
+[ -x "${LLD_BIN}" ] || LLD_BIN="${LLVM_BIN}/ld.lld"
+BUILTINS="${SYSROOT_USR}/lib/libclang_rt.builtins.a"
+TARGET=(--target=riscv64-unknown-linux-musl -march=rv64gc -mabi=lp64d -mcmodel=medany)
+MUSL_SRC="${WORK_DIR}/musl-1.2.5"
+MUSL_BUILD="${WORK_DIR}/musl-shared-build"
+
+unset CPPFLAGS LDFLAGS CFLAGS CXXFLAGS PKG_CONFIG_PATH
+mkdir -p "${OUT}" "${MUSL_BUILD}"
+
+# The static builtins leave out complex multiplication, which libc.so must export for cpow().
+EXTRA="${WORK_DIR}/shared-extra"
+RT_SRC="${WORK_DIR}/llvm-compiler-rt/compiler-rt/lib/builtins"
+mkdir -p "${EXTRA}"
+for f in mulsc3 muldc3 multc3 divsc3 divdc3 divtc3; do
+    [ -f "${EXTRA}/${f}.o" ] || "${LLVM_BIN}/clang" "${TARGET[@]}" -O2 -fPIC -ffreestanding -fno-stack-protector \
+        -I"${RT_SRC}" -c "${RT_SRC}/${f}.c" -o "${EXTRA}/${f}.o"
+done
+"${LLVM_BIN}/llvm-ar" rcs "${EXTRA}/libcomplex.a" "${EXTRA}"/*.o
+
+# ===== musl libc.so =====
+if [ ! -f "${OUT}/libc.so" ]; then
+    (
+        cd "${MUSL_BUILD}"
+        [ -f config.mak ] || "${MUSL_SRC}/configure" --target=riscv64-linux-musl --prefix=/usr \
+            --enable-shared --disable-static \
+            CC="${LLVM_BIN}/clang ${TARGET[*]} -fuse-ld=${LLD_BIN}" AR="${LLVM_BIN}/llvm-ar" \
+            RANLIB="${LLVM_BIN}/llvm-ranlib" CFLAGS="-O2 -fno-stack-protector" LIBCC="${EXTRA}/libcomplex.a ${BUILTINS}"
+        make -j8 lib/libc.so
+        cp lib/libc.so "${OUT}/libc.so"
+    )
+fi
+
+# ===== libc++.so.1 =====
+if [ ! -f "${OUT}/libc++.so.1" ]; then
+    PIC="${WORK_DIR}/libcxx-pic"
+    LIBCXX_PIC="${PIC}" "${ROOT_DIR}/toolchain/build_libcxx.sh"
+    "${LLVM_BIN}/clang" "${TARGET[@]}" -fuse-ld="${LLD_BIN}" -nostdlib -shared -Wl,-soname,libc++.so.1 \
+        -Wl,--whole-archive "${PIC}/libc++.a" "${PIC}/libc++abi.a" "${PIC}/libunwind.a" -Wl,--no-whole-archive \
+        -L"${OUT}" -lc "${BUILTINS}" -o "${OUT}/libc++.so.1"
+fi
+
+"${LLVM_BIN}/llvm-strip" --strip-unneeded "${OUT}/libc.so" "${OUT}/libc++.so.1"
+ls -lh "${OUT}"
