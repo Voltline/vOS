@@ -445,10 +445,53 @@ static int t_speed(void)
     return 0;
 }
 
+// memfd_create and file seals, as a display server relies on them
+static int t_memfd(void)
+{
+    int fd = memfd_create("buf", MFD_ALLOW_SEALING | MFD_CLOEXEC);
+    CHECK(fd >= 0 && (fcntl(fd, F_GETFD) & FD_CLOEXEC));
+    CHECK(fcntl(fd, F_GET_SEALS) == 0 && ftruncate(fd, 64 * 1024) == 0);
+    char link[64] = {0}, path[32];
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+    CHECK(readlink(path, link, sizeof(link) - 1) > 0 && strncmp(link, "/memfd:buf", 10) == 0);
+    char *p = mmap(NULL, 64 * 1024, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    CHECK(p != MAP_FAILED);
+    strcpy(p + 5000, "sealed");
+    char buf[8] = {0};
+    CHECK(pread(fd, buf, 6, 5000) == 6 && strcmp(buf, "sealed") == 0);
+    FAILS(fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE), EBUSY); // The mapping could still write
+    CHECK(munmap(p, 64 * 1024) == 0);
+    CHECK(fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE) == 0);
+    CHECK(fcntl(fd, F_GET_SEALS) == (F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE));
+    FAILS(ftruncate(fd, 4096), EPERM);
+    FAILS(ftruncate(fd, 128 * 1024), EPERM);
+    FAILS(pwrite(fd, "x", 1, 0), EPERM);
+    FAILS(mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0), EPERM);
+    char *r = mmap(NULL, 64 * 1024, PROT_READ, MAP_SHARED, fd, 0);
+    CHECK(r != MAP_FAILED && strcmp(r + 5000, "sealed") == 0);
+    FAILS(mprotect(r, 4096, PROT_READ | PROT_WRITE), EACCES);
+    char *priv = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0); // A private copy may change
+    CHECK(priv != MAP_FAILED && (priv[0] = 1) == 1);
+    CHECK(fcntl(fd, F_ADD_SEALS, F_SEAL_SEAL) == 0);
+    FAILS(fcntl(fd, F_ADD_SEALS, F_SEAL_FUTURE_WRITE), EPERM);
+    munmap(r, 64 * 1024);
+    munmap(priv, 4096);
+    close(fd);
+
+    int plain = memfd_create("plain", 0); // Without MFD_ALLOW_SEALING, sealing itself is sealed
+    CHECK(plain >= 0 && fcntl(plain, F_GET_SEALS) == F_SEAL_SEAL);
+    FAILS(fcntl(plain, F_ADD_SEALS, F_SEAL_WRITE), EPERM);
+    CHECK(write(plain, "abc", 3) == 3);
+    close(plain);
+    FAILS(fcntl(0, F_GET_SEALS), EINVAL);
+    FAILS(memfd_create("x", 0x1000), EINVAL);
+    return 0;
+}
+
 static const struct { const char *name; int (*fn)(void); } tests[] = {
     {"lazy", t_lazy}, {"cow", t_cow}, {"protect", t_protect}, {"file", t_file}, {"shared", t_shared},
     {"remap", t_remap}, {"exhaust", t_exhaust}, {"threads", t_threads}, {"writev", t_writev},
-    {"speed", t_speed},
+    {"memfd", t_memfd}, {"speed", t_speed},
 };
 
 int main(int argc, char **argv)

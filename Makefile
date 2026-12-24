@@ -38,6 +38,7 @@ USER_DYN_LIB := $(BUILD_DIR)/libdyntest.so
 USER_DYN_TEST_ELF := $(BUILD_DIR)/user_dyn_test.elf
 USER_PTY_TEST_ELF   := $(BUILD_DIR)/user_pty_test.elf
 USER_MM_TEST_ELF    := $(BUILD_DIR)/user_mm_test.elf
+USER_FBTEST_ELF     := $(BUILD_DIR)/user_fbtest.elf
 USER_FS_TEST_ELF    := $(BUILD_DIR)/user_fs_test.elf
 USER_TIMER_TEST_ELF := $(BUILD_DIR)/user_timer_test.elf
 USER_UNIX_TEST_ELF  := $(BUILD_DIR)/user_unix_test.elf
@@ -165,6 +166,9 @@ KERNEL_C_SRCS := \
 	$(KERNEL_DIR)/drivers/pty.c \
 	$(KERNEL_DIR)/drivers/virtio_blk.c \
 	$(KERNEL_DIR)/drivers/virtio_net.c \
+	$(KERNEL_DIR)/drivers/virtio_mmio.c \
+	$(KERNEL_DIR)/drivers/virtio_gpu.c \
+	$(KERNEL_DIR)/drivers/virtio_input.c \
 	$(KERNEL_DIR)/net/net.c \
 	$(KERNEL_DIR)/net/socket.c \
 	$(KERNEL_DIR)/net/unix.c
@@ -192,6 +196,7 @@ USER_ELFS := \
 	$(USER_FS_TEST_ELF) \
 	$(USER_TIMER_TEST_ELF) \
 	$(USER_MM_TEST_ELF) \
+	$(USER_FBTEST_ELF) \
 	$(USER_PTY_TEST_ELF) \
 	$(USER_UNIX_TEST_ELF) \
 	$(USER_BASH_ELF) \
@@ -234,7 +239,7 @@ QEMU_FLAGS := -machine virt -smp $(SMP) -m $(MEM) -bios default -nographic --no-
 QEMU_KERNEL := $(KERNEL_ELF)
 endif
 
-.PHONY: all kernel disk bringup musl libcxx llvm vlangrt objs run test clean distclean
+.PHONY: all kernel disk bringup musl libcxx llvm vlangrt objs run run-gui test clean distclean
 
 all: kernel disk
 
@@ -341,6 +346,13 @@ $(USER_PTY_TEST_ELF): $(USER_DIR)/apps/pty_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 $(USER_MM_TEST_ELF): $(USER_DIR)/apps/mm_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -o $@
+
+# Uses <linux/fb.h> and <linux/input.h>, which build_debug.sh installs with the other Linux headers.
+# Those keep the kernel's guard against direct use, which __EXPORTED_HEADERS__ passes.
+$(USER_FBTEST_ELF): $(USER_DIR)/apps/fbtest.c $(USER_DIR)/include/vos_fb.h $(USER_DEBUG_STAMP)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -D__EXPORTED_HEADERS__ \
+		-idirafter $(BUILD_DIR)/linux-headers/include $< -o $@
 
 $(USER_FS_TEST_ELF): $(USER_DIR)/apps/fs_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
@@ -449,6 +461,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /usr/vos/bin/pty_test=$(USER_PTY_TEST_ELF) \
 		--file /usr/vos/bin/timer_test=$(USER_TIMER_TEST_ELF) \
 		--file /usr/vos/bin/mm_test=$(USER_MM_TEST_ELF) \
+		--file /usr/vos/bin/fbtest=$(USER_FBTEST_ELF) \
 		--file /usr/vos/bin/unix_test=$(USER_UNIX_TEST_ELF) \
 		--file /usr/vos/bin/boot_test=$(USER_BOOT_TEST_ELF) \
 		--file /usr/vos/bin/vlang_hello=$(USER_VLANG_HELLO_ELF) \
@@ -511,6 +524,12 @@ $(KERNEL_IMG): $(KERNEL_ELF)
 
 run: $(QEMU_KERNEL) $(DISK_IMG)
 	$(QEMU) -serial mon:stdio $(QEMU_FLAGS)
+
+# The same machine with a display window, a keyboard, and a tablet (/dev/fb0, /dev/input/*).
+# The serial console stays in the terminal.
+GUI_DEVICES := -device virtio-gpu-device -device virtio-keyboard-device -device virtio-tablet-device
+run-gui: $(QEMU_KERNEL) $(DISK_IMG)
+	$(QEMU) -serial mon:stdio $(filter-out -nographic,$(QEMU_FLAGS)) $(GUI_DEVICES)
 
 test: $(QEMU_KERNEL) $(DISK_IMG)
 	python3 tests/smoke.py $(QEMU_KERNEL) $(DISK_IMG)

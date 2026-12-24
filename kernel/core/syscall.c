@@ -560,6 +560,25 @@ static long sys_dup3(int oldfd, int newfd, int flags)
     return proc_fd_dup3(proc_current(), oldfd, newfd, (flags & O_CLOEXEC) != 0);
 }
 
+static long add_seals(struct file *f, uint32_t seals)
+{
+    struct vnode *vn = f->vnode;
+    if (!(vn->seals & VNODE_SEALABLE) || (seals & ~F_SEAL_ALL)) {
+        return -EINVAL;
+    }
+    if ((f->flags & O_ACCMODE) == O_RDONLY) {
+        return -EPERM;
+    }
+    if (vn->seals & F_SEAL_SEAL) {
+        return -EPERM;
+    }
+    if ((seals & F_SEAL_WRITE) && __atomic_load_n(&vn->shared_writers, __ATOMIC_RELAXED) > 0) {
+        return -EBUSY; // A shared mapping could still write to it
+    }
+    vn->seals |= seals;
+    return 0;
+}
+
 static long sys_fcntl(int fd, int cmd, uint64_t arg)
 {
     struct process *p = proc_current();
@@ -599,9 +618,46 @@ static long sys_fcntl(int fd, int cmd, uint64_t arg)
         }
         return ret;
     }
+    case 1033: // F_ADD_SEALS
+        return add_seals(f, (uint32_t)arg);
+    case 1034: // F_GET_SEALS
+        return (f->vnode->seals & VNODE_SEALABLE) ? (long)(f->vnode->seals & F_SEAL_ALL) : -EINVAL;
     default:
         return -EINVAL;
     }
+}
+
+// An unnamed tmpfs file. /proc/PID/maps and /proc/PID/fd show it as /memfd:NAME (deleted).
+static long sys_memfd_create(vaddr_t name_va, unsigned int flags)
+{
+    enum { MFD_CLOEXEC = 1, MFD_ALLOW_SEALING = 2, MFD_NOEXEC_SEAL = 8, MFD_EXEC = 0x10 };
+    struct process *p = proc_current();
+    if (flags & ~(unsigned int)(MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL | MFD_EXEC)) {
+        return -EINVAL; // MFD_HUGETLB and the huge page sizes
+    }
+    char name[250];
+    if (!copy_str_from_user(p->root_pt, name, name_va, sizeof(name))) {
+        return -EFAULT;
+    }
+    struct vnode *vn = tmpfs_create_anonymous(0);
+    vn->mode = S_IFREG | 0777;
+    // Without MFD_ALLOW_SEALING the file is born sealed against further seals.
+    vn->seals = VNODE_SEALABLE |
+                ((flags & (MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL)) ? 0 : F_SEAL_SEAL);
+    size_t n = 0;
+    while (name[n]) {
+        n++;
+    }
+    vn->path = (char *)kmalloc(n + 18);
+    memcpy(vn->path, "/memfd:", 7);
+    memcpy(vn->path + 7, name, n);
+    memcpy(vn->path + 7 + n, " (deleted)", 11);
+    struct file *f = vfs_file_from_vnode(vn, O_RDWR);
+    int fd = proc_fd_alloc_flags(p, f, (flags & MFD_CLOEXEC) ? FD_CLOEXEC : 0);
+    if (fd < 0) {
+        vfs_close(f);
+    }
+    return fd;
 }
 
 static long sys_pipe2(vaddr_t pipefd_va, int flags)
@@ -679,7 +735,7 @@ static long read_common(int fd, vaddr_t buf_va, size_t count, bool positioned, s
     if (!f) {
         return -EBADF;
     }
-    if (positioned && f->vnode->type != VNODE_FILE) {
+    if (positioned && f->vnode->type != VNODE_FILE && !vfs_seekable_device(f->vnode)) {
         return -ESPIPE;
     }
     if (f->vnode->type == VNODE_SOCKET) {
@@ -719,7 +775,7 @@ static long write_common(int fd, vaddr_t buf_va, size_t count, bool positioned, 
     if (!f) {
         return -EBADF;
     }
-    if (positioned && f->vnode->type != VNODE_FILE) {
+    if (positioned && f->vnode->type != VNODE_FILE && !vfs_seekable_device(f->vnode)) {
         return -ESPIPE;
     }
     if (f->vnode->type == VNODE_SOCKET) {
@@ -2216,6 +2272,9 @@ void syscall_dispatch(struct trap_frame *f)
         break;
     case SYS_pipe2:
         ret = sys_pipe2((vaddr_t)a0, (int)a1);
+        break;
+    case SYS_memfd_create:
+        ret = sys_memfd_create((vaddr_t)a0, (unsigned int)a1);
         break;
     case SYS_getdents64:
         ret = sys_getdents64((int)a0, (vaddr_t)a1, (size_t)a2);

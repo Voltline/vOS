@@ -1,0 +1,213 @@
+// FILE: user/apps/fbtest.c
+// Exercises /dev/fb0 and /dev/input/event* (Phase 20 step 1).
+// Usage: fbtest info | draw | cursor | input [seconds]
+
+#define _GNU_SOURCE
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/fb.h>
+#include <linux/input.h>
+#include <poll.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "../include/vos_fb.h"
+
+#define CHECK(cond)                                                                    \
+    do {                                                                               \
+        if (!(cond)) {                                                                 \
+            printf("  %s:%d: %s (errno=%d)\n", __func__, __LINE__, #cond, errno);      \
+            return 1;                                                                  \
+        }                                                                              \
+    } while (0)
+
+static int fb_open(struct fb_var_screeninfo *var, struct fb_fix_screeninfo *fix)
+{
+    int fd = open("/dev/fb0", O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+        perror("fbtest: /dev/fb0");
+        exit(1);
+    }
+    if (ioctl(fd, FBIOGET_VSCREENINFO, var) != 0 || ioctl(fd, FBIOGET_FSCREENINFO, fix) != 0) {
+        perror("fbtest: FBIOGET");
+        exit(1);
+    }
+    return fd;
+}
+
+static int info(void)
+{
+    struct fb_var_screeninfo var;
+    struct fb_fix_screeninfo fix;
+    int fd = fb_open(&var, &fix);
+    printf("%s: %ux%u, %u bpp, line %u bytes, %u bytes in all\n", fix.id, var.xres, var.yres,
+           var.bits_per_pixel, fix.line_length, fix.smem_len);
+    printf("red %u/%u green %u/%u blue %u/%u\n", var.red.offset, var.red.length, var.green.offset,
+           var.green.length, var.blue.offset, var.blue.length);
+    uint32_t want[2];
+    if (ioctl(fd, VOSFB_DISPLAY_SIZE, want) == 0) {
+        printf("display asks for %ux%u\n", want[0], want[1]);
+    }
+    close(fd);
+    return 0;
+}
+
+// Four quadrants, red, green, blue, and white, with a gray border one pixel wide.
+static int draw(void)
+{
+    struct fb_var_screeninfo var;
+    struct fb_fix_screeninfo fix;
+    int fd = fb_open(&var, &fix);
+    CHECK(var.bits_per_pixel == 32 && fix.line_length == var.xres * 4);
+    CHECK(fix.smem_len >= fix.line_length * var.yres);
+    uint8_t *fb = mmap(NULL, fix.smem_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    CHECK(fb != MAP_FAILED);
+    uint32_t w = var.xres, h = var.yres;
+    for (uint32_t y = 0; y < h; y++) {
+        uint32_t *row = (uint32_t *)(fb + (size_t)y * fix.line_length);
+        for (uint32_t x = 0; x < w; x++) {
+            uint32_t c = y < h / 2 ? (x < w / 2 ? 0xff0000 : 0x00ff00) : (x < w / 2 ? 0x0000ff : 0xffffff);
+            if (x == 0 || y == 0 || x == w - 1 || y == h - 1) {
+                c = 0x808080;
+            }
+            row[x] = c;
+        }
+    }
+    // read() sees what the mapping wrote, and the mapping sees what write() wrote.
+    uint32_t px = 0;
+    size_t green = (size_t)(h / 4) * fix.line_length + (size_t)(3 * w / 4) * 4;
+    CHECK(pread(fd, &px, 4, (off_t)green) == 4 && (px & 0xffffff) == 0x00ff00);
+    uint32_t yellow = 0xffff00;
+    size_t spot = (size_t)(h / 4) * fix.line_length + (size_t)(w / 4) * 4;
+    CHECK(pwrite(fd, &yellow, 4, (off_t)spot) == 4 && *(uint32_t *)(fb + spot) == yellow);
+    *(uint32_t *)(fb + spot) = 0xff0000;
+    CHECK(ioctl(fd, FBIOPAN_DISPLAY, &var) == 0);
+    CHECK(pread(fd, &px, 4, (off_t)fix.smem_len) == 0); // Past the end
+    munmap(fb, fix.smem_len);
+    close(fd);
+    printf("FB=%ux%u\n", w, h);
+    printf("[TEST] fbtest draw: PASS\n");
+    return 0;
+}
+
+static int cursor(void)
+{
+    struct fb_var_screeninfo var;
+    struct fb_fix_screeninfo fix;
+    int fd = fb_open(&var, &fix);
+    struct vosfb_cursor_image *img = calloc(1, sizeof(*img));
+    for (int y = 0; y < 16; y++) {
+        for (int x = 0; x <= y; x++) { // A white arrow with a black edge
+            img->pixels[y * VOSFB_CURSOR_SIZE + x] = (x == 0 || x == y || y == 15) ? 0xff000000 : 0xffffffff;
+        }
+    }
+    CHECK(ioctl(fd, VOSFB_CURSOR_IMAGE, img) == 0);
+    struct vosfb_cursor_pos pos = {100, 100, 1};
+    CHECK(ioctl(fd, VOSFB_CURSOR_MOVE, &pos) == 0);
+    pos.x = 200;
+    CHECK(ioctl(fd, VOSFB_CURSOR_MOVE, &pos) == 0);
+    pos.visible = 0;
+    CHECK(ioctl(fd, VOSFB_CURSOR_MOVE, &pos) == 0);
+    free(img);
+    close(fd);
+    printf("[TEST] fbtest cursor: PASS\n");
+    return 0;
+}
+
+static int has_bit(const uint8_t *bits, int n)
+{
+    return (bits[n / 8] >> (n % 8)) & 1;
+}
+
+// Report each device, then echo events until a key press and pointer motion have both
+// arrived, or until `seconds` pass.
+static int input(int seconds)
+{
+    struct pollfd fds[8];
+    int n = 0;
+    for (int i = 0; i < 8; i++) {
+        char path[32];
+        snprintf(path, sizeof(path), "/dev/input/event%d", i);
+        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) {
+            break;
+        }
+        char name[128] = "";
+        int version = 0;
+        struct input_id id;
+        uint8_t types[4] = {0}, keys[KEY_MAX / 8 + 1] = {0};
+        CHECK(ioctl(fd, EVIOCGNAME(sizeof(name)), name) > 0);
+        CHECK(ioctl(fd, EVIOCGVERSION, &version) == 0 && version == EV_VERSION);
+        CHECK(ioctl(fd, EVIOCGID, &id) == 0);
+        CHECK(ioctl(fd, EVIOCGBIT(0, sizeof(types)), types) >= 0);
+        CHECK(ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keys)), keys) >= 0);
+        CHECK(ioctl(fd, EVIOCGRAB, 1) == 0);
+        printf("event%d: \"%s\" bus %#x%s%s%s\n", i, name, id.bustype, has_bit(types, EV_KEY) ? " keys" : "",
+               has_bit(types, EV_REL) ? " rel" : "", has_bit(types, EV_ABS) ? " abs" : "");
+        if (has_bit(types, EV_ABS)) {
+            struct input_absinfo ax;
+            CHECK(ioctl(fd, EVIOCGABS(ABS_X), &ax) == 0);
+            printf("  ABS_X %d..%d\n", ax.minimum, ax.maximum);
+        }
+        fds[n++] = (struct pollfd){fd, POLLIN, 0};
+    }
+    CHECK(n > 0);
+    printf("INPUT READY\n");
+    fflush(stdout);
+    int key = 0, abs = 0;
+    time_t end = time(NULL) + seconds;
+    while ((!key || !abs) && time(NULL) < end) {
+        CHECK(poll(fds, (nfds_t)n, 1000) >= 0);
+        for (int i = 0; i < n; i++) {
+            struct input_event ev[16];
+            ssize_t got;
+            while ((got = read(fds[i].fd, ev, sizeof(ev))) > 0) {
+                for (ssize_t k = 0; k < got / (ssize_t)sizeof(*ev); k++) {
+                    if (ev[k].type == EV_SYN) {
+                        continue;
+                    }
+                    printf("event%d: type %d code %d value %d\n", i, ev[k].type, ev[k].code, ev[k].value);
+                    if (ev[k].type == EV_KEY && ev[k].code == KEY_A && ev[k].value == 1) {
+                        uint8_t state[KEY_MAX / 8 + 1] = {0};
+                        CHECK(ioctl(fds[i].fd, EVIOCGKEY(sizeof(state)), state) >= 0);
+                        key = 1;
+                    }
+                    if (ev[k].type == EV_ABS && ev[k].code == ABS_X) {
+                        abs = 1;
+                    }
+                }
+            }
+            CHECK(got < 0 && errno == EAGAIN);
+        }
+    }
+    printf("[TEST] fbtest input: %s\n", key && abs ? "PASS" : "FAIL");
+    return !(key && abs);
+}
+
+int main(int argc, char **argv)
+{
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    const char *cmd = argc > 1 ? argv[1] : "info";
+    if (strcmp(cmd, "info") == 0) {
+        return info();
+    }
+    if (strcmp(cmd, "draw") == 0) {
+        return draw();
+    }
+    if (strcmp(cmd, "cursor") == 0) {
+        return cursor();
+    }
+    if (strcmp(cmd, "input") == 0) {
+        return input(argc > 2 ? atoi(argv[2]) : 10);
+    }
+    fprintf(stderr, "usage: fbtest info | draw | cursor | input [seconds]\n");
+    return 2;
+}

@@ -8,6 +8,7 @@ VOS_ARCH=aarch64 selects AArch64, whose kernel is the Image (build/aarch64/kerne
 
 import codecs
 import hashlib
+import json
 import http.server
 import threading
 import os
@@ -274,7 +275,7 @@ BASH_CHECKS = [
     ("echo $0 $SHELL $HOME $TERM $LANG", "bash /bin/fish /root xterm C.UTF-8"),  # bash runs under the fish login
     ("sh -c 'echo $0; readlink /bin/sh'| tr '\\n' ' '", "sh bash "),
     ("cat /etc/hostname; hostname; uname -sm", f"vos vos vOS {ARCH}"),
-    ("id; su vos -c id", "uid=0(root) gid=0(root) groups=0(root) uid=1000(vos) gid=1000(vos) groups=1000(vos),100(users)"),
+    ("id; su vos -c id", "uid=0(root) gid=0(root) groups=0(root) uid=1000(vos) gid=1000(vos) groups=1000(vos),44(video),105(input),100(users)"),
     ("cd /tmp; mkdir -p a/b/c; touch a/b/c/f; ln -s b a/l; ls -F a; rm -r a; ls -d a 2>&1", "b/ l@ ls: a: No such file or directory"),
     ("umask 022; echo hi >x; chmod 640 x; chown vos:users x; ls -l x | awk '{print $1, $3, $4}'", "-rw-r----- vos users"),
     ("printf '#!/bin/sh\\necho ran $1\\n' >s; chmod +x s; ./s ok", "ran ok"),
@@ -289,7 +290,7 @@ BASH_CHECKS = [
     ("diff <(seq 3) <(seq 4) | grep '^+[^+]'", "+4"),
     ("echo '2^64' | bc; echo $((6*7)); expr 6 '*' 7", "18446744073709551616 42 42"),
     ("date -d @0 -u +%F; touch -d '2020-01-02 03:04' y; stat -c %y y | cut -c1-16", "1970-01-01 2020-01-02 03:04"),
-    ("sleep 30 & ps -o comm,args | grep '[s]leep 30'; kill $!; wait $!; echo $?; pgrep sleep | wc -l", "sleep sleep 30 143 0"),
+    ("sleep 30 & until pgrep -x sleep >/dev/null; do :; done; ps -o comm,args | grep '[s]leep 30'; kill $!; wait $!; echo $?; pgrep sleep | wc -l", "sleep sleep 30 143 0"),
     ("cat /proc/self/comm; readlink /proc/self/exe; readlink /proc/self/cwd", "cat /bin/busybox /root"),
     ("free | awk 'NR==2 {print ($2 > 200000 && $4 > 0)}'; df / | awk 'NR==2 {print $1, $6}'", "1 /dev/vda /"),
     ("timeout 1 sleep 5; echo $?; nproc; test -e /proc/loadavg && uptime | grep -c load", f"143 {os.environ.get('VOS_SMP', '2')} 1"),
@@ -577,6 +578,83 @@ USERS_REQUIRED = ["U1=/home/alice:/bin/fish", "U2=alice", "U3=-rw------- root -r
                   "U14=uid=1001(alice) gid=1001(alice) groups=1001(alice)"]
 
 
+# ===== Graphics and input (Phase 20): QEMU gets a GPU, a keyboard, a tablet, and a QMP socket =====
+GUI_DEVICES = ["-device", "virtio-gpu-device", "-device", "virtio-keyboard-device",
+               "-device", "virtio-tablet-device"]
+QMP_PATH = None  # The QMP socket of the QEMU that run_boot() started for a gui group
+
+
+def qmp(*commands: dict) -> list:
+    """Run QMP commands on the current QEMU and return their results."""
+    with socket.socket(socket.AF_UNIX) as s:
+        s.connect(QMP_PATH)
+        f = s.makefile("rw")
+        json.loads(f.readline())  # Greeting
+        results = []
+        for cmd in [{"execute": "qmp_capabilities"}, *commands]:
+            f.write(json.dumps(cmd) + "\n")
+            f.flush()
+            while True:
+                reply = json.loads(f.readline())
+                if "return" in reply or "error" in reply:
+                    break  # Anything else is an asynchronous event
+            results.append(reply)
+        return results[1:]
+
+
+def read_ppm(path: str) -> tuple:
+    with open(path, "rb") as f:
+        data = f.read()
+    fields = data.split(maxsplit=4)  # P6, width, height, maxval, pixels
+    assert fields[0] == b"P6"
+    return int(fields[1]), int(fields[2]), fields[4]
+
+
+def check_screen(_port: int) -> str:
+    """After fbtest draw: the quadrants it drew must be on the display."""
+    shot = os.path.join(os.path.dirname(QMP_PATH), "screen.ppm")
+    reply = qmp({"execute": "screendump", "arguments": {"filename": shot}})[0]
+    if "error" in reply:
+        return f"echo SHOT=error:{reply['error'].get('desc', '').replace(' ', '_')}\n"
+    w, h, pixels = read_ppm(shot)
+    def at(x, y):
+        i = (y * w + x) * 3
+        return tuple(pixels[i:i + 3])
+    want = {(w // 4, h // 4): (255, 0, 0), (3 * w // 4, h // 4): (0, 255, 0),
+            (w // 4, 3 * h // 4): (0, 0, 255), (3 * w // 4, 3 * h // 4): (255, 255, 255),
+            (0, 0): (128, 128, 128)}
+    bad = [f"{x},{y}={at(x, y)}" for (x, y), rgb in want.items() if at(x, y) != rgb]
+    return f"echo SHOT={'$((40+2))' if not bad else 'bad:' + ';'.join(bad).replace(' ', '')} {w}x{h}\n"
+
+
+def inject_input(_port: int) -> str:
+    """After fbtest input is ready: press and release A, and move the tablet pointer."""
+    key = lambda down: {"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": "a"}}}
+    qmp({"execute": "input-send-event", "arguments": {"events": [key(True)]}},
+        {"execute": "input-send-event", "arguments": {"events": [key(False)]}},
+        {"execute": "input-send-event", "arguments": {"events": [
+            {"type": "abs", "data": {"axis": "x", "value": 16384}},
+            {"type": "abs", "data": {"axis": "y", "value": 8192}}]}})
+    return ""
+
+
+GUI_COMMANDS = [
+    (PROMPT, "ls -l /dev/fb0 /dev/input; id vos\n"),
+    (PROMPT, "fbtest info\n"),
+    (PROMPT, "fbtest draw\n"),
+    ("FB=", check_screen),
+    (PROMPT, "fbtest cursor\n"),
+    (PROMPT, "fbtest input 20\n"),
+    ("INPUT READY", inject_input),
+    (PROMPT, "mm_test memfd\n"),
+    (PROMPT, "exit\n"),
+]
+GUI_REQUIRED = ["[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[TEST] fbtest draw: PASS", "SHOT=42",
+                "[TEST] fbtest cursor: PASS", "[TEST] fbtest input: PASS", "type 1 code 30 value 1",
+                "type 3 code 0 value 16384", "QEMU Virtio Keyboard", "[TEST] mm_test: PASS (1/1)",
+                "crw-rw----    1 root     video      29,   0", "44(video),105(input)"]
+GUI_GROUPS = {"gui"}
+
 GROUPS = {
     "core": [(in_vsh(CORE_COMMANDS), CORE_REQUIRED), (in_vsh(PERSIST_COMMANDS), PERSIST_REQUIRED)],
     "posix": [(in_vsh(POSIX_COMMANDS), POSIX_REQUIRED)],
@@ -594,6 +672,7 @@ GROUPS = {
     "toolchain": [(in_vsh(TOOLCHAIN_COMMANDS), TOOLCHAIN_REQUIRED)],
     "extras": [(EXTRAS_COMMANDS, EXTRAS_REQUIRED)],
     "users": [(USERS_COMMANDS, USERS_REQUIRED)],
+    "gui": [(GUI_COMMANDS, GUI_REQUIRED)],
 }
 
 FORBIDDEN_MARKERS = ["PANIC:", "FAIL"]
@@ -612,8 +691,14 @@ def qemu_machine() -> list:
     return ["qemu-system-riscv64", "-machine", "virt", "-bios", "default"]
 
 
-def run_boot(kernel_elf: str, disk_img: str, commands: list, timeouts: tuple = (BOOT_TIMEOUT, IDLE_TIMEOUT)) -> str:
+def run_boot(kernel_elf: str, disk_img: str, commands: list, timeouts: tuple = (BOOT_TIMEOUT, IDLE_TIMEOUT),
+             gui: bool = False) -> str:
+    global QMP_PATH
     commands = BOOT_PREFIX + list(commands) + BOOT_SUFFIX
+    extra = []
+    if gui:
+        QMP_PATH = os.path.join(os.path.dirname(disk_img), "qmp.sock")
+        extra = GUI_DEVICES + ["-qmp", f"unix:{QMP_PATH},server=on,wait=off"]
     with socket.socket() as probe:  # A free host port for telnet into the guest
         probe.bind(("127.0.0.1", 0))
         telnet_port = probe.getsockname()[1]
@@ -629,7 +714,7 @@ def run_boot(kernel_elf: str, disk_img: str, commands: list, timeouts: tuple = (
             "-netdev", f"user,id=net0,guestfwd=tcp:10.0.2.100:7-cmd:cat,hostfwd=tcp:127.0.0.1:{telnet_port}-:23",
             "-device", "virtio-net-device,netdev=net0",
             "-kernel", kernel_elf,
-        ],
+        ] + extra,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -683,7 +768,8 @@ def run_group(name: str, kernel_elf: str, disk_img: str) -> tuple[bool, str]:
         disk = os.path.join(tmp, "disk.img")
         copy_image(disk_img, disk)
         for boot, (commands, required) in enumerate(GROUPS[name], 1):
-            output = run_boot(kernel_elf, disk, commands, SLOW_GROUPS.get(name, (BOOT_TIMEOUT, IDLE_TIMEOUT)))
+            output = run_boot(kernel_elf, disk, commands, SLOW_GROUPS.get(name, (BOOT_TIMEOUT, IDLE_TIMEOUT)),
+                              gui=name in GUI_GROUPS)
             bad = [m for m in FORBIDDEN_MARKERS if m in output]
             missing = [m for m in BOOT_REQUIRED + required if m not in output]
             if name == "jobs":  # Ends by powering off instead of leaving the shell

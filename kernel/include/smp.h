@@ -62,3 +62,4 @@ void pop_off(void);
 void spin_init(struct spinlock *lk, const char *name);
 void spin_lock(struct spinlock *lk);
 void spin_unlock(struct spinlock *lk);
+bool spin_trylock(struct spinlock *lk); // Takes the lock if it is free, without waiting

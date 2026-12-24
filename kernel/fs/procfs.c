@@ -467,6 +467,14 @@ static void show_fd(struct text *t, struct vnode *vn, int fd)
     if (len == 0 && vn->type == VNODE_DIR && vfs_dir_path_locked(vn, path, VFS_PATH_MAX) <= 0) {
         path[0] = '\0';
     }
+    if (len == 0 && vn->type == VNODE_FILE && vn->path) { // Where it was opened; memfds have a name
+        size_t n = 0;
+        while (vn->path[n] && n + 1 < VFS_PATH_MAX) {
+            path[n] = vn->path[n];
+            n++;
+        }
+        path[n] = '\0';
+    }
     if (path[0]) {
         put_str(t, path);
     } else {

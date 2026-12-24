@@ -15,6 +15,7 @@
 #include "vfs.h"
 #include "vfs_disk.h"
 #include "virtio.h"
+#include "virtio_mmio.h"
 
 extern char __bss[], __bss_end[], __stack_top[];
 
@@ -125,6 +126,8 @@ void kernel_main(uint64_t boot_hartid, const uint8_t *dtb)
         PANIC("kernel_main: failed to mount vFS v3 on VirtIO-blk");
     }
     vfs_mount(NULL, disk_root);
+    virtio_gpu_init();   // Before devfs, which makes /dev/fb0 and /dev/input/* for them
+    virtio_input_init();
     vfs_init();
     printf("[INIT] VFS ready (vFS v3 root, tmpfs on /tmp, devfs on /dev, procfs on /proc)\n");
 

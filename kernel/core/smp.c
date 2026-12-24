@@ -159,6 +159,16 @@ void spin_lock(struct spinlock *lk)
     }
 }
 
+bool spin_trylock(struct spinlock *lk)
+{
+    push_off();
+    if (__atomic_exchange_n(&lk->locked, 1U, __ATOMIC_ACQUIRE) == 0) {
+        return true;
+    }
+    pop_off();
+    return false;
+}
+
 void spin_unlock(struct spinlock *lk)
 {
     __atomic_store_n(&lk->locked, 0U, __ATOMIC_RELEASE);

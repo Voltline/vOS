@@ -10,6 +10,7 @@ Requires LLVM (`clang`, `llvm-ar`, `ld.lld`), `qemu-system-riscv64` (and `qemu-s
 make         # Build sysroot (musl, compiler-rt builtins, libvlangrt), kernel.elf, and disk.img
 make test    # Run parallel QEMU smoke tests (PMM, Sv39, VirtIO-blk vFS persistence, POSIX semantics, Bash and BusyBox, job control, native vLang toolchain)
 make run     # Boot with persistent build/disk.img and log in on the console (`exit` logs out, `poweroff` turns it off; Ctrl-A X kills QEMU)
+make run-gui # The same with a display window, a keyboard, and a tablet: /dev/fb0 and /dev/input/event* (try `fbtest draw`)
 ```
 
 `ARCH=aarch64` builds and runs the AArch64 port instead, under `build/aarch64/` (`make ARCH=aarch64`, `make ARCH=aarch64 test`, `make ARCH=aarch64 run`); on an Apple Silicon Mac it runs under HVF at native speed. Both architectures have the same userland.

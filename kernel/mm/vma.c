@@ -219,6 +219,14 @@ static void insert_vma(struct mm *mm, struct vma *v)
     mm->mapped_pages += vma_pages(v);
 }
 
+// Shared mappings that may write to their file, for F_SEAL_WRITE
+static void count_writer(const struct vma *v, int delta)
+{
+    if (v->vn && v->shared && v->may_write) {
+        __atomic_add_fetch(&v->vn->shared_writers, delta, __ATOMIC_RELAXED);
+    }
+}
+
 static struct vma *copy_vma(const struct vma *v)
 {
     struct vma *c = (struct vma *)kmalloc(sizeof(*c));
@@ -230,6 +238,7 @@ static struct vma *copy_vma(const struct vma *v)
             __atomic_fetch_add(&c->vn->running, 1, __ATOMIC_RELAXED);
         }
     }
+    count_writer(c, 1);
     return c;
 }
 
@@ -238,6 +247,7 @@ static void free_vma(struct vma *v)
     if (v->committed) {
         uncommit(vma_pages(v));
     }
+    count_writer(v, -1);
     if (v->vn) {
         if (v->program) {
             __atomic_sub_fetch(&v->vn->running, 1, __ATOMIC_RELAXED);
@@ -802,6 +812,7 @@ static int map_locked(struct mm *mm, const struct vma *tmpl)
             __atomic_fetch_add(&v->vn->running, 1, __ATOMIC_RELAXED);
         }
     }
+    count_writer(v, 1);
     insert_vma(mm, v);
     return 0;
 }
@@ -837,13 +848,22 @@ long mm_mmap(struct mm *mm, vaddr_t addr, size_t len, int prot, int flags, struc
     }
     if (f) {
         int acc = f->flags & O_ACCMODE;
-        if (f->vnode->type != VNODE_FILE || !f->vnode->ops->read) {
+        // Devices whose memory can be mapped (/dev/fb0) hand out their pages with get_page().
+        bool mappable = f->vnode->type == VNODE_FILE ? f->vnode->ops->read != NULL
+                        : f->vnode->type == VNODE_CHARDEV && f->vnode->ops->get_page;
+        if (!mappable) {
             return -ENODEV;
         }
         if (acc == O_WRONLY || (f->flags & O_PATH) || (v.shared && (prot & PROT_WRITE) && acc != O_RDWR)) {
             return -EACCES;
         }
         v.may_write = !v.shared || acc == O_RDWR;
+        if (v.shared && (f->vnode->seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE))) {
+            if (prot & PROT_WRITE) {
+                return -EPERM;
+            }
+            v.may_write = false; // Nor may mprotect() make it writable later
+        }
         v.vn = f->vnode;
     } else {
         v.offset = 0;

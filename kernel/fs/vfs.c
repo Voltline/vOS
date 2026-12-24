@@ -153,7 +153,8 @@ int vfs_get_pages(struct vnode *vn, size_t index, size_t count, paddr_t *out)
     for (size_t i = 0; i < count; i++) {
         int err = -ENXIO;
         out[i] = 0;
-        if ((index + i) * PAGE_SIZE < vn->size) {
+        // Devices that can be mapped have no size; their get_page() knows the bounds.
+        if (vn->type == VNODE_CHARDEV || (index + i) * PAGE_SIZE < vn->size) {
             if (vn->ops->get_page) {
                 err = vn->ops->get_page(vn, index + i, &out[i]);
             } else {
@@ -1597,6 +1598,12 @@ static bool is_fs_vnode(const struct vnode *vn)
     return (vn->type == VNODE_FILE || vn->type == VNODE_DIR) && !(vn->dev == DEV_PROC && procfs_is_mem(vn));
 }
 
+// Devices with memory that can be mapped (/dev/fb0) also have file positions.
+bool vfs_seekable_device(const struct vnode *vn)
+{
+    return vn->type == VNODE_CHARDEV && vn->ops->get_page;
+}
+
 ssize_t vfs_pread(struct file *f, void *buf, size_t len, size_t offset)
 {
     struct vnode *vn = f->vnode;
@@ -1642,7 +1649,11 @@ static ssize_t write_at(struct file *f, const void *buf, size_t len, size_t *off
         return -EINVAL;
     }
     if (!is_fs_vnode(vn)) {
-        return vn->ops->write(vn, *offset, buf, len, f->flags);
+        ssize_t n = vn->ops->write(vn, *offset, buf, len, f->flags);
+        if (n > 0 && vfs_seekable_device(vn)) {
+            *offset += (size_t)n;
+        }
+        return n;
     }
     mutex_lock(&fs_mutex);
     if (append) {
@@ -1672,7 +1683,7 @@ ssize_t vfs_pwrite(struct file *f, const void *buf, size_t len, size_t offset)
 ssize_t vfs_read(struct file *f, void *buf, size_t len)
 {
     ssize_t n = vfs_pread(f, buf, len, f->offset);
-    if (n > 0 && f->vnode->type == VNODE_FILE) {
+    if (n > 0 && (f->vnode->type == VNODE_FILE || vfs_seekable_device(f->vnode))) {
         f->offset += (size_t)n;
     }
     return n;
@@ -1685,7 +1696,7 @@ ssize_t vfs_write(struct file *f, const void *buf, size_t len)
 
 int64_t vfs_lseek(struct file *f, int64_t offset, int whence)
 {
-    if (!is_fs_vnode(f->vnode)) {
+    if (!is_fs_vnode(f->vnode) && !vfs_seekable_device(f->vnode)) {
         return -ESPIPE;
     }
     int64_t base;

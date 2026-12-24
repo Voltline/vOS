@@ -493,7 +493,7 @@ Before this phase vOS ran only on RISC-V 64. On an Apple Silicon host that meant
 
 **Later:** a Raspberry Pi 4/5 or other real board (needs its own interrupt controller, UART, SD/eMMC or NVMe, and Ethernet drivers), and `x86_64`, which the architecture layer makes possible but nothing asks for.
 
-### Phase 20: Graphics (Planned)
+### Phase 20: Graphics (In progress)
 
 A windowed desktop for vOS, with the window server written in vLang. QEMU on the host already offers `virtio-gpu-device`, `virtio-keyboard-device`, `virtio-mouse-device`, and `virtio-tablet-device` on the RISC-V `virt` machine, all VirtIO-MMIO like the existing block and network drivers. Most of the IPC a display server needs is in place: Unix sockets that pass descriptors (`SCM_RIGHTS`), `MAP_SHARED`, `poll`, `timerfd`, `signalfd`, and `eventfd`. `epoll` comes from Phase 18.
 
@@ -503,6 +503,14 @@ A windowed desktop for vOS, with the window server written in vLang. QEMU on the
 - A VirtIO input driver exposing `/dev/input/event*` in the Linux evdev format (`struct input_event`, `EVIOCGNAME`, `EVIOCGBIT`, `EVIOCGRAB`), with absolute pointer events from the tablet so the host cursor maps one to one.
 - `memfd_create` with sealing (`F_ADD_SEALS`, `F_GET_SEALS`), so clients can share buffers that the server can trust not to shrink.
 - `make run-gui` starts QEMU with a display (`-device virtio-gpu-device -device virtio-keyboard-device -device virtio-tablet-device`); `make run` stays on the serial console. Tests take screenshots through the QEMU monitor (`screendump`) and compare known pixels.
+
+**Step 1, as built.**
+- `kernel/drivers/virtio_mmio.c` is a VirtIO-MMIO transport that the new drivers share: probing, feature negotiation (legacy and modern), split virtqueues, and interrupt routing by slot. The block and network drivers keep their own code for now.
+- `virtio_gpu.c` drives the GPU in 2D mode. The framebuffer is one contiguous guest allocation sized for 1920x1200, the backing of a B8G8R8X8 host resource at the size the display reports (QEMU's default is 1280x800). `/dev/fb0` (major 29, group `video`) answers `FBIOGET_VSCREENINFO`, `FBIOPUT_VSCREENINFO` (a size up to 1920x1200), `FBIOGET_FSCREENINFO`, `FBIOPAN_DISPLAY`, `FBIO_WAITFORVSYNC`, and `FBIOBLANK`, maps its pages with `mmap`, and supports `read`, `write`, `pread`, and `lseek`. The driver has no interrupts. The timer tick reaps completions and, while anyone has `/dev/fb0` open or mapped, queues `TRANSFER_TO_HOST_2D` and `RESOURCE_FLUSH` for the whole screen about 30 times a second. `FBIOPAN_DISPLAY` pushes a frame at once and waits for the host. vOS additions in `user/include/vos_fb.h`: a 64x64 hardware cursor on the cursor queue (`VOSFB_CURSOR_IMAGE`, `VOSFB_CURSOR_MOVE`), and `VOSFB_DISPLAY_SIZE` for the size the host asks for after a display event, which `poll` reports as `POLLPRI`.
+- `virtio_input.c` exposes each keyboard, mouse, or tablet as `/dev/input/eventN` (major 13, minor 64 + N, group `input`). Events are Linux `struct input_event` stamped with `CLOCK_REALTIME`, in a 512-event queue that reports `SYN_DROPPED` on overflow. The device answers `EVIOCGVERSION`, `EVIOCGID`, `EVIOCGNAME`, `EVIOCGPHYS`, `EVIOCGPROP`, `EVIOCGKEY`, `EVIOCGBIT`, `EVIOCGABS`, `EVIOCGRAB`, and `EVIOCSCLOCKID`. All readers share one queue, so the grab is implied: the display server is meant to be the only reader.
+- `memfd_create` makes a tmpfs file that `/proc/PID/fd` shows as `/memfd:NAME (deleted)`. `fcntl` adds and reads seals (`F_SEAL_SEAL`, `SHRINK`, `GROW`, `WRITE`, `FUTURE_WRITE`). `F_SEAL_WRITE` waits for shared writable mappings to go (`EBUSY` until then). Sealed files refuse `write`, `ftruncate`, and shared writable `mmap`, and `mprotect` cannot make a read-only shared mapping writable. Private mappings stay copy-on-write.
+- The `vos` user is in the new `video` (44) and `input` (105) groups.
+- `make run-gui` opens a QEMU window. The `gui` smoke group boots with the GPU, a keyboard, a tablet, and a QMP socket. `fbtest draw` paints four quadrants through `mmap`, and the test reads them back with QMP `screendump`. `fbtest input` reads the key and pointer events that QMP `input-send-event` injects, and `mm_test memfd` checks the seals.
 
 **Step 2: a framebuffer milestone.** A C test program draws to `/dev/fb0` and echoes evdev input, then SDL2's fbdev or kmsdrm backend and one SDL example run full screen. This proves the drivers before any window server exists.
 

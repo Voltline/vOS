@@ -633,7 +633,7 @@ static int t_capacity(void)
     CHECK(dup2(null, 4095) == 4095 && dup2(null, 4096) == -1 && errno == EBADF);
     CHECK(fcntl(null, F_DUPFD, 3000) == 3000);
     char link[32];
-    // Descriptors of files that are not terminals or directories read as /dev/fd/N.
+    // Descriptors of devices other than terminals read as /dev/fd/N.
     CHECK(readlink("/proc/self/fd/4095", link, sizeof(link)) == 12 && memcmp(link, "/dev/fd/4095", 12) == 0);
     int viafd = open("/dev/fd/3000", O_RDONLY);
     CHECK(viafd >= 0);

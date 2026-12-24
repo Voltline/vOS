@@ -161,6 +161,10 @@ static ssize_t tmpfs_write(struct vnode *vn, size_t offset, const void *buf, siz
     if (offset + len < offset || (offset + len) / PAGE_SIZE > pmm_total_pages()) {
         return -EFBIG;
     }
+    if ((vn->seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)) ||
+        ((vn->seals & F_SEAL_GROW) && offset + len > vn->size)) {
+        return -EPERM;
+    }
     reserve_slots(tn, align_up(offset + len, PAGE_SIZE) / PAGE_SIZE);
     size_t done = 0;
     while (done < len) {
@@ -182,6 +186,10 @@ static ssize_t tmpfs_write(struct vnode *vn, size_t offset, const void *buf, siz
 static int tmpfs_truncate(struct vnode *vn, size_t new_size)
 {
     struct tmpfs_node *tn = node_of(vn);
+    if (((vn->seals & F_SEAL_SHRINK) && new_size < vn->size) ||
+        ((vn->seals & F_SEAL_GROW) && new_size > vn->size)) {
+        return -EPERM;
+    }
     if (new_size < vn->size) {
         size_t idx = new_size / PAGE_SIZE;
         size_t off = new_size % PAGE_SIZE;

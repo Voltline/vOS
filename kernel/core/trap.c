@@ -2,6 +2,7 @@
 // What traps mean to the portable kernel: time accounting, the scheduler tick, system calls,
 // user faults, and signal delivery on the way back to user mode
 
+#include "virtio_mmio.h"
 #include "trap.h"
 #include "kernel.h"
 #include "mm.h"
@@ -33,6 +34,7 @@ void trap_timer(bool from_user)
 {
     proc_tick();
     net_timer_tick();
+    virtio_gpu_tick();
     if (from_user) {
         proc_yield();
     }
@@ -113,7 +115,7 @@ void trap_device_irq(uint32_t irq)
     smp_cpu()->in_irq = true;
     if (irq == IRQ_UART0) {
         tty_handle_irq();
-    } else {
+    } else if (!virtio_mmio_dispatch(irq)) {
         net_handle_irq();
     }
     smp_cpu()->in_irq = false;

@@ -8,6 +8,7 @@
 #include "syscall.h"
 #include "tty.h"
 #include "vfs.h"
+#include "virtio_mmio.h"
 
 static ssize_t null_read(struct vnode *vn, size_t offset, void *buf, size_t len, int flags)
 {
@@ -146,7 +147,7 @@ static void add_node(struct vnode *dir, const char *name, struct vnode *vn, cons
 
 // Character devices by number, for device nodes that mknod() makes elsewhere. The first devfs
 // fills it; later instances (mount -t devtmpfs) find their numbers there already.
-#define REGISTRY_MAX 16
+#define REGISTRY_MAX 32
 static struct vnode *registry[REGISTRY_MAX];
 
 static void register_device(struct vnode *vn)
@@ -175,13 +176,14 @@ struct vnode *devfs_find(uint32_t type, uint64_t rdev)
     return NULL;
 }
 
-static void add_device(struct vnode *dir, const char *name, uint64_t rdev, uint32_t perm,
-                       const struct vnode_ops *ops)
+static struct vnode *add_device(struct vnode *dir, const char *name, uint64_t rdev, uint32_t perm,
+                               const struct vnode_ops *ops)
 {
     struct vnode *vn = dir->ops->alloc(dir, S_IFCHR | perm);
     vn->rdev = rdev;
     add_node(dir, name, vn, ops);
     register_device(vn);
+    return vn;
 }
 
 static void add_symlink(struct vnode *dir, const char *name, const char *target, size_t len)
@@ -219,6 +221,28 @@ struct vnode *devfs_create_root(void)
     add_symlink(root, "stdin", "/dev/fd/0", 9);
     add_symlink(root, "stdout", "/dev/fd/1", 9);
     add_symlink(root, "stderr", "/dev/fd/2", 9);
+
+    // Graphics and input, owned by the video and input groups as on Linux
+    static bool first = true;
+    if (virtio_gpu_present()) {
+        struct vnode *fb = add_device(root, "fb0", MKDEV(29, 0), 0660, virtio_gpu_fb_ops());
+        fb->gid = 44;
+        if (first) {
+            virtio_gpu_set_node(fb);
+        }
+    }
+    if (virtio_input_count() > 0) {
+        struct vnode *input = root->ops->alloc(root, S_IFDIR | 0755);
+        input->nlink = 2;
+        root->ops->add(root, "input", input);
+        for (int i = 0; i < virtio_input_count(); i++) {
+            char name[8] = "event0";
+            name[5] = (char)('0' + i);
+            struct vnode *ev = add_device(input, name, MKDEV(13, 64 + i), 0660, virtio_input_ops());
+            ev->gid = 105;
+        }
+    }
+    first = false;
 
     struct vnode *shm = root->ops->alloc(root, S_IFDIR | S_ISVTX | 0777);
     shm->nlink = 2;

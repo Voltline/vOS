@@ -24,6 +24,7 @@
 
 // poll events (Linux ABI)
 #define POLLIN      0x0001
+#define POLLPRI     0x0002
 #define POLLOUT     0x0004
 #define POLLERR     0x0008
 #define POLLHUP     0x0010
@@ -266,6 +267,8 @@ struct vnode {
     struct file_lock *locks;
     struct page_cache *cache; // Pages of mapped files
     int running;              // Program mappings; the file may not be modified meanwhile
+    int shared_writers;       // Shared mappings that may write, which F_SEAL_WRITE refuses
+    uint32_t seals;           // F_SEAL_* of a memfd; VNODE_SEALABLE once it may take seals
     char *path;               // Absolute path a regular file was first opened by, for /proc/PID/maps
 };
 
@@ -338,6 +341,7 @@ size_t vfs_page_cache_size(void);
 
 // Open files
 struct file *vfs_file_from_vnode(struct vnode *vn, int flags); // Consumes the vnode reference
+bool vfs_seekable_device(const struct vnode *vn);
 void vfs_close(struct file *f);
 struct file *vfs_dup(struct file *f);
 struct file *vfs_tryget(struct file *f); // A new reference, or NULL if the last one is gone
@@ -355,6 +359,15 @@ bool vfs_emit_dirent(void *buf, size_t len, size_t *used, uint64_t ino, int64_t 
 // kernel/fs/tmpfs.c, devfs.c, procfs.c
 struct vnode *tmpfs_create_root(uint32_t mode);
 struct vnode *tmpfs_create_anonymous(size_t size); // Unnamed file behind shared memory
+
+// Seals of memfd_create() files (fcntl F_ADD_SEALS, F_GET_SEALS)
+#define F_SEAL_SEAL         0x0001U
+#define F_SEAL_SHRINK       0x0002U
+#define F_SEAL_GROW         0x0004U
+#define F_SEAL_WRITE        0x0008U
+#define F_SEAL_FUTURE_WRITE 0x0010U
+#define F_SEAL_ALL          0x001fU
+#define VNODE_SEALABLE      0x80000000U // In vnode.seals: a memfd, whose seals fcntl may change
 #define DEV_ZERO_RDEV (1UL << 8 | 5UL)
 struct vnode *devfs_create_root(void);
 struct vnode *procfs_create_root(void);
