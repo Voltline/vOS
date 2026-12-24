@@ -3,11 +3,11 @@ import os;
 import cli;
 
 class Filter {
-    let options: *cli.Options;
+    let options: cli.Options;
     let fields: i64;
     let chars: i64;
     let width: i64;
-    let out: *os.File;
+    let out: os.File;
 
     // The part of the line that is compared
     func key(line: string) -> string {
@@ -32,7 +32,7 @@ class Filter {
         return this.out.write(line + "\n");
     }
 
-    func run(input: *os.File) -> error {
+    func run(input: os.File) -> error {
         let previous, more = input.readln();
         if (!more) { return nil; }
         let previous_key = this.key(previous);
@@ -55,7 +55,7 @@ class Filter {
     }
 }
 
-func run(options: *cli.Options) -> error {
+func run(options: cli.Options) -> error {
     let filter = new Filter();
     filter.options = options;
     filter.fields = options.number("f", 0);

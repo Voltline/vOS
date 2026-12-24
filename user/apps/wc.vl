@@ -10,7 +10,7 @@ class Counts {
     let longest: i64;
 }
 
-func count(path: string, bytes_only: bool) -> (*Counts, error) {
+func count(path: string, bytes_only: bool) -> (Counts, error) {
     let file = try cli.open_input(path);
     defer file.close();
     let total = new Counts();
@@ -41,7 +41,7 @@ func count(path: string, bytes_only: bool) -> (*Counts, error) {
     return total, nil;
 }
 
-func show(counts: *Counts, columns: string, name: string) {
+func show(counts: Counts, columns: string, name: string) {
     let line = "";
     for column in columns {
         let value = counts.bytes;

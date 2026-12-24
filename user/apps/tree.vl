@@ -7,7 +7,7 @@ class Totals {
     let files: int;
 }
 
-func walk(path: string, prefix: string, all: bool, totals: *Totals) -> error {
+func walk(path: string, prefix: string, all: bool, totals: Totals) -> error {
     let names: vector<string> = [];
     for name in try os.list_dir(path) {
         if (all || name[0] != '.') { names.push(name); }

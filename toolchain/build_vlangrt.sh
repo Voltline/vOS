@@ -25,20 +25,22 @@ fi
 
 mkdir -p "${OBJ_DIR}" "${SYSROOT_LIB}"
 
-# vLang runtime modules for vOS RV64 musl (including SMP threads, channels, and networking)
+# vLang runtime modules for vOS RV64 musl: the freestanding core (reference counting, strings,
+# containers), then the hosted part (cycle collector, formatting, threads, channels, OS, networking)
 SRCS=(
-    vlang_vector.c
-    vlang_map.c
-    vlang_gc.c
-    vlang_deque.c
-    vlang_queue.c
-    vlang_clock.c
-    vlang_stdlib.c
+    vlang_rc.c
     vlang_string.c
-    vlang_os.c
+    vlang_vector.c
+    vlang_deque.c
+    vlang_map.c
+    vlang_cycles.c
+    vlang_fmt.c
     vlang_thread.c
     vlang_channel.c
+    vlang_clock.c
+    vlang_stdlib.c
     vlang_net.c
+    vlang_os.c
 )
 
 echo "==> Cross-compiling ${#SRCS[@]} vLang runtime modules for vOS RV64"

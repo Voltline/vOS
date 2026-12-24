@@ -3,8 +3,8 @@ import os;
 import cli;
 
 class Printer {
-    let options: *cli.Options;
-    let out: *os.File;
+    let options: cli.Options;
+    let out: os.File;
     let number: int;
     let blank_lines: int;
     let line_start: bool;
@@ -13,7 +13,7 @@ class Printer {
     let tabs: bool;
     let visible: bool;
 
-    Printer(options: *cli.Options) {
+    Printer(options: cli.Options) {
         this.options = options;
         this.out = os.stdout();
         this.line_start = true;
@@ -55,7 +55,7 @@ class Printer {
     }
 }
 
-func copy(path: string, printer: *Printer, plain: bool) -> error {
+func copy(path: string, printer: Printer, plain: bool) -> error {
     let file = try cli.open_input(path);
     defer file.close();
     while (true) {

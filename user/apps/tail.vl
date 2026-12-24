@@ -22,7 +22,7 @@ func tail_start(data: string, count: i64, bytes: bool) -> int {
 func rest(data: string, start: int) -> string { return data.substr(start, data.len() - start); }
 
 // "+N": everything from line (or byte) N on
-func show_from(file: *os.File, first: i64, bytes: bool) -> error {
+func show_from(file: os.File, first: i64, bytes: bool) -> error {
     let out = os.stdout();
     let skip = first - 1;
     while (true) {
@@ -39,7 +39,7 @@ func show_from(file: *os.File, first: i64, bytes: bool) -> error {
     return nil;
 }
 
-func show_last(file: *os.File, count: i64, bytes: bool) -> error {
+func show_last(file: os.File, count: i64, bytes: bool) -> error {
     let kept = "";
     while (true) {
         let data = try file.read(65536);
@@ -51,7 +51,7 @@ func show_last(file: *os.File, count: i64, bytes: bool) -> error {
     return os.stdout().flush();
 }
 
-func follow(files: vector<*os.File>, interval: int, titles: bool) -> error {
+func follow(files: vector<os.File>, interval: int, titles: bool) -> error {
     let out = os.stdout();
     let current = files.len() - 1;
     while (true) {
@@ -85,7 +85,7 @@ func main() -> int {
 
     if (options.args.len() == 0) { options.args.push("-"); }
     let titles = options.has("v") || (options.args.len() > 1 && !options.has("q"));
-    let open_files: vector<*os.File> = [];
+    let open_files: vector<os.File> = [];
     let status = 0;
     for path in options.args {
         let file, err = cli.open_input(path);

@@ -6,9 +6,9 @@ import cli;
 class Entry {
     let name: string;
     let path: string;
-    let info: *os.Stat;
+    let info: os.Stat;
 
-    Entry(name: string, path: string, info: *os.Stat) {
+    Entry(name: string, path: string, info: os.Stat) {
         this.name = name;
         this.path = path;
         this.info = info;
@@ -16,7 +16,7 @@ class Entry {
 }
 
 class Lister {
-    let options: *cli.Options;
+    let options: cli.Options;
     let long: bool;
     let columns: bool;
     let color: bool;
@@ -34,7 +34,7 @@ class Lister {
     }
 
     // follow: list what a symbolic link points to, if it exists
-    func load(name: string, path: string, follow: bool) -> (*Entry, error) {
+    func load(name: string, path: string, follow: bool) -> (Entry, error) {
         if (follow) {
             let target, broken = os.stat(path);
             if (broken == nil) { return new Entry(name, path, target), nil; }
@@ -43,7 +43,7 @@ class Lister {
         return new Entry(name, path, info), nil;
     }
 
-    func time(entry: *Entry) -> i64 {
+    func time(entry: Entry) -> i64 {
         let which = this.options.last("uc");
         if (which == "u") { return entry.info.atime; }
         if (which == "c") { return entry.info.ctime; }
@@ -51,7 +51,7 @@ class Lister {
     }
 
     // Whether a comes before b
-    func before(a: *Entry, b: *Entry) -> bool {
+    func before(a: Entry, b: Entry) -> bool {
         let order: i64 = 0;
         let key = this.options.last("tS");
         if (key == "t") { order = this.time(b) - this.time(a); }
@@ -61,16 +61,16 @@ class Lister {
     }
 
     // Merge sort, so that large directories stay fast
-    func sort(list: vector<*Entry>) -> vector<*Entry> {
+    func sort(list: vector<Entry>) -> vector<Entry> {
         if (list.len() < 2 || this.has("U")) { return list; }
-        let left: vector<*Entry> = [];
-        let right: vector<*Entry> = [];
+        let left: vector<Entry> = [];
+        let right: vector<Entry> = [];
         for (let i = 0; i < list.len(); i += 1) {
             if (i < list.len() / 2) { left.push(list[i]); } else { right.push(list[i]); }
         }
         left = this.sort(left);
         right = this.sort(right);
-        let merged: vector<*Entry> = [];
+        let merged: vector<Entry> = [];
         let i = 0;
         let j = 0;
         while (i < left.len() || j < right.len()) {
@@ -85,7 +85,7 @@ class Lister {
         return merged;
     }
 
-    func suffix(info: *os.Stat) -> string {
+    func suffix(info: os.Stat) -> string {
         if (info.is_dir() && (this.has("F") || this.has("p"))) { return "/"; }
         if (!this.has("F")) { return ""; }
         if (info.type == 'l') { return "@"; }
@@ -95,7 +95,7 @@ class Lister {
         return "";
     }
 
-    func paint(entry: *Entry) -> string {
+    func paint(entry: Entry) -> string {
         if (!this.color) { return entry.name; }
         let code = "";
         let info = entry.info;
@@ -121,7 +121,7 @@ class Lister {
         return f"{tenths / 10}.{tenths % 10}{units[unit]:c}";
     }
 
-    func prefix(entry: *Entry) -> string {
+    func prefix(entry: Entry) -> string {
         let text = "";
         if (this.has("i")) { text += f"{entry.info.inode:7} "; }
         if (this.has("s")) { text += f"{entry.info.blocks / 2:6} "; }
@@ -140,7 +140,7 @@ class Lister {
         return this.groups[gid];
     }
 
-    func long_line(entry: *Entry) -> string {
+    func long_line(entry: Entry) -> string {
         let info = entry.info;
         let line = this.prefix(entry) + mode_text(info) + f" {info.links:4} ";
         if (!this.has("g")) { line += cli.pad(this.user(info.uid), 8) + " "; }
@@ -162,7 +162,7 @@ class Lister {
         return line + this.suffix(info);
     }
 
-    func show_columns(list: vector<*Entry>) -> void {
+    func show_columns(list: vector<Entry>) -> void {
         let widest = 0;
         for entry in list {
             let width = cli.text_width(this.prefix(entry) + entry.name + this.suffix(entry.info));
@@ -186,7 +186,7 @@ class Lister {
         }
     }
 
-    func show(list: vector<*Entry>) -> void {
+    func show(list: vector<Entry>) -> void {
         if (list.len() == 0) { return; }
         if (this.columns) { this.show_columns(list); return; }
         for entry in list {
@@ -199,7 +199,7 @@ class Lister {
         let names, err = os.list_dir(path);
         if (err != nil) { this.report(err); return; }
         if (this.has("a")) { names = with_dots(names); }
-        let list: vector<*Entry> = [];
+        let list: vector<Entry> = [];
         let blocks: i64 = 0;
         for name in names {
             if (name[0] == '.' && !this.has("a") && !this.has("A")) { continue; }
@@ -226,8 +226,8 @@ class Lister {
     }
 
     func run() -> void {
-        let files: vector<*Entry> = [];
-        let dirs: vector<*Entry> = [];
+        let files: vector<Entry> = [];
+        let dirs: vector<Entry> = [];
         for path in this.options.args {
             let follow = this.has("L") || this.has("H") || (!this.long && !this.has("d") && !this.has("F"));
             let entry, err = this.load(path, path, follow);
@@ -247,7 +247,7 @@ func with_dots(names: vector<string>) -> vector<string> {
     return all;
 }
 
-func mode_text(info: *os.Stat) -> string {
+func mode_text(info: os.Stat) -> string {
     let text = f"{info.type:c}";
     if (info.is_file()) { text = "-"; }
     let letters = "rwxrwxrwx";

@@ -35,12 +35,12 @@ func fail(program: string, message: string) -> void {
 // spec lists the accepted letters; ':' after a letter means that it takes an argument.
 // '#' accepts a number as in "head -5", stored as the value of 'n'.
 // Options and operands may be mixed; "--" ends the options.
-func parse(program: string, usage: string, spec: string) -> *Options {
+func parse(program: string, usage: string, spec: string) -> Options {
     return parse_long(program, usage, spec, []);
 }
 
 // Also accepts --name and --name=value for the given names, stored in values
-func parse_long(program: string, usage: string, spec: string, names: vector<string>) -> *Options {
+func parse_long(program: string, usage: string, spec: string, names: vector<string>) -> Options {
     let result = new Options();
     result.program = program;
     let args = os.args();
@@ -100,7 +100,7 @@ func parse_long(program: string, usage: string, spec: string, names: vector<stri
 }
 
 // Opens an operand for reading; "-" is the standard input
-func open_input(path: string) -> (*os.File, error) {
+func open_input(path: string) -> (os.File, error) {
     if (path == "-") { return os.stdin(), nil; }
     if (os.is_dir(path)) { return nil, error(f"{path}: Is a directory"); }
     return os.open(path, "r");
