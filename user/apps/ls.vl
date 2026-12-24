@@ -205,7 +205,7 @@ class Lister {
             if (name[0] == '.' && !this.has("a") && !this.has("A")) { continue; }
             let entry, failed = this.load(name, cli.join(path, name), this.has("L"));
             if (failed != nil) {
-                if (failed.kind() != os.NOT_FOUND) { this.report(failed); } // removed in the meantime
+                if (failed.kind() != os.Kind.NOT_FOUND) { this.report(failed); } // removed in the meantime
                 continue;
             }
             blocks += entry.info.blocks;

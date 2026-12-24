@@ -4,7 +4,7 @@ import cli;
 
 func main() -> int {
     let options = cli.parse("tee", "[-ai] [file...]", "ai");
-    if (options.has("i")) { os.signals([os.SIGINT]); }
+    if (options.has("i")) { os.signals([os.Signal.SIGINT]); }
     let mode = "w";
     if (options.has("a")) { mode = "a"; }
 

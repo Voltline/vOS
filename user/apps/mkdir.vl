@@ -12,7 +12,7 @@ func make(path: string, parents: bool, verbose: bool) -> error {
         if (end > 0) { try make(path.substr(0, end), true, verbose); }
     }
     let err = os.mkdir(path);
-    if (err != nil && parents && err.kind() == os.EXISTS && os.is_dir(path)) { return nil; }
+    if (err != nil && parents && err.kind() == os.Kind.EXISTS && os.is_dir(path)) { return nil; }
     if (err == nil && verbose) { println(f"created directory: '{path}'"); }
     return err;
 }
