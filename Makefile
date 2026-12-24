@@ -86,6 +86,7 @@ KERNEL_C_SRCS := \
 	$(KERNEL_DIR)/arch/riscv/trap.c \
 	$(KERNEL_DIR)/core/kernel.c \
 	$(KERNEL_DIR)/core/common.c \
+	$(KERNEL_DIR)/core/fdt.c \
 	$(KERNEL_DIR)/core/smp.c \
 	$(KERNEL_DIR)/core/random.c \
 	$(KERNEL_DIR)/core/syscall.c \
@@ -156,7 +157,10 @@ USER_ELFS := \
 
 # `telnet localhost 2323` on the host reaches telnetd in vOS while `make run` is running.
 TELNET_PORT ?= 2323
-QEMU_FLAGS := -machine virt -smp 2 -m 512M -bios default -nographic --no-reboot \
+# Harts and memory for `make run`; the kernel supports up to 8 harts and uses up to 4 GiB.
+SMP ?= 2
+MEM ?= 512M
+QEMU_FLAGS := -machine virt -smp $(SMP) -m $(MEM) -bios default -nographic --no-reboot \
               -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
               -device virtio-blk-device,drive=hd0 \
               -netdev user,id=net0,hostfwd=tcp:127.0.0.1:$(TELNET_PORT)-:23 \

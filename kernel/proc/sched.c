@@ -93,11 +93,20 @@ void fp_restore(const uint64_t *fp)
 
 static struct process *pick_next_locked(struct process *cur)
 {
-    int cur_idx = (int)(cur - procs);
-    for (int offset = 1; offset <= PROC_MAX; offset++) {
-        int idx = (cur_idx + offset) % PROC_MAX;
-        if (idx >= SMP_MAX_HARTS && procs[idx].state == PROC_RUNNABLE) {
-            return &procs[idx];
+    // Round robin: the runnable process after `cur` in the list, wrapping around. Idle contexts
+    // are not in the list, so they start from the head.
+    bool listed = cur->kstack != 0;
+    for (struct process *p = listed ? cur->next_proc : proc_list; p; p = p->next_proc) {
+        if (p->state == PROC_RUNNABLE) {
+            return p;
+        }
+    }
+    for (struct process *p = proc_list; p && listed; p = p->next_proc) {
+        if (p->state == PROC_RUNNABLE) {
+            return p;
+        }
+        if (p == cur) {
+            break;
         }
     }
     return NULL;
@@ -236,9 +245,9 @@ void sched_wake_locked(struct process *p, int reason)
 
 void sched_wakeup_locked(uint64_t chan)
 {
-    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
-        if (procs[i].state == PROC_SLEEPING && procs[i].wait_chan == chan) {
-            sched_wake_locked(&procs[i], 0);
+    for_each_proc(q) {
+        if (q->state == PROC_SLEEPING && q->wait_chan == chan) {
+            sched_wake_locked(q, 0);
         }
     }
 }
@@ -323,8 +332,8 @@ static int count_running_locked(int *total)
 {
     int running = 0;
     *total = 0;
-    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
-        enum proc_state st = procs[i].state;
+    for_each_proc(q) {
+        enum proc_state st = q->state;
         *total += st != PROC_UNUSED && st != PROC_EXITED && st != PROC_ZOMBIE_THREAD;
         running += st == PROC_RUNNING || st == PROC_RUNNABLE;
     }
@@ -364,8 +373,7 @@ void proc_tick(void)
     update_load_locked(timer_ticks());
     uint64_t next = timers_run_locked();
     uint64_t now = monotonic_ns();
-    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
-        struct process *p = &procs[i];
+    for_each_proc(p) {
         if (p->state != PROC_SLEEPING || p->wake_time == 0) {
             continue;
         }
@@ -436,8 +444,7 @@ long proc_futex_requeue(vaddr_t uaddr, vaddr_t uaddr2, int max_wake, int max_req
     long woken = 0;
     long moved = 0;
     spin_lock(&proc_lock);
-    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
-        struct process *p = &procs[i];
+    for_each_proc(p) {
         if (p->state != PROC_SLEEPING || p->wait_chan != key) {
             continue;
         }

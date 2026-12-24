@@ -27,7 +27,7 @@ BOOT_REQUIRED = [
     "[TEST] mm: PASS",
     "[INIT] VirtIO-blk ready:",
     "[INIT] VFS ready (vFS v3 root, tmpfs on /tmp, devfs on /dev, procfs on /proc)",
-    "[INIT] SMP ready: 2 hart(s) online",
+    f"[INIT] SMP ready: {os.environ.get('VOS_SMP', '2')} hart(s) online",
     "[INIT] VirtIO-net ready:",
     "[TEST] net-icmp: PASS (ping 10.0.2.2 reply ok)",
     "[TEST] kernel: PASS",
@@ -281,7 +281,7 @@ BASH_CHECKS = [
     ("sleep 30 & ps -o comm,args | grep '[s]leep 30'; kill $!; wait $!; echo $?; pgrep sleep | wc -l", "sleep sleep 30 143 0"),
     ("cat /proc/self/comm; readlink /proc/self/exe; readlink /proc/self/cwd", "cat /bin/busybox /root"),
     ("free | awk 'NR==2 {print ($2 > 200000 && $4 > 0)}'; df / | awk 'NR==2 {print $1, $6}'", "1 /dev/vda /"),
-    ("timeout 1 sleep 5; echo $?; nproc; test -e /proc/loadavg && uptime | grep -c load", "143 2 1"),
+    ("timeout 1 sleep 5; echo $?; nproc; test -e /proc/loadavg && uptime | grep -c load", f"143 {os.environ.get('VOS_SMP', '2')} 1"),
     ("for i in {1..3}; do echo $i; done | tee t | tac; wc -c <t", "3 2 1 6"),
     ("shopt -s globstar; cd /etc; echo **/pass*; cd - >/dev/null; pwd", "passwd /root"),
     ("stty size; stty -a | grep -c icanon", "24 80 1"),
@@ -540,8 +540,8 @@ def run_boot(kernel_elf: str, disk_img: str, commands: list, timeouts: tuple = (
         [
             "qemu-system-riscv64",
             "-machine", "virt",
-            "-smp", "2",
-            "-m", "512M",
+            "-smp", os.environ.get("VOS_SMP", "2"),  # Harts and memory can be varied per run
+            "-m", os.environ.get("VOS_MEM", "512M"),
             "-bios", "default",
             "-nographic",
             "--no-reboot",

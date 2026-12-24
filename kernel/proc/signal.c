@@ -141,9 +141,9 @@ void signal_ignore_pending(struct proc_group *g, int sig)
     spin_lock(&proc_lock);
     if (is_ignored(g, sig)) {
         signal_discard_locked(&g->pending, SIGMASK(sig));
-        for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
-            if (procs[i].state != PROC_UNUSED && procs[i].group == g) {
-                signal_discard_locked(&procs[i].pending, SIGMASK(sig));
+        for_each_proc(q) {
+            if (q->state != PROC_UNUSED && q->group == g) {
+                signal_discard_locked(&q->pending, SIGMASK(sig));
             }
         }
     }
@@ -170,9 +170,9 @@ static void resume_group_locked(struct proc_group *g)
     }
     g->stopped = false;
     g->stop_report = false;
-    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
-        if (procs[i].group == g && procs[i].state == PROC_STOPPED) {
-            sched_wake_locked(&procs[i], 0);
+    for_each_proc(q) {
+        if (q->group == g && q->state == PROC_STOPPED) {
+            sched_wake_locked(q, 0);
         }
     }
 }
@@ -195,9 +195,9 @@ static int send_locked(struct process *target, struct proc_group *g, int sig,
     uint64_t cancelled = (sig == SIGCONT) ? SIG_STOP_MASK : (bit & SIG_STOP_MASK) ? SIGMASK(SIGCONT) : 0;
     if (cancelled) {
         signal_discard_locked(&g->pending, cancelled);
-        for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
-            if (procs[i].group == g) {
-                signal_discard_locked(&procs[i].pending, cancelled);
+        for_each_proc(q) {
+            if (q->group == g) {
+                signal_discard_locked(&q->pending, cancelled);
             }
         }
     }
@@ -213,8 +213,7 @@ static int send_locked(struct process *target, struct proc_group *g, int sig,
     // Pick a thread to interrupt: one that does not block the signal, or waits for it.
     struct process *chosen = NULL;
     bool blocked = false;
-    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
-        struct process *p = &procs[i];
+    for_each_proc(p) {
         if (p->group != g || p->state == PROC_UNUSED || p->state == PROC_EXITED ||
             p->state == PROC_ZOMBIE_THREAD || (target && p != target)) {
             continue;
@@ -307,8 +306,7 @@ static int send_matching(int tgid, int pgid, int sig, const struct ksiginfo *inf
     int self = proc_current()->tgid;
     int ret = -ESRCH;
     spin_lock(&proc_lock);
-    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
-        struct process *p = &procs[i];
+    for_each_proc(p) {
         if (p->state == PROC_UNUSED || p->is_thread || !p->group) {
             continue;
         }
@@ -336,8 +334,7 @@ void proc_signal_hangup(int sid, int pgid)
 {
     struct ksiginfo info = {.code = SI_KERNEL};
     spin_lock(&proc_lock);
-    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
-        struct process *p = &procs[i];
+    for_each_proc(p) {
         if (p->state != PROC_UNUSED && !p->is_thread && p->group && !p->group->dead &&
             (p->tgid == sid || (pgid > 0 && p->group->pgid == pgid))) {
             send_locked(NULL, p->group, SIGHUP, &info, NULL);
@@ -366,8 +363,7 @@ static int send_thread(int tgid, int tid, int sig, const struct ksiginfo *info)
     }
     int ret = -ESRCH;
     spin_lock(&proc_lock);
-    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
-        struct process *p = &procs[i];
+    for_each_proc(p) {
         if (p->pid == tid && p->group && p->state != PROC_UNUSED && p->state != PROC_EXITED &&
             p->state != PROC_ZOMBIE_THREAD && (tgid <= 0 || p->tgid == tgid)) {
             ret = may_signal(p->group, sig) ? send_locked(p, p->group, sig, info, NULL) : -EPERM;
@@ -422,8 +418,7 @@ bool signal_blocked_or_ignored(int sig)
 // A process group is orphaned if no member has a parent in another group of the same session.
 static bool pgrp_orphaned_locked(int pgid)
 {
-    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
-        struct process *p = &procs[i];
+    for_each_proc(p) {
         if (p->state == PROC_UNUSED || p->is_thread || !p->group || p->group->dead ||
             p->group->pgid != pgid) {
             continue;
@@ -444,28 +439,27 @@ bool proc_pgrp_orphaned(int pgid)
     return ret;
 }
 
-// Processes in stopped groups of the session that are not orphaned, as a bit mask of slots.
-uint64_t signal_stopped_groups_locked(int sid)
+void signal_mark_stopped_groups_locked(int sid)
 {
-    uint64_t mask = 0;
-    _Static_assert(PROC_MAX <= 64, "one bit per slot");
-    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
-        const struct process *p = &procs[i];
+    for_each_proc(p) {
         if (p->state != PROC_UNUSED && !p->is_thread && p->group && p->group->stopped &&
             p->group->sid == sid && !pgrp_orphaned_locked(p->group->pgid)) {
-            mask |= 1UL << i;
+            p->group->orphan_watch = true;
         }
     }
-    return mask;
 }
 
 // Nobody can continue a stopped group once it is orphaned, so wake it with SIGHUP.
-void signal_orphaned_groups_locked(uint64_t stopped)
+void signal_orphaned_groups_locked(void)
 {
     struct ksiginfo info = {.code = SI_KERNEL};
-    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
-        struct proc_group *g = (stopped >> i & 1) ? procs[i].group : NULL;
-        if (g && !g->dead && pgrp_orphaned_locked(g->pgid)) {
+    for_each_proc(p) {
+        struct proc_group *g = p->is_thread ? NULL : p->group;
+        if (!g || !g->orphan_watch) {
+            continue;
+        }
+        g->orphan_watch = false;
+        if (!g->dead && pgrp_orphaned_locked(g->pgid)) {
             send_locked(NULL, g, SIGHUP, &info, NULL);
             send_locked(NULL, g, SIGCONT, &info, NULL);
         }
@@ -474,8 +468,7 @@ void signal_orphaned_groups_locked(uint64_t stopped)
 
 bool pgrp_in_session_locked(int pgid, int sid)
 {
-    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
-        const struct process *p = &procs[i];
+    for_each_proc(p) {
         if (p->state != PROC_UNUSED && !p->is_thread && p->group && p->group->pgid == pgid &&
             p->group->sid == sid) {
             return true;
@@ -596,9 +589,9 @@ static void stop_group_locked(struct process *p, int sig)
     g->stop_sig = sig;
     g->stop_report = true;
     g->cont_report = false;
-    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
-        if (procs[i].group == g && &procs[i] != p) {
-            interrupt_locked(&procs[i]);
+    for_each_proc(q) {
+        if (q->group == g && q != p) {
+            interrupt_locked(q);
         }
     }
     smp_kick_others();

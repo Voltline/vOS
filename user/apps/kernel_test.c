@@ -17,6 +17,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
@@ -489,11 +490,71 @@ static int t_membarrier(void)
     return 0;
 }
 
+static int t_capacity(void)
+{
+    // Descriptor tables grow to RLIMIT_NOFILE: 1024 by default, up to 4096.
+    struct rlimit rl, old;
+    CHECK(getrlimit(RLIMIT_NOFILE, &old) == 0 && old.rlim_cur == 1024 && old.rlim_max == 4096);
+    rl.rlim_cur = 4097;
+    rl.rlim_max = 4097;
+    CHECK(setrlimit(RLIMIT_NOFILE, &rl) == -1 && errno == EPERM);
+    rl.rlim_cur = 4096;
+    rl.rlim_max = 4096;
+    CHECK(setrlimit(RLIMIT_NOFILE, &rl) == 0);
+    int null = open("/dev/null", O_RDONLY);
+    CHECK(null >= 0);
+    int opened = 0;
+    while (open("/dev/null", O_RDONLY) >= 0) opened++;
+    CHECK(errno == EMFILE && opened > 4000 && opened < 4096);
+    for (int fd = 4095; fd > null; fd--) close(fd);
+    CHECK(dup2(null, 4095) == 4095 && dup2(null, 4096) == -1 && errno == EBADF);
+    CHECK(fcntl(null, F_DUPFD, 3000) == 3000);
+    char link[32];
+    // Descriptors of files that are not terminals or directories read as /dev/fd/N.
+    CHECK(readlink("/proc/self/fd/4095", link, sizeof(link)) == 12 && memcmp(link, "/dev/fd/4095", 12) == 0);
+    int viafd = open("/dev/fd/3000", O_RDONLY);
+    CHECK(viafd >= 0);
+    close(viafd);
+
+    // select() and poll() on high descriptors.
+    int p[2];
+    CHECK(pipe(p) == 0 && write(p[1], "x", 1) == 1);
+    CHECK(dup2(p[0], 1000) == 1000 && dup2(p[0], 4000) == 4000);
+    fd_set rd;
+    FD_ZERO(&rd);
+    FD_SET(1000, &rd);
+    struct timeval tv = {0, 0};
+    CHECK(select(1001, &rd, NULL, NULL, &tv) == 1 && FD_ISSET(1000, &rd));
+    struct pollfd pfd = {.fd = 4000, .events = POLLIN};
+    CHECK(poll(&pfd, 1, 0) == 1 && (pfd.revents & POLLIN));
+    for (int fd = 4095; fd > 2; fd--) close(fd);
+    CHECK(setrlimit(RLIMIT_NOFILE, &old) == 0 && open("/dev/null", O_RDONLY) == 3);
+    close(3);
+
+    // Hundreds of processes at once, beyond the old table of 64.
+    enum { N = 300 };
+    static pid_t kids[N];
+    CHECK(pipe(p) == 0);
+    for (int i = 0; i < N; i++) {
+        kids[i] = fork();
+        if (kids[i] == 0) {
+            char c;
+            close(p[1]);
+            _exit(read(p[0], &c, 1) == 0 ? 0 : 1);
+        }
+        CHECK(kids[i] > 0);
+    }
+    close(p[0]);
+    close(p[1]);
+    for (int i = 0; i < N; i++) CHECK(wait_status(kids[i]) == 0);
+    return 0;
+}
+
 static const struct { const char *name; int (*fn)(void); } tests[] = {
     {"mask", t_mask}, {"fpu", t_fpu}, {"fault", t_fault}, {"status", t_status},
     {"interrupt", t_interrupt}, {"pipe", t_pipe}, {"jobs", t_jobs}, {"threads", t_threads},
     {"spawn", t_spawn}, {"tcp", t_tcp}, {"time", t_time}, {"protect", t_protect},
-    {"membarrier", t_membarrier},
+    {"membarrier", t_membarrier}, {"capacity", t_capacity},
 };
 
 int main(int argc, char **argv)

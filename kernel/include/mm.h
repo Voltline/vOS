@@ -23,12 +23,18 @@
 
 #define SATP_MODE_SV39 (8UL << 60)
 
-// Device registers live in a kernel-only window above RAM, so they never collide with
-// user address space (which spans 0x0..0x80000000).
-#define MMIO_VA(pa) (0xC0000000UL + (pa))
+// The kernel owns 0x80000000..0x200000000 in every address space (see proc.h): RAM is
+// identity-mapped from 0x80000000 up to RAM_MAX_END, and device registers sit in a 1 GiB window
+// after it.
+#define RAM_MAX_END     0x180000000UL // 4 GiB of RAM
+#define MMIO_WINDOW     0x180000000UL
+#define MMIO_VA(pa)     (MMIO_WINDOW + (pa))
 
 // Physical Memory Manager (4 KiB page frames)
-void pmm_init(void);
+// Takes RAM from the device tree; the bitmap and reference counts go at its start.
+void pmm_init(const uint8_t *dtb);
+// The physical range the PMM manages, including its own metadata.
+void pmm_range(paddr_t *start, paddr_t *end);
 paddr_t alloc_page(void);
 paddr_t alloc_pages(size_t count);     // Panics when out of memory
 paddr_t alloc_pages_try(size_t count); // Returns 0 when out of memory

@@ -5,7 +5,7 @@
 
 #include "common.h"
 
-#define SMP_MAX_HARTS 4
+#define SMP_MAX_HARTS 8
 
 struct process;
 

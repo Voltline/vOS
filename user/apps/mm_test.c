@@ -46,15 +46,23 @@ static long resident_kb(void)
     return rss * 4;
 }
 
-static long free_kb(void)
+static long meminfo_kb(const char *field)
 {
-    char line[128];
-    long kb = -1;
+    char line[128], name[32];
+    long kb = -1, value;
     FILE *f = fopen("/proc/meminfo", "r");
-    while (f && fgets(line, sizeof(line), f)) if (sscanf(line, "MemAvailable: %ld", &kb) == 1) break;
+    while (f && fgets(line, sizeof(line), f)) {
+        if (sscanf(line, "%31[^:]: %ld", name, &value) == 2 && strcmp(name, field) == 0) {
+            kb = value;
+            break;
+        }
+    }
     if (f) fclose(f);
     return kb;
 }
+
+static long free_kb(void) { return meminfo_kb("MemAvailable"); }
+static size_t ram_mb(void) { return (size_t)meminfo_kb("MemTotal") / 1024; }
 
 // Run fn(arg) in a child and return its wait status.
 static int in_child(int (*fn)(void *), void *arg)
@@ -276,15 +284,16 @@ static int t_remap(void)
 static int eat(void *arg)
 {
     (void)arg;
-    // Each allocation is refused cleanly once memory runs out.
-    size_t total = 0;
+    // Each allocation is refused cleanly once memory runs out, after most of RAM.
+    size_t total = 0, ram = ram_mb();
     for (;;) {
         char *volatile p = malloc(4 * MB); // volatile: keep the compiler from eliding it
         if (!p) break;
-        memset(p, 1, 4 * MB);
+        for (size_t off = 0; off < 4 * MB; off += PAGE) p[off] = 1; // Touch every page
         total += 4;
     }
-    return total > 100 && total < 256 && errno == ENOMEM ? 0 : 1;
+    if (!(total > ram * 4 / 10 && total < ram && errno == ENOMEM)) { printf("  eat: %zu of %zu MiB, errno %d\n", total, ram, errno); fflush(stdout); }
+    return total > ram * 4 / 10 && total < ram && errno == ENOMEM ? 0 : 1;
 }
 
 // Passing the caller's frame down keeps the compiler from turning this into a loop.
@@ -303,19 +312,24 @@ static int overflow(void *arg)
 static int t_exhaust(void)
 {
     long before = free_kb();
-    FAILS(anon(1024 * MB, PROT_READ | PROT_WRITE, MAP_PRIVATE), ENOMEM);
-    char *reserve = anon(1024 * MB, PROT_NONE, MAP_PRIVATE); // Address space alone is free
+    size_t twice = 2 * ram_mb() * MB; // More than RAM, whatever its size
+    FAILS(anon(twice, PROT_READ | PROT_WRITE, MAP_PRIVATE), ENOMEM);
+    char *reserve = anon(twice, PROT_NONE, MAP_PRIVATE); // Address space alone is free
     CHECK(reserve != MAP_FAILED && mprotect(reserve, MB, PROT_READ | PROT_WRITE) == 0);
     reserve[0] = 1;
-    FAILS(mprotect(reserve, 1024 * MB, PROT_READ | PROT_WRITE), ENOMEM);
-    CHECK(munmap(reserve, 1024 * MB) == 0);
-    for (int i = 0; i < 2; i++) CHECK(in_child(eat, NULL) == 0);
+    FAILS(mprotect(reserve, twice, PROT_READ | PROT_WRITE), ENOMEM);
+    CHECK(munmap(reserve, twice) == 0);
+    for (int i = 0; i < 2; i++) {
+        int st = in_child(eat, NULL);
+        if (st != 0) printf("  eat: status %#x\n", st);
+        CHECK(st == 0);
+    }
     int shallow = 100, deep = 200; // 6.4 MiB and 12.8 MiB of an 8 MiB stack
     CHECK(in_child(overflow, &shallow) == 0);
     int st = in_child(overflow, &deep);
     CHECK(WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV);
     // fork() must fail rather than overcommit.
-    size_t half = 150 * MB;
+    size_t half = ram_mb() * 6 / 10 * MB; // Fits once, not twice
     char *big = anon(half, PROT_READ | PROT_WRITE, MAP_PRIVATE);
     CHECK(big != MAP_FAILED);
     FAILS(fork(), ENOMEM);

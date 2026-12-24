@@ -64,7 +64,10 @@ static paddr_t alloc_user_page(void)
 
 static bool commit(size_t pages)
 {
-    uint64_t limit = pmm_total_pages() - 4 * USER_RESERVE_PAGES;
+    // Leave room for what commitments do not count: page tables, mapped program text, and the
+    // kernel. Page tables alone grow with the memory committed, so the margin grows with RAM.
+    uint64_t total = pmm_total_pages();
+    uint64_t limit = total - 4 * USER_RESERVE_PAGES - total / 16;
     if (__atomic_add_fetch(&committed_pages, pages, __ATOMIC_RELAXED) > limit) {
         __atomic_sub_fetch(&committed_pages, pages, __ATOMIC_RELAXED);
         return false;

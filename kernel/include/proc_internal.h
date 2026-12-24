@@ -6,7 +6,10 @@
 #include "proc.h"
 
 // Lock order: tty / net / pipe / mutex locks -> proc_lock -> pmm / kheap.
-extern struct process procs[PROC_MAX];
+// Every process and thread except the idle contexts, newest first (protected by proc_lock).
+extern struct process *proc_list;
+extern int proc_count;
+#define for_each_proc(p) for (struct process *p = proc_list; p; p = p->next_proc)
 extern struct spinlock proc_lock;
 extern int proc_last_pid;
 
@@ -34,6 +37,8 @@ void signal_notify_parent_locked(struct process *p, int code, int status);
 struct process *proc_find_locked(int tgid);
 struct process *proc_find_thread_locked(const struct proc_group *g, int tid); // Live thread
 void proc_reap_locked(void);
-uint64_t signal_stopped_groups_locked(int sid);
-void signal_orphaned_groups_locked(uint64_t stopped);
+// Marks the stopped groups of the session that are not orphaned yet.
+void signal_mark_stopped_groups_locked(int sid);
+// Sends SIGHUP and SIGCONT to marked groups that are orphaned now, and clears the marks.
+void signal_orphaned_groups_locked(void);
 bool pgrp_in_session_locked(int pgid, int sid);

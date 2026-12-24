@@ -10,8 +10,12 @@
 #include "syscall.h"
 #include "tty.h"
 
-struct process procs[PROC_MAX];
+struct process *proc_list;
+int proc_count;
+static struct process idle_procs[SMP_MAX_HARTS];
 int proc_last_pid = 0;
+
+static void fd_table_free(struct proc_group *g);
 
 static void user_proc_trampoline(void)
 {
@@ -24,8 +28,7 @@ static void user_proc_trampoline(void)
 
 struct process *proc_find_locked(int tgid)
 {
-    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
-        struct process *p = &procs[i];
+    for_each_proc(p) {
         if (p->state != PROC_UNUSED && !p->is_thread && p->tgid == tgid && p->group && tgid > 0) {
             return p;
         }
@@ -35,8 +38,7 @@ struct process *proc_find_locked(int tgid)
 
 struct process *proc_find_thread_locked(const struct proc_group *g, int tid)
 {
-    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
-        struct process *p = &procs[i];
+    for_each_proc(p) {
         if (p->group == g && p->pid == tid && p->state != PROC_UNUSED && p->state != PROC_EXITED &&
             p->state != PROC_ZOMBIE_THREAD) {
             return p;
@@ -51,10 +53,20 @@ static void release_slot_locked(struct process *p)
     paddr_t kstack = p->kstack;
     struct proc_group *g = p->group;
     signal_discard_locked(&p->pending, ~0UL);
-    memset(p, 0, sizeof(*p));
+    if (p->prev_proc) {
+        p->prev_proc->next_proc = p->next_proc;
+    } else {
+        proc_list = p->next_proc;
+    }
+    if (p->next_proc) {
+        p->next_proc->prev_proc = p->prev_proc;
+    }
+    proc_count--;
+    kfree(p);
     free_pages(kstack, PROC_KSTACK_PAGES);
     if (--g->refcount == 0) {
         signal_discard_locked(&g->pending, ~0UL);
+        fd_table_free(g);
         kfree(g->cmdline);
         kfree(g->exe_path);
         kfree(g);
@@ -65,8 +77,8 @@ static void release_slot_locked(struct process *p)
 // current on some hart has not left its kernel stack yet and must be skipped.
 void proc_reap_locked(void)
 {
-    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
-        struct process *p = &procs[i];
+    for (struct process *p = proc_list, *next; p; p = next) {
+        next = p->next_proc;
         if (p->state != PROC_ZOMBIE_THREAD &&
             !(p->state == PROC_EXITED && p->auto_reap && p->group->dead)) {
             continue;
@@ -84,21 +96,27 @@ void proc_reap_locked(void)
 static struct process *alloc_slot_locked(void)
 {
     proc_reap_locked();
-    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
-        if (procs[i].state == PROC_UNUSED) {
-            memset(&procs[i], 0, sizeof(procs[i]));
-            return &procs[i];
-        }
+    if (proc_count >= PROC_MAX) {
+        return NULL;
     }
-    return NULL;
+    struct process *p = kzalloc(sizeof(*p));
+    if (!p) {
+        return NULL;
+    }
+    p->next_proc = proc_list;
+    if (proc_list) {
+        proc_list->prev_proc = p;
+    }
+    proc_list = p;
+    proc_count++;
+    return p;
 }
 
 void proc_init(void)
 {
-    memset(procs, 0, sizeof(procs));
     uint64_t h = smp_boot_hartid();
     struct cpu *c = smp_cpu_by_id(h);
-    struct process *idle = &procs[h];
+    struct process *idle = &idle_procs[h];
     idle->pid = 0;
     idle->tgid = 0;
     idle->state = PROC_RUNNING;
@@ -111,7 +129,7 @@ void proc_init_secondary(uint64_t hartid)
 {
     spin_lock(&proc_lock);
     struct cpu *c = smp_cpu_by_id(hartid);
-    struct process *idle = &procs[hartid];
+    struct process *idle = &idle_procs[hartid];
     memset(idle, 0, sizeof(*idle));
     idle->pid = 0;
     idle->tgid = 0;
@@ -127,6 +145,103 @@ struct process *proc_current(void)
     return smp_cpu()->current;
 }
 
+// Make room in the descriptor table for `fd`. Called with g->lock held.
+static bool fd_reserve_locked(struct proc_group *g, int fd)
+{
+    if (fd < g->fd_cap) {
+        return true;
+    }
+    int cap = g->fd_cap ? g->fd_cap : PROC_FDS_INITIAL;
+    while (cap <= fd) {
+        cap *= 2;
+    }
+    if (fd >= PROC_MAX_FDS) {
+        return false;
+    }
+    cap = cap > PROC_MAX_FDS ? PROC_MAX_FDS : cap;
+    struct file **fds = kzalloc((size_t)cap * sizeof(*fds));
+    uint8_t *flags = kzalloc((size_t)cap);
+    if (!fds || !flags) {
+        kfree(fds);
+        kfree(flags);
+        return false;
+    }
+    if (g->fd_cap) {
+        memcpy(fds, g->fds, (size_t)g->fd_cap * sizeof(*fds));
+        memcpy(flags, g->fd_flags, (size_t)g->fd_cap);
+    }
+    kfree(g->fds);
+    kfree(g->fd_flags);
+    g->fds = fds;
+    g->fd_flags = flags;
+    g->fd_cap = cap;
+    return true;
+}
+
+// The lowest free descriptor at or above `min`, below the soft limit, with room made for it.
+// Returns -EMFILE if there is none. Called with g->lock held.
+static int fd_find_free_locked(struct proc_group *g, int min)
+{
+    int limit = (int)g->nofile_cur;
+    for (int fd = min; fd < limit; fd++) {
+        if (fd >= g->fd_cap) {
+            return fd_reserve_locked(g, fd) ? fd : -EMFILE;
+        }
+        if (!g->fds[fd]) {
+            return fd;
+        }
+    }
+    return -EMFILE;
+}
+
+static struct file *fd_slot_locked(const struct proc_group *g, int fd)
+{
+    return fd >= 0 && fd < g->fd_cap ? g->fds[fd] : NULL;
+}
+
+// A new group's descriptor table: empty, with the given limits.
+static void fd_table_init(struct proc_group *g, int cap, uint64_t cur, uint64_t max)
+{
+    g->nofile_cur = cur;
+    g->nofile_max = max;
+    if (!fd_reserve_locked(g, cap - 1)) {
+        PANIC("fd_table_init: out of memory");
+    }
+}
+
+static void fd_table_free(struct proc_group *g)
+{
+    kfree(g->fds);
+    kfree(g->fd_flags);
+    g->fds = NULL;
+    g->fd_flags = NULL;
+    g->fd_cap = 0;
+}
+
+int proc_nofile_limit(const uint64_t *new_lim, uint64_t *old_lim)
+{
+    struct proc_group *g = proc_current()->group;
+    spin_lock(&g->lock);
+    if (old_lim) {
+        old_lim[0] = g->nofile_cur;
+        old_lim[1] = g->nofile_max;
+    }
+    if (new_lim) {
+        if (new_lim[0] > new_lim[1] || new_lim[1] > PROC_MAX_FDS) {
+            spin_unlock(&g->lock);
+            return new_lim[0] > new_lim[1] ? -EINVAL : -EPERM;
+        }
+        if (new_lim[1] > g->nofile_max && g->euid != 0) {
+            spin_unlock(&g->lock);
+            return -EPERM;
+        }
+        g->nofile_cur = new_lim[0];
+        g->nofile_max = new_lim[1];
+    }
+    spin_unlock(&g->lock);
+    return 0;
+}
+
 int proc_fd_alloc_flags(struct process *p, struct file *f, uint8_t fd_flags)
 {
     if (!p || !p->group) {
@@ -134,24 +249,22 @@ int proc_fd_alloc_flags(struct process *p, struct file *f, uint8_t fd_flags)
     }
     struct proc_group *g = p->group;
     spin_lock(&g->lock);
-    for (int fd = 0; fd < PROC_MAX_FDS; fd++) {
-        if (!g->fds[fd]) {
-            g->fds[fd] = f;
-            g->fd_flags[fd] = fd_flags;
-            spin_unlock(&g->lock);
-            return fd;
-        }
+    int fd = fd_find_free_locked(g, 0);
+    if (fd >= 0) {
+        g->fds[fd] = f;
+        g->fd_flags[fd] = fd_flags;
     }
     spin_unlock(&g->lock);
-    return -EMFILE;
+    return fd;
 }
 
 bool proc_fd_available(struct process *p)
 {
     struct proc_group *g = p->group;
-    bool found = false;
     spin_lock(&g->lock);
-    for (int fd = 0; fd < PROC_MAX_FDS && !found; fd++) {
+    int limit = (int)g->nofile_cur;
+    bool found = limit > g->fd_cap;
+    for (int fd = 0; fd < g->fd_cap && fd < limit && !found; fd++) {
         found = g->fds[fd] == NULL;
     }
     spin_unlock(&g->lock);
@@ -166,11 +279,11 @@ int proc_fd_alloc(struct process *p, struct file *f)
 struct file *proc_fd_ref(int fd)
 {
     struct proc_group *g = proc_current()->group;
-    if (!g || fd < 0 || fd >= PROC_MAX_FDS) {
+    if (!g || fd < 0) {
         return NULL;
     }
     spin_lock(&g->lock);
-    struct file *f = vfs_dup(g->fds[fd]);
+    struct file *f = vfs_dup(fd_slot_locked(g, fd));
     spin_unlock(&g->lock);
     return f;
 }
@@ -178,7 +291,13 @@ struct file *proc_fd_ref(int fd)
 bool proc_fd_is_open(int fd)
 {
     struct proc_group *g = proc_current()->group;
-    return g && fd >= 0 && fd < PROC_MAX_FDS && g->fds[fd] != NULL;
+    if (!g) {
+        return false;
+    }
+    spin_lock(&g->lock);
+    bool open = fd_slot_locked(g, fd) != NULL;
+    spin_unlock(&g->lock);
+    return open;
 }
 
 struct file *proc_fd_get(struct process *p, int fd)
@@ -203,20 +322,24 @@ void proc_release_held(void)
 
 int proc_fd_get_flags(struct process *p, int fd)
 {
-    if (!p || !p->group || fd < 0 || fd >= PROC_MAX_FDS || !p->group->fds[fd]) {
-        return -EBADF;
-    }
-    return (int)p->group->fd_flags[fd];
-}
-
-int proc_fd_set_flags(struct process *p, int fd, uint8_t fd_flags)
-{
-    if (!p || !p->group || fd < 0 || fd >= PROC_MAX_FDS) {
+    if (!p || !p->group) {
         return -EBADF;
     }
     struct proc_group *g = p->group;
     spin_lock(&g->lock);
-    if (!g->fds[fd]) {
+    int ret = fd_slot_locked(g, fd) ? (int)g->fd_flags[fd] : -EBADF;
+    spin_unlock(&g->lock);
+    return ret;
+}
+
+int proc_fd_set_flags(struct process *p, int fd, uint8_t fd_flags)
+{
+    if (!p || !p->group) {
+        return -EBADF;
+    }
+    struct proc_group *g = p->group;
+    spin_lock(&g->lock);
+    if (!fd_slot_locked(g, fd)) {
         spin_unlock(&g->lock);
         return -EBADF;
     }
@@ -227,12 +350,12 @@ int proc_fd_set_flags(struct process *p, int fd, uint8_t fd_flags)
 
 int proc_fd_close(struct process *p, int fd)
 {
-    if (!p || !p->group || fd < 0 || fd >= PROC_MAX_FDS) {
+    if (!p || !p->group) {
         return -EBADF;
     }
     struct proc_group *g = p->group;
     spin_lock(&g->lock);
-    struct file *f = g->fds[fd];
+    struct file *f = fd_slot_locked(g, fd);
     if (!f) {
         spin_unlock(&g->lock);
         return -EBADF;
@@ -249,26 +372,28 @@ int proc_fd_close(struct process *p, int fd)
 
 int proc_fd_dup_min(struct process *p, int oldfd, int min_fd, bool cloexec)
 {
-    if (!p || !p->group || min_fd < 0 || min_fd >= PROC_MAX_FDS) {
+    if (!p || !p->group || min_fd < 0) {
         return -EINVAL;
     }
     struct proc_group *g = p->group;
     spin_lock(&g->lock);
-    struct file *f = (oldfd >= 0 && oldfd < PROC_MAX_FDS) ? g->fds[oldfd] : NULL;
+    struct file *f = fd_slot_locked(g, oldfd);
     if (!f) {
         spin_unlock(&g->lock);
         return -EBADF;
     }
-    for (int fd = min_fd; fd < PROC_MAX_FDS; fd++) {
-        if (!g->fds[fd]) {
-            g->fds[fd] = vfs_dup(f);
-            g->fd_flags[fd] = cloexec ? FD_CLOEXEC : 0;
-            spin_unlock(&g->lock);
-            return fd;
-        }
+    if ((uint64_t)min_fd >= g->nofile_cur) {
+        spin_unlock(&g->lock);
+        return -EINVAL;
+    }
+    int fd = fd_find_free_locked(g, min_fd);
+    if (fd >= 0) {
+        // Growing the table may have moved it, but not the file.
+        g->fds[fd] = vfs_dup(f);
+        g->fd_flags[fd] = cloexec ? FD_CLOEXEC : 0;
     }
     spin_unlock(&g->lock);
-    return -EMFILE;
+    return fd;
 }
 
 int proc_fd_dup(struct process *p, int oldfd)
@@ -279,7 +404,7 @@ int proc_fd_dup(struct process *p, int oldfd)
 int proc_fd_dup3(struct process *p, int oldfd, int newfd, bool cloexec)
 {
     struct proc_group *g = p->group;
-    if (newfd < 0 || newfd >= PROC_MAX_FDS || !proc_fd_is_open(oldfd)) {
+    if (newfd < 0 || (uint64_t)newfd >= g->nofile_cur || !proc_fd_is_open(oldfd)) {
         return -EBADF;
     }
     if (oldfd == newfd) {
@@ -290,6 +415,11 @@ int proc_fd_dup3(struct process *p, int oldfd, int newfd, bool cloexec)
         return -EBADF;
     }
     spin_lock(&g->lock);
+    if (!fd_reserve_locked(g, newfd)) {
+        spin_unlock(&g->lock);
+        vfs_close(f);
+        return -EMFILE;
+    }
     struct file *prev = g->fds[newfd];
     g->fds[newfd] = f;
     g->fd_flags[newfd] = cloexec ? FD_CLOEXEC : 0;
@@ -357,9 +487,10 @@ static void proc_init_stdio(struct proc_group *g)
 // Release a process that was never started.
 static void discard_group(struct proc_group *g)
 {
-    for (int fd = 0; fd < PROC_MAX_FDS; fd++) {
+    for (int fd = 0; fd < g->fd_cap; fd++) {
         vfs_close(g->fds[fd]);
     }
+    fd_table_free(g);
     vnode_put(g->cwd);
     if (g->mm) {
         mm_destroy(g->mm);
@@ -602,6 +733,7 @@ int proc_spawn_path_env(const char *path, int argc, const char *const *argv,
 
     struct proc_group *g = (struct proc_group *)kzalloc(sizeof(struct proc_group));
     spin_init(&g->lock, "proc_group");
+    fd_table_init(g, PROC_FDS_INITIAL, PROC_NOFILE_SOFT, PROC_MAX_FDS);
     g->refcount = 1;
     g->live = 1;
     g->umask = 0022;
@@ -691,7 +823,8 @@ static int proc_fork_impl(struct trap_frame *parent_tf, uint64_t flags, vaddr_t 
     cg->sid = pg->sid;
     cg->no_ctty = pg->no_ctty;
     memcpy(cg->sigactions, pg->sigactions, sizeof(cg->sigactions));
-    for (int fd = 0; fd < PROC_MAX_FDS; fd++) {
+    fd_table_init(cg, pg->fd_cap, pg->nofile_cur, pg->nofile_max);
+    for (int fd = 0; fd < pg->fd_cap; fd++) {
         if (pg->fds[fd]) {
             cg->fds[fd] = vfs_dup(pg->fds[fd]);
             cg->fd_flags[fd] = pg->fd_flags[fd];
@@ -827,8 +960,7 @@ static int stop_other_threads(void)
     }
     spin_lock(&proc_lock);
     g->exec_tid = p->pid;
-    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
-        struct process *t = &procs[i];
+    for_each_proc(t) {
         if (t != p && t->group == g && t->state == PROC_SLEEPING && t->sleep_intr) {
             sched_wake_locked(t, -EINTR);
         }
@@ -942,7 +1074,7 @@ static int execve_depth(struct trap_frame *tf, const char *path, int argc, const
 
     spin_lock(&g->lock);
     // Close FD_CLOEXEC descriptors.
-    for (int fd = 0; fd < PROC_MAX_FDS; fd++) {
+    for (int fd = 0; fd < g->fd_cap; fd++) {
         if (g->fds[fd] && (g->fd_flags[fd] & FD_CLOEXEC)) {
             struct file *cf = g->fds[fd];
             g->fds[fd] = NULL;
@@ -1006,8 +1138,7 @@ int proc_wait(int target_pid, int options, int *out_wstatus, struct ksiginfo *in
     spin_lock(&proc_lock);
     for (;;) {
         bool has_child = false;
-        for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
-            struct process *p = &procs[i];
+        for_each_proc(p) {
             if (!wait_matches(p, target_pid, cur)) {
                 continue;
             }
@@ -1068,8 +1199,7 @@ int proc_setpgid(int pid, int pgid)
     }
 
     spin_lock(&proc_lock);
-    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
-        struct process *p = &procs[i];
+    for_each_proc(p) {
         if (p->state != PROC_UNUSED && !p->is_thread && p->tgid == target && p->group) {
             const struct proc_group *g = p->group;
             int err = p != cur && p->tgid != cur->tgid && p->parent_pid != cur->tgid ? -ESRCH
@@ -1096,8 +1226,7 @@ int proc_getpgid(int pid)
     int target = (pid == 0) ? cur->tgid : pid;
 
     spin_lock(&proc_lock);
-    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
-        struct process *p = &procs[i];
+    for_each_proc(p) {
         if (p->state != PROC_UNUSED && !p->is_thread && p->tgid == target && p->group) {
             int pgid = p->group->pgid;
             spin_unlock(&proc_lock);
@@ -1114,8 +1243,7 @@ int proc_getsid(int pid)
     int target = (pid == 0) ? cur->tgid : pid;
 
     spin_lock(&proc_lock);
-    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
-        struct process *p = &procs[i];
+    for_each_proc(p) {
         if (p->state != PROC_UNUSED && !p->is_thread && p->tgid == target && p->group) {
             int sid = p->group->sid;
             spin_unlock(&proc_lock);
@@ -1154,8 +1282,7 @@ long proc_priority(int which, int who, bool set, int nice)
     nice = nice < -20 ? -20 : nice > 19 ? 19 : nice;
     long ret = -ESRCH;
     spin_lock(&proc_lock);
-    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
-        struct process *p = &procs[i];
+    for_each_proc(p) {
         struct proc_group *g = p->group;
         if (p->state == PROC_UNUSED || p->is_thread || !g || g->dead) {
             continue;
@@ -1196,8 +1323,7 @@ uint32_t proc_umask(uint32_t new_mask)
 // Hand children to init; those already dead or dying later are reaped automatically.
 static void reparent_children_locked(int tgid)
 {
-    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
-        struct process *p = &procs[i];
+    for_each_proc(p) {
         if (p->state == PROC_UNUSED || p->parent_pid != tgid || p->tgid == tgid) {
             continue;
         }
@@ -1236,7 +1362,7 @@ void proc_exit_thread(int wstatus)
             tty_session_exit(g->sid);
         }
         timers_release(g, true);
-        for (int fd = 0; fd < PROC_MAX_FDS; fd++) {
+        for (int fd = 0; fd < g->fd_cap; fd++) {
             if (g->fds[fd]) {
                 struct file *f = g->fds[fd];
                 g->fds[fd] = NULL;
@@ -1260,11 +1386,11 @@ void proc_exit_thread(int wstatus)
     spin_lock(&proc_lock);
     p->state = p->is_thread ? PROC_ZOMBIE_THREAD : PROC_EXITED;
     if (last) {
-        uint64_t stopped = signal_stopped_groups_locked(g->sid);
+        signal_mark_stopped_groups_locked(g->sid);
         g->dead = true;
         g->stopped = false;
         reparent_children_locked(p->tgid);
-        signal_orphaned_groups_locked(stopped);
+        signal_orphaned_groups_locked();
         int status = g->exit_status;
         bool killed = (status & 0x7f) != 0;
         signal_notify_parent_locked(proc_find_locked(g->tgid), killed ? CLD_KILLED : CLD_EXITED,
@@ -1282,8 +1408,7 @@ void proc_exit_group(int wstatus)
     if (!g->exiting) {
         g->exiting = true;
         g->exit_status = wstatus;
-        for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
-            struct process *p = &procs[i];
+        for_each_proc(p) {
             if (p->group == g && (p->state == PROC_STOPPED ||
                                   (p->state == PROC_SLEEPING && p->sleep_intr))) {
                 sched_wake_locked(p, -EINTR);

@@ -1009,20 +1009,23 @@ static long sys_ppoll(vaddr_t fds_va, size_t nfds, vaddr_t tmo_va, vaddr_t mask_
     return ret;
 }
 
+#define SELECT_WORDS (PROC_MAX_FDS / 64)
+
 struct select_args {
     int nfds;
-    uint64_t in[3]; // read, write, except
-    uint64_t out[3];
+    uint64_t in[3][SELECT_WORDS]; // read, write, except
+    uint64_t out[3][SELECT_WORDS];
 };
 
 static int select_scan(void *arg)
 {
     struct select_args *a = (struct select_args *)arg;
     int ready = 0;
-    a->out[0] = a->out[1] = a->out[2] = 0;
+    memset(a->out, 0, sizeof(a->out));
     for (int fd = 0; fd < a->nfds; fd++) {
-        uint64_t bit = 1UL << fd;
-        if (!((a->in[0] | a->in[1] | a->in[2]) & bit)) {
+        int w = fd / 64;
+        uint64_t bit = 1UL << (fd % 64);
+        if (!((a->in[0][w] | a->in[1][w] | a->in[2][w]) & bit)) {
             continue;
         }
         struct file *f = proc_fd_ref(fd);
@@ -1031,12 +1034,12 @@ static int select_scan(void *arg)
         }
         short rev = vfs_poll_events(f, POLLIN | POLLOUT);
         vfs_close(f);
-        if ((a->in[0] & bit) && (rev & (POLLIN | POLLHUP | POLLERR))) {
-            a->out[0] |= bit;
+        if ((a->in[0][w] & bit) && (rev & (POLLIN | POLLHUP | POLLERR))) {
+            a->out[0][w] |= bit;
             ready++;
         }
-        if ((a->in[1] & bit) && (rev & (POLLOUT | POLLERR))) {
-            a->out[1] |= bit;
+        if ((a->in[1][w] & bit) && (rev & (POLLOUT | POLLERR))) {
+            a->out[1][w] |= bit;
             ready++;
         }
     }
@@ -1049,28 +1052,35 @@ static long sys_pselect6(int nfds, const vaddr_t set_vas[3], vaddr_t tmo_va, vad
         return -EINVAL;
     }
     struct process *p = proc_current();
-    struct select_args args = {.nfds = nfds < PROC_MAX_FDS ? nfds : PROC_MAX_FDS};
-    for (int i = 0; i < 3; i++) {
-        if (set_vas[i] && !copy_from_user(p->root_pt, &args.in[i], set_vas[i], sizeof(uint64_t))) {
-            return -EFAULT;
+    struct select_args *args = kzalloc(sizeof(*args));
+    if (!args) {
+        return -ENOMEM;
+    }
+    args->nfds = nfds < PROC_MAX_FDS ? nfds : PROC_MAX_FDS;
+    size_t bytes = (size_t)(args->nfds + 63) / 64 * sizeof(uint64_t); // Whole words, as Linux
+    long ret = 0;
+    for (int i = 0; i < 3 && ret == 0; i++) {
+        if (set_vas[i] && bytes && !copy_from_user(p->root_pt, args->in[i], set_vas[i], bytes)) {
+            ret = -EFAULT;
         }
     }
     uint64_t sigarg[2] = {0, 0}; // {mask pointer, size}
-    if (sig_va && !copy_from_user(p->root_pt, sigarg, sig_va, sizeof(sigarg))) {
-        return -EFAULT;
+    if (ret == 0 && sig_va && !copy_from_user(p->root_pt, sigarg, sig_va, sizeof(sigarg))) {
+        ret = -EFAULT;
     }
     uint64_t deadline;
-    long ret = parse_poll_args(tmo_va, sigarg[0], &deadline);
     if (ret == 0) {
-        ret = poll_wait(select_scan, &args, deadline);
+        ret = parse_poll_args(tmo_va, sigarg[0], &deadline);
     }
-    if (ret >= 0) {
-        for (int i = 0; i < 3; i++) {
-            if (set_vas[i] && !copy_to_user(p->root_pt, set_vas[i], &args.out[i], sizeof(uint64_t))) {
-                return -EFAULT;
-            }
+    if (ret == 0) {
+        ret = poll_wait(select_scan, args, deadline);
+    }
+    for (int i = 0; i < 3 && ret >= 0; i++) {
+        if (set_vas[i] && bytes && !copy_to_user(p->root_pt, set_vas[i], args->out[i], bytes)) {
+            ret = -EFAULT;
         }
     }
+    kfree(args);
     return ret;
 }
 
@@ -1565,15 +1575,31 @@ static long sys_membarrier(int cmd, unsigned flags)
     }
 }
 
-static long sys_getrlimit(int resource, vaddr_t old_va)
+static long sys_prlimit64(int pid, int resource, vaddr_t new_va, vaddr_t old_va)
 {
+    struct process *cur = proc_current();
+    if (pid != 0 && pid != cur->tgid) {
+        return -EPERM; // Only the calling process for now
+    }
     uint64_t lim[2] = {~0UL, ~0UL};
+    if (resource == 7) { // RLIMIT_NOFILE
+        uint64_t new_lim[2];
+        if (new_va && !copy_from_user(cur->root_pt, new_lim, new_va, sizeof(new_lim))) {
+            return -EFAULT;
+        }
+        int err = proc_nofile_limit(new_va ? new_lim : NULL, lim);
+        if (err) {
+            return err;
+        }
+        if (old_va != 0 && !copy_to_user(cur->root_pt, old_va, lim, sizeof(lim))) {
+            return -EFAULT;
+        }
+        return 0;
+    }
     if (resource == 3) { // RLIMIT_STACK
         lim[0] = lim[1] = USER_STACK_SIZE;
     } else if (resource == 6) { // RLIMIT_NPROC
-        lim[0] = lim[1] = PROC_MAX - SMP_MAX_HARTS;
-    } else if (resource == 7) { // RLIMIT_NOFILE
-        lim[0] = lim[1] = PROC_MAX_FDS;
+        lim[0] = lim[1] = PROC_MAX;
     } else if (resource == 11) { // RLIMIT_SIGPENDING
         lim[0] = lim[1] = SIGQUEUE_MAX;
     }
@@ -2113,7 +2139,7 @@ void syscall_dispatch(struct trap_frame *f)
         ret = sys_prctl((int)f->a0, f->a1);
         break;
     case SYS_prlimit64:
-        ret = sys_getrlimit((int)f->a1, (vaddr_t)f->a3);
+        ret = sys_prlimit64((int)f->a0, (int)f->a1, (vaddr_t)f->a2, (vaddr_t)f->a3);
         break;
     case SYS_getrandom:
         ret = sys_getrandom((vaddr_t)f->a0, (size_t)f->a1);

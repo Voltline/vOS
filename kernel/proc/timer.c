@@ -80,8 +80,7 @@ static bool cpu_clock_locked(int clock, uint64_t *ns)
 {
     int id = ~(clock >> 3);
     struct process *cur = proc_current();
-    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
-        struct process *p = &procs[i];
+    for_each_proc(p) {
         bool thread = (clock & CPUCLOCK_THREAD) != 0;
         if (p->state == PROC_UNUSED || (thread ? p->pid != id : p->is_thread || p->tgid != id)) {
             continue;
@@ -147,10 +146,9 @@ static int resolve_clock(int id, int *clock)
     *clock = CPUCLOCK(pid, id & 7);
     bool found = false;
     spin_lock(&proc_lock);
-    for (int i = SMP_MAX_HARTS; i < PROC_MAX && !found; i++) {
-        struct process *p = &procs[i];
-        found = p->state != PROC_UNUSED && p->pid == pid &&
-                ((id & CPUCLOCK_THREAD) ? p->group == cur->group : !p->is_thread);
+    for_each_proc(p) {
+        found = found || (p->state != PROC_UNUSED && p->pid == pid &&
+                ((id & CPUCLOCK_THREAD) ? p->group == cur->group : !p->is_thread));
     }
     spin_unlock(&proc_lock);
     return found ? 0 : -EINVAL;
@@ -220,8 +218,7 @@ long sys_clock_settime(int id, vaddr_t tp_va)
     realtime_offset = ns - monotonic_ns();
     // Absolute timers and sleeps follow the clock: recompute their deadlines.
     sched_wakeup_locked((uint64_t)(uintptr_t)&realtime_offset);
-    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
-        struct process *p = &procs[i];
+    for_each_proc(p) {
         if (p->state == PROC_SLEEPING && p->wake_realtime != 0 && p->wake_time != 0) {
             p->wake_time = clock_deadline(CLOCK_REALTIME, p->wake_realtime);
         }

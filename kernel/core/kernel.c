@@ -47,7 +47,7 @@ static void mm_self_test(void)
     }
 
     paddr_t backing_pa = alloc_page();
-    vaddr_t test_va = 0x100000000UL;
+    vaddr_t test_va = 0x3000000000UL; // Unused in the kernel table, outside RAM and MMIO
     paddr_t root_pt = vmm_kernel_root();
 
     vmm_map_page(root_pt, test_va, backing_pa, PTE_R | PTE_W);
@@ -102,7 +102,7 @@ void kernel_main(uint64_t boot_hartid, const uint8_t *dtb)
         random_mix(dtb, dtb_size < 0x100000 ? dtb_size : 0x100000);
     }
 
-    pmm_init();
+    pmm_init(dtb);
     printf("[INIT] PMM ready: %lu pages (%lu MiB)\n",
            pmm_total_pages(), (pmm_total_pages() * PAGE_SIZE) / (1024 * 1024));
 

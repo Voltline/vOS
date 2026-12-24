@@ -40,10 +40,6 @@ SECTIONS {
     . = ALIGN(4096);
     __data_end = .;
 
+    /* Free RAM runs from here to the end of RAM that the device tree reports. */
     __free_ram = .;
-    /* Reserve 256 MiB of contiguous physical RAM for the page frame allocator.
-     * On QEMU virt (-m 512M, 0x80000000..0xA0000000), this stays well below
-     * the OpenSBI-placed FDT/DTB region near the top of RAM. */
-    . += 256 * 1024 * 1024;
-    __free_ram_end = .;
 }

@@ -9,7 +9,6 @@
 extern char __text_start[], __text_end[];
 extern char __rodata_start[], __rodata_end[];
 extern char __data_start[], __data_end[];
-extern char __free_ram[], __free_ram_end[];
 
 // QEMU virt MMIO: goldfish RTC, PLIC (through the S-mode contexts of 4 harts), and (UART0 at 0x10000000, VirtIO0..7 at 0x10001000..0x10008000)
 #define VIRT_MMIO_BASE  0x10000000UL
@@ -57,7 +56,8 @@ paddr_t vmm_create_table(void)
 
 bool vmm_is_kernel_slot(size_t index)
 {
-    return index == 2 || index == 3; // RAM at 0x80000000 and the MMIO window at 0xC0000000
+    // 1 GiB slots of RAM from 0x80000000, and the MMIO window.
+    return (index >= 2 && index < RAM_MAX_END >> 30) || index == MMIO_WINDOW >> 30;
 }
 
 // Create a root page table for a user address space. The kernel stays mapped, inaccessible to
@@ -256,8 +256,8 @@ void vmm_init(void)
     paddr_t rodata_end = (paddr_t)(uintptr_t)__rodata_end;
     paddr_t data_start = (paddr_t)(uintptr_t)__data_start;
     paddr_t data_end = (paddr_t)(uintptr_t)__data_end;
-    paddr_t free_ram = (paddr_t)(uintptr_t)__free_ram;
-    paddr_t free_ram_end = (paddr_t)(uintptr_t)__free_ram_end;
+    paddr_t free_ram, free_ram_end;
+    pmm_range(&free_ram, &free_ram_end);
 
     // Identity-map kernel sections with strict W^X permissions.
     vmm_map_range(kernel_root_pt, text_start, text_start,

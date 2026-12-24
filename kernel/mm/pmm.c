@@ -1,17 +1,22 @@
 // FILE: kernel/pmm.c
 // Bitmap-based physical page frame allocator (4 KiB granularity)
 
+#include "fdt.h"
 #include "kernel.h"
 #include "mm.h"
 #include "smp.h"
 
-extern char __free_ram[], __free_ram_end[];
+extern char __free_ram[];
 
-// Supports up to 256 MiB of managed physical RAM (65536 pages -> 8 KiB bitmap).
-#define PMM_MAX_PAGES 65536UL
+// RAM beyond what the kernel maps is left unused.
+#define PMM_RAM_LIMIT RAM_MAX_END
+// Without a device tree, use only the first 128 MiB, which every supported machine has.
+#define PMM_FALLBACK_END 0x88000000UL
 
-static uint8_t page_bitmap[PMM_MAX_PAGES / 8];
-static uint16_t page_ref[PMM_MAX_PAGES]; // Meaningful for allocated pages
+// The bitmap and reference counts live at the start of free RAM, sized for the RAM found.
+static uint8_t *page_bitmap;
+static uint16_t *page_ref; // Meaningful for allocated pages
+static paddr_t managed_start, managed_end;
 static size_t next_free = 0;              // Where to start looking for a single page
 static paddr_t ram_base = 0;
 static size_t total_pages = 0;
@@ -33,24 +38,52 @@ static inline void bitmap_clear(size_t idx)
     page_bitmap[idx / 8] &= (uint8_t)~(1U << (idx % 8));
 }
 
-void pmm_init(void)
+void pmm_init(const uint8_t *dtb)
 {
     paddr_t start = align_up((paddr_t)(uintptr_t)__free_ram, PAGE_SIZE);
-    paddr_t end = (paddr_t)(uintptr_t)__free_ram_end & ~(PAGE_SIZE - 1);
-
-    if (end <= start) {
+    paddr_t end = PMM_FALLBACK_END;
+    struct fdt_memory mem;
+    if (fdt_read_memory(dtb, &mem)) {
+        end = mem.ram_base + mem.ram_size;
+        // Stop below anything reserved above the kernel, such as the DTB near the top of RAM.
+        for (size_t i = 0; i < mem.reserved_count; i++) {
+            paddr_t lo = mem.reserved[i].base, hi = lo + mem.reserved[i].size;
+            if (hi > start && lo < end) {
+                if (lo <= start) {
+                    start = align_up(hi, PAGE_SIZE);
+                } else {
+                    end = lo;
+                }
+            }
+        }
+    } else {
+        printf("[WARN] pmm: no usable device tree, using 128 MiB of RAM\n");
+    }
+    if (end > PMM_RAM_LIMIT) {
+        end = PMM_RAM_LIMIT;
+    }
+    end &= ~(PAGE_SIZE - 1);
+    if (end <= start + 2 * PAGE_SIZE) {
         PANIC("pmm_init: invalid free RAM range %lx..%lx", start, end);
     }
 
     size_t pages = (size_t)((end - start) / PAGE_SIZE);
-    if (pages > PMM_MAX_PAGES) {
-        pages = PMM_MAX_PAGES;
-    }
+    size_t meta = align_up(pages / 8 + 1 + pages * sizeof(uint16_t), PAGE_SIZE);
+    page_bitmap = (uint8_t *)(uintptr_t)start;
+    page_ref = (uint16_t *)(uintptr_t)(start + align_up(pages / 8 + 1, 8));
+    memset(page_bitmap, 0, meta);
 
-    ram_base = start;
-    total_pages = pages;
-    free_pages_count = pages;
-    memset(page_bitmap, 0, sizeof(page_bitmap));
+    managed_start = start;
+    managed_end = end;
+    ram_base = start + meta;
+    total_pages = (size_t)((end - ram_base) / PAGE_SIZE);
+    free_pages_count = total_pages;
+}
+
+void pmm_range(paddr_t *start, paddr_t *end)
+{
+    *start = managed_start;
+    *end = managed_end;
 }
 
 // Find `count` consecutive free pages, starting the search at `from`.

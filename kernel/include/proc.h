@@ -9,12 +9,14 @@
 #include "trap.h"
 #include "vfs.h"
 
-#define PROC_MAX          64
-#define PROC_MAX_FDS      64
+#define PROC_MAX          4096 // Processes and threads, a guard against fork bombs
+#define PROC_MAX_FDS      4096 // Hard limit of RLIMIT_NOFILE
+#define PROC_NOFILE_SOFT  1024 // Default soft limit, FD_SETSIZE for select()
+#define PROC_FDS_INITIAL  64   // Descriptor tables start this large and double
 #define PROC_ARG_MAX      131072UL // Total size of argument and environment strings
 #define PROC_MAX_ARGS     4096     // Entries in each of argv and envp
 #define PROC_CMDLINE_MAX  4096UL
-#define PROC_MAX_GROUPS   16
+#define PROC_MAX_GROUPS   256
 #define PROC_KSTACK_PAGES 4
 #define PROC_KSTACK_SIZE  (PROC_KSTACK_PAGES * 4096UL)
 
@@ -27,12 +29,12 @@
 
 // User virtual address layout (Sv39 low canonical half):
 //   0x00_00010000 ..               program, followed by the brk heap
-//   0x00_80000000 .. 0x01_00000000 kernel (RAM and device registers), not accessible
-//   0x01_00000000 ..               mmap region
+//   0x00_80000000 .. 0x02_00000000 kernel (RAM and device registers), not accessible
+//   0x02_00000000 ..               mmap region
 //   0x3f_ff7fe000 .. 0x3f_ffffe000 stack (populated on demand)
 //   0x3f_ffffe000                  signal return trampoline
 #define USER_BRK_LIMIT    0x80000000UL
-#define USER_MMAP_BASE    0x100000000UL
+#define USER_MMAP_BASE    0x200000000UL
 #define USER_STACK_TOP    0x3fffffe000UL
 #define USER_STACK_SIZE   (8UL * 1024 * 1024)
 #define USER_SIGTRAMP_VA  USER_STACK_TOP
@@ -209,6 +211,7 @@ struct proc_group {
     bool stopped;
     int stop_sig;
     bool stop_report; // Unreported WUNTRACED event
+    bool orphan_watch; // Stopped when a process of its session began to exit
     bool cont_report; // Unreported WCONTINUED event
     struct sigpending pending;
     struct ktimer itimers[ITIMER_COUNT];
@@ -229,8 +232,11 @@ struct proc_group {
     uint32_t gid, egid, sgid;
     int ngroups;
     uint32_t groups[PROC_MAX_GROUPS];
-    struct file *fds[PROC_MAX_FDS];
-    uint8_t fd_flags[PROC_MAX_FDS];
+    // Descriptor table, grown under `lock`; readers outside the owning thread take `lock`.
+    struct file **fds;
+    uint8_t *fd_flags;
+    int fd_cap;
+    uint64_t nofile_cur, nofile_max; // RLIMIT_NOFILE
     struct proc_sigaction sigactions[NSIG];
 };
 
@@ -278,6 +284,8 @@ struct process {
     uint64_t fp[33] __attribute__((aligned(16))); // f0..f31, fcsr
     struct cpu_context ctx;
     struct trap_frame *initial_tf;
+
+    struct process *next_proc, *prev_proc; // proc_list
 };
 
 void proc_init(void);
@@ -360,6 +368,8 @@ void siginfo_from_user(struct ksiginfo *info, const uint32_t in[32]);
 
 int proc_fd_alloc(struct process *p, struct file *f);
 bool proc_fd_available(struct process *p); // A descriptor is free at the moment
+// RLIMIT_NOFILE of the current process; new limits may be NULL.
+int proc_nofile_limit(const uint64_t *new_lim, uint64_t *old_lim);
 // Read or replace the 16-byte process name (comm) under the process lock.
 void proc_get_comm(struct process *p, char name[16]);
 void proc_set_comm(struct process *p, const char name[16]);

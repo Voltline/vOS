@@ -174,9 +174,9 @@ static char state_letter(const struct process *p)
     if (p->group->stopped) {
         return 'T';
     }
-    for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
-        if (procs[i].group == p->group &&
-            (procs[i].state == PROC_RUNNING || procs[i].state == PROC_RUNNABLE)) {
+    for_each_proc(q) {
+        if (q->group == p->group &&
+            (q->state == PROC_RUNNING || q->state == PROC_RUNNABLE)) {
             return 'R';
         }
     }
@@ -314,9 +314,9 @@ static const struct proc_file pid_files[] = {
 
 // A node is identified by its process (0 for system files) and file. Nodes come from a pool and
 // are recycled once nobody has them open, so an open file never changes identity.
-#define FILE_DIR  0xffU // The directory of a process
-#define FILE_SELF 0xfeU // The "self" symlink
-#define FILE_FD0  0x80U // Link of descriptor 0 in the "fd" directory; others follow
+#define FILE_DIR  0xffffU // The directory of a process
+#define FILE_SELF 0xfffeU // The "self" symlink
+#define FILE_FD0  0x100U // Link of descriptor 0 in the "fd" directory; others follow
 #define NODE_MAX  1024
 
 struct proc_node {
@@ -342,7 +342,7 @@ static struct proc_node *node_of(struct vnode *vn)
 
 static uint64_t node_ino(int pid, uint32_t file)
 {
-    return ((uint64_t)pid << 8 | file) + 2;
+    return ((uint64_t)pid << 16 | file) + 2;
 }
 
 static struct vnode *get_node(int pid, uint32_t file, uint32_t mode)
@@ -397,7 +397,8 @@ static struct vnode *get_fd_vnode(int pid, int fd)
     struct process *p = proc_find_locked(pid);
     if (p) {
         spin_lock(&p->group->lock);
-        vn = p->group->fds[fd] ? vnode_get(p->group->fds[fd]->vnode) : NULL;
+        struct proc_group *g = p->group;
+        vn = fd < g->fd_cap && g->fds[fd] ? vnode_get(g->fds[fd]->vnode) : NULL;
         spin_unlock(&p->group->lock);
     }
     spin_unlock(&proc_lock);
@@ -606,8 +607,7 @@ static ssize_t root_getdents64(struct vnode *dir, size_t *offset, void *buf, siz
         // Report processes in ascending order of PID.
         int next = 0;
         spin_lock(&proc_lock);
-        for (int i = SMP_MAX_HARTS; i < PROC_MAX; i++) {
-            const struct process *p = &procs[i];
+        for_each_proc(p) {
             if (p->state != PROC_UNUSED && !p->is_thread && p->group &&
                 p->tgid > (int)(*offset - ROOT_PIDS) && (next == 0 || p->tgid < next)) {
                 next = p->tgid;

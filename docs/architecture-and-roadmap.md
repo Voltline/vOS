@@ -310,16 +310,17 @@ vOS/
 
 ---
 
-### Phase 18: Closing the Kernel Gaps (Planned)
+### Phase 18: Closing the Kernel Gaps (In Progress)
 
 An audit after Phase 17 compared vOS with a general-purpose kernel. The items below are ordered by what they unblock; each lands with smoke tests and, where it helps, a ported program that depends on it. Work items within a step are independent unless noted.
 
-**Step 1: capacity.** Small fixed tables are the first wall users hit.
-- Read the memory size from the device tree (`/memory` in the DTB that OpenSBI passes in `a1`) instead of assuming 256 MiB; QEMU is started with 512 MiB.
-- Allocate processes and threads dynamically instead of `procs[PROC_MAX]` (64, threads included). Look processes up through a pid hash table, and keep iteration (signals to groups, `/proc`, reaping) on a list. Make `RLIMIT_NPROC` the per-user limit.
-- Grow descriptor tables on demand, as Linux does, up to `RLIMIT_NOFILE` (default 1024, hard limit 4096) instead of `PROC_MAX_FDS` (64). `dup2`, `fcntl(F_DUPFD)`, `poll`, and `select` must handle large descriptors.
-- Allocate network sockets dynamically instead of `sockets[32]`, with a hash table for TCP connections keyed by address and ports, and a separate list of listeners.
-- Raise `PROC_MAX_GROUPS` to `NGROUPS_MAX` (65536 on Linux; 256 is enough here) and the SMP limit beyond 4 harts, tested with `-smp 4`.
+**Step 1: capacity (done).** Small fixed tables were the first wall users hit.
+- Memory comes from the device tree: the `/memory` node, minus the DTB itself, `/memreserve/` entries, and `/reserved-memory` children. The PMM keeps its bitmap and reference counts at the start of free RAM, sized for what it finds, and the kernel uses up to 4 GiB (`make run MEM=2G`). The kernel owns `0x80000000`–`0x200000000` in every address space (RAM, then a 1 GiB device window), so user `mmap` starts at 8 GiB. The commitment limit keeps 1/16 of RAM back for page tables and mapped program text, which grow with memory.
+- Processes and threads are allocated on demand and kept on a list that every scan walks (`for_each_proc`); idle contexts stay static. Up to 4096 exist at once, which `RLIMIT_NPROC` reports. Stopped groups awaiting an orphan check are marked on the group instead of in a 64-bit slot mask.
+- Descriptor tables start at 64 entries and double under the group lock, up to `RLIMIT_NOFILE`: soft 1024, hard 4096. `prlimit64`/`setrlimit` change it (raising the hard limit needs root). `dup2`, `fcntl(F_DUPFD)`, `poll`, `select` (whole `fd_set` words, as Linux copies them), `/dev/fd`, and `/proc/PID/fd` handle all of them.
+- Up to 1024 IPv4 sockets (their buffers are allocated on use), 256 supplementary groups, and 8 harts (`make run SMP=4`).
+- Tests: `kernel_test capacity` (4096 descriptors, `select` and `poll` above 1000, 300 processes at once), `mm_test exhaust` scaled to the RAM size, and the smoke suite with `VOS_SMP=4 VOS_MEM=1G`.
+- Left for later: a pid hash table (lookups still walk the list), `RLIMIT_NPROC` per user, `prlimit64` on other processes, and a hash table for TCP connections (Step 3 reworks the socket table).
 
 **Step 2: `epoll`.** `epoll_create1`, `epoll_ctl`, `epoll_pwait`, and `epoll_pwait2`, with level- and edge-triggered modes, `EPOLLONESHOT`, and `EPOLLEXCLUSIVE`. An epoll instance is a vnode whose interest list holds (file, descriptor) pairs, with a ready list that each vnode's wakeup path fills, so waiting does not scan every descriptor. Removal on last close follows Linux. Tests: the libevent test suite with the epoll backend, and tmux switched to it.
 

@@ -72,7 +72,26 @@ static const struct vnode_ops random_ops = {.read = random_read, .write = random
 
 // ===== /dev/fd =====
 
-static struct vnode fd_nodes[PROC_MAX_FDS];
+// Nodes are created on first use and never freed, so a lookup can hand them out unreferenced.
+static struct vnode *fd_nodes[PROC_MAX_FDS];
+static struct spinlock fd_nodes_lock = SPINLOCK_INIT("devfs_fd");
+
+static struct vnode *fd_node(int fd)
+{
+    spin_lock(&fd_nodes_lock);
+    struct vnode *vn = fd_nodes[fd];
+    if (!vn && (vn = kzalloc(sizeof(*vn))) != NULL) {
+        vnode_init(vn, S_IFCHR | 0666);
+        vn->type = VNODE_FD;
+        vn->dev = DEV_DEVFS;
+        vn->ino = 1000 + (uint64_t)fd;
+        vn->rdev = (uint64_t)fd;
+        vn->nlink = 1;
+        fd_nodes[fd] = vn;
+    }
+    spin_unlock(&fd_nodes_lock);
+    return vn;
+}
 
 static struct vnode *fd_lookup(struct vnode *dir, const char *name)
 {
@@ -86,7 +105,7 @@ static struct vnode *fd_lookup(struct vnode *dir, const char *name)
         !proc_fd_is_open(fd)) {
         return NULL;
     }
-    return &fd_nodes[fd];
+    return fd_node(fd);
 }
 
 static ssize_t fd_getdents64(struct vnode *dir, size_t *offset, void *buf, size_t len)
@@ -98,16 +117,15 @@ static ssize_t fd_getdents64(struct vnode *dir, size_t *offset, void *buf, size_
         if (!proc_fd_is_open(fd)) {
             continue;
         }
-        char name[4];
+        char name[8];
         size_t n = 0;
-        if (fd >= 100) {
-            name[n++] = (char)('0' + fd / 100);
-        }
-        if (fd >= 10) {
-            name[n++] = (char)('0' + fd / 10 % 10);
+        for (int div = 1000; div > 1; div /= 10) {
+            if (fd >= div) {
+                name[n++] = (char)('0' + fd / div % 10);
+            }
         }
         name[n++] = (char)('0' + fd % 10);
-        if (!vfs_emit_dirent(buf, len, &used, fd_nodes[fd].ino, fd + 1, S_IFCHR, name, n)) {
+        if (!vfs_emit_dirent(buf, len, &used, 1000 + (uint64_t)fd, fd + 1, S_IFCHR, name, n)) {
             break;
         }
     }
@@ -164,14 +182,6 @@ struct vnode *devfs_create_root(void)
 
     struct vnode *fd_dir = root->ops->alloc(root, S_IFDIR | 0555);
     add_node(root, "fd", fd_dir, &fd_dir_ops);
-    for (int i = 0; i < PROC_MAX_FDS; i++) {
-        vnode_init(&fd_nodes[i], S_IFCHR | 0666);
-        fd_nodes[i].type = VNODE_FD;
-        fd_nodes[i].dev = DEV_DEVFS;
-        fd_nodes[i].ino = 1000 + (uint64_t)i;
-        fd_nodes[i].rdev = (uint64_t)i;
-        fd_nodes[i].nlink = 1;
-    }
     add_symlink(root, "stdin", "/dev/fd/0", 9);
     add_symlink(root, "stdout", "/dev/fd/1", 9);
     add_symlink(root, "stderr", "/dev/fd/2", 9);

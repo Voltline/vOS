@@ -137,7 +137,7 @@ static volatile uint16_t icmp_echo_expect_seq = 0;
 
 // ===== Socket Table =====
 
-#define NET_MAX_SOCKETS     32
+#define NET_MAX_SOCKETS     1024 // 328 bytes each; buffers are allocated on use
 #define NET_TCP_RX_SIZE     8192
 #define NET_UDP_QUEUE_MAX   16
 #define NET_UDP_MAX_PAYLOAD 1472
