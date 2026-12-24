@@ -110,6 +110,7 @@ struct linux_winsize {
 #define S_IFMT   0170000
 #define S_IFIFO  0010000
 #define S_IFCHR  0020000
+#define S_IFBLK  0060000
 #define S_IFDIR  0040000
 #define S_IFREG  0100000
 #define S_IFLNK  0120000
@@ -242,6 +243,7 @@ struct file_lock;
 struct vnode {
     enum vnode_type type;
     uint32_t dev;
+    uint32_t fsid;            // Instance of a file system kind that has several (tmpfs); 0: one
     uint64_t ino;
     uint32_t mode; // Type and permission bits
     uint32_t nlink;
@@ -284,6 +286,12 @@ struct vattr {
 
 void vfs_init(void);
 int vfs_mount(const char *path, struct vnode *fs_root); // NULL path mounts the root
+// mount(2) and umount2(2) for root; `source` and `fstype` come from user space
+int vfs_mount_fs(const char *source, const char *target, const char *fstype, unsigned long flags,
+                 const char *data);
+int vfs_umount(const char *target, int flags);
+ssize_t vfs_show_mounts_locked(char *buf, size_t size); // /proc/mounts
+int vfs_chroot(struct vnode *dir); // Consumes the reference
 void vnode_init(struct vnode *vn, uint32_t mode);
 struct vnode *vnode_get(struct vnode *vn);
 void vnode_put(struct vnode *vn);
@@ -294,7 +302,7 @@ uint64_t realtime_ns(void);
 int vfs_openat(struct vnode *at, const char *path, int flags, uint32_t mode, struct file **out);
 int vfs_lookupat(struct vnode *at, const char *path, bool follow, struct vnode **out); // Referenced
 int vfs_mkdirat(struct vnode *at, const char *path, uint32_t mode);
-int vfs_mknodat(struct vnode *at, const char *path, uint32_t mode);
+int vfs_mknodat(struct vnode *at, const char *path, uint32_t mode, uint64_t dev);
 // Create a socket node for bind(). Returns it with a reference.
 int vfs_mksock(const char *path, struct vnode **out);
 int vfs_symlinkat(const char *target, struct vnode *at, const char *path);
@@ -349,6 +357,31 @@ struct vnode *tmpfs_create_anonymous(size_t size); // Unnamed file behind shared
 #define DEV_ZERO_RDEV (1UL << 8 | 5UL)
 struct vnode *devfs_create_root(void);
 struct vnode *procfs_create_root(void);
+void tmpfs_destroy(struct vnode *root); // Free an unmounted tmpfs
+bool tmpfs_busy(struct vnode *root);    // Something besides the tree refers to a node of it
+struct vnode *devfs_find(uint32_t type, uint64_t rdev); // Referenced device vnode, or NULL
+
+// inotify (kernel/fs/inotify.c)
+#define IN_ACCESS        0x00000001
+#define IN_MODIFY        0x00000002
+#define IN_ATTRIB        0x00000004
+#define IN_CLOSE_WRITE   0x00000008
+#define IN_CLOSE_NOWRITE 0x00000010
+#define IN_OPEN          0x00000020
+#define IN_MOVED_FROM    0x00000040
+#define IN_MOVED_TO      0x00000080
+#define IN_CREATE        0x00000100
+#define IN_DELETE        0x00000200
+#define IN_DELETE_SELF   0x00000400
+#define IN_MOVE_SELF     0x00000800
+#define IN_UNMOUNT       0x00002000
+#define IN_ISDIR         0x40000000
+void inotify_event(struct vnode *vn, uint32_t mask, uint32_t cookie, const char *name);
+void inotify_vnode_gone(struct vnode *vn);
+uint32_t inotify_cookie(void);
+long inotify_init1(int flags);
+long inotify_add_watch(struct file *f, struct vnode *target, uint32_t mask);
+long inotify_rm_watch(struct file *f, int wd);
 bool procfs_is_mem(const struct vnode *vn); // /proc/PID/mem, whose I/O must not hold fs_mutex
 
 // kernel/fs/pipe.c

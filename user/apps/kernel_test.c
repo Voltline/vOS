@@ -17,7 +17,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/inotify.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
+#include <sys/sysmacros.h>
 #include <sys/personality.h>
 #include <sys/ptrace.h>
 #include <sys/uio.h>
@@ -1042,12 +1048,251 @@ static int t_aslr(void)
     return 0;
 }
 
+static bool file_has(const char *path, const char *needle)
+{
+    char buf[4096];
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return false;
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    buf[n > 0 ? n : 0] = '\0';
+    return strstr(buf, needle) != NULL;
+}
+
+// Run `fn` in a child process and return its exit status.
+static int in_child(int (*fn)(void))
+{
+    pid_t pid = fork();
+    if (pid == 0) _exit(fn());
+    int st;
+    return waitpid(pid, &st, 0) == pid && WIFEXITED(st) ? WEXITSTATUS(st) : 99;
+}
+
+static int as_user_mount(void)
+{
+    if (setuid(1000) != 0) return 2;
+    return mount("none", "/tmp/km", "tmpfs", 0, NULL) == -1 && errno == EPERM &&
+           chroot("/tmp") == -1 && errno == EPERM && mknod("/tmp/kn_user", S_IFCHR | 0600, makedev(1, 3)) == -1 &&
+           errno == EPERM ? 0 : 1;
+}
+
+static int t_mount(void)
+{
+    mkdir("/tmp/km", 0755);
+    CHECK(mount("none", "/tmp/km", "tmpfs", 0, "mode=0750") == 0);
+    struct stat st;
+    CHECK(stat("/tmp/km", &st) == 0 && S_ISDIR(st.st_mode) && (st.st_mode & 07777) == 0750);
+    struct statfs sf;
+    CHECK(statfs("/tmp/km", &sf) == 0 && sf.f_type == 0x01021994);
+    CHECK(file_has("/proc/mounts", "none /tmp/km tmpfs rw 0 0"));
+    int fd = open("/tmp/km/f", O_CREAT | O_RDWR, 0644);
+    CHECK(fd >= 0 && write(fd, "mounted", 7) == 7);
+    CHECK(umount("/tmp/km") == -1 && errno == EBUSY);
+    close(fd);
+    struct stat st2;
+    CHECK(stat("/tmp", &st2) == 0 && stat("/tmp/km", &st) == 0 && st.st_dev != st2.st_dev);
+    CHECK(rename("/tmp/km/f", "/tmp/kmf") == -1 && errno == EXDEV);
+    CHECK(mount(NULL, "/tmp/km", NULL, MS_REMOUNT | MS_RDONLY, NULL) == 0);
+    CHECK(file_has("/proc/mounts", "none /tmp/km tmpfs ro 0 0"));
+    CHECK(umount("/tmp/km") == 0);
+    CHECK(stat("/tmp/km/f", &st) == -1 && errno == ENOENT);
+    CHECK(!file_has("/proc/mounts", "/tmp/km"));
+    // Lazy unmount keeps open files working
+    CHECK(mount("none", "/tmp/km", "tmpfs", 0, NULL) == 0);
+    fd = open("/tmp/km/g", O_CREAT | O_RDWR, 0644);
+    CHECK(fd >= 0 && write(fd, "lazy", 4) == 4);
+    CHECK(umount2("/tmp/km", MNT_DETACH) == 0);
+    char buf[8] = {0};
+    CHECK(pread(fd, buf, 4, 0) == 4 && memcmp(buf, "lazy", 4) == 0);
+    close(fd);
+    // procfs and devfs mount again elsewhere
+    mkdir("/tmp/kp", 0755);
+    CHECK(mount("proc", "/tmp/kp", "proc", 0, NULL) == 0);
+    CHECK(stat("/tmp/kp/self/status", &st) == 0);
+    CHECK(umount("/tmp/kp") == 0);
+    CHECK(mount("dev", "/tmp/kp", "devtmpfs", 0, NULL) == 0);
+    fd = open("/tmp/kp/null", O_WRONLY);
+    CHECK(fd >= 0 && write(fd, "x", 1) == 1);
+    close(fd);
+    CHECK(umount("/tmp/kp") == 0);
+    // Errors
+    CHECK(mount("none", "/tmp/km", "nosuchfs", 0, NULL) == -1 && errno == ENODEV);
+    CHECK(umount("/proc") == -1 && errno == EBUSY);
+    CHECK(umount("/tmp/km") == -1 && errno == EINVAL);
+    CHECK(in_child(as_user_mount) == 0);
+    rmdir("/tmp/km");
+    rmdir("/tmp/kp");
+    return 0;
+}
+
+static int chrooted(void)
+{
+    char cwd[64];
+    if (chroot("/tmp/kc") != 0 || chdir("/") != 0) return 2;
+    if (access("/hello", R_OK) != 0 || access("/../../hello", R_OK) != 0) return 3;
+    if (!getcwd(cwd, sizeof(cwd)) || strcmp(cwd, "/") != 0) return 4;
+    if (chdir("/sub/..//sub") != 0 || !getcwd(cwd, sizeof(cwd)) || strcmp(cwd, "/sub") != 0) return 5;
+    if (access("/tmp/kc", F_OK) == 0) return 6;
+    if (chdir("..") != 0 || chdir("..") != 0 || !getcwd(cwd, sizeof(cwd)) || strcmp(cwd, "/") != 0) return 7;
+    // Children inherit the root
+    pid_t pid = fork();
+    if (pid == 0) _exit(access("/hello", R_OK) == 0 ? 0 : 1);
+    int st;
+    return waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : 8;
+}
+
+static int t_chroot(void)
+{
+    mkdir("/tmp/kc", 0755);
+    mkdir("/tmp/kc/sub", 0755);
+    int fd = open("/tmp/kc/hello", O_CREAT | O_WRONLY, 0644);
+    CHECK(fd >= 0);
+    close(fd);
+    int r = in_child(chrooted);
+    if (r != 0) printf("  chroot child: %d\n", r);
+    CHECK(r == 0);
+    CHECK(access("/tmp/kc/hello", F_OK) == 0); // The parent is not affected
+    unlink("/tmp/kc/hello");
+    rmdir("/tmp/kc/sub");
+    rmdir("/tmp/kc");
+    return 0;
+}
+
+static int t_mknod(void)
+{
+    const char *paths[] = {"/tmp/knull", "/root/knull"}; // tmpfs and vFS
+    for (int i = 0; i < 2; i++) {
+        unlink(paths[i]);
+        CHECK(mknod(paths[i], S_IFCHR | 0666, makedev(1, 3)) == 0);
+        struct stat st;
+        CHECK(stat(paths[i], &st) == 0 && S_ISCHR(st.st_mode) && st.st_rdev == makedev(1, 3));
+        int fd = open(paths[i], O_RDWR);
+        char c;
+        CHECK(fd >= 0 && write(fd, "abc", 3) == 3 && read(fd, &c, 1) == 0);
+        close(fd);
+        CHECK(unlink(paths[i]) == 0);
+    }
+    unlink("/tmp/kzero");
+    CHECK(mknod("/tmp/kzero", S_IFCHR | 0600, makedev(1, 5)) == 0);
+    int fd = open("/tmp/kzero", O_RDONLY);
+    char z[4] = {1, 1, 1, 1};
+    CHECK(fd >= 0 && read(fd, z, 4) == 4 && z[0] == 0 && z[3] == 0);
+    close(fd);
+    unlink("/tmp/kzero");
+    unlink("/tmp/kblk");
+    CHECK(mknod("/tmp/kblk", S_IFBLK | 0600, makedev(8, 0)) == 0);
+    struct stat st;
+    CHECK(stat("/tmp/kblk", &st) == 0 && S_ISBLK(st.st_mode));
+    CHECK(open("/tmp/kblk", O_RDONLY) == -1 && errno == ENXIO);
+    unlink("/tmp/kblk");
+    CHECK(mknod("/tmp/kbad", S_IFDIR | 0600, 0) == -1 && errno == EINVAL);
+    return 0;
+}
+
+// Read the queued inotify events into `masks` and `names`; returns how many.
+static int read_events(int fd, uint32_t *masks, uint32_t *cookies, char names[][16], int max)
+{
+    char buf[1024] __attribute__((aligned(8)));
+    ssize_t n = read(fd, buf, sizeof(buf));
+    int count = 0;
+    for (ssize_t at = 0; n > 0 && at < n && count < max; count++) {
+        struct inotify_event *e = (struct inotify_event *)(void *)(buf + at);
+        masks[count] = e->mask;
+        cookies[count] = e->cookie;
+        snprintf(names[count], 16, "%s", e->len ? e->name : "");
+        at += (ssize_t)(sizeof(*e) + e->len);
+    }
+    return count;
+}
+
+static int t_inotify(void)
+{
+    mkdir("/tmp/ki", 0755);
+    int in = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    CHECK(in >= 0);
+    char buf[64];
+    CHECK(read(in, buf, sizeof(buf)) == -1 && errno == EAGAIN);
+    int dw = inotify_add_watch(in, "/tmp/ki", IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO);
+    CHECK(dw > 0);
+    int fd = open("/tmp/ki/a", O_CREAT | O_WRONLY, 0644);
+    CHECK(fd >= 0);
+    int fw = inotify_add_watch(in, "/tmp/ki/a", IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_DELETE_SELF);
+    CHECK(fw > 0 && fw != dw);
+    CHECK(write(fd, "x", 1) == 1 && write(fd, "y", 1) == 1); // Merged into one event
+    close(fd);
+    CHECK(chmod("/tmp/ki/a", 0600) == 0);
+    CHECK(rename("/tmp/ki/a", "/tmp/ki/b") == 0);
+    CHECK(mkdir("/tmp/ki/d", 0755) == 0);
+    CHECK(rmdir("/tmp/ki/d") == 0);
+    CHECK(unlink("/tmp/ki/b") == 0);
+    struct pollfd p = {.fd = in, .events = POLLIN};
+    CHECK(poll(&p, 1, 0) == 1 && (p.revents & POLLIN));
+    int ioq = 0;
+    CHECK(ioctl(in, FIONREAD, &ioq) == 0 && ioq > 0);
+    uint32_t m[16], c[16];
+    char names[16][16];
+    int n = read_events(in, m, c, names, 16);
+    const uint32_t want[] = {IN_CREATE, IN_MODIFY, IN_CLOSE_WRITE, IN_ATTRIB, IN_MOVED_FROM, IN_MOVED_TO,
+                             IN_CREATE | IN_ISDIR, IN_DELETE | IN_ISDIR, IN_DELETE, IN_DELETE_SELF, IN_IGNORED};
+    const char *want_names[] = {"a", "", "", "", "a", "b", "d", "d", "b", "", ""};
+    if (n != 11) {
+        for (int i = 0; i < n; i++) printf("  event %d: %x %s\n", i, m[i], names[i]);
+    }
+    CHECK(n == 11);
+    for (int i = 0; i < n; i++) {
+        CHECK(m[i] == want[i] && strcmp(names[i], want_names[i]) == 0);
+    }
+    CHECK(c[4] != 0 && c[4] == c[5]); // The two halves of the rename share a cookie
+    CHECK(inotify_rm_watch(in, dw) == 0);
+    n = read_events(in, m, c, names, 16);
+    CHECK(n == 1 && m[0] == IN_IGNORED);
+    CHECK(inotify_rm_watch(in, dw) == -1 && errno == EINVAL);
+    close(in);
+    rmdir("/tmp/ki");
+    return 0;
+}
+
+static int t_splice(void)
+{
+    int fd = open("/tmp/ksp", O_CREAT | O_TRUNC | O_RDWR, 0644);
+    CHECK(fd >= 0 && write(fd, "hello world", 11) == 11);
+    int p[2];
+    CHECK(pipe(p) == 0);
+    loff_t off = 6;
+    CHECK(splice(fd, &off, p[1], NULL, 5, 0) == 5 && off == 11);
+    char buf[16] = {0};
+    CHECK(read(p[0], buf, sizeof(buf)) == 5 && memcmp(buf, "world", 5) == 0);
+    CHECK(write(p[1], "ABC", 3) == 3);
+    off = 0;
+    CHECK(splice(p[0], NULL, fd, &off, 3, 0) == 3 && off == 3);
+    CHECK(pread(fd, buf, 11, 0) == 11 && memcmp(buf, "ABClo world", 11) == 0);
+    CHECK(splice(fd, NULL, fd, NULL, 3, 0) == -1 && errno == EINVAL);
+    CHECK(splice(p[0], &off, fd, NULL, 3, 0) == -1 && errno == ESPIPE);
+    int out = open("/tmp/ksp2", O_CREAT | O_TRUNC | O_RDWR, 0644);
+    loff_t in_off = 3, out_off = 0;
+    CHECK(out >= 0 && copy_file_range(fd, &in_off, out, &out_off, 100, 0) == 8 && in_off == 11 && out_off == 8);
+    CHECK(pread(out, buf, 16, 0) == 8 && memcmp(buf, "lo world", 8) == 0);
+    CHECK(lseek(fd, 0, SEEK_SET) == 0 && copy_file_range(fd, NULL, out, NULL, 3, 0) == 3);
+    CHECK(lseek(fd, 0, SEEK_CUR) == 3 && pread(out, buf, 3, 0) == 3 && memcmp(buf, "ABC", 3) == 0);
+    in_off = 0;
+    out_off = 2;
+    CHECK(copy_file_range(fd, &in_off, fd, &out_off, 4, 0) == -1 && errno == EINVAL);
+    close(out);
+    close(fd);
+    close(p[0]);
+    close(p[1]);
+    unlink("/tmp/ksp");
+    unlink("/tmp/ksp2");
+    return 0;
+}
+
 static const struct { const char *name; int (*fn)(void); } tests[] = {
     {"mask", t_mask}, {"fpu", t_fpu}, {"fault", t_fault}, {"status", t_status},
     {"interrupt", t_interrupt}, {"pipe", t_pipe}, {"jobs", t_jobs}, {"threads", t_threads},
     {"spawn", t_spawn}, {"tcp", t_tcp}, {"time", t_time}, {"protect", t_protect},
     {"membarrier", t_membarrier}, {"capacity", t_capacity}, {"epoll", t_epoll}, {"tcpnet", t_tcpnet},
-    {"ptrace", t_ptrace}, {"aslr", t_aslr},
+    {"ptrace", t_ptrace}, {"aslr", t_aslr}, {"mount", t_mount}, {"chroot", t_chroot}, {"mknod", t_mknod},
+    {"inotify", t_inotify}, {"splice", t_splice},
 };
 
 int main(int argc, char **argv)

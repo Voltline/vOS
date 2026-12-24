@@ -444,6 +444,13 @@ EXTRAS_COMMANDS = [
     # DHCP through a packet socket configures eth0 and the default route again.
     (PROMPT, "udhcpc -i eth0 -q -n -t 3 -T 1 2>&1 | grep -q 'lease of 10.0.2.15' && route -n | grep -q '^0.0.0.0 *10.0.2.2 ' && "
              "ifconfig eth0 | grep -q 'inet addr:10.0.2.15' && echo X13=dh\"\"cp\n"),
+    # Mounts, df, device nodes, inotifyd, and setarch -R from the shell
+    (PROMPT, "mkdir -p /tmp/mnt && mount -t tmpfs -o mode=700 scratch /tmp/mnt && mount | grep -q 'scratch on /tmp/mnt type tmpfs (rw)' && "
+             "df /tmp/mnt | grep -q '^scratch .* /tmp/mnt$' && (inotifyd - /tmp/mnt:n > /tmp/inot.log &) && sleep 1 && "
+             "touch /tmp/mnt/z && sleep 1 && pkill inotifyd && grep -q 'n.*/tmp/mnt.*z' /tmp/inot.log && umount /tmp/mnt && "
+             "! test -e /tmp/mnt/z && mknod /tmp/nn c 1 3 && echo x > /tmp/nn && rm /tmp/nn && "
+             "a=$(setarch linux64 -R /usr/vos/bin/dyn_test layout) && test \"$a\" = \"$(linux64 -R /usr/vos/bin/dyn_test layout)\" && "
+             "echo X14=mo\"\"unt\n"),
     # wget a large file from the host over the external TCP stack.
     (PROMPT, lambda _: f"wget -q -O /tmp/big http://10.0.2.2:{http_port()}/big && sha256sum /tmp/big; rm -f /tmp/big\n"),
     # make: variables, a pattern rule whose recipe runs clang, and automatic variables.
@@ -478,7 +485,7 @@ EXTRAS_COMMANDS = [
     ("X12=rc0", "exit\n"),
 ]
 EXTRAS_REQUIRED = [
-    HTTP_SHA, "X13=dhcp", "X1=1-clang", "X2=uptodate", "X3=tmux", "X4=list", "X5=killed", "X6=version", "X7=htop", "X8=rc0", "X9=42", "X10=2", "[detached (from session a)]", "X11=1", "[exited]", "X12=rc0"]
+    HTTP_SHA, "X13=dhcp", "X14=mount", "X1=1-clang", "X2=uptodate", "X3=tmux", "X4=list", "X5=killed", "X6=version", "X7=htop", "X8=rc0", "X9=42", "X10=2", "[detached (from session a)]", "X11=1", "[exited]", "X12=rc0"]
 
 # Accounts: adduser and chpasswd, who may read and signal what, su with passwords, passwd, and
 # telnet logins from the host, which reach telnetd through QEMU's port forwarding.

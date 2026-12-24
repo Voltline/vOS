@@ -44,10 +44,11 @@ static struct tmpfs_node *node_of(const struct vnode *vn)
 
 static struct vnode *tmpfs_alloc(struct vnode *dir, uint32_t mode)
 {
-    (void)dir;
+    static uint32_t next_fsid = 0x20; // Above the DEV_* numbers
     struct vnode *vn = (struct vnode *)kzalloc(sizeof(struct vnode));
     vnode_init(vn, mode);
     vn->dev = DEV_TMPFS;
+    vn->fsid = dir ? dir->fsid : __atomic_fetch_add(&next_fsid, 1, __ATOMIC_RELAXED); // A root starts one
     vn->ino = next_ino++;
     vn->priv = kzalloc(sizeof(struct tmpfs_node));
     vn->ops = vn->type == VNODE_DIR ? &tmpfs_dir_ops : &tmpfs_file_ops;
@@ -275,6 +276,52 @@ static ssize_t tmpfs_getdents64(struct vnode *dir, size_t *offset, void *buf, si
         *offset = e->cookie;
     }
     return (ssize_t)used;
+}
+
+// Something besides the tree refers to a node below `dir`: an open file, a working
+// directory, or a mapping.
+static bool busy_below(struct vnode *dir)
+{
+    for (struct tmpfs_entry *e = node_of(dir)->children; e; e = e->next) {
+        struct vnode *vn = e->vnode;
+        if (__atomic_load_n(&vn->refcount, __ATOMIC_RELAXED) > 1 || vn->mounted ||
+            (vn->type == VNODE_DIR && busy_below(vn))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool tmpfs_busy(struct vnode *root)
+{
+    return busy_below(root);
+}
+
+// Free every node of an unmounted tree, like unlinking all of it.
+static void destroy_dir(struct vnode *dir)
+{
+    struct tmpfs_entry *e = node_of(dir)->children;
+    node_of(dir)->children = NULL;
+    while (e) {
+        struct tmpfs_entry *next = e->next;
+        struct vnode *vn = e->vnode;
+        if (vn->type == VNODE_DIR) {
+            destroy_dir(vn);
+            vn->nlink = 0;
+            vnode_put(vn);
+        } else if (--vn->nlink == 0) {
+            vnode_put(vn);
+        }
+        kfree(e);
+        e = next;
+    }
+}
+
+void tmpfs_destroy(struct vnode *root)
+{
+    destroy_dir(root);
+    root->nlink = 0;
+    vnode_put(root);
 }
 
 static void tmpfs_statfs(struct vnode *vn, struct linux_statfs *st)

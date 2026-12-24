@@ -235,6 +235,7 @@ struct proc_group {
     struct spinlock lock;
     struct mm *mm; // NULL once the process has exited; changes hold proc_lock
     struct vnode *cwd; // Referenced; NULL means the root directory
+    struct vnode *root; // chroot(); referenced, NULL means the real root
     uint32_t uid, euid, suid;
     uint32_t gid, egid, sgid;
     int ngroups;

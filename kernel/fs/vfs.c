@@ -259,6 +259,7 @@ void vnode_init(struct vnode *vn, uint32_t mode)
         vn->type = VNODE_SYMLINK;
         break;
     case S_IFCHR:
+    case S_IFBLK: // Device nodes; vfs_openat() finds the driver by number
         vn->type = VNODE_CHARDEV;
         break;
     case S_IFIFO:
@@ -291,6 +292,7 @@ void vnode_put_locked(struct vnode *vn)
 {
     if (drop_ref(vn)) {
         cache_drop_from(vn, 0);
+        inotify_vnode_gone(vn);
         kfree(vn->path);
         vn->path = NULL;
         vn->ops->release(vn);
@@ -306,6 +308,7 @@ void vnode_put(struct vnode *vn)
             mutex_lock(&fs_mutex);
         }
         cache_drop_from(vn, 0);
+        inotify_vnode_gone(vn);
         kfree(vn->path);
         vn->path = NULL;
         vn->ops->release(vn);
@@ -391,10 +394,18 @@ struct walk {
     char last[VFS_NAME_MAX + 1];
 };
 
+// The root directory of the calling process: the real root, or the one chroot() set
+static struct vnode *process_root(void)
+{
+    struct process *p = proc_current();
+    struct proc_group *g = p ? p->group : NULL;
+    return g && g->root ? g->root : root_vnode;
+}
+
 static struct vnode *start_dir(struct vnode *at, const char *path)
 {
     if (path[0] == '/') {
-        return root_vnode;
+        return process_root();
     }
     if (at) {
         return at;
@@ -409,7 +420,7 @@ static struct vnode *walk_component(struct vnode *dir, const char *name)
         return dir;
     }
     if (strcmp(name, "..") == 0) {
-        return dir->parent;
+        return dir == process_root() ? dir : dir->parent;
     }
     struct vnode *vn = dir->ops->lookup(dir, name);
     if (vn && vn->type == VNODE_DIR) {
@@ -594,6 +605,7 @@ static int create_node(struct walk *w, uint32_t mode, const char *target, struct
     }
     sync_vnode(vn);
     touch(dir, true);
+    inotify_event(dir, IN_CREATE | (vn->type == VNODE_DIR ? IN_ISDIR : 0), 0, w->last);
     if (out) {
         *out = vn;
     }
@@ -613,6 +625,8 @@ static void drop_link(struct vnode *dir, struct vnode *vn)
     touch(vn, false);
     if (vn->nlink == 0) {
         vnode_put_locked(vn);
+    } else {
+        inotify_event(vn, IN_ATTRIB, 0, NULL); // The link count changed
     }
 }
 
@@ -648,7 +662,7 @@ static int link_locked(struct vnode *old_at, const char *old_path, struct vnode 
     if (w.must_be_dir) {
         return -ENOENT;
     }
-    if (w.dir->dev != vn->dev || !w.dir->ops->add) {
+    if (w.dir->dev != vn->dev || w.dir->fsid != vn->fsid || !w.dir->ops->add) {
         return -EXDEV;
     }
     if (vn->nlink >= NLINK_MAX) {
@@ -662,6 +676,8 @@ static int link_locked(struct vnode *old_at, const char *old_path, struct vnode 
         vn->nlink++;
         touch(vn, false);
         touch(w.dir, true);
+        inotify_event(w.dir, IN_CREATE, 0, w.last);
+        inotify_event(vn, IN_ATTRIB, 0, NULL);
     }
     return err;
 }
@@ -694,6 +710,7 @@ static int unlink_locked(struct vnode *at, const char *path, bool is_dir)
     }
     err = w.dir->ops->remove(w.dir, w.last);
     if (err == 0) {
+        inotify_event(w.dir, IN_DELETE | (is_dir ? IN_ISDIR : 0), 0, w.last);
         drop_link(w.dir, w.vn);
         touch(w.dir, true);
     }
@@ -717,7 +734,7 @@ static int rename_locked(struct walk *from, struct walk *to, bool no_replace)
     if (dst && no_replace) {
         return -EEXIST;
     }
-    if (from->dir->dev != to->dir->dev || !from->dir->ops->remove) {
+    if (from->dir->dev != to->dir->dev || from->dir->fsid != to->dir->fsid || !from->dir->ops->remove) {
         return -EXDEV;
     }
     if (is_mount_point(from->dir, from->last) || (dst && is_mount_point(to->dir, to->last))) {
@@ -759,6 +776,11 @@ static int rename_locked(struct walk *from, struct walk *to, bool no_replace)
     if (err != 0) {
         return err;
     }
+    uint32_t cookie = inotify_cookie();
+    uint32_t isdir = src_dir ? IN_ISDIR : 0;
+    inotify_event(from->dir, IN_MOVED_FROM | isdir, cookie, from->last);
+    inotify_event(to->dir, IN_MOVED_TO | isdir, cookie, to->last);
+    inotify_event(src, IN_MOVE_SELF, 0, NULL);
     if (dst) {
         drop_link(to->dir, dst);
     }
@@ -783,17 +805,30 @@ int vfs_mkdirat(struct vnode *at, const char *path, uint32_t mode)
     return ret;
 }
 
-int vfs_mknodat(struct vnode *at, const char *path, uint32_t mode)
+int vfs_mknodat(struct vnode *at, const char *path, uint32_t mode, uint64_t dev)
 {
     uint32_t type = mode & S_IFMT;
     if (type == 0) {
         type = S_IFREG;
     }
-    if (type != S_IFREG && type != S_IFIFO && type != S_IFSOCK) {
+    bool device = type == S_IFCHR || type == S_IFBLK;
+    if (device && proc_current()->group->euid != 0) {
         return -EPERM;
     }
+    if (type != S_IFREG && type != S_IFIFO && type != S_IFSOCK && !device) {
+        return -EINVAL;
+    }
     mutex_lock(&fs_mutex);
-    int ret = mknod_locked(at, path, type | (mode & 07777), NULL);
+    struct walk w;
+    struct vnode *vn = NULL;
+    int ret = walk_path(at, path, false, &w);
+    if (ret == 0) {
+        ret = create_node(&w, type | (mode & 07777), NULL, &vn);
+    }
+    if (ret == 0 && device) {
+        vn->rdev = dev;
+        sync_vnode(vn);
+    }
     mutex_unlock(&fs_mutex);
     return ret;
 }
@@ -876,26 +911,299 @@ int vfs_lookupat(struct vnode *at, const char *path, bool follow, struct vnode *
     return ret;
 }
 
-int vfs_mount(const char *path, struct vnode *fs_root)
+// The mount table, in mount order. Protected by fs_mutex.
+struct mount {
+    struct mount *next;
+    struct vnode *root;    // Root of the mounted file system
+    struct vnode *covered; // Referenced directory it is mounted on; NULL for /
+    char source[64];
+    char fstype[16];
+    unsigned long flags;   // MS_* flags, which are recorded but only MS_RDONLY is shown
+    bool permanent;        // /, /dev, and /proc stay
+};
+
+static struct mount *mounts;
+
+#define MS_RDONLY  1UL
+#define MS_NOSUID  2UL
+#define MS_NODEV   4UL
+#define MS_NOEXEC  8UL
+#define MS_REMOUNT 32UL
+#define MS_BIND    4096UL
+#define MS_MOVE    8192UL
+#define MS_SILENT  32768UL
+#define MNT_FORCE  1
+#define MNT_DETACH 2
+#define UMOUNT_NOFOLLOW 8
+
+static void copy_name(char *dst, size_t size, const char *src)
 {
-    if (!path) {
-        root_vnode = fs_root;
-        fs_root->parent = fs_root;
-        return 0;
+    size_t i = 0;
+    for (; src && src[i] && i + 1 < size; i++) {
+        dst[i] = src[i];
     }
-    struct vnode *covered = NULL;
-    int err = vfs_lookupat(NULL, path, true, &covered); // The mount keeps this reference
-    if (err != 0) {
-        return err;
+    dst[i] = '\0';
+}
+
+static void add_mount_locked(struct vnode *root, struct vnode *covered, const char *source, const char *fstype,
+                             unsigned long flags, bool permanent)
+{
+    struct mount *m = (struct mount *)kzalloc(sizeof(struct mount));
+    m->root = root;
+    m->covered = covered;
+    copy_name(m->source, sizeof(m->source), source);
+    copy_name(m->fstype, sizeof(m->fstype), fstype);
+    m->flags = flags;
+    m->permanent = permanent;
+    struct mount **tail = &mounts;
+    while (*tail) {
+        tail = &(*tail)->next;
     }
+    *tail = m;
+}
+
+// Put `fs_root` on the directory `covered`, which the mount keeps referenced.
+static int attach_locked(struct vnode *covered, struct vnode *fs_root)
+{
     if (covered->type != VNODE_DIR) {
-        vnode_put(covered);
         return -ENOTDIR;
+    }
+    if (covered == root_vnode || covered->mounted) {
+        return -EBUSY;
     }
     covered->mounted = fs_root;
     fs_root->covers = covered;
     fs_root->parent = covered->parent;
     return 0;
+}
+
+int vfs_mount(const char *path, struct vnode *fs_root)
+{
+    static const char *const names[][3] = {
+        {"/dev", "devfs", "devtmpfs"}, {"/tmp", "tmpfs", "tmpfs"}, {"/proc", "proc", "proc"},
+    };
+    mutex_lock(&fs_mutex);
+    if (!path) {
+        root_vnode = fs_root;
+        fs_root->parent = fs_root;
+        add_mount_locked(fs_root, NULL, "/dev/vda", "vfs", 0, true);
+        mutex_unlock(&fs_mutex);
+        return 0;
+    }
+    mutex_unlock(&fs_mutex);
+    struct vnode *covered = NULL;
+    int err = vfs_lookupat(NULL, path, true, &covered);
+    if (err != 0) {
+        return err;
+    }
+    mutex_lock(&fs_mutex);
+    err = attach_locked(covered, fs_root);
+    if (err == 0) {
+        const char *source = "none";
+        const char *fstype = "unknown";
+        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+            if (strcmp(path, names[i][0]) == 0) {
+                source = names[i][1];
+                fstype = names[i][2];
+            }
+        }
+        add_mount_locked(fs_root, covered, source, fstype, 0, strcmp(path, "/tmp") != 0);
+    }
+    mutex_unlock(&fs_mutex);
+    if (err != 0) {
+        vnode_put(covered);
+    }
+    return err;
+}
+
+static uint32_t parse_mode(const char *data, uint32_t fallback)
+{
+    for (const char *p = data; p && *p; p++) {
+        if ((p == data || p[-1] == ',') && p[0] == 'm' && p[1] == 'o' && p[2] == 'd' && p[3] == 'e' &&
+            p[4] == '=') {
+            uint32_t mode = 0;
+            for (p += 5; *p >= '0' && *p <= '7'; p++) {
+                mode = mode * 8 + (uint32_t)(*p - '0');
+            }
+            return mode & 07777;
+        }
+    }
+    return fallback;
+}
+
+static struct mount *mount_of_root_locked(struct vnode *root)
+{
+    for (struct mount *m = mounts; m; m = m->next) {
+        if (m->root == root) {
+            return m;
+        }
+    }
+    return NULL;
+}
+
+// The root of the file system that holds the directory `d`
+static struct vnode *fs_root_of(struct vnode *d)
+{
+    while (d != root_vnode && !d->covers && d->parent && d->parent != d) {
+        d = d->parent;
+    }
+    return d;
+}
+
+int vfs_mount_fs(const char *source, const char *target, const char *fstype, unsigned long flags,
+                 const char *data)
+{
+    if (proc_current()->group->euid != 0) {
+        return -EPERM;
+    }
+    flags &= ~MS_SILENT;
+    struct vnode *covered = NULL;
+    int err = vfs_lookupat(NULL, target, true, &covered);
+    if (err != 0) {
+        return err;
+    }
+    if (flags & MS_REMOUNT) {
+        mutex_lock(&fs_mutex);
+        struct mount *m = mount_of_root_locked(covered);
+        if (m) {
+            m->flags = flags & ~MS_REMOUNT;
+        }
+        mutex_unlock(&fs_mutex);
+        vnode_put(covered);
+        return m ? 0 : -EINVAL;
+    }
+    if (flags & (MS_BIND | MS_MOVE)) {
+        vnode_put(covered);
+        return -EINVAL;
+    }
+    struct vnode *root = NULL;
+    if (!fstype) {
+        err = -EINVAL;
+    } else if (strcmp(fstype, "tmpfs") == 0) {
+        root = tmpfs_create_root(parse_mode(data, 01777));
+    } else if (strcmp(fstype, "proc") == 0) {
+        root = procfs_create_root();
+    } else if (strcmp(fstype, "devtmpfs") == 0 || strcmp(fstype, "devfs") == 0) {
+        root = devfs_create_root();
+    } else {
+        err = -ENODEV;
+    }
+    if (root) {
+        mutex_lock(&fs_mutex);
+        err = attach_locked(covered, root);
+        if (err == 0) {
+            add_mount_locked(root, covered, source && source[0] ? source : "none", fstype, flags, false);
+        }
+        mutex_unlock(&fs_mutex);
+        if (err != 0 && strcmp(fstype, "tmpfs") == 0) {
+            tmpfs_destroy(root);
+        }
+    }
+    if (err != 0) {
+        vnode_put(covered);
+    }
+    return err;
+}
+
+int vfs_umount(const char *target, int flags)
+{
+    if (proc_current()->group->euid != 0) {
+        return -EPERM;
+    }
+    if (flags & ~(MNT_FORCE | MNT_DETACH | UMOUNT_NOFOLLOW)) {
+        return -EINVAL;
+    }
+    struct vnode *root = NULL;
+    int err = vfs_lookupat(NULL, target, !(flags & UMOUNT_NOFOLLOW), &root);
+    if (err != 0) {
+        return err;
+    }
+    mutex_lock(&fs_mutex);
+    struct mount *m = root->covers ? mount_of_root_locked(root) : NULL;
+    bool lazy = (flags & MNT_DETACH) != 0;
+    bool tmpfs = m && strcmp(m->fstype, "tmpfs") == 0;
+    if (!m) {
+        err = -EINVAL;
+    } else if (m->permanent) {
+        err = -EBUSY;
+    } else {
+        for (struct mount *o = mounts; o && err == 0; o = o->next) {
+            if (o != m && o->covered && fs_root_of(o->covered) == root) {
+                err = -EBUSY; // Something is mounted inside
+            }
+        }
+        // References: the mount's own and ours. Anything else is a user.
+        bool busy = __atomic_load_n(&root->refcount, __ATOMIC_RELAXED) > 2 || (tmpfs && tmpfs_busy(root));
+        if (err == 0 && busy && !lazy) {
+            err = -EBUSY;
+        }
+        lazy = lazy && busy;
+    }
+    struct vnode *covered = NULL;
+    if (err == 0) {
+        covered = m->covered;
+        covered->mounted = NULL;
+        root->covers = NULL;
+        for (struct mount **l = &mounts; *l; l = &(*l)->next) {
+            if (*l == m) {
+                *l = m->next;
+                break;
+            }
+        }
+        kfree(m);
+        inotify_event(root, IN_UNMOUNT, 0, NULL);
+    }
+    mutex_unlock(&fs_mutex);
+    vnode_put(root);
+    if (err == 0) {
+        vnode_put(covered);
+        if (tmpfs && !lazy) {
+            tmpfs_destroy(root); // Nothing refers to it any more
+        }
+    }
+    return err;
+}
+
+// fs_mutex held (procfs reads run under it)
+ssize_t vfs_show_mounts_locked(char *buf, size_t size)
+{
+    size_t len = 0;
+    char *path = (char *)kmalloc(VFS_PATH_MAX);
+    for (struct mount *m = mounts; m; m = m->next) {
+        int n = vfs_dir_path_locked(m->root, path, VFS_PATH_MAX);
+        if (n <= 0) {
+            continue;
+        }
+        const char *fields[] = {m->source, " ", path, " ", m->fstype, (m->flags & MS_RDONLY) ? " ro" : " rw",
+                                (m->flags & MS_NOSUID) ? ",nosuid" : "", (m->flags & MS_NODEV) ? ",nodev" : "",
+                                (m->flags & MS_NOEXEC) ? ",noexec" : "", " 0 0\n"};
+        for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+            for (const char *c = fields[i]; *c; c++) {
+                if (len + 1 < size) {
+                    buf[len++] = *c == ' ' && i == 2 ? '_' : *c; // No spaces in a path field
+                }
+            }
+        }
+    }
+    kfree(path);
+    return (ssize_t)len;
+}
+
+int vfs_chroot(struct vnode *dir)
+{
+    int err = proc_current()->group->euid != 0 ? -EPERM
+              : dir->type != VNODE_DIR       ? -ENOTDIR
+                                             : check_access(dir, X_OK);
+    if (err == 0) {
+        struct proc_group *g = proc_current()->group;
+        spin_lock(&g->lock);
+        struct vnode *old = g->root;
+        g->root = dir;
+        spin_unlock(&g->lock);
+        dir = old;
+    }
+    vnode_put(dir);
+    return err;
 }
 
 void vfs_init(void)
@@ -915,7 +1223,8 @@ int vfs_dir_path_locked(struct vnode *dir, char *buf, size_t size)
     path[pos] = '\0';
     int err = 0;
 
-    while (dir != root_vnode) {
+    struct vnode *top = process_root();
+    while (dir != root_vnode && dir != top) {
         struct vnode *parent = dir->parent;
         if (!parent || !parent->ops->name_of ||
             !parent->ops->name_of(parent, dir->covers ? dir->covers : dir, name)) {
@@ -972,7 +1281,7 @@ ssize_t vfs_readlink(struct vnode *vn, char *buf, size_t len)
 void vfs_stat(struct vnode *vn, struct linux_stat *st)
 {
     memset(st, 0, sizeof(*st));
-    st->st_dev = vn->dev;
+    st->st_dev = vn->fsid ? vn->fsid : vn->dev; // Distinct per mount, as df expects
     st->st_ino = vn->ino;
     st->st_mode = vn->mode;
     st->st_nlink = vn->nlink;
@@ -1042,6 +1351,7 @@ int vfs_setattr(struct vnode *vn, const struct vattr *attr, bool times_now)
     }
     touch(vn, false);
     mutex_unlock(&fs_mutex);
+    inotify_event(vn, IN_ATTRIB, 0, NULL);
     return 0;
 }
 
@@ -1064,6 +1374,9 @@ int vfs_truncate(struct vnode *vn, size_t new_size)
         touch(vn, true);
     }
     mutex_unlock(&fs_mutex);
+    if (ret == 0) {
+        inotify_event(vn, IN_MODIFY, 0, NULL);
+    }
     return ret;
 }
 
@@ -1116,6 +1429,9 @@ void vfs_close(struct file *f)
     }
     if (vn->locks) {
         lock_release_file(vn, f);
+    }
+    if ((vn->type == VNODE_FILE || vn->type == VNODE_DIR) && !(f->flags & O_PATH)) {
+        inotify_event(vn, (f->flags & O_ACCMODE) == O_RDONLY ? IN_CLOSE_NOWRITE : IN_CLOSE_WRITE, 0, NULL);
     }
     if (vn->type == VNODE_PIPE && !(f->flags & O_PATH)) {
         pipe_close_end(vn, f->flags);
@@ -1230,6 +1546,18 @@ int vfs_openat(struct vnode *at, const char *path, int flags, uint32_t mode, str
         return err;
     }
 
+    // A device node outside /dev opens the device of its number.
+    if (vn->type == VNODE_CHARDEV && (vn->dev == DEV_DISK || vn->dev == DEV_TMPFS) && !(flags & O_PATH)) {
+        struct vnode *dev = devfs_find(vn->mode & S_IFMT, vn->rdev);
+        vnode_put(vn);
+        if (!dev) {
+            return -ENXIO;
+        }
+        vn = dev;
+    }
+    if ((vn->type == VNODE_FILE || vn->type == VNODE_DIR) && !(flags & O_PATH)) {
+        inotify_event(vn, IN_OPEN, 0, NULL);
+    }
     if (vn->type == VNODE_FD && !(flags & O_PATH)) {
         struct file *f = proc_fd_ref((int)vn->rdev);
         vnode_put(vn);
@@ -1330,6 +1658,9 @@ static ssize_t write_at(struct file *f, const void *buf, size_t len, size_t *off
         touch(vn, true);
     }
     mutex_unlock(&fs_mutex);
+    if (n > 0) {
+        inotify_event(vn, IN_MODIFY, 0, NULL);
+    }
     return n;
 }
 

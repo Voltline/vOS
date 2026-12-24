@@ -161,8 +161,8 @@ static void show_filesystems(struct text *t)
 
 static void show_mounts(struct text *t)
 {
-    put_str(t, "/dev/vda / vfs rw 0 0\ndevfs /dev devfs rw 0 0\ntmpfs /tmp tmpfs rw 0 0\n"
-               "proc /proc proc rw 0 0\n");
+    ssize_t n = vfs_show_mounts_locked(t->buf + t->len, TEXT_MAX - t->len);
+    t->len += n > 0 ? (size_t)n : 0;
 }
 
 // ===== Process files (proc_lock held) =====
@@ -853,8 +853,10 @@ static const struct vnode_ops proc_root_ops = {
 
 struct vnode *procfs_create_root(void)
 {
-    nodes = (struct proc_node *)(uintptr_t)alloc_pages(
-        align_up(NODE_MAX * sizeof(struct proc_node), PAGE_SIZE) / PAGE_SIZE);
+    if (!nodes) { // Mounts of procfs share the nodes; each has its own root
+        nodes = (struct proc_node *)(uintptr_t)alloc_pages(
+            align_up(NODE_MAX * sizeof(struct proc_node), PAGE_SIZE) / PAGE_SIZE);
+    }
     proc_root = (struct vnode *)kzalloc(sizeof(struct vnode));
     vnode_init(proc_root, S_IFDIR | 0555);
     proc_root->dev = DEV_PROC;

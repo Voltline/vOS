@@ -359,10 +359,15 @@ An audit after Phase 17 compared vOS with a general-purpose kernel. The items be
 - Tests: `dyn_test`, a position-independent program that links `libdyntest.so`, loads it again with `dlopen`, and checks the auxiliary vector and `/proc/self/maps`; `kernel_test aslr`, which runs it twice with and twice without randomization; and in the `clang` group a shared library and a program built on vOS, `ldd`, and `-static`.
 - How it differs from the plan: ncurses stays static only, as nothing in the image links it dynamically. Left for later: `vm.overcommit`-style limits on randomization, `PT_GNU_RELRO` enforcement by the kernel (musl does it with `mprotect`), and a `setarch` command (BusyBox lacks one).
 
-**Step 6: file systems and devices.**
-- `mount` and `umount2` for tmpfs, procfs, devfs, and vFS images on additional VirtIO disks. A mount table backs `/proc/mounts` and `/etc/mtab`. `chroot`, then `pivot_root`.
-- Device nodes: `mknod` of character and block devices by root, through a device-number registry that devfs and vFS share.
-- `inotify` (`inotify_init1`, `add_watch`, `rm_watch`) on the VFS change paths; `sendfile`, `splice`, and `copy_file_range`.
+**Step 6: file systems and devices (done).**
+- `mount` and `umount2` for root, with a mount table in the VFS that `/proc/mounts` and `/etc/mtab` show. File system types: `tmpfs` (each mount is a new instance, with `mode=`), `proc`, and `devtmpfs`. `MS_REMOUNT` updates the recorded flags; `umount` refuses busy file systems (open files, working directories, mounts inside) with `EBUSY`, and `MNT_DETACH` unmounts them lazily. An unmounted tmpfs frees its memory. `/`, `/dev`, and `/proc` stay. Each tmpfs instance has its own `st_dev`, so `df` finds the right mount and `rename` between them gives `EXDEV`.
+- `chroot` (root only): the process's root directory, inherited by children, is where absolute paths start, where `..` stops, and where `getcwd` paths begin.
+- `mknod` of character and block device nodes by root, on vFS (the device number is kept in the inode) and tmpfs. Opening such a node outside `/dev` finds the device of that number in a registry that devfs fills (`null`, `zero`, `full`, `random`, `urandom`, `tty`, `ptmx`, `console`); other numbers and block devices give `ENXIO`.
+- `inotify` (`kernel/fs/inotify.c`): `inotify_init1`, `inotify_add_watch` (with `IN_MASK_ADD`, `IN_MASK_CREATE`, `IN_ONESHOT`, `IN_ONLYDIR`, `IN_DONT_FOLLOW`), `inotify_rm_watch`, `poll`/`epoll`, and `FIONREAD`. Events: `IN_CREATE`, `IN_DELETE`, `IN_MOVED_FROM`/`IN_MOVED_TO` with a shared cookie, `IN_MOVE_SELF`, `IN_MODIFY`, `IN_ATTRIB`, `IN_OPEN`, `IN_CLOSE_WRITE`/`IN_CLOSE_NOWRITE`, `IN_DELETE_SELF`, `IN_IGNORED`, `IN_UNMOUNT`, and `IN_Q_OVERFLOW`; identical events in a row merge.
+- `splice` (one end a pipe, with offsets on the other) and `copy_file_range` between regular files; `sendfile` came with step 2.
+- BusyBox gained `mount`, `umount`, `chroot`, `inotifyd`, `setarch`, and `linux64`.
+- Tests: `kernel_test mount`, `chroot`, `mknod`, `inotify`, and `splice`, and in the `extras` group a tmpfs mounted and unmounted from the shell with `df`, `inotifyd`, a device node, and `setarch -R`.
+- How it differs from the plan: vFS images on further VirtIO disks need the disk driver and vFS to support more than one instance, and `pivot_root` needs mount namespaces, so both wait (`pivot_root` gives `EINVAL`). Mount flags are recorded and shown but not enforced (`ro`, `nosuid`, `nodev`, `noexec`). A directory watch reports changes of the directory itself, not `IN_MODIFY`/`IN_OPEN`/`IN_CLOSE_*` of the files in it, because vOS files do not know their parent. Bind mounts and `tee` are not there yet.
 
 **Step 7: IPC and scheduling.**
 - POSIX message queues (`mq_open` and friends, on an mqueue file system) and System V IPC (`shmget`/`shmat`, `msgget`, `semget`/`semop` with `SEM_UNDO`), with permission checks and `ipcs`/`ipcrm`.

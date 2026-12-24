@@ -246,6 +246,7 @@ static void disk_sync(struct vnode *vn)
     di->atime = vn->atime;
     di->mtime = vn->mtime;
     di->ctime = vn->ctime;
+    di->reserved[0] = (uint32_t)vn->rdev; // Device nodes: the device number
     flush_inode((uint32_t)vn->ino);
 }
 
@@ -269,6 +270,7 @@ static struct vnode *get_vnode(uint32_t ino)
     vn->atime = di->atime;
     vn->mtime = di->mtime;
     vn->ctime = di->ctime;
+    vn->rdev = vn->type == VNODE_CHARDEV ? di->reserved[0] : 0;
     if (vn->type == VNODE_DIR) {
         vn->ops = &disk_dir_ops;
     } else if (vn->type == VNODE_SYMLINK) {

@@ -199,13 +199,13 @@ static long sys_mkdirat(int dirfd, vaddr_t path_va, uint32_t mode)
     return err;
 }
 
-static long sys_mknodat(int dirfd, vaddr_t path_va, uint32_t mode)
+static long sys_mknodat(int dirfd, vaddr_t path_va, uint32_t mode, uint64_t dev)
 {
     char *path;
     struct vnode *dir;
     int err = get_path_at(dirfd, path_va, &path, &dir);
     if (err == 0) {
-        err = vfs_mknodat(dir, path, mode);
+        err = vfs_mknodat(dir, path, mode, dev);
         kfree(path);
     }
     return err;
@@ -755,6 +755,222 @@ static long write_common(int fd, vaddr_t buf_va, size_t count, bool positioned, 
         proc_send_thread_signal(p->tgid, p->pid, SIGPIPE);
     }
     return total > 0 ? (long)total : err;
+}
+
+// ===== Mounts, chroot, and inotify =====
+
+static long sys_mount(vaddr_t source_va, vaddr_t target_va, vaddr_t type_va, unsigned long flags, vaddr_t data_va)
+{
+    char *source = NULL, *target = NULL, *type = NULL, *data = NULL;
+    int err = get_path(target_va, &target);
+    if (err == 0 && source_va) {
+        err = get_path(source_va, &source);
+    }
+    if (err == 0 && type_va) {
+        err = get_path(type_va, &type);
+    }
+    if (err == 0 && data_va) {
+        err = get_path(data_va, &data); // Options as text; up to a path's length
+    }
+    if (err == 0) {
+        err = vfs_mount_fs(source, target, type, flags, data);
+    }
+    kfree(source);
+    kfree(target);
+    kfree(type);
+    kfree(data);
+    return err;
+}
+
+static long sys_umount2(vaddr_t target_va, int flags)
+{
+    char *target = NULL;
+    int err = get_path(target_va, &target);
+    if (err == 0) {
+        err = vfs_umount(target, flags);
+        kfree(target);
+    }
+    return err;
+}
+
+static long sys_chroot(vaddr_t path_va)
+{
+    struct vnode *vn = NULL;
+    int err = get_vnode_at(AT_FDCWD, path_va, 0, &vn);
+    return err != 0 ? err : vfs_chroot(vn);
+}
+
+static long sys_inotify_add_watch(int fd, vaddr_t path_va, uint32_t mask)
+{
+    struct file *f = proc_fd_get(proc_current(), fd);
+    if (!f) {
+        return -EBADF;
+    }
+    struct vnode *vn = NULL;
+    int err = get_vnode_at(AT_FDCWD, path_va, (mask & 0x02000000) ? AT_SYMLINK_NOFOLLOW : 0, &vn);
+    if (err != 0) {
+        return err;
+    }
+    err = vfs_access(vn, R_OK, true);
+    long ret = err != 0 ? err : inotify_add_watch(f, vn, mask);
+    vnode_put(vn);
+    return ret;
+}
+
+static long sys_inotify_rm_watch(int fd, int wd)
+{
+    struct file *f = proc_fd_get(proc_current(), fd);
+    return f ? inotify_rm_watch(f, wd) : -EBADF;
+}
+
+// ===== splice, tee, and copy_file_range =====
+
+#define SPLICE_F_NONBLOCK 2
+
+// Read an optional loff_t position from user space; `*pos` stays -1 without one.
+static int get_offset(vaddr_t va, int64_t *pos)
+{
+    *pos = -1;
+    if (va && !copy_from_user(proc_current()->root_pt, pos, va, sizeof(*pos))) {
+        return -EFAULT;
+    }
+    return va && *pos < 0 ? -EINVAL : 0;
+}
+
+// Move up to `len` bytes from `in` to `out` through a kernel buffer, at the given positions
+// (-1: the file's own). Returns bytes moved and advances the positions it used.
+static long move_bytes(struct file *in, int64_t *in_pos, struct file *out, int64_t *out_pos, size_t len,
+                       bool nonblock)
+{
+    len = len < SYS_IO_BUF_MAX ? len : SYS_IO_BUF_MAX;
+    if (len == 0) {
+        return 0;
+    }
+    uint8_t *kbuf = kmalloc(len);
+    int saved_in = in->flags;
+    if (nonblock && in->vnode->type == VNODE_PIPE) {
+        in->flags |= O_NONBLOCK;
+    }
+    ssize_t n = *in_pos >= 0 ? vfs_pread(in, kbuf, len, (size_t)*in_pos) : vfs_read(in, kbuf, len);
+    in->flags = saved_in;
+    long ret = n;
+    if (n > 0) {
+        size_t done = 0;
+        while (done < (size_t)n) {
+            ssize_t w = *out_pos >= 0 ? vfs_pwrite(out, kbuf + done, (size_t)n - done, (size_t)*out_pos + done)
+                        : out->vnode->type == VNODE_SOCKET ? socket_write_kernel(out, kbuf + done, (size_t)n - done)
+                                                           : vfs_write(out, kbuf + done, (size_t)n - done);
+            if (w <= 0) {
+                ret = done ? (long)done : (w < 0 ? w : -EIO);
+                break;
+            }
+            done += (size_t)w;
+        }
+        if (done == (size_t)n) {
+            ret = (long)done;
+        }
+        if (ret > 0) {
+            *in_pos = *in_pos >= 0 ? *in_pos + ret : -1;
+            *out_pos = *out_pos >= 0 ? *out_pos + ret : -1;
+        }
+    }
+    kfree(kbuf);
+    return ret;
+}
+
+static long sys_splice(int fd_in, vaddr_t off_in_va, int fd_out, vaddr_t off_out_va, size_t len, unsigned flags)
+{
+    struct process *p = proc_current();
+    struct file *in = proc_fd_get(p, fd_in);
+    struct file *out = proc_fd_get(p, fd_out);
+    if (!in || !out || (in->flags & O_ACCMODE) == O_WRONLY || (out->flags & O_ACCMODE) == O_RDONLY) {
+        return -EBADF;
+    }
+    bool in_pipe = in->vnode->type == VNODE_PIPE;
+    bool out_pipe = out->vnode->type == VNODE_PIPE;
+    if ((!in_pipe && !out_pipe) || (out->flags & O_APPEND) || in == out) {
+        return -EINVAL;
+    }
+    if ((in_pipe && off_in_va) || (out_pipe && off_out_va)) {
+        return -ESPIPE;
+    }
+    int64_t in_pos, out_pos;
+    int err = get_offset(off_in_va, &in_pos);
+    if (err == 0) {
+        err = get_offset(off_out_va, &out_pos);
+    }
+    if (err != 0) {
+        return err;
+    }
+    long ret = move_bytes(in, &in_pos, out, &out_pos, len, (flags & SPLICE_F_NONBLOCK) != 0);
+    if (ret > 0 && ((off_in_va && !copy_to_user(p->root_pt, off_in_va, &in_pos, sizeof(in_pos))) ||
+                    (off_out_va && !copy_to_user(p->root_pt, off_out_va, &out_pos, sizeof(out_pos))))) {
+        return -EFAULT;
+    }
+    if (ret == -EPIPE) {
+        proc_send_thread_signal(p->tgid, p->pid, SIGPIPE);
+    }
+    return ret;
+}
+
+static long sys_copy_file_range(int fd_in, vaddr_t off_in_va, int fd_out, vaddr_t off_out_va, size_t len,
+                                unsigned flags)
+{
+    struct process *p = proc_current();
+    struct file *in = proc_fd_get(p, fd_in);
+    struct file *out = proc_fd_get(p, fd_out);
+    if (!in || !out || (in->flags & O_ACCMODE) == O_WRONLY || (out->flags & O_ACCMODE) == O_RDONLY ||
+        (out->flags & O_APPEND)) {
+        return -EBADF;
+    }
+    if (flags != 0) {
+        return -EINVAL;
+    }
+    if (in->vnode->type == VNODE_DIR || out->vnode->type == VNODE_DIR) {
+        return -EISDIR;
+    }
+    if (in->vnode->type != VNODE_FILE || out->vnode->type != VNODE_FILE) {
+        return -EINVAL;
+    }
+    int64_t in_pos, out_pos;
+    int err = get_offset(off_in_va, &in_pos);
+    if (err == 0) {
+        err = get_offset(off_out_va, &out_pos);
+    }
+    if (err != 0) {
+        return err;
+    }
+    int64_t from = in_pos >= 0 ? in_pos : (int64_t)in->offset;
+    int64_t to = out_pos >= 0 ? out_pos : (int64_t)out->offset;
+    if (in->vnode == out->vnode && from < to + (int64_t)len && to < from + (int64_t)len) {
+        return -EINVAL; // Overlapping ranges of one file
+    }
+    long total = 0;
+    while ((size_t)total < len) {
+        long n = move_bytes(in, &from, out, &to, len - (size_t)total, false);
+        if (n <= 0) {
+            if (total == 0) {
+                total = n;
+            }
+            break;
+        }
+        total += n;
+    }
+    if (total > 0) {
+        if (off_in_va ? !copy_to_user(p->root_pt, off_in_va, &from, sizeof(from)) : false) {
+            return -EFAULT;
+        }
+        if (off_out_va ? !copy_to_user(p->root_pt, off_out_va, &to, sizeof(to)) : false) {
+            return -EFAULT;
+        }
+        if (!off_in_va) {
+            in->offset = (size_t)from;
+        }
+        if (!off_out_va) {
+            out->offset = (size_t)to;
+        }
+    }
+    return total;
 }
 
 // sendfile(2): copy from a file to any writable descriptor without user buffers.
@@ -1899,7 +2115,7 @@ void syscall_dispatch(struct trap_frame *f)
         ret = sys_fstatfs((int)f->a0, (vaddr_t)f->a1);
         break;
     case SYS_mknodat:
-        ret = sys_mknodat((int)f->a0, (vaddr_t)f->a1, (uint32_t)f->a2);
+        ret = sys_mknodat((int)f->a0, (vaddr_t)f->a1, (uint32_t)f->a2, f->a3);
         break;
     case SYS_symlinkat:
         ret = sys_symlinkat((vaddr_t)f->a0, (int)f->a1, (vaddr_t)f->a2);
@@ -2001,6 +2217,34 @@ void syscall_dispatch(struct trap_frame *f)
         ret = sys_pselect6((int)f->a0, sets, (vaddr_t)f->a4, (vaddr_t)f->a5);
         break;
     }
+    case SYS_mount:
+        ret = sys_mount((vaddr_t)f->a0, (vaddr_t)f->a1, (vaddr_t)f->a2, (unsigned long)f->a3, (vaddr_t)f->a4);
+        break;
+    case SYS_umount2:
+        ret = sys_umount2((vaddr_t)f->a0, (int)f->a1);
+        break;
+    case SYS_pivot_root:
+        ret = -EINVAL; // vOS has one mount namespace, whose root stays
+        break;
+    case SYS_chroot:
+        ret = sys_chroot((vaddr_t)f->a0);
+        break;
+    case SYS_inotify_init1:
+        ret = inotify_init1((int)f->a0);
+        break;
+    case SYS_inotify_add_watch:
+        ret = sys_inotify_add_watch((int)f->a0, (vaddr_t)f->a1, (uint32_t)f->a2);
+        break;
+    case SYS_inotify_rm_watch:
+        ret = sys_inotify_rm_watch((int)f->a0, (int)f->a1);
+        break;
+    case SYS_splice:
+        ret = sys_splice((int)f->a0, (vaddr_t)f->a1, (int)f->a2, (vaddr_t)f->a3, (size_t)f->a4, (unsigned)f->a5);
+        break;
+    case SYS_copy_file_range:
+        ret = sys_copy_file_range((int)f->a0, (vaddr_t)f->a1, (int)f->a2, (vaddr_t)f->a3, (size_t)f->a4,
+                                  (unsigned)f->a5);
+        break;
     case SYS_sendfile:
         ret = sys_sendfile((int)f->a0, (int)f->a1, (vaddr_t)f->a2, (size_t)f->a3);
         break;

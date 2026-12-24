@@ -114,6 +114,7 @@ KERNEL_C_SRCS := \
 	$(KERNEL_DIR)/fs/eventfd.c \
 	$(KERNEL_DIR)/fs/epoll.c \
 	$(KERNEL_DIR)/fs/lock.c \
+	$(KERNEL_DIR)/fs/inotify.c \
 	$(KERNEL_DIR)/drivers/plic.c \
 	$(KERNEL_DIR)/drivers/tty.c \
 	$(KERNEL_DIR)/drivers/pty.c \

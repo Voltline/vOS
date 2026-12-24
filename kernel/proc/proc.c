@@ -513,6 +513,7 @@ static void discard_group(struct proc_group *g)
     }
     fd_table_free(g);
     vnode_put(g->cwd);
+    vnode_put(g->root);
     if (g->mm) {
         mm_destroy(g->mm);
     }
@@ -687,6 +688,7 @@ static void inherit_identity(struct proc_group *child, struct proc_group *parent
 {
     spin_lock(&parent->lock);
     child->cwd = parent->cwd ? vnode_get(parent->cwd) : NULL;
+    child->root = parent->root ? vnode_get(parent->root) : NULL;
     child->umask = parent->umask;
     child->nice = parent->nice;
     child->uid = parent->uid;
@@ -1522,6 +1524,8 @@ void proc_exit_thread(int wstatus)
         }
         vnode_put(g->cwd);
         g->cwd = NULL;
+        vnode_put(g->root);
+        g->root = NULL;
         spin_lock(&proc_lock);
         struct mm *mm = g->mm;
         g->mm = NULL;

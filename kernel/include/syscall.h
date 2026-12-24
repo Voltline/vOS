@@ -72,6 +72,16 @@ void system_reset(long type) __attribute__((noreturn));
 #define SYS_pread64         67
 #define SYS_pwrite64        68
 #define SYS_sendfile        71
+#define SYS_inotify_init1   26
+#define SYS_inotify_add_watch 27
+#define SYS_inotify_rm_watch 28
+#define SYS_umount2         39
+#define SYS_mount           40
+#define SYS_pivot_root      41
+#define SYS_chroot          51
+#define SYS_splice          76
+#define SYS_tee             77
+#define SYS_copy_file_range 285
 #define SYS_pselect6        72
 #define SYS_ppoll           73
 #define SYS_signalfd4       74

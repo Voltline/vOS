@@ -144,12 +144,44 @@ static void add_node(struct vnode *dir, const char *name, struct vnode *vn, cons
     dir->ops->add(dir, name, vn);
 }
 
+// Character devices by number, for device nodes that mknod() makes elsewhere. The first devfs
+// fills it; later instances (mount -t devtmpfs) find their numbers there already.
+#define REGISTRY_MAX 16
+static struct vnode *registry[REGISTRY_MAX];
+
+static void register_device(struct vnode *vn)
+{
+    for (size_t i = 0; i < REGISTRY_MAX; i++) {
+        if (registry[i] && registry[i]->rdev == vn->rdev) {
+            return;
+        }
+        if (!registry[i]) {
+            registry[i] = vnode_get(vn);
+            return;
+        }
+    }
+}
+
+struct vnode *devfs_find(uint32_t type, uint64_t rdev)
+{
+    if (type != S_IFCHR) {
+        return NULL; // vOS has no block device nodes yet
+    }
+    for (size_t i = 0; i < REGISTRY_MAX && registry[i]; i++) {
+        if (registry[i]->rdev == rdev) {
+            return vnode_get(registry[i]);
+        }
+    }
+    return NULL;
+}
+
 static void add_device(struct vnode *dir, const char *name, uint64_t rdev, uint32_t perm,
                        const struct vnode_ops *ops)
 {
     struct vnode *vn = dir->ops->alloc(dir, S_IFCHR | perm);
     vn->rdev = rdev;
     add_node(dir, name, vn, ops);
+    register_device(vn);
 }
 
 static void add_symlink(struct vnode *dir, const char *name, const char *target, size_t len)
@@ -175,7 +207,9 @@ struct vnode *devfs_create_root(void)
 
     struct vnode *console = tty_console_node();
     console->ino = 900;
+    console->rdev = MKDEV(5, 1);
     add_node(root, "console", console, &tty_ops);
+    register_device(console);
 
     struct vnode *pts_dir = root->ops->alloc(root, S_IFDIR | 0755);
     add_node(root, "pts", pts_dir, &pts_dir_ops);
