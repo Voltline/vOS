@@ -1,0 +1,86 @@
+// FILE: user/include/vos_display.h
+// The C client library of the vOS window server (vdisplay). Link with -lvosdisplay.
+// docs/display-protocol.md describes the protocol; user/display/display.vl is the vLang library.
+//
+//     vd_connection *c = vd_connect();
+//     vd_window *w = vd_create_window(c, 320, 200, "Hello");
+//     memset(vd_pixels(w), 0x40, 320 * 200 * 4);
+//     vd_present(w);
+//     vd_event ev;
+//     while (vd_next_event(c, &ev, -1) > 0 && ev.type != VD_CLOSE) { }
+//     vd_disconnect(c);
+
+#pragma once
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct vd_connection vd_connection;
+typedef struct vd_window vd_window;
+
+enum vd_event_type {
+    VD_CONFIGURE = 1,   // width, height: the user resized the window; call vd_resize
+    VD_CLOSE,           // the close button or Alt+F4
+    VD_FOCUS,           // focused
+    VD_POINTER_ENTER,   // x, y
+    VD_POINTER_LEAVE,
+    VD_POINTER_MOTION,  // x, y
+    VD_POINTER_BUTTON,  // button (VD_BTN_*), pressed, x, y
+    VD_SCROLL,          // dx, dy in wheel steps, positive is right and down
+    VD_KEY,             // code (evdev KEY_*), pressed, ch (Unicode, 0 if none), mods (VD_MOD_*)
+    VD_FRAME,           // time: the last vd_present() is on screen; a good moment to draw the next
+};
+
+#define VD_BTN_LEFT   0x110
+#define VD_BTN_RIGHT  0x111
+#define VD_BTN_MIDDLE 0x112
+
+#define VD_MOD_SHIFT 1
+#define VD_MOD_CTRL  2
+#define VD_MOD_ALT   4
+#define VD_MOD_CAPS  8
+
+typedef struct vd_event {
+    int type;
+    vd_window *window;
+    int x, y;
+    int width, height;
+    int button, pressed;
+    int code, ch, mods;
+    int dx, dy;
+    int focused;
+    uint32_t time;
+} vd_event;
+
+// Connects to $VOS_DISPLAY, else /run/vos-display for root, else /tmp/vos-display-<uid>.
+// Returns NULL with errno set on failure.
+vd_connection *vd_connect(void);
+void vd_disconnect(vd_connection *c);
+int vd_fd(vd_connection *c);                                // for poll(); then vd_next_event(c, &ev, 0)
+void vd_screen_size(vd_connection *c, int *width, int *height);
+
+vd_window *vd_create_window(vd_connection *c, int width, int height, const char *title);
+void vd_destroy_window(vd_window *w);
+int vd_set_title(vd_window *w, const char *title);
+
+// The canvas: width * height pixels of 0x00RRGGBB, row by row. vd_resize replaces it (cleared).
+uint32_t *vd_pixels(vd_window *w);
+int vd_width(vd_window *w);
+int vd_height(vd_window *w);
+int vd_resize(vd_window *w, int width, int height);
+
+// Marks part of the canvas as changed; vd_present() with no damage sends the whole window.
+void vd_damage(vd_window *w, int x, int y, int width, int height);
+// Shows the canvas. A VD_FRAME event follows once it is on screen.
+int vd_present(vd_window *w);
+
+// Waits up to timeout_ms (-1: forever) for an event: 1 with *ev filled in, 0 on timeout,
+// -1 with errno set when the connection failed.
+int vd_next_event(vd_connection *c, vd_event *ev, int timeout_ms);
+
+#ifdef __cplusplus
+}
+#endif

@@ -185,7 +185,7 @@ def main() -> int:
     args = parser.parse_args()
 
     builder = VfsImageBuilder(args.size_mb * 1024 * 1024 // BLOCK_SIZE, args.inodes)
-    for path in ("/bin", "/dev", "/etc", "/home", "/proc", "/sbin", "/tmp", "/usr"):
+    for path in ("/bin", "/dev", "/etc", "/home", "/proc", "/run", "/sbin", "/tmp", "/usr"):
         builder.ensure_dir(path)
     builder.ensure_dir("/root", 0o700)
     # A home directory for the regular user in /etc/passwd

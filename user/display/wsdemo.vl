@@ -1,0 +1,128 @@
+// wsdemo - a window server client: an animated window that reports its events
+//
+//     wsdemo [--size WxH] [--color RRGGBB] [--title TEXT] [--frames N] [--seconds S]
+//
+// It draws a square moving across a solid background at the display's frame rate, and prints
+// "WS ..." lines for the events it gets. --frames and --seconds end it after that many frames
+// or seconds; otherwise the close button (or Alt+F4) does.
+
+import os;
+import sys;
+import display;
+
+class Demo {
+    let conn: display.Connection;
+    let win: display.Window;
+    let color: u32;
+    let frame: int;
+
+    func draw() {
+        let w = this.win.width;
+        let h = this.win.height;
+        let px = this.win.pixels();
+        px.span().fill(this.color);
+        let size = min(40, min(w, h) / 3);
+        let travel = max(1, w - size);
+        let x = (this.frame * 4) % (2 * travel);
+        if (x >= travel) { x = 2 * travel - x; }
+        let y = (h - size) / 2;
+        for (let row = y; row < y + size; row += 1) {
+            px.span(row * w + x, size).fill(u32(0xffffff));
+        }
+    }
+}
+
+func min(a: int, b: int) -> int { if (a < b) { return a; } return b; }
+func max(a: int, b: int) -> int { if (a > b) { return a; } return b; }
+
+func parse_hex(text: string) -> int {
+    let value = 0;
+    for c in text {
+        let d = 0;
+        if (c >= '0' && c <= '9') { d = c - '0'; }
+        else if (c >= 'a' && c <= 'f') { d = c - 'a' + 10; }
+        else if (c >= 'A' && c <= 'F') { d = c - 'A' + 10; }
+        value = value * 16 + d;
+    }
+    return value;
+}
+
+func run() -> error {
+    let width = 320;
+    let height = 200;
+    let color = 0x336699;
+    let title = "wsdemo";
+    let frames = -1;
+    let seconds = -1;
+    let args = os.args();
+    for (let i = 1; i + 1 < args.len(); i += 2) {
+        let v = args[i + 1];
+        if (args[i] == "--size") {
+            let parts = v.split("x");
+            let w, e1 = parse_int(parts[0]);
+            let h, e2 = parse_int(parts[parts.len() - 1]);
+            if (e1 != nil || e2 != nil) { return error("bad --size"); }
+            width = int(w);
+            height = int(h);
+        } else if (args[i] == "--color") { color = parse_hex(v); }
+        else if (args[i] == "--title") { title = v; }
+        else if (args[i] == "--frames") { let n, _ = parse_int(v); frames = int(n); }
+        else if (args[i] == "--seconds") { let n, _ = parse_int(v); seconds = int(n); }
+        else { return error(f"unknown option {args[i]}"); }
+    }
+    let demo = new Demo();
+    demo.conn = try display.connect();
+    println(f"WS CONNECTED {demo.conn.width}x{demo.conn.height}");
+    demo.win = try demo.conn.create_window(width, height, title);
+    demo.color = u32(color);
+    demo.draw();
+    try demo.win.present();
+    let deadline: i64 = -1;
+    if (seconds >= 0) { deadline = sys.monotonic_ns() + i64(seconds) * 1000000000; }
+    while (true) {
+        let timeout = 1000;
+        if (deadline >= 0) {
+            let left = (deadline - sys.monotonic_ns()) / 1000000;
+            if (left <= 0) { break; }
+            timeout = min(1000, int(left));
+        }
+        for ev in try demo.conn.events(timeout) {
+            match ev {
+                case Frame(_, _) {
+                    demo.frame += 1;
+                    if (frames >= 0 && demo.frame >= frames) {
+                        println(f"WS DONE {demo.frame} frames");
+                        return nil;
+                    }
+                    demo.draw();
+                    try demo.win.present();
+                }
+                case Configure(_, w, h) {
+                    println(f"WS CONFIGURE {w}x{h}");
+                    try demo.win.resize(w, h);
+                    demo.draw();
+                    try demo.win.present();
+                }
+                case Close(_) {
+                    println("WS CLOSE");
+                    return nil;
+                }
+                case Focus(_, focused) { println(f"WS FOCUS {focused}"); }
+                case PointerEnter(_, x, y) { println(f"WS ENTER {x} {y}"); }
+                case PointerLeave(_) { println("WS LEAVE"); }
+                case PointerMotion(_, _, _) { }
+                case PointerButton(_, button, pressed, x, y) { println(f"WS BUTTON {button} {pressed} {x} {y}"); }
+                case Scroll(_, dx, dy) { println(f"WS SCROLL {dx} {dy}"); }
+                case Key(_, code, pressed, ch, mods) { println(f"WS KEY {code} {pressed} {ch} {mods}"); }
+            }
+        }
+    }
+    println(f"WS DONE {demo.frame} frames");
+    return nil;
+}
+
+func main() -> int {
+    let err = run();
+    if (err != nil) { eprintln("wsdemo:", err); return 1; }
+    return 0;
+}

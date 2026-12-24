@@ -1,0 +1,314 @@
+// The vLang client library of the vOS window server.
+//
+//     import display;
+//     let conn = try display.connect();
+//     let win = try conn.create_window(320, 200, "Hello");
+//     win.pixels().span().fill(u32(0x336699));
+//     try win.present();
+//     while (true) {
+//         for ev in try conn.events(-1) {
+//             match ev {
+//                 case Close(_) { return nil; }
+//                 default { }
+//             }
+//         }
+//     }
+//
+// A window draws into its canvas, pixels(), of width * height 0x00RRGGBB values. present()
+// copies the damaged part into a shared buffer and shows it; Frame events say when to draw next.
+
+import os;
+import sys;
+import proto;
+
+// Events, each naming the window it is for
+enum Event {
+    Configure(window: int, width: int, height: int),   // the user resized the window
+    Close(window: int),                                 // the close button, or Alt+F4
+    Focus(window: int, focused: bool),
+    PointerEnter(window: int, x: int, y: int),
+    PointerLeave(window: int),
+    PointerMotion(window: int, x: int, y: int),
+    PointerButton(window: int, button: int, pressed: bool, x: int, y: int),
+    Scroll(window: int, dx: int, dy: int),
+    Key(window: int, code: int, pressed: bool, ch: int, mods: int),
+    Frame(window: int, time: int),                      // the last present() is on screen
+}
+
+class Connection {
+    let fd: int;
+    let width: int;     // of the screen
+    let height: int;
+    let next_id: int;
+    let windows: map<int, Window>;
+    let buffers: map<int, Window>;      // buffer id to the window that owns it
+    let callbacks: map<int, Window>;    // frame callback id to its window
+    let pending: vector<Event>;
+    let synced: map<int, bool>;
+
+    func new_id() -> int {
+        let id = this.next_id;
+        this.next_id += 1;
+        return id;
+    }
+
+    func send(m: proto.Message) -> error {
+        return m.send(this.fd);
+    }
+
+    func create_window(width: int, height: int, title: string) -> (Window, error) {
+        let win = new Window();
+        win.conn = this;
+        win.id = this.new_id();
+        win.title = title;
+        try this.send(new proto.Message(proto.DISPLAY, proto.CREATE_WINDOW).arg(win.id).arg(width).arg(height).text(title));
+        try win.resize(width, height);
+        this.windows[win.id] = win;
+        return win, nil;
+    }
+
+    // Waits up to timeout_ms (-1: forever, 0: not at all) for events and returns them
+    func events(timeout_ms: int) -> (vector<Event>, error) {
+        let deadline: i64 = -1;
+        if (timeout_ms >= 0) { deadline = sys.monotonic_ns() + i64(timeout_ms) * 1000000; }
+        // Messages such as buffer releases produce no event; wait on until the deadline
+        while (this.pending.len() == 0) {
+            let wait = -1;
+            if (deadline >= 0) {
+                let left = (deadline - sys.monotonic_ns()) / 1000000;
+                wait = 0;
+                if (left > 0) { wait = int(left); }
+            }
+            let fds: vector<sys.PollFd> = [sys.PollFd(fd: this.fd, events: sys.POLLIN, revents: 0)];
+            let ready = try sys.poll(fds.span(), wait);
+            if (ready == 0) { break; }
+            while (ready > 0) {
+                try this.read_message();
+                fds[0].revents = 0;
+                ready = try sys.poll(fds.span(), 0);
+            }
+        }
+        let out = this.pending;
+        this.pending = [];
+        return out, nil;
+    }
+
+    // Waits until the server has handled every request sent so far
+    func roundtrip() -> error {
+        let id = this.new_id();
+        this.synced[id] = false;
+        try this.send(new proto.Message(proto.DISPLAY, proto.SYNC).arg(id));
+        while (!this.synced[id]) { try this.read_message(); }
+        this.synced.erase(id);
+        return nil;
+    }
+
+    func read_message() -> error {
+        let buf = vector<byte>(proto.MAX_MESSAGE, 0);
+        let fds = vector<int>(4, -1);
+        let n, count = try sys.recv_fds(this.fd, buf.span(), fds.span());
+        for (let i = 0; i < count; i += 1) { let _ = sys.close(fds[i]); }
+        if (n == 0) { return error("display: the window server closed the connection"); }
+        let r = new proto.Reader(buf, n);
+        if (r.bad) { return error("display: malformed message from the server"); }
+        return this.handle(r);
+    }
+
+    func handle(r: proto.Reader) -> error {
+        let obj = r.object;
+        if (obj == proto.DISPLAY) {
+            if (r.opcode == proto.WELCOME) {
+                let _ = r.next_int();
+                this.width = r.next_int();
+                this.height = r.next_int();
+            } else if (r.opcode == proto.ERROR) {
+                let object = r.next_int();
+                let code = r.next_int();
+                return error(f"display: server error {code} on object {object}: {r.next_text()}");
+            } else if (r.opcode == proto.DELETE_ID) {
+                let _ = r.next_int();
+            }
+            return nil;
+        }
+        if (this.synced.contains(obj)) {
+            this.synced[obj] = true;
+            return nil;
+        }
+        if (this.callbacks.contains(obj)) {
+            let win = this.callbacks[obj];
+            this.callbacks.erase(obj);
+            win.frame_pending = false;
+            this.pending.push(Event.Frame(window: win.id, time: r.next_int()));
+            return nil;
+        }
+        if (this.buffers.contains(obj)) {
+            let win = this.buffers[obj];
+            if (win.buffer_id == obj) {
+                win.busy = false;
+                if (win.waiting) { try win.present(); }
+            }
+            return nil;
+        }
+        if (!this.windows.contains(obj)) { return nil; }
+        let id = obj;
+        let op = r.opcode;
+        if (op == proto.CONFIGURE) {
+            let w = r.next_int();
+            this.pending.push(Event.Configure(window: id, width: w, height: r.next_int()));
+        } else if (op == proto.CLOSE) {
+            this.pending.push(Event.Close(window: id));
+        } else if (op == proto.FOCUS) {
+            this.pending.push(Event.Focus(window: id, focused: r.next_int() != 0));
+        } else if (op == proto.POINTER_ENTER) {
+            let x = r.next_int();
+            this.pending.push(Event.PointerEnter(window: id, x: x, y: r.next_int()));
+        } else if (op == proto.POINTER_LEAVE) {
+            this.pending.push(Event.PointerLeave(window: id));
+        } else if (op == proto.POINTER_MOTION) {
+            let x = r.next_int();
+            this.pending.push(Event.PointerMotion(window: id, x: x, y: r.next_int()));
+        } else if (op == proto.POINTER_BUTTON) {
+            let button = r.next_int();
+            let pressed = r.next_int() != 0;
+            let x = r.next_int();
+            this.pending.push(Event.PointerButton(window: id, button: button, pressed: pressed, x: x, y: r.next_int()));
+        } else if (op == proto.SCROLL) {
+            let dx = r.next_int();
+            this.pending.push(Event.Scroll(window: id, dx: dx, dy: r.next_int()));
+        } else if (op == proto.KEY) {
+            let code = r.next_int();
+            let pressed = r.next_int() != 0;
+            let ch = r.next_int();
+            this.pending.push(Event.Key(window: id, code: code, pressed: pressed, ch: ch, mods: r.next_int()));
+        }
+        return nil;
+    }
+
+    func close() {
+        let _ = sys.close(this.fd);
+    }
+}
+
+class Window {
+    let conn: Connection;
+    let id: int;
+    let title: string;
+    let width: int;
+    let height: int;
+    let canvas: vector<u32>;
+    let buffer_id: int;
+    let memfd: int;
+    let shared: sys.Mapping;
+    let busy: bool;             // the server has not released the buffer yet
+    let waiting: bool;          // present() was called while busy
+    let frame_pending: bool;
+    let damage: vector<int>;    // x, y, w, h of each damaged rectangle since the last present
+
+    // The canvas: width * height pixels, row by row
+    func pixels() -> vector<u32> { return this.canvas; }
+
+    // Marks part of the canvas as changed; present() without damage sends the whole window
+    func damage_rect(x: int, y: int, w: int, h: int) {
+        this.damage.push(x);
+        this.damage.push(y);
+        this.damage.push(w);
+        this.damage.push(h);
+    }
+
+    // Shows the canvas; the window gets a Frame event when it is on screen. If the server still
+    // holds the previous frame, the copy happens as soon as it lets go.
+    func present() -> error {
+        if (this.busy) {
+            this.waiting = true;
+            return nil;
+        }
+        this.waiting = false;
+        if (this.damage.len() == 0) { this.damage_rect(0, 0, this.width, this.height); }
+        let c = this.conn;
+        unsafe {
+            let dst = rawptr<u32>(this.shared.addr).as_span(this.width * this.height);
+            for (let i = 0; i + 3 < this.damage.len(); i += 4) {
+                let x0 = max(0, this.damage[i]);
+                let y0 = max(0, this.damage[i + 1]);
+                let x1 = min(this.width, this.damage[i] + this.damage[i + 2]);
+                let y1 = min(this.height, this.damage[i + 1] + this.damage[i + 3]);
+                if (x1 <= x0) { continue; }
+                for (let y = y0; y < y1; y += 1) {
+                    dst.span(y * this.width + x0, x1 - x0).copy_from(this.canvas.span(y * this.width + x0, x1 - x0));
+                }
+            }
+        }
+        try c.send(new proto.Message(this.id, proto.WINDOW_ATTACH).arg(this.buffer_id));
+        for (let i = 0; i + 3 < this.damage.len(); i += 4) {
+            try c.send(new proto.Message(this.id, proto.WINDOW_DAMAGE).arg(this.damage[i]).arg(this.damage[i + 1])
+                .arg(this.damage[i + 2]).arg(this.damage[i + 3]));
+        }
+        this.damage.clear();
+        if (!this.frame_pending) {
+            let cb = c.new_id();
+            c.callbacks[cb] = this;
+            this.frame_pending = true;
+            try c.send(new proto.Message(this.id, proto.WINDOW_FRAME).arg(cb));
+        }
+        try c.send(new proto.Message(this.id, proto.WINDOW_COMMIT));
+        this.busy = true;
+        return nil;
+    }
+
+    // Changes the size of the canvas (cleared to black); call present() to show it
+    func resize(width: int, height: int) -> error {
+        if (width < 1 || height < 1) { return error("display: bad window size"); }
+        let c = this.conn;
+        if (this.buffer_id != 0) {
+            try c.send(new proto.Message(this.buffer_id, proto.BUFFER_DESTROY));
+            c.buffers.erase(this.buffer_id);
+            this.shared.unmap();
+            let _ = sys.close(this.memfd);
+        }
+        this.width = width;
+        this.height = height;
+        this.canvas = vector<u32>(width * height, u32(0));
+        let size = i64(width) * i64(height) * 4;
+        this.memfd = try sys.memfd_create(f"window-{this.id}", sys.MFD_ALLOW_SEALING);
+        try sys.ftruncate(this.memfd, size);
+        try sys.add_seals(this.memfd, sys.F_SEAL_SHRINK | sys.F_SEAL_GROW);
+        this.shared = try sys.mmap(this.memfd, size, sys.PROT_READ | sys.PROT_WRITE, sys.MAP_SHARED, 0);
+        this.buffer_id = c.new_id();
+        c.buffers[this.buffer_id] = this;
+        try c.send(new proto.Message(proto.DISPLAY, proto.CREATE_BUFFER).arg(this.buffer_id).arg(width).arg(height)
+            .arg(width * 4).arg(proto.XRGB8888).fd(this.memfd));
+        this.busy = false;
+        this.damage.clear();
+        return nil;
+    }
+
+    func set_title(title: string) -> error {
+        this.title = title;
+        return this.conn.send(new proto.Message(this.id, proto.WINDOW_SET_TITLE).text(title));
+    }
+
+    func destroy() -> error {
+        let c = this.conn;
+        try c.send(new proto.Message(this.id, proto.WINDOW_DESTROY));
+        try c.send(new proto.Message(this.buffer_id, proto.BUFFER_DESTROY));
+        c.windows.erase(this.id);
+        c.buffers.erase(this.buffer_id);
+        this.shared.unmap();
+        let _ = sys.close(this.memfd);
+        return nil;
+    }
+}
+
+// Connects to the window server ($VOS_DISPLAY, else the default socket)
+func connect() -> (Connection, error) {
+    let fd = try sys.unix_connect(proto.socket_path(), sys.SOCK_SEQPACKET);
+    let c = new Connection();
+    c.fd = fd;
+    c.next_id = 2;
+    try c.send(new proto.Message(proto.DISPLAY, proto.HELLO).arg(proto.VERSION));
+    while (c.width == 0) { try c.read_message(); }
+    return c, nil;
+}
+
+func min(a: int, b: int) -> int { if (a < b) { return a; } return b; }
+func max(a: int, b: int) -> int { if (a > b) { return a; } return b; }

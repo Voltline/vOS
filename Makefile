@@ -40,6 +40,13 @@ USER_PTY_TEST_ELF   := $(BUILD_DIR)/user_pty_test.elf
 USER_MM_TEST_ELF    := $(BUILD_DIR)/user_mm_test.elf
 USER_FBTEST_ELF     := $(BUILD_DIR)/user_fbtest.elf
 USER_SDL_DEMO_ELF   := $(BUILD_DIR)/user_sdl_demo.elf
+# The window server (Phase 20 step 3), its client libraries, and demo clients
+DISPLAY_SRC         := $(wildcard $(USER_DIR)/display/*.vl)
+USER_VDISPLAY_ELF   := $(BUILD_DIR)/user_vdisplay.elf
+USER_WSDEMO_ELF     := $(BUILD_DIR)/user_wsdemo.elf
+USER_WSHELLO_ELF    := $(BUILD_DIR)/user_wshello.elf
+DISPLAY_LIB         := $(SYSROOT)/usr/lib/libvosdisplay.a
+DISPLAY_HEADER      := $(SYSROOT)/usr/include/vos_display.h
 SDL_EXAMPLES        := $(BUILD_DIR)/sdl-examples
 SDL_STAMP           := $(SDL_EXAMPLES)/testsprite2
 USER_FS_TEST_ELF    := $(BUILD_DIR)/user_fs_test.elf
@@ -201,6 +208,9 @@ USER_ELFS := \
 	$(USER_MM_TEST_ELF) \
 	$(USER_FBTEST_ELF) \
 	$(USER_SDL_DEMO_ELF) \
+	$(USER_VDISPLAY_ELF) \
+	$(USER_WSDEMO_ELF) \
+	$(USER_WSHELLO_ELF) \
 	$(USER_PTY_TEST_ELF) \
 	$(USER_UNIX_TEST_ELF) \
 	$(USER_BASH_ELF) \
@@ -368,6 +378,29 @@ $(USER_SDL_DEMO_ELF): $(USER_DIR)/apps/sdl_demo.c $(SDL_STAMP)
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I$(SYSROOT)/usr/include/SDL2 $< \
 		-L$(SYSROOT)/usr/lib -lSDL2 -lm -o $@
 
+$(USER_VDISPLAY_ELF): $(DISPLAY_SRC) $(VLANGRT_LIB) $(VLANGC)
+	@mkdir -p $(dir $@)
+	$(VLANG_VOS) $(USER_DIR)/display/vdisplay.vl -o $@
+
+$(USER_WSDEMO_ELF): $(DISPLAY_SRC) $(VLANGRT_LIB) $(VLANGC)
+	@mkdir -p $(dir $@)
+	$(VLANG_VOS) $(USER_DIR)/display/wsdemo.vl -o $@
+
+# The C client library goes into the sysroot, so programs built for vOS (and in vOS) can use it
+$(DISPLAY_HEADER): $(USER_DIR)/include/vos_display.h $(MUSL_LIBC)
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+$(DISPLAY_LIB): $(USER_DIR)/lib/vos_display.c $(DISPLAY_HEADER) $(MUSL_LIBC) $(BUILTINS_LIB)
+	@mkdir -p $(BUILD_DIR)/display-lib
+	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -c $< -o $(BUILD_DIR)/display-lib/vos_display.o
+	rm -f $@
+	$(dir $(CC))llvm-ar rcs $@ $(BUILD_DIR)/display-lib/vos_display.o
+
+$(USER_WSHELLO_ELF): $(USER_DIR)/apps/wshello.c $(DISPLAY_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -L$(SYSROOT)/usr/lib -lvosdisplay -o $@
+
 $(USER_FS_TEST_ELF): $(USER_DIR)/apps/fs_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=c11 -O2 -Wall -Wextra -Werror $< -o $@
@@ -477,6 +510,11 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /usr/vos/bin/mm_test=$(USER_MM_TEST_ELF) \
 		--file /usr/vos/bin/fbtest=$(USER_FBTEST_ELF) \
 		--file /usr/vos/bin/sdl_demo=$(USER_SDL_DEMO_ELF) \
+		--file /usr/bin/vdisplay=$(USER_VDISPLAY_ELF) \
+		--file /usr/share/vos/keymaps/us.map=$(USER_DIR)/display/keymaps/us.map \
+		--file /usr/vos/bin/wsdemo=$(USER_WSDEMO_ELF) \
+		--file /usr/vos/bin/wshello=$(USER_WSHELLO_ELF) \
+		--file /usr/lib/libvosdisplay.a=$(DISPLAY_LIB) \
 		--file /usr/lib/sdl2-examples/testsprite2=$(SDL_EXAMPLES)/testsprite2 \
 		--file /usr/lib/sdl2-examples/testdraw2=$(SDL_EXAMPLES)/testdraw2 \
 		--file /usr/lib/sdl2-examples/icon.bmp=$(SDL_EXAMPLES)/icon.bmp \

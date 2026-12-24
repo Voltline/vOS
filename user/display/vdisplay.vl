@@ -1,0 +1,1080 @@
+// vdisplay - the vOS window server
+//
+// Owns /dev/fb0 and /dev/input/event*, and serves clients over a Unix socket
+// (docs/display-protocol.md). Clients draw into shared memfd buffers; the server copies the
+// damaged part of each committed buffer into the window, composites the damaged parts of the
+// screen into a back buffer, and pushes them to the display. It draws window decorations and
+// handles focus, stacking, moving, resizing, the hardware cursor, and keyboard layouts.
+
+import os;
+import sys;
+import proto;
+import font;
+import keymap;
+
+extern "C" func lseek(fd: i32, offset: i64, whence: i32) -> i64;
+
+const FBIOGET_VSCREENINFO: u64 = 0x4600;
+const FBIOPUT_VSCREENINFO: u64 = 0x4601;
+const FBIOPAN_DISPLAY: u64 = 0x4606;
+const VOSFB_CURSOR_IMAGE: u64 = 0x5610;
+const VOSFB_CURSOR_MOVE: u64 = 0x5611;
+const VOSFB_DISPLAY_SIZE: u64 = 0x5612;
+const EVIOCGABS_X: u64 = 0x80184540;
+const EVIOCGABS_Y: u64 = 0x80184541;
+const EVIOCGBIT_ABS: u64 = 0x80084523;
+
+const EV_SYN = 0;
+const EV_KEY = 1;
+const EV_REL = 2;
+const EV_ABS = 3;
+const REL_X = 0;
+const REL_Y = 1;
+const REL_HWHEEL = 6;
+const REL_WHEEL = 8;
+const KEY_TAB = 15;
+const KEY_F4 = 62;
+const EVENT_SIZE = 24;
+
+// Decorations
+const TITLE = 22;
+const BORDER = 4;
+const CLOSE_SIZE = 14;
+const GRIP = 16;
+const MIN_W = 64;
+const MIN_H = 32;
+const MAX_SIZE = 8192;
+const FRAME_NS: i64 = 16666667;
+
+const COLOR_TITLE_FOCUS: u32 = 0x3a6ea5;
+const COLOR_TITLE: u32 = 0x4a5058;
+const COLOR_TEXT_FOCUS: u32 = 0xffffff;
+const COLOR_TEXT: u32 = 0xb8bcc0;
+const COLOR_CLOSE: u32 = 0xc8463c;
+const COLOR_EMPTY: u32 = 0x202428;
+
+// epoll keys
+const KEY_LISTEN: u64 = 1;
+const KEY_TIMER: u64 = 2;
+const KEY_FB: u64 = 3;
+const KEY_INPUT: u64 = 100;
+const KEY_CLIENT: u64 = 1000;
+
+// Hit-test areas
+const AREA_NONE = 0;
+const AREA_CONTENT = 1;
+const AREA_TITLE = 2;
+const AREA_CLOSE = 3;
+const AREA_GRIP = 4;
+const AREA_BORDER = 5;
+
+// Drag modes
+const DRAG_NONE = 0;
+const DRAG_MOVE = 1;
+const DRAG_RESIZE = 2;
+
+struct FbBitfield {
+    let offset: u32;
+    let length: u32;
+    let msb_right: u32;
+}
+
+struct FbVar {
+    let xres: u32;
+    let yres: u32;
+    let xres_virtual: u32;
+    let yres_virtual: u32;
+    let xoffset: u32;
+    let yoffset: u32;
+    let bits_per_pixel: u32;
+    let grayscale: u32;
+    let red: FbBitfield;
+    let green: FbBitfield;
+    let blue: FbBitfield;
+    let transp: FbBitfield;
+    let misc: [16]u32;
+    let reserved: [4]u32;
+}
+
+struct CursorPos {
+    let x: i32;
+    let y: i32;
+    let visible: u32;
+}
+
+struct AbsInfo {
+    let value: i32;
+    let minimum: i32;
+    let maximum: i32;
+    let fuzz: i32;
+    let flat: i32;
+    let resolution: i32;
+}
+
+struct Rect {
+    let x: int;
+    let y: int;
+    let w: int;
+    let h: int;
+
+    func empty() -> bool { return this.w <= 0 || this.h <= 0; }
+
+    func contains(px: int, py: int) -> bool {
+        return px >= this.x && py >= this.y && px < this.x + this.w && py < this.y + this.h;
+    }
+
+    func intersect(o: Rect) -> Rect {
+        let x0 = max(this.x, o.x);
+        let y0 = max(this.y, o.y);
+        let x1 = min(this.x + this.w, o.x + o.w);
+        let y1 = min(this.y + this.h, o.y + o.h);
+        return Rect(x: x0, y: y0, w: x1 - x0, h: y1 - y0);
+    }
+
+    func join(o: Rect) -> Rect {
+        if (this.empty()) { return o; }
+        if (o.empty()) { return Rect(x: this.x, y: this.y, w: this.w, h: this.h); }
+        let x0 = min(this.x, o.x);
+        let y0 = min(this.y, o.y);
+        let x1 = max(this.x + this.w, o.x + o.w);
+        let y1 = max(this.y + this.h, o.y + o.h);
+        return Rect(x: x0, y: y0, w: x1 - x0, h: y1 - y0);
+    }
+
+    func covers(o: Rect) -> bool {
+        return o.x >= this.x && o.y >= this.y && o.x + o.w <= this.x + this.w && o.y + o.h <= this.y + this.h;
+    }
+}
+
+// An ioctl whose result only matters as success or failure
+func ioctl(fd: int, request: u64, arg: u64) -> bool {
+    let _, err = sys.ioctl(fd, request, arg);
+    return err == nil;
+}
+
+func min(a: int, b: int) -> int { if (a < b) { return a; } return b; }
+func max(a: int, b: int) -> int { if (a > b) { return a; } return b; }
+
+class Buffer {
+    let id: int;
+    let width: int;
+    let height: int;
+    let stride: int;    // in pixels
+    let mapping: sys.Mapping;
+}
+
+class Window {
+    let id: int;
+    let client: Client;
+    let x: int;         // top left corner of the frame
+    let y: int;
+    let width: int;     // size of the content
+    let height: int;
+    let pixels: vector<u32>;
+    let title: string;
+    let mapped: bool;   // has shown a buffer
+    let attached: int;  // buffer of the next commit, -1 for none, 0 to hide the window
+    let damage: vector<Rect>;
+    let frame_requests: vector<int>;   // callbacks of the next commit
+    let frame_waiting: vector<int>;    // callbacks of committed content, done at the next frame
+
+    func outer() -> Rect {
+        return Rect(x: this.x, y: this.y, w: this.width + 2 * BORDER, h: this.height + TITLE + BORDER);
+    }
+
+    func content() -> Rect {
+        return Rect(x: this.x + BORDER, y: this.y + TITLE, w: this.width, h: this.height);
+    }
+
+    func close_box() -> Rect {
+        let o = this.outer();
+        return Rect(x: o.x + o.w - BORDER - CLOSE_SIZE - 2, y: o.y + (TITLE - CLOSE_SIZE) / 2, w: CLOSE_SIZE, h: CLOSE_SIZE);
+    }
+
+    func area(px: int, py: int) -> int {
+        let o = this.outer();
+        if (!o.contains(px, py)) { return AREA_NONE; }
+        let right = o.x + o.w;
+        let bottom = o.y + o.h;
+        if ((px >= right - GRIP && py >= bottom - BORDER) || (py >= bottom - GRIP && px >= right - BORDER)) {
+            return AREA_GRIP;
+        }
+        if (this.content().contains(px, py)) { return AREA_CONTENT; }
+        if (py < o.y + TITLE) {
+            if (this.close_box().contains(px, py)) { return AREA_CLOSE; }
+            return AREA_TITLE;
+        }
+        return AREA_BORDER;
+    }
+}
+
+class Client {
+    let fd: int;
+    let buffers: map<int, Buffer>;
+    let windows: map<int, Window>;
+    let dead: bool;
+
+    func send(m: proto.Message) {
+        if (this.dead) { return; }
+        if (m.send(this.fd) != nil) { this.dead = true; }
+    }
+
+    func error(object: int, code: int, text: string) {
+        eprintln(f"vdisplay: client {this.fd}: {text}");
+        this.send(new proto.Message(proto.DISPLAY, proto.ERROR).arg(object).arg(code).text(text));
+        this.dead = true;
+    }
+
+    func known(id: int) -> bool {
+        return this.buffers.contains(id) || this.windows.contains(id);
+    }
+}
+
+class Input {
+    let file: os.File;
+    let fd: int;
+    let absolute: bool;
+    let min_x: int;
+    let max_x: int;
+    let min_y: int;
+    let max_y: int;
+}
+
+class Server {
+    let fb: os.File;
+    let fbfd: int;
+    let width: int;
+    let height: int;
+    let screen: sys.Mapping;
+    let back: vector<u32>;
+    let wallpaper: vector<u32>;
+    let glyphs: vector<byte>;
+    let keys: keymap.Keymap;
+
+    let epfd: int;
+    let listen_fd: int;
+    let timer: int;
+    let path: string;
+    let clients: map<int, Client>;
+    let inputs: vector<Input>;
+
+    let stack: vector<Window>;      // bottom to top
+    let focus: Window;
+    let hover: Window;              // window whose content is under the pointer
+    let grab: Window;               // window that got the button press, until release
+    let buttons: int;               // buttons held for the grab
+
+    let px: int;
+    let py: int;
+    let moved: bool;
+    let rel_dx: int;
+    let rel_dy: int;
+    let drag: int;
+    let drag_win: Window;
+    let drag_px: int;
+    let drag_py: int;
+    let drag_start: Rect;
+    let drag_w: int;
+    let drag_h: int;
+
+    let damage: vector<Rect>;
+    let armed: bool;
+    let last_frame: i64;
+    let cascade: int;
+
+    // ---- setup ----
+
+    func open_display() -> error {
+        this.fb = try os.open("/dev/fb0", "r+");
+        this.fbfd = this.fb.fd();
+        return this.map_screen();
+    }
+
+    func map_screen() -> error {
+        let var: FbVar;
+        unsafe { try sys.ioctl(this.fbfd, FBIOGET_VSCREENINFO, addr_of(var).addr()); }
+        if (var.bits_per_pixel != 32) { return error("/dev/fb0: not 32 bits per pixel"); }
+        this.width = int(var.xres);
+        this.height = int(var.yres);
+        let n = this.width * this.height;
+        this.screen = try sys.mmap(this.fbfd, i64(n) * 4, sys.PROT_READ | sys.PROT_WRITE, sys.MAP_SHARED, 0);
+        this.back = vector<u32>(n, u32(0));
+        this.wallpaper = vector<u32>(n, u32(0));
+        for (let y = 0; y < this.height; y += 1) {
+            // A vertical gradient from slate blue to dark blue
+            let t = y * 256 / this.height;
+            let r = 0x2a - (0x18 * t) / 256;
+            let g = 0x44 - (0x2a * t) / 256;
+            let b = 0x66 - (0x36 * t) / 256;
+            this.wallpaper.span(y * this.width, this.width).fill(u32((r << 16) | (g << 8) | b));
+        }
+        this.damage.clear();
+        this.add_damage(Rect(x: 0, y: 0, w: this.width, h: this.height));
+        return nil;
+    }
+
+    // The host window changed size: switch the framebuffer to it
+    func display_changed() {
+        let size: [2]u32;
+        unsafe {
+            if (!ioctl(this.fbfd, VOSFB_DISPLAY_SIZE, addr_of(size).addr())) { return; }
+        }
+        let w = int(size[0]);
+        let h = int(size[1]);
+        if ((w == this.width && h == this.height) || w <= 0 || h <= 0) { return; }
+        let var: FbVar;
+        unsafe {
+            if (!ioctl(this.fbfd, FBIOGET_VSCREENINFO, addr_of(var).addr())) { return; }
+            var.xres = u32(w);
+            var.yres = u32(h);
+            var.xres_virtual = u32(w);
+            var.yres_virtual = u32(h);
+            if (!ioctl(this.fbfd, FBIOPUT_VSCREENINFO, addr_of(var).addr())) { return; }
+        }
+        this.screen.unmap();
+        let err = this.map_screen();
+        if (err != nil) { eprintln("vdisplay:", err); os.exit(1); }
+        for win in this.stack {
+            win.x = min(win.x, this.width - 64);
+            win.y = min(win.y, this.height - TITLE);
+        }
+        this.px = min(this.px, this.width - 1);
+        this.py = min(this.py, this.height - 1);
+        println(f"vdisplay: display is now {this.width}x{this.height}");
+    }
+
+    func setup_cursor() {
+        // A 12x19 arrow: '#' outline, '.' fill
+        let arrow: vector<string> = [
+            "#", "##", "#.#", "#..#", "#...#", "#....#", "#.....#", "#......#", "#.......#",
+            "#........#", "#.........#", "#......#####", "#...#..#", "#..##..#", "#.#  #..#",
+            "##   #..#", "#     #..#", "      #..#", "       ##"];
+        let image = vector<u32>(2 + 64 * 64, u32(0));
+        for (let y = 0; y < arrow.len(); y += 1) {
+            let row = arrow[y];
+            for (let x = 0; x < row.len(); x += 1) {
+                let c = row.char_at(x);
+                if (c == '#') { image[2 + y * 64 + x] = u32(0xff000000); }
+                else if (c == '.') { image[2 + y * 64 + x] = u32(0xffffffff); }
+            }
+        }
+        unsafe {
+            _, _ = sys.ioctl(this.fbfd, VOSFB_CURSOR_IMAGE, image.span().raw_ptr().addr());
+        }
+        this.px = this.width / 2;
+        this.py = this.height / 2;
+        this.move_cursor();
+    }
+
+    func move_cursor() {
+        let pos = CursorPos(x: i32(this.px), y: i32(this.py), visible: u32(1));
+        unsafe { _, _ = sys.ioctl(this.fbfd, VOSFB_CURSOR_MOVE, addr_of(pos).addr()); }
+    }
+
+    func open_inputs() {
+        for (let i = 0; i < 32; i += 1) {
+            let path = f"/dev/input/event{i}";
+            if (!os.exists(path)) { continue; }
+            let file, err = os.open(path, "r");
+            if (err != nil) { eprintln("vdisplay:", err); continue; }
+            let dev = new Input();
+            dev.file = file;
+            dev.fd = file.fd();
+            let bits: [8]byte;
+            unsafe {
+                if (ioctl(dev.fd, EVIOCGBIT_ABS, addr_of(bits).addr()) && (int(bits[0]) & 3) == 3) {
+                    let ax: AbsInfo;
+                    let ay: AbsInfo;
+                    if (ioctl(dev.fd, EVIOCGABS_X, addr_of(ax).addr()) &&
+                        ioctl(dev.fd, EVIOCGABS_Y, addr_of(ay).addr()) && ax.maximum > ax.minimum &&
+                        ay.maximum > ay.minimum) {
+                        dev.absolute = true;
+                        dev.min_x = int(ax.minimum);
+                        dev.max_x = int(ax.maximum);
+                        dev.min_y = int(ay.minimum);
+                        dev.max_y = int(ay.maximum);
+                    }
+                }
+            }
+            let _ = sys.set_nonblocking(dev.fd, true);
+            let key = KEY_INPUT + u64(this.inputs.len());
+            if (sys.epoll_ctl(this.epfd, sys.EPOLL_CTL_ADD, dev.fd, u32(sys.EPOLLIN), key) == nil) {
+                this.inputs.push(dev);
+            }
+        }
+    }
+
+    func listen() -> error {
+        this.path = proto.socket_path();
+        let probe, busy = sys.unix_connect(this.path, sys.SOCK_SEQPACKET);
+        if (busy == nil) {
+            let _ = sys.close(probe);
+            return error(f"{this.path}: another window server is running");
+        }
+        if (os.exists(this.path)) { let _ = os.remove(this.path); }
+        this.listen_fd = try sys.unix_listen(this.path, sys.SOCK_SEQPACKET);
+        try sys.epoll_ctl(this.epfd, sys.EPOLL_CTL_ADD, this.listen_fd, u32(sys.EPOLLIN), KEY_LISTEN);
+        return nil;
+    }
+
+    func start(layout: string) -> error {
+        this.glyphs = font.glyphs();
+        this.keys = new keymap.Keymap();
+        let kerr = this.keys.load(layout);
+        if (kerr != nil) { eprintln("vdisplay: no keyboard layout:", kerr); }
+        this.epfd = try sys.epoll_create();
+        this.timer = try sys.timerfd_create(sys.TFD_NONBLOCK);
+        try sys.epoll_ctl(this.epfd, sys.EPOLL_CTL_ADD, this.timer, u32(sys.EPOLLIN), KEY_TIMER);
+        try this.open_display();
+        try sys.epoll_ctl(this.epfd, sys.EPOLL_CTL_ADD, this.fbfd, u32(sys.EPOLLPRI), KEY_FB);
+        this.setup_cursor();
+        this.open_inputs();
+        try this.listen();
+        this.cascade = 0;
+        this.render();
+        println(f"vdisplay: listening on {this.path}, display {this.width}x{this.height}, {this.inputs.len()} input devices");
+        return nil;
+    }
+
+    // ---- main loop ----
+
+    func run() -> error {
+        let events = vector<sys.EpollEvent>(32, sys.EpollEvent(events: u32(0), data: u64(0)));
+        while (true) {
+            let n = try sys.epoll_wait(this.epfd, events.span(), -1);
+            for (let i = 0; i < n; i += 1) {
+                let key = events[i].data;
+                if (key == KEY_LISTEN) { this.accept(); }
+                else if (key == KEY_TIMER) {
+                    let tick = vector<byte>(8, 0);
+                    _, _ = sys.read(this.timer, tick.span());
+                    this.armed = false;
+                    this.render();
+                }
+                else if (key == KEY_FB) { this.display_changed(); }
+                else if (key >= KEY_CLIENT) { this.client_readable(int(key - KEY_CLIENT)); }
+                else if (key >= KEY_INPUT) { this.input_readable(this.inputs[int(key - KEY_INPUT)]); }
+            }
+            this.reap();
+            this.schedule();
+        }
+        return nil;
+    }
+
+    func schedule() {
+        if (this.armed) { return; }
+        let wanted = this.damage.len() > 0;
+        for win in this.stack {
+            if (win.frame_waiting.len() > 0) { wanted = true; }
+        }
+        if (!wanted) { return; }
+        let wait = this.last_frame + FRAME_NS - sys.monotonic_ns();
+        if (wait < 1000000) { wait = 1000000; }
+        if (sys.timerfd_set(this.timer, wait, 0) == nil) { this.armed = true; }
+    }
+
+    // ---- clients ----
+
+    func accept() {
+        let fd, err = sys.accept(this.listen_fd);
+        if (err != nil) { return; }
+        let _ = sys.set_nonblocking(fd, true);
+        let c = new Client();
+        c.fd = fd;
+        this.clients[fd] = c;
+        if (sys.epoll_ctl(this.epfd, sys.EPOLL_CTL_ADD, fd, u32(sys.EPOLLIN), KEY_CLIENT + u64(fd)) != nil) {
+            c.dead = true;
+        }
+    }
+
+    func client_readable(fd: int) {
+        if (!this.clients.contains(fd)) { return; }
+        let c = this.clients[fd];
+        let buf = vector<byte>(proto.MAX_MESSAGE, 0);
+        let fds = vector<int>(8, -1);
+        let n, count, err = sys.recv_fds(fd, buf.span(), fds.span());
+        if (err != nil || n == 0) { c.dead = true; }
+        else {
+            let r = new proto.Reader(buf, n);
+            if (r.bad) { c.error(proto.DISPLAY, proto.ERR_INVALID_REQUEST, "malformed message"); }
+            else { this.request(c, r, fds, count); }
+        }
+        for (let i = 0; i < count; i += 1) {
+            if (fds[i] >= 0) { let _ = sys.close(fds[i]); }
+        }
+    }
+
+    func reap() {
+        let gone: vector<int> = [];
+        for fd in this.clients.keys() {
+            if (this.clients[fd].dead) { gone.push(fd); }
+        }
+        for fd in gone {
+            let c = this.clients[fd];
+            for id in c.windows.keys() { this.destroy_window(c.windows[id]); }
+            let _ = sys.epoll_ctl(this.epfd, sys.EPOLL_CTL_DEL, fd, u32(0), u64(0));
+            let _ = sys.close(fd);
+            this.clients.erase(fd);
+        }
+    }
+
+    // Handles one request; descriptors it keeps are set to -1 in fds
+    func request(c: Client, r: proto.Reader, fds: vector<int>, count: int) {
+        let obj = r.object;
+        if (obj == proto.DISPLAY) {
+            if (r.opcode == proto.HELLO) {
+                let _ = r.next_int();
+                c.send(new proto.Message(proto.DISPLAY, proto.WELCOME).arg(proto.VERSION).arg(this.width).arg(this.height));
+            } else if (r.opcode == proto.CREATE_BUFFER) {
+                let id = r.next_int();
+                let w = r.next_int();
+                let h = r.next_int();
+                let stride = r.next_int();
+                let format = r.next_int();
+                if (r.bad || count < 1) { c.error(obj, proto.ERR_INVALID_REQUEST, "create_buffer needs a descriptor"); return; }
+                if (id < 2 || c.known(id)) { c.error(obj, proto.ERR_INVALID_OBJECT, f"bad new id {id}"); return; }
+                let b = this.map_buffer(c, id, w, h, stride, format, fds[0]);
+                if (b != nil) { c.buffers[id] = b; }
+            } else if (r.opcode == proto.CREATE_WINDOW) {
+                let id = r.next_int();
+                let w = r.next_int();
+                let h = r.next_int();
+                let title = r.next_text();
+                if (r.bad) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad create_window"); return; }
+                if (id < 2 || c.known(id)) { c.error(obj, proto.ERR_INVALID_OBJECT, f"bad new id {id}"); return; }
+                if (w < 1 || h < 1 || w > MAX_SIZE || h > MAX_SIZE) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad window size"); return; }
+                this.create_window(c, id, w, h, title);
+            } else if (r.opcode == proto.SYNC) {
+                let id = r.next_int();
+                c.send(new proto.Message(id, proto.DONE).arg(this.now_ms()));
+                c.send(new proto.Message(proto.DISPLAY, proto.DELETE_ID).arg(id));
+            } else {
+                c.error(obj, proto.ERR_INVALID_REQUEST, f"unknown display request {r.opcode}");
+            }
+            return;
+        }
+        if (c.buffers.contains(obj)) {
+            if (r.opcode == proto.BUFFER_DESTROY) {
+                c.buffers[obj].mapping.unmap();
+                c.buffers.erase(obj);
+                for id in c.windows.keys() {
+                    if (c.windows[id].attached == obj) { c.windows[id].attached = -1; }
+                }
+                c.send(new proto.Message(proto.DISPLAY, proto.DELETE_ID).arg(obj));
+            } else {
+                c.error(obj, proto.ERR_INVALID_REQUEST, f"unknown buffer request {r.opcode}");
+            }
+            return;
+        }
+        if (!c.windows.contains(obj)) { c.error(obj, proto.ERR_INVALID_OBJECT, f"unknown object {obj}"); return; }
+        let win = c.windows[obj];
+        if (r.opcode == proto.WINDOW_DESTROY) {
+            this.destroy_window(win);
+            c.windows.erase(obj);
+            c.send(new proto.Message(proto.DISPLAY, proto.DELETE_ID).arg(obj));
+        } else if (r.opcode == proto.WINDOW_ATTACH) {
+            let id = r.next_int();
+            if (id != 0 && !c.buffers.contains(id)) { c.error(obj, proto.ERR_INVALID_OBJECT, f"unknown buffer {id}"); return; }
+            win.attached = id;
+        } else if (r.opcode == proto.WINDOW_DAMAGE) {
+            let d = Rect(x: r.next_int(), y: r.next_int(), w: r.next_int(), h: r.next_int());
+            if (r.bad) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad damage"); return; }
+            if (win.damage.len() < 64) { win.damage.push(d); }
+            else { win.damage[0] = Rect(x: 0, y: 0, w: MAX_SIZE, h: MAX_SIZE); }
+        } else if (r.opcode == proto.WINDOW_FRAME) {
+            let id = r.next_int();
+            if (id < 2) { c.error(obj, proto.ERR_INVALID_OBJECT, "bad callback id"); return; }
+            win.frame_requests.push(id);
+        } else if (r.opcode == proto.WINDOW_COMMIT) {
+            this.commit(win);
+        } else if (r.opcode == proto.WINDOW_SET_TITLE) {
+            let title = r.next_text();
+            if (r.bad) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad title"); return; }
+            win.title = title;
+            if (win.mapped) { this.damage_title(win); }
+        } else {
+            c.error(obj, proto.ERR_INVALID_REQUEST, f"unknown window request {r.opcode}");
+        }
+    }
+
+    func map_buffer(c: Client, id: int, w: int, h: int, stride: int, format: int, fd: int) -> Buffer {
+        if (format != proto.XRGB8888) { c.error(id, proto.ERR_INVALID_BUFFER, "unsupported format"); return nil; }
+        if (w < 1 || h < 1 || w > MAX_SIZE || h > MAX_SIZE || stride < w * 4 || stride % 4 != 0 || stride > MAX_SIZE * 4) {
+            c.error(id, proto.ERR_INVALID_BUFFER, "bad buffer size");
+            return nil;
+        }
+        // The memfd must be sealed against shrinking, so the mapping cannot lose pages under us
+        let seals, serr = sys.get_seals(fd);
+        if (serr != nil || (seals & sys.F_SEAL_SHRINK) == 0) {
+            c.error(id, proto.ERR_INVALID_BUFFER, "buffer is not a memfd sealed against shrinking");
+            return nil;
+        }
+        let need = i64(stride) * i64(h);
+        let size: i64 = 0;
+        unsafe { size = lseek(i32(fd), 0, 2); }
+        if (size < need) { c.error(id, proto.ERR_INVALID_BUFFER, "buffer is smaller than its size"); return nil; }
+        let m, merr = sys.mmap(fd, need, sys.PROT_READ, sys.MAP_SHARED, 0);
+        if (merr != nil) { c.error(id, proto.ERR_INVALID_BUFFER, f"cannot map buffer: {merr.message()}"); return nil; }
+        let b = new Buffer();
+        b.id = id;
+        b.width = w;
+        b.height = h;
+        b.stride = stride / 4;
+        b.mapping = m;
+        return b;
+    }
+
+    func create_window(c: Client, id: int, w: int, h: int, title: string) {
+        let win = new Window();
+        win.id = id;
+        win.client = c;
+        win.width = w;
+        win.height = h;
+        win.pixels = vector<u32>(w * h, COLOR_EMPTY);
+        win.title = title;
+        win.attached = -1;
+        // Cascade new windows from the top left, centered when they are large
+        let ow = w + 2 * BORDER;
+        let oh = h + TITLE + BORDER;
+        let step = 32 * (this.cascade % 8);
+        this.cascade += 1;
+        win.x = max(0, min(48 + step, this.width - ow));
+        win.y = max(0, min(40 + step, this.height - oh));
+        c.windows[id] = win;
+    }
+
+    func destroy_window(win: Window) {
+        if (win.mapped) { this.add_damage(win.outer()); }
+        for (let i = 0; i < this.stack.len(); i += 1) {
+            if (this.stack[i] == win) { this.stack.erase(i); break; }
+        }
+        if (this.hover == win) { this.hover = nil; }
+        if (this.grab == win) { this.grab = nil; this.buttons = 0; }
+        if (this.drag_win == win) { this.drag = DRAG_NONE; this.drag_win = nil; }
+        if (this.focus == win) {
+            this.focus = nil;
+            if (this.stack.len() > 0) { this.set_focus(this.stack[this.stack.len() - 1]); }
+        }
+    }
+
+    func commit(win: Window) {
+        let c = win.client;
+        for id in win.frame_requests { win.frame_waiting.push(id); }
+        win.frame_requests.clear();
+        let damage = win.damage;
+        win.damage = [];
+        if (win.attached == 0) {
+            // Hide the window
+            win.attached = -1;
+            if (win.mapped) {
+                this.add_damage(win.outer());
+                win.mapped = false;
+                for (let i = 0; i < this.stack.len(); i += 1) {
+                    if (this.stack[i] == win) { this.stack.erase(i); break; }
+                }
+                if (this.focus == win) { this.focus = nil; }
+                if (this.hover == win) { this.hover = nil; }
+            }
+            return;
+        }
+        if (win.attached < 0) { return; }
+        let b = c.buffers[win.attached];
+        win.attached = -1;
+        let full = !win.mapped || b.width != win.width || b.height != win.height;
+        if (b.width != win.width || b.height != win.height) {
+            if (win.mapped) { this.add_damage(win.outer()); }
+            win.width = b.width;
+            win.height = b.height;
+            win.pixels = vector<u32>(b.width * b.height, COLOR_EMPTY);
+        }
+        if (full) {
+            damage = [Rect(x: 0, y: 0, w: b.width, h: b.height)];
+        }
+        let bounds = Rect(x: 0, y: 0, w: b.width, h: b.height);
+        unsafe {
+            let src = rawptr<u32>(b.mapping.addr).as_span(b.stride * b.height);
+            for d in damage {
+                let r = d.intersect(bounds);
+                if (r.empty()) { continue; }
+                for (let y = r.y; y < r.y + r.h; y += 1) {
+                    win.pixels.span(y * win.width + r.x, r.w).copy_from(src.span(y * b.stride + r.x, r.w));
+                }
+                let cr = win.content();
+                this.add_damage(Rect(x: cr.x + r.x, y: cr.y + r.y, w: r.w, h: r.h));
+            }
+        }
+        c.send(new proto.Message(b.id, proto.BUFFER_RELEASE));
+        if (!win.mapped) {
+            win.mapped = true;
+            this.stack.push(win);
+            this.add_damage(win.outer());
+            this.set_focus(win);
+        } else if (full) {
+            this.add_damage(win.outer());
+        }
+    }
+
+    func now_ms() -> int {
+        return int((sys.monotonic_ns() / 1000000) & 0x7fffffff);
+    }
+
+    // ---- focus and stacking ----
+
+    func set_focus(win: Window) {
+        if (this.focus == win) { return; }
+        let old = this.focus;
+        this.focus = win;
+        if (old != nil) {
+            old.client.send(new proto.Message(old.id, proto.FOCUS).arg(0));
+            this.damage_title(old);
+        }
+        if (win != nil) {
+            win.client.send(new proto.Message(win.id, proto.FOCUS).arg(1));
+            this.damage_title(win);
+        }
+    }
+
+    func raise(win: Window) {
+        let n = this.stack.len();
+        if (n == 0 || this.stack[n - 1] == win) { return; }
+        for (let i = 0; i < n; i += 1) {
+            if (this.stack[i] == win) { this.stack.erase(i); break; }
+        }
+        this.stack.push(win);
+        this.add_damage(win.outer());
+    }
+
+    func damage_title(win: Window) {
+        let o = win.outer();
+        this.add_damage(Rect(x: o.x, y: o.y, w: o.w, h: TITLE));
+    }
+
+    // The topmost window under a point and which part of it is there
+    func window_at(x: int, y: int) -> (Window, int) {
+        for (let i = this.stack.len() - 1; i >= 0; i -= 1) {
+            let a = this.stack[i].area(x, y);
+            if (a != AREA_NONE) { return this.stack[i], a; }
+        }
+        return nil, AREA_NONE;
+    }
+
+    // ---- input ----
+
+    func input_readable(dev: Input) {
+        let buf = vector<byte>(EVENT_SIZE * 64, 0);
+        let n, err = sys.read(dev.fd, buf.span());
+        if (err != nil) { return; }
+        let s = buf.span();
+        for (let at = 0; at + EVENT_SIZE <= n; at += EVENT_SIZE) {
+            let type = int(s.read_u16(at + 16));
+            let code = int(s.read_u16(at + 18));
+            let value = s.read_i32(at + 20);
+            if (type == EV_SYN) { this.pointer_frame(); }
+            else if (type == EV_KEY) {
+                if (code >= proto.BTN_LEFT && code < proto.BTN_LEFT + 8) { this.pointer_frame(); this.button(code, value != 0); }
+                else { this.key(code, value); }
+            } else if (type == EV_REL) {
+                if (code == REL_X) { this.rel_dx += value; this.moved = true; }
+                else if (code == REL_Y) { this.rel_dy += value; this.moved = true; }
+                else if (code == REL_WHEEL) { this.scroll(0, -value); }
+                else if (code == REL_HWHEEL) { this.scroll(value, 0); }
+            } else if (type == EV_ABS && dev.absolute) {
+                if (code == 0) {
+                    this.px = (value - dev.min_x) * (this.width - 1) / (dev.max_x - dev.min_x);
+                    this.moved = true;
+                } else if (code == 1) {
+                    this.py = (value - dev.min_y) * (this.height - 1) / (dev.max_y - dev.min_y);
+                    this.moved = true;
+                }
+            }
+        }
+    }
+
+    // Applies the motion collected since the last report
+    func pointer_frame() {
+        if (!this.moved) { return; }
+        this.moved = false;
+        this.px = max(0, min(this.width - 1, this.px + this.rel_dx));
+        this.py = max(0, min(this.height - 1, this.py + this.rel_dy));
+        this.rel_dx = 0;
+        this.rel_dy = 0;
+        this.move_cursor();
+        if (this.drag == DRAG_MOVE) {
+            let win = this.drag_win;
+            this.add_damage(win.outer());
+            win.x = this.drag_start.x + this.px - this.drag_px;
+            win.y = max(0, this.drag_start.y + this.py - this.drag_py);
+            this.add_damage(win.outer());
+            return;
+        }
+        if (this.drag == DRAG_RESIZE) {
+            let w = max(MIN_W, min(MAX_SIZE, this.drag_start.w + this.px - this.drag_px));
+            let h = max(MIN_H, min(MAX_SIZE, this.drag_start.h + this.py - this.drag_py));
+            if (w != this.drag_w || h != this.drag_h) {
+                this.drag_w = w;
+                this.drag_h = h;
+                this.drag_win.client.send(new proto.Message(this.drag_win.id, proto.CONFIGURE).arg(w).arg(h));
+            }
+            return;
+        }
+        let target = this.grab;
+        if (target == nil) {
+            let win, area = this.window_at(this.px, this.py);
+            if (area == AREA_CONTENT) { target = win; }
+        }
+        if (target != this.hover) {
+            if (this.hover != nil) { this.hover.client.send(new proto.Message(this.hover.id, proto.POINTER_LEAVE)); }
+            this.hover = target;
+            if (target != nil) {
+                let cr = target.content();
+                target.client.send(new proto.Message(target.id, proto.POINTER_ENTER).arg(this.px - cr.x).arg(this.py - cr.y));
+            }
+        } else if (target != nil) {
+            let cr = target.content();
+            target.client.send(new proto.Message(target.id, proto.POINTER_MOTION).arg(this.px - cr.x).arg(this.py - cr.y));
+        }
+    }
+
+    func button(code: int, pressed: bool) {
+        let bit = 1 << (code - proto.BTN_LEFT);
+        if (pressed) {
+            if (this.grab != nil) {
+                this.buttons |= bit;
+                this.send_button(this.grab, code, true);
+                return;
+            }
+            let win, area = this.window_at(this.px, this.py);
+            if (win == nil) { return; }
+            this.raise(win);
+            this.set_focus(win);
+            if (area == AREA_CONTENT) {
+                this.grab = win;
+                this.buttons = bit;
+                this.send_button(win, code, true);
+            } else if (code == proto.BTN_LEFT) {
+                if (area == AREA_CLOSE) {
+                    win.client.send(new proto.Message(win.id, proto.CLOSE));
+                } else if (area == AREA_GRIP) {
+                    this.start_drag(win, DRAG_RESIZE);
+                } else {
+                    this.start_drag(win, DRAG_MOVE);
+                }
+            }
+            return;
+        }
+        if (this.drag != DRAG_NONE && code == proto.BTN_LEFT) {
+            this.drag = DRAG_NONE;
+            this.drag_win = nil;
+            return;
+        }
+        if (this.grab != nil && (this.buttons & bit) != 0) {
+            let win = this.grab;
+            this.buttons &= ~bit;
+            this.send_button(win, code, false);
+            if (this.buttons == 0) {
+                this.grab = nil;
+                this.moved = true;
+                this.pointer_frame();   // re-evaluate which window is under the pointer
+            }
+        }
+    }
+
+    func start_drag(win: Window, mode: int) {
+        this.drag = mode;
+        this.drag_win = win;
+        this.drag_px = this.px;
+        this.drag_py = this.py;
+        this.drag_start = Rect(x: win.x, y: win.y, w: win.width, h: win.height);
+        this.drag_w = win.width;
+        this.drag_h = win.height;
+    }
+
+    func send_button(win: Window, code: int, pressed: bool) {
+        let cr = win.content();
+        let p = 0;
+        if (pressed) { p = 1; }
+        win.client.send(new proto.Message(win.id, proto.POINTER_BUTTON).arg(code).arg(p).arg(this.px - cr.x).arg(this.py - cr.y));
+    }
+
+    func scroll(dx: int, dy: int) {
+        let win = this.grab;
+        if (win == nil) { win = this.hover; }
+        if (win != nil) { win.client.send(new proto.Message(win.id, proto.SCROLL).arg(dx).arg(dy)); }
+    }
+
+    // value: 0 release, 1 press, 2 autorepeat
+    func key(code: int, value: int) {
+        let pressed = value != 0;
+        let is_mod = this.keys.update_modifiers(code, pressed);
+        if (pressed && !is_mod && (this.keys.mods & proto.MOD_ALT) != 0) {
+            if (code == KEY_TAB && value == 1 && this.stack.len() > 1) {
+                // Alt+Tab: bring the bottom window to the top
+                let win = this.stack[0];
+                this.raise(win);
+                this.set_focus(win);
+                return;
+            }
+            if (code == KEY_F4 && value == 1 && this.focus != nil) {
+                this.focus.client.send(new proto.Message(this.focus.id, proto.CLOSE));
+                return;
+            }
+        }
+        if (this.focus == nil) { return; }
+        let ch = 0;
+        if (pressed && !is_mod) { ch = this.keys.translate(code); }
+        let p = 0;
+        if (pressed) { p = 1; }
+        this.focus.client.send(new proto.Message(this.focus.id, proto.KEY).arg(code).arg(p).arg(ch).arg(this.keys.mods));
+    }
+
+    // ---- compositing ----
+
+    func add_damage(r: Rect) {
+        let c = r.intersect(Rect(x: 0, y: 0, w: this.width, h: this.height));
+        if (c.empty()) { return; }
+        for d in this.damage {
+            if (d.covers(c)) { return; }
+        }
+        if (this.damage.len() >= 32) {
+            let all = c;
+            for d in this.damage { all = all.join(d); }
+            this.damage = [all];
+            return;
+        }
+        this.damage.push(c);
+    }
+
+    func render() {
+        this.last_frame = sys.monotonic_ns();
+        if (this.damage.len() > 0) {
+            let w = this.width;
+            for r in this.damage { this.compose(r); }
+            unsafe {
+                let screen = rawptr<u32>(this.screen.addr).as_span(this.width * this.height);
+                for r in this.damage {
+                    for (let y = r.y; y < r.y + r.h; y += 1) {
+                        screen.span(y * w + r.x, r.w).copy_from(this.back.span(y * w + r.x, r.w));
+                    }
+                }
+            }
+            this.damage.clear();
+            let var: FbVar;
+            unsafe {
+                _, _ = sys.ioctl(this.fbfd, FBIOGET_VSCREENINFO, addr_of(var).addr());
+                _, _ = sys.ioctl(this.fbfd, FBIOPAN_DISPLAY, addr_of(var).addr());
+            }
+        }
+        let now = this.now_ms();
+        for win in this.stack {
+            for id in win.frame_waiting {
+                win.client.send(new proto.Message(id, proto.DONE).arg(now));
+                win.client.send(new proto.Message(proto.DISPLAY, proto.DELETE_ID).arg(id));
+            }
+            win.frame_waiting.clear();
+        }
+        // Callbacks of windows that are not shown are done too, so hidden clients keep running
+        for fd in this.clients.keys() {
+            let c = this.clients[fd];
+            for id in c.windows.keys() {
+                let win = c.windows[id];
+                if (win.mapped) { continue; }
+                for cb in win.frame_waiting {
+                    c.send(new proto.Message(cb, proto.DONE).arg(now));
+                    c.send(new proto.Message(proto.DISPLAY, proto.DELETE_ID).arg(cb));
+                }
+                win.frame_waiting.clear();
+            }
+        }
+    }
+
+    func compose(r: Rect) {
+        let w = this.width;
+        for (let y = r.y; y < r.y + r.h; y += 1) {
+            this.back.span(y * w + r.x, r.w).copy_from(this.wallpaper.span(y * w + r.x, r.w));
+        }
+        for win in this.stack {
+            let o = win.outer();
+            if (o.intersect(r).empty()) { continue; }
+            this.draw_frame(win, r);
+            let cr = win.content();
+            let v = cr.intersect(r);
+            if (v.empty()) { continue; }
+            for (let y = v.y; y < v.y + v.h; y += 1) {
+                let sy = y - cr.y;
+                this.back.span(y * w + v.x, v.w).copy_from(win.pixels.span(sy * win.width + v.x - cr.x, v.w));
+            }
+        }
+    }
+
+    func fill(clip: Rect, area: Rect, color: u32) {
+        let v = area.intersect(clip);
+        if (v.empty()) { return; }
+        for (let y = v.y; y < v.y + v.h; y += 1) {
+            this.back.span(y * this.width + v.x, v.w).fill(color);
+        }
+    }
+
+    func draw_frame(win: Window, clip: Rect) {
+        let o = win.outer();
+        let focused = this.focus == win;
+        let color = COLOR_TITLE;
+        let text = COLOR_TEXT;
+        if (focused) { color = COLOR_TITLE_FOCUS; text = COLOR_TEXT_FOCUS; }
+        this.fill(clip, Rect(x: o.x, y: o.y, w: o.w, h: TITLE), color);
+        this.fill(clip, Rect(x: o.x, y: o.y + TITLE, w: BORDER, h: o.h - TITLE), color);
+        this.fill(clip, Rect(x: o.x + o.w - BORDER, y: o.y + TITLE, w: BORDER, h: o.h - TITLE), color);
+        this.fill(clip, Rect(x: o.x, y: o.y + o.h - BORDER, w: o.w, h: BORDER), color);
+        let cb = win.close_box();
+        let box = COLOR_TITLE;
+        if (focused) { box = COLOR_CLOSE; }
+        this.fill(clip, cb, box);
+        this.draw_text(clip, cb, cb.x + (CLOSE_SIZE - font.WIDTH) / 2, cb.y + (CLOSE_SIZE - font.HEIGHT) / 2, "x", COLOR_TEXT_FOCUS);
+        let area = Rect(x: o.x + BORDER + 4, y: o.y, w: cb.x - o.x - BORDER - 8, h: TITLE);
+        this.draw_text(clip, area, area.x, o.y + (TITLE - font.HEIGHT) / 2, win.title, text);
+    }
+
+    // Draws text in the font, clipped to both rectangles
+    func draw_text(clip: Rect, area: Rect, x: int, y: int, text: string, color: u32) {
+        let v = area.intersect(clip);
+        if (v.empty()) { return; }
+        let gx = x;
+        let bytes = text.bytes();
+        for (let i = 0; i < bytes.len(); i += 1) {
+            if (gx >= v.x + v.w) { break; }
+            let c = int(bytes[i]) & 0xff;
+            if (c < font.FIRST || c > font.LAST) { c = '?'; }
+            let base = (c - font.FIRST) * font.HEIGHT;
+            for (let row = 0; row < font.HEIGHT; row += 1) {
+                let py = y + row;
+                if (py < v.y || py >= v.y + v.h) { continue; }
+                let bits = int(this.glyphs[base + row]) & 0xff;
+                for (let col = 0; col < font.WIDTH; col += 1) {
+                    let px = gx + col;
+                    if ((bits & (1 << col)) != 0 && px >= v.x && px < v.x + v.w) {
+                        this.back[py * this.width + px] = color;
+                    }
+                }
+            }
+            gx += font.WIDTH;
+        }
+    }
+}
+
+func usage() {
+    eprintln("usage: vdisplay [--keymap FILE]");
+    os.exit(2);
+}
+
+func main() -> int {
+    let layout = "/usr/share/vos/keymaps/us.map";
+    let args = os.args();
+    for (let i = 1; i < args.len(); i += 1) {
+        if (args[i] == "--keymap" && i + 1 < args.len()) { layout = args[i + 1]; i += 1; }
+        else { usage(); }
+    }
+    let server = new Server();
+    let err = server.start(layout);
+    if (err == nil) { err = server.run(); }
+    if (err != nil) { eprintln("vdisplay:", err); return 1; }
+    return 0;
+}

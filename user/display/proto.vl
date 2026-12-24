@@ -1,0 +1,164 @@
+// The vOS display protocol, shared by the window server and the client library.
+// docs/display-protocol.md describes it. Every message is one SOCK_SEQPACKET packet:
+// a header (object id u32, opcode u16, size u16) and little-endian arguments.
+// Strings are a u32 length and bytes, padded to 4. Descriptors travel as SCM_RIGHTS.
+
+import os;
+import sys;
+
+const VERSION = 1;
+const HEADER = 8;
+const MAX_MESSAGE = 4096;
+
+// Objects: the display is object 1; clients allocate the ids of the others from 2.
+const DISPLAY = 1;
+
+// Display requests
+const HELLO = 0;            // version
+const CREATE_BUFFER = 1;    // new_id, width, height, stride, format; fd: memfd sealed against shrinking
+const CREATE_WINDOW = 2;    // new_id, width, height, title
+const SYNC = 3;             // new callback id
+
+// Display events
+const WELCOME = 0;          // version, screen width, screen height
+const ERROR = 1;            // object, code, message
+const DELETE_ID = 2;        // id
+
+// Buffer requests and events
+const BUFFER_DESTROY = 0;
+const BUFFER_RELEASE = 0;
+
+// Window requests
+const WINDOW_DESTROY = 0;
+const WINDOW_ATTACH = 1;    // buffer id (0 detaches)
+const WINDOW_DAMAGE = 2;    // x, y, width, height in buffer pixels
+const WINDOW_FRAME = 3;     // new callback id: done once the next frame showing the window is on screen
+const WINDOW_COMMIT = 4;
+const WINDOW_SET_TITLE = 5; // title
+
+// Window events
+const CONFIGURE = 0;        // width, height: the size the user asked for
+const CLOSE = 1;
+const FOCUS = 2;            // 1 when the window gets the keyboard, 0 when it loses it
+const POINTER_ENTER = 3;    // x, y
+const POINTER_LEAVE = 4;
+const POINTER_MOTION = 5;   // x, y
+const POINTER_BUTTON = 6;   // button (evdev code), pressed, x, y
+const SCROLL = 7;           // dx, dy in wheel steps
+const KEY = 8;              // evdev code, pressed, character (Unicode, 0 if none), modifiers
+
+// Callback events
+const DONE = 0;             // time in milliseconds
+
+// Buffer formats
+const XRGB8888 = 1;
+
+// Error codes
+const ERR_INVALID_OBJECT = 1;
+const ERR_INVALID_REQUEST = 2;
+const ERR_INVALID_BUFFER = 3;
+
+// Modifier bits of KEY
+const MOD_SHIFT = 1;
+const MOD_CTRL = 2;
+const MOD_ALT = 4;
+const MOD_CAPS = 8;
+
+// Pointer buttons (evdev codes)
+const BTN_LEFT = 0x110;
+const BTN_RIGHT = 0x111;
+const BTN_MIDDLE = 0x112;
+
+// Where the server listens: $VOS_DISPLAY, else /run/vos-display for root, else /tmp/vos-display-<uid>
+func socket_path() -> string {
+    let path = os.env("VOS_DISPLAY");
+    if (path != "") { return path; }
+    if (os.uid() == 0) { return "/run/vos-display"; }
+    return f"/tmp/vos-display-{os.uid()}";
+}
+
+// Builds one message
+class Message {
+    let data: vector<byte>;
+    let fds: vector<int>;
+
+    Message(object: int, opcode: int) {
+        this.data = [];
+        this.data.resize(HEADER, 0);
+        this.fds = [];
+        let s = this.data.span();
+        s.write_u32(0, u32(object));
+        s.write_u16(4, u16(opcode));
+    }
+
+    func arg(v: int) -> Message {
+        let at = this.data.len();
+        this.data.resize(at + 4, 0);
+        this.data.span().write_i32(at, v);
+        return this;
+    }
+
+    func text(text: string) -> Message {
+        let bytes = text.bytes();
+        let n = bytes.len();
+        let at = this.data.len();
+        this.data.resize(at + 4 + ((n + 3) / 4) * 4, 0);
+        this.data.span().write_u32(at, u32(n));
+        if (n > 0) { this.data.span(at + 4, n).copy_from(bytes); }
+        return this;
+    }
+
+    func fd(d: int) -> Message {
+        this.fds.push(d);
+        return this;
+    }
+
+    // Sends the message; a full socket or a closed peer is an error
+    func send(sock: int) -> error {
+        this.data.span().write_u16(6, u16(this.data.len()));
+        if (this.fds.len() > 0) {
+            let _, err = sys.send_fds(sock, this.data.span(), this.fds.span());
+            return err;
+        }
+        let _, err = sys.write(sock, this.data.span());
+        return err;
+    }
+}
+
+// Reads the arguments of one received message
+class Reader {
+    let data: vector<byte>;
+    let size: int;
+    let object: int;
+    let opcode: int;
+    let pos: int;
+    let bad: bool;      // an argument ran past the end of the message
+
+    Reader(data: vector<byte>, size: int) {
+        this.data = data;
+        this.size = size;
+        this.pos = HEADER;
+        this.bad = size < HEADER;
+        if (!this.bad) {
+            let s = data.span();
+            this.object = int(s.read_u32(0));
+            this.opcode = int(s.read_u16(4));
+            this.bad = int(s.read_u16(6)) != size;
+        }
+    }
+
+    func next_int() -> int {
+        if (this.pos + 4 > this.size) { this.bad = true; return 0; }
+        let v = this.data.span().read_i32(this.pos);
+        this.pos += 4;
+        return v;
+    }
+
+    func next_text() -> string {
+        let n = this.next_int();
+        if (n < 0 || this.pos + n > this.size) { this.bad = true; return ""; }
+        let text = string(this.data.span(this.pos, n));
+        this.pos += ((n + 3) / 4) * 4;
+        return text;
+    }
+}

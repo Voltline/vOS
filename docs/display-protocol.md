@@ -1,0 +1,202 @@
+# The vOS Display Protocol
+
+`vdisplay`, the vOS window server, owns `/dev/fb0` and every `/dev/input/event*` device. Programs draw into shared buffers and talk to it over a Unix socket. The protocol follows Wayland's model: object ids, requests from the client, events from the server, buffers passed as descriptors, damage, and frame callbacks. It is smaller than Wayland and not wire compatible.
+
+The server is written in vLang (`user/display/vdisplay.vl`). The client libraries are `user/display/display.vl` for vLang and `<vos_display.h>` with `libvosdisplay.a` for C (`user/include/vos_display.h`, `user/lib/vos_display.c`). `user/display/proto.vl` defines every constant below.
+
+## Running it
+
+```sh
+vdisplay &            # As root: listens on /run/vos-display
+wsdemo                # A vLang client: a window that animates and prints its events
+wshello               # The same in C
+cc prog.c -lvosdisplay -o prog
+```
+
+`vdisplay [--keymap FILE]` loads the keyboard layout from `/usr/share/vos/keymaps/us.map` by default.
+
+### Finding the socket
+
+Clients look in this order:
+
+1. `$VOS_DISPLAY`
+2. `/run/vos-display` for root
+3. `/tmp/vos-display-<uid>` for other users
+
+`/run` is a tmpfs that the kernel mounts at boot.
+
+### Controls
+
+- A click focuses a window and raises it.
+- Drag the title bar to move a window, and the grip in its bottom-right corner to resize it.
+- The box at the right of the title bar closes a window.
+- Alt+Tab cycles the focus, and Alt+F4 closes the focused window.
+
+## Wire format
+
+The socket is `SOCK_SEQPACKET`, so each message is one packet of at most 4096 bytes.
+
+A message starts with an 8-byte header:
+
+| Field | Type |
+|---|---|
+| object id | u32 |
+| opcode | u16 |
+| size of the whole message | u16 |
+
+The arguments follow:
+
+- Integers are little-endian i32.
+- A string is a u32 length followed by its UTF-8 bytes, padded to a multiple of 4.
+- Descriptors travel as `SCM_RIGHTS` in the same packet.
+
+### Objects
+
+- The display is object 1.
+- Clients choose the ids of their own buffers, windows, and callbacks, starting at 2. An id is free again once the server sends `DELETE_ID`, or once the client destroys the object.
+
+## Requests and events
+
+### Display (object 1)
+
+**Requests**
+
+| Opcode | Request | Arguments |
+|---|---|---|
+| 0 | `HELLO` | version (1). This must be the first request. |
+| 1 | `CREATE_BUFFER` | new id, width, height, stride, format, plus one descriptor |
+| 2 | `CREATE_WINDOW` | new id, width, height, title |
+| 3 | `SYNC` | new callback id. Its `DONE` arrives after every earlier request has been handled. |
+
+The only format is `XRGB8888` (1). The descriptor of `CREATE_BUFFER` must be a memfd sealed with `F_SEAL_SHRINK` and at least `stride * height` bytes long. The seal keeps the server's mapping from losing pages while it reads them.
+
+**Events**
+
+| Opcode | Event | Arguments |
+|---|---|---|
+| 0 | `WELCOME` | version, screen width, screen height |
+| 1 | `ERROR` | object, code, message. The server disconnects after sending it. |
+| 2 | `DELETE_ID` | id |
+
+The error codes are:
+
+- `INVALID_OBJECT` (1)
+- `INVALID_REQUEST` (2)
+- `INVALID_BUFFER` (3)
+
+### Buffer
+
+| Kind | Opcode | Message |
+|---|---|---|
+| Request | 0 | `DESTROY` |
+| Event | 0 | `RELEASE` |
+
+`RELEASE` means the server has copied the buffer, so the client may draw into it again.
+
+### Window
+
+**Requests**
+
+| Opcode | Request | Arguments |
+|---|---|---|
+| 0 | `DESTROY` | |
+| 1 | `ATTACH` | buffer id (0 detaches) |
+| 2 | `DAMAGE` | x, y, width, height, in buffer pixels |
+| 3 | `FRAME` | new callback id |
+| 4 | `COMMIT` | |
+| 5 | `SET_TITLE` | title |
+
+Attach, damage, and frame requests take effect together at the next `COMMIT`.
+
+**Events**
+
+| Opcode | Event | Arguments |
+|---|---|---|
+| 0 | `CONFIGURE` | width, height |
+| 1 | `CLOSE` | |
+| 2 | `FOCUS` | 1 or 0 |
+| 3 | `POINTER_ENTER` | x, y |
+| 4 | `POINTER_LEAVE` | |
+| 5 | `POINTER_MOTION` | x, y |
+| 6 | `POINTER_BUTTON` | button, pressed, x, y |
+| 7 | `SCROLL` | dx, dy |
+| 8 | `KEY` | code, pressed, character, modifiers |
+
+- `CONFIGURE` is the size the user dragged the window to. The client answers by committing a buffer of that size.
+- `CLOSE` asks the client to close the window. The client decides what to do.
+- Pointer coordinates are relative to the top-left corner of the window's content.
+- Buttons are evdev codes: `BTN_LEFT` is `0x110`, `BTN_RIGHT` is `0x111`, and `BTN_MIDDLE` is `0x112`.
+- In `KEY`:
+  - `code` is the evdev key code.
+  - `character` is the Unicode character from the keymap, or 0.
+  - `modifiers` is a bit mask: Shift 1, Ctrl 2, Alt 4, Caps Lock 8.
+
+### Callback
+
+| Kind | Opcode | Message |
+|---|---|---|
+| Event | 0 | `DONE`, with the time in milliseconds, followed by `DELETE_ID` |
+
+## How a frame works
+
+1. The client draws into its memfd.
+2. It sends `ATTACH`, `DAMAGE`, `FRAME`, and `COMMIT`.
+3. On `COMMIT`, the server copies the damaged rectangles into its own copy of the window and sends `RELEASE`. The client can therefore reuse one buffer, waiting only for `RELEASE` and not for the screen. The first commit maps the window: the server places new windows in a cascade from (48, 40).
+4. The server renders at most about 60 times a second, from a one-shot `timerfd`:
+   1. It composites only the damaged parts of the screen into a back buffer: wallpaper, then windows from bottom to top with their decorations.
+   2. It copies those parts to the mapped framebuffer.
+   3. It calls `FBIOPAN_DISPLAY`.
+5. After the frame is on screen, the server sends `DONE` for each `FRAME` callback. A client that draws on each `DONE` runs at the display's rate, about 57 frames a second in QEMU. Windows that are not shown get `DONE` right away.
+
+## Input
+
+The server reads every evdev device:
+
+- Keys go to the focused window, translated by the keymap.
+- Absolute tablet coordinates are scaled through `EVIOCGABS`, and relative mice move the pointer too.
+- The cursor is the GPU's hardware cursor (`VOSFB_CURSOR_IMAGE`, `VOSFB_CURSOR_MOVE`).
+- A button press grabs the pointer for its window until the release.
+
+When the host resizes the display, `/dev/fb0` reports `POLLPRI`. The server then reads `VOSFB_DISPLAY_SIZE`, switches with `FBIOPUT_VSCREENINFO`, and redraws.
+
+### Keymap files
+
+Each line of a keymap file is `code normal shifted`:
+
+- `code` is the evdev key code.
+- `normal` and `shifted` are each a character, or `U+XXXX`.
+- `#` starts a comment.
+
+Translation rules:
+
+- Caps Lock swaps the case of letters.
+- Ctrl with a letter gives the control character.
+
+## Client libraries
+
+### vLang
+
+```vl
+import display;
+
+let conn, err = display.connect();
+let win, werr = conn.create_window(320, 200, "hello");
+win.pixels()[0] = 0x336699;
+win.damage_rect(0, 0, 320, 200);
+win.present();                  // Attach, damage, frame, and commit
+let events, eerr = conn.events(16);   // Waits up to 16 ms: Configure, Close, Key, Frame, ...
+```
+
+### C
+
+```c
+vd_connection *c = vd_connect();
+vd_window *w = vd_create_window(c, 320, 200, "hello");
+vd_pixels(w)[0] = 0x336699;
+vd_damage(w, 0, 0, 320, 200);
+vd_present(w);
+vd_event ev;
+while (vd_next_event(c, &ev, 16) > 0) { /* ev.type is VD_KEY, VD_CONFIGURE, ... */ }
+```
+
+`vd_fd()` returns the socket for `poll`.

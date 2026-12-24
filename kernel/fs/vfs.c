@@ -981,7 +981,7 @@ static int attach_locked(struct vnode *covered, struct vnode *fs_root)
 int vfs_mount(const char *path, struct vnode *fs_root)
 {
     static const char *const names[][3] = {
-        {"/dev", "devfs", "devtmpfs"}, {"/tmp", "tmpfs", "tmpfs"}, {"/proc", "proc", "proc"},
+        {"/dev", "devfs", "devtmpfs"}, {"/tmp", "tmpfs", "tmpfs"}, {"/run", "tmpfs", "tmpfs"}, {"/proc", "proc", "proc"},
     };
     mutex_lock(&fs_mutex);
     if (!path) {
@@ -1008,7 +1008,7 @@ int vfs_mount(const char *path, struct vnode *fs_root)
                 fstype = names[i][2];
             }
         }
-        add_mount_locked(fs_root, covered, source, fstype, 0, strcmp(path, "/tmp") != 0);
+        add_mount_locked(fs_root, covered, source, fstype, 0, strcmp(path, "/tmp") != 0 && strcmp(path, "/run") != 0);
     }
     mutex_unlock(&fs_mutex);
     if (err != 0) {
@@ -1214,6 +1214,8 @@ void vfs_init(void)
         vfs_mount("/proc", procfs_create_root()) != 0) {
         PANIC("vfs_init: the root file system lacks /dev, /tmp, or /proc");
     }
+    // Runtime state such as the display socket; older images have no /run and go without it
+    (void)vfs_mount("/run", tmpfs_create_root(0755));
 }
 
 int vfs_dir_path_locked(struct vnode *dir, char *buf, size_t size)

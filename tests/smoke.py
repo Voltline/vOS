@@ -672,6 +672,101 @@ def inject_input(_port: int) -> str:
     return ""
 
 
+# The window server (Phase 20 step 3). wsdemo's first window has its content at (52, 62), 320x200.
+def _screen() -> tuple:
+    shot = os.path.join(os.path.dirname(QMP_PATH), "ws.ppm")
+    qmp({"execute": "screendump", "arguments": {"filename": shot}})
+    w, _h, pixels = read_ppm(shot)
+    return lambda x, y: "%02x%02x%02x" % tuple(pixels[(y * w + x) * 3:(y * w + x) * 3 + 3])
+
+
+def _screen_until(ready) -> tuple:
+    """Screendumps until ready(at) holds, for up to 5 s: QEMU's screendump can trail the display."""
+    for _ in range(20):
+        at = _screen()
+        if ready(at):
+            break
+        time.sleep(0.25)
+    return at
+
+
+def _events(*events: dict) -> dict:
+    return {"execute": "input-send-event", "arguments": {"events": list(events)}}
+
+
+def _pointer(x: int, y: int) -> dict:
+    # The tablet's 0..32767 cover the 1280x800 display
+    return _events({"type": "abs", "data": {"axis": "x", "value": x * 32767 // 1279}},
+                   {"type": "abs", "data": {"axis": "y", "value": y * 32767 // 799}})
+
+
+def _button(down: bool) -> dict:
+    return _events({"type": "btn", "data": {"down": down, "button": "left"}})
+
+
+def _drag(start: tuple, end: tuple, steps: int = 8) -> None:
+    moves = [_pointer(start[0] + (end[0] - start[0]) * i // steps, start[1] + (end[1] - start[1]) * i // steps)
+             for i in range(1, steps + 1)]
+    for cmd in [_pointer(*start), _button(True), *moves, _button(False)]:
+        qmp(cmd)
+        time.sleep(0.03)
+
+
+def ws_shot(_port: int) -> str:
+    """A window with wsdemo's color, its title bar, and the wallpaper around it."""
+    at = _screen_until(lambda at: at(60, 70) == "336699")
+    return f"echo WSSHOT content={at(60, 70)} title={at(100, 50)} bg={at(5, 5)}\n"
+
+
+def ws_click(_port: int) -> str:
+    key = lambda down: {"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": "a"}}}
+    qmp(_pointer(150, 150), _button(True), _button(False), _events(key(True)), _events(key(False)))
+    return ""
+
+
+def ws_move(_port: int) -> str:
+    """Drag the title bar by (200, 200); the content follows."""
+    _drag((100, 50), (300, 250))
+    at = _screen_until(lambda at: at(260, 270) == "336699" and at(60, 70) != "336699")
+    old = "wallpaper" if at(60, 70) != "336699" else "window"
+    return f"echo WSMOVED old={old} new={at(260, 270)}\n"
+
+
+def ws_resize(_port: int) -> str:
+    """Drag the resize grip in the bottom right corner by (100, 50)."""
+    _drag((570, 464), (670, 514))
+    return ""
+
+
+def ws_close(_port: int) -> str:
+    at = _screen_until(lambda at: at(660, 500) == "336699" and at(690, 530) != "336699")
+    inside = at(660, 500)
+    outside = "wallpaper" if at(690, 530) != "336699" else "window"
+    qmp(_pointer(663, 251), _button(True), _button(False))  # The close box of the resized window
+    return f"echo WSRESIZED inside={inside} outside={outside}\n"
+
+
+def ws_gone(_port: int) -> str:
+    """The closed window leaves the display."""
+    at = _screen_until(lambda at: at(300, 300) != "336699")
+    return "echo WSGONE=$((40+2))\n" if at(300, 300) != "336699" else "echo WSGONE=stale\n"
+
+
+WS_HELLO = [  # A C client built in vOS against <vos_display.h> and libvosdisplay.a
+    "#include <stdio.h>",
+    "#include <vos_display.h>",
+    "int main(void) {",
+    "    vd_connection *c = vd_connect();",
+    "    if (!c) return 1;",
+    "    int w, h;",
+    "    vd_screen_size(c, &w, &h);",
+    "    printf(\"VDHELLO=%dx%d%c\", w, h, 10);",
+    "    vd_disconnect(c);",
+    "    return 0;",
+    "}",
+]
+
+
 GUI_COMMANDS = [
     (PROMPT, "ls -l /dev/fb0 /dev/input; id vos\n"),
     (PROMPT, "fbtest info\n"),
@@ -688,6 +783,20 @@ GUI_COMMANDS = [
              "; cc -I/usr/include/SDL2 /tmp/h.c -lSDL2 -lm -o /tmp/h && /tmp/h\n"),
     (PROMPT, "timeout 7 testsprite2 --info video; echo TS=$?\n"),
     (PROMPT, "mm_test memfd\n"),
+    (PROMPT, "vdisplay & sleep 2; ls -l /run/vos-display\n"),
+    (PROMPT, "wsdemo --seconds 30 &\n"),
+    ("WS FOCUS true", "sleep 2; echo WSREADY\n"),
+    ("WSREADY\r\n", ws_shot),
+    ("WSSHOT", ws_click),
+    ("WS KEY 30 false", "echo WSKEYS\n"),
+    ("WSKEYS\r\n", ws_move),
+    ("WSMOVED", ws_resize),
+    ("WS CONFIGURE 420x250", ws_close),
+    ("WS CLOSE", ws_gone),
+    ("WSGONE", "wshello --frames 100\n"),
+    ("WSC DONE", "; ".join(f"echo '{line}' >> /tmp/vd.c" for line in WS_HELLO) +
+                 "; cc /tmp/vd.c -lvosdisplay -o /tmp/vd && /tmp/vd\n"),
+    (PROMPT, "kill %1; wait; echo WSEND\n"),
     (PROMPT, "exit\n"),
 ]
 GUI_REQUIRED = ["[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[TEST] fbtest draw: PASS", "SHOT=42",
@@ -695,7 +804,12 @@ GUI_REQUIRED = ["[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[TEST] fbtest draw: 
                 "type 3 code 0 value 16384", "QEMU Virtio Keyboard", "[TEST] mm_test: PASS (1/1)",
                 "crw-rw----    1 root     video      29,   0", "44(video),105(input)",
                 "SDL driver=vosfb window=1280x800 display=1280x800", "SDLSHOT=42", "SDL KEY A down",
-                "SDL TEXT a", "SDL MOTION 640 200", "SDL input: ok", "HELLO=vosfb", "INFO: Video driver: vosfb", "frames per second", "TS=0"]
+                "SDL TEXT a", "SDL MOTION 640 200", "SDL input: ok", "HELLO=vosfb", "INFO: Video driver: vosfb", "frames per second", "TS=0",
+                "vdisplay: listening on /run/vos-display, display 1280x800, 2 input devices", "srwx",
+                "WS CONNECTED 1280x800", "WSSHOT content=336699", "WS ENTER", "WS BUTTON 272 true",
+                "WS KEY 30 true 97 0", "WSMOVED old=wallpaper new=336699", "WS CONFIGURE 420x250",
+                "WSRESIZED inside=336699 outside=wallpaper", "WS CLOSE", "WSGONE=42", "WSC CONNECTED 1280x800",
+                "WSC DONE 100 frames", "VDHELLO=1280x800", "WSEND"]
 GUI_GROUPS = {"gui"}
 
 GROUPS = {

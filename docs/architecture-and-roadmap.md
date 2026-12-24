@@ -526,6 +526,31 @@ A windowed desktop for vOS, with the window server written in vLang. QEMU on the
 - A client library in vLang (and a C header for ported programs).
 - vLang will need what this asks for, such as byte buffers, structs laid out for `mmap`, and descriptor passing in the `os` module. Language changes go through a proposal first.
 
+**Step 3, as built.** [display-protocol.md](display-protocol.md) describes the protocol.
+- **The server.** `vdisplay` (`user/display/vdisplay.vl`, about 1,100 lines of vLang, at `/usr/bin/vdisplay`) is one process driven by one `epoll` loop.
+  - It listens on `/run/vos-display`, a tmpfs that the kernel now mounts at boot.
+  - Messages are `SOCK_SEQPACKET` packets: an 8-byte header of object id, opcode, and size, then little-endian arguments.
+  - Clients share XRGB8888 buffers as memfds sealed against shrinking.
+  - A commit copies the damaged part of a buffer into the server's copy of the window and releases the buffer at once.
+  - At most about 60 times a second, a one-shot `timerfd` triggers a render: damaged screen rectangles are composited into a back buffer, copied to the mapped `/dev/fb0`, and shown with `FBIOPAN_DISPLAY`. Frame callbacks finish after that.
+  - Windows get title bars drawn with an 8x8 bitmap font: the public-domain VGA font from SDL's test library, in `font.vl`. They also get borders, a close box, and a resize grip.
+  - The pointer is the GPU's hardware cursor.
+  - Window management: click to focus and raise, drag to move or resize (the client gets `CONFIGURE` and commits the new size), Alt+Tab, and Alt+F4.
+  - Keyboard input goes through a layout file (`/usr/share/vos/keymaps/us.map`, lines of `code normal shifted`), with Shift, Caps Lock, Ctrl, and Alt.
+  - Pointer input goes to the window under the cursor, with an implicit grab while a button is down.
+  - Display size changes from the host arrive as `POLLPRI`, and the server switches the framebuffer with `FBIOPUT_VSCREENINFO`.
+- **Client libraries.** `user/display/display.vl` for vLang has `connect()`, `Connection.create_window`, `events(timeout)`, a `Window` whose `pixels()` is a canvas, `damage_rect`, and `present()`. For C, `<vos_display.h>` and `libvosdisplay.a` are in the sysroot and on the disk, so `cc prog.c -lvosdisplay` works on vOS too.
+- **Demos.** `wsdemo` (vLang) and `wshello` (C), in `/usr/vos/bin`, draw animated windows and print the events they get. In QEMU, a client that redraws on each frame callback runs at about 57 frames a second, and compositing a full screen takes about 0.2 ms under HVF.
+- **What vLang gained.** The server needed `addr_of`, span `fill`/`copy_from` and little-endian accessors, and the `sys` module. `sys` provides descriptors, `ioctl`, `mmap` with a `Mapping` that unmaps itself, `poll` and `epoll`, `eventfd`, `timerfd`, `memfd` and seals, Unix sockets, and `send_fds`/`recv_fds`.
+- **Tests.** The `gui` smoke group starts `vdisplay` and runs `wsdemo`. It checks the window on the screen, a click and a key, a move, a resize, and the close box. It then runs `wshello`, and compiles and runs a C client on the device.
+- **Known issue.** QEMU's `screendump` sometimes returns a frame from up to a few seconds earlier, even though the guest framebuffer, read through both `read` and `mmap`, already holds the new one. The screen checks therefore poll for up to 5 seconds.
+- **Left for later.**
+  - Several buffers per window, so a client can avoid the copy.
+  - Clipboard and drag and drop.
+  - Cursor shapes chosen by clients.
+  - Key repeat.
+  - Starting the server at boot.
+
 **Step 4: programs.**
 - Text: FreeType with a bundled open-licence font (bitmap fonts first if FreeType waits), and a font cache in the client library.
 - A graphical terminal emulator (in vLang) on a pty, so fish, Vim, htop, and tmux run in windows.

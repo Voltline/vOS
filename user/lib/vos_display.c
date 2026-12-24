@@ -1,0 +1,591 @@
+// FILE: user/lib/vos_display.c
+// The C client library of the vOS window server; see vos_display.h and docs/display-protocol.md.
+
+#define _GNU_SOURCE
+#include "vos_display.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+
+enum {
+    VERSION = 1, HEADER = 8, MAX_MESSAGE = 4096, DISPLAY = 1,
+    // Display requests and events
+    HELLO = 0, CREATE_BUFFER = 1, CREATE_WINDOW = 2,
+    WELCOME = 0, ERROR = 1,
+    // Buffers, windows, callbacks
+    BUFFER_DESTROY = 0,
+    WINDOW_DESTROY = 0, WINDOW_ATTACH = 1, WINDOW_DAMAGE = 2, WINDOW_FRAME = 3, WINDOW_COMMIT = 4,
+    WINDOW_SET_TITLE = 5,
+    CONFIGURE = 0, CLOSE = 1, FOCUS = 2, POINTER_ENTER = 3, POINTER_LEAVE = 4, POINTER_MOTION = 5,
+    POINTER_BUTTON = 6, SCROLL = 7, KEY = 8,
+    XRGB8888 = 1,
+    MAX_DAMAGE = 32,
+};
+
+struct vd_window {
+    vd_connection *conn;
+    vd_window *next;
+    uint32_t id, buffer_id, frame_id;
+    int width, height;
+    uint32_t *canvas;
+    uint32_t *shared;
+    int memfd;
+    int busy, waiting;
+    int ndamage;
+    int damage[MAX_DAMAGE][4];
+};
+
+struct vd_connection {
+    int fd;
+    int width, height;
+    uint32_t next_id;
+    vd_window *windows;
+    vd_event *queue;
+    int head, count, cap;
+    int failed;
+};
+
+struct message {
+    uint8_t data[MAX_MESSAGE];
+    size_t size;
+};
+
+static void begin(struct message *m, uint32_t object, uint16_t opcode)
+{
+    memcpy(m->data, &object, 4);
+    memcpy(m->data + 4, &opcode, 2);
+    m->size = HEADER;
+}
+
+static void put(struct message *m, int32_t v)
+{
+    if (m->size + 4 <= MAX_MESSAGE) {
+        memcpy(m->data + m->size, &v, 4);
+        m->size += 4;
+    }
+}
+
+static void put_text(struct message *m, const char *s)
+{
+    size_t n = strlen(s);
+    size_t padded = (n + 3) & ~(size_t)3;
+    if (m->size + 4 + padded > MAX_MESSAGE) {
+        n = padded = 0;
+    }
+    put(m, (int32_t)n);
+    memset(m->data + m->size, 0, padded);
+    memcpy(m->data + m->size, s, n);
+    m->size += padded;
+}
+
+static int send_message(vd_connection *c, struct message *m, int fd)
+{
+    uint16_t size = (uint16_t)m->size;
+    memcpy(m->data + 6, &size, 2);
+    struct iovec iov = {m->data, m->size};
+    union {
+        char buf[CMSG_SPACE(sizeof(int))];
+        struct cmsghdr align;
+    } control;
+    struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1};
+    if (fd >= 0) {
+        msg.msg_control = control.buf;
+        msg.msg_controllen = sizeof(control.buf);
+        struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+        cm->cmsg_level = SOL_SOCKET;
+        cm->cmsg_type = SCM_RIGHTS;
+        cm->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(cm), &fd, sizeof(int));
+    }
+    if (sendmsg(c->fd, &msg, MSG_NOSIGNAL) < 0) {
+        c->failed = 1;
+        return -1;
+    }
+    return 0;
+}
+
+static int simple(vd_connection *c, uint32_t object, uint16_t opcode, int nargs, const int32_t *args)
+{
+    struct message m;
+    begin(&m, object, opcode);
+    for (int i = 0; i < nargs; i++) {
+        put(&m, args[i]);
+    }
+    return send_message(c, &m, -1);
+}
+
+static void push_event(vd_connection *c, const vd_event *ev)
+{
+    if (c->count == c->cap) {
+        int cap = c->cap ? c->cap * 2 : 32;
+        vd_event *q = malloc(sizeof(vd_event) * (size_t)cap);
+        if (!q) {
+            return;
+        }
+        for (int i = 0; i < c->count; i++) {
+            q[i] = c->queue[(c->head + i) % c->cap];
+        }
+        free(c->queue);
+        c->queue = q;
+        c->cap = cap;
+        c->head = 0;
+    }
+    c->queue[(c->head + c->count) % c->cap] = *ev;
+    c->count++;
+}
+
+static vd_window *find_window(vd_connection *c, uint32_t id)
+{
+    for (vd_window *w = c->windows; w; w = w->next) {
+        if (w->id == id || w->buffer_id == id || (w->frame_id && w->frame_id == id)) {
+            return w;
+        }
+    }
+    return NULL;
+}
+
+static int32_t arg(const uint8_t *data, size_t size, size_t *pos)
+{
+    int32_t v = 0;
+    if (*pos + 4 <= size) {
+        memcpy(&v, data + *pos, 4);
+    }
+    *pos += 4;
+    return v;
+}
+
+// Reads and handles one message; returns -1 on failure
+static int read_message(vd_connection *c)
+{
+    uint8_t data[MAX_MESSAGE];
+    union {
+        char buf[CMSG_SPACE(sizeof(int) * 4)];
+        struct cmsghdr align;
+    } control;
+    struct iovec iov = {data, sizeof(data)};
+    struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = control.buf,
+                         .msg_controllen = sizeof(control.buf)};
+    ssize_t n = recvmsg(c->fd, &msg, MSG_CMSG_CLOEXEC);
+    if (n <= 0) {
+        if (n == 0) {
+            errno = ECONNRESET;
+        }
+        c->failed = 1;
+        return -1;
+    }
+    // The server sends no descriptors; close any that arrive (one control message at most)
+    struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+    if (cm) {
+        if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
+            int count = (int)((cm->cmsg_len - CMSG_LEN(0)) / sizeof(int));
+            for (int i = 0; i < count; i++) {
+                int fd;
+                memcpy(&fd, CMSG_DATA(cm) + i * sizeof(int), sizeof(int));
+                close(fd);
+            }
+        }
+    }
+    if (n < HEADER) {
+        return 0;
+    }
+    uint32_t object;
+    uint16_t opcode;
+    memcpy(&object, data, 4);
+    memcpy(&opcode, data + 4, 2);
+    size_t size = (size_t)n, pos = HEADER;
+    if (object == DISPLAY) {
+        if (opcode == WELCOME) {
+            arg(data, size, &pos);
+            c->width = arg(data, size, &pos);
+            c->height = arg(data, size, &pos);
+        } else if (opcode == ERROR) {
+            int32_t obj = arg(data, size, &pos), code = arg(data, size, &pos);
+            int32_t len = arg(data, size, &pos);
+            if (len < 0 || pos + (size_t)len > size) {
+                len = 0;
+            }
+            fprintf(stderr, "vos_display: server error %d on object %d: %.*s\n", code, obj, len,
+                    (const char *)data + pos);
+            errno = EPROTO;
+            c->failed = 1;
+            return -1;
+        }
+        return 0;
+    }
+    vd_window *w = find_window(c, object);
+    if (!w) {
+        return 0;
+    }
+    vd_event ev = {.window = w};
+    if (object == w->frame_id) {
+        w->frame_id = 0;
+        ev.type = VD_FRAME;
+        ev.time = (uint32_t)arg(data, size, &pos);
+        push_event(c, &ev);
+        return 0;
+    }
+    if (object == w->buffer_id) {
+        w->busy = 0;
+        if (w->waiting) {
+            return vd_present(w);
+        }
+        return 0;
+    }
+    switch (opcode) {
+    case CONFIGURE:
+        ev.type = VD_CONFIGURE;
+        ev.width = arg(data, size, &pos);
+        ev.height = arg(data, size, &pos);
+        break;
+    case CLOSE:
+        ev.type = VD_CLOSE;
+        break;
+    case FOCUS:
+        ev.type = VD_FOCUS;
+        ev.focused = arg(data, size, &pos);
+        break;
+    case POINTER_ENTER:
+    case POINTER_MOTION:
+        ev.type = opcode == POINTER_ENTER ? VD_POINTER_ENTER : VD_POINTER_MOTION;
+        ev.x = arg(data, size, &pos);
+        ev.y = arg(data, size, &pos);
+        break;
+    case POINTER_LEAVE:
+        ev.type = VD_POINTER_LEAVE;
+        break;
+    case POINTER_BUTTON:
+        ev.type = VD_POINTER_BUTTON;
+        ev.button = arg(data, size, &pos);
+        ev.pressed = arg(data, size, &pos);
+        ev.x = arg(data, size, &pos);
+        ev.y = arg(data, size, &pos);
+        break;
+    case SCROLL:
+        ev.type = VD_SCROLL;
+        ev.dx = arg(data, size, &pos);
+        ev.dy = arg(data, size, &pos);
+        break;
+    case KEY:
+        ev.type = VD_KEY;
+        ev.code = arg(data, size, &pos);
+        ev.pressed = arg(data, size, &pos);
+        ev.ch = arg(data, size, &pos);
+        ev.mods = arg(data, size, &pos);
+        break;
+    default:
+        return 0;
+    }
+    push_event(c, &ev);
+    return 0;
+}
+
+vd_connection *vd_connect(void)
+{
+    struct sockaddr_un addr = {.sun_family = AF_UNIX};
+    const char *path = getenv("VOS_DISPLAY");
+    if (path && *path) {
+        snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
+    } else if (getuid() == 0) {
+        snprintf(addr.sun_path, sizeof(addr.sun_path), "/run/vos-display");
+    } else {
+        snprintf(addr.sun_path, sizeof(addr.sun_path), "/tmp/vos-display-%u", (unsigned)getuid());
+    }
+    vd_connection *c = calloc(1, sizeof(*c));
+    if (!c) {
+        return NULL;
+    }
+    c->next_id = 2;
+    c->fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    if (c->fd < 0 || connect(c->fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        int saved = errno;
+        if (c->fd >= 0) {
+            close(c->fd);
+        }
+        free(c);
+        errno = saved;
+        return NULL;
+    }
+    int32_t version = VERSION;
+    if (simple(c, DISPLAY, HELLO, 1, &version) < 0) {
+        vd_disconnect(c);
+        return NULL;
+    }
+    while (c->width == 0) {
+        if (read_message(c) < 0) {
+            int saved = errno;
+            vd_disconnect(c);
+            errno = saved;
+            return NULL;
+        }
+    }
+    return c;
+}
+
+void vd_disconnect(vd_connection *c)
+{
+    if (!c) {
+        return;
+    }
+    while (c->windows) {
+        vd_destroy_window(c->windows);
+    }
+    close(c->fd);
+    free(c->queue);
+    free(c);
+}
+
+int vd_fd(vd_connection *c)
+{
+    return c->fd;
+}
+
+void vd_screen_size(vd_connection *c, int *width, int *height)
+{
+    *width = c->width;
+    *height = c->height;
+}
+
+static void release_buffer(vd_window *w)
+{
+    if (w->buffer_id) {
+        simple(w->conn, w->buffer_id, BUFFER_DESTROY, 0, NULL);
+        w->buffer_id = 0;
+    }
+    if (w->shared) {
+        munmap(w->shared, (size_t)w->width * (size_t)w->height * 4);
+        w->shared = NULL;
+    }
+    if (w->memfd >= 0) {
+        close(w->memfd);
+        w->memfd = -1;
+    }
+}
+
+int vd_resize(vd_window *w, int width, int height)
+{
+    if (width < 1 || height < 1 || width > 8192 || height > 8192) {
+        errno = EINVAL;
+        return -1;
+    }
+    release_buffer(w);
+    size_t size = (size_t)width * (size_t)height * 4;
+    uint32_t *canvas = calloc((size_t)width * (size_t)height, 4);
+    if (!canvas) {
+        return -1;
+    }
+    free(w->canvas);
+    w->canvas = canvas;
+    w->width = width;
+    w->height = height;
+    w->memfd = memfd_create("vd-window", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (w->memfd < 0 || ftruncate(w->memfd, (off_t)size) < 0 ||
+        fcntl(w->memfd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW) < 0) {
+        return -1;
+    }
+    w->shared = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, w->memfd, 0);
+    if (w->shared == MAP_FAILED) {
+        w->shared = NULL;
+        return -1;
+    }
+    w->buffer_id = w->conn->next_id++;
+    struct message m;
+    begin(&m, DISPLAY, CREATE_BUFFER);
+    put(&m, (int32_t)w->buffer_id);
+    put(&m, width);
+    put(&m, height);
+    put(&m, width * 4);
+    put(&m, XRGB8888);
+    w->busy = w->waiting = 0;
+    w->ndamage = 0;
+    return send_message(w->conn, &m, w->memfd);
+}
+
+vd_window *vd_create_window(vd_connection *c, int width, int height, const char *title)
+{
+    vd_window *w = calloc(1, sizeof(*w));
+    if (!w) {
+        return NULL;
+    }
+    w->conn = c;
+    w->memfd = -1;
+    w->id = c->next_id++;
+    struct message m;
+    begin(&m, DISPLAY, CREATE_WINDOW);
+    put(&m, (int32_t)w->id);
+    put(&m, width);
+    put(&m, height);
+    put_text(&m, title ? title : "");
+    if (send_message(c, &m, -1) < 0 || vd_resize(w, width, height) < 0) {
+        int saved = errno;
+        release_buffer(w);
+        free(w->canvas);
+        free(w);
+        errno = saved;
+        return NULL;
+    }
+    w->next = c->windows;
+    c->windows = w;
+    return w;
+}
+
+void vd_destroy_window(vd_window *w)
+{
+    vd_connection *c = w->conn;
+    simple(c, w->id, WINDOW_DESTROY, 0, NULL);
+    release_buffer(w);
+    for (vd_window **p = &c->windows; *p; p = &(*p)->next) {
+        if (*p == w) {
+            *p = w->next;
+            break;
+        }
+    }
+    // Drop queued events for the window
+    for (int i = 0; i < c->count; i++) {
+        vd_event *ev = &c->queue[(c->head + i) % c->cap];
+        if (ev->window == w) {
+            ev->type = 0;
+        }
+    }
+    free(w->canvas);
+    free(w);
+}
+
+int vd_set_title(vd_window *w, const char *title)
+{
+    struct message m;
+    begin(&m, w->id, WINDOW_SET_TITLE);
+    put_text(&m, title ? title : "");
+    return send_message(w->conn, &m, -1);
+}
+
+uint32_t *vd_pixels(vd_window *w)
+{
+    return w->canvas;
+}
+
+int vd_width(vd_window *w)
+{
+    return w->width;
+}
+
+int vd_height(vd_window *w)
+{
+    return w->height;
+}
+
+void vd_damage(vd_window *w, int x, int y, int width, int height)
+{
+    if (w->ndamage == MAX_DAMAGE) {
+        w->ndamage = 1;
+        x = y = 0;
+        width = w->width;
+        height = w->height;
+    }
+    int *d = w->damage[w->ndamage++];
+    d[0] = x;
+    d[1] = y;
+    d[2] = width;
+    d[3] = height;
+}
+
+int vd_present(vd_window *w)
+{
+    vd_connection *c = w->conn;
+    if (w->busy) {
+        w->waiting = 1;
+        return 0;
+    }
+    w->waiting = 0;
+    if (w->ndamage == 0) {
+        vd_damage(w, 0, 0, w->width, w->height);
+    }
+    for (int i = 0; i < w->ndamage; i++) {
+        int *d = w->damage[i];
+        int x0 = d[0] < 0 ? 0 : d[0], y0 = d[1] < 0 ? 0 : d[1];
+        int x1 = d[0] + d[2] > w->width ? w->width : d[0] + d[2];
+        int y1 = d[1] + d[3] > w->height ? w->height : d[1] + d[3];
+        for (int y = y0; y < y1 && x1 > x0; y++) {
+            memcpy(w->shared + (size_t)y * (size_t)w->width + (size_t)x0,
+                   w->canvas + (size_t)y * (size_t)w->width + (size_t)x0, (size_t)(x1 - x0) * 4);
+        }
+    }
+    int32_t buffer = (int32_t)w->buffer_id;
+    if (simple(c, w->id, WINDOW_ATTACH, 1, &buffer) < 0) {
+        return -1;
+    }
+    for (int i = 0; i < w->ndamage; i++) {
+        if (simple(c, w->id, WINDOW_DAMAGE, 4, w->damage[i]) < 0) {
+            return -1;
+        }
+    }
+    w->ndamage = 0;
+    if (!w->frame_id) {
+        w->frame_id = c->next_id++;
+        int32_t id = (int32_t)w->frame_id;
+        if (simple(c, w->id, WINDOW_FRAME, 1, &id) < 0) {
+            return -1;
+        }
+    }
+    if (simple(c, w->id, WINDOW_COMMIT, 0, NULL) < 0) {
+        return -1;
+    }
+    w->busy = 1;
+    return 0;
+}
+
+static int64_t now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+int vd_next_event(vd_connection *c, vd_event *ev, int timeout_ms)
+{
+    int64_t deadline = timeout_ms >= 0 ? now_ms() + timeout_ms : -1;
+    for (;;) {
+        while (c->count > 0) {
+            *ev = c->queue[c->head];
+            c->head = (c->head + 1) % c->cap;
+            c->count--;
+            if (ev->type != 0) {
+                return 1;
+            }
+        }
+        if (c->failed) {
+            return -1;
+        }
+        int wait = -1;
+        if (deadline >= 0) {
+            int64_t left = deadline - now_ms();
+            wait = left > 0 ? (int)left : 0;
+        }
+        struct pollfd p = {c->fd, POLLIN, 0};
+        int ready = poll(&p, 1, wait);
+        if (ready < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (ready == 0) {
+            return 0;
+        }
+        // Messages such as buffer releases produce no event; keep waiting until the deadline
+        do {
+            if (read_message(c) < 0) {
+                return -1;
+            }
+            p.revents = 0;
+        } while (poll(&p, 1, 0) > 0);
+    }
+}
