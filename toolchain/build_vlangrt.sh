@@ -28,7 +28,8 @@ fi
 mkdir -p "${OBJ_DIR}" "${SYSROOT_LIB}"
 
 # vLang runtime modules for vOS RV64 musl: the freestanding core (reference counting, strings,
-# containers), then the hosted part (cycle collector, formatting, threads, channels, OS, networking)
+# containers), then the hosted part (cycle collector, formatting, threads, channels, locks and
+# timers, OS, networking)
 SRCS=(
     vlang_rc.c
     vlang_string.c
@@ -39,6 +40,7 @@ SRCS=(
     vlang_fmt.c
     vlang_thread.c
     vlang_channel.c
+    vlang_sync.c
     vlang_clock.c
     vlang_stdlib.c
     vlang_net.c
