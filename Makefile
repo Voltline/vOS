@@ -64,8 +64,11 @@ LIBC_TEST_STAMP     := $(BUILD_DIR)/libc-test/run-libc-test.sh
 POSIX_TEST_STAMP    := $(BUILD_DIR)/posix-test/run-posix-test.sh
 USER_DNS_TEST_ELF   := $(BUILD_DIR)/user_dns_test.elf
 USER_VPROF_ELF      := $(BUILD_DIR)/user_vprof.elf
+USER_VSETTINGS_ELF  := $(BUILD_DIR)/user_vsettings.elf
 USER_VSESSION_ELF   := $(BUILD_DIR)/user_vsession.elf
 USER_SESSION_TEST_ELF := $(BUILD_DIR)/user_session_test.elf
+TZDATA_STAMP        := build/zoneinfo/UTC
+WALLPAPERS_STAMP    := build/wallpapers/dusk.ppm
 USER_DOAS_ELF       := $(BUILD_DIR)/user_doas.elf
 USER_DROPBEAR_ELF   := $(BUILD_DIR)/user_dropbear.elf
 TERMINFO_STAMP      := build/terminfo/x/xterm-256color
@@ -242,8 +245,11 @@ USER_ELFS := \
 	$(POSIX_TEST_STAMP) \
 	$(USER_DNS_TEST_ELF) \
 	$(USER_VPROF_ELF) \
+	$(USER_VSETTINGS_ELF) \
 	$(USER_VSESSION_ELF) \
 	$(USER_SESSION_TEST_ELF) \
+	$(TZDATA_STAMP) \
+	$(WALLPAPERS_STAMP) \
 	$(USER_DOAS_ELF) \
 	$(USER_DROPBEAR_ELF) \
 	$(TERMINFO_STAMP) \
@@ -414,6 +420,16 @@ $(USER_DNS_TEST_ELF): $(USER_DIR)/apps/dns_test.c $(USER_BASH_ELF) $(MUSL_LIBC) 
 $(USER_VPROF_ELF): $(USER_DIR)/apps/vprof.c $(USER_DIR)/include/vos_fb.h $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -o $@
+
+$(USER_VSETTINGS_ELF): $(USER_DIR)/apps/vsettings.c $(MUSL_LIBC) $(BUILTINS_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -o $@
+
+$(TZDATA_STAMP): toolchain/build_tzdata.py
+	python3 toolchain/build_tzdata.py -o build/zoneinfo
+
+$(WALLPAPERS_STAMP): toolchain/gen_wallpapers.py
+	python3 toolchain/gen_wallpapers.py -o build/wallpapers
 
 $(USER_VSESSION_ELF): $(USER_DIR)/apps/vsession.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
@@ -636,6 +652,10 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--tree /usr/vos/posix-test=$(BUILD_DIR)/posix-test \
 		--file /usr/vos/bin/dns_test=$(USER_DNS_TEST_ELF) \
 		--file /usr/vos/bin/vprof=$(USER_VPROF_ELF) \
+		--file /usr/bin/vsettings=$(USER_VSETTINGS_ELF) \
+		--tree /usr/share/zoneinfo=build/zoneinfo \
+		--symlink /etc/localtime=/usr/share/zoneinfo/UTC \
+		--tree /usr/share/vos/wallpapers=build/wallpapers \
 		--file /usr/sbin/vsession=$(USER_VSESSION_ELF) \
 		--symlink /usr/bin/vsession=/usr/sbin/vsession \
 		--file /usr/vos/bin/session_test=$(USER_SESSION_TEST_ELF) \
