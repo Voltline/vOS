@@ -141,6 +141,21 @@ void vt_texture_wrap(vitra_texture *t, vitra_device *dev, vitra_format f, int w,
     t->external = true;
 }
 
+vitra_result vitra_texture_create_external(vitra_device *dev, vitra_format format, int width, int height,
+                                           void *pixels, vitra_texture **out)
+{
+    if (!dev || !out || !pixels || vt_format_is_depth(format) || !vt_format_bpp(format) || width < 1 || height < 1 ||
+        width > VITRA_MAX_TARGET_SIZE || height > VITRA_MAX_TARGET_SIZE) {
+        vt_warn(dev, "vitra_texture_create_external", "bad format, size, or memory");
+        return VITRA_ERROR_INVALID;
+    }
+    vitra_texture *t = malloc(sizeof(*t));
+    if (!t) return VITRA_ERROR_OUT_OF_MEMORY;
+    vt_texture_wrap(t, dev, format, width, height, pixels);
+    *out = t;
+    return VITRA_OK;
+}
+
 static vitra_result copy_rect(vitra_texture *t, int level, int x, int y, int w, int h, void *px, size_t stride, bool write)
 {
     if (!t || !px || level < 0 || level >= t->levels || x < 0 || y < 0 || w < 0 || h < 0 ||

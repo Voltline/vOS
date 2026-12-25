@@ -1,0 +1,460 @@
+// vitra - vLang bindings for Vitra, vOS's software 3D renderer (libvitra.a; the C API is
+// vitra.h, the design docs/vitra-plan.md). Handles are classes that destroy themselves when the
+// last reference goes, and shaders are vLang functions:
+//
+//     func vs(b: rawptr<void>, attrs: rawptr<rawptr<f32>>, vertex: u32, instance: u32, pos: rawptr<f32>, out: rawptr<f32>)
+//     func fs(b: rawptr<void>, quad: rawptr<f32>, out: rawptr<f32>)
+//
+// The vertex shader reads attributes with attr(), uniforms with uniform(), and writes the
+// clip-space position (pos[0..3]) and its varyings (out[0..]). The fragment shader runs on
+// 2x2 quads: it reads varyings with quad_var() and writes each lane's colour with set_color().
+// Shaders run on several threads at once, so they must not allocate or change shared state.
+// Link with -lvitra -lvosdisplay -lfreetype -lm.
+
+extern "C" func vitra_device_create(desc: rawptr<void>, out: rawptr<rawptr<void>>) -> i32;
+extern "C" func vitra_device_destroy(d: rawptr<void>);
+extern "C" func vitra_vl_renderer(d: rawptr<void>) -> rawptr<byte>;
+extern "C" func strlen(s: rawptr<byte>) -> usize;
+extern "C" func vitra_vl_buffer(d: rawptr<void>, size: u64, usage: u32, data: rawptr<void>, out: rawptr<rawptr<void>>) -> i32;
+extern "C" func vitra_buffer_destroy(b: rawptr<void>);
+extern "C" func vitra_vl_texture(d: rawptr<void>, format: i32, w: i32, h: i32, levels: i32, samples: i32, usage: u32,
+                                 out: rawptr<rawptr<void>>) -> i32;
+extern "C" func vitra_texture_create_external(d: rawptr<void>, format: i32, w: i32, h: i32, px: rawptr<void>,
+                                              out: rawptr<rawptr<void>>) -> i32;
+extern "C" func vitra_texture_write(t: rawptr<void>, level: i32, x: i32, y: i32, w: i32, h: i32, px: rawptr<void>,
+                                    stride: usize) -> i32;
+extern "C" func vitra_texture_generate_mips(t: rawptr<void>) -> i32;
+extern "C" func vitra_texture_destroy(t: rawptr<void>);
+extern "C" func vitra_vl_sampler(d: rawptr<void>, mag: i32, min: i32, mip: i32, address: i32, out: rawptr<rawptr<void>>) -> i32;
+extern "C" func vitra_sampler_destroy(s: rawptr<void>);
+extern "C" func vitra_vl_pipeline_new(vs: func(rawptr<void>, rawptr<rawptr<f32>>, u32, u32, rawptr<f32>, rawptr<f32>),
+                                      fs: func(rawptr<void>, rawptr<f32>, rawptr<f32>), nvaryings: u32, flags: u32) -> rawptr<void>;
+extern "C" func vitra_vl_pipeline_attribute(p: rawptr<void>, i: u32, format: i32, buffer: u32, offset: u32);
+extern "C" func vitra_vl_pipeline_buffer(p: rawptr<void>, slot: u32, stride: u32, per_instance: u32);
+extern "C" func vitra_vl_pipeline_raster(p: rawptr<void>, topology: i32, cull: i32, front_face: i32);
+extern "C" func vitra_vl_pipeline_depth(p: rawptr<void>, test: u32, write: u32, compare: i32);
+extern "C" func vitra_vl_pipeline_blend(p: rawptr<void>, on: u32, sc: i32, dc: i32, sa: i32, da: i32, cop: i32, aop: i32);
+extern "C" func vitra_vl_pipeline_build(d: rawptr<void>, p: rawptr<void>, out: rawptr<rawptr<void>>) -> i32;
+extern "C" func vitra_vl_pipeline_free(p: rawptr<void>);
+extern "C" func vitra_pipeline_destroy(p: rawptr<void>);
+extern "C" func vitra_cmdlist_create(d: rawptr<void>, out: rawptr<rawptr<void>>) -> i32;
+extern "C" func vitra_cmdlist_destroy(l: rawptr<void>);
+extern "C" func vitra_cmd_reset(l: rawptr<void>);
+extern "C" func vitra_vl_begin_pass(l: rawptr<void>, color: rawptr<void>, load: i32, r: f32, g: f32, b: f32, a: f32,
+                                    depth: rawptr<void>, depth_load: i32, clear_depth: f32);
+extern "C" func vitra_cmd_end_pass(l: rawptr<void>);
+extern "C" func vitra_cmd_set_pipeline(l: rawptr<void>, p: rawptr<void>);
+extern "C" func vitra_cmd_set_vertex_buffer(l: rawptr<void>, slot: i32, b: rawptr<void>, offset: usize);
+extern "C" func vitra_cmd_set_index_buffer(l: rawptr<void>, b: rawptr<void>, offset: usize, kind: i32);
+extern "C" func vitra_cmd_set_uniforms(l: rawptr<void>, slot: i32, data: rawptr<void>, size: usize);
+extern "C" func vitra_cmd_set_texture(l: rawptr<void>, slot: i32, t: rawptr<void>, s: rawptr<void>);
+extern "C" func vitra_cmd_set_viewport(l: rawptr<void>, x: f32, y: f32, w: f32, h: f32, zmin: f32, zmax: f32);
+extern "C" func vitra_cmd_draw(l: rawptr<void>, n: u32, instances: u32, first: u32, first_instance: u32);
+extern "C" func vitra_cmd_draw_indexed(l: rawptr<void>, n: u32, instances: u32, first: u32, base: i32, first_instance: u32);
+extern "C" func vitra_vl_submit(d: rawptr<void>, l: rawptr<void>) -> i32;
+extern "C" func vitra_vl_uniform(b: rawptr<void>, slot: i32) -> rawptr<f32>;
+extern "C" func vitra_sample_quad(t: rawptr<void>, s: rawptr<void>, u: rawptr<f32>, v: rawptr<f32>, out: rawptr<f32>);
+extern "C" func sinf(x: f32) -> f32;
+extern "C" func cosf(x: f32) -> f32;
+extern "C" func tanf(x: f32) -> f32;
+extern "C" func sqrtf(x: f32) -> f32;
+
+// Formats, usages, and the other enumerations of vitra.h
+pub const BGRA8 = 1;
+pub const RGBA8 = 2;
+pub const R8 = 3;
+pub const RG8 = 4;
+pub const D32F = 5;
+pub const D24S8 = 6;
+pub const SAMPLED = 1;
+pub const TARGET = 2;
+pub const DEPTH = 4;
+pub const VERTEX = 1;
+pub const INDEX = 2;
+pub const FLOAT1 = 1;
+pub const FLOAT2 = 2;
+pub const FLOAT3 = 3;
+pub const FLOAT4 = 4;
+pub const UNORM8X4 = 5;
+pub const TRIANGLES = 0;
+pub const TRIANGLE_STRIP = 1;
+pub const CULL_NONE = 0;
+pub const CULL_BACK = 1;
+pub const CULL_FRONT = 2;
+pub const LESS = 2;
+pub const LESS_EQUAL = 3;
+pub const NEAREST = 0;
+pub const LINEAR = 1;
+pub const REPEAT = 0;
+pub const CLAMP = 1;
+pub const U16 = 0;
+pub const U32 = 1;
+
+func check(r: i32, what: string) -> error {
+    if (r == 0) { return nil; }
+    let names = ["OK", "invalid argument", "out of memory", "device lost", "timeout", "unsupported"];
+    let i = -int(r);
+    let name = "error";
+    if (i > 0 && i < names.len()) { name = names[i]; }
+    return error(f"vitra: {what}: {name}");
+}
+
+func null() -> rawptr<void> {
+    let p = u64(0);
+    unsafe { return rawptr<void>(p); }
+}
+
+pub class Device {
+    let h: rawptr<void>;
+
+    ~Device() { unsafe { if (this.h.addr() != 0) { vitra_device_destroy(this.h); } } }
+
+    // What renders: "vitra software rasterizer (arch, simd)"
+    func renderer() -> string {
+        let s = "";
+        unsafe {
+            let p = vitra_vl_renderer(this.h);
+            s = string(p.as_span(int(strlen(p))));
+        }
+        return s;
+    }
+
+    // A buffer holding `size` bytes from `data` (a pointer from span.raw_ptr() or addr_of)
+    func buffer(data: rawptr<void>, size: int, usage: int) -> (Buffer, error) {
+        let b = new Buffer();
+        b.dev = this;
+        let r: i32 = 0;
+        unsafe { r = vitra_vl_buffer(this.h, u64(size), u32(usage), data, addr_of(b.h)); }
+        try check(r, "buffer");
+        return b, nil;
+    }
+
+    func vertices(v: vector<f32>) -> (Buffer, error) {
+        let p = null();
+        unsafe { p = rawptr<void>(v.span().raw_ptr()); }
+        return this.buffer(p, v.len() * 4, VERTEX);
+    }
+
+    func indices(v: vector<u16>) -> (Buffer, error) {
+        let p = null();
+        unsafe { p = rawptr<void>(v.span().raw_ptr()); }
+        return this.buffer(p, v.len() * 2, INDEX);
+    }
+
+    // A texture; levels 0 means a full mip chain
+    func texture(format: int, width: int, height: int, levels: int, usage: int) -> (Texture, error) {
+        let t = new Texture();
+        t.dev = this;
+        t.width = width;
+        t.height = height;
+        let r: i32 = 0;
+        unsafe { r = vitra_vl_texture(this.h, i32(format), i32(width), i32(height), i32(levels), 1, u32(usage), addr_of(t.h)); }
+        try check(r, "texture");
+        return t, nil;
+    }
+
+    // A BGRA8 target over `pixels` (width * height, row by row), such as a window's canvas:
+    // drawing into it changes the vector. The texture keeps the vector alive.
+    func wrap(pixels: vector<u32>, width: int, height: int) -> (Texture, error) {
+        if (pixels.len() < width * height) { return nil, error("vitra: wrap: the vector is too small"); }
+        let t = new Texture();
+        t.dev = this;
+        t.width = width;
+        t.height = height;
+        t.pixels = pixels;
+        let r: i32 = 0;
+        unsafe {
+            r = vitra_texture_create_external(this.h, i32(BGRA8), i32(width), i32(height),
+                                              rawptr<void>(pixels.span().raw_ptr()), addr_of(t.h));
+        }
+        try check(r, "wrap");
+        return t, nil;
+    }
+
+    func sampler(filter: int, address: int) -> (Sampler, error) {
+        let s = new Sampler();
+        s.dev = this;
+        let r: i32 = 0;
+        unsafe { r = vitra_vl_sampler(this.h, i32(filter), i32(filter), i32(filter), i32(address), addr_of(s.h)); }
+        try check(r, "sampler");
+        return s, nil;
+    }
+
+    // Starts a pipeline: the shaders and how many floats the vertex shader passes on
+    func pipeline(vs: func(rawptr<void>, rawptr<rawptr<f32>>, u32, u32, rawptr<f32>, rawptr<f32>),
+                  fs: func(rawptr<void>, rawptr<f32>, rawptr<f32>), nvaryings: int) -> PipelineBuilder {
+        let b = new PipelineBuilder();
+        b.dev = this;
+        b.vs = vs;
+        b.fs = fs;
+        unsafe { b.h = vitra_vl_pipeline_new(vs, fs, u32(nvaryings), 0); }
+        return b;
+    }
+
+    func commands() -> (CmdList, error) {
+        let l = new CmdList();
+        l.dev = this;
+        l.keep = [];
+        let r: i32 = 0;
+        unsafe { r = vitra_cmdlist_create(this.h, addr_of(l.h)); }
+        try check(r, "commands");
+        return l, nil;
+    }
+
+    // Runs a command list; when it returns, the targets hold the result
+    func submit(l: CmdList) -> error {
+        let r: i32 = 0;
+        unsafe { r = vitra_vl_submit(this.h, l.h); }
+        return check(r, "submit");
+    }
+}
+
+// The device; $VITRA_WORKERS sets the number of threads
+pub func device() -> (Device, error) {
+    let d = new Device();
+    let r: i32 = 0;
+    unsafe { r = vitra_device_create(null(), addr_of(d.h)); }
+    try check(r, "device");
+    return d, nil;
+}
+
+pub class Buffer {
+    let dev: Device;
+    let h: rawptr<void>;
+    ~Buffer() { unsafe { if (this.h.addr() != 0) { vitra_buffer_destroy(this.h); } } }
+}
+
+pub class Texture {
+    let dev: Device;
+    let h: rawptr<void>;
+    let width: int;
+    let height: int;
+    let pixels: vector<u32>;    // the memory of a wrapped texture
+    ~Texture() { unsafe { if (this.h.addr() != 0) { vitra_texture_destroy(this.h); } } }
+
+    // Uploads level 0 from 32-bit texels (BGRA8 or RGBA8), then rebuilds the mip chain
+    func upload(texels: vector<u32>) -> error {
+        if (texels.len() < this.width * this.height) { return error("vitra: upload: too few texels"); }
+        let r: i32 = 0;
+        unsafe {
+            r = vitra_texture_write(this.h, 0, 0, 0, i32(this.width), i32(this.height), rawptr<void>(texels.span().raw_ptr()), 0);
+            if (r == 0) { r = vitra_texture_generate_mips(this.h); }
+        }
+        return check(r, "upload");
+    }
+}
+
+pub class Sampler {
+    let dev: Device;
+    let h: rawptr<void>;
+    ~Sampler() { unsafe { if (this.h.addr() != 0) { vitra_sampler_destroy(this.h); } } }
+}
+
+pub class PipelineBuilder {
+    let dev: Device;
+    let h: rawptr<void>;
+    let vs: func(rawptr<void>, rawptr<rawptr<f32>>, u32, u32, rawptr<f32>, rawptr<f32>);
+    let fs: func(rawptr<void>, rawptr<f32>, rawptr<f32>);
+
+    // Attribute i: `format` (FLOAT1..4, UNORM8X4) at byte `offset` of each vertex in buffer `slot`
+    func attribute(i: int, format: int, slot: int, offset: int) -> PipelineBuilder {
+        unsafe { vitra_vl_pipeline_attribute(this.h, u32(i), i32(format), u32(slot), u32(offset)); }
+        return this;
+    }
+
+    func stride(slot: int, bytes: int, per_instance: bool) -> PipelineBuilder {
+        let pi: u32 = 0;
+        if (per_instance) { pi = 1; }
+        unsafe { vitra_vl_pipeline_buffer(this.h, u32(slot), u32(bytes), pi); }
+        return this;
+    }
+
+    func raster(topology: int, cull: int) -> PipelineBuilder {
+        unsafe { vitra_vl_pipeline_raster(this.h, i32(topology), i32(cull), 0); }
+        return this;
+    }
+
+    func depth(test: bool, write: bool, compare: int) -> PipelineBuilder {
+        let t: u32 = 0;
+        let w: u32 = 0;
+        if (test) { t = 1; }
+        if (write) { w = 1; }
+        unsafe { vitra_vl_pipeline_depth(this.h, t, w, i32(compare)); }
+        return this;
+    }
+
+    func build() -> (Pipeline, error) {
+        let p = new Pipeline();
+        p.builder = this;
+        let r: i32 = 0;
+        unsafe { r = vitra_vl_pipeline_build(this.dev.h, this.h, addr_of(p.h)); }
+        try check(r, "pipeline");
+        return p, nil;
+    }
+
+    ~PipelineBuilder() { unsafe { if (this.h.addr() != 0) { vitra_vl_pipeline_free(this.h); } } }
+}
+
+pub class Pipeline {
+    let builder: PipelineBuilder;   // holds the shaders, which the pipeline calls
+    let h: rawptr<void>;
+    ~Pipeline() { unsafe { if (this.h.addr() != 0) { vitra_pipeline_destroy(this.h); } } }
+}
+
+pub class CmdList {
+    let dev: Device;
+    let h: rawptr<void>;
+    let keep: vector<Pipeline>;     // what the recorded commands point at, until reset()
+
+    ~CmdList() { unsafe { if (this.h.addr() != 0) { vitra_cmdlist_destroy(this.h); } } }
+
+    func reset() {
+        unsafe { vitra_cmd_reset(this.h); }
+        this.keep.clear();
+    }
+
+    // Clears `color` to r g b and, with a depth texture, depth to 1
+    func begin_pass(color: Texture, r: f32, g: f32, b: f32, depth: Texture) {
+        let dh = null();
+        if (depth != nil) { dh = depth.h; }
+        unsafe { vitra_vl_begin_pass(this.h, color.h, 1, r, g, b, f32(1.0), dh, 1, f32(1.0)); }
+    }
+
+    func end_pass() { unsafe { vitra_cmd_end_pass(this.h); } }
+
+    func pipeline(p: Pipeline) {
+        this.keep.push(p);
+        unsafe { vitra_cmd_set_pipeline(this.h, p.h); }
+    }
+
+    func vertex_buffer(slot: int, b: Buffer) { unsafe { vitra_cmd_set_vertex_buffer(this.h, i32(slot), b.h, 0); } }
+    func index_buffer(b: Buffer, kind: int) { unsafe { vitra_cmd_set_index_buffer(this.h, b.h, 0, i32(kind)); } }
+
+    // Copies the floats into the list; shaders read them with uniform(b, slot)
+    func uniforms(slot: int, data: vector<f32>) {
+        unsafe { vitra_cmd_set_uniforms(this.h, i32(slot), rawptr<void>(data.span().raw_ptr()), usize(data.len() * 4)); }
+    }
+
+    func texture(slot: int, t: Texture, s: Sampler) { unsafe { vitra_cmd_set_texture(this.h, i32(slot), t.h, s.h); } }
+
+    func draw(vertices: int, instances: int) { unsafe { vitra_cmd_draw(this.h, u32(vertices), u32(instances), 0, 0); } }
+
+    func draw_indexed(indices: int, instances: int) {
+        unsafe { vitra_cmd_draw_indexed(this.h, u32(indices), u32(instances), 0, 0, 0); }
+    }
+}
+
+// ---- for shaders ----
+
+// Component c of attribute i
+pub func attr(attrs: rawptr<rawptr<f32>>, i: int, c: int) -> f32 {
+    let v: f32 = 0.0;
+    unsafe { v = attrs.offset(i).read().offset(c).read(); }
+    return v;
+}
+
+// The floats set with CmdList.uniforms(slot, ...)
+pub func uniform(b: rawptr<void>, slot: int) -> rawptr<f32> {
+    unsafe { return vitra_vl_uniform(b, i32(slot)); }
+}
+
+pub func read(p: rawptr<f32>, i: int) -> f32 {
+    let v: f32 = 0.0;
+    unsafe { v = p.offset(i).read(); }
+    return v;
+}
+
+pub func write(p: rawptr<f32>, i: int, v: f32) { unsafe { p.offset(i).write(v); } }
+
+// Multiplies the column-major 4x4 matrix at m[at..at+15] by (x, y, z, w) into out[0..3]
+pub func transform(m: rawptr<f32>, at: int, x: f32, y: f32, z: f32, w: f32, out: rawptr<f32>) {
+    unsafe {
+        let a = m.offset(at);
+        for (let r = 0; r < 4; r += 1) {
+            out.offset(r).write(a.offset(r).read() * x + a.offset(4 + r).read() * y + a.offset(8 + r).read() * z +
+                                a.offset(12 + r).read() * w);
+        }
+    }
+}
+
+// A fragment quad: lanes 0 1 on the top row, 2 3 below. Pixel centre, depth, varyings by lane.
+pub func quad_x(q: rawptr<f32>, lane: int) -> f32 { return read(q, lane); }
+pub func quad_y(q: rawptr<f32>, lane: int) -> f32 { return read(q, 4 + lane); }
+pub func quad_z(q: rawptr<f32>, lane: int) -> f32 { return read(q, 8 + lane); }
+pub func quad_var(q: rawptr<f32>, v: int, lane: int) -> f32 { return read(q, 12 + v * 4 + lane); }
+
+pub func set_color(out: rawptr<f32>, lane: int, r: f32, g: f32, b: f32, a: f32) {
+    unsafe {
+        out.offset(lane).write(r);
+        out.offset(4 + lane).write(g);
+        out.offset(8 + lane).write(b);
+        out.offset(12 + lane).write(a);
+    }
+}
+
+// Samples texture slot `slot` at the quad's four (u, v) pairs, given as vars u_var and u_var+1;
+// writes rgba by lane into out[lane * 4 + c]
+pub func sample(b: rawptr<void>, slot: int, q: rawptr<f32>, u_var: int, out: rawptr<f32>) {
+    unsafe {
+        let tex = rawptr<rawptr<void>>(b).add_bytes(32).offset(slot).read();
+        let smp = rawptr<rawptr<void>>(b).add_bytes(32 + 64).offset(slot).read();
+        vitra_sample_quad(tex, smp, q.offset(12 + u_var * 4), q.offset(12 + (u_var + 1) * 4), out);
+    }
+}
+
+// ---- matrices: column-major vector<f32> of 16 ----
+
+pub func identity() -> vector<f32> {
+    let m = vector<f32>(16, f32(0.0));
+    m[0] = 1.0;
+    m[5] = 1.0;
+    m[10] = 1.0;
+    m[15] = 1.0;
+    return m;
+}
+
+pub func mul(a: vector<f32>, b: vector<f32>) -> vector<f32> {
+    let r = vector<f32>(16, f32(0.0));
+    for (let c = 0; c < 4; c += 1) {
+        for (let row = 0; row < 4; row += 1) {
+            let s: f32 = 0.0;
+            for (let k = 0; k < 4; k += 1) { s += a[k * 4 + row] * b[c * 4 + k]; }
+            r[c * 4 + row] = s;
+        }
+    }
+    return r;
+}
+
+pub func translate(x: f32, y: f32, z: f32) -> vector<f32> {
+    let m = identity();
+    m[12] = x;
+    m[13] = y;
+    m[14] = z;
+    return m;
+}
+
+// A rotation by `angle` radians about the unit axis (x, y, z)
+pub func rotate(angle: f32, x: f32, y: f32, z: f32) -> vector<f32> {
+    let c: f32 = 0.0;
+    let s: f32 = 0.0;
+    unsafe { c = cosf(angle); s = sinf(angle); }
+    let t = f32(1.0) - c;
+    let m = identity();
+    m[0] = t * x * x + c;     m[4] = t * x * y - s * z; m[8] = t * x * z + s * y;
+    m[1] = t * x * y + s * z; m[5] = t * y * y + c;     m[9] = t * y * z - s * x;
+    m[2] = t * x * z - s * y; m[6] = t * y * z + s * x; m[10] = t * z * z + c;
+    return m;
+}
+
+// A perspective projection to Vitra's clip space (depth 0 at `near`, 1 at `far`)
+pub func perspective(fovy: f32, aspect: f32, near: f32, far: f32) -> vector<f32> {
+    let f: f32 = 0.0;
+    unsafe { f = f32(1.0) / tanf(fovy * f32(0.5)); }
+    let m = vector<f32>(16, f32(0.0));
+    m[0] = f / aspect;
+    m[5] = f;
+    m[10] = far / (near - far);
+    m[11] = -1.0;
+    m[14] = near * far / (near - far);
+    return m;
+}

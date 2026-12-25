@@ -107,6 +107,10 @@ typedef struct {
 
 vitra_result vitra_texture_create(vitra_device *dev, const vitra_texture_desc *d, vitra_texture **out);
 // Copies w x h texels into level `level` at (x, y); stride is bytes per source row (0: packed)
+// A colour texture over memory the caller owns (one level, one sample, rows tightly packed),
+// for example a window's canvas. The memory must outlive the texture; destroy frees only the handle.
+vitra_result vitra_texture_create_external(vitra_device *dev, vitra_format format, int width, int height,
+                                           void *pixels, vitra_texture **out);
 vitra_result vitra_texture_write(vitra_texture *t, int level, int x, int y, int w, int h, const void *px, size_t stride);
 // Copies texels out (level 0 of single-sampled textures), for tests and screenshots
 vitra_result vitra_texture_read(vitra_texture *t, int level, int x, int y, int w, int h, void *px, size_t stride);

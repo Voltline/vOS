@@ -1,0 +1,170 @@
+// cube - a textured, lit, spinning cube drawn with Vitra from vLang, in a window.
+// Usage: vitra_cube_vl [--seconds N]. Prints "cube: ready", then frames per second.
+
+import os;
+import std;
+import display;
+import vitra;
+
+const W = 480;
+const H = 360;
+
+// Vertex: position, normal, texture coordinate. Varyings: light, u, v.
+func vs(b: rawptr<void>, attrs: rawptr<rawptr<f32>>, vertex: u32, instance: u32, pos: rawptr<f32>, out: rawptr<f32>) {
+    let u = vitra.uniform(b, 0);              // [0..15] view-projection, [16..31] model
+    let world: [4]f32;
+    let n: [4]f32;
+    unsafe {
+        vitra.transform(u, 16, vitra.attr(attrs, 0, 0), vitra.attr(attrs, 0, 1), vitra.attr(attrs, 0, 2), 1.0,
+                        rawptr<f32>(addr_of(world[0])));
+        vitra.transform(u, 0, world[0], world[1], world[2], 1.0, pos);
+        vitra.transform(u, 16, vitra.attr(attrs, 1, 0), vitra.attr(attrs, 1, 1), vitra.attr(attrs, 1, 2), 0.0,
+                        rawptr<f32>(addr_of(n[0])));
+    }
+    let d = n[0] * f32(0.36) + n[1] * f32(0.8) + n[2] * f32(0.48);
+    if (d < 0.0) { d = 0.0; }
+    vitra.write(out, 0, f32(0.3) + f32(0.7) * d);
+    vitra.write(out, 1, vitra.attr(attrs, 2, 0));
+    vitra.write(out, 2, vitra.attr(attrs, 2, 1));
+}
+
+func fs(b: rawptr<void>, q: rawptr<f32>, out: rawptr<f32>) {
+    let texel: [16]f32;
+    unsafe { vitra.sample(b, 0, q, 1, rawptr<f32>(addr_of(texel[0]))); }
+    for (let l = 0; l < 4; l += 1) {
+        let light = vitra.quad_var(q, 0, l);
+        vitra.set_color(out, l, texel[l * 4] * light, texel[l * 4 + 1] * light, texel[l * 4 + 2] * light, 1.0);
+    }
+}
+
+// 24 vertices (4 per face, so each face has its own normal and texture coordinates), 36 indices
+func cube() -> (vector<f32>, vector<u16>) {
+    let v: vector<f32> = [];
+    let idx: vector<u16> = [];
+    let corners = [-1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0];
+    for (let f = 0; f < 6; f += 1) {
+        let a = f / 2;
+        let sign: f32 = 1.0;
+        if (f % 2 == 1) { sign = -1.0; }
+        // u x w = n, so the corners run counter-clockwise seen from outside
+        let ua = (a + 1) % 3;
+        let wa = (a + 2) % 3;
+        if (sign < 0.0) {
+            let t = ua;
+            ua = wa;
+            wa = t;
+        }
+        let base = u16(v.len() / 8);
+        for (let k = 0; k < 4; k += 1) {
+            let p: [3]f32;
+            p[a] = sign * f32(0.5);
+            p[ua] = f32(corners[k * 2]) * f32(0.5);
+            p[wa] = f32(corners[k * 2 + 1]) * f32(0.5);
+            let n: [3]f32;
+            n[a] = sign;
+            v.push(p[0]); v.push(p[1]); v.push(p[2]);
+            v.push(n[0]); v.push(n[1]); v.push(n[2]);
+            v.push((f32(corners[k * 2]) + f32(1.0)) * f32(0.5));
+            v.push((f32(corners[k * 2 + 1]) + f32(1.0)) * f32(0.5));
+        }
+        for i in [0, 1, 2, 0, 2, 3] { idx.push(base + u16(i)); }
+    }
+    return v, idx;
+}
+
+// An 8x8 checkerboard in two warm colours, as RGBA8
+func checker() -> vector<u32> {
+    let t = vector<u32>(64 * 64, u32(0));
+    for (let y = 0; y < 64; y += 1) {
+        for (let x = 0; x < 64; x += 1) {
+            let c = u32(0xff3c8cf2);              // A B G R bytes: orange
+            if ((x / 8 + y / 8) % 2 == 0) { c = u32(0xffe8f4fa); }
+            t[y * 64 + x] = c;
+        }
+    }
+    return t;
+}
+
+func start() -> error {
+    let seconds = -1;
+    let args = os.args();
+    for (let i = 1; i < args.len(); i += 1) {
+        if (args[i] == "--seconds" && i + 1 < args.len()) {
+            let n, _ = parse_int(args[i + 1]);
+            seconds = int(n);
+            i += 1;
+        }
+    }
+    let conn = try display.connect();
+    let win = try conn.create_window(W, H, "Vitra Cube");
+    let dev = try vitra.device();
+    let v, idx = cube();
+    let vb = try dev.vertices(v);
+    let ib = try dev.indices(idx);
+    let tex = try dev.texture(vitra.RGBA8, 64, 64, 1, vitra.SAMPLED);
+    try tex.upload(checker());
+    let smp = try dev.sampler(vitra.NEAREST, vitra.REPEAT);
+    let pipe = try dev.pipeline(vs, fs, 3)
+        .attribute(0, vitra.FLOAT3, 0, 0).attribute(1, vitra.FLOAT3, 0, 12).attribute(2, vitra.FLOAT2, 0, 24)
+        .stride(0, 32, false).raster(vitra.TRIANGLES, vitra.CULL_BACK).depth(true, true, vitra.LESS).build();
+    let list = try dev.commands();
+    let depth: vitra.Texture = nil;
+    println("cube:", dev.renderer());
+    println("cube: ready");
+    let began = std.clock_ms();
+    let last = began;
+    let frames = 0;
+    while (seconds < 0 || std.clock_ms() - began < i64(seconds) * 1000) {
+        let w = win.width;
+        let h = win.height;
+        if (depth == nil || depth.width != w || depth.height != h) {
+            depth = try dev.texture(vitra.D32F, w, h, 1, vitra.DEPTH);
+        }
+        let target = try dev.wrap(win.pixels(), w, h);
+        let t = f32(std.clock_ms() - began) / f32(1000.0);
+        let proj = vitra.perspective(0.9, f32(w) / f32(h), 0.5, 20.0);
+        let view = vitra.translate(0.0, 0.0, -3.2);
+        let model = vitra.mul(vitra.rotate(t * f32(0.8), 0.0, 1.0, 0.0), vitra.rotate(t * f32(0.5), 0.6, 0.0, 0.8));
+        let u = vitra.mul(proj, view);
+        for (let i = 0; i < 16; i += 1) { u.push(model[i]); }
+        list.reset();
+        list.begin_pass(target, 0.09, 0.1, 0.13, depth);
+        list.pipeline(pipe);
+        list.uniforms(0, u);
+        list.vertex_buffer(0, vb);
+        list.index_buffer(ib, vitra.U16);
+        list.texture(0, tex, smp);
+        list.draw_indexed(36, 1);
+        list.end_pass();
+        try dev.submit(list);
+        try win.present();
+        frames += 1;
+        // Wait for the frame to reach the screen
+        let shown = false;
+        while (!shown) {
+            let events = try conn.events(1000);
+            if (events.len() == 0) { break; }
+            for ev in events {
+                match ev {
+                    case Frame(_, _) { shown = true; }
+                    case Close(_) { return nil; }
+                    case Configure(_, cw, ch) { try win.resize(cw, ch); }
+                    default { }
+                }
+            }
+        }
+        let now = std.clock_ms();
+        if (now - last >= 1000) {
+            println(f"cube: {frames} fps");
+            frames = 0;
+            last = now;
+        }
+    }
+    return nil;
+}
+
+func main() -> int {
+    let err = start();
+    if (err != nil) { eprintln("cube:", err); return 1; }
+    return 0;
+}
