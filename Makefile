@@ -657,8 +657,11 @@ run: $(QEMU_KERNEL) $(DISK_IMG)
 # The same machine with a display window, a keyboard, and a tablet (/dev/fb0, /dev/input/*).
 # The serial console stays in the terminal.
 GUI_DEVICES := -device virtio-gpu-device -device virtio-keyboard-device -device virtio-tablet-device
+# On macOS the display scales with the QEMU window (drag it larger, or go full screen), so the
+# 1280x800 screen is not tiny on a Retina display. GUI_DISPLAY= turns this off.
+GUI_DISPLAY ?= $(shell [ "$$(uname -s)" = "Darwin" ] && echo "-display cocoa,zoom-to-fit=on,zoom-interpolation=on")
 run-gui: $(QEMU_KERNEL) $(DISK_IMG)
-	$(QEMU) -serial mon:stdio $(filter-out -nographic,$(QEMU_FLAGS)) $(GUI_DEVICES)
+	$(QEMU) -serial mon:stdio $(filter-out -nographic,$(QEMU_FLAGS)) $(GUI_DEVICES) $(GUI_DISPLAY)
 
 test: $(QEMU_KERNEL) $(DISK_IMG)
 	python3 tests/smoke.py $(QEMU_KERNEL) $(DISK_IMG)
