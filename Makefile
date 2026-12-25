@@ -53,6 +53,8 @@ DISPLAY_LIB         := $(SYSROOT)/usr/lib/libvosdisplay.a
 DISPLAY_HEADER      := $(SYSROOT)/usr/include/vos_display.h
 # FreeType and the DejaVu fonts, for text in window server clients
 FREETYPE_LIB        := $(SYSROOT)/usr/lib/libfreetype.a
+# Inter UI and JetBrains Mono monospace fonts (Phase 23 step G3)
+FONTS_STAMP         := build/fonts/inter/Inter-Regular.ttf
 SDL_EXAMPLES        := $(BUILD_DIR)/sdl-examples
 SDL_STAMP           := $(SDL_EXAMPLES)/testsprite2
 USER_FS_TEST_ELF    := $(BUILD_DIR)/user_fs_test.elf
@@ -230,6 +232,7 @@ USER_ELFS := \
 	$(USER_VSHELL_ELF) \
 	$(USER_VCLOCK_ELF) \
 	$(USER_VVIEW_ELF) \
+	$(FONTS_STAMP) \
 	$(USER_PTY_TEST_ELF) \
 	$(USER_UNIX_TEST_ELF) \
 	$(LIBC_TEST_STAMP) \
@@ -442,6 +445,9 @@ $(USER_WSDEMO_ELF): $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 $(FREETYPE_LIB): toolchain/build_freetype.sh $(MUSL_LIBC) $(BUILTINS_LIB)
 	./toolchain/build_freetype.sh
 
+$(FONTS_STAMP): toolchain/build_fonts.sh
+	./toolchain/build_fonts.sh
+
 $(USER_VTERM_ELF): $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
 	$(VLANG_VOS) $(USER_DIR)/display/vterm.vl -o $@ -lvosdisplay -lfreetype
@@ -596,6 +602,8 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /usr/lib/libvosdisplay.a=$(DISPLAY_LIB) \
 		--file /usr/lib/libfreetype.a=$(FREETYPE_LIB) \
 		--tree /usr/share/fonts/dejavu=build/fonts/dejavu \
+		--tree /usr/share/fonts/inter=build/fonts/inter \
+		--tree /usr/share/fonts/jetbrains-mono=build/fonts/jetbrains-mono \
 		--file /usr/lib/sdl2-examples/testsprite2=$(SDL_EXAMPLES)/testsprite2 \
 		--file /usr/lib/sdl2-examples/testdraw2=$(SDL_EXAMPLES)/testdraw2 \
 		--file /usr/lib/sdl2-examples/icon.bmp=$(SDL_EXAMPLES)/icon.bmp \

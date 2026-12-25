@@ -8,6 +8,8 @@
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#include FT_DRIVER_H
+#include FT_MODULE_H
 
 #include "vd_text_impl.h"
 
@@ -52,9 +54,15 @@ vd_font *vd_font_open(const char *path, int pixel_size)
         errno = EINVAL;
         return NULL;
     }
-    if (!library && FT_Init_FreeType(&library) != 0) {
-        errno = ENOMEM;
-        return NULL;
+    if (!library) {
+        if (FT_Init_FreeType(&library) != 0) {
+            errno = ENOMEM;
+            return NULL;
+        }
+        // Enable stem darkening for crisp light-hinted strokes on both TrueType and CFF fonts.
+        FT_Bool no_darkening = 0;
+        FT_Property_Set(library, "autofitter", "no-stem-darkening", &no_darkening);
+        FT_Property_Set(library, "cff", "no-stem-darkening", &no_darkening);
     }
     FT_Face face;
     FT_Error err = FT_New_Face(library, path, 0, &face);
