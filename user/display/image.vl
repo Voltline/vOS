@@ -1,0 +1,137 @@
+// image - reads pictures: binary PPM (P6) and uncompressed 24- and 32-bit BMP, as 0xRRGGBB
+// pixels. vview shows them; vdisplay draws the wallpaper with them.
+
+import os;
+
+pub class Image {
+    let w: int;
+    let h: int;
+    let px: vector<u32>;
+}
+
+func read_bytes(path: string) -> (vector<byte>, error) {
+    let st = try os.stat(path);
+    let f = try os.open(path, "r");
+    let data = vector<byte>(int(st.size), byte(0));
+    let off = 0;
+    while (off < data.len()) {
+        let n = try f.read_into(data.span(off, data.len() - off));
+        if (n <= 0) { break; }
+        off += n;
+    }
+    f.close();
+    return data, nil;
+}
+
+// The next header token of a PPM: skips white space and # comments
+func ppm_token(d: vector<byte>, at: int) -> (int, int) {
+    let i = at;
+    while (i < d.len()) {
+        let c = int(d[i]);
+        if (c == 35) {
+            while (i < d.len() && int(d[i]) != 10) { i += 1; }
+        } else if (c == 32 || c == 9 || c == 10 || c == 13) { i += 1; }
+        else { break; }
+    }
+    let v = 0;
+    while (i < d.len() && int(d[i]) >= 48 && int(d[i]) <= 57) {
+        v = v * 10 + int(d[i]) - 48;
+        i += 1;
+    }
+    return v, i;
+}
+
+func load_ppm(d: vector<byte>) -> (Image, error) {
+    let w, a = ppm_token(d, 2);
+    let h, b = ppm_token(d, a);
+    let maxval, c = ppm_token(d, b);
+    let start = c + 1;
+    if (w <= 0 || h <= 0 || maxval != 255 || start + w * h * 3 > d.len()) { return nil, error("unsupported PPM (only 8-bit P6)"); }
+    let img = new Image();
+    img.w = w;
+    img.h = h;
+    img.px = vector<u32>(w * h, u32(0));
+    for (let i = 0; i < w * h; i += 1) {
+        let p = start + i * 3;
+        img.px[i] = (u32(d[p]) << 16) | (u32(d[p + 1]) << 8) | u32(d[p + 2]);
+    }
+    return img, nil;
+}
+
+func load_bmp(d: vector<byte>) -> (Image, error) {
+    let s = d.span();
+    if (d.len() < 54) { return nil, error("short BMP"); }
+    let offset = int(s.read_u32(10));
+    let w = int(s.read_i32(18));
+    let h = int(s.read_i32(22));
+    let bpp = int(s.read_u16(28));
+    let compression = int(s.read_u32(30));
+    let top_down = h < 0;
+    if (top_down) { h = -h; }
+    if (w <= 0 || h <= 0 || (bpp != 24 && bpp != 32) || (compression != 0 && compression != 3)) {
+        return nil, error("unsupported BMP (only uncompressed 24- and 32-bit)");
+    }
+    let stride = ((w * bpp / 8) + 3) / 4 * 4;
+    if (offset + stride * h > d.len()) { return nil, error("truncated BMP"); }
+    let img = new Image();
+    img.w = w;
+    img.h = h;
+    img.px = vector<u32>(w * h, u32(0));
+    for (let y = 0; y < h; y += 1) {
+        let row = offset + stride * (h - 1 - y);
+        if (top_down) { row = offset + stride * y; }
+        for (let x = 0; x < w; x += 1) {
+            let p = row + x * bpp / 8;
+            img.px[y * w + x] = (u32(d[p + 2]) << 16) | (u32(d[p + 1]) << 8) | u32(d[p]);
+        }
+    }
+    return img, nil;
+}
+
+pub func load(path: string) -> (Image, error) {
+    let d = try read_bytes(path);
+    if (d.len() >= 2 && int(d[0]) == 80 && int(d[1]) == 54) { return load_ppm(d); }
+    if (d.len() >= 2 && int(d[0]) == 66 && int(d[1]) == 77) { return load_bmp(d); }
+    return nil, error("not a PPM (P6) or BMP file");
+}
+
+// Scales img to cover a w x h area, cropping what does not fit, with bilinear filtering
+pub func cover(img: Image, w: int, h: int) -> vector<u32> {
+    let out = vector<u32>(w * h, u32(0));
+    // The part of img that fills the area: as large as fits with the area's shape
+    let sw = img.w;
+    let sh = img.w * h / w;
+    if (sh > img.h) { sh = img.h; sw = img.h * w / h; }
+    let x0 = (img.w - sw) / 2;
+    let y0 = (img.h - sh) / 2;
+    for (let y = 0; y < h; y += 1) {
+        // Positions in 1/256 pixel, at pixel centres
+        let fy = max(0, ((2 * y + 1) * sh * 256 / (2 * h)) - 128);
+        let iy = min(fy >> 8, sh - 1);
+        let ty = fy & 255;
+        let iy2 = min(iy + 1, sh - 1);
+        let r1 = (y0 + iy) * img.w;
+        let r2 = (y0 + iy2) * img.w;
+        for (let x = 0; x < w; x += 1) {
+            let fx = max(0, ((2 * x + 1) * sw * 256 / (2 * w)) - 128);
+            let ix = min(fx >> 8, sw - 1);
+            let tx = fx & 255;
+            let ix2 = min(ix + 1, sw - 1);
+            let top = mix(img.px[r1 + x0 + ix2], img.px[r1 + x0 + ix], tx);
+            let bottom = mix(img.px[r2 + x0 + ix2], img.px[r2 + x0 + ix], tx);
+            out[y * w + x] = mix(bottom, top, ty);
+        }
+    }
+    return out;
+}
+
+// a * k + b * (256 - k) per channel, k in 0..256
+func mix(a: u32, b: u32, k: int) -> u32 {
+    let kk = u32(k);
+    let rb = ((a & 0xff00ff) * kk + (b & 0xff00ff) * (256 - kk)) >> 8;
+    let g = ((a & 0x00ff00) * kk + (b & 0x00ff00) * (256 - kk)) >> 8;
+    return (rb & 0xff00ff) | (g & 0x00ff00);
+}
+
+func min(a: int, b: int) -> int { if (a < b) { return a; } return b; }
+func max(a: int, b: int) -> int { if (a > b) { return a; } return b; }

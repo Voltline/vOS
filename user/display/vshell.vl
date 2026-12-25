@@ -4,7 +4,7 @@
 // The menu bar shows the vOS mark, the name of the program that has the keyboard, that program's
 // menus (WINDOW_SET_MENUS), and the date and time. The vOS mark opens the system menu: About vOS,
 // and locking, switching users, logging out, restarting, and shutting down through vsession.
-// Menus open on a press and follow the pointer along the bar. The Dock holds the programs in /etc/vos/dock.conf, then any other program with a
+// Menus open on a press and follow the pointer along the bar. The Dock holds the programs in the file desktop.conf names (/etc/vos/dock.conf), then any other program with a
 // window open. A dot marks a running program. A click starts a program, or shows its window
 // (restoring it if minimized).
 //
@@ -17,6 +17,7 @@ import display;
 import proto;
 import text;
 import paint;
+import settings;
 
 extern "C" func waitpid(pid: i32, status: rawptr<i32>, options: i32) -> i32;
 extern "C" func sin(x: f64) -> f64;
@@ -137,7 +138,10 @@ class Shell {
     // ---- configuration ----
 
     func load_dock() {
-        let conf, err = os.read_file("/etc/vos/dock.conf");
+        // desktop.conf's dock key names the file; the user's settings win over the system's
+        let path = settings.load(os.env("HOME"))["dock"];
+        let conf, err = os.read_file(path);
+        if (err != nil && path != settings.DEFAULT_DOCK) { conf, err = os.read_file(settings.DEFAULT_DOCK); }
         if (err != nil) {
             conf = "vterm|Terminal|vterm\nvclock|Clock|vclock\nvview|Preview|vview\n";
         }

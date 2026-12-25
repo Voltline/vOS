@@ -121,6 +121,11 @@ pub class Connection {
         return this.send(new proto.Message(proto.DISPLAY, proto.MENU_ACTION).arg(handle).arg(item));
     }
 
+    // Asks the window server to read desktop.conf again (after the wallpaper changed)
+    func reload_settings() -> error {
+        return this.send(new proto.Message(proto.DISPLAY, proto.RELOAD_SETTINGS));
+    }
+
     func activate(handle: int) -> error {
         return this.send(new proto.Message(proto.DISPLAY, proto.ACTIVATE).arg(handle));
     }

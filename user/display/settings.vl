@@ -1,0 +1,49 @@
+// settings - the desktop settings: /etc/vos/desktop.conf, then ~/.config/vos/desktop.conf over it,
+// key by key. Lines are "key=value"; blank lines and lines starting with # are skipped. The keys
+// are wallpaper (an image path), scale (auto, 1, or 2), timezone, dock (the Dock's items file),
+// and autostart. vsettings (Gemini's) writes them.
+
+import os;
+
+pub const SYSTEM = "/etc/vos/desktop.conf";
+pub const DEFAULT_WALLPAPER = "/usr/share/vos/wallpapers/dusk.ppm";
+pub const DEFAULT_DOCK = "/etc/vos/dock.conf";
+
+// Adds the keys of one file to `into`
+func read_file(path: string, into: map<string, string>) {
+    let text, err = os.read_file(path);
+    if (err != nil) { return; }
+    for line in text.split("\n") {
+        let l = line.trim();
+        if (l.len() == 0 || l.substr(0, 1) == "#") { continue; }
+        let parts = l.split("=");
+        if (parts.len() < 2) { continue; }
+        let key = parts[0].trim();
+        let value = l.substr(parts[0].len() + 1, l.len() - parts[0].len() - 1).trim();
+        if (key.len() > 0) { into[key] = value; }
+    }
+}
+
+// The settings of the user whose home is `home` ("" for the system's alone)
+pub func load(home: string) -> map<string, string> {
+    let out = map<string, string>();
+    out["wallpaper"] = DEFAULT_WALLPAPER;
+    out["scale"] = "auto";
+    out["dock"] = DEFAULT_DOCK;
+    read_file(SYSTEM, out);
+    if (home.len() > 0) { read_file(home + "/.config/vos/desktop.conf", out); }
+    return out;
+}
+
+// The home directory of user `uid`, from /etc/passwd, or ""
+pub func home_of(uid: int) -> string {
+    let text, err = os.read_file("/etc/passwd");
+    if (err != nil) { return ""; }
+    for line in text.split("\n") {
+        let f = line.split(":");
+        if (f.len() < 6) { continue; }
+        let n, perr = parse_int(f[2]);
+        if (perr == nil && int(n) == uid) { return f[5]; }
+    }
+    return "";
+}

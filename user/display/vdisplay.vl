@@ -12,6 +12,8 @@ import sys;
 import proto;
 import keymap;
 import text;
+import image;
+import settings;
 
 extern "C" func lseek(fd: i32, offset: i64, whence: i32) -> i64;
 extern "C" func sqrt(x: f64) -> f64;
@@ -412,6 +414,8 @@ class Server {
     let screen: sys.Mapping;
     let back: vector<u32>;
     let wallpaper: vector<u32>;
+    let wallpaper_path: string;     // the picture it shows, from desktop.conf; "" for the painted one
+    let wallpaper_image: image.Image;
     let title_font: text.Font;
     let keys: keymap.Keymap;
     let clipboards: map<int, vector<byte>>;     // the text each user's clients copied
@@ -646,6 +650,9 @@ class Server {
         try sys.epoll_ctl(this.epfd, sys.EPOLL_CTL_ADD, this.repeat_timer, u32(sys.EPOLLIN), KEY_REPEAT);
         this.repeat_code = -1;
         this.next_handle = 1;
+        // The system's settings until a user's session is shown
+        let conf = settings.load("");
+        this.set_wallpaper(conf["wallpaper"]);
         this.desk = new_desk();
         this.active = ALL_SESSIONS;
         try this.open_display();
@@ -653,6 +660,10 @@ class Server {
         this.min_height = this.height;
         // Twice the pixels per point on screens as large as a Retina Mac's
         let scale = this.scale_option;
+        if (scale <= 0 && (conf["scale"] == "1" || conf["scale"] == "2")) {
+            let n, _ = parse_int(conf["scale"]);
+            scale = int(n);
+        }
         if (scale <= 0) {
             scale = 1;
             if (this.width >= 2560 && this.height >= 1600) { scale = 2; }
@@ -823,6 +834,10 @@ class Server {
                     let win = this.handles[handle];
                     win.client.send(new proto.Message(win.id, proto.MENU).arg(item));
                 }
+            } else if (r.opcode == proto.RELOAD_SETTINGS) {
+                // Someone changed desktop.conf: the shown user's settings apply at once
+                if (this.active == ALL_SESSIONS) { this.user_settings(c.uid); }
+                else if (c.uid == this.active || c.uid == 0) { this.user_settings(this.active); }
             } else if (r.opcode == proto.SET_ACTIVE_SESSION || r.opcode == proto.END_SESSION) {
                 let uid = r.next_int();
                 if (r.bad || uid < -1) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad session request"); return; }
@@ -1240,6 +1255,7 @@ class Server {
         } else {
             this.desk = new_desk();
         }
+        this.user_settings(uid);
         for p in this.desk.panels { this.place_panel(p); }
         this.update_work();
         let f = this.desk.focus;
@@ -2106,9 +2122,37 @@ class Server {
 
     // A dusk gradient, deep blue above and violet to rose below, with a soft band of light
     // sweeping across it
+    // Loads the picture at path for the wallpaper; the painted one if it cannot be read
+    func set_wallpaper(path: string) {
+        if (path == this.wallpaper_path) { return; }
+        this.wallpaper_path = path;
+        this.wallpaper_image = nil;
+        if (path.len() > 0) {
+            let img, err = image.load(path);
+            if (err != nil) { eprintln(f"vdisplay: wallpaper {path}: {err}"); }
+            else { this.wallpaper_image = img; }
+        }
+        if (this.wallpaper.len() == this.width * this.height && this.width > 0) {
+            this.paint_wallpaper();
+            this.add_damage(Rect(x: 0, y: 0, w: this.width, h: this.height));
+        }
+    }
+
+    // The wallpaper of user uid's settings, or the system's for the login screen
+    func user_settings(uid: int) {
+        let home = "";
+        if (uid >= 0) { home = settings.home_of(uid); }
+        let conf = settings.load(home);
+        this.set_wallpaper(conf["wallpaper"]);
+    }
+
     func paint_wallpaper() {
         let w = this.width;
         let h = this.height;
+        if (this.wallpaper_image != nil) {
+            this.wallpaper = image.cover(this.wallpaper_image, w, h);
+            return;
+        }
         let corners: vector<u32> = [u32(0x15254f), u32(0x2d2466), u32(0x3b3f8f), u32(0xb0607e)];
         let glow = vector<int>(2 * h + 1, 0);
         for (let i = 0; i <= 2 * h; i += 1) {

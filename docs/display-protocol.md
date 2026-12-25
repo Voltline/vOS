@@ -76,6 +76,7 @@ The arguments follow:
 | 8 | `SET_ACTIVE_SESSION` | uid (or `-1` for the greeter only). Root only (`SO_PEERCRED`). |
 | 9 | `END_SESSION` | uid: disconnect remaining clients belonging to that user. Root only (`SO_PEERCRED`). |
 | 10 | `MENU_ACTION` | toplevel handle, item id: tells that window the user chose an item of its menus (it gets `MENU`) |
+| 11 | `RELOAD_SETTINGS` | The client's user changed `desktop.conf`: if their session is shown, the server reads its wallpaper again |
 
 The formats are `XRGB8888` (1) and `ARGB8888` (2, premultiplied alpha, blended over what is behind). The descriptor of `CREATE_BUFFER` must be a memfd sealed with `F_SEAL_SHRINK` and at least `stride * height` bytes long. The seal keeps the server's mapping from losing pages while it reads them.
 
@@ -255,6 +256,8 @@ Translation rules:
 - A client sees only its own user's windows: `WATCH_WINDOWS`, `TOPLEVEL`, `ACTIVATE`, and `MENU_ACTION` leave out other users' windows. Each user has a clipboard of their own.
 - Windows of a desk that is not shown keep running; their frame callbacks come at a tenth of the rate.
 - `END_SESSION(uid)` disconnects the user's clients. For root it leaves out the client that asked (`vsession`) and clients with a greeter window.
+
+Each desk shows its user's wallpaper: the `wallpaper` key of `~/.config/vos/desktop.conf` over `/etc/vos/desktop.conf` (a P6 PPM or BMP, scaled to cover the screen; the painted gradient if it cannot be read). The login screen and a desktop without sessions use the system's. The `scale` key (`auto`, `1`, or `2`) of the system's file sets the screen's scale unless `--scale` does. `vshell` reads the Dock's items from the file the `dock` key names.
 
 `vgreeter` is the greeter: it lists the users (`LIST_USERS`), takes a password, and sends `AUTHENTICATE`. On `SHOW_LOCK` it shows only the locked user. Left and Right pick a user, Enter logs in, Escape clears the password. Its Restart and Shut Down buttons send `RESTART` and `SHUT_DOWN`. The vOS menu in `vshell` sends `LOCK`, `SWITCH_USER`, `LOG_OUT`, `RESTART`, and `SHUT_DOWN`.
 

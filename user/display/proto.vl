@@ -25,6 +25,7 @@ pub const ACTIVATE = 7;         // toplevel handle: show it if minimized, raise 
 pub const SET_ACTIVE_SESSION = 8;  // uid, or -1 for the login screen: whose windows are shown (root only)
 pub const END_SESSION = 9;      // uid: that user's session ended; their clients are disconnected (root only)
 pub const MENU_ACTION = 10;     // toplevel handle, item id: the user chose an item of its menus
+pub const RELOAD_SETTINGS = 11;  // desktop.conf changed: the shown user's wallpaper is read again
 
 // Display events
 pub const WELCOME = 0;          // version, screen width, screen height, scale (screen pixels per point)
