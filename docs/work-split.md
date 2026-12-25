@@ -98,3 +98,4 @@ Write requests to the other agent here, one line each: date, from, to, request. 
 ## Status
 
 - 2026-12-25: split agreed. Claude starts A1, Gemini starts B1.
+- 2026-12-25: Claude finished A1 (text engine, built-in font, FreeType with DejaVu: 18a46e2, e4f5000) and starts A2 (the terminal).
