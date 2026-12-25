@@ -1,8 +1,10 @@
 // vshell - the desktop's shell: a translucent menu bar along the top of the screen and a Dock
 // centred on the bottom edge, both windows of the window server (docs/display-protocol.md).
 //
-// The menu bar shows the vOS mark, the name of the program that has the keyboard, and the date
-// and time. The Dock holds the programs in /etc/vos/dock.conf, then any other program with a
+// The menu bar shows the vOS mark, the name of the program that has the keyboard, that program's
+// menus (WINDOW_SET_MENUS), and the date and time. The vOS mark opens the system menu: About vOS,
+// and locking, switching users, logging out, restarting, and shutting down through vsession.
+// Menus open on a press and follow the pointer along the bar. The Dock holds the programs in /etc/vos/dock.conf, then any other program with a
 // window open. A dot marks a running program. A click starts a program, or shows its window
 // (restoring it if minimized).
 //
@@ -29,6 +31,71 @@ const DOCK_H = ICON + 2 * PAD + LIFT;   // the same padding on every side of the
 const SEPARATOR = 13;           // between the pinned programs and the others
 
 const INK: u32 = 0x1d1d1f;
+const ACCENT: u32 = 0x2f6fe0;   // the highlighted menu item
+
+// Menus, in points
+const ITEM_H = 22;
+const SEP_H = 9;
+const MENU_PAD = 5;
+const MENU_GAP = 18;            // between menu titles on the bar
+
+// The system menu's items
+const SYS_ABOUT = 1;
+const SYS_LOCK = 2;
+const SYS_SWITCH = 3;
+const SYS_LOG_OUT = 4;
+const SYS_RESTART = 5;
+const SYS_SHUT_DOWN = 6;
+
+// Requests of vsession (docs/display-protocol.md, Sessions)
+const SESSION_LOCK = 2;
+const SESSION_LOG_OUT = 3;
+const SESSION_SWITCH_USER = 4;
+const SESSION_RESTART = 5;
+const SESSION_SHUT_DOWN = 6;
+
+class MenuItem {
+    let label: string;
+    let id: int;        // -1 for a separator
+}
+
+class Menu {
+    let title: string;
+    let items: vector<MenuItem>;
+    let x: int;         // its title on the bar, in points
+    let w: int;
+}
+
+func menu_item(label: string, id: int) -> MenuItem {
+    let m = new MenuItem();
+    m.label = label;
+    m.id = id;
+    return m;
+}
+
+// Menus from WINDOW_SET_MENUS text, in the order their titles first appear
+func parse_menus(spec: string) -> vector<Menu> {
+    let out: vector<Menu> = [];
+    for line in spec.split("\n") {
+        let parts = line.split("\t");
+        if (parts.len() < 3) { continue; }
+        let id, err = parse_int(parts[2].trim());
+        if (err != nil) { continue; }
+        let menu: Menu = nil;
+        for m in out {
+            if (m.title == parts[0]) { menu = m; }
+        }
+        if (menu == nil) {
+            menu = new Menu();
+            menu.title = parts[0];
+            menu.items = [];
+            out.push(menu);
+        }
+        if (parts[1] == "-") { menu.items.push(menu_item("", -1)); }
+        else { menu.items.push(menu_item(parts[1], int(id))); }
+    }
+    return out;
+}
 
 class Item {
     let app_id: string;
@@ -57,6 +124,15 @@ class Shell {
     let windows: map<int, Toplevel>;
     let pressed: int;               // the Dock item under a held button, -1 for none
     let minute: i64;                // of the time the bar shows
+    let app_menus: map<int, string>;    // by toplevel handle
+    let menus: vector<Menu>;        // on the bar now: the system menu, then the focused program's
+    let menu_owner: int;            // the toplevel handle the program's menus belong to, -1 for none
+    let popup: display.Window;      // the open menu, or nil
+    let open_menu: int;             // its index in menus
+    let hover: int;                 // the item under the pointer in it, -1 for none
+    let popup_w: int;               // its size in points
+    let popup_h: int;
+    let about: display.Window;
 
     // ---- configuration ----
 
@@ -83,6 +159,7 @@ class Shell {
     }
 
     func label_of(app: string) -> string {
+        if (app == "vshell") { return "vOS"; }     // its About window
         for item in this.pinned {
             if (item.app_id == app) { return item.label; }
         }
@@ -170,6 +247,174 @@ class Shell {
         let _ = this.conn.activate(pick.handle);
     }
 
+    func focused_handle() -> int {
+        for h in this.windows.keys() {
+            if ((this.windows[h].state & proto.TOPLEVEL_FOCUSED) != 0) { return h; }
+        }
+        return -1;
+    }
+
+    // ---- menus ----
+
+    // The menu whose title on the bar is at x, in points, or -1
+    func menu_at(x: int) -> int {
+        for (let i = 0; i < this.menus.len(); i += 1) {
+            if (x >= this.menus[i].x && x < this.menus[i].x + this.menus[i].w) { return i; }
+        }
+        return -1;
+    }
+
+    func open_popup(i: int) -> error {
+        this.close_popup();
+        let k = this.conn.scale;
+        let m = this.menus[i];
+        let w = 120;
+        let h = 2 * MENU_PAD;
+        for item in m.items {
+            if (item.id < 0) { h += SEP_H; }
+            else {
+                h += ITEM_H;
+                w = max(w, this.sans.width(item.label) / k + 44);
+            }
+        }
+        this.popup_w = w;
+        this.popup_h = h;
+        this.open_menu = i;
+        this.hover = -1;
+        let p = try this.conn.create_window(w * k, h * k, "Menu");
+        try p.set_role(proto.ROLE_MENU);
+        try p.set_alpha(true);
+        try p.set_scale(k);
+        try p.move(max(0, m.x) * k, BAR_H * k);
+        this.popup = p;
+        try this.draw_popup();
+        return this.draw_bar();
+    }
+
+    func close_popup() {
+        if (this.popup == nil) { return; }
+        let _ = this.popup.destroy();
+        this.popup = nil;
+        this.open_menu = -1;
+        this.hover = -1;
+    }
+
+    // The item of the open menu at (x, y) in points, or -1; separators are not items
+    func popup_item(x: int, y: int) -> int {
+        if (x < 0 || x >= this.popup_w) { return -1; }
+        let top = MENU_PAD;
+        let items = this.menus[this.open_menu].items;
+        for (let i = 0; i < items.len(); i += 1) {
+            let h = ITEM_H;
+            if (items[i].id < 0) { h = SEP_H; }
+            if (y >= top && y < top + h) {
+                if (items[i].id < 0) { return -1; }
+                return i;
+            }
+            top += h;
+        }
+        return -1;
+    }
+
+    func draw_popup() -> error {
+        let w = this.popup_w;
+        let h = this.popup_h;
+        let c = this.canvas(w, h);
+        c.round_rect(0, 0, w, h, 6.0, u32(0x000000), 46);
+        c.round_rect(1, 1, w - 2, h - 2, 5.5, u32(0xf4f4f6), 178);
+        let y = MENU_PAD;
+        let items = this.menus[this.open_menu].items;
+        for (let i = 0; i < items.len(); i += 1) {
+            let item = items[i];
+            if (item.id < 0) {
+                c.round_rect(10, y + SEP_H / 2, w - 20, 1, 0.0, u32(0x000000), 34);
+                y += SEP_H;
+                continue;
+            }
+            let color = INK;
+            if (i == this.hover) {
+                c.round_rect(5, y, w - 10, ITEM_H, 2.5, ACCENT, 255);
+                color = u32(0xffffff);
+            }
+            let _ = c.text(this.sans, 14, y + (ITEM_H - c.line_height(this.sans)) / 2, color, 255, item.label);
+            y += ITEM_H;
+        }
+        this.popup.pixels().span().copy_from(c.px.span());
+        return this.popup.present();
+    }
+
+    // The pointer moved over one of the shell's windows, to (x, y) in its pixels
+    func pointer(win: int, x: int, y: int) -> error {
+        let k = this.conn.scale;
+        if (this.popup != nil && win == this.popup.id) {
+            let i = this.popup_item(x / k, y / k);
+            if (i != this.hover) { this.hover = i; try this.draw_popup(); }
+        } else if (this.popup != nil && win == this.bar.id) {
+            // Along the bar, the open menu follows the pointer
+            let i = this.menu_at(x / k);
+            if (i >= 0 && i != this.open_menu) { try this.open_popup(i); }
+        }
+        return nil;
+    }
+
+    func choose(i: int) -> error {
+        let menu = this.open_menu;
+        if (menu < 0 || i < 0) { return nil; }
+        let id = this.menus[menu].items[i].id;
+        let owner = this.menu_owner;
+        this.close_popup();
+        try this.draw_bar();
+        if (menu > 0) {
+            if (owner >= 0) { try this.conn.menu_action(owner, id); }
+            return nil;
+        }
+        if (id == SYS_ABOUT) { return this.show_about(); }
+        if (id == SYS_LOCK) { this.session(SESSION_LOCK, []); }
+        else if (id == SYS_SWITCH) { this.session(SESSION_SWITCH_USER, []); }
+        else if (id == SYS_LOG_OUT) { this.session(SESSION_LOG_OUT, ["desktop", "stop"]); }
+        else if (id == SYS_RESTART) { this.session(SESSION_RESTART, ["reboot"]); }
+        else if (id == SYS_SHUT_DOWN) { this.session(SESSION_SHUT_DOWN, ["poweroff"]); }
+        return nil;
+    }
+
+    // Asks vsession; without it, runs `fallback` (if any) instead
+    func session(op: int, fallback: vector<string>) {
+        let fd, err = sys.unix_connect("/run/vos-session", sys.SOCK_SEQPACKET);
+        if (err == nil) {
+            let serr = new proto.Message(proto.DISPLAY, op).send(fd);
+            let _ = sys.close(fd);
+            if (serr == nil) { return; }
+        }
+        if (fallback.len() > 0) {
+            let _, perr = os.start(fallback, nil, nil);
+            if (perr != nil) { eprintln("vshell:", perr); }
+        }
+    }
+
+    func show_about() -> error {
+        if (this.about != nil) { return nil; }
+        let k = this.conn.scale;
+        let w = 280;
+        let h = 170;
+        let win = try this.conn.create_window(w * k, h * k, "About vOS");
+        try win.set_scale(k);
+        let c = this.canvas(w, h);
+        c.clear(u32(0xffececee));
+        c.round_rect(w / 2 - 28, 18, 56, 56, 13.0, INK, 255);
+        c.line(f64(w / 2) - 13.0, 34.0, f64(w / 2), 58.0, 6.0, u32(0xececee), 255);
+        c.line(f64(w / 2), 58.0, f64(w / 2) + 13.0, 34.0, 6.0, u32(0xececee), 255);
+        let title = "vOS";
+        let _ = c.text(this.bold, (w - c.text_width(this.bold, title)) / 2, 88, INK, 255, title);
+        let line1 = "A POSIX system written in C and vLang";
+        let _ = c.text(this.sans, (w - c.text_width(this.sans, line1)) / 2, 112, u32(0x55575c), 255, line1);
+        let line2 = "RISC-V 64 and AArch64";
+        let _ = c.text(this.sans, (w - c.text_width(this.sans, line2)) / 2, 132, u32(0x55575c), 255, line2);
+        win.pixels().span().copy_from(c.px.span());
+        try win.present();
+        this.about = win;
+        return nil;
+    }
+
     // ---- drawing ----
 
     // A canvas of w x h points for one of the shell's windows
@@ -183,7 +428,8 @@ class Shell {
     func draw_bar() -> error {
         let w = this.bar.width / this.conn.scale;
         let c = this.canvas(w, BAR_H);
-        c.round_rect(0, 0, w, BAR_H, 0.0, u32(0xf2f2f4), 196);
+        // Translucent over the window server's blur of what is behind
+        c.round_rect(0, 0, w, BAR_H, 0.0, u32(0xf2f2f4), 150);
         c.round_rect(0, BAR_H - 1, w, 1, 0.0, u32(0x000000), 40);
         // The vOS mark: a rounded square with a "v" cut from it
         c.round_rect(14, 6, 14, 14, 4.0, INK, 230);
@@ -194,7 +440,32 @@ class Shell {
             if ((this.windows[h].state & proto.TOPLEVEL_FOCUSED) != 0) { app = this.label_of(this.windows[h].app_id); }
         }
         let ty = (BAR_H - c.line_height(this.bold)) / 2;
-        let _ = c.text(this.bold, 42, ty, INK, 255, app);
+        let x = c.text(this.bold, 42, ty, INK, 255, app) + MENU_GAP;
+        // The system menu, then the focused program's menus after its name
+        this.menu_owner = this.focused_handle();
+        let system = new Menu();
+        system.title = "";
+        system.items = [menu_item("About vOS", SYS_ABOUT), menu_item("", -1), menu_item("Lock Screen", SYS_LOCK),
+                        menu_item("Switch User\xe2\x80\xa6", SYS_SWITCH), menu_item("Log Out", SYS_LOG_OUT), menu_item("", -1),
+                        menu_item("Restart", SYS_RESTART), menu_item("Shut Down", SYS_SHUT_DOWN)];
+        system.x = 6;
+        system.w = 30;
+        this.menus = [system];
+        if (this.menu_owner >= 0 && this.app_menus.contains(this.menu_owner)) {
+            for m in parse_menus(this.app_menus[this.menu_owner]) {
+                m.x = x - 8;
+                m.w = c.text_width(this.sans, m.title) + 16;
+                this.menus.push(m);
+                x += m.w;
+            }
+        }
+        for (let i = 0; i < this.menus.len(); i += 1) {
+            let m = this.menus[i];
+            if (this.popup != nil && this.open_menu == i) {
+                c.round_rect(m.x, 3, m.w, BAR_H - 6, 3.0, u32(0x000000), 36);
+            }
+            if (i > 0) { let _ = c.text(this.sans, m.x + 8, ty, INK, 255, m.title); }
+        }
         let now = std.time();
         this.minute = now / 60;
         let clock = std.format_time(now, "%a %b %e  %H:%M");
@@ -249,8 +520,13 @@ class Shell {
                         bar_dirty = true;
                         dock_dirty = true;
                     }
+                    case ToplevelMenus(handle, menus) {
+                        this.app_menus[handle] = menus;
+                        bar_dirty = true;
+                    }
                     case ToplevelGone(handle) {
                         this.windows.erase(handle);
+                        if (this.app_menus.contains(handle)) { this.app_menus.erase(handle); }
                         bar_dirty = true;
                         dock_dirty = true;
                     }
@@ -259,7 +535,31 @@ class Shell {
                         bar_dirty = true;
                         dock_dirty = true;
                     }
+                    case Close(win) {
+                        // The window server closes menus on a click elsewhere or Escape
+                        if (this.popup != nil && win == this.popup.id) { this.close_popup(); bar_dirty = true; }
+                        if (this.about != nil && win == this.about.id) {
+                            let _ = this.about.destroy();
+                            this.about = nil;
+                        }
+                    }
+                    case PointerEnter(win, x, y) { try this.pointer(win, x, y); }
+                    case PointerMotion(win, x, y) { try this.pointer(win, x, y); }
+                    case PointerLeave(win) {
+                        if (this.popup != nil && win == this.popup.id && this.hover >= 0) {
+                            this.hover = -1;
+                            try this.draw_popup();
+                        }
+                    }
                     case PointerButton(win, button, pressed, x, y) {
+                        let k = this.conn.scale;
+                        if (win == this.bar.id && button == proto.BTN_LEFT && pressed) {
+                            let i = this.menu_at(x / k);
+                            if (i >= 0) { try this.open_popup(i); }
+                        }
+                        if (this.popup != nil && win == this.popup.id && button == proto.BTN_LEFT && !pressed) {
+                            try this.choose(this.popup_item(x / k, y / k));
+                        }
                         if (win == this.dock.id && button == proto.BTN_LEFT) {
                             let i = this.item_at(x / this.conn.scale, y / this.conn.scale);
                             if (pressed) { this.pressed = i; }
@@ -343,6 +643,9 @@ func max(a: int, b: int) -> int { if (a > b) { return a; } return b; }
 func start() -> error {
     let s = new Shell();
     s.pressed = -1;
+    s.open_menu = -1;
+    s.hover = -1;
+    s.menu_owner = -1;
     s.load_dock();
     // At boot the window server may still be starting: try for a few seconds
     let conn, cerr = display.connect();

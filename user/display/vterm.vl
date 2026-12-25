@@ -18,6 +18,12 @@ extern "C" func vd_pty_resize(master: i32, rows: i32, cols: i32) -> i32;
 extern "C" func waitpid(pid: i32, status: rawptr<i32>, options: i32) -> i32;
 
 const PAD = 4;
+
+// The menus vterm shows in the menu bar
+const MENU_NEW_WINDOW = 1;
+const MENU_COPY = 2;
+const MENU_PASTE = 3;
+const MENUS = "Shell\tNew Window\t1\nEdit\tCopy\t2\nEdit\tPaste\t3";
 const FG = 0xd8d8d8;
 const BG = 0x1c1f24;
 const CURSOR = 0xd8d8d8;
@@ -381,6 +387,18 @@ class Vterm {
         return out;
     }
 
+    // An item of the menus in the menu bar (MENUS)
+    func menu(item: int) {
+        if (item == MENU_NEW_WINDOW) {
+            let _, err = os.start(["vterm"], nil, nil);
+            if (err != nil) { eprintln("vterm:", err); }
+        } else if (item == MENU_COPY) {
+            this.copy_selection();
+        } else if (item == MENU_PASTE) {
+            let _ = this.conn.request_clipboard();
+        }
+    }
+
     func copy_selection() {
         if (!this.sel_on) { return; }
         let text = this.selection_text();
@@ -611,6 +629,7 @@ class Vterm {
                 for e in events {
                     match e {
                         case Configure(_, width, height) { this.resize(width, height); }
+                        case Menu(_, item) { this.menu(item); }
                         case Close(_) { return nil; }
                         case Focus(_, focused) {
                             this.focused = focused;
@@ -735,6 +754,7 @@ func start() -> error {
     v.t = new term.Terminal(cols, rows);
     v.win = try v.conn.create_window(cols * v.cw + 2 * v.pad, rows * v.chh + 2 * v.pad, "vterm");
     try v.win.set_scale(k);
+    try v.win.set_menus(MENUS);
     let _ = v.win.set_cursor(proto.CURSOR_TEXT);
     let pid: i32 = 0;
     let master: i32 = -1;

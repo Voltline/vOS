@@ -75,6 +75,7 @@ The arguments follow:
 | 7 | `ACTIVATE` | toplevel handle: show the window if minimized, raise it, and give it the keyboard |
 | 8 | `SET_ACTIVE_SESSION` | uid (or `-1` for the greeter only). Root only (`SO_PEERCRED`). |
 | 9 | `END_SESSION` | uid: disconnect remaining clients belonging to that user. Root only (`SO_PEERCRED`). |
+| 10 | `MENU_ACTION` | toplevel handle, item id: tells that window the user chose an item of its menus (it gets `MENU`) |
 
 The formats are `XRGB8888` (1) and `ARGB8888` (2, premultiplied alpha, blended over what is behind). The descriptor of `CREATE_BUFFER` must be a memfd sealed with `F_SEAL_SHRINK` and at least `stride * height` bytes long. The seal keeps the server's mapping from losing pages while it reads them.
 
@@ -93,6 +94,7 @@ The formats are `XRGB8888` (1) and `ARGB8888` (2, premultiplied alpha, blended o
 | 3 | `TOPLEVEL` | handle, state, app id, title: a normal window appeared or changed. State bits: focused 1, minimized 2. |
 | 4 | `TOPLEVEL_GONE` | handle |
 | 5 | `SCREEN` | width, height, scale: the screen changed size |
+| 6 | `TOPLEVEL_MENUS` | handle, menus (as `SET_MENUS`), to watchers |
 
 The error codes are:
 
@@ -121,11 +123,13 @@ The error codes are:
 | 3 | `FRAME` | new callback id |
 | 4 | `COMMIT` | |
 | 5 | `SET_TITLE` | title |
-| 6 | `SET_ROLE` | role: normal 0, menu bar 1, Dock 2, greeter 3 (root only). Only before the window is first shown. |
+| 6 | `SET_ROLE` | role: normal 0, menu bar 1, Dock 2, greeter 3 (root only), menu 4. Only before the window is first shown. |
 | 7 | `SET_APP_ID` | app id: the program, for docks (both client libraries send the program's name) |
 | 8 | `SET_CURSOR` | shape over the content: arrow 0, text 1, hand 2, none 3 |
 | 9 | `MINIMIZE` | |
 | 10 | `SET_SCALE` | pixels per point the buffers are drawn at, 1 to 4 (1 at first) |
+| 11 | `MOVE` | x, y on the screen, in pixels: places a menu (role 4 only) |
+| 12 | `SET_MENUS` | the program's menus for the menu bar: one item per line, "menu title TAB item label TAB item id"; the label "-" is a separator |
 
 Attach, damage, and frame requests take effect together at the next `COMMIT`.
 
@@ -144,6 +148,7 @@ Attach, damage, and frame requests take effect together at the next `COMMIT`.
 | 6 | `POINTER_BUTTON` | button, pressed, x, y |
 | 7 | `SCROLL` | dx, dy |
 | 8 | `KEY` | code, pressed, character, modifiers |
+| 9 | `MENU` | item id: the user chose this item of `SET_MENUS` |
 
 - `CONFIGURE` is the size the user dragged the window to. The client answers by committing a buffer of that size.
 - `CLOSE` asks the client to close the window. The client decides what to do.
@@ -172,6 +177,14 @@ Attach, damage, and frame requests take effect together at the next `COMMIT`.
    2. It copies those parts to the mapped framebuffer.
    3. It sends the rectangle around them to the display with `VOSFB_FLUSH`, without waiting (`FBIOPAN_DISPLAY`, which sends the whole screen, on kernels without it).
 5. After the frame is on screen, the server sends `DONE` for each `FRAME` callback. A client that draws on each `DONE` runs at the display's rate, about 57 frames a second in QEMU. Windows that are not shown get `DONE` right away.
+
+## Menus and frosted glass
+
+A window with the menu role is a pop-up menu. It goes over everything, where `MOVE` puts it (kept on the screen), and never takes the keyboard. While menus are open, a press outside them, or Escape, sends `CLOSE` to each of them and goes no further.
+
+Watchers (`WATCH_WINDOWS`) get `TOPLEVEL_MENUS` (event 6: handle, menus) after `TOPLEVEL` for windows that set menus. `vshell` shows the focused window's menus after its name on the menu bar, opens them as menu windows, and sends `MENU_ACTION` for the item chosen. `vterm` has Shell (New Window) and Edit (Copy, Paste) menus.
+
+The menu bar, the Dock, and menus with translucent buffers are frosted: the server blurs what is behind them before laying them over it. It works out the blur at a quarter of the resolution (an eighth at scale 2) with three box blurs each way, and enlarges it bilinearly. A frosted window is drawn again whole whenever anything behind it changes.
 
 ## HiDPI
 

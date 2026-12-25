@@ -22,6 +22,8 @@ pub const SET_CLIPBOARD = 4;    // length; fd (when length > 0): memfd holding t
 pub const GET_CLIPBOARD = 5;    // new callback id, answered with CLIPBOARD_DATA on it
 pub const WATCH_WINDOWS = 6;    // from now on, TOPLEVEL and TOPLEVEL_GONE for every client's normal windows
 pub const ACTIVATE = 7;         // toplevel handle: show it if minimized, raise it, and give it the keyboard
+// 8 and 9 are vsession's SET_ACTIVE_SESSION and END_SESSION
+pub const MENU_ACTION = 10;     // toplevel handle, item id: the user chose an item of its menus
 
 // Display events
 pub const WELCOME = 0;          // version, screen width, screen height, scale (screen pixels per point)
@@ -30,6 +32,7 @@ pub const DELETE_ID = 2;        // id
 pub const TOPLEVEL = 3;         // handle, state (TOPLEVEL_*), app id, title: a window appeared or changed
 pub const TOPLEVEL_GONE = 4;    // handle
 pub const SCREEN = 5;           // width, height, scale: the screen changed
+pub const TOPLEVEL_MENUS = 6;   // handle, menus (as WINDOW_SET_MENUS)
 
 // State bits of TOPLEVEL
 pub const TOPLEVEL_FOCUSED = 1;
@@ -52,12 +55,17 @@ pub const WINDOW_SET_CURSOR = 8;    // shape (CURSOR_*) shown over the window's 
 pub const WINDOW_MINIMIZE = 9;
 pub const WINDOW_SET_SCALE = 10;    // pixels per point the buffers are drawn at (1 at first); the
                                     // server enlarges buffers drawn below the screen's scale
+pub const WINDOW_MOVE = 11;     // x, y on the screen: places a menu (ROLE_MENU only)
+pub const WINDOW_SET_MENUS = 12;    // the program's menus for the menu bar, one item per line:
+                                    // menu title TAB item label TAB item id (label "-": a separator)
 
 // Window roles. The shell's bars have no frame, stay above other windows, never take the
 // keyboard, and keep normal windows out of the screen edge they sit on.
 pub const ROLE_NORMAL = 0;
 pub const ROLE_MENU_BAR = 1;    // along the top edge, as wide as the screen
 pub const ROLE_DOCK = 2;        // centred on the bottom edge
+pub const ROLE_MENU = 4;        // a menu over everything, placed with WINDOW_MOVE; CLOSE when the
+                                // user clicks elsewhere or presses Escape
 
 // Cursor shapes
 pub const CURSOR_ARROW = 0;
@@ -75,6 +83,7 @@ pub const POINTER_MOTION = 5;   // x, y
 pub const POINTER_BUTTON = 6;   // button (evdev code), pressed, x, y
 pub const SCROLL = 7;           // dx, dy in wheel steps
 pub const KEY = 8;              // evdev code, pressed (0, 1, or 2 for a repeat while held), character (Unicode, 0 if none), modifiers
+pub const MENU = 9;             // item id, from WINDOW_SET_MENUS, that the user chose
 
 // Callback events
 pub const DONE = 0;             // time in milliseconds

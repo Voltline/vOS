@@ -39,6 +39,8 @@ pub enum Event {
     Toplevel(handle: int, state: int, app_id: string, title: string),   // appeared or changed
     ToplevelGone(handle: int),
     Screen(width: int, height: int),                    // the screen changed size
+    ToplevelMenus(handle: int, menus: string),          // a window's menus, as set_menus() gives them
+    Menu(window: int, item: int),                       // the user chose item `item` of set_menus()
 }
 
 pub class Connection {
@@ -114,6 +116,11 @@ pub class Connection {
     }
 
     // Shows a window a Toplevel event named, restoring it if minimized, and gives it the keyboard
+    // Tells the window with toplevel handle `handle` that the user chose an item of its menus
+    func menu_action(handle: int, item: int) -> error {
+        return this.send(new proto.Message(proto.DISPLAY, proto.MENU_ACTION).arg(handle).arg(item));
+    }
+
     func activate(handle: int) -> error {
         return this.send(new proto.Message(proto.DISPLAY, proto.ACTIVATE).arg(handle));
     }
@@ -204,6 +211,9 @@ pub class Connection {
                 this.pending.push(Event.Toplevel(handle: handle, state: state, app_id: app, title: r.next_text()));
             } else if (r.opcode == proto.TOPLEVEL_GONE) {
                 this.pending.push(Event.ToplevelGone(handle: r.next_int()));
+            } else if (r.opcode == proto.TOPLEVEL_MENUS) {
+                let handle = r.next_int();
+                this.pending.push(Event.ToplevelMenus(handle: handle, menus: r.next_text()));
             } else if (r.opcode == proto.SCREEN) {
                 this.width = r.next_int();
                 this.height = r.next_int();
@@ -257,6 +267,8 @@ pub class Connection {
         } else if (op == proto.SCROLL) {
             let dx = r.next_int();
             this.pending.push(Event.Scroll(window: id, dx: dx, dy: r.next_int()));
+        } else if (op == proto.MENU) {
+            this.pending.push(Event.Menu(window: id, item: r.next_int()));
         } else if (op == proto.KEY) {
             let code = r.next_int();
             let pressed = r.next_int() != 0;
@@ -388,6 +400,17 @@ pub class Window {
     // The pointer's shape over the window: proto.CURSOR_ARROW, CURSOR_TEXT, CURSOR_HAND, CURSOR_NONE
     func set_cursor(shape: int) -> error {
         return this.conn.send(new proto.Message(this.id, proto.WINDOW_SET_CURSOR).arg(shape));
+    }
+
+    // A menu (ROLE_MENU) at (x, y) on the screen, in pixels
+    func move(x: int, y: int) -> error {
+        return this.conn.send(new proto.Message(this.id, proto.WINDOW_MOVE).arg(x).arg(y));
+    }
+
+    // The menus the menu bar shows while the window is focused: one item per line, as
+    // "menu title\titem label\tid" ("-" as the label for a separator). A choice comes as Event.Menu.
+    func set_menus(menus: string) -> error {
+        return this.conn.send(new proto.Message(this.id, proto.WINDOW_SET_MENUS).text(menus));
     }
 
     func minimize() -> error {

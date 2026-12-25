@@ -920,7 +920,25 @@ def dock_check(_port: int) -> str:
     at = _screen_until(lambda at: count(at) > 300)
     back = count(at)
     state = "minimized,restored" if shown > 300 and hidden < 20 and back > 300 else f"bad:{shown},{hidden},{back}"
-    return f"echo DOCK={state}; kill %1; wait; echo WSEND\n"
+    # The system menu: a press on the vOS mark opens it, the pointer over "About vOS" highlights
+    # that item, and Escape closes it again
+    accent = "2f6fe0"
+
+    def lit(at):
+        return sum(at(x, y) == accent for x in range(0, 300, 2) for y in range(26, 200, 2))
+    qmp(_pointer(20, 13))
+    time.sleep(0.2)
+    qmp(_button(True), _button(False))
+    time.sleep(0.5)
+    qmp(_pointer(60, 42))
+    at = _screen_until(lambda at: lit(at) > 200)
+    opened = lit(at)
+    qmp(_events({"type": "key", "data": {"down": True, "key": {"type": "qcode", "data": "esc"}}}),
+        _events({"type": "key", "data": {"down": False, "key": {"type": "qcode", "data": "esc"}}}))
+    at = _screen_until(lambda at: lit(at) < 20)
+    closed = lit(at)
+    menu = "opened,closed" if opened > 200 and closed < 20 else f"bad:{opened},{closed}"
+    return f"echo DOCK={state} MENU={menu}; kill %1; wait; echo WSEND\n"
 
 
 WS_HELLO = [  # A C client built in vOS against <vos_display.h> and libvosdisplay.a
@@ -997,7 +1015,7 @@ GUI_REQUIRED = ["[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[TEST] fbtest draw: 
                 "WSC DONE 100 frames", "VDHELLO=1280x800 text=48 sans=36/21",
                 "VTSHOT=red", "VTIN=vterm-in", "HTOP=colour", "VTPASTE=history",
                 "SDL driver=vosdisplay window=400x300 display=1280x800", "SDLWIN=42",
-                "INFO: Video driver: vosdisplay", "AUTODESK=yes", "vshell: ready", "vclock: ready", "DOCK=minimized,restored",
+                "INFO: Video driver: vosdisplay", "AUTODESK=yes", "vshell: ready", "vclock: ready", "DOCK=minimized,restored", "MENU=opened,closed",
                 "WSEND"]
 GUI_GROUPS = {"gui"}
 
