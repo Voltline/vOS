@@ -1,7 +1,8 @@
 // FILE: user/apps/sdl_demo.c
-// A small SDL2 program on vOS's framebuffer driver (Phase 20 step 2): squares bounce over a blue
-// background, and key, text, and pointer events are echoed. Escape or q quits.
-// Usage: sdl_demo [--frames N] [--input SECONDS]
+// A small SDL2 program (Phase 20 step 2): squares bounce over a blue background, and key, text,
+// and pointer events are echoed. Escape or q quits. It fills the screen, or with --window opens a
+// window of that size (on the window server; on the framebuffer it sits in the corner).
+// Usage: sdl_demo [--frames N] [--input SECONDS] [--window WIDTHxHEIGHT]
 
 #include <SDL.h>
 #include <stdio.h>
@@ -14,11 +15,16 @@ int main(int argc, char **argv)
 {
     int frames = -1;   // Run until quit
     int input_secs = 0; // With --input: stop once a key press and pointer motion have arrived
+    int win_w = 0, win_h = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
             frames = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--input") == 0 && i + 1 < argc) {
             input_secs = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--window") == 0 && i + 1 < argc) {
+            if (sscanf(argv[++i], "%dx%d", &win_w, &win_h) != 2 || win_w < 1 || win_h < 1) {
+                win_w = win_h = 0;
+            }
         }
     }
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -26,8 +32,10 @@ int main(int argc, char **argv)
         printf("SDL_Init: %s\n", SDL_GetError());
         return 1;
     }
-    SDL_Window *win = SDL_CreateWindow("sdl_demo", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, 640, 480,
-                                       SDL_WINDOW_FULLSCREEN_DESKTOP);
+    SDL_Window *win = win_w ? SDL_CreateWindow("sdl_demo", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, win_w,
+                                               win_h, 0)
+                            : SDL_CreateWindow("sdl_demo", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, 640, 480,
+                                               SDL_WINDOW_FULLSCREEN_DESKTOP);
     SDL_Renderer *ren = win ? SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE) : NULL;
     if (!ren) {
         printf("SDL window: %s\n", SDL_GetError());
@@ -44,6 +52,10 @@ int main(int argc, char **argv)
         {50, 60, 3.0f, 2.0f, 255, 200, 0}, {300, 200, -2.5f, 3.5f, 0, 220, 120}, {600, 400, 4.0f, -2.0f, 230, 60, 60},
     };
     const int size = 80;
+    for (int i = 0; i < 3; i++) { // Start inside a small window too
+        if (sq[i].x + size >= w) sq[i].x = w > size ? (float)(w - size - 1) : 0;
+        if (sq[i].y + size >= h) sq[i].y = h > size ? (float)(h - size - 1) : 0;
+    }
     int got_key = 0, got_motion = 0, running = 1, frame = 0;
     Uint32 start = SDL_GetTicks();
     Uint32 deadline = start + (Uint32)input_secs * 1000;

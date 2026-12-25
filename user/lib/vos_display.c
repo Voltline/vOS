@@ -542,6 +542,11 @@ int vd_present(vd_window *w)
     return 0;
 }
 
+int vd_busy(vd_window *w)
+{
+    return w->busy || w->waiting;
+}
+
 static int64_t now_ms(void)
 {
     struct timespec ts;

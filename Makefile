@@ -393,8 +393,10 @@ $(USER_FBTEST_ELF): $(USER_DIR)/apps/fbtest.c $(USER_DIR)/include/vos_fb.h $(USE
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -D__EXPORTED_HEADERS__ \
 		-idirafter $(BUILD_DIR)/linux-headers/include $< -o $@
 
-# SDL2 with the vOS framebuffer driver, as a static library in the sysroot, and its examples
-$(SDL_STAMP): toolchain/build_sdl.sh toolchain/sdl/SDL_vosfbvideo.c $(MUSL_LIBC) $(BUILTINS_LIB) $(USER_DEBUG_STAMP)
+# SDL2 with the vOS drivers (window server and framebuffer), as a static library in the sysroot,
+# and its examples
+$(SDL_STAMP): toolchain/build_sdl.sh toolchain/sdl/SDL_vosfbvideo.c toolchain/sdl/SDL_vosdisplayvideo.c \
+		$(DISPLAY_LIB) $(DISPLAY_HEADER) $(MUSL_LIBC) $(BUILTINS_LIB) $(USER_DEBUG_STAMP)
 	./toolchain/build_sdl.sh
 	touch $@
 

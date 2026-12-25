@@ -554,7 +554,7 @@ A windowed desktop for vOS, with the window server written in vLang. QEMU on the
 **Step 4: programs.**
 - Text: FreeType with a bundled open-licence font (bitmap fonts first if FreeType waits), and a font cache in the client library.
 - A graphical terminal emulator (in vLang) on a pty, so fish, Vim, htop, and tmux run in windows.
-- An SDL2 backend for the window server, which brings ported SDL programs and games.
+- An SDL2 backend for the window server, which brings ported SDL programs and games (done: the `vosdisplay` driver).
 - A launcher or panel, an image viewer, and a clock as small vLang examples.
 
 **Step 4, as built so far.**
@@ -590,6 +590,13 @@ A windowed desktop for vOS, with the window server written in vLang. QEMU on the
   - **Fixes found through vterm.**
     - ncurses is built without extended colours, so it keeps numbers in shorts. The generated fallback entries for the 256-colour terminals said `pairs#65536`, which wrapped to 0: `has_colors()` still answered yes, but no colour pair could be set, and htop drew in monochrome. `build_bash.sh` now clamps the value to 32767, as `tic` does, and `build_tools.sh` relinks htop and tmux whenever `libncurses.a` changes.
     - The text engine blended red and blue packed into one word, so red's remainder leaked into blue and glyph edges had blue fringes. It now blends each channel separately.
+- **SDL in windows (A3).** `toolchain/sdl/SDL_vosdisplayvideo.c` is a second vOS video driver for SDL2, `vosdisplay`. It opens each SDL window as a window on the window server, through the C client library.
+  - **Choosing a driver.** SDL tries `vosdisplay` first and falls back to `vosfb` (the whole framebuffer) when no window server answers. `SDL_VIDEODRIVER` picks one.
+  - **Windows.** Window titles and sizes follow SDL's calls. A window SDL may resize takes the size the user drags it to; one it may not resize keeps its size. Fullscreen becomes a window as large as the screen.
+  - **Input.** The server's key, text, pointer, button, wheel, focus, and close events become SDL events. Keys map through SDL's Linux scancode table, and characters become text input unless Ctrl or Alt is held.
+  - **Drawing.** The window surface is the window's canvas. `SDL_UpdateWindowSurface` presents it, then waits (up to 100 ms) until the server has taken the frame. This paces programs that draw as fast as they can: `testsprite2` runs at about 58 frames a second instead of spinning at over 7000. The C library gained `vd_busy()` for this.
+  - **Linking.** `libSDL2.a` carries the client library's connection code, so programs still link with `-lSDL2` alone, on the host and on vOS.
+  - **Status.** `sdl_demo --window WxH` opens a window instead of filling the screen. The `gui` smoke group runs it on the window server, moves the pointer into its window, and presses a key; SDL must report the vosdisplay driver and the pointer in window coordinates. `testsprite2 --info video` must report the vosdisplay driver too.
 
 **Later:** a Wayland compatibility layer (libwayland and the core protocols translated to the native ones) for GTK and Qt, virgl 3D acceleration with Mesa, multiple displays, input methods, and the display on real hardware once Phase 19 or a RISC-V board brings native drivers.
 

@@ -1,8 +1,12 @@
 #!/bin/bash
 # FILE: toolchain/build_sdl.sh
-# Cross-compile SDL2 for vOS (VOS_ARCH) as a static library in the sysroot, with a vOS video driver
-# (toolchain/sdl/SDL_vosfbvideo.c: /dev/fb0 and evdev input), plus SDL's testsprite2 and
-# testdraw2 examples in <out>/sdl-examples.
+# Cross-compile SDL2 for vOS (VOS_ARCH) as a static library in the sysroot, with two vOS video
+# drivers, plus SDL's testsprite2 and testdraw2 examples in <out>/sdl-examples:
+# - vosdisplay (toolchain/sdl/SDL_vosdisplayvideo.c): windows on the window server, through
+#   libvosdisplay. SDL tries it first. libSDL2.a carries the client library's connection code
+#   (vos_display.o), so programs still link with -lSDL2 alone.
+# - vosfb (toolchain/sdl/SDL_vosfbvideo.c): the whole /dev/fb0 and evdev input, when no window
+#   server runs.
 
 set -euo pipefail
 
@@ -33,8 +37,9 @@ echo "${SDL_SHA256}  ${SDL_SRC}.tar.gz" | shasum -a 256 -c - > /dev/null
 
 # The vOS driver, registered like SDL's own; and without udev, find input devices by scanning
 # /dev/input, which SDL leaves as a TODO.
-mkdir -p "${SDL_SRC}/src/video/vosfb"
+mkdir -p "${SDL_SRC}/src/video/vosfb" "${SDL_SRC}/src/video/vosdisplay"
 cp "${ROOT_DIR}/toolchain/sdl/SDL_vosfbvideo.c" "${SDL_SRC}/src/video/vosfb/"
+cp "${ROOT_DIR}/toolchain/sdl/SDL_vosdisplayvideo.c" "${SDL_SRC}/src/video/vosdisplay/"
 python3 - "${SDL_SRC}" <<'PY'
 import sys
 src = sys.argv[1]
@@ -63,6 +68,24 @@ patch("src/video/SDL_sysvideo.h", "extern VideoBootStrap DUMMY_bootstrap;",
 patch("src/video/SDL_video.c", "#ifdef SDL_VIDEO_DRIVER_OFFSCREEN\n    &OFFSCREEN_bootstrap,",
       "#ifdef SDL_VIDEO_DRIVER_VOSFB\n    &VOSFB_bootstrap,\n#endif\n"
       "#ifdef SDL_VIDEO_DRIVER_OFFSCREEN\n    &OFFSCREEN_bootstrap,", "VOSFB_bootstrap")
+# The window server driver, tried before vosfb
+patch("CMakeLists.txt", "  if(SDL_VOSFB)\n",
+      "  if(SDL_VOSDISPLAY)\n"
+      "    set(SDL_VIDEO_DRIVER_VOSDISPLAY 1)\n"
+      "    file(GLOB VIDEO_VOSDISPLAY_SOURCES ${SDL2_SOURCE_DIR}/src/video/vosdisplay/*.c)\n"
+      "    list(APPEND SOURCE_FILES ${VIDEO_VOSDISPLAY_SOURCES})\n"
+      "    list(APPEND EXTRA_LIBS vosdisplay)\n"
+      "    set(HAVE_SDL_VIDEO TRUE)\n"
+      "  endif()\n"
+      "  if(SDL_VOSFB)\n", "SDL_VOSDISPLAY")
+patch("include/SDL_config.h.cmake", "#cmakedefine SDL_VIDEO_DRIVER_VOSFB",
+      "#cmakedefine SDL_VIDEO_DRIVER_VOSDISPLAY @SDL_VIDEO_DRIVER_VOSDISPLAY@\n#cmakedefine SDL_VIDEO_DRIVER_VOSFB",
+      "SDL_VIDEO_DRIVER_VOSDISPLAY")
+patch("src/video/SDL_sysvideo.h", "extern VideoBootStrap VOSFB_bootstrap;",
+      "extern VideoBootStrap VOSDISPLAY_bootstrap;\nextern VideoBootStrap VOSFB_bootstrap;", "VOSDISPLAY_bootstrap")
+patch("src/video/SDL_video.c", "#ifdef SDL_VIDEO_DRIVER_VOSFB\n    &VOSFB_bootstrap,",
+      "#ifdef SDL_VIDEO_DRIVER_VOSDISPLAY\n    &VOSDISPLAY_bootstrap,\n#endif\n"
+      "#ifdef SDL_VIDEO_DRIVER_VOSFB\n    &VOSFB_bootstrap,", "VOSDISPLAY_bootstrap")
 patch("src/core/linux/SDL_evdev.c", "                /* TODO: Scan the devices manually, like a caveman */\n",
       """                /* vOS: no udev, so look at each event device's capabilities */
                 int i;
@@ -96,18 +119,28 @@ CMAKE_OFF=()
 for o in "${OFF[@]}"; do
     CMAKE_OFF+=("-DSDL_${o}=OFF")
 done
-if [ ! -f "${SDL_BUILD}/build.ninja" ]; then
+# Configure again when the cache predates the window server driver
+if [ ! -f "${SDL_BUILD}/build.ninja" ] || ! grep -q '^SDL_VOSDISPLAY:' "${SDL_BUILD}/CMakeCache.txt"; then
     cmake -S "${SDL_SRC}" -B "${SDL_BUILD}" -G Ninja \
         -DCMAKE_TOOLCHAIN_FILE="${VOS_CMAKE_TOOLCHAIN}" -DCMAKE_MAKE_PROGRAM="$(command -v ninja)" \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX="${SYSROOT_USR}" \
         -DCMAKE_C_FLAGS="-D__EXPORTED_HEADERS__ -idirafter ${LINUX_HEADERS}" \
-        -DSDL_STATIC=ON -DSDL_TEST=ON -DSDL_VOSFB=ON -DSDL_DUMMYVIDEO=ON \
+        -DSDL_STATIC=ON -DSDL_TEST=ON -DSDL_VOSDISPLAY=ON -DSDL_VOSFB=ON -DSDL_DUMMYVIDEO=ON \
         "${CMAKE_OFF[@]}" > "${SDL_BUILD}.log" 2>&1 || { tail -40 "${SDL_BUILD}.log"; exit 1; }
 fi
 ninja -C "${SDL_BUILD}" -j "${JOBS}" > "${SDL_BUILD}.log" 2>&1 || { tail -40 "${SDL_BUILD}.log"; exit 1; }
 ninja -C "${SDL_BUILD}" install > /dev/null
+# The window server driver calls libvosdisplay: put its connection code into libSDL2.a, so that
+# -lSDL2 alone still links (an object is only pulled in once, so -lvosdisplay as well is fine)
+AR_TOOL="$(command -v llvm-ar || echo ar)"
+CLIENT_DIR="${SDL_BUILD}/vosdisplay-client"
+mkdir -p "${CLIENT_DIR}"
+(cd "${CLIENT_DIR}" && "${AR_TOOL}" x "${SYSROOT_USR}/lib/libvosdisplay.a" vos_display.o)
+cp "${CLIENT_DIR}/vos_display.o" "${CLIENT_DIR}/SDL_vosdisplay_client.o"
+"${AR_TOOL}" rs "${SYSROOT_USR}/lib/libSDL2.a" "${CLIENT_DIR}/SDL_vosdisplay_client.o"
 grep -q 'define SDL_VIDEO_DRIVER_VOSFB 1' "${SYSROOT_USR}/include/SDL2/SDL_config.h"
+grep -q 'define SDL_VIDEO_DRIVER_VOSDISPLAY 1' "${SYSROOT_USR}/include/SDL2/SDL_config.h"
 grep -q 'define SDL_INPUT_LINUXEV 1' "${SYSROOT_USR}/include/SDL2/SDL_config.h"
 
 # ===== Examples =====

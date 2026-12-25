@@ -841,7 +841,31 @@ def sb_check(_port: int) -> str:
     _chord("ctrl", "d")
     _chord("ctrl", "d")
     return "wait $!; v=$(cat /tmp/vtpaste); echo pasted=$v; [ \"$v\" -ge 1 ] && [ \"$v\" -lt 78 ] && " \
-           "echo VTPASTE=history; kill %1; wait; echo WSEND\n"
+           "echo VTPASTE=history; echo SBDONE\n"
+
+
+def sdl_window_input(_port: int) -> str:
+    """sdl_demo in a window on the server: move the pointer into it and press A. It must see the
+    pointer in window coordinates."""
+    blue = "204080"
+
+    def corner(at):
+        for y in range(0, 800, 4):
+            xs = [x for x in range(0, 1280, 4) if at(x, y) == blue]
+            if xs:
+                return xs[0], y
+        return None
+    at = _screen_until(lambda at: corner(at) is not None)
+    left, top = corner(at) or (0, 0)
+    while left > 0 and at(left - 1, top + 2) == blue:
+        left -= 1
+    while top > 0 and at(left + 2, top - 1) == blue:
+        top -= 1
+    key = lambda down: _events({"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": "a"}}})
+    qmp(_pointer(left + 100, top + 80))
+    time.sleep(0.2)
+    qmp(key(True), key(False))
+    return ""
 
 
 WS_HELLO = [  # A C client built in vOS against <vos_display.h> and libvosdisplay.a
@@ -896,6 +920,11 @@ GUI_COMMANDS = [
     ("VTIN=", "vterm -e htop & sleep 4; echo HTREADY\n"),
     ("HTREADY\r\n", htop_check),
     ("SBREADY\r\n", sb_check),
+    ("SBDONE\r\n", "sdl_demo --window 400x300 --input 20 | tee /tmp/sd.out\n"),
+    ("SDL READY", sdl_window_input),
+    # The tablet's 0..32767 do not map back to whole pixels exactly: allow one pixel off
+    ("SDL DONE", "grep -qE 'SDL MOTION (99|100) (79|80)' /tmp/sd.out && echo SDLWIN=$((40+2)); "
+                 "timeout 6 testsprite2 --geometry 320x240 --info video; kill %1; wait; echo WSEND\n"),
     (PROMPT, "exit\n"),
 ]
 GUI_REQUIRED = ["[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[TEST] fbtest draw: PASS", "SHOT=42",
@@ -909,7 +938,9 @@ GUI_REQUIRED = ["[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[TEST] fbtest draw: 
                 "WS KEY 30 true 97 0", "WSMOVED old=wallpaper new=336699", "WS CONFIGURE 420x250",
                 "WSRESIZED inside=336699 outside=wallpaper", "WS CLOSE", "WSGONE=42", "WSC CONNECTED 1280x800",
                 "WSC DONE 100 frames", "VDHELLO=1280x800 text=48 sans=36/21",
-                "VTSHOT=red", "VTIN=vterm-in", "HTOP=colour", "VTPASTE=history", "WSEND"]
+                "VTSHOT=red", "VTIN=vterm-in", "HTOP=colour", "VTPASTE=history",
+                "SDL driver=vosdisplay window=400x300 display=1280x800", "SDLWIN=42",
+                "INFO: Video driver: vosdisplay", "WSEND"]
 GUI_GROUPS = {"gui"}
 
 # Conformance suite (Phase 22 step 1): musl libc-test (functional + regression) + OPTS kernel subset

@@ -209,7 +209,9 @@ vd_event ev;
 while (vd_next_event(c, &ev, 16) > 0) { /* ev.type is VD_KEY, VD_CONFIGURE, ... */ }
 ```
 
-`vd_fd()` returns the socket for `poll`. The C library has no clipboard calls yet.
+`vd_fd()` returns the socket for `poll`. `vd_busy()` is true while the server still holds the last
+presented frame; programs that draw as fast as they can (SDL's `vosdisplay` driver does this)
+wait for it to clear through `vd_next_event()`. The C library has no clipboard calls yet.
 
 ### Text
 

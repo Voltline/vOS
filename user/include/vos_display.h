@@ -77,6 +77,10 @@ void vd_damage(vd_window *w, int x, int y, int width, int height);
 // Shows the canvas. A VD_FRAME event follows once it is on screen.
 int vd_present(vd_window *w);
 
+// True while the server still holds the last presented frame (a later vd_present() then waits
+// for it). Programs that draw as fast as they can wait for it to clear, through vd_next_event().
+int vd_busy(vd_window *w);
+
 // Waits up to timeout_ms (-1: forever) for an event: 1 with *ev filled in, 0 on timeout,
 // -1 with errno set when the connection failed.
 int vd_next_event(vd_connection *c, vd_event *ev, int timeout_ms);
