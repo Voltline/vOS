@@ -652,6 +652,14 @@ func draw_icon(c: paint.Canvas, s: Shell, app: string, x: int, y: int) {
         }
         c.disc(fx + mid, fy + mid, 12.5, u32(0xe8eaee), 255);
         c.disc(fx + mid, fy + mid, 5.0, u32(0x5d626b), 255);
+    } else if (app == "vitra_cube_vl") {
+        // A lit cube on midnight blue: Vitra's demo
+        c.round_rect_shaded(x, y, ICON, ICON, 11.0, u32(0x2a3550), u32(0x10141f), 255);
+        let cx = fx + mid;
+        let cy = fy + mid + 1.0;
+        fill_quad(c, cx, cy - 16.0, cx + 14.0, cy - 8.0, cx, cy, cx - 14.0, cy - 8.0, u32(0xf6e7d2));
+        fill_quad(c, cx - 14.0, cy - 8.0, cx, cy, cx, cy + 16.0, cx - 14.0, cy + 8.0, u32(0xe0782f));
+        fill_quad(c, cx, cy, cx + 14.0, cy - 8.0, cx + 14.0, cy + 8.0, cx, cy + 16.0, u32(0x9c4a1c));
     } else if (app == "sdl_demo") {
         c.round_rect_shaded(x, y, ICON, ICON, 11.0, u32(0x2c5aa8), u32(0x173064), 255);
         c.round_rect(x + 9, y + 10, 14, 14, 3.0, u32(0xffc800), 255);
@@ -672,6 +680,31 @@ func draw_icon(c: paint.Canvas, s: Shell, app: string, x: int, y: int) {
 }
 
 func max(a: int, b: int) -> int { if (a > b) { return a; } return b; }
+
+// Fills the convex quadrilateral (x0,y0)..(x3,y3), row by row
+func fill_quad(c: paint.Canvas, x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64, color: u32) {
+    let xs = [x0, x1, x2, x3];
+    let ys = [y0, y1, y2, y3];
+    let top = y0;
+    let bottom = y0;
+    for (let i = 1; i < 4; i += 1) {
+        if (ys[i] < top) { top = ys[i]; }
+        if (ys[i] > bottom) { bottom = ys[i]; }
+    }
+    for (let yy = top + 0.25; yy < bottom; yy += 0.5) {
+        let lo = 1000000.0;
+        let hi = -1000000.0;
+        for (let i = 0; i < 4; i += 1) {
+            let j = (i + 1) % 4;
+            if ((ys[i] <= yy && ys[j] > yy) || (ys[j] <= yy && ys[i] > yy)) {
+                let xx = xs[i] + (yy - ys[i]) / (ys[j] - ys[i]) * (xs[j] - xs[i]);
+                if (xx < lo) { lo = xx; }
+                if (xx > hi) { hi = xx; }
+            }
+        }
+        if (hi > lo) { c.line(lo, yy, hi, yy, 0.6, color, 255); }
+    }
+}
 
 func start() -> error {
     let s = new Shell();
