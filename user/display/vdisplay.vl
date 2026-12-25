@@ -42,7 +42,7 @@ const EVENT_SIZE = 24;
 // Decorations: a light title bar with three round buttons on the left (close, minimize, zoom)
 // and the title in the middle, rounded corners, a hairline edge, and a soft shadow
 const TITLE = 28;
-const RADIUS = 16;          // how far the frame's corner curve reaches along each edge
+const RADIUS = 24;          // how far the frame's corner curve reaches along each edge
 const RESIZE = 5;           // the invisible band around a frame that resizes it
 const CORNER = 18;          // how far along the band from a corner both edges move
 const BUTTON = 12;          // diameter of the title bar buttons
@@ -1604,7 +1604,7 @@ class Server {
             let t = 1.0 - d / f64(SHADOW);
             this.shadow_alpha[d2] = int(110.0 * t * t * t);
         }
-        // The corners are quarter superellipses, |x|^4 + |y|^4 = 1 scaled to RADIUS: unlike a
+        // The corners are quarter superellipses, |x|^3 + |y|^3 = 1 scaled to RADIUS: unlike a
         // circular arc, the curve meets the straight edges with matching curvature (G2), as on
         // macOS. Each pixel's coverage comes from 4 x 4 samples.
         this.corner_cover = vector<int>(RADIUS * RADIUS, 256);
@@ -1616,7 +1616,7 @@ class Server {
                     for (let sx = 0; sx < 4; sx += 1) {
                         let dx = (r - (f64(x) + (f64(sx) + 0.5) / 4.0)) / r;
                         let dy = (r - (f64(y) + (f64(sy) + 0.5) / 4.0)) / r;
-                        if (dx * dx * dx * dx + dy * dy * dy * dy <= 1.0) { inside += 1; }
+                        if (dx * dx * dx + dy * dy * dy <= 1.0) { inside += 1; }
                     }
                 }
                 let k = inside * 16;
