@@ -7,6 +7,7 @@
 
 #include <errno.h>
 #include <stdio.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -24,10 +25,11 @@ vitra_result vitra_fence_create(vitra_device *dev, vitra_fence **out)
     return VITRA_OK;
 }
 
-static void fence_signal(vitra_fence *f)
+static void fence_signal(vitra_fence *f, vitra_result r)
 {
     pthread_mutex_lock(&f->lock);
     f->signalled = true;
+    f->result = r;
     pthread_cond_broadcast(&f->cond);
     pthread_mutex_unlock(&f->lock);
 }
@@ -42,12 +44,13 @@ vitra_result vitra_fence_wait(vitra_fence *f, uint64_t timeout_ns)
         until.tv_sec += (time_t)(timeout_ns / 1000000000u + ns / 1000000000u);
         until.tv_nsec = (long)(ns % 1000000000u);
     }
-    vitra_result r = VITRA_OK;
+    vitra_result r;
     pthread_mutex_lock(&f->lock);
     while (!f->signalled) {
         if (timeout_ns == UINT64_MAX) pthread_cond_wait(&f->cond, &f->lock);
-        else if (pthread_cond_timedwait(&f->cond, &f->lock, &until) == ETIMEDOUT) { r = f->signalled ? VITRA_OK : VITRA_ERROR_TIMEOUT; break; }
+        else if (pthread_cond_timedwait(&f->cond, &f->lock, &until) == ETIMEDOUT) break;
     }
+    r = f->signalled ? f->result : VITRA_ERROR_TIMEOUT;
     pthread_mutex_unlock(&f->lock);
     return r;
 }
@@ -64,6 +67,7 @@ void vitra_fence_reset(vitra_fence *f)
 {
     pthread_mutex_lock(&f->lock);
     f->signalled = false;
+    f->result = VITRA_OK;
     pthread_mutex_unlock(&f->lock);
 }
 
@@ -388,11 +392,88 @@ static vitra_result run_list(vitra_device *dev, const vitra_cmdlist *l)
     return r;
 }
 
+// Runs the lists with the device's run lock held, so that passes never overlap
+static vitra_result run_lists(vitra_device *dev, vitra_cmdlist *const *lists, int n)
+{
+    vitra_result r = VITRA_OK;
+    pthread_mutex_lock(&dev->run);
+    for (int i = 0; i < n && r == VITRA_OK; i++) r = run_list(dev, lists[i]);
+    pthread_mutex_unlock(&dev->run);
+    return r;
+}
+
+static void *submitter(void *arg)
+{
+    vitra_device *dev = arg;
+    pthread_mutex_lock(&dev->qlock);
+    for (;;) {
+        while (!dev->stop && !dev->queue) pthread_cond_wait(&dev->qcond, &dev->qlock);
+        if (dev->stop && !dev->queue) break;
+        struct vt_submission *s = dev->queue;
+        dev->queue = s->next;
+        if (!dev->queue) dev->queue_tail = NULL;
+        pthread_mutex_unlock(&dev->qlock);
+        fence_signal(s->fence, run_lists(dev, s->lists, s->n));
+        free(s->lists);
+        free(s);
+        pthread_mutex_lock(&dev->qlock);
+    }
+    pthread_mutex_unlock(&dev->qlock);
+    return NULL;
+}
+
+// Waits for every queued submission to finish; vitra_device_destroy stops the thread
+void vt_submitter_drain(vitra_device *dev, bool stop)
+{
+    pthread_mutex_lock(&dev->qlock);
+    if (!dev->has_submitter) { pthread_mutex_unlock(&dev->qlock); return; }
+    if (stop) {
+        dev->stop = true;
+        pthread_cond_broadcast(&dev->qcond);
+        pthread_mutex_unlock(&dev->qlock);
+        pthread_join(dev->submitter, NULL);
+        dev->has_submitter = false;
+        return;
+    }
+    pthread_mutex_unlock(&dev->qlock);
+    // A queued submission holds the run lock while it runs, so taking it twice drains the queue
+    for (;;) {
+        pthread_mutex_lock(&dev->qlock);
+        bool empty = dev->queue == NULL;
+        pthread_mutex_unlock(&dev->qlock);
+        pthread_mutex_lock(&dev->run);
+        pthread_mutex_unlock(&dev->run);
+        if (empty) return;
+    }
+}
+
 vitra_result vitra_submit(vitra_device *dev, vitra_cmdlist *const *lists, int n, vitra_fence *signal)
 {
     if (!dev || n < 0 || (n > 0 && !lists)) return VITRA_ERROR_INVALID;
-    vitra_result r = VITRA_OK;
-    for (int i = 0; i < n && r == VITRA_OK; i++) r = run_list(dev, lists[i]);
-    if (signal) fence_signal(signal);
-    return r;
+    if (!signal) return run_lists(dev, lists, n);
+    struct vt_submission *s = calloc(1, sizeof(*s));
+    vitra_cmdlist **copy = n > 0 ? malloc((size_t)n * sizeof(*copy)) : NULL;
+    if (!s || (n > 0 && !copy)) { free(s); free(copy); return VITRA_ERROR_OUT_OF_MEMORY; }
+    for (int i = 0; i < n; i++) copy[i] = lists[i];
+    s->lists = copy;
+    s->n = n;
+    s->fence = signal;
+    vitra_fence_reset(signal);
+    pthread_mutex_lock(&dev->qlock);
+    if (!dev->has_submitter) {
+        if (pthread_create(&dev->submitter, NULL, submitter, dev) != 0) {
+            pthread_mutex_unlock(&dev->qlock);
+            free(s->lists);
+            free(s);
+            vitra_result r = run_lists(dev, lists, n);     // no thread: run it here
+            fence_signal(signal, r);
+            return r;
+        }
+        dev->has_submitter = true;
+    }
+    if (dev->queue_tail) dev->queue_tail->next = s; else dev->queue = s;
+    dev->queue_tail = s;
+    pthread_cond_signal(&dev->qcond);
+    pthread_mutex_unlock(&dev->qlock);
+    return VITRA_OK;
 }

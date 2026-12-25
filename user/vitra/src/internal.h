@@ -34,6 +34,21 @@ struct vitra_device {
     size_t vcache_size, lcache_size;
     struct vt_tri **free_blocks;
     uint32_t nfree_blocks, cap_free_blocks;
+    // Submission: `run` is held while a pass runs, so one runs at a time. A submit with a fence
+    // goes to the queue, which the submission thread (started with the first one) runs.
+    pthread_mutex_t run;
+    pthread_t submitter;
+    bool has_submitter, stop;
+    pthread_mutex_t qlock;
+    pthread_cond_t qcond;
+    struct vt_submission *queue, *queue_tail;
+};
+
+struct vt_submission {
+    struct vt_submission *next;
+    vitra_cmdlist **lists;
+    int n;
+    vitra_fence *fence;
 };
 
 #define VT_BLOCK 320            // triangles per cached block (an assembly chunk is 256)
@@ -72,6 +87,7 @@ struct vitra_fence {
     pthread_mutex_t lock;
     pthread_cond_t cond;
     bool signalled;
+    vitra_result result;        // of the submission that signalled it
 };
 
 // ---- the command stream ----
@@ -223,6 +239,9 @@ void vt_raster_tile(vt_pass *pass, uint32_t tile, vt_worker *w);
 void vt_fragment_quad(const vt_pass *pass, const vt_draw *draw, vt_tile *tile, int lx, int ly, vitra_fs_quad *q);
 
 // texture.c (V5): vitra_sample_quad
+
+// queue.c: waits for the queued submissions; stop also ends the submission thread
+void vt_submitter_drain(vitra_device *dev, bool stop);
 
 // queue.c: tile load and store, shared by raster.c
 void vt_tile_load(vt_pass *pass, uint32_t tile, vt_tile *t);

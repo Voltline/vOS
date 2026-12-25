@@ -290,9 +290,15 @@ void vitra_cmd_copy_texture(vitra_cmdlist *l, vitra_texture *src, vitra_texture 
 
 // ---- submission ----
 
+// Runs the lists in order. Without a fence the call returns when the targets hold the result.
+// With one, the work is queued and the call returns at once: the fence is signalled when it has
+// finished, and vitra_fence_wait then returns its result. Until then the lists, the resources
+// they name, and the targets must not change (a second submit waits for the first).
 vitra_result vitra_submit(vitra_device *dev, vitra_cmdlist *const *lists, int n, vitra_fence *signal);
 vitra_result vitra_fence_create(vitra_device *dev, vitra_fence **out);
-vitra_result vitra_fence_wait(vitra_fence *f, uint64_t timeout_ns);   // UINT64_MAX: forever
+// Waits for the fence. Returns the result of the submission that signalled it, or
+// VITRA_ERROR_TIMEOUT if the time ran out. UINT64_MAX: forever.
+vitra_result vitra_fence_wait(vitra_fence *f, uint64_t timeout_ns);
 int vitra_fence_signalled(vitra_fence *f);
 void vitra_fence_reset(vitra_fence *f);
 void vitra_fence_destroy(vitra_fence *f);

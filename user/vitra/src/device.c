@@ -37,6 +37,9 @@ vitra_result vitra_device_create(const vitra_device_desc *d, vitra_device **out)
     dev->worker = calloc(n, sizeof(vt_worker));
     if (!dev->worker) { free(dev); return VITRA_ERROR_OUT_OF_MEMORY; }
     for (uint32_t i = 0; i < n; i++) dev->worker[i].index = (int)i;
+    pthread_mutex_init(&dev->run, NULL);
+    pthread_mutex_init(&dev->qlock, NULL);
+    pthread_cond_init(&dev->qcond, NULL);
     dev->pool = vt_pool_create(dev, n);
     if (!dev->pool) { free(dev->worker); free(dev); return VITRA_ERROR_OUT_OF_MEMORY; }
 #if defined(__riscv)
@@ -61,6 +64,10 @@ vitra_result vitra_device_create(const vitra_device_desc *d, vitra_device **out)
 void vitra_device_destroy(vitra_device *dev)
 {
     if (!dev) return;
+    vt_submitter_drain(dev, true);
+    pthread_cond_destroy(&dev->qcond);
+    pthread_mutex_destroy(&dev->qlock);
+    pthread_mutex_destroy(&dev->run);
     vt_pool_destroy(dev->pool);
     for (uint32_t i = 0; i < dev->nfree_blocks; i++) free(dev->free_blocks[i]);
     free(dev->free_blocks);

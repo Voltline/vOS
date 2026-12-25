@@ -534,6 +534,46 @@ static void test_fence(void)
     vitra_cmdlist_destroy(l);
 }
 
+// A submit with a fence returns at once; queued submissions still run in order
+static void test_async(void)
+{
+    vitra_texture *t = target(VITRA_FORMAT_BGRA8, 200, 150, 1, VITRA_TEXTURE_TARGET);
+    vitra_fence *f;
+    CHECK(t);
+    OK(vitra_fence_create(dev, &f));
+    vitra_cmdlist *first, *second;
+    OK(vitra_cmdlist_create(dev, &first));
+    OK(vitra_cmdlist_create(dev, &second));
+    vitra_pass_desc p;
+    memset(&p, 0, sizeof(p));
+    p.struct_size = sizeof(p);
+    p.color = t;
+    p.color_load = VITRA_LOAD_CLEAR;
+    p.clear_color[1] = 1.0f;            // green
+    p.clear_color[3] = 1.0f;
+    vitra_cmd_begin_pass(first, &p);
+    vitra_cmd_end_pass(first);
+    p.clear_color[1] = 0.0f;
+    p.clear_color[2] = 1.0f;            // blue, drawn second
+    vitra_cmd_begin_pass(second, &p);
+    vitra_cmd_end_pass(second);
+    vitra_cmdlist *both[2] = {first, second};
+    OK(vitra_submit(dev, both, 2, f));
+    OK(vitra_fence_wait(f, UINT64_MAX));
+    uint32_t px;
+    OK(vitra_texture_read(t, 0, 100, 75, 1, 1, &px, 0));
+    CHECK(px == 0xff0000ffu);
+    // An error reaches the caller through the fence
+    vitra_cmd_reset(second);
+    vitra_cmd_draw(second, 3, 1, 0, 0);     // outside a pass
+    OK(vitra_submit(dev, &second, 1, f));
+    CHECK(vitra_fence_wait(f, UINT64_MAX) == VITRA_ERROR_INVALID);
+    vitra_cmdlist_destroy(first);
+    vitra_cmdlist_destroy(second);
+    vitra_fence_destroy(f);
+    vitra_texture_destroy(t);
+}
+
 static void test_swapchain_offscreen(void)
 {
     vitra_swapchain_desc d = {sizeof(d), VITRA_SURFACE_OFFSCREEN, NULL, 32, 16, 2};
@@ -608,6 +648,7 @@ static const struct { const char *name; void (*fn)(void); } tests[] = {
     {"cmd_errors", test_cmd_errors},
     {"workers_same", test_workers_same},
     {"fence", test_fence},
+    {"async", test_async},
     {"swapchain_offscreen", test_swapchain_offscreen},
     {"math", test_math},
     {"triangle", test_triangle},

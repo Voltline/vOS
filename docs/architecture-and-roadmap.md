@@ -695,6 +695,24 @@ Conformance, system services, native compiler performance, and additional first-
 
   `memcpy` lowers to musl's `memcpy()` on both scalar and vectorized paths; `fill` and `blend` emit RVV (`vsetivli`, `vs2r.v`, `vl2re32.v`, `vmul.vv`, `vadd.vv`) and NEON (`dup`, `stp q`, `mul v.4s`, `add v.4s`).
 
+### Phase 23 — Track V: Vitra, steps V1, V2, V3, V6, V7 (Claude)
+
+Vitra is the renderer of Phase 21, brought forward: a tiled software rasterizer in `user/vitra/`, built as `/usr/lib/libvitra.a` with `vitra.h`, `vitra_math.h`, and the vLang module `/usr/share/vlang/vitra.vl`. The plan and the split with Gemini (V4 stencil, blending, and MSAA coverage; V5 texture filtering and mipmaps; V8 conformance and `docs/vitra.md`) are in `docs/vitra-plan.md`.
+
+- **The API (V1).** Devices with a worker pool (one thread per hart, or `$VITRA_WORKERS`), buffers, textures (BGRA8, RGBA8, R8, RG8, D32F, D24S8, mip chains, 4x MSAA storage), samplers, pipelines, fences, and command lists recorded as a byte stream. A pass clears or loads 64x64 tiles, rasterizes them on all workers, stores them, and resolves MSAA. Swap chains draw into an offscreen texture, a window of the window server (`vd_pixels` and `vd_present`), or `/dev/fb0`. `$VITRA_VALIDATE=1` reports misuse, `$VITRA_STATS=1` prints each pass's times.
+- **Geometry (V2, V3).** Vertex fetch (float, unorm8x4, uint16x2; per-vertex and per-instance buffers; u16 and u32 indices with `base_vertex`), triangle lists and strips, clipping against near, far, and a 64x guard band, culling, the viewport transform, 28.4 fixed-point setup with the top-left fill rule, binning with per-tile rejection, quad rasterization with perspective-correct varyings, and depth tests and writes with the write mask. Rendering is deterministic: the same bytes whatever the worker count, which `vitra_test workers_same` checks.
+- **Speed (V6).** Incremental edge functions and interpolation planes, inlined depth tests, integer colour packing, vertex shading and clipping and setup on all workers, per-frame memory kept on the device (fresh blocks were mmapped and faulted in every frame), a pool whose runs do not wait for idle helpers, and asynchronous submission (a submit with a fence returns at once and the fence carries the result). `-msimd` is passed to Vitra on AArch64 only: QEMU emulates RVV element by element, where the vectorized loops ran 1.7x slower than scalar code.
+- **vLang (V7).** `vitra.vl` wraps the handles in classes that destroy themselves and takes shaders as vLang function values, called through trampolines that follow ABI v1 section 6. `Device.wrap()` renders straight into a `display.vl` window's canvas.
+- **Programs.** `/usr/bin/vitra_cube` (instanced lit cubes, the benchmark), `/usr/bin/vitra_cube_vl` (a checker-textured cube written in vLang, in the Dock), `/usr/bin/vitra_obj` (a Wavefront OBJ viewer with orbit and zoom and a frame-time overlay; the default model is a generated torus knot), and `vitra_test` with 21 unit tests in the `vitra` smoke group.
+- **Frame times (720x540, the 8640-triangle knot in `vitra_obj`; 2 vCPUs, Apple Silicon host, 2026-12-25):**
+
+  | Stage | RISC-V (TCG), at V3 | RISC-V, now | AArch64 (HVF), at V3 | AArch64, now |
+  |---|---:|---:|---:|---:|
+  | Front end (vertices, clipping, setup, binning) | 21.0 ms | **7.8 ms** | 4.4 ms | **1.6 ms** |
+  | Tiles (rasterizing, shading, writing) | 15.3 ms | **15.7 ms** | 1.2 ms | **1.9 ms** |
+
+  `vitra_cube` with 125 cubes at 640x480 went from about 68 ms per frame to 24 ms on RISC-V over the same period; on AArch64 it draws at the display's pace (57 fps) with about 2 ms of work per frame.
+
 
 
 ---
