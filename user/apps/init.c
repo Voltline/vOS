@@ -197,6 +197,19 @@ int main(void)
 
     set_hostname();
     run_rc();
+    // When the desktop runs and /etc/vos/no-console is present, leave the serial console idle.
+    bool console_enabled = !(access("/dev/fb0", F_OK) == 0 &&
+                             access("/etc/vos/no-desktop", F_OK) != 0 &&
+                             access("/etc/vos/no-console", F_OK) == 0);
+    if (!console_enabled) {
+        while (!shutdown_signal) {
+            if (waitpid(-1, NULL, 0) < 0 && errno == ECHILD) {
+                pause();
+            }
+        }
+        shut_down(shutdown_signal == SIGTERM ? RB_AUTOBOOT : RB_POWER_OFF);
+        return 0;
+    }
     detect_window_size();
     struct termios tty_mode;
     bool have_mode = tcgetattr(0, &tty_mode) == 0;
