@@ -68,6 +68,7 @@ void mm_usage(const struct mm *mm, size_t *mapped, size_t *resident); // In page
 void mm_set_brk(struct mm *mm, vaddr_t base);
 void mm_fault_stats(const struct mm *mm, uint64_t *minflt, uint64_t *peak_pages);
 void mm_set_mmap_base(struct mm *mm, vaddr_t base);
+int mm_rlimit(struct mm *mm, int resource, const uint64_t *new_lim, uint64_t *old_lim, bool privileged);
 vaddr_t mm_find_gap(struct mm *mm, size_t len);
 // Resolve a page fault. Returns 0, or the signal to raise with its si_code.
 int mm_fault(struct mm *mm, vaddr_t va, int access, int *code);

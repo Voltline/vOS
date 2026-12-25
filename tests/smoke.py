@@ -857,7 +857,7 @@ CONFORM_COMMANDS = [
     (PROMPT, "LIBC_TEST_TIMEOUT=5 /usr/vos/libc-test/run-libc-test.sh > /tmp/lc.out; "
              "grep '^LIBC_TEST_SUMMARY:' /tmp/lc.out; "
              "pass=$(awk '/^LIBC_TEST_SUMMARY:/{split($2,a,\"/\"); print a[1]}' /tmp/lc.out); "
-             "[ \"${pass:-0}\" -ge 118 ] && echo CONFORM_LC=O\"\"K\n"),
+             "[ \"${pass:-0}\" -ge 123 ] && echo CONFORM_LC=O\"\"K\n"),
     (PROMPT, "exit\n"),
 ]
 CONFORM_REQUIRED = ["LIBC_TEST_SUMMARY:", "CONFORM_LC=OK"]

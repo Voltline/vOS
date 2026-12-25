@@ -46,6 +46,8 @@ struct mm {
     vaddr_t mmap_base; // Where mmap() starts looking for free space; randomized per exec
     uint64_t minflt;   // Pages mapped in by faults
     size_t peak_resident;
+    uint64_t rlim_data_cur, rlim_data_max;
+    uint64_t rlim_as_cur, rlim_as_max;
     int users;   // References: the process, and tracers or /proc readers meanwhile
 };
 
@@ -311,9 +313,9 @@ static bool user_range_ok(vaddr_t start, size_t len)
            (end <= USER_BRK_LIMIT || start >= USER_MMAP_BASE);
 }
 
-static vaddr_t find_gap(struct mm *mm, size_t len)
+static vaddr_t find_gap_in(struct mm *mm, vaddr_t lo, vaddr_t hi, size_t len)
 {
-    vaddr_t at = mm->mmap_base;
+    vaddr_t at = lo;
     for (struct vma *v = mm->vmas; v; v = v->next) {
         if (v->end <= at) {
             continue;
@@ -321,9 +323,35 @@ static vaddr_t find_gap(struct mm *mm, size_t len)
         if (v->start >= at && v->start - at >= len) {
             break;
         }
-        at = v->end;
+        if (v->end > at) {
+            at = v->end;
+        }
+        if (at >= hi) {
+            return 0;
+        }
     }
-    return user_range_ok(at, len) ? at : 0;
+    return at + len > at && at + len <= hi && user_range_ok(at, len) ? at : 0;
+}
+
+static vaddr_t find_gap(struct mm *mm, size_t len)
+{
+    vaddr_t at = find_gap_in(mm, mm->mmap_base, USER_STACK_TOP, len);
+    if (at) {
+        return at;
+    }
+    if (mm->mmap_base > USER_MMAP_BASE) {
+        at = find_gap_in(mm, USER_MMAP_BASE, mm->mmap_base, len);
+        if (at) {
+            return at;
+        }
+    }
+    if (mm->brk_cur >= PAGE_SIZE) {
+        vaddr_t brk_end = align_up(mm->brk_cur, PAGE_SIZE);
+        if (brk_end < USER_BRK_LIMIT) {
+            return find_gap_in(mm, brk_end, USER_BRK_LIMIT, len);
+        }
+    }
+    return 0;
 }
 
 // ===== Faults =====
@@ -654,6 +682,8 @@ struct mm *mm_create(void)
     mm->root_pt = root;
     mm->users = 1;
     mm->mmap_base = USER_MMAP_BASE;
+    mm->rlim_data_cur = mm->rlim_data_max = ~0UL;
+    mm->rlim_as_cur = mm->rlim_as_max = ~0UL;
     mm->id = __atomic_add_fetch(&next_mm_id, 1, __ATOMIC_RELAXED);
 
     struct vma *v = (struct vma *)kzalloc(sizeof(*v));
@@ -727,6 +757,10 @@ struct mm *mm_fork(struct mm *parent)
     child->brk_base = parent->brk_base;
     child->mmap_base = parent->mmap_base;
     child->brk_cur = parent->brk_cur;
+    child->rlim_data_cur = parent->rlim_data_cur;
+    child->rlim_data_max = parent->rlim_data_max;
+    child->rlim_as_cur = parent->rlim_as_cur;
+    child->rlim_as_max = parent->rlim_as_max;
     for (struct vma *v = parent->vmas; v && ok; v = v->next) {
         if (v->start == USER_SIGTRAMP_VA) {
             continue;
@@ -779,6 +813,38 @@ void mm_fault_stats(const struct mm *mm, uint64_t *minflt, uint64_t *peak_pages)
 void mm_set_mmap_base(struct mm *mm, vaddr_t base)
 {
     mm->mmap_base = base;
+}
+
+int mm_rlimit(struct mm *mm, int resource, const uint64_t *new_lim, uint64_t *old_lim, bool privileged)
+{
+    mutex_lock(&mm->lock);
+    uint64_t *cur = resource == 2 ? &mm->rlim_data_cur : &mm->rlim_as_cur;
+    uint64_t *max = resource == 2 ? &mm->rlim_data_max : &mm->rlim_as_max;
+    if (old_lim) {
+        old_lim[0] = *cur;
+        old_lim[1] = *max;
+    }
+    int err = 0;
+    if (new_lim) {
+        if (new_lim[0] > new_lim[1]) {
+            err = -EINVAL;
+        } else if (new_lim[1] > *max && !privileged) {
+            err = -EPERM;
+        } else {
+            *cur = new_lim[0];
+            *max = new_lim[1];
+        }
+    }
+    mutex_unlock(&mm->lock);
+    return err;
+}
+
+static bool as_limit_ok(const struct mm *mm, size_t extra_pages)
+{
+    if (mm->rlim_as_cur == ~0UL) {
+        return true;
+    }
+    return (mm->mapped_pages + extra_pages) <= mm->rlim_as_cur / PAGE_SIZE;
 }
 
 // Free space of `len` bytes in the mmap region, or 0
@@ -893,11 +959,15 @@ long mm_mmap(struct mm *mm, vaddr_t addr, size_t len, int prot, int flags, struc
         ret = addr ? (long)addr : -ENOMEM;
     }
     if (ret > 0) {
-        v.start = (vaddr_t)ret;
-        v.end = v.start + len;
-        v.file_end = v.end;
-        int err = map_locked(mm, &v);
-        ret = err != 0 ? err : ret;
+        if (!as_limit_ok(mm, len / PAGE_SIZE)) {
+            ret = -ENOMEM;
+        } else {
+            v.start = (vaddr_t)ret;
+            v.end = v.start + len;
+            v.file_end = v.end;
+            int err = map_locked(mm, &v);
+            ret = err != 0 ? err : ret;
+        }
     }
     mutex_unlock(&mm->lock);
     vnode_put(anon);
@@ -995,7 +1065,8 @@ vaddr_t mm_brk(struct mm *mm, vaddr_t new_brk)
         } else if (new_end > old_end) {
             struct vma *heap = old_end > mm->brk_base ? find_vma(mm, old_end - 1) : NULL;
             size_t pages = (new_end - old_end) / PAGE_SIZE;
-            ok = is_free(mm, old_end, new_end);
+            ok = (new_end - mm->brk_base) <= mm->rlim_data_cur &&
+                 as_limit_ok(mm, pages) && is_free(mm, old_end, new_end);
             if (ok && heap && !heap->vn && heap->committed && heap->prot == (PROT_READ | PROT_WRITE)) {
                 ok = commit(pages);
                 if (ok) {
@@ -1036,7 +1107,7 @@ long mm_mremap(struct mm *mm, vaddr_t addr, size_t old_len, size_t new_len, int 
         v = find_vma(mm, addr);
         bool in_place = user_range_ok(addr, new_len) && is_free(mm, addr + old_len, addr + new_len);
         vaddr_t to = in_place ? addr : (flags & 1) ? find_gap(mm, new_len) : 0;
-        if (to == 0 || (v->committed && !commit(extra / PAGE_SIZE))) {
+        if (to == 0 || !as_limit_ok(mm, extra / PAGE_SIZE) || (v->committed && !commit(extra / PAGE_SIZE))) {
             ret = -ENOMEM;
         } else {
             bool whole_file = v->file_end == v->end;

@@ -61,6 +61,7 @@ if [ ! -d "${SRC_DIR}" ]; then
 fi
 
 CFLAGS=(-O2 -std=c99 -D_POSIX_C_SOURCE=200809L -D_XOPEN_SOURCE=700 -D_GNU_SOURCE
+        -fno-builtin -frounding-math
         -ffunction-sections -fdata-sections -fno-stack-protector
         -Wno-all -I"${SRC_DIR}/src/common")
 LDFLAGS=(-Wl,--gc-sections)

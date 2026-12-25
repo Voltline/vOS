@@ -2065,6 +2065,20 @@ static long sys_prlimit64(int pid, int resource, vaddr_t new_va, vaddr_t old_va)
         }
         return 0;
     }
+    if (resource == 2 || resource == 9) { // RLIMIT_DATA or RLIMIT_AS
+        uint64_t new_lim[2];
+        if (new_va && !copy_from_user(cur->root_pt, new_lim, new_va, sizeof(new_lim))) {
+            return -EFAULT;
+        }
+        int err = mm_rlimit(cur->group->mm, resource, new_va ? new_lim : NULL, lim, cur->group->euid == 0);
+        if (err) {
+            return err;
+        }
+        if (old_va != 0 && !copy_to_user(cur->root_pt, old_va, lim, sizeof(lim))) {
+            return -EFAULT;
+        }
+        return 0;
+    }
     if (resource == 3) { // RLIMIT_STACK
         lim[0] = lim[1] = USER_STACK_SIZE;
     } else if (resource == 6) { // RLIMIT_NPROC

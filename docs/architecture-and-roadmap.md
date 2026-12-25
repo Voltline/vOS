@@ -605,10 +605,10 @@ A windowed desktop for vOS, with the window server written in vLang. QEMU on the
 Gemini develops this phase while Claude works on Phases 20 and 21; [work-split.md](work-split.md) assigns the steps and the files. It takes over items 2 and 4 of the Next Horizons below.
 
 **Step 1: conformance (In Progress).** musl `libc-test` (`63e36e9`, functional + regression suites: 134 standalone static tests) and the Open POSIX Test Suite are built for vOS and run on both architectures.
-- **musl `libc-test` baseline (2026-12-25):**
-  - RISC-V (`riscv64`): **120 / 134 passed (89.6%)**, 14 failed
-  - AArch64 (`aarch64`): **121 / 134 passed (90.3%)**, 13 failed
-  - Kernel-side failure areas to fix next: `RLIMIT_AS` enforcement (4 OOM/brk-fail tests), robust/PI futex support (`set_robust_list` / `PTHREAD_MUTEX_ROBUST` / `PTHREAD_PRIO_INHERIT`, 3 tests), and `raise-race` on RISC-V (1 test). Remaining 6 failures (`mntent`, `strptime %F`, `strtold`, `wordexp`, `regex-backref-oob`, `regexec-backref`) are upstream musl 1.2.5 behavior.
+- **musl `libc-test` progress (2026-12-25):**
+  - Baseline: RISC-V **120 / 134 (89.6%)**, AArch64 **121 / 134 (90.3%)**.
+  - After Round 2 (`RLIMIT_DATA` / `RLIMIT_AS` enforcement in `vma.c`/`prlimit64`, `find_gap` fallback below `mmap_base`, `-fno-builtin -frounding-math`): RISC-V **124 / 134 (92.5%)**, AArch64 **125 / 134 (93.3%)** (+4 tests on both arches: `malloc-brk-fail`, `malloc-oom`, `pthread_create-oom`, `setenv-oom`).
+  - Remaining kernel-side failure areas: robust/PI futex support (`set_robust_list` / `PTHREAD_MUTEX_ROBUST` / `PTHREAD_PRIO_INHERIT`, 3 tests), and `raise-race` on RISC-V (1 test). Remaining 6 failures (`mntent`, `strptime %F`, `strtold`, `wordexp`, `regex-backref-oob`, `regexec-backref`) are upstream musl 1.2.5 behavior.
 
 **Step 2: names and terminals.**
 - DNS servers from DHCP are written to `/etc/resolv.conf`, alongside `/etc/hosts`, with tests of `getaddrinfo`.
