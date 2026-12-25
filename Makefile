@@ -50,6 +50,8 @@ VITRA_HEADERS       := $(SYSROOT)/usr/include/vitra.h $(SYSROOT)/usr/include/vit
 USER_VITRA_TEST_ELF := $(BUILD_DIR)/user_vitra_test.elf
 USER_VITRA_CUBE_ELF := $(BUILD_DIR)/user_vitra_cube.elf
 USER_VITRA_CUBE_VL_ELF := $(BUILD_DIR)/user_vitra_cube_vl.elf
+USER_VITRA_OBJ_ELF  := $(BUILD_DIR)/user_vitra_obj.elf
+VITRA_KNOT_OBJ      := $(BUILD_DIR)/vitra/knot.obj
 USER_VTERM_ELF      := $(BUILD_DIR)/user_vterm.elf
 USER_VSHELL_ELF     := $(BUILD_DIR)/user_vshell.elf
 USER_VCLOCK_ELF     := $(BUILD_DIR)/user_vclock.elf
@@ -226,6 +228,8 @@ USER_ELFS := \
 	$(USER_VITRA_TEST_ELF) \
 	$(USER_VITRA_CUBE_ELF) \
 	$(USER_VITRA_CUBE_VL_ELF) \
+	$(USER_VITRA_OBJ_ELF) \
+	$(VITRA_KNOT_OBJ) \
 	$(USER_FISH_ELF) \
 	$(USER_VIM_ELF) \
 	$(USER_TOOLS_STAMP) \
@@ -590,6 +594,14 @@ $(USER_VITRA_CUBE_ELF): $(USER_DIR)/vitra/examples/cube.c $(VITRA_LIB) $(DISPLAY
 	@mkdir -p $(dir $@)
 	$(VOS_CC) $(VITRA_CFLAGS) $< -L$(SYSROOT)/usr/lib -lvitra -lvosdisplay -lfreetype -lm -o $@
 
+$(USER_VITRA_OBJ_ELF): $(USER_DIR)/vitra/examples/obj.c $(VITRA_LIB) $(DISPLAY_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) $(VITRA_CFLAGS) $< -L$(SYSROOT)/usr/lib -lvitra -lvosdisplay -lfreetype -lm -o $@
+
+$(VITRA_KNOT_OBJ): $(USER_DIR)/vitra/examples/make_knot.py
+	@mkdir -p $(dir $@)
+	python3 $< $@
+
 $(USER_VITRA_CUBE_VL_ELF): $(USER_DIR)/vitra/examples/cube.vl $(USER_DIR)/vitra/vlang/vitra.vl $(DISPLAY_SRC) \
 		$(VITRA_LIB) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
@@ -727,6 +739,8 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /usr/vos/bin/vitra_test=$(USER_VITRA_TEST_ELF) \
 		--file /usr/bin/vitra_cube=$(USER_VITRA_CUBE_ELF) \
 		--file /usr/bin/vitra_cube_vl=$(USER_VITRA_CUBE_VL_ELF) \
+		--file /usr/bin/vitra_obj=$(USER_VITRA_OBJ_ELF) \
+		--file /usr/share/vitra/models/knot.obj=$(VITRA_KNOT_OBJ) \
 		--file /usr/share/vlang/vitra.vl=$(USER_DIR)/vitra/vlang/vitra.vl \
 		--file /usr/lib/libfreetype.a=$(FREETYPE_LIB) \
 		--tree /usr/share/fonts/dejavu=build/fonts/dejavu \

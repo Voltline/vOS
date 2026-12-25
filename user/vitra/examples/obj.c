@@ -1,0 +1,349 @@
+// vitra_obj - a Wavefront OBJ model viewer drawn with Vitra. Drag with the left button to orbit,
+// scroll to zoom; the model turns slowly until the first drag. A line at the top shows the
+// triangle count and frame times.
+//   vitra_obj [FILE.obj] [--seconds N] [--size WxH]   (default /usr/share/vitra/models/knot.obj)
+#include "vitra.h"
+#include "vitra_math.h"
+#include "vos_display.h"
+
+#include <math.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+typedef struct { float pos[3], normal[3]; } vertex;
+
+typedef struct {
+    vertex *v;
+    uint32_t nv, cap_v;
+    uint32_t *idx;
+    uint32_t ni, cap_i;
+} mesh;
+
+typedef struct {
+    vitra_mat4 view_proj, model;
+    float eye[3];
+} scene;
+
+static double now(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + t.tv_nsec * 1e-9;
+}
+
+// ---- loading ----
+
+typedef struct { float *f; uint32_t n, cap; } floats;
+
+static void push3(floats *a, float x, float y, float z)
+{
+    if (a->n + 3 > a->cap) {
+        a->cap = a->cap ? a->cap * 2 : 1024;
+        a->f = realloc(a->f, a->cap * sizeof(float));
+    }
+    a->f[a->n++] = x;
+    a->f[a->n++] = y;
+    a->f[a->n++] = z;
+}
+
+// Each distinct (position, normal) pair becomes one vertex: a small open-addressing table
+typedef struct { uint64_t key; uint32_t index; } slot;
+
+static uint32_t vertex_for(mesh *m, slot *table, uint32_t mask, const floats *p, const floats *n, int pi, int ni)
+{
+    uint64_t key = (uint64_t)(uint32_t)pi << 32 | (uint32_t)(ni + 1);
+    uint32_t h = (uint32_t)((key * 0x9e3779b97f4a7c15ull) >> 40) & mask;
+    while (table[h].key != 0 && table[h].key != key + 1) h = (h + 1) & mask;
+    if (table[h].key == key + 1) return table[h].index;
+    if (m->nv == m->cap_v) {
+        m->cap_v = m->cap_v ? m->cap_v * 2 : 1024;
+        m->v = realloc(m->v, m->cap_v * sizeof(vertex));
+    }
+    vertex *v = &m->v[m->nv];
+    memcpy(v->pos, &p->f[pi * 3], sizeof(v->pos));
+    if (ni >= 0) memcpy(v->normal, &n->f[ni * 3], sizeof(v->normal));
+    else memset(v->normal, 0, sizeof(v->normal));
+    table[h].key = key + 1;
+    table[h].index = m->nv;
+    return m->nv++;
+}
+
+static void push_index(mesh *m, uint32_t i)
+{
+    if (m->ni == m->cap_i) {
+        m->cap_i = m->cap_i ? m->cap_i * 2 : 4096;
+        m->idx = realloc(m->idx, m->cap_i * sizeof(uint32_t));
+    }
+    m->idx[m->ni++] = i;
+}
+
+// Reads v, vn, and f lines (v, v/t, v//n, v/t/n; polygons become fans; negative indices count back)
+static bool load_obj(const char *path, mesh *m)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) return false;
+    floats p = {0}, n = {0};
+    uint32_t tsize = 1u << 18, mask = tsize - 1;
+    slot *table = calloc(tsize, sizeof(slot));
+    char line[1024];
+    bool missing_normals = false;
+    while (fgets(line, sizeof(line), f)) {
+        float x, y, z;
+        if (line[0] == 'v' && line[1] == ' ' && sscanf(line + 2, "%f %f %f", &x, &y, &z) == 3) push3(&p, x, y, z);
+        else if (line[0] == 'v' && line[1] == 'n' && sscanf(line + 3, "%f %f %f", &x, &y, &z) == 3) push3(&n, x, y, z);
+        else if (line[0] == 'f' && line[1] == ' ') {
+            uint32_t corner[64];
+            int nc = 0;
+            for (char *s = strtok(line + 2, " \t\r\n"); s && nc < 64; s = strtok(NULL, " \t\r\n")) {
+                int pi = 0, ti = 0, ni = 0;
+                if (sscanf(s, "%d/%d/%d", &pi, &ti, &ni) == 3 || sscanf(s, "%d//%d", &pi, &ni) == 2) { }
+                else if (sscanf(s, "%d/%d", &pi, &ti) == 2 || sscanf(s, "%d", &pi) == 1) ni = 0;
+                else continue;
+                int np = (int)(p.n / 3), nn = (int)(n.n / 3);
+                pi = pi < 0 ? np + pi : pi - 1;
+                ni = ni < 0 ? nn + ni : ni - 1;
+                if (pi < 0 || pi >= np) continue;
+                if (ni >= nn) ni = -1;
+                if (ni < 0) missing_normals = true;
+                corner[nc++] = vertex_for(m, table, mask, &p, &n, pi, ni);
+                if (m->nv > tsize / 2) break;   // the table is full enough: stop adding vertices
+            }
+            for (int i = 1; i + 1 < nc; i++) {
+                push_index(m, corner[0]);
+                push_index(m, corner[i]);
+                push_index(m, corner[i + 1]);
+            }
+        }
+    }
+    fclose(f);
+    free(table);
+    free(p.f);
+    free(n.f);
+    if (missing_normals) {
+        // Smooth normals from the faces around each vertex, for the ones the file left out
+        for (uint32_t i = 0; i + 2 < m->ni; i += 3) {
+            vertex *a = &m->v[m->idx[i]], *b = &m->v[m->idx[i + 1]], *c = &m->v[m->idx[i + 2]];
+            vitra_vec3 e1 = vitra_v3(b->pos[0] - a->pos[0], b->pos[1] - a->pos[1], b->pos[2] - a->pos[2]);
+            vitra_vec3 e2 = vitra_v3(c->pos[0] - a->pos[0], c->pos[1] - a->pos[1], c->pos[2] - a->pos[2]);
+            vitra_vec3 fn = vitra_v3_cross(e1, e2);
+            vertex *vs[3] = {a, b, c};
+            for (int k = 0; k < 3; k++) { vs[k]->normal[0] += fn.x; vs[k]->normal[1] += fn.y; vs[k]->normal[2] += fn.z; }
+        }
+    }
+    // Unit normals; centre the model and scale it to a radius of 1
+    float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+    for (uint32_t i = 0; i < m->nv; i++) {
+        vitra_vec3 nn = vitra_v3_normalize(vitra_v3(m->v[i].normal[0], m->v[i].normal[1], m->v[i].normal[2]));
+        m->v[i].normal[0] = nn.x; m->v[i].normal[1] = nn.y; m->v[i].normal[2] = nn.z;
+        for (int k = 0; k < 3; k++) {
+            if (m->v[i].pos[k] < lo[k]) lo[k] = m->v[i].pos[k];
+            if (m->v[i].pos[k] > hi[k]) hi[k] = m->v[i].pos[k];
+        }
+    }
+    float c[3], r = 0;
+    for (int k = 0; k < 3; k++) c[k] = (lo[k] + hi[k]) * 0.5f;
+    for (uint32_t i = 0; i < m->nv; i++) {
+        float d = 0;
+        for (int k = 0; k < 3; k++) { m->v[i].pos[k] -= c[k]; d += m->v[i].pos[k] * m->v[i].pos[k]; }
+        if (d > r) r = d;
+    }
+    r = r > 0 ? 1.0f / sqrtf(r) : 1.0f;
+    for (uint32_t i = 0; i < m->nv; i++) for (int k = 0; k < 3; k++) m->v[i].pos[k] *= r;
+    return m->ni > 0;
+}
+
+// ---- shaders: Blinn-Phong per vertex, in a warm key light and a cool fill light ----
+
+static void obj_vs(void *user, const vitra_bindings *b, const float *const *attrs, uint32_t vi, uint32_t ii, float *pos, float *var)
+{
+    (void)user; (void)vi; (void)ii;
+    const scene *s = b->uniforms[0];
+    vitra_vec4 w = vitra_mat4_apply(s->model, (vitra_vec4){attrs[0][0], attrs[0][1], attrs[0][2], 1.0f});
+    vitra_vec4 c = vitra_mat4_apply(s->view_proj, w);
+    pos[0] = c.x; pos[1] = c.y; pos[2] = c.z; pos[3] = c.w;
+    vitra_vec4 n4 = vitra_mat4_apply(s->model, (vitra_vec4){attrs[1][0], attrs[1][1], attrs[1][2], 0.0f});
+    vitra_vec3 n = vitra_v3_normalize(vitra_v3(n4.x, n4.y, n4.z));
+    vitra_vec3 l = vitra_v3_normalize(vitra_v3(0.5f, 0.8f, 0.6f));
+    vitra_vec3 v = vitra_v3_normalize(vitra_v3(s->eye[0] - w.x, s->eye[1] - w.y, s->eye[2] - w.z));
+    vitra_vec3 h = vitra_v3_normalize(vitra_v3_add(l, v));
+    float diff = fmaxf(0.0f, vitra_v3_dot(n, l));
+    float fill = fmaxf(0.0f, -n.x * 0.6f - n.y * 0.2f + n.z * 0.3f) * 0.35f;
+    float spec = powf(fmaxf(0.0f, vitra_v3_dot(n, h)), 40.0f) * 0.6f;
+    var[0] = 0.08f + 0.85f * diff + fill * 0.55f + spec;
+    var[1] = 0.10f + 0.55f * diff + fill * 0.70f + spec;
+    var[2] = 0.14f + 0.32f * diff + fill * 1.00f + spec;
+}
+
+static void obj_fs(void *user, const vitra_bindings *b, const vitra_fs_quad *q, vitra_fs_out *out)
+{
+    (void)user; (void)b;
+    for (int l = 0; l < 4; l++) {
+        out->color[0][l] = q->var[0][l];
+        out->color[1][l] = q->var[1][l];
+        out->color[2][l] = q->var[2][l];
+        out->color[3][l] = 1.0f;
+    }
+}
+
+int main(int argc, char **argv)
+{
+    const char *path = "/usr/share/vitra/models/knot.obj";
+    int seconds = -1, width = 720, height = 540;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--seconds") && i + 1 < argc) seconds = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--size") && i + 1 < argc) sscanf(argv[++i], "%dx%d", &width, &height);
+        else if (argv[i][0] != '-') path = argv[i];
+        else { fprintf(stderr, "usage: vitra_obj [FILE.obj] [--seconds N] [--size WxH]\n"); return 2; }
+    }
+    mesh m = {0};
+    if (!load_obj(path, &m)) { fprintf(stderr, "vitra_obj: cannot read a model from %s\n", path); return 1; }
+    vd_connection *conn = vd_connect();
+    if (!conn) { fprintf(stderr, "vitra_obj: no window server\n"); return 1; }
+    const char *base = strrchr(path, '/');
+    char title[128];
+    snprintf(title, sizeof(title), "%s", base ? base + 1 : path);
+    vd_window *win = vd_create_window(conn, width, height, title);
+    vitra_device *dev;
+    if (!win || vitra_device_create(NULL, &dev) != VITRA_OK) { fprintf(stderr, "vitra_obj: cannot start\n"); return 1; }
+    vd_font *font = vd_font_open(VD_FONT_SANS, 13);
+    if (!font) font = vd_font_builtin(1);
+
+    vitra_buffer *vb, *ib;
+    vitra_buffer_desc vd = {sizeof(vd), m.nv * sizeof(vertex), VITRA_BUFFER_VERTEX};
+    vitra_buffer_desc id = {sizeof(id), m.ni * sizeof(uint32_t), VITRA_BUFFER_INDEX};
+    vitra_buffer_create(dev, &vd, m.v, &vb);
+    vitra_buffer_create(dev, &id, m.idx, &ib);
+    vitra_pipeline_desc pd;
+    memset(&pd, 0, sizeof(pd));
+    pd.struct_size = sizeof(pd);
+    pd.vertex_fn = obj_vs;
+    pd.fragment_fn = obj_fs;
+    pd.nvaryings = 3;
+    pd.attributes[0] = (vitra_attribute){VITRA_ATTR_FLOAT3, 0, 0};
+    pd.attributes[1] = (vitra_attribute){VITRA_ATTR_FLOAT3, 0, 12};
+    pd.buffers[0].stride = sizeof(vertex);
+    pd.cull = VITRA_CULL_BACK;
+    pd.depth_test = pd.depth_write = 1;
+    pd.depth_compare = VITRA_COMPARE_LESS;
+    vitra_pipeline *pipe;
+    vitra_swapchain_desc sd = {sizeof(sd), VITRA_SURFACE_WINDOW, win, 0, 0, 0};
+    vitra_swapchain *sc;
+    vitra_cmdlist *list;
+    if (vitra_pipeline_create(dev, &pd, &pipe) != VITRA_OK || vitra_swapchain_create(dev, &sd, &sc) != VITRA_OK ||
+        vitra_cmdlist_create(dev, &list) != VITRA_OK) {
+        fprintf(stderr, "vitra_obj: cannot set up Vitra\n");
+        return 1;
+    }
+    printf("vitra_obj: %s: %u vertices, %u triangles\n", path, m.nv, m.ni / 3);
+    printf("vitra_obj: ready\n");
+    fflush(stdout);
+
+    vitra_texture *depth = NULL;
+    int dw = 0, dh = 0;
+    float yaw = 0.6f, pitch = 0.35f, dist = 3.2f;
+    bool dragging = false, spin = true;
+    int lastx = 0, lasty = 0;
+    double start = now(), last = start, render_ms = 0, shown_ms = 0, fps = 0;
+    int frames = 0;
+    bool running = true;
+    vd_event ev;
+    while (running && (seconds < 0 || now() - start < seconds)) {
+        double t0 = now();
+        if (spin) yaw = 0.6f + (float)(t0 - start) * 0.5f;
+        vitra_texture *target;
+        vitra_swapchain_acquire(sc, &target);
+        int w, h;
+        vitra_texture_size(target, &w, &h);
+        if (w != dw || h != dh) {
+            vitra_texture_destroy(depth);
+            vitra_texture_desc td = {sizeof(td), VITRA_FORMAT_D32F, w, h, 1, 1, VITRA_TEXTURE_DEPTH};
+            vitra_texture_create(dev, &td, &depth);
+            dw = w;
+            dh = h;
+        }
+        scene s;
+        s.eye[0] = dist * cosf(pitch) * sinf(yaw);
+        s.eye[1] = dist * sinf(pitch);
+        s.eye[2] = dist * cosf(pitch) * cosf(yaw);
+        vitra_mat4 view = vitra_look_at(vitra_v3(s.eye[0], s.eye[1], s.eye[2]), vitra_v3(0, 0, 0), vitra_v3(0, 1, 0));
+        s.view_proj = vitra_mat4_mul(vitra_perspective(0.8f, (float)w / (float)h, 0.1f, 50.0f), view);
+        s.model = vitra_mat4_identity();
+        vitra_cmd_reset(list);
+        vitra_pass_desc p;
+        memset(&p, 0, sizeof(p));
+        p.struct_size = sizeof(p);
+        p.color = target;
+        p.color_load = VITRA_LOAD_CLEAR;
+        p.clear_color[0] = 0.11f; p.clear_color[1] = 0.12f; p.clear_color[2] = 0.15f; p.clear_color[3] = 1.0f;
+        p.depth = depth;
+        p.depth_load = VITRA_LOAD_CLEAR;
+        p.depth_store = VITRA_STORE_DONT_CARE;
+        p.clear_depth = 1.0f;
+        vitra_cmd_begin_pass(list, &p);
+        vitra_cmd_set_pipeline(list, pipe);
+        vitra_cmd_set_uniforms(list, 0, &s, sizeof(s));
+        vitra_cmd_set_vertex_buffer(list, 0, vb, 0);
+        vitra_cmd_set_index_buffer(list, ib, 0, VITRA_INDEX_U32);
+        vitra_cmd_draw_indexed(list, m.ni, 1, 0, 0, 0);
+        vitra_cmd_end_pass(list);
+        if (vitra_submit(dev, &list, 1, NULL) != VITRA_OK) { fprintf(stderr, "vitra_obj: submit failed\n"); break; }
+        render_ms += (now() - t0) * 1000.0;
+        char info[160];
+        snprintf(info, sizeof(info), "%u triangles   %.1f ms in Vitra   %.0f fps", m.ni / 3, shown_ms, fps);
+        vd_draw_text(vd_pixels(win), w, h, 12, 8, 0xffd8dce4, font, info);
+        vitra_swapchain_present(sc);
+        frames++;
+        for (bool shown = false; !shown && running;) {
+            if (vd_next_event(conn, &ev, 1000) <= 0) break;
+            switch (ev.type) {
+            case VD_FRAME: shown = true; break;
+            case VD_CLOSE: running = false; break;
+            case VD_CONFIGURE: vd_resize(win, ev.width, ev.height); break;
+            case VD_POINTER_BUTTON:
+                if (ev.button == VD_BTN_LEFT) { dragging = ev.pressed; lastx = ev.x; lasty = ev.y; if (dragging) spin = false; }
+                break;
+            case VD_POINTER_MOTION:
+                if (dragging) {
+                    yaw -= (ev.x - lastx) * 0.01f;
+                    pitch += (ev.y - lasty) * 0.01f;
+                    if (pitch > 1.5f) pitch = 1.5f;
+                    if (pitch < -1.5f) pitch = -1.5f;
+                    lastx = ev.x;
+                    lasty = ev.y;
+                }
+                break;
+            case VD_SCROLL:
+                dist *= ev.dy > 0 ? 1.1f : 1.0f / 1.1f;
+                if (dist < 1.3f) dist = 1.3f;
+                if (dist > 20.0f) dist = 20.0f;
+                break;
+            default: break;
+            }
+        }
+        double tn = now();
+        if (tn - last >= 1.0) {
+            fps = frames / (tn - last);
+            shown_ms = render_ms / frames;
+            printf("vitra_obj: %.1f fps, %.2f ms per frame in Vitra\n", fps, shown_ms);
+            fflush(stdout);
+            frames = 0;
+            render_ms = 0;
+            last = tn;
+        }
+    }
+    vitra_cmdlist_destroy(list);
+    vitra_texture_destroy(depth);
+    vitra_swapchain_destroy(sc);
+    vitra_pipeline_destroy(pipe);
+    vitra_buffer_destroy(vb);
+    vitra_buffer_destroy(ib);
+    vitra_device_destroy(dev);
+    vd_destroy_window(win);
+    vd_disconnect(conn);
+    free(m.v);
+    free(m.idx);
+    return 0;
+}
