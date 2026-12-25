@@ -12,10 +12,14 @@ bound|renew)
         done
     fi
     if [ -n "$dns" ]; then
-        : > /etc/resolv.conf
+        : > /etc/resolv.conf.new
+        if [ -n "$domain" ]; then
+            echo "search $domain" >> /etc/resolv.conf.new
+        fi
         for d in $dns; do
-            echo "nameserver $d" >> /etc/resolv.conf
+            echo "nameserver $d" >> /etc/resolv.conf.new
         done
+        mv /etc/resolv.conf.new /etc/resolv.conf
     fi
     ;;
 esac

@@ -922,9 +922,10 @@ CONFORM_COMMANDS = [
              "grep '^OPTS_SUMMARY:' /tmp/op.out; "
              "/usr/vos/posix-test/mmap/21-1 >/dev/null && "
              "grep -q '0 failed' /tmp/op.out && echo CONFORM_OPTS=O\"\"K\n"),
+    (PROMPT, "/usr/vos/bin/dns_test\n"),
     (PROMPT, "exit\n"),
 ]
-CONFORM_REQUIRED = ["LIBC_TEST_SUMMARY:", "CONFORM_LC=OK", "OPTS_SUMMARY:", "CONFORM_OPTS=OK"]
+CONFORM_REQUIRED = ["LIBC_TEST_SUMMARY:", "CONFORM_LC=OK", "OPTS_SUMMARY:", "CONFORM_OPTS=OK", "[TEST] dns_test: PASS"]
 
 GROUPS = {
     "core": [(in_vsh(CORE_COMMANDS), CORE_REQUIRED), (in_vsh(PERSIST_COMMANDS), PERSIST_REQUIRED)],

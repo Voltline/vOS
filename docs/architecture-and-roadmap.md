@@ -626,9 +626,9 @@ Gemini develops this phase while Claude works on Phases 20 and 21; [work-split.m
   - Baseline (3s timeout, before status 4/5 separation): RISC-V **296 / 370 (80.0%)**, AArch64 **297 / 370 (80.3%)**.
   - Round 4 (`mm_mmap` rejecting `MAP_SHARED | MAP_PRIVATE` with `EINVAL` and checking file `offset + len` `EOVERFLOW`, proper `PTS_UNSUPPORTED`/`PTS_UNTESTED` separation, 6s timer timeout): RISC-V **318 / 356 (89.3%)**, AArch64 **319 / 356 (89.6%)** (14 unsupported/untested; `mq_open`/`mq_send` 0 failures; remaining failures are mainly `mmap` edge cases [8], `timer_settime`/`timer_create` [9], `pthread_rwlock` priority/writer-preference tests [8], and `fork` [4]).
 
-**Step 2: names and terminals.**
-- DNS servers from DHCP are written to `/etc/resolv.conf`, alongside `/etc/hosts`, with tests of `getaddrinfo`.
-- A terminfo database, so `TERM` values beyond the built-in ones work.
+**Step 2: names and terminals (Done).**
+- DHCP (`udhcpc`) writes received DNS servers and search domains atomically into `/etc/resolv.conf`, alongside `/etc/hosts` (`localhost`, `vos`). `/usr/vos/bin/dns_test` verifies `/etc/resolv.conf`, `/etc/hosts`, `AI_NUMERICHOST`, and live UDP DNS resolution through musl's `getaddrinfo` stub resolver.
+- A curated ABI-5 terminfo database (`toolchain/build_terminfo.sh`, 26 terminal descriptions) is installed at `/usr/share/terminfo`, and ncurses is configured with `--with-default-terminfo-dir=/usr/share/terminfo --with-terminfo-dirs=/usr/share/terminfo:/etc/terminfo`. `dns_test` verifies loading non-fallback `TERM` entries (`alacritty`, `rxvt-256color`, `foot`) with 256 colours.
 
 **Step 3: remote access and privilege.**
 - Dropbear as the SSH server and client. Host keys are made on first boot, and the port is forwarded like telnet's.

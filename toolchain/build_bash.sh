@@ -36,8 +36,8 @@ NCURSES_TAR="${THIRD_PARTY}/ncurses-${NCURSES_VER}.tar.gz"
 NCURSES_SRC="${THIRD_PARTY}/ncurses-${NCURSES_VER}"
 NCURSES_BLD="${THIRD_PARTY}/ncurses-${VOS_TAG}-build"
 
-# The stamp marks a build with the pairs fix below, so older sysroots rebuild ncurses once
-NCURSES_STAMP="${SYSROOT_USR}/lib/.ncurses-fallback-pairs"
+# The stamp marks a build with the pairs fix and /usr/share/terminfo search path
+NCURSES_STAMP="${SYSROOT_USR}/lib/.ncurses-terminfo-v2"
 if [ ! -f "${SYSROOT_USR}/lib/libncurses.a" ] || [ ! -f "${NCURSES_STAMP}" ]; then
     if [ ! -f "${NCURSES_TAR}" ]; then
         echo "==> Downloading ncurses ${NCURSES_VER}"
@@ -67,6 +67,8 @@ if [ ! -f "${SYSROOT_USR}/lib/libncurses.a" ] || [ ! -f "${NCURSES_STAMP}" ]; th
             --without-dmalloc \
             --with-abi-version=5 \
             --enable-termcap \
+            --with-default-terminfo-dir=/usr/share/terminfo \
+            --with-terminfo-dirs=/usr/share/terminfo:/etc/terminfo \
             --with-fallbacks=vt100,xterm,xterm-256color,linux,dumb,screen,screen-256color,tmux,tmux-256color \
             --disable-stripping \
             CC="${VOS_CC}" \

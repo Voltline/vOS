@@ -57,6 +57,8 @@ USER_TIMER_TEST_ELF := $(BUILD_DIR)/user_timer_test.elf
 USER_UNIX_TEST_ELF  := $(BUILD_DIR)/user_unix_test.elf
 LIBC_TEST_STAMP     := $(BUILD_DIR)/libc-test/run-libc-test.sh
 POSIX_TEST_STAMP    := $(BUILD_DIR)/posix-test/run-posix-test.sh
+USER_DNS_TEST_ELF   := $(BUILD_DIR)/user_dns_test.elf
+TERMINFO_STAMP      := build/terminfo/x/xterm-256color
 USER_BASH_ELF       := $(BUILD_DIR)/user_bash.elf
 USER_FISH_ELF       := $(BUILD_DIR)/fish-bin/fish
 USER_VIM_ELF        := $(BUILD_DIR)/vim-bin/vim
@@ -221,6 +223,8 @@ USER_ELFS := \
 	$(USER_UNIX_TEST_ELF) \
 	$(LIBC_TEST_STAMP) \
 	$(POSIX_TEST_STAMP) \
+	$(USER_DNS_TEST_ELF) \
+	$(TERMINFO_STAMP) \
 	$(USER_BASH_ELF) \
 	$(USER_VLANG_HELLO_ELF) \
 	$(USER_VLANG_TOOL_ELF) \
@@ -370,6 +374,13 @@ $(LIBC_TEST_STAMP): toolchain/build_libc_test.sh $(MUSL_LIBC) $(BUILTINS_LIB)
 
 $(POSIX_TEST_STAMP): toolchain/build_posix_test.sh $(SHARED_STAMP)
 	./toolchain/build_posix_test.sh
+
+$(TERMINFO_STAMP): toolchain/build_terminfo.sh
+	./toolchain/build_terminfo.sh
+
+$(USER_DNS_TEST_ELF): $(USER_DIR)/apps/dns_test.c $(USER_BASH_ELF) $(MUSL_LIBC) $(BUILTINS_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) -std=c11 -O2 -Wall -Wextra -Werror -I$(SYSROOT)/usr/include/ncurses $< -lncurses -o $@
 
 $(USER_MM_TEST_ELF): $(USER_DIR)/apps/mm_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
@@ -555,6 +566,8 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /usr/vos/bin/unix_test=$(USER_UNIX_TEST_ELF) \
 		--tree /usr/vos/libc-test=$(BUILD_DIR)/libc-test \
 		--tree /usr/vos/posix-test=$(BUILD_DIR)/posix-test \
+		--file /usr/vos/bin/dns_test=$(USER_DNS_TEST_ELF) \
+		--tree /usr/share/terminfo=build/terminfo \
 		--file /usr/vos/bin/boot_test=$(USER_BOOT_TEST_ELF) \
 		--file /usr/vos/bin/vlang_hello=$(USER_VLANG_HELLO_ELF) \
 		--file /usr/vos/bin/vlang_tool=$(USER_VLANG_TOOL_ELF) \
