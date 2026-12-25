@@ -63,6 +63,7 @@ USER_UNIX_TEST_ELF  := $(BUILD_DIR)/user_unix_test.elf
 LIBC_TEST_STAMP     := $(BUILD_DIR)/libc-test/run-libc-test.sh
 POSIX_TEST_STAMP    := $(BUILD_DIR)/posix-test/run-posix-test.sh
 USER_DNS_TEST_ELF   := $(BUILD_DIR)/user_dns_test.elf
+USER_VPROF_ELF      := $(BUILD_DIR)/user_vprof.elf
 USER_DOAS_ELF       := $(BUILD_DIR)/user_doas.elf
 USER_DROPBEAR_ELF   := $(BUILD_DIR)/user_dropbear.elf
 TERMINFO_STAMP      := build/terminfo/x/xterm-256color
@@ -238,6 +239,7 @@ USER_ELFS := \
 	$(LIBC_TEST_STAMP) \
 	$(POSIX_TEST_STAMP) \
 	$(USER_DNS_TEST_ELF) \
+	$(USER_VPROF_ELF) \
 	$(USER_DOAS_ELF) \
 	$(USER_DROPBEAR_ELF) \
 	$(TERMINFO_STAMP) \
@@ -404,6 +406,10 @@ $(TERMINFO_STAMP): toolchain/build_terminfo.sh
 $(USER_DNS_TEST_ELF): $(USER_DIR)/apps/dns_test.c $(USER_BASH_ELF) $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=c11 -O2 -Wall -Wextra -Werror -I$(SYSROOT)/usr/include/ncurses $< -lncurses -o $@
+
+$(USER_VPROF_ELF): $(USER_DIR)/apps/vprof.c $(USER_DIR)/include/vos_fb.h $(MUSL_LIBC) $(BUILTINS_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -o $@
 
 $(USER_DOAS_ELF): toolchain/build_doas.sh $(MUSL_LIBC) $(BUILTINS_LIB)
 	./toolchain/build_doas.sh $@
@@ -617,6 +623,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--tree /usr/vos/libc-test=$(BUILD_DIR)/libc-test \
 		--tree /usr/vos/posix-test=$(BUILD_DIR)/posix-test \
 		--file /usr/vos/bin/dns_test=$(USER_DNS_TEST_ELF) \
+		--file /usr/vos/bin/vprof=$(USER_VPROF_ELF) \
 		--file /usr/bin/doas=$(USER_DOAS_ELF) \
 		--mode /usr/bin/doas=4755 \
 		--file /usr/bin/dropbearmulti=$(USER_DROPBEAR_ELF) \

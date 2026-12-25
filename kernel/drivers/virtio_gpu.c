@@ -115,6 +115,15 @@ struct cmd_cursor {
 #define VOSFB_CURSOR_IMAGE  0x5610UL // struct vosfb_cursor_image
 #define VOSFB_CURSOR_MOVE   0x5611UL // struct vosfb_cursor_pos
 #define VOSFB_DISPLAY_SIZE  0x5612UL // uint32_t[2]: the size the display asks for
+#define VOSFB_FLUSH         0x5613UL // struct vosfb_flush: damage-rect transfer/flush + completion seq
+#define VOSFB_FLUSH_ASYNC   1U
+
+struct vosfb_flush {
+    uint32_t x, y, w, h;
+    uint32_t flags;
+    uint32_t seq;
+    uint32_t completed_seq;
+};
 
 struct fb_bitfield {
     uint32_t offset, length, msb_right;
@@ -167,6 +176,9 @@ static paddr_t cursor_mem;
 
 static bool sync_done;
 static int flush_inflight;
+static uint32_t flush_seq;
+static uint32_t flush_completed_seq;
+static bool explicit_flush;    // Caller drives flushes via VOSFB_FLUSH; skip 30 Hz full-screen tick
 static uint16_t cursor_next;   // Next cursor queue descriptor
 static int cursor_inflight;
 static bool display_changed;   // The host asked for another size
@@ -193,6 +205,10 @@ static void reap_locked(void)
             sync_done = true;
         } else {
             flush_inflight--;
+            if (id == CTRL_FLUSH) {
+                flush_completed_seq = flush_seq;
+                proc_wakeup_io(&flush_completed_seq);
+            }
         }
     }
     while (virtq_pop(&cursorq, &id, NULL)) {
@@ -229,24 +245,48 @@ static void hdr(void *cmd, uint32_t type)
     h->type = type;
 }
 
-// Queue a transfer of the whole framebuffer and a flush, without waiting.
-static void push_frame_locked(void)
+// Queue a transfer of a clipped rectangle and a flush, without waiting.
+static uint32_t push_rect_locked(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
 {
+    if (w == 0 || h == 0) {
+        x = 0;
+        y = 0;
+        w = fb_w;
+        h = fb_h;
+    } else {
+        if (x >= fb_w || y >= fb_h) {
+            return flush_seq;
+        }
+        if (w > fb_w - x) {
+            w = fb_w - x;
+        }
+        if (h > fb_h - y) {
+            h = fb_h - y;
+        }
+    }
     struct cmd_transfer_2d *t = (struct cmd_transfer_2d *)SLOT(CTRL_XFER);
     hdr(t, CMD_TRANSFER_TO_HOST_2D);
-    t->r = (struct gpu_rect){0, 0, fb_w, fb_h};
-    t->offset = 0;
+    t->r = (struct gpu_rect){x, y, w, h};
+    t->offset = ((uint64_t)y * fb_w + x) * 4ULL;
     t->resource_id = FB_RESOURCE;
     t->padding = 0;
     struct cmd_flush *f = (struct cmd_flush *)SLOT(CTRL_FLUSH);
     hdr(f, CMD_RESOURCE_FLUSH);
-    f->r = (struct gpu_rect){0, 0, fb_w, fb_h};
+    f->r = (struct gpu_rect){x, y, w, h};
     f->resource_id = FB_RESOURCE;
     f->padding = 0;
+    flush_seq++;
     flush_inflight += 2;
     chain(CTRL_XFER, t, sizeof(*t), SLOT(CTRL_XFER + 1), sizeof(struct gpu_hdr));
     chain(CTRL_FLUSH, f, sizeof(*f), SLOT(CTRL_FLUSH + 1), sizeof(struct gpu_hdr));
     virtio_mmio_notify(&gpu, 0);
+    return flush_seq;
+}
+
+// Queue a transfer of the whole framebuffer and a flush, without waiting.
+static void push_frame_locked(void)
+{
+    (void)push_rect_locked(0, 0, fb_w, fb_h);
 }
 
 static void wait_frames_locked(void)
@@ -412,7 +452,10 @@ void virtio_gpu_tick(void)
         }
     }
     bool in_use = fb_node && __atomic_load_n(&fb_node->refcount, __ATOMIC_RELAXED) > fb_idle_refs;
-    if ((in_use || fb_dirty) && flush_inflight == 0) {
+    if (!in_use) {
+        explicit_flush = false;
+    }
+    if ((fb_dirty || (in_use && !explicit_flush)) && flush_inflight == 0) {
         fb_dirty = false;
         push_frame_locked();
     }
@@ -629,6 +672,26 @@ static int fb_ioctl(struct vnode *vn, unsigned long req, vaddr_t arg)
         uint32_t size[2] = {want_w ? want_w : fb_w, want_h ? want_h : fb_h};
         spin_unlock(&gpu_lock);
         return copy_to_user(p->root_pt, arg, size, sizeof(size)) ? 0 : -EFAULT;
+    }
+    case VOSFB_FLUSH: {
+        struct vosfb_flush fl;
+        if (!copy_from_user(p->root_pt, &fl, arg, sizeof(fl))) {
+            return -EFAULT;
+        }
+        spin_lock(&gpu_lock);
+        explicit_flush = true;
+        reap_locked();
+        wait_frames_locked();
+        fl.seq = push_rect_locked(fl.x, fl.y, fl.w, fl.h);
+        if (!(fl.flags & VOSFB_FLUSH_ASYNC)) {
+            wait_frames_locked();
+        } else {
+            reap_locked();
+        }
+        fl.completed_seq = flush_completed_seq;
+        fb_dirty = false;
+        spin_unlock(&gpu_lock);
+        return copy_to_user(p->root_pt, arg, &fl, sizeof(fl)) ? 0 : -EFAULT;
     }
     default:
         return -ENOTTY;
