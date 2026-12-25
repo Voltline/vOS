@@ -568,6 +568,13 @@ USERS_COMMANDS = [
     ("U12=", ""),
     (PROMPT, lambda port: "echo U13=" + ("accepted" if telnet_login(port, "alice", "secret") else 'refu""sed') + "\n"),
     ("U13=", ""),
+    # OpenDoas: config check, root nopass, vos (:users) allowed with password, alice denied.
+    (PROMPT, "doas -C /etc/doas.conf && doas id -un | sed s/^/U15=/\n"),
+    (PROMPT, "su -s /bin/sh -c 'doas id -un 2>/dev/null || echo U16=de\"\"nied' alice\n"),
+    (PROMPT, "su - vos\n"),
+    (USER_PROMPT, "doas id -un | sed s/^/U17=/\n"),
+    ("password: ", "vos\n"),
+    ("U17=root", "exit\n"),
     (PROMPT, "deluser --remove-home alice; cat /etc/passwd /etc/shadow /etc/group | grep -c alice | sed s/^/U10=/; "
              "ls /home | tr '\\n' ' ' | sed 's/^/U11=/'; echo\n"),
     (PROMPT, "exit\n"),
@@ -575,7 +582,8 @@ USERS_COMMANDS = [
 USERS_REQUIRED = ["U1=/home/alice:/bin/fish", "U2=alice", "U3=-rw------- root -rwsr-xr-x root ", "U4=noshadow",
                   "U5=nowrite", "U6=nokill", "U7=noexe", "U8=/bin/busybox", "U9=alice", "su: incorrect password",
                   "U12=ok", "U13=refused", "U10=0", "U11=calc.vl vos ",
-                  "U14=uid=1001(alice) gid=1001(alice) groups=1001(alice)"]
+                  "U14=uid=1001(alice) gid=1001(alice) groups=1001(alice)",
+                  "U15=root", "U16=denied", "U17=root"]
 
 
 # ===== Graphics and input (Phase 20): QEMU gets a GPU, a keyboard, a tablet, and a QMP socket =====

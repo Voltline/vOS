@@ -58,6 +58,7 @@ USER_UNIX_TEST_ELF  := $(BUILD_DIR)/user_unix_test.elf
 LIBC_TEST_STAMP     := $(BUILD_DIR)/libc-test/run-libc-test.sh
 POSIX_TEST_STAMP    := $(BUILD_DIR)/posix-test/run-posix-test.sh
 USER_DNS_TEST_ELF   := $(BUILD_DIR)/user_dns_test.elf
+USER_DOAS_ELF       := $(BUILD_DIR)/user_doas.elf
 TERMINFO_STAMP      := build/terminfo/x/xterm-256color
 USER_BASH_ELF       := $(BUILD_DIR)/user_bash.elf
 USER_FISH_ELF       := $(BUILD_DIR)/fish-bin/fish
@@ -224,6 +225,7 @@ USER_ELFS := \
 	$(LIBC_TEST_STAMP) \
 	$(POSIX_TEST_STAMP) \
 	$(USER_DNS_TEST_ELF) \
+	$(USER_DOAS_ELF) \
 	$(TERMINFO_STAMP) \
 	$(USER_BASH_ELF) \
 	$(USER_VLANG_HELLO_ELF) \
@@ -381,6 +383,9 @@ $(TERMINFO_STAMP): toolchain/build_terminfo.sh
 $(USER_DNS_TEST_ELF): $(USER_DIR)/apps/dns_test.c $(USER_BASH_ELF) $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=c11 -O2 -Wall -Wextra -Werror -I$(SYSROOT)/usr/include/ncurses $< -lncurses -o $@
+
+$(USER_DOAS_ELF): toolchain/build_doas.sh $(MUSL_LIBC) $(BUILTINS_LIB)
+	./toolchain/build_doas.sh $@
 
 $(USER_MM_TEST_ELF): $(USER_DIR)/apps/mm_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
@@ -569,6 +574,8 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--tree /usr/vos/libc-test=$(BUILD_DIR)/libc-test \
 		--tree /usr/vos/posix-test=$(BUILD_DIR)/posix-test \
 		--file /usr/vos/bin/dns_test=$(USER_DNS_TEST_ELF) \
+		--file /usr/bin/doas=$(USER_DOAS_ELF) \
+		--mode /usr/bin/doas=4755 \
 		--tree /usr/share/terminfo=build/terminfo \
 		--file /usr/vos/bin/boot_test=$(USER_BOOT_TEST_ELF) \
 		--file /usr/vos/bin/vlang_hello=$(USER_VLANG_HELLO_ELF) \
@@ -589,6 +596,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--tree /etc=$(USER_DIR)/etc \
 		--mode /etc/shadow=0600 \
 		--mode /etc/gshadow=0600 \
+		--mode /etc/doas.conf=0600 \
 		--mode /bin/busybox=4755 \
 		--symlink /etc/mtab=/proc/mounts \
 		--tree /root=$(USER_DIR)/root \
@@ -613,6 +621,7 @@ $(BRINGUP_IMG): $(BUILD_DIR)/user_test_init.elf $(ARCH_TEST_ELFS) $(USER_ETC) to
 		--tree /etc=$(USER_DIR)/etc \
 		--mode /etc/shadow=0600 \
 		--mode /etc/gshadow=0600 \
+		--mode /etc/doas.conf=0600 \
 		--symlink /etc/mtab=/proc/mounts \
 		--tree /root=$(USER_DIR)/root
 
