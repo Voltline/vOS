@@ -131,9 +131,22 @@ vitra_result vt_shade_vertices(vt_pass *pass, const vt_draw *d, vt_vertex **out,
         span = (uint32_t)(mx - mn + 1);
         if (span > 2 * n + 64) { ranged = false; span = n; }
     }
-    vt_vertex *v = malloc((size_t)span * inst * sizeof(*v));
-    uint32_t *l = malloc((size_t)n * inst * sizeof(*l));
-    if (!v || !l) { free(v); free(l); return VITRA_ERROR_OUT_OF_MEMORY; }
+    vitra_device *dev = pass->dev;
+    size_t vsize = (size_t)span * inst * sizeof(vt_vertex), lsize = (size_t)n * inst * sizeof(uint32_t);
+    if (vsize > dev->vcache_size) {
+        void *p = realloc(dev->vcache, vsize);
+        if (!p) return VITRA_ERROR_OUT_OF_MEMORY;
+        dev->vcache = p;
+        dev->vcache_size = vsize;
+    }
+    if (lsize > dev->lcache_size) {
+        void *p = realloc(dev->lcache, lsize);
+        if (!p) return VITRA_ERROR_OUT_OF_MEMORY;
+        dev->lcache = p;
+        dev->lcache_size = lsize;
+    }
+    vt_vertex *v = dev->vcache;
+    uint32_t *l = dev->lcache;
     shade_job job = {&f, v, span, lo, ranged, (uint64_t)span * inst, false};
     uint32_t chunks = (uint32_t)((job.total + CHUNK - 1) / CHUNK);
     vt_pool_run(pass->dev->pool, chunks, shade_chunk, &job);

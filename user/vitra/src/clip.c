@@ -146,6 +146,12 @@ void vt_assemble(vt_pass *pass, uint32_t draw, const vt_vertex *verts, const uin
     uint32_t chunks = (total + CHUNK - 1) / CHUNK;
     vt_tri_sink *sinks = calloc(chunks, sizeof(*sinks));
     if (!sinks) { pass->error = VITRA_ERROR_OUT_OF_MEMORY; return; }
+    // Each chunk starts with a block from the device's cache (or a new one) of VT_BLOCK triangles
+    vitra_device *dev = pass->dev;
+    for (uint32_t c = 0; c < chunks; c++) {
+        sinks[c].tris = dev->nfree_blocks ? dev->free_blocks[--dev->nfree_blocks] : malloc(VT_BLOCK * sizeof(vt_tri));
+        sinks[c].cap = sinks[c].tris ? VT_BLOCK : 0;
+    }
     assemble_job job = {pass, draw, verts, list, per, per_tris, total, strip, sinks};
     vt_pool_run(pass->dev->pool, chunks, assemble_chunk, &job);
     // Keep each chunk's storage and point at its triangles: copying them would cost more than setup
@@ -162,13 +168,23 @@ void vt_assemble(vt_pass *pass, uint32_t draw, const vt_vertex *verts, const uin
         uint32_t cap = pass->cap_blocks ? pass->cap_blocks : 64;
         while (cap < pass->nblocks + chunks) cap *= 2;
         vt_tri **bl = realloc(pass->blocks, (size_t)cap * sizeof(*bl));
-        if (bl) { pass->blocks = bl; pass->cap_blocks = cap; } else ok = false;
+        if (bl) pass->blocks = bl;
+        uint32_t *bc = realloc(pass->block_cap, (size_t)cap * sizeof(*bc));
+        if (bc) pass->block_cap = bc;
+        if (bl && bc) pass->cap_blocks = cap; else ok = false;
+    }
+    // The device keeps up to as many free blocks as the busiest pass so far used
+    if (dev->cap_free_blocks < pass->nblocks + chunks) {
+        uint32_t cap = pass->nblocks + chunks;
+        vt_tri **fb = realloc(dev->free_blocks, (size_t)cap * sizeof(*fb));
+        if (fb) { dev->free_blocks = fb; dev->cap_free_blocks = cap; }
     }
     for (uint32_t c = 0; c < chunks; c++) {
         vt_tri_sink *s = &sinks[c];
         if (s->failed) ok = false;
         if (!ok) { free(s->tris); continue; }
         if (!s->tris) continue;
+        pass->block_cap[pass->nblocks] = s->cap;
         pass->blocks[pass->nblocks++] = s->tris;
         for (uint32_t i = 0; i < s->n; i++) {
             pass->tri[pass->ntris] = &s->tris[i];

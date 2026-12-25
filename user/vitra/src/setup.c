@@ -51,7 +51,7 @@ void vt_setup_triangle(vt_tri_sink *sink, const vt_pass *pass, uint32_t draw, co
     if (maxy > d->scissor[3] - 1) maxy = d->scissor[3] - 1;
     if (minx > maxx || miny > maxy) return;
     if (sink->n == sink->cap) {
-        uint32_t cap = sink->cap ? sink->cap * 2 : 320;
+        uint32_t cap = sink->cap ? sink->cap * 2 : VT_BLOCK;
         vt_tri *t = realloc(sink->tris, (size_t)cap * sizeof(*t));
         if (!t) { sink->failed = true; return; }
         sink->tris = t;

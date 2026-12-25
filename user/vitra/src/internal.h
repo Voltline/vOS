@@ -28,7 +28,15 @@ struct vitra_device {
     vt_pool *pool;
     vt_worker *worker;          // [workers]: per-thread tile buffers and scratch
     char renderer[96];
+    // Memory kept from pass to pass, so that a frame does not map and fault in fresh pages:
+    // the vertex shader's output and triangle list, and free triangle blocks of VT_BLOCK
+    void *vcache, *lcache;
+    size_t vcache_size, lcache_size;
+    struct vt_tri **free_blocks;
+    uint32_t nfree_blocks, cap_free_blocks;
 };
+
+#define VT_BLOCK 320            // triangles per cached block (an assembly chunk is 256)
 
 struct vitra_buffer {
     vitra_device *dev;
@@ -128,7 +136,7 @@ typedef struct {                // a vertex after clipping and the viewport tran
     float var[VT_MAX_VARYINGS]; // as the vertex shader wrote them (setup divides by w)
 } vt_wvertex;
 
-typedef struct {                // a triangle after setup, as the tile rasterizer reads it
+typedef struct vt_tri {         // a triangle after setup, as the tile rasterizer reads it
     int32_t x[3], y[3];         // 28.4 window coordinates
     int32_t minx, miny, maxx, maxy; // bounding box in pixels, inclusive, clipped to the scissor
     int64_t a[3], b[3], c[3];   // edge functions e(x,y) = a*x + b*y + c in 28.4, top-left bias in c
@@ -155,6 +163,7 @@ typedef struct {
     vt_tri **tri;               // every set-up triangle in submission order, pointing into blocks
     uint32_t ntris, cap_tris;
     vt_tri **blocks;            // the storage of the triangles (one block per assembly chunk)
+    uint32_t *block_cap;        // each block's size in triangles: VT_BLOCK ones go back to the device
     uint32_t nblocks, cap_blocks;
     vt_bin *bins;               // [tiles_x * tiles_y]
     vitra_result error;
@@ -182,7 +191,8 @@ void vt_pool_destroy(vt_pool *pool);
 
 // vertex.c (V2): shades the vertices a draw uses. For a non-indexed draw, out[i] is vertex
 // call.first + i; for an indexed one, the vertex index_out[i] names. Returns the triangles'
-// vertex list (indices into out) through *list and *nlist; the caller frees *out, *list.
+// vertex list (indices into out) through *list and *nlist. Both live in the device's caches
+// and stay valid until the next call.
 vitra_result vt_shade_vertices(vt_pass *pass, const vt_draw *d, vt_vertex **out, uint32_t **list, uint32_t *nlist);
 
 // clip.c (V2): assembles triangles from `list` (3 per triangle for TRIANGLES, a strip for

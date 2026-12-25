@@ -62,6 +62,10 @@ void vitra_device_destroy(vitra_device *dev)
 {
     if (!dev) return;
     vt_pool_destroy(dev->pool);
+    for (uint32_t i = 0; i < dev->nfree_blocks; i++) free(dev->free_blocks[i]);
+    free(dev->free_blocks);
+    free(dev->vcache);
+    free(dev->lcache);
     free(dev->worker);
     free(dev);
 }

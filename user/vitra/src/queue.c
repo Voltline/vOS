@@ -208,8 +208,13 @@ static void pass_free(vt_pass *p)
     }
     free(p->bins);
     free(p->draws);
-    for (uint32_t i = 0; i < p->nblocks; i++) free(p->blocks[i]);
+    vitra_device *dev = p->dev;
+    for (uint32_t i = 0; i < p->nblocks; i++) {
+        if (p->block_cap[i] == VT_BLOCK && dev->nfree_blocks < dev->cap_free_blocks) dev->free_blocks[dev->nfree_blocks++] = p->blocks[i];
+        else free(p->blocks[i]);
+    }
     free(p->blocks);
+    free(p->block_cap);
     free(p->tri);
     memset(p, 0, sizeof(*p));
 }
@@ -224,14 +229,15 @@ static double seconds(void)
 static vitra_result pass_run(vt_pass *p)
 {
     double t0 = p->dev->stats ? seconds() : 0;
+    double shade = 0;
     for (uint32_t i = 0; i < p->ndraws && p->error == VITRA_OK; i++) {
         vt_vertex *verts = NULL;
         uint32_t *list = NULL, nlist = 0;
+        double ts = p->dev->stats ? seconds() : 0;
         vitra_result r = vt_shade_vertices(p, &p->draws[i], &verts, &list, &nlist);
+        if (p->dev->stats) shade += seconds() - ts;
         if (r == VITRA_OK && nlist > 0) vt_assemble(p, i, verts, list, nlist);
         else if (r != VITRA_OK) p->error = r;
-        free(verts);
-        free(list);
     }
     if (p->error != VITRA_OK) return p->error;
     double t1 = p->dev->stats ? seconds() : 0;
@@ -239,8 +245,9 @@ static vitra_result pass_run(vt_pass *p)
     if (p->dev->stats) {
         uint64_t binned = 0;
         for (int i = 0; i < p->tiles_x * p->tiles_y; i++) binned += p->bins[i].count;
-        fprintf(stderr, "vitra: pass %dx%d: %u draws, %u triangles (%llu binned), front end %.2f ms, tiles %.2f ms\n",
-                p->width, p->height, p->ndraws, p->ntris, (unsigned long long)binned, (t1 - t0) * 1e3, (seconds() - t1) * 1e3);
+        fprintf(stderr, "vitra: pass %dx%d: %u draws, %u triangles (%llu binned), front end %.2f ms (vertices %.2f), tiles %.2f ms\n",
+                p->width, p->height, p->ndraws, p->ntris, (unsigned long long)binned, (t1 - t0) * 1e3, shade * 1e3,
+                (seconds() - t1) * 1e3);
     }
     return p->error;
 }
