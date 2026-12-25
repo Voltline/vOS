@@ -59,6 +59,7 @@ LIBC_TEST_STAMP     := $(BUILD_DIR)/libc-test/run-libc-test.sh
 POSIX_TEST_STAMP    := $(BUILD_DIR)/posix-test/run-posix-test.sh
 USER_DNS_TEST_ELF   := $(BUILD_DIR)/user_dns_test.elf
 USER_DOAS_ELF       := $(BUILD_DIR)/user_doas.elf
+USER_DROPBEAR_ELF   := $(BUILD_DIR)/user_dropbear.elf
 TERMINFO_STAMP      := build/terminfo/x/xterm-256color
 USER_BASH_ELF       := $(BUILD_DIR)/user_bash.elf
 USER_FISH_ELF       := $(BUILD_DIR)/fish-bin/fish
@@ -226,6 +227,7 @@ USER_ELFS := \
 	$(POSIX_TEST_STAMP) \
 	$(USER_DNS_TEST_ELF) \
 	$(USER_DOAS_ELF) \
+	$(USER_DROPBEAR_ELF) \
 	$(TERMINFO_STAMP) \
 	$(USER_BASH_ELF) \
 	$(USER_VLANG_HELLO_ELF) \
@@ -245,14 +247,15 @@ USER_ELFS := \
 	$(USER_VSH_ELF) \
 	$(USER_BUSYBOX_ELF)
 
-# `telnet localhost 2323` on the host reaches telnetd in vOS while `make run` is running.
+# `telnet localhost 2323` and `ssh -p 2222 root@localhost` reach telnetd/dropbear while `make run` is running.
 TELNET_PORT ?= 2323
+SSH_PORT ?= 2222
 # Harts and memory for `make run`; the kernel supports up to 8 harts and uses up to 4 GiB.
 SMP ?= 2
 MEM ?= 512M
 QEMU_DEVICES := -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
                 -device virtio-blk-device,drive=hd0 \
-                -netdev user,id=net0,hostfwd=tcp:127.0.0.1:$(TELNET_PORT)-:23 \
+                -netdev user,id=net0,hostfwd=tcp:127.0.0.1:$(TELNET_PORT)-:23,hostfwd=tcp:127.0.0.1:$(SSH_PORT)-:22 \
                 -device virtio-net-device,netdev=net0
 ifeq ($(ARCH),aarch64)
 # On an Apple Silicon host, run at native speed under the Hypervisor framework.
@@ -386,6 +389,9 @@ $(USER_DNS_TEST_ELF): $(USER_DIR)/apps/dns_test.c $(USER_BASH_ELF) $(MUSL_LIBC) 
 
 $(USER_DOAS_ELF): toolchain/build_doas.sh $(MUSL_LIBC) $(BUILTINS_LIB)
 	./toolchain/build_doas.sh $@
+
+$(USER_DROPBEAR_ELF): toolchain/build_dropbear.sh $(MUSL_LIBC) $(BUILTINS_LIB)
+	./toolchain/build_dropbear.sh $@
 
 $(USER_MM_TEST_ELF): $(USER_DIR)/apps/mm_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
@@ -576,6 +582,13 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /usr/vos/bin/dns_test=$(USER_DNS_TEST_ELF) \
 		--file /usr/bin/doas=$(USER_DOAS_ELF) \
 		--mode /usr/bin/doas=4755 \
+		--file /usr/bin/dropbearmulti=$(USER_DROPBEAR_ELF) \
+		--symlink /usr/bin/dropbear=/usr/bin/dropbearmulti \
+		--symlink /usr/sbin/dropbear=/usr/bin/dropbearmulti \
+		--symlink /usr/bin/dbclient=/usr/bin/dropbearmulti \
+		--symlink /usr/bin/ssh=/usr/bin/dropbearmulti \
+		--symlink /usr/bin/dropbearkey=/usr/bin/dropbearmulti \
+		--symlink /usr/bin/scp=/usr/bin/dropbearmulti \
 		--tree /usr/share/terminfo=build/terminfo \
 		--file /usr/vos/bin/boot_test=$(USER_BOOT_TEST_ELF) \
 		--file /usr/vos/bin/vlang_hello=$(USER_VLANG_HELLO_ELF) \

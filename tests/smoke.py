@@ -966,6 +966,42 @@ CONFORM_COMMANDS = [
 ]
 CONFORM_REQUIRED = ["LIBC_TEST_SUMMARY:", "CONFORM_LC=OK", "OPTS_SUMMARY:", "CONFORM_OPTS=OK", "[TEST] dns_test: PASS"]
 
+# Dropbear SSH (Phase 22 step 3): host key generation, loopback ssh/scp, host-forwarded banner, and key persistence across reboot.
+SSH_HOST_PORT = 0
+
+
+def ssh_banner_check(_port: int) -> str:
+    """Connect to QEMU's forwarded SSH port from the host and verify Dropbear's SSH-2.0 banner."""
+    ok = False
+    try:
+        with socket.create_connection(("127.0.0.1", SSH_HOST_PORT), timeout=5) as s:
+            s.settimeout(5)
+            banner = s.recv(128).decode("ascii", errors="replace")
+            ok = banner.startswith("SSH-2.0-dropbear")
+    except OSError:
+        ok = False
+    return "echo SSH_FWD=" + ('o""k' if ok else "failed") + "\n"
+
+
+SSH_COMMANDS = [
+    (PROMPT, "ls -l /etc/dropbear/dropbear_ed25519_host_key && "
+             "md5sum /etc/dropbear/dropbear_ed25519_host_key > /root/hk1 && echo SSH_KEY=o\"\"k\n"),
+    (PROMPT, "DROPBEAR_PASSWORD=vos ssh -y root@127.0.0.1 'echo SSH_ROOT=ok:$(id -un)'\n"),
+    (PROMPT, "DROPBEAR_PASSWORD=vos ssh -y vos@127.0.0.1 'echo SSH_VOS=ok:$(id -un)'\n"),
+    (PROMPT, "DROPBEAR_PASSWORD=vos scp /etc/hostname root@127.0.0.1:/tmp/scp_host && "
+             "cmp -s /etc/hostname /tmp/scp_host && echo SSH_SCP=o\"\"k\n"),
+    (PROMPT, ssh_banner_check),
+    ("SSH_FWD=", "exit\n"),
+]
+SSH_REQUIRED = ["SSH_KEY=ok", "SSH_ROOT=ok:root", "SSH_VOS=ok:vos", "SSH_SCP=ok", "SSH_FWD=ok"]
+
+SSH_REBOOT_COMMANDS = [
+    (PROMPT, "md5sum /etc/dropbear/dropbear_ed25519_host_key > /tmp/hk2 && "
+             "cmp -s /root/hk1 /tmp/hk2 && echo SSH_PERSIST=o\"\"k\n"),
+    (PROMPT, "exit\n"),
+]
+SSH_REBOOT_REQUIRED = ["SSH_PERSIST=ok"]
+
 GROUPS = {
     "core": [(in_vsh(CORE_COMMANDS), CORE_REQUIRED), (in_vsh(PERSIST_COMMANDS), PERSIST_REQUIRED)],
     "posix": [(in_vsh(POSIX_COMMANDS), POSIX_REQUIRED)],
@@ -983,6 +1019,7 @@ GROUPS = {
     "toolchain": [(in_vsh(TOOLCHAIN_COMMANDS), TOOLCHAIN_REQUIRED)],
     "extras": [(EXTRAS_COMMANDS, EXTRAS_REQUIRED)],
     "conform": [(CONFORM_COMMANDS, CONFORM_REQUIRED)],
+    "ssh": [(SSH_COMMANDS, SSH_REQUIRED), (SSH_REBOOT_COMMANDS, SSH_REBOOT_REQUIRED)],
     "users": [(USERS_COMMANDS, USERS_REQUIRED)],
     "gui": [(GUI_COMMANDS, GUI_REQUIRED)],
 }
@@ -1005,15 +1042,19 @@ def qemu_machine() -> list:
 
 def run_boot(kernel_elf: str, disk_img: str, commands: list, timeouts: tuple = (BOOT_TIMEOUT, IDLE_TIMEOUT),
              gui: bool = False) -> str:
-    global QMP_PATH
+    global QMP_PATH, SSH_HOST_PORT
     commands = BOOT_PREFIX + list(commands) + BOOT_SUFFIX
     extra = []
     if gui:
         QMP_PATH = os.path.join(os.path.dirname(disk_img), "qmp.sock")
         extra = GUI_DEVICES + ["-qmp", f"unix:{QMP_PATH},server=on,wait=off"]
-    with socket.socket() as probe:  # A free host port for telnet into the guest
+    with socket.socket() as probe:  # Free host ports for telnet and SSH into the guest
         probe.bind(("127.0.0.1", 0))
         telnet_port = probe.getsockname()[1]
+    with socket.socket() as probe2:
+        probe2.bind(("127.0.0.1", 0))
+        ssh_port = probe2.getsockname()[1]
+    SSH_HOST_PORT = ssh_port
     proc = subprocess.Popen(
         qemu_machine() + [
             "-smp", os.environ.get("VOS_SMP", "2"),  # Harts and memory can be varied per run
@@ -1023,7 +1064,7 @@ def run_boot(kernel_elf: str, disk_img: str, commands: list, timeouts: tuple = (
             "-drive", f"file={disk_img},format=raw,if=none,id=hd0",
             "-device", "virtio-blk-device,drive=hd0",
             # 10.0.2.100:7 echoes what a connection sends: QEMU runs cat for each one.
-            "-netdev", f"user,id=net0,guestfwd=tcp:10.0.2.100:7-cmd:cat,hostfwd=tcp:127.0.0.1:{telnet_port}-:23",
+            "-netdev", f"user,id=net0,guestfwd=tcp:10.0.2.100:7-cmd:cat,hostfwd=tcp:127.0.0.1:{telnet_port}-:23,hostfwd=tcp:127.0.0.1:{ssh_port}-:22",
             "-device", "virtio-net-device,netdev=net0",
             "-kernel", kernel_elf,
         ] + extra,

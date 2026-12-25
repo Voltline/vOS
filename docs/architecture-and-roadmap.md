@@ -637,9 +637,9 @@ Gemini develops this phase while Claude works on Phases 20 and 21; [work-split.m
 - DHCP (`udhcpc`) writes received DNS servers and search domains atomically into `/etc/resolv.conf`, alongside `/etc/hosts` (`localhost`, `vos`). `/usr/vos/bin/dns_test` verifies `/etc/resolv.conf`, `/etc/hosts`, `AI_NUMERICHOST`, and live UDP DNS resolution through musl's `getaddrinfo` stub resolver.
 - A curated ABI-5 terminfo database (`toolchain/build_terminfo.sh`, 26 terminal descriptions) is installed at `/usr/share/terminfo`, and ncurses is configured with `--with-default-terminfo-dir=/usr/share/terminfo --with-terminfo-dirs=/usr/share/terminfo:/etc/terminfo`. `dns_test` verifies loading non-fallback `TERM` entries (`alacritty`, `rxvt-256color`, `foot`) with 256 colours.
 
-**Step 3: remote access and privilege.**
-- Dropbear as the SSH server and client. Host keys are made on first boot, and the port is forwarded like telnet's.
-- OpenDoas, configured by `/etc/doas.conf`.
+**Step 3: remote access and privilege (Done).**
+- Dropbear 2024.86 (`toolchain/build_dropbear.sh`, multi-call static binary: `dropbear`, `dbclient`/`ssh`, `dropbearkey`, `scp`). `/etc/rc` generates `/etc/dropbear/dropbear_ed25519_host_key` on first boot and starts `dropbear -p 22`; `make run` forwards `127.0.0.1:2222` to port 22 (`SSH_PORT=2222`). Covered by the `ssh` smoke group (loopback `ssh` as `root` and `vos`, `scp`, forwarded banner check, and host-key persistence across reboot).
+- OpenDoas 6.8.2 (`toolchain/build_doas.sh`, setuid `/usr/bin/doas`, `/etc/doas.conf` permitting `:users` as root and `nopass root`). Covered by the `users` smoke group.
 
 **Step 4: faster native compiling.**
 - clang built at `-O2` with ThinLTO, linked with mimalloc.
