@@ -34,14 +34,20 @@ struct page_cache {
     uint8_t *dirty; // May have been modified through a shared mapping
     size_t slots;
     size_t used;
+    uint64_t last_used; // Monotonic touch counter for LRU eviction
 };
 
 static struct page_cache *caches = NULL;
 static size_t cached_pages = 0;
+static uint64_t cache_clock = 0;
 
 static uint8_t *cache_lookup(const struct vnode *vn, size_t index)
 {
-    return vn->cache && index < vn->cache->slots ? vn->cache->pages[index] : NULL;
+    if (!vn->cache || index >= vn->cache->slots || !vn->cache->pages[index]) {
+        return NULL;
+    }
+    vn->cache->last_used = ++cache_clock;
+    return vn->cache->pages[index];
 }
 
 static void cache_remove(struct page_cache *c, size_t index)
@@ -80,17 +86,34 @@ static void cache_drop_from(struct vnode *vn, size_t index)
 
 static void shrink_locked(size_t target)
 {
-    struct page_cache *next;
-    for (struct page_cache *c = caches; c && target > 0; c = next) {
-        next = c->next;
-        for (size_t i = 0; i < c->slots && target > 0; i++) {
-            if (c->pages[i] && !c->dirty[i] && page_refs((paddr_t)(uintptr_t)c->pages[i]) == 1) {
-                cache_remove(c, i);
+    // Reclaim from the least-recently-used clean caches first, keeping hot executables
+    // (such as clang) and frequently read headers in RAM across runs.
+    while (target > 0) {
+        struct page_cache *victim = NULL;
+        for (struct page_cache *c = caches; c; c = c->next) {
+            bool has_reclaimable = false;
+            for (size_t i = 0; i < c->slots; i++) {
+                if (c->pages[i] && !c->dirty[i] && page_refs((paddr_t)(uintptr_t)c->pages[i]) == 1) {
+                    has_reclaimable = true;
+                    break;
+                }
+            }
+            if (has_reclaimable && (!victim || c->last_used < victim->last_used)) {
+                victim = c;
+            }
+        }
+        if (!victim) {
+            break;
+        }
+        for (size_t i = 0; i < victim->slots && target > 0; i++) {
+            if (victim->pages[i] && !victim->dirty[i] &&
+                page_refs((paddr_t)(uintptr_t)victim->pages[i]) == 1) {
+                cache_remove(victim, i);
                 target--;
             }
         }
-        if (c->used == 0) {
-            cache_drop_from(c->vn, 0);
+        if (victim->used == 0) {
+            cache_drop_from(victim->vn, 0);
         }
     }
 }
@@ -141,6 +164,7 @@ static int cache_load(struct vnode *vn, size_t index, uint8_t **out)
     }
     c->pages[index] = page;
     c->used++;
+    c->last_used = ++cache_clock;
     cached_pages++;
     *out = page;
     return 0;
@@ -1625,9 +1649,44 @@ ssize_t vfs_pread(struct file *f, void *buf, size_t len, size_t offset)
         return vn->ops->read(vn, offset, buf, len, f->flags);
     }
     mutex_lock(&fs_mutex);
-    ssize_t n = vn->ops->read(vn, offset, buf, len, f->flags);
-    if (n > 0) {
-        cache_overlay(vn, offset, (uint8_t *)buf, (size_t)n, false);
+    ssize_t n = 0;
+    if (vn->dev == DEV_DISK && vn->type == VNODE_FILE) {
+        if (offset < vn->size) {
+            size_t avail = vn->size - offset;
+            size_t want = len < avail ? len : avail;
+            size_t done = 0;
+            while (done < want) {
+                size_t pos = offset + done;
+                size_t pg = pos / PAGE_SIZE;
+                size_t pg_off = pos % PAGE_SIZE;
+                size_t chunk = PAGE_SIZE - pg_off;
+                if (chunk > want - done) {
+                    chunk = want - done;
+                }
+                uint8_t *page = NULL;
+                if (cache_load(vn, pg, &page) != 0) {
+                    // Low memory: finish the remainder directly from disk.
+                    ssize_t r = vn->ops->read(vn, pos, (uint8_t *)buf + done, want - done, f->flags);
+                    if (r > 0) {
+                        cache_overlay(vn, pos, (uint8_t *)buf + done, (size_t)r, false);
+                        done += (size_t)r;
+                    } else if (done == 0) {
+                        n = r;
+                    }
+                    break;
+                }
+                memcpy((uint8_t *)buf + done, page + pg_off, chunk);
+                done += chunk;
+            }
+            if (n == 0) {
+                n = (ssize_t)done;
+            }
+        }
+    } else {
+        n = vn->ops->read(vn, offset, buf, len, f->flags);
+        if (n > 0) {
+            cache_overlay(vn, offset, (uint8_t *)buf, (size_t)n, false);
+        }
     }
     // Like Linux's relatime: record only the first access after a modification.
     if (n > 0 && vn->atime <= vn->mtime) {
