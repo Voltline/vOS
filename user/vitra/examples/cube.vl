@@ -84,12 +84,15 @@ func checker() -> vector<u32> {
 
 func start() -> error {
     let seconds = -1;
+    let msaa = 1;
     let args = os.args();
     for (let i = 1; i < args.len(); i += 1) {
         if (args[i] == "--seconds" && i + 1 < args.len()) {
             let n, _ = parse_int(args[i + 1]);
             seconds = int(n);
             i += 1;
+        } else if (args[i] == "--msaa") {
+            msaa = 4;
         }
     }
     let conn = try display.connect();
@@ -103,10 +106,11 @@ func start() -> error {
     let smp = try dev.sampler(vitra.NEAREST, vitra.REPEAT);
     let pipe = try dev.pipeline(vs, fs, 3)
         .attribute(0, vitra.FLOAT3, 0, 0).attribute(1, vitra.FLOAT3, 0, 12).attribute(2, vitra.FLOAT2, 0, 24)
-        .stride(0, 32, false).raster(vitra.TRIANGLES, vitra.CULL_BACK).depth(true, true, vitra.LESS).build();
+        .stride(0, 32, false).raster(vitra.TRIANGLES, vitra.CULL_BACK).depth(true, true, vitra.LESS).samples(msaa).build();
     let list = try dev.commands();
     let depth: vitra.Texture = nil;
-    println("cube:", dev.renderer());
+    let ms_color: vitra.Texture = nil;
+    println("cube:", dev.renderer(), f"({msaa}x)");
     println("cube: ready");
     let began = std.clock_ms();
     let last = began;
@@ -115,7 +119,10 @@ func start() -> error {
         let w = win.width;
         let h = win.height;
         if (depth == nil || depth.width != w || depth.height != h) {
-            depth = try dev.texture(vitra.D32F, w, h, 1, vitra.DEPTH);
+            depth = try dev.texture_msaa(vitra.D32F, w, h, 1, msaa, vitra.DEPTH);
+            if (msaa == 4) {
+                ms_color = try dev.texture_msaa(vitra.BGRA8, w, h, 1, 4, vitra.TARGET);
+            }
         }
         let target = try dev.wrap(win.pixels(), w, h);
         let t = f32(std.clock_ms() - began) / f32(1000.0);
@@ -124,7 +131,11 @@ func start() -> error {
         let model = vitra.mat4_rotate(t * f32(0.8), 0.0, 1.0, 0.0) * vitra.mat4_rotate(t * f32(0.5), 0.6, 0.0, 0.8);
         let vp = proj * view;
         list.reset();
-        list.begin_pass(target, 0.09, 0.1, 0.13, depth);
+        if (msaa == 4) {
+            list.begin_pass_msaa(ms_color, target, 0.09, 0.1, 0.13, depth);
+        } else {
+            list.begin_pass(target, 0.09, 0.1, 0.13, depth);
+        }
         list.pipeline(pipe);
         list.uniforms_mat4(0, vp);
         list.uniforms_mat4(1, model);

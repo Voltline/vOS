@@ -34,6 +34,7 @@ extern "C" func vitra_vl_pipeline_buffer(p: rawptr<void>, slot: u32, stride: u32
 extern "C" func vitra_vl_pipeline_raster(p: rawptr<void>, topology: i32, cull: i32, front_face: i32);
 extern "C" func vitra_vl_pipeline_depth(p: rawptr<void>, test: u32, write: u32, compare: i32);
 extern "C" func vitra_vl_pipeline_blend(p: rawptr<void>, on: u32, sc: i32, dc: i32, sa: i32, da: i32, cop: i32, aop: i32);
+extern "C" func vitra_vl_pipeline_samples(p: rawptr<void>, samples: i32, write_mask: u32);
 extern "C" func vitra_vl_pipeline_build(d: rawptr<void>, p: rawptr<void>, out: rawptr<rawptr<void>>) -> i32;
 extern "C" func vitra_vl_pipeline_free(p: rawptr<void>);
 extern "C" func vitra_pipeline_destroy(p: rawptr<void>);
@@ -42,6 +43,9 @@ extern "C" func vitra_cmdlist_destroy(l: rawptr<void>);
 extern "C" func vitra_cmd_reset(l: rawptr<void>);
 extern "C" func vitra_vl_begin_pass(l: rawptr<void>, color: rawptr<void>, load: i32, r: f32, g: f32, b: f32, a: f32,
                                     depth: rawptr<void>, depth_load: i32, clear_depth: f32);
+extern "C" func vitra_vl_begin_pass_msaa(l: rawptr<void>, color: rawptr<void>, resolve: rawptr<void>,
+                                         load: i32, r: f32, g: f32, b: f32, a: f32,
+                                         depth: rawptr<void>, depth_load: i32, clear_depth: f32);
 extern "C" func vitra_cmd_end_pass(l: rawptr<void>);
 extern "C" func vitra_cmd_set_pipeline(l: rawptr<void>, p: rawptr<void>);
 extern "C" func vitra_cmd_set_vertex_buffer(l: rawptr<void>, slot: i32, b: rawptr<void>, offset: usize);
@@ -143,12 +147,17 @@ pub class Device {
 
     // A texture; levels 0 means a full mip chain
     func texture(format: int, width: int, height: int, levels: int, usage: int) -> (Texture, error) {
+        return this.texture_msaa(format, width, height, levels, 1, usage);
+    }
+
+    // A texture with explicit MSAA sample count (1 or 4)
+    func texture_msaa(format: int, width: int, height: int, levels: int, samples: int, usage: int) -> (Texture, error) {
         let t = new Texture();
         t.dev = this;
         t.width = width;
         t.height = height;
         let r: i32 = 0;
-        unsafe { r = vitra_vl_texture(this.h, i32(format), i32(width), i32(height), i32(levels), 1, u32(usage), addr_of(t.h)); }
+        unsafe { r = vitra_vl_texture(this.h, i32(format), i32(width), i32(height), i32(levels), i32(samples), u32(usage), addr_of(t.h)); }
         try check(r, "texture");
         return t, nil;
     }
@@ -283,6 +292,11 @@ pub class PipelineBuilder {
         return this;
     }
 
+    func samples(n: int) -> PipelineBuilder {
+        unsafe { vitra_vl_pipeline_samples(this.h, i32(n), 0); }
+        return this;
+    }
+
     func build() -> (Pipeline, error) {
         let p = new Pipeline();
         p.builder = this;
@@ -318,6 +332,13 @@ pub class CmdList {
         let dh = null();
         if (depth != nil) { dh = depth.h; }
         unsafe { vitra_vl_begin_pass(this.h, color.h, 1, r, g, b, f32(1.0), dh, 1, f32(1.0)); }
+    }
+
+    // Clears MSAA `color` and resolves into single-sampled `resolve` at the end of the pass
+    func begin_pass_msaa(color: Texture, resolve: Texture, r: f32, g: f32, b: f32, depth: Texture) {
+        let dh = null();
+        if (depth != nil) { dh = depth.h; }
+        unsafe { vitra_vl_begin_pass_msaa(this.h, color.h, resolve.h, 1, r, g, b, f32(1.0), dh, 1, f32(1.0)); }
     }
 
     func end_pass() { unsafe { vitra_cmd_end_pass(this.h); } }

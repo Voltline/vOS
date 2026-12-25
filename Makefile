@@ -51,12 +51,15 @@ USER_VITRA_TEST_ELF := $(BUILD_DIR)/user_vitra_test.elf
 USER_VITRA_CUBE_ELF := $(BUILD_DIR)/user_vitra_cube.elf
 USER_VITRA_CUBE_VL_ELF := $(BUILD_DIR)/user_vitra_cube_vl.elf
 USER_VITRA_OBJ_ELF  := $(BUILD_DIR)/user_vitra_obj.elf
+USER_VITRA_SHOWCASE_ELF := $(BUILD_DIR)/user_vitra_showcase.elf
+USER_VITRA_TUNNEL_ELF := $(BUILD_DIR)/user_vitra_tunnel.elf
 USER_VSLC_ELF       := $(BUILD_DIR)/user_vslc.elf
 USER_VITRA_VSL_TEST_ELF := $(BUILD_DIR)/user_vitra_vsl_test.elf
 HOST_VSLC           := build/vslc
 VITRA_KNOT_OBJ      := $(BUILD_DIR)/vitra/knot.obj
 VITRA_KNOT_GLB      := $(BUILD_DIR)/vitra/knot.glb
 VITRA_PHONG_VSL_H   := $(BUILD_DIR)/vitra/phong_vsl.h
+VITRA_TUNNEL_VSL_H  := $(BUILD_DIR)/vitra/tunnel_vsl.h
 USER_VTERM_ELF      := $(BUILD_DIR)/user_vterm.elf
 USER_VSHELL_ELF     := $(BUILD_DIR)/user_vshell.elf
 USER_VCLOCK_ELF     := $(BUILD_DIR)/user_vclock.elf
@@ -234,6 +237,8 @@ USER_ELFS := \
 	$(USER_VITRA_CUBE_ELF) \
 	$(USER_VITRA_CUBE_VL_ELF) \
 	$(USER_VITRA_OBJ_ELF) \
+	$(USER_VITRA_SHOWCASE_ELF) \
+	$(USER_VITRA_TUNNEL_ELF) \
 	$(USER_VSLC_ELF) \
 	$(USER_VITRA_VSL_TEST_ELF) \
 	$(VITRA_KNOT_OBJ) \
@@ -589,6 +594,10 @@ $(VITRA_PHONG_VSL_H): $(USER_DIR)/vitra/examples/phong.vsl $(HOST_VSLC)
 	@mkdir -p $(dir $@)
 	$(HOST_VSLC) $< -o $@ --prefix phong_vsl
 
+$(VITRA_TUNNEL_VSL_H): $(USER_DIR)/vitra/examples/tunnel.vsl $(HOST_VSLC)
+	@mkdir -p $(dir $@)
+	$(HOST_VSLC) $< -o $@ --prefix tunnel_vsl
+
 $(USER_VSLC_ELF): $(USER_DIR)/vitra/vslc/vslc.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -lm -o $@
@@ -625,6 +634,14 @@ $(USER_VITRA_CUBE_ELF): $(USER_DIR)/vitra/examples/cube.c $(VITRA_LIB) $(DISPLAY
 $(USER_VITRA_OBJ_ELF): $(USER_DIR)/vitra/examples/obj.c $(VITRA_LIB) $(DISPLAY_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) $(VITRA_CFLAGS) $< -L$(SYSROOT)/usr/lib -lvitra -lvosdisplay -lfreetype -lm -o $@
+
+$(USER_VITRA_SHOWCASE_ELF): $(USER_DIR)/vitra/examples/showcase.c $(VITRA_PHONG_VSL_H) $(VITRA_LIB) $(DISPLAY_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) $(VITRA_CFLAGS) -I$(BUILD_DIR)/vitra $< -L$(SYSROOT)/usr/lib -lvitra -lvosdisplay -lfreetype -lm -o $@
+
+$(USER_VITRA_TUNNEL_ELF): $(USER_DIR)/vitra/examples/tunnel.c $(VITRA_TUNNEL_VSL_H) $(VITRA_LIB) $(DISPLAY_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) $(VITRA_CFLAGS) -I$(BUILD_DIR)/vitra $< -L$(SYSROOT)/usr/lib -lvitra -lvosdisplay -lfreetype -lm -o $@
 
 $(VITRA_KNOT_OBJ): $(USER_DIR)/vitra/examples/make_knot.py
 	@mkdir -p $(dir $@)
@@ -772,11 +789,14 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /usr/bin/vitra_cube=$(USER_VITRA_CUBE_ELF) \
 		--file /usr/bin/vitra_cube_vl=$(USER_VITRA_CUBE_VL_ELF) \
 		--file /usr/bin/vitra_obj=$(USER_VITRA_OBJ_ELF) \
+		--file /usr/bin/vitra_showcase=$(USER_VITRA_SHOWCASE_ELF) \
+		--file /usr/bin/vitra_tunnel=$(USER_VITRA_TUNNEL_ELF) \
 		--file /usr/bin/vslc=$(USER_VSLC_ELF) \
 		--file /usr/vos/bin/vitra_vsl_test=$(USER_VITRA_VSL_TEST_ELF) \
 		--file /usr/share/vitra/models/knot.obj=$(VITRA_KNOT_OBJ) \
 		--file /usr/share/vitra/models/knot.glb=$(VITRA_KNOT_GLB) \
 		--file /usr/share/vitra/shaders/phong.vsl=$(USER_DIR)/vitra/examples/phong.vsl \
+		--file /usr/share/vitra/shaders/tunnel.vsl=$(USER_DIR)/vitra/examples/tunnel.vsl \
 		--file /usr/share/vlang/vitra.vl=$(USER_DIR)/vitra/vlang/vitra.vl \
 		--file /usr/lib/libfreetype.a=$(FREETYPE_LIB) \
 		--tree /usr/share/fonts/dejavu=build/fonts/dejavu \

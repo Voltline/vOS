@@ -126,14 +126,17 @@ vitra_result vitra_vl_sampler(vitra_device *dev, int32_t mag, int32_t min, int32
     return vitra_sampler_create(dev, &d, out);
 }
 
-void vitra_vl_begin_pass(vitra_cmdlist *l, vitra_texture *color, int32_t color_load, float r, float g, float b, float a,
-                         vitra_texture *depth, int32_t depth_load, float clear_depth)
+void vitra_vl_begin_pass_msaa(vitra_cmdlist *l, vitra_texture *color, vitra_texture *resolve,
+                              int32_t color_load, float r, float g, float b, float a,
+                              vitra_texture *depth, int32_t depth_load, float clear_depth)
 {
     vitra_pass_desc p;
     memset(&p, 0, sizeof(p));
     p.struct_size = sizeof(p);
     p.color = color;
     p.color_load = (vitra_load)color_load;
+    p.color_store = resolve ? VITRA_STORE_DONT_CARE : VITRA_STORE_KEEP;
+    p.resolve = resolve;
     p.clear_color[0] = r;
     p.clear_color[1] = g;
     p.clear_color[2] = b;
@@ -143,6 +146,12 @@ void vitra_vl_begin_pass(vitra_cmdlist *l, vitra_texture *color, int32_t color_l
     p.depth_store = VITRA_STORE_DONT_CARE;
     p.clear_depth = clear_depth;
     vitra_cmd_begin_pass(l, &p);
+}
+
+void vitra_vl_begin_pass(vitra_cmdlist *l, vitra_texture *color, int32_t color_load, float r, float g, float b, float a,
+                         vitra_texture *depth, int32_t depth_load, float clear_depth)
+{
+    vitra_vl_begin_pass_msaa(l, color, NULL, color_load, r, g, b, a, depth, depth_load, clear_depth);
 }
 
 vitra_result vitra_vl_submit(vitra_device *dev, vitra_cmdlist *l) { return vitra_submit(dev, &l, 1, NULL); }

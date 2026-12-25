@@ -1,0 +1,39 @@
+// tunnel.vsl - animated neon corridor shader with scrolling mipmapped UVs and distance fog.
+
+uniform Tunnel : 0 {
+    view_proj: mat4;
+    time: f32;
+    fog_dist: f32;
+    pad0: f32;
+    pad1: f32;
+}
+
+texture wall : 0;
+
+in 0 a_pos: vec3;
+in 1 a_uv: vec2;
+
+varying 0 v_uv: vec2;
+varying 1 v_depth: f32;
+
+@vertex
+func vs_main() -> vec4 {
+    let t: f32 = Tunnel.time;
+    let wobble_x: f32 = sin(a_pos.z * 0.25 + t * 1.4) * 0.35;
+    let wobble_y: f32 = cos(a_pos.z * 0.20 + t * 1.1) * 0.25;
+    let p: vec3 = vec3(a_pos.x + wobble_x, a_pos.y + wobble_y, a_pos.z);
+    v_uv = vec2(a_uv.x, a_uv.y + t * 1.2);
+    v_depth = -a_pos.z;
+    return Tunnel.view_proj * vec4(p, 1.0);
+}
+
+@fragment
+func fs_main() -> vec4 {
+    let base: vec4 = sample(wall, v_uv);
+    let pulse: f32 = 0.65 + 0.35 * sin(v_depth * 0.9 - Tunnel.time * 4.5);
+    let fog: f32 = clamp(v_depth / Tunnel.fog_dist, 0.0, 1.0);
+    let neon: vec3 = base.rgb * pulse;
+    let bg: vec3 = vec3(0.05, 0.06, 0.14);
+    let color: vec3 = mix(neon, bg, fog * fog);
+    return vec4(color, 1.0);
+}

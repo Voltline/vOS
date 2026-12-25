@@ -1,6 +1,6 @@
 // vitra_cube - a field of spinning, lit cubes drawn with Vitra in a window. Also Vitra's
 // benchmark: it prints frames per second and the time Vitra takes per frame.
-//   vitra_cube [--cubes N] [--frames N] [--size WxH]
+//   vitra_cube [--cubes N] [--frames N] [--size WxH] [--msaa]   (press M to toggle 4x MSAA)
 //   N cubes per side (default 4, so 64 cubes, 768 triangles); --frames stops after N frames
 #include "vitra.h"
 #include "vitra_math.h"
@@ -95,11 +95,13 @@ static int make_cube(vertex *v, uint16_t *idx)
 int main(int argc, char **argv)
 {
     int side = 4, frames = 0, width = 640, height = 480;
+    bool msaa = false;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--cubes") && i + 1 < argc) side = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--frames") && i + 1 < argc) frames = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--size") && i + 1 < argc) sscanf(argv[++i], "%dx%d", &width, &height);
-        else { fprintf(stderr, "usage: vitra_cube [--cubes N] [--frames N] [--size WxH]\n"); return 2; }
+        else if (!strcmp(argv[i], "--msaa")) msaa = true;
+        else { fprintf(stderr, "usage: vitra_cube [--cubes N] [--frames N] [--size WxH] [--msaa]\n"); return 2; }
     }
     if (side < 1) side = 1;
     if (side > 16) side = 16;
@@ -134,13 +136,16 @@ int main(int argc, char **argv)
     pd.cull = VITRA_CULL_BACK;
     pd.depth_test = pd.depth_write = 1;
     pd.depth_compare = VITRA_COMPARE_LESS;
-    vitra_pipeline *pipe;
-    if (vitra_pipeline_create(dev, &pd, &pipe) != VITRA_OK) return 1;
+    pd.samples = 1;
+    vitra_pipeline *pipe1, *pipe4;
+    if (vitra_pipeline_create(dev, &pd, &pipe1) != VITRA_OK) return 1;
+    pd.samples = 4;
+    if (vitra_pipeline_create(dev, &pd, &pipe4) != VITRA_OK) return 1;
 
     vitra_swapchain_desc sd = {sizeof(sd), VITRA_SURFACE_WINDOW, win, 0, 0, 0};
     vitra_swapchain *sc;
     if (vitra_swapchain_create(dev, &sd, &sc) != VITRA_OK) return 1;
-    vitra_texture *depth = NULL;
+    vitra_texture *depth1 = NULL, *depth4 = NULL, *ms_color = NULL;
     int dw = 0, dh = 0;
     vitra_cmdlist *list;
     vitra_cmdlist_create(dev, &list);
@@ -155,9 +160,15 @@ int main(int argc, char **argv)
         int w, h;
         vitra_texture_size(target, &w, &h);
         if (w != dw || h != dh) {
-            vitra_texture_destroy(depth);
+            vitra_texture_destroy(depth1);
+            vitra_texture_destroy(depth4);
+            vitra_texture_destroy(ms_color);
             vitra_texture_desc td = {sizeof(td), VITRA_FORMAT_D32F, w, h, 1, 1, VITRA_TEXTURE_DEPTH};
-            vitra_texture_create(dev, &td, &depth);
+            vitra_texture_create(dev, &td, &depth1);
+            td.samples = 4;
+            vitra_texture_create(dev, &td, &depth4);
+            vitra_texture_desc md = {sizeof(md), VITRA_FORMAT_BGRA8, w, h, 1, 4, VITRA_TEXTURE_TARGET};
+            vitra_texture_create(dev, &md, &ms_color);
             dw = w;
             dh = h;
         }
@@ -174,15 +185,17 @@ int main(int argc, char **argv)
         vitra_pass_desc p;
         memset(&p, 0, sizeof(p));
         p.struct_size = sizeof(p);
-        p.color = target;
+        p.color = msaa ? ms_color : target;
         p.color_load = VITRA_LOAD_CLEAR;
+        p.color_store = msaa ? VITRA_STORE_DONT_CARE : VITRA_STORE_KEEP;
+        p.resolve = msaa ? target : NULL;
         p.clear_color[0] = 0.07f; p.clear_color[1] = 0.08f; p.clear_color[2] = 0.11f; p.clear_color[3] = 1.0f;
-        p.depth = depth;
+        p.depth = msaa ? depth4 : depth1;
         p.depth_load = VITRA_LOAD_CLEAR;
         p.depth_store = VITRA_STORE_DONT_CARE;
         p.clear_depth = 1.0f;
         vitra_cmd_begin_pass(list, &p);
-        vitra_cmd_set_pipeline(list, pipe);
+        vitra_cmd_set_pipeline(list, msaa ? pipe4 : pipe1);
         vitra_cmd_set_uniforms(list, 0, &s, sizeof(s));
         vitra_cmd_set_vertex_buffer(list, 0, vb, 0);
         vitra_cmd_set_index_buffer(list, ib, 0, VITRA_INDEX_U16);
@@ -200,10 +213,15 @@ int main(int argc, char **argv)
             if (ev.type == VD_FRAME) shown = true;
             else if (ev.type == VD_CLOSE) running = false;
             else if (ev.type == VD_CONFIGURE) vd_resize(win, ev.width, ev.height);
+            else if (ev.type == VD_KEY && ev.pressed == 1 && (ev.code == 50 || ev.ch == 'm' || ev.ch == 'M')) {
+                msaa = !msaa;
+                printf("vitra_cube: %s\n", msaa ? "4x MSAA on" : "4x MSAA off");
+                fflush(stdout);
+            }
         }
         double tn = now();
         if (tn - last >= 1.0) {
-            printf("vitra_cube: %.1f fps, %.2f ms per frame in Vitra\n", second / (tn - last), busy * 1000.0 / second);
+            printf("vitra_cube: %.1f fps, %.2f ms per frame in Vitra (%s)\n", second / (tn - last), busy * 1000.0 / second, msaa ? "4x MSAA" : "1x");
             fflush(stdout);
             last = tn;
             second = 0;
@@ -213,9 +231,12 @@ int main(int argc, char **argv)
     double total = now() - start;
     printf("vitra_cube: done %d frames in %.2f s\n", count, total);
     vitra_cmdlist_destroy(list);
-    vitra_texture_destroy(depth);
+    vitra_texture_destroy(depth1);
+    vitra_texture_destroy(depth4);
+    vitra_texture_destroy(ms_color);
     vitra_swapchain_destroy(sc);
-    vitra_pipeline_destroy(pipe);
+    vitra_pipeline_destroy(pipe1);
+    vitra_pipeline_destroy(pipe4);
     vitra_buffer_destroy(vb);
     vitra_buffer_destroy(ib);
     vitra_device_destroy(dev);

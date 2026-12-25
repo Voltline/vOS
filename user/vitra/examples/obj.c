@@ -939,7 +939,7 @@ typedef struct {
     float line_h;
     vitra_texture *tex;
     vitra_sampler *smp;
-    vitra_pipeline *pipe;
+    vitra_pipeline *pipe, *pipe4;
     vitra_buffer *vb;
     char last_text[HUD_MAX_CHARS];
     uint32_t nverts;
@@ -1045,7 +1045,10 @@ static bool hud_init(hud_overlay *h, vitra_device *dev, vd_font *font)
     pd.color_op = VITRA_BLEND_ADD;
     pd.alpha_op = VITRA_BLEND_ADD;
     pd.write_mask = VITRA_WRITE_ALL;
-    return vitra_pipeline_create(dev, &pd, &h->pipe) == VITRA_OK;
+    pd.samples = 1;
+    if (vitra_pipeline_create(dev, &pd, &h->pipe) != VITRA_OK) return false;
+    pd.samples = 4;
+    return vitra_pipeline_create(dev, &pd, &h->pipe4) == VITRA_OK;
 }
 
 static void hud_update_text(hud_overlay *h, float start_x, float start_y, const char *text)
@@ -1079,6 +1082,7 @@ static void hud_update_text(hud_overlay *h, float start_x, float start_y, const 
 static void hud_destroy(hud_overlay *h)
 {
     vitra_pipeline_destroy(h->pipe);
+    vitra_pipeline_destroy(h->pipe4);
     vitra_buffer_destroy(h->vb);
     vitra_sampler_destroy(h->smp);
     vitra_texture_destroy(h->tex);
@@ -1089,11 +1093,13 @@ int main(int argc, char **argv)
 {
     const char *path = "/usr/share/vitra/models/knot.obj";
     int seconds = -1, width = 720, height = 540;
+    bool msaa = false;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--seconds") && i + 1 < argc) seconds = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--size") && i + 1 < argc) sscanf(argv[++i], "%dx%d", &width, &height);
+        else if (!strcmp(argv[i], "--msaa")) msaa = true;
         else if (argv[i][0] != '-') path = argv[i];
-        else { fprintf(stderr, "usage: vitra_obj [FILE.obj|FILE.glb] [--seconds N] [--size WxH]\n"); return 2; }
+        else { fprintf(stderr, "usage: vitra_obj [FILE.obj|FILE.glb] [--seconds N] [--size WxH] [--msaa]\n"); return 2; }
     }
     mesh m = {0};
     if (!load_model(path, &m)) { fprintf(stderr, "vitra_obj: cannot read a model from %s\n", path); return 1; }
@@ -1125,11 +1131,14 @@ int main(int argc, char **argv)
     pd.cull = VITRA_CULL_BACK;
     pd.depth_test = pd.depth_write = 1;
     pd.depth_compare = VITRA_COMPARE_LESS;
-    vitra_pipeline *pipe;
+    pd.samples = 1;
+    vitra_pipeline *pipe, *pipe4;
     vitra_swapchain_desc sd = {sizeof(sd), VITRA_SURFACE_WINDOW, win, 0, 0, 0};
     vitra_swapchain *sc;
     vitra_cmdlist *list;
-    if (vitra_pipeline_create(dev, &pd, &pipe) != VITRA_OK || vitra_swapchain_create(dev, &sd, &sc) != VITRA_OK ||
+    if (vitra_pipeline_create(dev, &pd, &pipe) != VITRA_OK) return 1;
+    pd.samples = 4;
+    if (vitra_pipeline_create(dev, &pd, &pipe4) != VITRA_OK || vitra_swapchain_create(dev, &sd, &sc) != VITRA_OK ||
         vitra_cmdlist_create(dev, &list) != VITRA_OK) {
         fprintf(stderr, "vitra_obj: cannot set up Vitra\n");
         return 1;
@@ -1143,7 +1152,7 @@ int main(int argc, char **argv)
     printf("vitra_obj: ready\n");
     fflush(stdout);
 
-    vitra_texture *depth = NULL;
+    vitra_texture *depth1 = NULL, *depth4 = NULL, *ms_color = NULL;
     int dw = 0, dh = 0;
     float yaw = 0.6f, pitch = 0.35f, dist = 3.2f;
     bool dragging = false, spin = true;
@@ -1160,9 +1169,15 @@ int main(int argc, char **argv)
         int w, h;
         vitra_texture_size(target, &w, &h);
         if (w != dw || h != dh) {
-            vitra_texture_destroy(depth);
+            vitra_texture_destroy(depth1);
+            vitra_texture_destroy(depth4);
+            vitra_texture_destroy(ms_color);
             vitra_texture_desc td = {sizeof(td), VITRA_FORMAT_D32F, w, h, 1, 1, VITRA_TEXTURE_DEPTH};
-            vitra_texture_create(dev, &td, &depth);
+            vitra_texture_create(dev, &td, &depth1);
+            td.samples = 4;
+            vitra_texture_create(dev, &td, &depth4);
+            vitra_texture_desc md = {sizeof(md), VITRA_FORMAT_BGRA8, w, h, 1, 4, VITRA_TEXTURE_TARGET};
+            vitra_texture_create(dev, &md, &ms_color);
             dw = w;
             dh = h;
         }
@@ -1177,26 +1192,29 @@ int main(int argc, char **argv)
         vitra_pass_desc p;
         memset(&p, 0, sizeof(p));
         p.struct_size = sizeof(p);
-        p.color = target;
+        p.color = msaa ? ms_color : target;
         p.color_load = VITRA_LOAD_CLEAR;
+        p.color_store = msaa ? VITRA_STORE_DONT_CARE : VITRA_STORE_KEEP;
+        p.resolve = msaa ? target : NULL;
         p.clear_color[0] = 0.11f; p.clear_color[1] = 0.12f; p.clear_color[2] = 0.15f; p.clear_color[3] = 1.0f;
-        p.depth = depth;
+        p.depth = msaa ? depth4 : depth1;
         p.depth_load = VITRA_LOAD_CLEAR;
         p.depth_store = VITRA_STORE_DONT_CARE;
         p.clear_depth = 1.0f;
         vitra_cmd_begin_pass(list, &p);
-        vitra_cmd_set_pipeline(list, pipe);
+        vitra_cmd_set_pipeline(list, msaa ? pipe4 : pipe);
         vitra_cmd_set_uniforms(list, 0, &s, sizeof(s));
         vitra_cmd_set_vertex_buffer(list, 0, vb, 0);
         vitra_cmd_set_index_buffer(list, ib, 0, VITRA_INDEX_U32);
         vitra_cmd_draw_indexed(list, m.ni, 1, 0, 0, 0);
         if (has_hud) {
             char info[HUD_MAX_CHARS];
-            snprintf(info, sizeof(info), "%u triangles   %.1f ms in Vitra   %.0f fps", m.ni / 3, shown_ms, fps);
+            snprintf(info, sizeof(info), "%u tris  %.1f ms  %.0f fps  %s",
+                     m.ni / 3, shown_ms, fps, msaa ? "4x MSAA" : "1x (M:MSAA)");
             hud_update_text(&hud, 12.0f, 8.0f, info);
             if (hud.nverts > 0) {
                 float inv_size[2] = {2.0f / (float)w, 2.0f / (float)h};
-                vitra_cmd_set_pipeline(list, hud.pipe);
+                vitra_cmd_set_pipeline(list, msaa ? hud.pipe4 : hud.pipe);
                 vitra_cmd_set_uniforms(list, 0, inv_size, sizeof(inv_size));
                 vitra_cmd_set_texture(list, 0, hud.tex, hud.smp);
                 vitra_cmd_set_vertex_buffer(list, 0, hud.vb, 0);
@@ -1232,6 +1250,13 @@ int main(int argc, char **argv)
                 if (dist < 1.3f) dist = 1.3f;
                 if (dist > 20.0f) dist = 20.0f;
                 break;
+            case VD_KEY:
+                if (ev.pressed == 1 && (ev.code == 50 || ev.ch == 'm' || ev.ch == 'M')) {
+                    msaa = !msaa;
+                    printf("vitra_obj: %s\n", msaa ? "4x MSAA on" : "4x MSAA off");
+                    fflush(stdout);
+                }
+                break;
             default: break;
             }
         }
@@ -1239,7 +1264,7 @@ int main(int argc, char **argv)
         if (tn - last >= 1.0) {
             fps = frames / (tn - last);
             shown_ms = render_ms / frames;
-            printf("vitra_obj: %.1f fps, %.2f ms per frame in Vitra\n", fps, shown_ms);
+            printf("vitra_obj: %.1f fps, %.2f ms per frame in Vitra (%s)\n", fps, shown_ms, msaa ? "4x MSAA" : "1x");
             fflush(stdout);
             frames = 0;
             render_ms = 0;
@@ -1248,9 +1273,12 @@ int main(int argc, char **argv)
     }
     hud_destroy(&hud);
     vitra_cmdlist_destroy(list);
-    vitra_texture_destroy(depth);
+    vitra_texture_destroy(depth1);
+    vitra_texture_destroy(depth4);
+    vitra_texture_destroy(ms_color);
     vitra_swapchain_destroy(sc);
     vitra_pipeline_destroy(pipe);
+    vitra_pipeline_destroy(pipe4);
     vitra_buffer_destroy(vb);
     vitra_buffer_destroy(ib);
     vitra_device_destroy(dev);

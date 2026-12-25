@@ -28,6 +28,9 @@ To use a different language standard (e.g. `-std=c++20`), rebuild a matching PCH
 
 ## Documentation
 
+- [Quickstart & Hands-On Guide](docs/quickstart.md)
 - [Architecture Assessment and Long-Term System Roadmap](docs/architecture-and-roadmap.md)
 - [The vOS Display Protocol](docs/display-protocol.md)
 - [Vitra: The Plan for vOS's Renderer](docs/vitra-plan.md)
+- [Vitra API & Architecture Guide](docs/vitra.md)
+- [Vitra Shader Language (`.vsl`) Specification](docs/vsl.md)

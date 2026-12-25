@@ -1025,7 +1025,7 @@ GUI_COMMANDS = [
     ("WSMOVED", ws_resize),
     ("WS CONFIGURE 420x250", ws_close),
     ("WS CLOSE", ws_gone),
-    ("WSGONE", "vitra_obj /usr/share/vitra/models/knot.glb --seconds 1; vitra_cube_vl --seconds 5 & sleep 2; echo CUBEREADY\n"),
+    ("WSGONE", "vitra_obj /usr/share/vitra/models/knot.glb --seconds 1; vitra_showcase --seconds 1; vitra_tunnel --seconds 1; vitra_cube_vl --msaa --seconds 5 & sleep 2; echo CUBEREADY\n"),
     ("CUBEREADY\r\n", cube_check),
     ("WSC DONE", "; ".join(f"echo '{line}' >> /tmp/vd.c" for line in WS_HELLO) +
                  "; cc /tmp/vd.c -lvosdisplay -lfreetype -o /tmp/vd && /tmp/vd\n"),
@@ -1051,7 +1051,7 @@ GUI_REQUIRED = ["[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[TEST] fbtest draw: 
                 "vdisplay: listening on /run/vos-display, display 1280x800, 2 input devices", "srw-rw-rw-",
                 "WS CONNECTED 1280x800", "WSSHOT content=336699", "label=text", "WS ENTER", "WS BUTTON 272 true",
                 "WS KEY 30 true 97 0", "WSMOVED old=wallpaper new=336699", "WS CONFIGURE 420x250",
-                "WSRESIZED inside=336699 outside=wallpaper", "WS CLOSE", "WSGONE=42", "knot.glb: 4320 vertices, 8640 triangles", "cube: ready", "CUBESHOT=orange", "VITRA WINDOW READY", "WSC CONNECTED 1280x800",
+                "WSRESIZED inside=336699 outside=wallpaper", "WS CLOSE", "WSGONE=42", "knot.glb: 4320 vertices, 8640 triangles", "vitra_showcase: ready", "vitra_tunnel: ready", "cube: ready", "CUBESHOT=orange", "VITRA WINDOW READY", "WSC CONNECTED 1280x800",
                 "WSC DONE 100 frames", "VDHELLO=1280x800 text=48 sans=36/21",
                 "VTSHOT=red", "VTIN=vterm-in", "HTOP=colour", "VTPASTE=history",
                 "SDL driver=vosdisplay window=400x300 display=1280x800", "SDLWIN=42",

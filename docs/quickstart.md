@@ -1,0 +1,101 @@
+# vOS Quickstart & Hands-On Guide
+
+A practical guide to booting **vOS**, exploring the graphical desktop, trying the **Vitra** 3D demos (with 4× MSAA), and working with **`.vsl`** shaders.
+
+## 1. Booting vOS
+
+On Apple Silicon, **AArch64** runs under HVF at native speed (recommended):
+
+```bash
+# Build and launch the graphical desktop (uses build/aarch64/disk.img)
+make ARCH=aarch64 run-gui
+
+# Or boot a prebuilt test image without modifying your disk.img
+make ARCH=aarch64 DISK_IMG=build/aarch64/disk-gemini.img run-gui
+```
+
+For **RISC-V 64** (TCG emulation):
+
+```bash
+make run-gui
+# or
+make DISK_IMG=build/disk-gemini.img run-gui
+```
+
+Console-only mode:
+
+```bash
+make ARCH=aarch64 run   # or `make run` for RISC-V
+```
+
+- **Default accounts:** `vos` / `vos` (desktop user, member of `video`, `input`, `users`), `root` / `vos`.
+- **Shutting down:** choose **Shut Down** from the top-left vOS menu, run `poweroff` inside a terminal, or press `Ctrl-A` then `X` to exit QEMU immediately.
+
+## 2. Vitra 3D Demos
+
+Open **`vterm`** from the Dock and run any of the preinstalled Vitra programs:
+
+| Command | Highlights | Controls / Flags |
+|---|---|---|
+| `vitra_showcase` | **Feature showcase:** AOT `.vsl` Blinn-Phong sphere, trilinear mipmaps, `D24S8` stencil outline, orbiting alpha-blended glass panels, **4× MSAA on by default** | Left-drag orbit, scroll zoom, **`M`** MSAA, **`S`** stencil outline, **`B`** blending; `--no-msaa`, `--seconds N`, `--size WxH` |
+| `vitra_tunnel` | **Animated `.vsl` shader corridor:** scrolling neon grid with trilinear mipmaps, pulse waves, distance fog, **4× MSAA on by default** | **`M`** MSAA, **`Space`** pause; `--no-msaa`, `--seconds N`, `--size WxH` |
+| `vitra_cube` | C instanced lit cubes benchmark | **`M`** toggle 4× MSAA; `--msaa`, `--cubes N`, `--frames N`, `--size WxH` |
+| `vitra_cube_vl` | vLang textured spinning cube (`Vec2`/`Vec3`/`Vec4`/`Mat4` value types; also in the Dock) | `--msaa`, `--seconds N` |
+| `vitra_obj` | Wavefront `.obj` and glTF 2.0 `.glb` viewer with Vitra glyph-atlas HUD | Left-drag orbit, scroll zoom, **`M`** toggle 4× MSAA; `--msaa`, `--seconds N`, `--size WxH` |
+
+Examples:
+
+```bash
+# Compare 1x vs 4x MSAA on the instanced cube benchmark with pass timings
+VITRA_STATS=1 vitra_cube --cubes 5 --size 640x480
+VITRA_STATS=1 vitra_cube --cubes 5 --size 640x480 --msaa
+
+# View bundled Wavefront OBJ and glTF 2.0 GLB models
+vitra_obj /usr/share/vitra/models/knot.obj
+vitra_obj /usr/share/vitra/models/knot.glb --msaa
+
+# Try the full feature showcase and animated .vsl tunnel
+vitra_showcase
+vitra_tunnel
+```
+
+Useful environment variables for any Vitra app:
+
+- `VITRA_STATS=1` — print per-pass front-end/tile times, triangle counts, and early bin flushes to `stderr`.
+- `VITRA_WORKERS=N` — override worker thread count (defaults to online hart count).
+- `VITRA_VALIDATE=1` — report API misuse warnings to `stderr`.
+
+## 3. Working with `.vsl` Shaders & Tests
+
+Two example shaders are installed under `/usr/share/vitra/shaders/`: `phong.vsl` and `tunnel.vsl`.
+
+```bash
+# Open a shader in Vim (syntax highlighting via vsl.vim)
+vim /usr/share/vitra/shaders/phong.vsl
+
+# Compile AOT to C11 matching Vitra's 2x2 quad SoA ABI
+vslc /usr/share/vitra/shaders/phong.vsl -o /tmp/phong.h --prefix phong
+
+# Compile in shared-library mode (used internally by vitra_shader_compile)
+vslc /usr/share/vitra/shaders/tunnel.vsl -o /tmp/tunnel.c --shared
+
+# Run all 35 Vitra unit and reference-image tests (or pass a single test name)
+VITRA_VALIDATE=1 /usr/vos/bin/vitra_test
+/usr/vos/bin/vitra_test vsl_aot
+/usr/vos/bin/vitra_test ref_msaa_edge
+
+# Run the live runtime .vsl compiler test (vslc --shared + clang -shared + dlopen)
+/usr/vos/bin/vitra_vsl_test
+```
+
+See [vitra.md](vitra.md) for the API guide and [vsl.md](vsl.md) for the `.vsl` language specification.
+
+## 4. Desktop & Toolchain Highlights
+
+- **Desktop apps:** `vterm` (terminal), `vfiles` (file manager), `vedit` (editor with menus and clipboard), `vprefs` (wallpapers, timezone, users, display scale), `vclock`, `vview` (PPM/BMP viewer).
+- **Shells & tools:** `fish` (login shell), `bash`, `htop`, `tmux`, `vim`, `strace`, `gdb`.
+- **Native compiling:**
+  - `clang++ -std=c++20 -O2 -include-pch /usr/include/c++/v1/vos_std.O2.hpp.pch app.cpp -o app`
+  - `vlangc app.vl -o app` (native self-hosting via `/bin/llc` + `/bin/ld.lld`)
+- **Audio:** `vplay --write-wav /tmp/tone.wav 440 400 && vplay /tmp/tone.wav`
+- **SSH (while QEMU is running):** from the host, `ssh -p 2222 vos@127.0.0.1` (password `vos`).
