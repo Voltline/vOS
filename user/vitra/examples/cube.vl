@@ -11,17 +11,13 @@ const H = 360;
 
 // Vertex: position, normal, texture coordinate. Varyings: light, u, v.
 func vs(b: rawptr<void>, attrs: rawptr<rawptr<f32>>, vertex: u32, instance: u32, pos: rawptr<f32>, out: rawptr<f32>) {
-    let u = vitra.uniform(b, 0);              // [0..15] view-projection, [16..31] model
-    let world: [4]f32;
-    let n: [4]f32;
-    unsafe {
-        vitra.transform(u, 16, vitra.attr(attrs, 0, 0), vitra.attr(attrs, 0, 1), vitra.attr(attrs, 0, 2), 1.0,
-                        rawptr<f32>(addr_of(world[0])));
-        vitra.transform(u, 0, world[0], world[1], world[2], 1.0, pos);
-        vitra.transform(u, 16, vitra.attr(attrs, 1, 0), vitra.attr(attrs, 1, 1), vitra.attr(attrs, 1, 2), 0.0,
-                        rawptr<f32>(addr_of(n[0])));
-    }
-    let d = n[0] * f32(0.36) + n[1] * f32(0.8) + n[2] * f32(0.48);
+    let vp = vitra.read_mat4(vitra.uniform(b, 0), 0);
+    let model = vitra.read_mat4(vitra.uniform(b, 1), 0);
+    let world = model * vitra.vec4(vitra.attr(attrs, 0, 0), vitra.attr(attrs, 0, 1), vitra.attr(attrs, 0, 2), 1.0);
+    vitra.write_vec4(pos, vp * world);
+    let n4 = model * vitra.vec4(vitra.attr(attrs, 1, 0), vitra.attr(attrs, 1, 1), vitra.attr(attrs, 1, 2), 0.0);
+    let n = n4.xyz().normalize();
+    let d = n.dot(vitra.vec3(0.36, 0.8, 0.48));
     if (d < 0.0) { d = 0.0; }
     vitra.write(out, 0, f32(0.3) + f32(0.7) * d);
     vitra.write(out, 1, vitra.attr(attrs, 2, 0));
@@ -41,6 +37,7 @@ func fs(b: rawptr<void>, q: rawptr<f32>, out: rawptr<f32>) {
 func cube() -> (vector<f32>, vector<u16>) {
     let v: vector<f32> = [];
     let idx: vector<u16> = [];
+    let axes = [vitra.vec3(1.0, 0.0, 0.0), vitra.vec3(0.0, 1.0, 0.0), vitra.vec3(0.0, 0.0, 1.0)];
     let corners = [-1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0];
     for (let f = 0; f < 6; f += 1) {
         let a = f / 2;
@@ -54,18 +51,18 @@ func cube() -> (vector<f32>, vector<u16>) {
             ua = wa;
             wa = t;
         }
+        let u_axis = axes[ua];
+        let w_axis = axes[wa];
+        let n = u_axis.cross(w_axis);
         let base = u16(v.len() / 8);
         for (let k = 0; k < 4; k += 1) {
-            let p: [3]f32;
-            p[a] = sign * f32(0.5);
-            p[ua] = f32(corners[k * 2]) * f32(0.5);
-            p[wa] = f32(corners[k * 2 + 1]) * f32(0.5);
-            let n: [3]f32;
-            n[a] = sign;
-            v.push(p[0]); v.push(p[1]); v.push(p[2]);
-            v.push(n[0]); v.push(n[1]); v.push(n[2]);
-            v.push((f32(corners[k * 2]) + f32(1.0)) * f32(0.5));
-            v.push((f32(corners[k * 2 + 1]) + f32(1.0)) * f32(0.5));
+            let cx = f32(corners[k * 2]);
+            let cy = f32(corners[k * 2 + 1]);
+            let p = (n + u_axis * cx + w_axis * cy) * f32(0.5);
+            v.push(p.x); v.push(p.y); v.push(p.z);
+            v.push(n.x); v.push(n.y); v.push(n.z);
+            v.push((cx + f32(1.0)) * f32(0.5));
+            v.push((cy + f32(1.0)) * f32(0.5));
         }
         for i in [0, 1, 2, 0, 2, 3] { idx.push(base + u16(i)); }
     }
@@ -122,15 +119,15 @@ func start() -> error {
         }
         let target = try dev.wrap(win.pixels(), w, h);
         let t = f32(std.clock_ms() - began) / f32(1000.0);
-        let proj = vitra.perspective(0.9, f32(w) / f32(h), 0.5, 20.0);
-        let view = vitra.translate(0.0, 0.0, -3.2);
-        let model = vitra.mul(vitra.rotate(t * f32(0.8), 0.0, 1.0, 0.0), vitra.rotate(t * f32(0.5), 0.6, 0.0, 0.8));
-        let u = vitra.mul(proj, view);
-        for (let i = 0; i < 16; i += 1) { u.push(model[i]); }
+        let proj = vitra.mat4_perspective(0.9, f32(w) / f32(h), 0.5, 20.0);
+        let view = vitra.mat4_look_at(vitra.vec3(0.0, 0.0, 3.2), vitra.vec3(0.0, 0.0, 0.0), vitra.vec3(0.0, 1.0, 0.0));
+        let model = vitra.mat4_rotate(t * f32(0.8), 0.0, 1.0, 0.0) * vitra.mat4_rotate(t * f32(0.5), 0.6, 0.0, 0.8);
+        let vp = proj * view;
         list.reset();
         list.begin_pass(target, 0.09, 0.1, 0.13, depth);
         list.pipeline(pipe);
-        list.uniforms(0, u);
+        list.uniforms_mat4(0, vp);
+        list.uniforms_mat4(1, model);
         list.vertex_buffer(0, vb);
         list.index_buffer(ib, vitra.U16);
         list.texture(0, tex, smp);

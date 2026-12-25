@@ -223,8 +223,15 @@ KERNEL_REQUIRED = ["[TEST] kernel_test: PASS", "[TEST] simd_test: PASS"]
 
 # Vitra, the software 3D renderer (docs/vitra-plan.md): its unit tests with the default worker
 # count and with one worker, whose results must match
-VITRA_COMMANDS = ["busybox env VITRA_VALIDATE=1 vitra_test", "busybox env VITRA_WORKERS=1 vitra_test workers_same", "exit"]
-VITRA_REQUIRED = ["[TEST] vitra_test: PASS", "[TEST] vitra workers_same: PASS"]
+VITRA_COMMANDS = ["busybox env VITRA_VALIDATE=1 vitra_test",
+                  "busybox env VITRA_WORKERS=1 vitra_test workers_same",
+                  "busybox env VITRA_VALIDATE=1 /usr/vos/bin/vitra_vsl_test",
+                  "ls /usr/share/vim/vim91/syntax/vsl.vim",
+                  "exit"]
+VITRA_REQUIRED = ["[TEST] vitra_test: PASS",
+                  "[TEST] vitra workers_same: PASS",
+                  "[TEST] vitra_vsl_runtime: PASS",
+                  "vsl.vim"]
 
 # Real terminal job control. A (marker, text) step waits for new output containing the marker
 # before typing the text verbatim.
@@ -1018,7 +1025,7 @@ GUI_COMMANDS = [
     ("WSMOVED", ws_resize),
     ("WS CONFIGURE 420x250", ws_close),
     ("WS CLOSE", ws_gone),
-    ("WSGONE", "vitra_cube_vl --seconds 5 & sleep 2; echo CUBEREADY\n"),
+    ("WSGONE", "vitra_obj /usr/share/vitra/models/knot.glb --seconds 1; vitra_cube_vl --seconds 5 & sleep 2; echo CUBEREADY\n"),
     ("CUBEREADY\r\n", cube_check),
     ("WSC DONE", "; ".join(f"echo '{line}' >> /tmp/vd.c" for line in WS_HELLO) +
                  "; cc /tmp/vd.c -lvosdisplay -lfreetype -o /tmp/vd && /tmp/vd\n"),
@@ -1044,7 +1051,7 @@ GUI_REQUIRED = ["[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[TEST] fbtest draw: 
                 "vdisplay: listening on /run/vos-display, display 1280x800, 2 input devices", "srw-rw-rw-",
                 "WS CONNECTED 1280x800", "WSSHOT content=336699", "label=text", "WS ENTER", "WS BUTTON 272 true",
                 "WS KEY 30 true 97 0", "WSMOVED old=wallpaper new=336699", "WS CONFIGURE 420x250",
-                "WSRESIZED inside=336699 outside=wallpaper", "WS CLOSE", "WSGONE=42", "cube: ready", "CUBESHOT=orange", "VITRA WINDOW READY", "WSC CONNECTED 1280x800",
+                "WSRESIZED inside=336699 outside=wallpaper", "WS CLOSE", "WSGONE=42", "knot.glb: 4320 vertices, 8640 triangles", "cube: ready", "CUBESHOT=orange", "VITRA WINDOW READY", "WSC CONNECTED 1280x800",
                 "WSC DONE 100 frames", "VDHELLO=1280x800 text=48 sans=36/21",
                 "VTSHOT=red", "VTIN=vterm-in", "HTOP=colour", "VTPASTE=history",
                 "SDL driver=vosdisplay window=400x300 display=1280x800", "SDLWIN=42",

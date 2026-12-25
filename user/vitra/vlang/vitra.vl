@@ -335,6 +335,12 @@ pub class CmdList {
         unsafe { vitra_cmd_set_uniforms(this.h, i32(slot), rawptr<void>(data.span().raw_ptr()), usize(data.len() * 4)); }
     }
 
+    // Copies a column-major Mat4 (64 bytes) into the list; shaders read it with uniform(b, slot)
+    func uniforms_mat4(slot: int, m: Mat4) {
+        let copy = m;
+        unsafe { vitra_cmd_set_uniforms(this.h, i32(slot), rawptr<void>(addr_of(copy.m[0])), usize(64)); }
+    }
+
     func texture(slot: int, t: Texture, s: Sampler) { unsafe { vitra_cmd_set_texture(this.h, i32(slot), t.h, s.h); } }
 
     func draw(vertices: int, instances: int) { unsafe { vitra_cmd_draw(this.h, u32(vertices), u32(instances), 0, 0); } }
@@ -365,6 +371,24 @@ pub func read(p: rawptr<f32>, i: int) -> f32 {
 }
 
 pub func write(p: rawptr<f32>, i: int, v: f32) { unsafe { p.offset(i).write(v); } }
+
+pub func read_mat4(p: rawptr<f32>, at: int) -> Mat4 {
+    let r: Mat4;
+    unsafe {
+        let a = p.offset(at);
+        for (let i = 0; i < 16; i += 1) { r.m[i] = a.offset(i).read(); }
+    }
+    return r;
+}
+
+pub func write_vec4(p: rawptr<f32>, v: Vec4) {
+    unsafe {
+        p.offset(0).write(v.x);
+        p.offset(1).write(v.y);
+        p.offset(2).write(v.z);
+        p.offset(3).write(v.w);
+    }
+}
 
 // Multiplies the column-major 4x4 matrix at m[at..at+15] by (x, y, z, w) into out[0..3]
 pub func transform(m: rawptr<f32>, at: int, x: f32, y: f32, z: f32, w: f32, out: rawptr<f32>) {
@@ -457,4 +481,238 @@ pub func perspective(fovy: f32, aspect: f32, near: f32, far: f32) -> vector<f32>
     m[11] = -1.0;
     m[14] = near * far / (near - far);
     return m;
+}
+
+// ---- value-type math: Vec2, Vec3, Vec4, and column-major Mat4 ----
+// Note: vLang does not have static methods on structs, so Mat4 factories are provided as
+// module functions (mat4_identity, mat4_translate, mat4_scale, mat4_rotate, mat4_perspective,
+// mat4_look_at), alongside instance methods and operator overloads.
+
+pub struct Vec2 {
+    let x: f32;
+    let y: f32;
+
+    operator +(o: Vec2) -> Vec2 { return Vec2(x: this.x + o.x, y: this.y + o.y); }
+    operator -(o: Vec2) -> Vec2 { return Vec2(x: this.x - o.x, y: this.y - o.y); }
+    operator -() -> Vec2 { return Vec2(x: -this.x, y: -this.y); }
+    operator *(k: f32) -> Vec2 { return Vec2(x: this.x * k, y: this.y * k); }
+    operator *(o: Vec2) -> Vec2 { return Vec2(x: this.x * o.x, y: this.y * o.y); }
+    operator /(k: f32) -> Vec2 { return Vec2(x: this.x / k, y: this.y / k); }
+    operator [](i: int) -> f32 {
+        if (i == 0) { return this.x; }
+        return this.y;
+    }
+
+    func dot(o: Vec2) -> f32 { return this.x * o.x + this.y * o.y; }
+
+    func length() -> f32 {
+        let l: f32 = 0.0;
+        unsafe { l = sqrtf(this.x * this.x + this.y * this.y); }
+        return l;
+    }
+
+    func normalize() -> Vec2 {
+        let l = this.length();
+        if (l > f32(0.0)) {
+            let inv = f32(1.0) / l;
+            return Vec2(x: this.x * inv, y: this.y * inv);
+        }
+        return this;
+    }
+}
+
+pub struct Vec3 {
+    let x: f32;
+    let y: f32;
+    let z: f32;
+
+    operator +(o: Vec3) -> Vec3 { return Vec3(x: this.x + o.x, y: this.y + o.y, z: this.z + o.z); }
+    operator -(o: Vec3) -> Vec3 { return Vec3(x: this.x - o.x, y: this.y - o.y, z: this.z - o.z); }
+    operator -() -> Vec3 { return Vec3(x: -this.x, y: -this.y, z: -this.z); }
+    operator *(k: f32) -> Vec3 { return Vec3(x: this.x * k, y: this.y * k, z: this.z * k); }
+    operator *(o: Vec3) -> Vec3 { return Vec3(x: this.x * o.x, y: this.y * o.y, z: this.z * o.z); }
+    operator /(k: f32) -> Vec3 { return Vec3(x: this.x / k, y: this.y / k, z: this.z / k); }
+    operator [](i: int) -> f32 {
+        if (i == 0) { return this.x; }
+        if (i == 1) { return this.y; }
+        return this.z;
+    }
+
+    func dot(o: Vec3) -> f32 { return this.x * o.x + this.y * o.y + this.z * o.z; }
+
+    func cross(o: Vec3) -> Vec3 {
+        return Vec3(
+            x: this.y * o.z - this.z * o.y,
+            y: this.z * o.x - this.x * o.z,
+            z: this.x * o.y - this.y * o.x
+        );
+    }
+
+    func length() -> f32 {
+        let l: f32 = 0.0;
+        unsafe { l = sqrtf(this.x * this.x + this.y * this.y + this.z * this.z); }
+        return l;
+    }
+
+    func normalize() -> Vec3 {
+        let l = this.length();
+        if (l > f32(0.0)) {
+            let inv = f32(1.0) / l;
+            return Vec3(x: this.x * inv, y: this.y * inv, z: this.z * inv);
+        }
+        return this;
+    }
+}
+
+pub struct Vec4 {
+    let x: f32;
+    let y: f32;
+    let z: f32;
+    let w: f32;
+
+    operator +(o: Vec4) -> Vec4 { return Vec4(x: this.x + o.x, y: this.y + o.y, z: this.z + o.z, w: this.w + o.w); }
+    operator -(o: Vec4) -> Vec4 { return Vec4(x: this.x - o.x, y: this.y - o.y, z: this.z - o.z, w: this.w - o.w); }
+    operator -() -> Vec4 { return Vec4(x: -this.x, y: -this.y, z: -this.z, w: -this.w); }
+    operator *(k: f32) -> Vec4 { return Vec4(x: this.x * k, y: this.y * k, z: this.z * k, w: this.w * k); }
+    operator *(o: Vec4) -> Vec4 { return Vec4(x: this.x * o.x, y: this.y * o.y, z: this.z * o.z, w: this.w * o.w); }
+    operator /(k: f32) -> Vec4 { return Vec4(x: this.x / k, y: this.y / k, z: this.z / k, w: this.w / k); }
+    operator [](i: int) -> f32 {
+        if (i == 0) { return this.x; }
+        if (i == 1) { return this.y; }
+        if (i == 2) { return this.z; }
+        return this.w;
+    }
+
+    func dot(o: Vec4) -> f32 { return this.x * o.x + this.y * o.y + this.z * o.z + this.w * o.w; }
+
+    func length() -> f32 {
+        let l: f32 = 0.0;
+        unsafe { l = sqrtf(this.x * this.x + this.y * this.y + this.z * this.z + this.w * this.w); }
+        return l;
+    }
+
+    func normalize() -> Vec4 {
+        let l = this.length();
+        if (l > f32(0.0)) {
+            let inv = f32(1.0) / l;
+            return Vec4(x: this.x * inv, y: this.y * inv, z: this.z * inv, w: this.w * inv);
+        }
+        return this;
+    }
+
+    func xyz() -> Vec3 { return Vec3(x: this.x, y: this.y, z: this.z); }
+}
+
+pub struct Mat4 {
+    let m: [16]f32;
+
+    operator [](i: int) -> f32 { return this.m[i]; }
+    operator []=(i: int, v: f32) { this.m[i] = v; }
+
+    operator *(o: Mat4) -> Mat4 {
+        let r: Mat4;
+        for (let c = 0; c < 4; c += 1) {
+            for (let row = 0; row < 4; row += 1) {
+                let s: f32 = 0.0;
+                for (let k = 0; k < 4; k += 1) { s += this.m[k * 4 + row] * o.m[c * 4 + k]; }
+                r.m[c * 4 + row] = s;
+            }
+        }
+        return r;
+    }
+
+    operator *(v: Vec4) -> Vec4 {
+        return Vec4(
+            x: this.m[0] * v.x + this.m[4] * v.y + this.m[8] * v.z + this.m[12] * v.w,
+            y: this.m[1] * v.x + this.m[5] * v.y + this.m[9] * v.z + this.m[13] * v.w,
+            z: this.m[2] * v.x + this.m[6] * v.y + this.m[10] * v.z + this.m[14] * v.w,
+            w: this.m[3] * v.x + this.m[7] * v.y + this.m[11] * v.z + this.m[15] * v.w
+        );
+    }
+
+    func append_to(dst: vector<f32>) {
+        for (let i = 0; i < 16; i += 1) { dst.push(this.m[i]); }
+    }
+
+    func to_vector() -> vector<f32> {
+        let v = vector<f32>(16, f32(0.0));
+        for (let i = 0; i < 16; i += 1) { v[i] = this.m[i]; }
+        return v;
+    }
+}
+
+pub func vec2(x: f32, y: f32) -> Vec2 { return Vec2(x: x, y: y); }
+pub func vec3(x: f32, y: f32, z: f32) -> Vec3 { return Vec3(x: x, y: y, z: z); }
+pub func vec4(x: f32, y: f32, z: f32, w: f32) -> Vec4 { return Vec4(x: x, y: y, z: z, w: w); }
+
+pub func dot(a: Vec3, b: Vec3) -> f32 { return a.dot(b); }
+pub func cross(a: Vec3, b: Vec3) -> Vec3 { return a.cross(b); }
+pub func length(v: Vec3) -> f32 { return v.length(); }
+pub func normalize(v: Vec3) -> Vec3 { return v.normalize(); }
+
+pub func mat4_identity() -> Mat4 {
+    let r: Mat4;
+    r.m[0] = 1.0;
+    r.m[5] = 1.0;
+    r.m[10] = 1.0;
+    r.m[15] = 1.0;
+    return r;
+}
+
+pub func mat4_translate(x: f32, y: f32, z: f32) -> Mat4 {
+    let r = mat4_identity();
+    r.m[12] = x;
+    r.m[13] = y;
+    r.m[14] = z;
+    return r;
+}
+
+pub func mat4_scale(x: f32, y: f32, z: f32) -> Mat4 {
+    let r = mat4_identity();
+    r.m[0] = x;
+    r.m[5] = y;
+    r.m[10] = z;
+    return r;
+}
+
+// A rotation by `angle` radians about the axis (x, y, z)
+pub func mat4_rotate(angle: f32, x: f32, y: f32, z: f32) -> Mat4 {
+    let a = Vec3(x: x, y: y, z: z).normalize();
+    let c: f32 = 0.0;
+    let s: f32 = 0.0;
+    unsafe { c = cosf(angle); s = sinf(angle); }
+    let t = f32(1.0) - c;
+    let r = mat4_identity();
+    r.m[0] = t * a.x * a.x + c;       r.m[4] = t * a.x * a.y - s * a.z; r.m[8] = t * a.x * a.z + s * a.y;
+    r.m[1] = t * a.x * a.y + s * a.z; r.m[5] = t * a.y * a.y + c;       r.m[9] = t * a.y * a.z - s * a.x;
+    r.m[2] = t * a.x * a.z - s * a.y; r.m[6] = t * a.y * a.z + s * a.x; r.m[10] = t * a.z * a.z + c;
+    return r;
+}
+
+// A perspective projection to Vitra's clip space (depth 0 at `near`, 1 at `far`)
+pub func mat4_perspective(fovy: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
+    let f: f32 = 0.0;
+    unsafe { f = f32(1.0) / tanf(fovy * f32(0.5)); }
+    let r: Mat4;
+    r.m[0] = f / aspect;
+    r.m[5] = f;
+    r.m[10] = far / (near - far);
+    r.m[11] = -1.0;
+    r.m[14] = near * far / (near - far);
+    return r;
+}
+
+// Right-handed view matrix looking from `eye` toward `center` with up vector `up`
+pub func mat4_look_at(eye: Vec3, center: Vec3, up: Vec3) -> Mat4 {
+    let f = (center - eye).normalize();
+    let s = f.cross(up).normalize();
+    let u = s.cross(f);
+    let r = mat4_identity();
+    r.m[0] = s.x;  r.m[4] = s.y;  r.m[8] = s.z;
+    r.m[1] = u.x;  r.m[5] = u.y;  r.m[9] = u.z;
+    r.m[2] = -f.x; r.m[6] = -f.y; r.m[10] = -f.z;
+    r.m[12] = -s.dot(eye);
+    r.m[13] = -u.dot(eye);
+    r.m[14] = f.dot(eye);
+    return r;
 }

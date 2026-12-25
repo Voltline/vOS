@@ -1,13 +1,15 @@
-// vitra_obj - a Wavefront OBJ model viewer drawn with Vitra. Drag with the left button to orbit,
-// scroll to zoom; the model turns slowly until the first drag. A line at the top shows the
-// triangle count and frame times.
-//   vitra_obj [FILE.obj] [--seconds N] [--size WxH]   (default /usr/share/vitra/models/knot.obj)
+// vitra_obj - a Wavefront OBJ and glTF 2.0 binary (.glb) model viewer drawn with Vitra.
+// Drag with the left button to orbit, scroll to zoom; the model turns slowly until the first drag.
+// A line at the top shows the triangle count and frame times.
+//   vitra_obj [FILE.obj|FILE.glb] [--seconds N] [--size WxH]   (default /usr/share/vitra/models/knot.obj)
 #include "vitra.h"
 #include "vitra_math.h"
 #include "vos_display.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -80,6 +82,42 @@ static void push_index(mesh *m, uint32_t i)
     m->idx[m->ni++] = i;
 }
 
+static bool finalize_mesh(mesh *m, bool missing_normals)
+{
+    if (m->nv == 0 || m->ni == 0) return false;
+    if (missing_normals) {
+        // Smooth normals from the faces around each vertex, for the ones the file left out
+        for (uint32_t i = 0; i + 2 < m->ni; i += 3) {
+            vertex *a = &m->v[m->idx[i]], *b = &m->v[m->idx[i + 1]], *c = &m->v[m->idx[i + 2]];
+            vitra_vec3 e1 = vitra_v3(b->pos[0] - a->pos[0], b->pos[1] - a->pos[1], b->pos[2] - a->pos[2]);
+            vitra_vec3 e2 = vitra_v3(c->pos[0] - a->pos[0], c->pos[1] - a->pos[1], c->pos[2] - a->pos[2]);
+            vitra_vec3 fn = vitra_v3_cross(e1, e2);
+            vertex *vs[3] = {a, b, c};
+            for (int k = 0; k < 3; k++) { vs[k]->normal[0] += fn.x; vs[k]->normal[1] += fn.y; vs[k]->normal[2] += fn.z; }
+        }
+    }
+    // Unit normals; centre the model and scale it to a radius of 1
+    float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+    for (uint32_t i = 0; i < m->nv; i++) {
+        vitra_vec3 nn = vitra_v3_normalize(vitra_v3(m->v[i].normal[0], m->v[i].normal[1], m->v[i].normal[2]));
+        m->v[i].normal[0] = nn.x; m->v[i].normal[1] = nn.y; m->v[i].normal[2] = nn.z;
+        for (int k = 0; k < 3; k++) {
+            if (m->v[i].pos[k] < lo[k]) lo[k] = m->v[i].pos[k];
+            if (m->v[i].pos[k] > hi[k]) hi[k] = m->v[i].pos[k];
+        }
+    }
+    float c[3], r = 0;
+    for (int k = 0; k < 3; k++) c[k] = (lo[k] + hi[k]) * 0.5f;
+    for (uint32_t i = 0; i < m->nv; i++) {
+        float d = 0;
+        for (int k = 0; k < 3; k++) { m->v[i].pos[k] -= c[k]; d += m->v[i].pos[k] * m->v[i].pos[k]; }
+        if (d > r) r = d;
+    }
+    r = r > 0 ? 1.0f / sqrtf(r) : 1.0f;
+    for (uint32_t i = 0; i < m->nv; i++) for (int k = 0; k < 3; k++) m->v[i].pos[k] *= r;
+    return m->ni > 0;
+}
+
 // Reads v, vn, and f lines (v, v/t, v//n, v/t/n; polygons become fans; negative indices count back)
 static bool load_obj(const char *path, mesh *m)
 {
@@ -122,37 +160,737 @@ static bool load_obj(const char *path, mesh *m)
     free(table);
     free(p.f);
     free(n.f);
-    if (missing_normals) {
-        // Smooth normals from the faces around each vertex, for the ones the file left out
-        for (uint32_t i = 0; i + 2 < m->ni; i += 3) {
-            vertex *a = &m->v[m->idx[i]], *b = &m->v[m->idx[i + 1]], *c = &m->v[m->idx[i + 2]];
-            vitra_vec3 e1 = vitra_v3(b->pos[0] - a->pos[0], b->pos[1] - a->pos[1], b->pos[2] - a->pos[2]);
-            vitra_vec3 e2 = vitra_v3(c->pos[0] - a->pos[0], c->pos[1] - a->pos[1], c->pos[2] - a->pos[2]);
-            vitra_vec3 fn = vitra_v3_cross(e1, e2);
-            vertex *vs[3] = {a, b, c};
-            for (int k = 0; k < 3; k++) { vs[k]->normal[0] += fn.x; vs[k]->normal[1] += fn.y; vs[k]->normal[2] += fn.z; }
+    return finalize_mesh(m, missing_normals);
+}
+
+// ---- glTF 2.0 binary (.glb) loading ----
+
+#define GLB_MAGIC           0x46546C67u
+#define GLB_CHUNK_JSON      0x4E4F534Au
+#define GLB_CHUNK_BIN       0x004E4942u
+#define GLB_COMP_USHORT     5123
+#define GLB_COMP_UINT       5125
+#define GLB_COMP_FLOAT      5126
+#define GLB_MAX_JSON_DEPTH  64
+#define GLB_MAX_FILE_SIZE   (256u * 1024u * 1024u)
+
+static uint16_t read_u16_le(const uint8_t *p)
+{
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t read_u32_le(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static float read_f32_le(const uint8_t *p)
+{
+    uint32_t u = read_u32_le(p);
+    float f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+typedef struct {
+    const char *p;
+    const char *end;
+    int depth;
+    bool err;
+} jscan;
+
+static void j_ws(jscan *j)
+{
+    while (j->p < j->end && (*j->p == ' ' || *j->p == '\t' || *j->p == '\r' || *j->p == '\n')) j->p++;
+}
+
+static char j_peek(jscan *j)
+{
+    j_ws(j);
+    return j->p < j->end ? *j->p : '\0';
+}
+
+static bool j_eat(jscan *j, char c)
+{
+    if (j_peek(j) != c) {
+        j->err = true;
+        return false;
+    }
+    j->p++;
+    return true;
+}
+
+static int j_hex(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static bool j_string(jscan *j, char *out, size_t cap)
+{
+    if (!j_eat(j, '"')) return false;
+    size_t len = 0;
+    bool trunc = false;
+    while (j->p < j->end) {
+        unsigned char uc = (unsigned char)*j->p++;
+        if (uc == '"') {
+            if (out && cap > 0) out[trunc ? 0 : len] = '\0';
+            return true;
+        }
+        if (uc < 0x20u) {
+            j->err = true;
+            return false;
+        }
+        char ch = (char)uc;
+        if (uc == '\\') {
+            if (j->p >= j->end) {
+                j->err = true;
+                return false;
+            }
+            char e = *j->p++;
+            switch (e) {
+            case '"': case '\\': case '/': ch = e; break;
+            case 'b': ch = '\b'; break;
+            case 'f': ch = '\f'; break;
+            case 'n': ch = '\n'; break;
+            case 'r': ch = '\r'; break;
+            case 't': ch = '\t'; break;
+            case 'u': {
+                if (j->end - j->p < 4) {
+                    j->err = true;
+                    return false;
+                }
+                unsigned cp = 0;
+                for (int k = 0; k < 4; k++) {
+                    int h = j_hex(j->p[k]);
+                    if (h < 0) {
+                        j->err = true;
+                        return false;
+                    }
+                    cp = (cp << 4) | (unsigned)h;
+                }
+                j->p += 4;
+                ch = cp <= 0x7fu ? (char)cp : '?';
+                break;
+            }
+            default:
+                j->err = true;
+                return false;
+            }
+        }
+        if (out && cap > 0) {
+            if (len + 1 < cap) out[len++] = ch;
+            else trunc = true;
         }
     }
-    // Unit normals; centre the model and scale it to a radius of 1
-    float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
-    for (uint32_t i = 0; i < m->nv; i++) {
-        vitra_vec3 nn = vitra_v3_normalize(vitra_v3(m->v[i].normal[0], m->v[i].normal[1], m->v[i].normal[2]));
-        m->v[i].normal[0] = nn.x; m->v[i].normal[1] = nn.y; m->v[i].normal[2] = nn.z;
-        for (int k = 0; k < 3; k++) {
-            if (m->v[i].pos[k] < lo[k]) lo[k] = m->v[i].pos[k];
-            if (m->v[i].pos[k] > hi[k]) hi[k] = m->v[i].pos[k];
+    j->err = true;
+    return false;
+}
+
+static bool j_u64(jscan *j, uint64_t *out)
+{
+    j_ws(j);
+    if (j->p >= j->end || *j->p < '0' || *j->p > '9') {
+        j->err = true;
+        return false;
+    }
+    uint64_t v = 0;
+    if (*j->p == '0') {
+        j->p++;
+        if (j->p < j->end && *j->p >= '0' && *j->p <= '9') {
+            j->err = true;
+            return false;
+        }
+    } else {
+        while (j->p < j->end && *j->p >= '0' && *j->p <= '9') {
+            uint64_t d = (uint64_t)(*j->p++ - '0');
+            if (v > (UINT64_MAX - d) / 10u) {
+                j->err = true;
+                return false;
+            }
+            v = v * 10u + d;
         }
     }
-    float c[3], r = 0;
-    for (int k = 0; k < 3; k++) c[k] = (lo[k] + hi[k]) * 0.5f;
-    for (uint32_t i = 0; i < m->nv; i++) {
-        float d = 0;
-        for (int k = 0; k < 3; k++) { m->v[i].pos[k] -= c[k]; d += m->v[i].pos[k] * m->v[i].pos[k]; }
-        if (d > r) r = d;
+    if (j->p < j->end && (*j->p == '.' || *j->p == 'e' || *j->p == 'E')) {
+        j->err = true;
+        return false;
     }
-    r = r > 0 ? 1.0f / sqrtf(r) : 1.0f;
-    for (uint32_t i = 0; i < m->nv; i++) for (int k = 0; k < 3; k++) m->v[i].pos[k] *= r;
-    return m->ni > 0;
+    *out = v;
+    return true;
+}
+
+static bool j_i32_nonneg(jscan *j, int *out)
+{
+    uint64_t v = 0;
+    if (!j_u64(j, &v) || v > (uint64_t)INT_MAX) {
+        j->err = true;
+        return false;
+    }
+    *out = (int)v;
+    return true;
+}
+
+static bool j_skip_number(jscan *j)
+{
+    j_ws(j);
+    if (j->p < j->end && *j->p == '-') j->p++;
+    if (j->p >= j->end || *j->p < '0' || *j->p > '9') {
+        j->err = true;
+        return false;
+    }
+    if (*j->p == '0') {
+        j->p++;
+        if (j->p < j->end && *j->p >= '0' && *j->p <= '9') {
+            j->err = true;
+            return false;
+        }
+    } else {
+        while (j->p < j->end && *j->p >= '0' && *j->p <= '9') j->p++;
+    }
+    if (j->p < j->end && *j->p == '.') {
+        j->p++;
+        if (j->p >= j->end || *j->p < '0' || *j->p > '9') {
+            j->err = true;
+            return false;
+        }
+        while (j->p < j->end && *j->p >= '0' && *j->p <= '9') j->p++;
+    }
+    if (j->p < j->end && (*j->p == 'e' || *j->p == 'E')) {
+        j->p++;
+        if (j->p < j->end && (*j->p == '+' || *j->p == '-')) j->p++;
+        if (j->p >= j->end || *j->p < '0' || *j->p > '9') {
+            j->err = true;
+            return false;
+        }
+        while (j->p < j->end && *j->p >= '0' && *j->p <= '9') j->p++;
+    }
+    return true;
+}
+
+static bool j_skip_lit(jscan *j, const char *lit)
+{
+    size_t n = strlen(lit);
+    if ((size_t)(j->end - j->p) < n || memcmp(j->p, lit, n) != 0) {
+        j->err = true;
+        return false;
+    }
+    j->p += n;
+    return true;
+}
+
+static bool j_skip_value(jscan *j)
+{
+    char c = j_peek(j);
+    if (c == '"') return j_string(j, NULL, 0);
+    if (c == '-' || (c >= '0' && c <= '9')) return j_skip_number(j);
+    if (c == 't') return j_skip_lit(j, "true");
+    if (c == 'f') return j_skip_lit(j, "false");
+    if (c == 'n') return j_skip_lit(j, "null");
+    if (c == '{') {
+        if (++j->depth > GLB_MAX_JSON_DEPTH) {
+            j->err = true;
+            return false;
+        }
+        j->p++;
+        if (j_peek(j) == '}') {
+            j->p++;
+            j->depth--;
+            return true;
+        }
+        for (;;) {
+            if (!j_string(j, NULL, 0) || !j_eat(j, ':') || !j_skip_value(j)) {
+                j->depth--;
+                return false;
+            }
+            char next = j_peek(j);
+            if (next == ',') { j->p++; continue; }
+            if (next == '}') { j->p++; j->depth--; return true; }
+            j->err = true;
+            j->depth--;
+            return false;
+        }
+    }
+    if (c == '[') {
+        if (++j->depth > GLB_MAX_JSON_DEPTH) {
+            j->err = true;
+            return false;
+        }
+        j->p++;
+        if (j_peek(j) == ']') {
+            j->p++;
+            j->depth--;
+            return true;
+        }
+        for (;;) {
+            if (!j_skip_value(j)) {
+                j->depth--;
+                return false;
+            }
+            char next = j_peek(j);
+            if (next == ',') { j->p++; continue; }
+            if (next == ']') { j->p++; j->depth--; return true; }
+            j->err = true;
+            j->depth--;
+            return false;
+        }
+    }
+    j->err = true;
+    return false;
+}
+
+typedef struct {
+    int buffer;
+    uint64_t byte_offset;
+    uint64_t byte_length;
+    uint64_t byte_stride;
+    bool has_length;
+} glb_bufview;
+
+typedef struct {
+    int buffer_view;
+    uint64_t byte_offset;
+    int component_type;
+    uint64_t count;
+    char type[16];
+    bool has_count;
+} glb_accessor;
+
+typedef struct {
+    int pos_acc;
+    int norm_acc;
+    int idx_acc;
+    int mode;
+    bool found;
+} glb_prim;
+
+typedef struct {
+    glb_bufview *views;
+    size_t nviews, cap_views;
+    glb_accessor *accs;
+    size_t naccs, cap_accs;
+    glb_prim prim;
+} glb_doc;
+
+static bool glb_parse_bufview(jscan *j, glb_bufview *bv)
+{
+    bv->buffer = -1;
+    bv->byte_offset = 0;
+    bv->byte_length = 0;
+    bv->byte_stride = 0;
+    bv->has_length = false;
+    if (!j_eat(j, '{')) return false;
+    if (j_peek(j) == '}') { j->p++; return true; }
+    for (;;) {
+        char key[32];
+        if (!j_string(j, key, sizeof(key)) || !j_eat(j, ':')) return false;
+        if (strcmp(key, "buffer") == 0) {
+            if (!j_i32_nonneg(j, &bv->buffer)) return false;
+        } else if (strcmp(key, "byteOffset") == 0) {
+            if (!j_u64(j, &bv->byte_offset)) return false;
+        } else if (strcmp(key, "byteLength") == 0) {
+            if (!j_u64(j, &bv->byte_length)) return false;
+            bv->has_length = true;
+        } else if (strcmp(key, "byteStride") == 0) {
+            if (!j_u64(j, &bv->byte_stride)) return false;
+        } else {
+            if (!j_skip_value(j)) return false;
+        }
+        char next = j_peek(j);
+        if (next == ',') { j->p++; continue; }
+        if (next == '}') { j->p++; return true; }
+        j->err = true;
+        return false;
+    }
+}
+
+static bool glb_parse_accessor(jscan *j, glb_accessor *acc)
+{
+    acc->buffer_view = -1;
+    acc->byte_offset = 0;
+    acc->component_type = 0;
+    acc->count = 0;
+    acc->type[0] = '\0';
+    acc->has_count = false;
+    if (!j_eat(j, '{')) return false;
+    if (j_peek(j) == '}') { j->p++; return true; }
+    for (;;) {
+        char key[32];
+        if (!j_string(j, key, sizeof(key)) || !j_eat(j, ':')) return false;
+        if (strcmp(key, "bufferView") == 0) {
+            if (!j_i32_nonneg(j, &acc->buffer_view)) return false;
+        } else if (strcmp(key, "byteOffset") == 0) {
+            if (!j_u64(j, &acc->byte_offset)) return false;
+        } else if (strcmp(key, "componentType") == 0) {
+            if (!j_i32_nonneg(j, &acc->component_type)) return false;
+        } else if (strcmp(key, "count") == 0) {
+            if (!j_u64(j, &acc->count)) return false;
+            acc->has_count = true;
+        } else if (strcmp(key, "type") == 0) {
+            if (!j_string(j, acc->type, sizeof(acc->type))) return false;
+        } else {
+            if (!j_skip_value(j)) return false;
+        }
+        char next = j_peek(j);
+        if (next == ',') { j->p++; continue; }
+        if (next == '}') { j->p++; return true; }
+        j->err = true;
+        return false;
+    }
+}
+
+static bool glb_parse_attributes(jscan *j, glb_prim *prim)
+{
+    if (!j_eat(j, '{')) return false;
+    if (j_peek(j) == '}') { j->p++; return true; }
+    for (;;) {
+        char key[32];
+        if (!j_string(j, key, sizeof(key)) || !j_eat(j, ':')) return false;
+        if (strcmp(key, "POSITION") == 0) {
+            if (!j_i32_nonneg(j, &prim->pos_acc)) return false;
+        } else if (strcmp(key, "NORMAL") == 0) {
+            if (!j_i32_nonneg(j, &prim->norm_acc)) return false;
+        } else {
+            if (!j_skip_value(j)) return false;
+        }
+        char next = j_peek(j);
+        if (next == ',') { j->p++; continue; }
+        if (next == '}') { j->p++; return true; }
+        j->err = true;
+        return false;
+    }
+}
+
+static bool glb_parse_primitive(jscan *j, glb_prim *prim)
+{
+    prim->pos_acc = -1;
+    prim->norm_acc = -1;
+    prim->idx_acc = -1;
+    prim->mode = 4; // TRIANGLES
+    prim->found = true;
+    if (!j_eat(j, '{')) return false;
+    if (j_peek(j) == '}') { j->p++; return true; }
+    for (;;) {
+        char key[32];
+        if (!j_string(j, key, sizeof(key)) || !j_eat(j, ':')) return false;
+        if (strcmp(key, "attributes") == 0) {
+            if (!glb_parse_attributes(j, prim)) return false;
+        } else if (strcmp(key, "indices") == 0) {
+            if (!j_i32_nonneg(j, &prim->idx_acc)) return false;
+        } else if (strcmp(key, "mode") == 0) {
+            if (!j_i32_nonneg(j, &prim->mode)) return false;
+        } else {
+            if (!j_skip_value(j)) return false;
+        }
+        char next = j_peek(j);
+        if (next == ',') { j->p++; continue; }
+        if (next == '}') { j->p++; return true; }
+        j->err = true;
+        return false;
+    }
+}
+
+static bool glb_parse_mesh0(jscan *j, glb_prim *prim)
+{
+    if (!j_eat(j, '{')) return false;
+    if (j_peek(j) == '}') { j->p++; return true; }
+    for (;;) {
+        char key[32];
+        if (!j_string(j, key, sizeof(key)) || !j_eat(j, ':')) return false;
+        if (strcmp(key, "primitives") == 0) {
+            if (!j_eat(j, '[')) return false;
+            if (j_peek(j) == ']') { j->p++; }
+            else {
+                size_t idx = 0;
+                for (;;) {
+                    if (idx == 0) {
+                        if (!glb_parse_primitive(j, prim)) return false;
+                    } else {
+                        if (!j_skip_value(j)) return false;
+                    }
+                    idx++;
+                    char next = j_peek(j);
+                    if (next == ',') { j->p++; continue; }
+                    if (next == ']') { j->p++; break; }
+                    j->err = true;
+                    return false;
+                }
+            }
+        } else {
+            if (!j_skip_value(j)) return false;
+        }
+        char next = j_peek(j);
+        if (next == ',') { j->p++; continue; }
+        if (next == '}') { j->p++; return true; }
+        j->err = true;
+        return false;
+    }
+}
+
+static bool glb_parse_root(jscan *j, glb_doc *doc)
+{
+    if (!j_eat(j, '{')) return false;
+    if (j_peek(j) == '}') { j->p++; return j_peek(j) == '\0'; }
+    for (;;) {
+        char key[32];
+        if (!j_string(j, key, sizeof(key)) || !j_eat(j, ':')) return false;
+        if (strcmp(key, "bufferViews") == 0) {
+            doc->nviews = 0;
+            if (!j_eat(j, '[')) return false;
+            if (j_peek(j) == ']') { j->p++; }
+            else {
+                for (;;) {
+                    if (doc->nviews == doc->cap_views) {
+                        size_t ncap = doc->cap_views ? doc->cap_views * 2 : 8;
+                        glb_bufview *nv = realloc(doc->views, ncap * sizeof(*nv));
+                        if (!nv) return false;
+                        doc->views = nv;
+                        doc->cap_views = ncap;
+                    }
+                    if (!glb_parse_bufview(j, &doc->views[doc->nviews])) return false;
+                    doc->nviews++;
+                    char next = j_peek(j);
+                    if (next == ',') { j->p++; continue; }
+                    if (next == ']') { j->p++; break; }
+                    j->err = true;
+                    return false;
+                }
+            }
+        } else if (strcmp(key, "accessors") == 0) {
+            doc->naccs = 0;
+            if (!j_eat(j, '[')) return false;
+            if (j_peek(j) == ']') { j->p++; }
+            else {
+                for (;;) {
+                    if (doc->naccs == doc->cap_accs) {
+                        size_t ncap = doc->cap_accs ? doc->cap_accs * 2 : 8;
+                        glb_accessor *na = realloc(doc->accs, ncap * sizeof(*na));
+                        if (!na) return false;
+                        doc->accs = na;
+                        doc->cap_accs = ncap;
+                    }
+                    if (!glb_parse_accessor(j, &doc->accs[doc->naccs])) return false;
+                    doc->naccs++;
+                    char next = j_peek(j);
+                    if (next == ',') { j->p++; continue; }
+                    if (next == ']') { j->p++; break; }
+                    j->err = true;
+                    return false;
+                }
+            }
+        } else if (strcmp(key, "meshes") == 0) {
+            if (!j_eat(j, '[')) return false;
+            if (j_peek(j) == ']') { j->p++; }
+            else {
+                size_t idx = 0;
+                for (;;) {
+                    if (idx == 0) {
+                        if (!glb_parse_mesh0(j, &doc->prim)) return false;
+                    } else {
+                        if (!j_skip_value(j)) return false;
+                    }
+                    idx++;
+                    char next = j_peek(j);
+                    if (next == ',') { j->p++; continue; }
+                    if (next == ']') { j->p++; break; }
+                    j->err = true;
+                    return false;
+                }
+            }
+        } else {
+            if (!j_skip_value(j)) return false;
+        }
+        char next = j_peek(j);
+        if (next == ',') { j->p++; continue; }
+        if (next == '}') { j->p++; break; }
+        j->err = true;
+        return false;
+    }
+    return !j->err && j_peek(j) == '\0';
+}
+
+static bool glb_check_accessor(const glb_doc *doc, int idx, const char *want_type,
+                               int want_comp, uint64_t elem_size,
+                               const uint8_t *bin_data, size_t bin_len,
+                               const uint8_t **out_ptr, uint64_t *out_stride, uint64_t *out_count)
+{
+    if (idx < 0 || (size_t)idx >= doc->naccs) return false;
+    const glb_accessor *acc = &doc->accs[idx];
+    if (!acc->has_count || acc->count == 0) return false;
+    if (acc->component_type != want_comp) return false;
+    if (strcmp(acc->type, want_type) != 0) return false;
+    if (acc->buffer_view < 0 || (size_t)acc->buffer_view >= doc->nviews) return false;
+    const glb_bufview *bv = &doc->views[acc->buffer_view];
+    if (!bv->has_length || bv->buffer != 0) return false;
+    if (bv->byte_offset > (uint64_t)bin_len || bv->byte_length > (uint64_t)bin_len - bv->byte_offset) return false;
+    if (acc->byte_offset > bv->byte_length) return false;
+    uint64_t stride = bv->byte_stride ? bv->byte_stride : elem_size;
+    if (stride < elem_size) return false;
+    uint64_t avail = bv->byte_length - acc->byte_offset;
+    if (avail < elem_size || (acc->count - 1u) > (avail - elem_size) / stride) return false;
+    *out_ptr = bin_data + (size_t)(bv->byte_offset + acc->byte_offset);
+    *out_stride = stride;
+    *out_count = acc->count;
+    return true;
+}
+
+static bool load_glb(const char *path, mesh *m)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return false; }
+    long fsize = ftell(f);
+    if (fsize < 12 || (unsigned long)fsize > GLB_MAX_FILE_SIZE || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return false;
+    }
+    size_t total = (size_t)fsize;
+    uint8_t *buf = malloc(total);
+    if (!buf) { fclose(f); return false; }
+    bool read_ok = fread(buf, 1, total, f) == total;
+    fclose(f);
+    if (!read_ok) { free(buf); return false; }
+
+    uint32_t magic = read_u32_le(buf + 0);
+    uint32_t version = read_u32_le(buf + 4);
+    uint32_t glb_len = read_u32_le(buf + 8);
+    if (magic != GLB_MAGIC || version != 2u || glb_len < 12u || (size_t)glb_len > total) {
+        free(buf);
+        return false;
+    }
+
+    const uint8_t *json_data = NULL, *bin_data = NULL;
+    size_t json_len = 0, bin_len = 0;
+    size_t off = 12;
+    while (off < (size_t)glb_len) {
+        if ((size_t)glb_len - off < 8u) { free(buf); return false; }
+        uint32_t clen = read_u32_le(buf + off);
+        uint32_t ctype = read_u32_le(buf + off + 4);
+        off += 8;
+        if ((size_t)clen > (size_t)glb_len - off) { free(buf); return false; }
+        if (ctype == GLB_CHUNK_JSON && !json_data) {
+            json_data = buf + off;
+            json_len = clen;
+        } else if (ctype == GLB_CHUNK_BIN && !bin_data) {
+            bin_data = buf + off;
+            bin_len = clen;
+        }
+        off += clen;
+    }
+    if (!json_data || json_len == 0 || !bin_data || bin_len == 0) {
+        free(buf);
+        return false;
+    }
+
+    glb_doc doc;
+    memset(&doc, 0, sizeof(doc));
+    doc.prim.pos_acc = -1;
+    doc.prim.norm_acc = -1;
+    doc.prim.idx_acc = -1;
+    doc.prim.mode = 4;
+
+    jscan js = {(const char *)json_data, (const char *)json_data + json_len, 0, false};
+    bool ok = glb_parse_root(&js, &doc) && doc.prim.found && doc.prim.mode == 4;
+
+    const uint8_t *pos_ptr = NULL, *norm_ptr = NULL, *idx_ptr = NULL;
+    uint64_t pos_stride = 0, pos_count = 0;
+    uint64_t norm_stride = 0, norm_count = 0;
+    uint64_t idx_stride = 0, idx_count = 0;
+    bool has_normals = false;
+    int idx_comp = 0;
+
+    if (ok) {
+        ok = glb_check_accessor(&doc, doc.prim.pos_acc, "VEC3", GLB_COMP_FLOAT, 12u,
+                                bin_data, bin_len, &pos_ptr, &pos_stride, &pos_count) &&
+             pos_count <= (uint64_t)UINT32_MAX;
+    }
+    if (ok && doc.prim.norm_acc >= 0) {
+        ok = glb_check_accessor(&doc, doc.prim.norm_acc, "VEC3", GLB_COMP_FLOAT, 12u,
+                                bin_data, bin_len, &norm_ptr, &norm_stride, &norm_count) &&
+             norm_count == pos_count;
+        has_normals = ok;
+    }
+    if (ok && doc.prim.idx_acc >= 0) {
+        if ((size_t)doc.prim.idx_acc >= doc.naccs) {
+            ok = false;
+        } else {
+            idx_comp = doc.accs[doc.prim.idx_acc].component_type;
+            if (idx_comp == GLB_COMP_USHORT) {
+                ok = glb_check_accessor(&doc, doc.prim.idx_acc, "SCALAR", GLB_COMP_USHORT, 2u,
+                                        bin_data, bin_len, &idx_ptr, &idx_stride, &idx_count);
+            } else if (idx_comp == GLB_COMP_UINT) {
+                ok = glb_check_accessor(&doc, doc.prim.idx_acc, "SCALAR", GLB_COMP_UINT, 4u,
+                                        bin_data, bin_len, &idx_ptr, &idx_stride, &idx_count);
+            } else {
+                ok = false;
+            }
+            if (ok && idx_count > (uint64_t)UINT32_MAX) ok = false;
+        }
+    } else if (ok) {
+        idx_count = pos_count;
+    }
+
+    if (ok && idx_count < 3u) ok = false;
+
+    if (ok) {
+        m->v = calloc((size_t)pos_count, sizeof(vertex));
+        m->idx = malloc((size_t)idx_count * sizeof(uint32_t));
+        if (!m->v || !m->idx) {
+            ok = false;
+        } else {
+            m->nv = m->cap_v = (uint32_t)pos_count;
+            m->ni = m->cap_i = (uint32_t)idx_count;
+            for (uint32_t i = 0; i < m->nv; i++) {
+                const uint8_t *p = pos_ptr + (size_t)i * (size_t)pos_stride;
+                m->v[i].pos[0] = read_f32_le(p + 0);
+                m->v[i].pos[1] = read_f32_le(p + 4);
+                m->v[i].pos[2] = read_f32_le(p + 8);
+                if (has_normals) {
+                    const uint8_t *n = norm_ptr + (size_t)i * (size_t)norm_stride;
+                    m->v[i].normal[0] = read_f32_le(n + 0);
+                    m->v[i].normal[1] = read_f32_le(n + 4);
+                    m->v[i].normal[2] = read_f32_le(n + 8);
+                }
+            }
+            if (idx_ptr) {
+                for (uint32_t i = 0; i < m->ni; i++) {
+                    const uint8_t *ip = idx_ptr + (size_t)i * (size_t)idx_stride;
+                    uint32_t vi = idx_comp == GLB_COMP_USHORT ? (uint32_t)read_u16_le(ip) : read_u32_le(ip);
+                    if (vi >= m->nv) {
+                        ok = false;
+                        break;
+                    }
+                    m->idx[i] = vi;
+                }
+            } else {
+                for (uint32_t i = 0; i < m->ni; i++) m->idx[i] = i;
+            }
+        }
+    }
+
+    free(doc.views);
+    free(doc.accs);
+    free(buf);
+
+    if (!ok) {
+        free(m->v);
+        free(m->idx);
+        memset(m, 0, sizeof(*m));
+        return false;
+    }
+    return finalize_mesh(m, !has_normals);
+}
+
+static bool load_model(const char *path, mesh *m)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    uint8_t magic[4];
+    size_t n = fread(magic, 1, sizeof(magic), f);
+    fclose(f);
+    if (n == sizeof(magic) && read_u32_le(magic) == GLB_MAGIC) return load_glb(path, m);
+    return load_obj(path, m);
 }
 
 // ---- shaders: Blinn-Phong per vertex, in a warm key light and a cool fill light ----
@@ -355,10 +1093,10 @@ int main(int argc, char **argv)
         if (!strcmp(argv[i], "--seconds") && i + 1 < argc) seconds = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--size") && i + 1 < argc) sscanf(argv[++i], "%dx%d", &width, &height);
         else if (argv[i][0] != '-') path = argv[i];
-        else { fprintf(stderr, "usage: vitra_obj [FILE.obj] [--seconds N] [--size WxH]\n"); return 2; }
+        else { fprintf(stderr, "usage: vitra_obj [FILE.obj|FILE.glb] [--seconds N] [--size WxH]\n"); return 2; }
     }
     mesh m = {0};
-    if (!load_obj(path, &m)) { fprintf(stderr, "vitra_obj: cannot read a model from %s\n", path); return 1; }
+    if (!load_model(path, &m)) { fprintf(stderr, "vitra_obj: cannot read a model from %s\n", path); return 1; }
     vd_connection *conn = vd_connect();
     if (!conn) { fprintf(stderr, "vitra_obj: no window server\n"); return 1; }
     const char *base = strrchr(path, '/');

@@ -1,0 +1,47 @@
+// phong.vsl - reference Vitra Shader Language shader with Blinn-Phong lighting and texture sampling.
+
+uniform Scene : 0 {
+    view_proj: mat4;
+    model: mat4;
+    light_dir: vec3;
+    ambient: f32;
+    eye_pos: vec3;
+    shininess: f32;
+}
+
+texture albedo : 0;
+
+in 0 a_pos: vec3;
+in 1 a_normal: vec3;
+in 2 a_uv: vec2;
+
+varying 0 v_normal: vec3;
+varying 1 v_world: vec3;
+varying 2 v_uv: vec2;
+
+func blinn_spec(n: vec3, l: vec3, v: vec3, power: f32) -> f32 {
+    let h: vec3 = normalize(l + v);
+    return pow(max(0.0, dot(n, h)), power);
+}
+
+@vertex
+func vs_main() -> vec4 {
+    let world: vec4 = Scene.model * vec4(a_pos, 1.0);
+    v_world = world.xyz;
+    v_normal = normalize((Scene.model * vec4(a_normal, 0.0)).xyz);
+    v_uv = a_uv;
+    return Scene.view_proj * world;
+}
+
+@fragment
+func fs_main() -> vec4 {
+    let texel: vec4 = sample(albedo, v_uv);
+    let n: vec3 = normalize(v_normal);
+    let l: vec3 = normalize(Scene.light_dir);
+    let v: vec3 = normalize(Scene.eye_pos - v_world);
+    let diff: f32 = max(0.0, dot(n, l));
+    let spec: f32 = blinn_spec(n, l, v, Scene.shininess) * 0.35;
+    let factor: f32 = clamp(Scene.ambient + (1.0 - Scene.ambient) * diff, 0.0, 1.0);
+    let lit: vec3 = clamp(texel.rgb * factor + vec3(spec, spec, spec), vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0));
+    return vec4(lit, texel.a);
+}

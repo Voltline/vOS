@@ -38,6 +38,7 @@ typedef struct vitra_pipeline vitra_pipeline;
 typedef struct vitra_cmdlist vitra_cmdlist;
 typedef struct vitra_swapchain vitra_swapchain;
 typedef struct vitra_fence vitra_fence;
+typedef struct vitra_shader vitra_shader;
 
 // ---- devices ----
 
@@ -163,6 +164,15 @@ typedef void (*vitra_fragment_fn)(void *user, const vitra_bindings *b, const vit
 
 // Samples one quad's four coordinates; the LOD comes from their differences. out[lane][rgba]
 void vitra_sample_quad(const vitra_texture *t, const vitra_sampler *s, const float u[4], const float v[4], float out[4][4]);
+
+// Runtime Vitra Shader Language (.vsl) compilation via /usr/bin/vslc + /usr/bin/clang + dlopen.
+// Requires a dynamically linked executable; returns VITRA_ERROR_UNSUPPORTED if dlopen fails.
+vitra_result vitra_shader_compile(vitra_device *dev, const char *vsl_source, vitra_shader **out);
+vitra_vertex_fn vitra_shader_vertex(const vitra_shader *s);
+vitra_fragment_fn vitra_shader_fragment(const vitra_shader *s);
+uint32_t vitra_shader_nvaryings(const vitra_shader *s);
+uint32_t vitra_shader_flags(const vitra_shader *s);
+void vitra_shader_destroy(vitra_shader *s);
 
 // ---- pipelines ----
 

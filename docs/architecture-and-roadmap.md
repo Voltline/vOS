@@ -620,24 +620,27 @@ A windowed desktop for vOS, with the window server written in vLang. QEMU on the
 
 **Later:** a Wayland compatibility layer (libwayland and the core protocols translated to the native ones) for GTK and Qt, virgl 3D acceleration with Mesa, multiple displays, input methods, and the display on real hardware once Phase 19 or a RISC-V board brings native drivers.
 
-### Phase 21: Vitra, a 3D Graphics Engine (Started early, in Phase 23 — Track V)
+### Phase 21: Vitra, a 3D Graphics Engine (Steps 1–3 Done; Step 4 Deferred)
 
-**Vitra** (Latin for panes of glass) is vOS's own rendering API, in the role OpenGL plays elsewhere: applications describe geometry, textures, and shaders, and Vitra draws them into a window of the Phase 20 window server. It is a library first (`libvitra`, with a C header `vitra.h` and a vLang module `vitra`; C names use the `vitra_` prefix), and the window server composites with it once it is fast enough.
+**Vitra** (Latin for panes of glass) is vOS's own rendering API, in the role OpenGL plays elsewhere: applications describe geometry, textures, and shaders, and Vitra draws them into a window of the Phase 20 window server. It is a library first (`libvitra`, with a C header `vitra.h`, a vLang module `vitra`, and the `.vsl` shader compiler `vslc`; C names use the `vitra_` prefix).
 
-**Step 1: the API and a software rasterizer.**
-- An explicit, modern API rather than OpenGL's global state machine: a device and a swap chain bound to a window surface, buffers and textures, pipeline objects that fix shaders, vertex layout, blending, depth, and culling up front, command lists recorded by the application and submitted to a queue, and fences.
-- A tile-based software rasterizer: clipping, perspective-correct interpolation, depth and stencil, blending, mipmapped bilinear and trilinear sampling, and MSAA 4x. Tiles run on all harts.
-- Output goes to a shared memfd buffer of the window server, or to `/dev/fb0` full screen.
+**Step 1: the API and a software rasterizer (Done — Phase 23 Track V).**
+- Explicit API: device, swap chain bound to a window surface or `/dev/fb0` or offscreen target, buffers, textures, samplers, pipeline objects, command lists, fences, and async submission.
+- Tile-based software rasterizer: 64×64 tiles on all harts, 28.4 fixed-point top-left fill rule, 8×8 block reject/accept with edge-free row-span fast path, early bin flush (>32K tris/pass), perspective-correct interpolation, depth & front/back stencil, 12-factor/5-op blending, mipmapped bilinear/trilinear sampling, and per-sample 4× MSAA.
 
-**Step 2: shaders.**
-- Shaders are written in a small vLang dialect with the **`.vsl`** (Vitra Shader Language) file extension (vertex and fragment entry points; vector and matrix types such as `vec4` and `mat4`; `uniform`, `in`, and `out`). `vlangc` compiles them to LLVM IR, and Vitra JIT-compiles that IR for the CPU with a vectorized loop over pixels, as Mesa's llvmpipe does. The dialect is a language change and goes through a vLang proposal first. Once the dialect proposal is finalized, add Vim syntax highlighting (`vsl.vim`) and `.vsl` support in `vlangc lsp`.
-- Until the JIT exists, shaders are native functions compiled ahead of time and linked into the program.
+**Step 2: shaders (Done — `.vsl` + `vslc` + `dlopen`).**
+- Vitra Shader Language (`.vsl`, [vsl.md](vsl.md)) with `vec2`/`vec3`/`vec4`/`mat4`, `uniform`, `texture`, `in`, `varying`, `@vertex`/`@fragment`, swizzles, math/sampling built-ins, and `discard;`.
+- `/usr/bin/vslc` compiles `.vsl` to vectorized-friendly self-contained C11 matching Vitra's 2×2 quad SoA ABI (both AOT `--prefix` and runtime `--shared` via `vitra_shader_compile()` calling `/usr/bin/vslc` + `/usr/bin/clang -shared -fPIC` + `dlopen()`), avoiding an LLVM ORC JIT dependency in the sysroot.
+- Editor tooling: `vsl.vim` syntax/ftdetect/indent plugin installed in Vim 9.1 and `.vsl` support in `vlangc lsp`.
 
-**Step 3: tools and examples.** A triangle, a textured spinning cube, a model viewer for OBJ and glTF files, text rendering with glyph atlases from FreeType, a frame-time overlay, and screenshot-based tests that compare rendered frames against reference images.
+**Step 3: tools and examples (Done).**
+- `vitra.vl` provides `Vec2`/`Vec3`/`Vec4`/`Mat4` value types with operator overloads (`cube.vl` upgraded).
+- `/usr/bin/vitra_cube`, `/usr/bin/vitra_cube_vl`, and `/usr/bin/vitra_obj` (Wavefront `.obj` + glTF 2.0 `.glb` loader, Vitra glyph-atlas HUD overlay; ships `/usr/share/vitra/models/knot.{obj,glb}` and `/usr/share/vitra/shaders/phong.vsl`).
+- `vitra_test` (35 unit/reference tests including `check_image_tol` ±2/channel ≤0.1% with PPM diff and `vsl_aot`) plus dynamic `vitra_vsl_test` (runtime `.vsl` compilation + `dlopen`).
 
-**Step 4: GPU back ends.** virgl (QEMU's `virtio-gpu-gl`) by translating Vitra pipelines to Gallium TGSI, or Venus for Vulkan on the host, and native drivers once vOS boots on real hardware.
+**Step 4: GPU back ends (Deferred).** virgl (`virtio-gpu-gl`) / Venus require host QEMU builds compiled with 3D support (current local QEMU offers 2D `virtio-gpu` only) or native GPU hardware.
 
-**Later:** an OpenGL ES 2.0/3.0 compatibility layer on Vitra, so ported programs and SDL2's renderer can use it, then compute shaders.
+**Later:** an OpenGL ES 2.0/3.0 compatibility layer on Vitra, then compute shaders.
 
 
 ### Phase 22: Conformance, Services, and Speed (Done)

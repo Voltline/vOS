@@ -47,6 +47,6 @@ The leading `user` pointer matches vLang's closure/function-value ABI (`src/vlan
 
 ## Tests & Examples
 
-- **Unit & reference tests:** `/usr/vos/bin/vitra_test [NAME]` (34 tests including tolerance image comparison with PPM diff output, covering clear, swap chains, math, clipping, fill rule, depth, interpolation, culling, instancing, stencil, blending, 4× MSAA edges, texture addressing/filtering/mipmaps, async ordering, early bin flush, lit sphere, perspective mip plane, and multi-worker determinism).
-- **Window test:** `/usr/vos/bin/vitra_test window [SECONDS]`.
-- **Examples:** `/usr/bin/vitra_cube`, `/usr/bin/vitra_cube_vl`, `/usr/bin/vitra_obj` (default model `/usr/share/vitra/models/knot.obj`).
+- **Examples:** `/usr/bin/vitra_cube`, `/usr/bin/vitra_cube_vl` (uses `vitra.vl` `Vec2`/`Vec3`/`Vec4`/`Mat4` value types), `/usr/bin/vitra_obj` (Wavefront `.obj` and glTF 2.0 `.glb` viewer with Vitra-rendered glyph-atlas HUD; default `/usr/share/vitra/models/knot.obj`, plus `/usr/share/vitra/models/knot.glb`).
+- **Shaders (`.vsl`):** see [vsl.md](vsl.md). `/usr/bin/vslc` compiles `.vsl` files (e.g. `/usr/share/vitra/shaders/phong.vsl`) into C11 matching Vitra's 2×2 quad SoA ABI (AOT `--prefix` or `--shared` for runtime `vitra_shader_compile()` via `clang -shared` + `dlopen`). Vim syntax highlighting (`vsl.vim`) and `vlangc lsp` `.vsl` support are included.
+- **Unit & reference tests:** `/usr/vos/bin/vitra_test [NAME]` (35 tests including `vsl_aot` and tolerance image comparison with PPM diff output) and `/usr/vos/bin/vitra_vsl_test` (dynamic runtime `.vsl` compilation + `dlopen` test).

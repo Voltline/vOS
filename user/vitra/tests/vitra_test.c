@@ -4,6 +4,7 @@
 #include "vitra.h"
 #include "vitra_math.h"
 #include "vos_display.h"
+#include "phong_vsl.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -1302,6 +1303,101 @@ static void test_early_flush(void)
     vitra_texture_destroy(d);
 }
 
+static void test_vsl_aot(void)
+{
+    // Tests AOT-compiled user/vitra/examples/phong.vsl (included via phong_vsl.h).
+    enum { W = 64, H = 64 };
+    vitra_texture *tex = NULL;
+    vitra_texture_desc td = {sizeof(td), VITRA_FORMAT_RGBA8, 4, 4, 1, 1, VITRA_TEXTURE_SAMPLED};
+    OK(vitra_texture_create(dev, &td, &tex));
+    uint8_t img[4 * 4 * 4];
+    for (int y = 0; y < 4; y++) {
+        for (int x = 0; x < 4; x++) {
+            int on = (x ^ y) & 1;
+            int idx = (y * 4 + x) * 4;
+            img[idx] = on ? 220 : 120;
+            img[idx + 1] = on ? 200 : 160;
+            img[idx + 2] = on ? 100 : 220;
+            img[idx + 3] = 255;
+        }
+    }
+    OK(vitra_texture_write(tex, 0, 0, 0, 4, 4, img, 16));
+    vitra_sampler *smp = NULL;
+    vitra_sampler_desc sd = {sizeof(sd), VITRA_FILTER_LINEAR, VITRA_FILTER_LINEAR, VITRA_FILTER_NEAREST,
+                             VITRA_ADDRESS_REPEAT, VITRA_ADDRESS_REPEAT, 0, 0, 0};
+    OK(vitra_sampler_create(dev, &sd, &smp));
+
+    typedef struct { float px, py, pz, nx, ny, nz, u, v; } pvtx;
+    static const pvtx quad[4] = {
+        {-1.0f,  1.0f, 0.0f, 0, 0, 1, 0, 0},
+        {-1.0f, -1.0f, 0.0f, 0, 0, 1, 0, 1},
+        { 1.0f,  1.0f, 0.0f, 0, 0, 1, 1, 0},
+        { 1.0f, -1.0f, 0.0f, 0, 0, 1, 1, 1},
+    };
+    phong_vsl_u_Scene scene;
+    vitra_mat4 id = vitra_mat4_identity();
+    memcpy(scene.view_proj.m, id.m, sizeof(scene.view_proj.m));
+    memcpy(scene.model.m, id.m, sizeof(scene.model.m));
+    scene.light_dir = (vsl_v3){0.0f, 0.0f, 1.0f};
+    scene.ambient = 0.25f;
+    scene.eye_pos = (vsl_v3){0.0f, 0.0f, 2.0f};
+    scene.shininess = 16.0f;
+
+    uint8_t out[2][W * H * 4];
+    for (int run = 0; run < 2; run++) {
+        vitra_device_desc dd = {sizeof(dd), run == 0 ? 1u : 4u, 0};
+        vitra_device *d = NULL;
+        OK(vitra_device_create(&dd, &d));
+        vitra_texture *ct = NULL;
+        vitra_texture_desc ctd = {sizeof(ctd), VITRA_FORMAT_RGBA8, W, H, 1, 1, VITRA_TEXTURE_TARGET};
+        OK(vitra_texture_create(d, &ctd, &ct));
+        vitra_buffer *vb = NULL;
+        vitra_buffer_desc bd = {sizeof(bd), sizeof(quad), VITRA_BUFFER_VERTEX};
+        OK(vitra_buffer_create(d, &bd, quad, &vb));
+        vitra_pipeline_desc pd;
+        memset(&pd, 0, sizeof(pd));
+        pd.struct_size = sizeof(pd);
+        pd.vertex_fn = phong_vsl_vs;
+        pd.fragment_fn = phong_vsl_fs;
+        pd.nvaryings = phong_vsl_nvaryings;
+        pd.flags = phong_vsl_flags;
+        pd.topology = VITRA_TRIANGLE_STRIP;
+        pd.attributes[0] = (vitra_attribute){VITRA_ATTR_FLOAT3, 0, 0};
+        pd.attributes[1] = (vitra_attribute){VITRA_ATTR_FLOAT3, 0, 12};
+        pd.attributes[2] = (vitra_attribute){VITRA_ATTR_FLOAT2, 0, 24};
+        pd.buffers[0].stride = sizeof(pvtx);
+        vitra_pipeline *p = NULL;
+        OK(vitra_pipeline_create(d, &pd, &p));
+        vitra_cmdlist *l = NULL;
+        OK(vitra_cmdlist_create(d, &l));
+        vitra_pass_desc pass = {
+            .struct_size = sizeof(pass),
+            .color = ct, .color_load = VITRA_LOAD_CLEAR, .clear_color = {0, 0, 0, 1},
+            .depth_load = VITRA_LOAD_CLEAR, .clear_depth = 1.0f,
+        };
+        vitra_cmd_begin_pass(l, &pass);
+        vitra_cmd_set_pipeline(l, p);
+        vitra_cmd_set_uniforms(l, 0, &scene, sizeof(scene));
+        vitra_cmd_set_texture(l, 0, tex, smp);
+        vitra_cmd_set_vertex_buffer(l, 0, vb, 0);
+        vitra_cmd_draw(l, 4, 1, 0, 0);
+        vitra_cmd_end_pass(l);
+        OK(vitra_submit(d, &l, 1, NULL));
+        OK(vitra_texture_read(ct, 0, 0, 0, W, H, out[run], W * 4));
+        vitra_cmdlist_destroy(l);
+        vitra_pipeline_destroy(p);
+        vitra_buffer_destroy(vb);
+        vitra_texture_destroy(ct);
+        vitra_device_destroy(d);
+    }
+    CHECK(check_image_tol("vsl_aot", out[0], out[1], W, H, 0, 0.0));
+    int mid = (32 * W + 32) * 4;
+    CHECK(out[0][mid] > 100 && out[0][mid + 1] > 100 && out[0][mid + 2] > 100 && out[0][mid + 3] == 255);
+
+    vitra_sampler_destroy(smp);
+    vitra_texture_destroy(tex);
+}
+
 // Many overlapping triangles with depth: the same bytes from 1 worker and from all
 static uint32_t scene_hash(vitra_device *d)
 {
@@ -1646,6 +1742,7 @@ static const struct { const char *name; void (*fn)(void); } tests[] = {
     {"ref_sphere", test_ref_sphere},
     {"ref_mip_plane", test_ref_mip_plane},
     {"early_flush", test_early_flush},
+    {"vsl_aot", test_vsl_aot},
 };
 
 int main(int argc, char **argv)

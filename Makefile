@@ -51,7 +51,12 @@ USER_VITRA_TEST_ELF := $(BUILD_DIR)/user_vitra_test.elf
 USER_VITRA_CUBE_ELF := $(BUILD_DIR)/user_vitra_cube.elf
 USER_VITRA_CUBE_VL_ELF := $(BUILD_DIR)/user_vitra_cube_vl.elf
 USER_VITRA_OBJ_ELF  := $(BUILD_DIR)/user_vitra_obj.elf
+USER_VSLC_ELF       := $(BUILD_DIR)/user_vslc.elf
+USER_VITRA_VSL_TEST_ELF := $(BUILD_DIR)/user_vitra_vsl_test.elf
+HOST_VSLC           := build/vslc
 VITRA_KNOT_OBJ      := $(BUILD_DIR)/vitra/knot.obj
+VITRA_KNOT_GLB      := $(BUILD_DIR)/vitra/knot.glb
+VITRA_PHONG_VSL_H   := $(BUILD_DIR)/vitra/phong_vsl.h
 USER_VTERM_ELF      := $(BUILD_DIR)/user_vterm.elf
 USER_VSHELL_ELF     := $(BUILD_DIR)/user_vshell.elf
 USER_VCLOCK_ELF     := $(BUILD_DIR)/user_vclock.elf
@@ -229,7 +234,10 @@ USER_ELFS := \
 	$(USER_VITRA_CUBE_ELF) \
 	$(USER_VITRA_CUBE_VL_ELF) \
 	$(USER_VITRA_OBJ_ELF) \
+	$(USER_VSLC_ELF) \
+	$(USER_VITRA_VSL_TEST_ELF) \
 	$(VITRA_KNOT_OBJ) \
+	$(VITRA_KNOT_GLB) \
 	$(USER_FISH_ELF) \
 	$(USER_VIM_ELF) \
 	$(USER_TOOLS_STAMP) \
@@ -570,8 +578,20 @@ VITRA_OBJ := $(patsubst $(USER_DIR)/vitra/src/%.c,$(BUILD_DIR)/vitra/%.o,$(VITRA
 # NEON doubles Vitra's speed on AArch64. On RISC-V, QEMU emulates RVV element by element, and
 # auto-vectorized 4-lane loops ran 1.7x slower than scalar code (vitra_cube, 125 cubes), so not there.
 VITRA_SIMD := $(if $(filter aarch64,$(ARCH)),-msimd,)
-VITRA_CFLAGS := -std=gnu11 -O2 $(VITRA_SIMD) -Wall -Wextra -Werror -D__EXPORTED_HEADERS__ -I$(USER_DIR)/vitra/include \
+VITRA_CFLAGS := -std=gnu11 -O2 -fPIC $(VITRA_SIMD) -Wall -Wextra -Werror -D__EXPORTED_HEADERS__ -I$(USER_DIR)/vitra/include \
 	-I$(USER_DIR)/vitra/src -I$(USER_DIR)/include -idirafter $(BUILD_DIR)/linux-headers/include
+
+$(HOST_VSLC): $(USER_DIR)/vitra/vslc/vslc.c
+	@mkdir -p $(dir $@)
+	$(CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -lm -o $@
+
+$(VITRA_PHONG_VSL_H): $(USER_DIR)/vitra/examples/phong.vsl $(HOST_VSLC)
+	@mkdir -p $(dir $@)
+	$(HOST_VSLC) $< -o $@ --prefix phong_vsl
+
+$(USER_VSLC_ELF): $(USER_DIR)/vitra/vslc/vslc.c $(MUSL_LIBC) $(BUILTINS_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -lm -o $@
 
 $(VITRA_HEADERS): $(SYSROOT)/usr/include/%: $(USER_DIR)/vitra/include/% $(MUSL_LIBC)
 	@mkdir -p $(dir $@)
@@ -586,9 +606,17 @@ $(VITRA_LIB): $(VITRA_OBJ)
 	rm -f $@
 	$(dir $(CC))llvm-ar rcs $@ $(VITRA_OBJ)
 
-$(USER_VITRA_TEST_ELF): $(USER_DIR)/vitra/tests/vitra_test.c $(VITRA_LIB) $(DISPLAY_LIB)
+$(USER_VITRA_TEST_ELF): $(USER_DIR)/vitra/tests/vitra_test.c $(VITRA_PHONG_VSL_H) $(VITRA_LIB) $(DISPLAY_LIB)
 	@mkdir -p $(dir $@)
-	$(VOS_CC) $(VITRA_CFLAGS) $< -L$(SYSROOT)/usr/lib -lvitra -lvosdisplay -lfreetype -lm -o $@
+	$(VOS_CC) $(VITRA_CFLAGS) -I$(BUILD_DIR)/vitra $< -L$(SYSROOT)/usr/lib -lvitra -lvosdisplay -lfreetype -lm -o $@
+
+$(USER_VITRA_VSL_TEST_ELF): $(USER_DIR)/vitra/tests/vitra_vsl_test.c $(VITRA_LIB) $(DISPLAY_LIB) $(FREETYPE_LIB) $(SHARED_STAMP)
+	@mkdir -p $(dir $@)
+	$(DYN_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -fPIE -pie -Wl,--dynamic-linker=$(LDSO) \
+		-I$(USER_DIR)/vitra/include -I$(USER_DIR)/include \
+		$(SYSROOT)/usr/lib/Scrt1.o $(SYSROOT)/usr/lib/crti.o $< \
+		$(VITRA_LIB) $(DISPLAY_LIB) $(FREETYPE_LIB) -L$(SHARED_LIBS) -lc \
+		$(SYSROOT)/usr/lib/libclang_rt.builtins.a $(SYSROOT)/usr/lib/crtn.o -o $@
 
 $(USER_VITRA_CUBE_ELF): $(USER_DIR)/vitra/examples/cube.c $(VITRA_LIB) $(DISPLAY_LIB)
 	@mkdir -p $(dir $@)
@@ -599,6 +627,10 @@ $(USER_VITRA_OBJ_ELF): $(USER_DIR)/vitra/examples/obj.c $(VITRA_LIB) $(DISPLAY_L
 	$(VOS_CC) $(VITRA_CFLAGS) $< -L$(SYSROOT)/usr/lib -lvitra -lvosdisplay -lfreetype -lm -o $@
 
 $(VITRA_KNOT_OBJ): $(USER_DIR)/vitra/examples/make_knot.py
+	@mkdir -p $(dir $@)
+	python3 $< $@
+
+$(VITRA_KNOT_GLB): $(USER_DIR)/vitra/examples/make_knot_glb.py
 	@mkdir -p $(dir $@)
 	python3 $< $@
 
@@ -740,7 +772,11 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /usr/bin/vitra_cube=$(USER_VITRA_CUBE_ELF) \
 		--file /usr/bin/vitra_cube_vl=$(USER_VITRA_CUBE_VL_ELF) \
 		--file /usr/bin/vitra_obj=$(USER_VITRA_OBJ_ELF) \
+		--file /usr/bin/vslc=$(USER_VSLC_ELF) \
+		--file /usr/vos/bin/vitra_vsl_test=$(USER_VITRA_VSL_TEST_ELF) \
 		--file /usr/share/vitra/models/knot.obj=$(VITRA_KNOT_OBJ) \
+		--file /usr/share/vitra/models/knot.glb=$(VITRA_KNOT_GLB) \
+		--file /usr/share/vitra/shaders/phong.vsl=$(USER_DIR)/vitra/examples/phong.vsl \
 		--file /usr/share/vlang/vitra.vl=$(USER_DIR)/vitra/vlang/vitra.vl \
 		--file /usr/lib/libfreetype.a=$(FREETYPE_LIB) \
 		--tree /usr/share/fonts/dejavu=build/fonts/dejavu \
