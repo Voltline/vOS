@@ -71,6 +71,8 @@ USER_SDL_AUDIO_TEST_ELF := $(BUILD_DIR)/user_sdl_audio_test.elf
 USER_SIMD_TEST_ELF  := $(BUILD_DIR)/user_simd_test.elf
 USER_VSETTINGS_ELF  := $(BUILD_DIR)/user_vsettings.elf
 USER_VFILES_ELF     := $(BUILD_DIR)/user_vfiles.elf
+USER_VPREFS_ELF     := $(BUILD_DIR)/user_vprefs.elf
+USER_VEDIT_ELF      := $(BUILD_DIR)/user_vedit.elf
 USER_VSESSION_ELF   := $(BUILD_DIR)/user_vsession.elf
 USER_SESSION_TEST_ELF := $(BUILD_DIR)/user_session_test.elf
 TZDATA_STAMP        := build/zoneinfo/UTC
@@ -258,6 +260,8 @@ USER_ELFS := \
 	$(USER_SIMD_TEST_ELF) \
 	$(USER_VSETTINGS_ELF) \
 	$(USER_VFILES_ELF) \
+	$(USER_VPREFS_ELF) \
+	$(USER_VEDIT_ELF) \
 	$(USER_VSESSION_ELF) \
 	$(USER_SESSION_TEST_ELF) \
 	$(TZDATA_STAMP) \
@@ -457,6 +461,14 @@ $(USER_VSETTINGS_ELF): $(USER_DIR)/apps/vsettings.c $(MUSL_LIBC) $(BUILTINS_LIB)
 $(USER_VFILES_ELF): $(USER_DIR)/apps/vfiles.vl $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
 	$(VLANG_VOS) -I $(USER_DIR)/display $(USER_DIR)/apps/vfiles.vl -o $@ -lvosdisplay -lfreetype
+
+$(USER_VPREFS_ELF): $(USER_DIR)/apps/vprefs.vl $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
+	@mkdir -p $(dir $@)
+	$(VLANG_VOS) -I $(USER_DIR)/display $(USER_DIR)/apps/vprefs.vl -o $@ -lvosdisplay -lfreetype
+
+$(USER_VEDIT_ELF): $(USER_DIR)/apps/vedit.vl $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
+	@mkdir -p $(dir $@)
+	$(VLANG_VOS) -I $(USER_DIR)/display $(USER_DIR)/apps/vedit.vl -o $@ -lvosdisplay -lfreetype
 
 $(TZDATA_STAMP): toolchain/build_tzdata.py
 	python3 toolchain/build_tzdata.py -o build/zoneinfo
@@ -691,6 +703,8 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /usr/vos/bin/simd_test=$(USER_SIMD_TEST_ELF) \
 		--file /usr/bin/vsettings=$(USER_VSETTINGS_ELF) \
 		--file /usr/bin/vfiles=$(USER_VFILES_ELF) \
+		--file /usr/bin/vprefs=$(USER_VPREFS_ELF) \
+		--file /usr/bin/vedit=$(USER_VEDIT_ELF) \
 		--tree /usr/share/zoneinfo=build/zoneinfo \
 		--symlink /etc/localtime=/usr/share/zoneinfo/UTC \
 		--tree /usr/share/vos/wallpapers=build/wallpapers \

@@ -27,16 +27,19 @@
 #define SESS_AUTHENTICATE  1
 #define SESS_LOCK          2
 #define SESS_LOG_OUT       3
-#define SESS_SWITCH_USER   4
-#define SESS_GREETER_HELLO 7
+#define SESS_SWITCH_USER     4
+#define SESS_GREETER_HELLO   7
+#define SESS_CHANGE_PASSWORD 8
+#define SESS_ADD_USER        9
 
-#define EV_USER            0
-#define EV_AUTH_OK         1
-#define EV_AUTH_FAILED     2
-#define EV_SHOW_LOGIN      3
-#define EV_SHOW_LOCK       4
-#define EV_USERS_DONE      5
-#define EV_SESSION_ERROR   6
+#define EV_USER              0
+#define EV_AUTH_OK           1
+#define EV_AUTH_FAILED       2
+#define EV_SHOW_LOGIN        3
+#define EV_SHOW_LOCK         4
+#define EV_USERS_DONE        5
+#define EV_SESSION_ERROR     6
+#define EV_OP_OK             7
 
 #define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #cond); return 1; } } while (0)
 
@@ -236,6 +239,91 @@ int main(void)
     int status = 0;
     CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     CHECK(query_logged_in(fd, 1000) == 0);
+
+    // 8. ADD_USER: non-root rejected, root creates stest, authenticate works.
+    pid_t nonroot = fork();
+    CHECK(nonroot >= 0);
+    if (nonroot == 0) {
+        if (setgid(1000) != 0 || setuid(1000) != 0) {
+            _exit(2);
+        }
+        int cfd = connect_sock();
+        if (cfd < 0) {
+            _exit(3);
+        }
+        struct msg cm;
+        m_init(&cm, SESS_ADD_USER);
+        m_str(&cm, "nope");
+        m_str(&cm, "Nope");
+        m_str(&cm, "pass1");
+        if (m_send(cfd, &cm) != 0) {
+            _exit(4);
+        }
+        uint8_t cb[PROTO_MAX];
+        uint16_t cop = 0;
+        if (m_recv(cfd, cb, &cop) < PROTO_HEADER || cop != EV_SESSION_ERROR) {
+            _exit(5);
+        }
+        close(cfd);
+        _exit(0);
+    }
+    CHECK(waitpid(nonroot, &status, 0) == nonroot && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    m_init(&m, SESS_ADD_USER);
+    m_str(&m, "stest");
+    m_str(&m, "Session Test");
+    m_str(&m, "initpw1");
+    CHECK(m_send(fd, &m) == 0);
+    CHECK(m_recv(fd, buf, &op) >= 12 && op == EV_OP_OK);
+    uid_t stest_uid = r32(buf + 8);
+    CHECK(stest_uid >= 1001);
+
+    m_init(&m, SESS_AUTHENTICATE);
+    m_str(&m, "stest");
+    m_str(&m, "initpw1");
+    CHECK(m_send(fd, &m) == 0);
+    CHECK(m_recv(fd, buf, &op) >= 12 && op == EV_AUTH_OK && r32(buf + 8) == stest_uid);
+
+    // 9. CHANGE_PASSWORD as stest: wrong old password rejected, right one succeeds.
+    pid_t chpw = fork();
+    CHECK(chpw >= 0);
+    if (chpw == 0) {
+        if (setgid(100) != 0 || setuid(stest_uid) != 0) {
+            _exit(2);
+        }
+        int cfd = connect_sock();
+        if (cfd < 0) {
+            _exit(3);
+        }
+        struct msg cm;
+        uint8_t cb[PROTO_MAX];
+        uint16_t cop = 0;
+        m_init(&cm, SESS_CHANGE_PASSWORD);
+        m_str(&cm, "wrongold");
+        m_str(&cm, "newpw2");
+        if (m_send(cfd, &cm) != 0 || m_recv(cfd, cb, &cop) < PROTO_HEADER || cop != EV_SESSION_ERROR) {
+            _exit(4);
+        }
+        m_init(&cm, SESS_CHANGE_PASSWORD);
+        m_str(&cm, "initpw1");
+        m_str(&cm, "newpw2");
+        if (m_send(cfd, &cm) != 0 || m_recv(cfd, cb, &cop) < 12 || cop != EV_OP_OK) {
+            _exit(5);
+        }
+        m_init(&cm, SESS_LOG_OUT);
+        (void)m_send(cfd, &cm);
+        close(cfd);
+        _exit(0);
+    }
+    CHECK(waitpid(chpw, &status, 0) == chpw && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    // LOG_OUT emits EV_SHOW_LOGIN to the greeter socket (fd).
+    CHECK(m_recv(fd, buf, &op) >= PROTO_HEADER && op == EV_SHOW_LOGIN);
+
+    m_init(&m, SESS_AUTHENTICATE);
+    m_str(&m, "stest");
+    m_str(&m, "newpw2");
+    CHECK(m_send(fd, &m) == 0);
+    CHECK(m_recv(fd, buf, &op) >= 12 && op == EV_AUTH_OK && r32(buf + 8) == stest_uid);
 
     close(fd);
     kill(daemon, SIGTERM);

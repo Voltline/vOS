@@ -52,6 +52,8 @@
 #define SESS_RESTART          5
 #define SESS_SHUT_DOWN        6
 #define SESS_GREETER_HELLO    7
+#define SESS_CHANGE_PASSWORD  8
+#define SESS_ADD_USER         9
 
 // Session events (vsession -> client).
 #define EV_USER               0
@@ -61,6 +63,7 @@
 #define EV_SHOW_LOCK          4
 #define EV_USERS_DONE         5
 #define EV_SESSION_ERROR      6
+#define EV_OP_OK              7
 
 #define MAX_CLIENTS           32
 #define MAX_SESSIONS          16
@@ -231,6 +234,153 @@ static bool verify_password(const char *user, const char *password)
         return false;
     }
     return const_time_eq(hash, sp->sp_pwdp);
+}
+
+static bool hash_password_sha256(const char *plain, char *out, size_t cap)
+{
+    static const char alpha[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789./";
+    uint8_t rnd[16];
+    int ufd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (ufd >= 0) {
+        ssize_t n = read(ufd, rnd, sizeof(rnd));
+        close(ufd);
+        if (n != (ssize_t)sizeof(rnd)) {
+            for (size_t i = 0; i < sizeof(rnd); i++) {
+                rnd[i] = (uint8_t)(getpid() + i * 37);
+            }
+        }
+    } else {
+        for (size_t i = 0; i < sizeof(rnd); i++) {
+            rnd[i] = (uint8_t)(getpid() + i * 37);
+        }
+    }
+    char setting[24];
+    setting[0] = '$';
+    setting[1] = '5';
+    setting[2] = '$';
+    for (int i = 0; i < 16; i++) {
+        setting[3 + i] = alpha[rnd[i] & 63];
+    }
+    setting[19] = '$';
+    setting[20] = '\0';
+    const char *h = crypt(plain, setting);
+    if (!h || h[0] == '*' || strlen(h) + 1 > cap) {
+        return false;
+    }
+    strcpy(out, h);
+    return true;
+}
+
+static bool update_shadow_hash(const char *username, const char *hash)
+{
+    FILE *in = fopen("/etc/shadow", "r");
+    FILE *out = fopen("/etc/shadow.tmp", "w");
+    if (!out) {
+        if (in) {
+            fclose(in);
+        }
+        return false;
+    }
+    fchmod(fileno(out), 0600);
+    size_t ulen = strlen(username);
+    bool replaced = false;
+    char line[512];
+    if (in) {
+        while (fgets(line, sizeof(line), in)) {
+            if (strncmp(line, username, ulen) == 0 && line[ulen] == ':') {
+                char *second = strchr(line + ulen + 1, ':');
+                if (second) {
+                    fprintf(out, "%s:%s%s", username, hash, second);
+                } else {
+                    fprintf(out, "%s:%s:20000:0:99999:7:::\n", username, hash);
+                }
+                replaced = true;
+            } else {
+                fputs(line, out);
+            }
+        }
+        fclose(in);
+    }
+    if (!replaced) {
+        fprintf(out, "%s:%s:20000:0:99999:7:::\n", username, hash);
+    }
+    if (fclose(out) != 0 || rename("/etc/shadow.tmp", "/etc/shadow") != 0) {
+        unlink("/etc/shadow.tmp");
+        return false;
+    }
+    return true;
+}
+
+static bool valid_username(const char *s)
+{
+    size_t n = strlen(s);
+    if (n == 0 || n > 31) {
+        return false;
+    }
+    if (!((s[0] >= 'a' && s[0] <= 'z') || s[0] == '_')) {
+        return false;
+    }
+    for (size_t i = 1; i < n; i++) {
+        char ch = s[i];
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool append_user_to_groups(const char *username)
+{
+    FILE *in = fopen("/etc/group", "r");
+    FILE *out = fopen("/etc/group.tmp", "w");
+    if (!in || !out) {
+        if (in) {
+            fclose(in);
+        }
+        if (out) {
+            fclose(out);
+            unlink("/etc/group.tmp");
+        }
+        return false;
+    }
+    fchmod(fileno(out), 0644);
+    char line[512];
+    while (fgets(line, sizeof(line), in)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        bool match = strncmp(line, "video:", 6) == 0 ||
+                     strncmp(line, "input:", 6) == 0 ||
+                     strncmp(line, "users:", 6) == 0;
+        if (match) {
+            char *last = strrchr(line, ':');
+            if (last && *(last + 1) == '\0') {
+                fprintf(out, "%s%s\n", line, username);
+            } else {
+                fprintf(out, "%s,%s\n", line, username);
+            }
+        } else {
+            fprintf(out, "%s\n", line);
+        }
+    }
+    fclose(in);
+    if (fclose(out) != 0 || rename("/etc/group.tmp", "/etc/group") != 0) {
+        unlink("/etc/group.tmp");
+        return false;
+    }
+    return true;
+}
+
+static uid_t next_free_uid(void)
+{
+    uid_t max_uid = 999;
+    setpwent();
+    const struct passwd *pw;
+    while ((pw = getpwent()) != NULL) {
+        if (pw->pw_uid >= 1000 && pw->pw_uid < 60000 && pw->pw_uid > max_uid) {
+            max_uid = pw->pw_uid;
+        }
+    }
+    endpwent();
+    return max_uid + 1;
 }
 
 static void display_disconnect(void)
@@ -663,6 +813,100 @@ static void handle_request(struct client *c, const uint8_t *buf, size_t size)
         }
         kill(1, SIGUSR2);
         break;
+    case SESS_CHANGE_PASSWORD: {
+        char old_pw[128], new_pw[128];
+        if (!read_str(buf, size, &off, old_pw, sizeof(old_pw)) ||
+            !read_str(buf, size, &off, new_pw, sizeof(new_pw))) {
+            send_error(c->fd, 1, "bad CHANGE_PASSWORD arguments");
+            return;
+        }
+        const struct passwd *pw = getpwuid(c->uid);
+        if (!pw) {
+            memset(old_pw, 0, sizeof(old_pw));
+            memset(new_pw, 0, sizeof(new_pw));
+            send_error(c->fd, 2, "unknown caller user");
+            return;
+        }
+        bool ok = verify_password(pw->pw_name, old_pw);
+        memset(old_pw, 0, sizeof(old_pw));
+        if (!ok) {
+            memset(new_pw, 0, sizeof(new_pw));
+            send_error(c->fd, 2, "incorrect current password");
+            return;
+        }
+        if (new_pw[0] == '\0' || strpbrk(new_pw, ":\r\n") != NULL) {
+            memset(new_pw, 0, sizeof(new_pw));
+            send_error(c->fd, 1, "invalid new password");
+            return;
+        }
+        char hash[256];
+        bool hashed = hash_password_sha256(new_pw, hash, sizeof(hash));
+        memset(new_pw, 0, sizeof(new_pw));
+        if (!hashed || !update_shadow_hash(pw->pw_name, hash)) {
+            send_error(c->fd, 3, "failed to update password");
+            return;
+        }
+        struct msg_buf m;
+        msg_init(&m, PROTO_DISPLAY_OBJ, EV_OP_OK);
+        msg_i32(&m, (int32_t)c->uid);
+        msg_str(&m, "password changed");
+        msg_send(c->fd, &m);
+        break;
+    }
+    case SESS_ADD_USER: {
+        if (c->uid != 0) {
+            send_error(c->fd, 2, "adding users requires root");
+            return;
+        }
+        char name[64], full[128], pass[128];
+        if (!read_str(buf, size, &off, name, sizeof(name)) ||
+            !read_str(buf, size, &off, full, sizeof(full)) ||
+            !read_str(buf, size, &off, pass, sizeof(pass))) {
+            send_error(c->fd, 1, "bad ADD_USER arguments");
+            return;
+        }
+        if (!valid_username(name) || strpbrk(full, ":\r\n") != NULL ||
+            pass[0] == '\0' || strpbrk(pass, ":\r\n") != NULL) {
+            memset(pass, 0, sizeof(pass));
+            send_error(c->fd, 1, "invalid user fields");
+            return;
+        }
+        if (getpwnam(name) != NULL) {
+            memset(pass, 0, sizeof(pass));
+            send_error(c->fd, 1, "user already exists");
+            return;
+        }
+        char hash[256];
+        bool hashed = hash_password_sha256(pass, hash, sizeof(hash));
+        memset(pass, 0, sizeof(pass));
+        if (!hashed) {
+            send_error(c->fd, 3, "failed to hash password");
+            return;
+        }
+        uid_t uid = next_free_uid();
+        FILE *pf = fopen("/etc/passwd", "a");
+        if (!pf) {
+            send_error(c->fd, 3, "failed to open /etc/passwd");
+            return;
+        }
+        fprintf(pf, "%s:x:%u:100:%s:/home/%s:/bin/fish\n", name, (unsigned)uid, full, name);
+        if (fclose(pf) != 0 || !update_shadow_hash(name, hash)) {
+            send_error(c->fd, 3, "failed to write account");
+            return;
+        }
+        (void)append_user_to_groups(name);
+        char home[128];
+        snprintf(home, sizeof(home), "/home/%s", name);
+        if (mkdir(home, 0755) == 0) {
+            (void)chown(home, uid, 100);
+        }
+        struct msg_buf m;
+        msg_init(&m, PROTO_DISPLAY_OBJ, EV_OP_OK);
+        msg_i32(&m, (int32_t)uid);
+        msg_str(&m, "user created");
+        msg_send(c->fd, &m);
+        break;
+    }
     default:
         send_error(c->fd, 1, "unknown opcode");
         break;

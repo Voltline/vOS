@@ -1,0 +1,729 @@
+// vprefs - System Settings for vOS, written in vLang (Phase 23 step H3).
+// Sidebar panes: Wallpaper, Date & Time, Users, Display.
+// Usage: vprefs [--seconds N] [--pane wallpaper|time|users|display]
+
+import os;
+import sys;
+import std;
+import display;
+import proto;
+import text;
+import paint;
+import settings;
+
+extern "C" func waitpid(pid: i32, status: rawptr<i32>, options: i32) -> i32;
+extern "C" func geteuid() -> u32;
+
+const DEFAULT_W = 680;
+const DEFAULT_H = 460;
+const MIN_W = 480;
+const MIN_H = 340;
+const SIDEBAR_W = 170;
+
+// vsession opcodes (user/apps/vsession.c)
+const SESS_LIST_USERS      = 0;
+const SESS_CHANGE_PASSWORD = 8;
+const SESS_ADD_USER        = 9;
+const EV_USER              = 0;
+const EV_USERS_DONE        = 5;
+const EV_SESSION_ERROR     = 6;
+const EV_OP_OK             = 7;
+
+// Evdev key codes
+const KEY_ESCAPE    = 1;
+const KEY_BACKSPACE = 14;
+const KEY_TAB       = 15;
+const KEY_ENTER     = 28;
+
+// Panes
+const PANE_WALLPAPER = 0;
+const PANE_TIME      = 1;
+const PANE_USERS     = 2;
+const PANE_DISPLAY   = 3;
+
+// Palette
+const COL_SIDEBAR: u32     = 0xeceef2;
+const COL_CONTENT: u32     = 0xf6f7fa;
+const COL_CARD: u32        = 0xffffff;
+const COL_BORDER: u32      = 0xd8dbe2;
+const COL_TEXT: u32        = 0x1d1d1f;
+const COL_MUTED: u32       = 0x6e737c;
+const COL_ACCENT: u32      = 0x0a6eff;
+const COL_ACCENT_SOFT: u32 = 0xdce8fc;
+const COL_BTN: u32         = 0xe7eaf0;
+const COL_OK: u32          = 0x1f8a4c;
+const COL_ERR: u32         = 0xc93b32;
+
+func imin(a: int, b: int) -> int { if (a < b) { return a; } return b; }
+func imax(a: int, b: int) -> int { if (a > b) { return a; } return b; }
+
+func starts_with(s: string, prefix: string) -> bool {
+    if (s.len() < prefix.len()) { return false; }
+    return s.substr(0, prefix.len()) == prefix;
+}
+
+func trunc_text(c: paint.Canvas, font: text.Font, s: string, max_w: int) -> string {
+    if (max_w <= 8) { return ""; }
+    if (c.text_width(font, s) <= max_w) { return s; }
+    let ell = "...";
+    let n = s.len();
+    while (n > 0) {
+        n -= 1;
+        let cand = s.substr(0, n) + ell;
+        if (c.text_width(font, cand) <= max_w) { return cand; }
+    }
+    return ell;
+}
+
+func run_cmd(cmd: vector<string>) -> bool {
+    let pid, err = os.start(cmd, nil, nil);
+    if (err != nil) { return false; }
+    let st: i32 = 0;
+    unsafe { let _ = waitpid(i32(pid), addr_of(st), 0); }
+    return ((st >> 8) & 0xff) == 0 && (st & 0x7f) == 0;
+}
+
+func repeat_char(ch: string, n: int) -> string {
+    let out = "";
+    for (let i = 0; i < n; i += 1) { out = out + ch; }
+    return out;
+}
+
+class Rect {
+    let x: int;
+    let y: int;
+    let w: int;
+    let h: int;
+
+    Rect(x: int, y: int, w: int, h: int) {
+        this.x = x;
+        this.y = y;
+        this.w = w;
+        this.h = h;
+    }
+
+    func hit(px: int, py: int) -> bool {
+        return px >= this.x && py >= this.y && px < this.x + this.w && py < this.y + this.h;
+    }
+}
+
+class Wallpaper {
+    let name: string;
+    let path: string;
+    let top: u32;
+    let bot: u32;
+    let accent: u32;
+
+    Wallpaper(name: string, path: string, top: u32, bot: u32, accent: u32) {
+        this.name = name;
+        this.path = path;
+        this.top = top;
+        this.bot = bot;
+        this.accent = accent;
+    }
+}
+
+class UserInfo {
+    let uid: int;
+    let name: string;
+    let full_name: string;
+    let logged_in: bool;
+}
+
+class Prefs {
+    let conn: display.Connection;
+    let win: display.Window;
+    let title_font: text.Font;
+    let bold: text.Font;
+    let medium: text.Font;
+    let sans: text.Font;
+    let small: text.Font;
+
+    let pane: int;
+    let home: string;
+    let is_root: bool;
+    let status: string;
+    let status_err: bool;
+
+    // Wallpaper & Display
+    let wallpapers: vector<Wallpaper>;
+    let cur_wallpaper: string;
+    let cur_scale: string;
+
+    // Date & Time
+    let zones: vector<string>;
+    let cur_tz: string;
+    let tz_scroll: int;
+
+    // Users & vsession
+    let sess: int;
+    let users: vector<UserInfo>;
+    let incoming_users: vector<UserInfo>;
+    let active_field: int; // 0=none, 1=old_pw, 2=new_pw, 3=add_name, 4=add_full, 5=add_pw
+    let old_pw: string;
+    let new_pw: string;
+    let add_name: string;
+    let add_full: string;
+    let add_pw: string;
+
+    func win_w() -> int { return this.win.width / this.conn.scale; }
+    func win_h() -> int { return this.win.height / this.conn.scale; }
+
+    func set_status(msg: string, is_err: bool) {
+        this.status = msg;
+        this.status_err = is_err;
+    }
+
+    func reload_conf() {
+        let conf = settings.load(this.home);
+        this.cur_wallpaper = conf["wallpaper"];
+        this.cur_scale = conf["scale"];
+        let tz, err = os.read_file("/etc/timezone");
+        if (err == nil && tz.trim().len() > 0) { this.cur_tz = tz.trim(); }
+        else { this.cur_tz = "UTC"; }
+    }
+
+    // ---- vsession ----
+
+    func connect_session() {
+        if (this.sess >= 0) { return; }
+        let fd, err = sys.unix_connect("/run/vos-session", sys.SOCK_SEQPACKET);
+        if (err != nil) {
+            this.set_status("Session daemon unavailable", true);
+            return;
+        }
+        this.sess = fd;
+        this.request_users();
+    }
+
+    func send_sess(m: proto.Message) {
+        if (this.sess < 0) { this.connect_session(); }
+        if (this.sess < 0) { return; }
+        let err = m.send(this.sess);
+        if (err != nil) {
+            let _ = sys.close(this.sess);
+            this.sess = -1;
+            this.set_status("Session connection closed", true);
+        }
+    }
+
+    func request_users() {
+        this.incoming_users = [];
+        this.send_sess(new proto.Message(proto.DISPLAY, SESS_LIST_USERS));
+    }
+
+    func poll_session() -> bool {
+        if (this.sess < 0) { return false; }
+        let changed = false;
+        let fds: vector<sys.PollFd> = [sys.PollFd(fd: this.sess, events: sys.POLLIN, revents: 0)];
+        while (true) {
+            fds[0].revents = 0;
+            let ready, perr = sys.poll(fds.span(), 0);
+            if (perr != nil || ready <= 0) { break; }
+            let buf = vector<byte>(proto.MAX_MESSAGE, byte(0));
+            let fdb = vector<int>(4, -1);
+            let n, fc, rerr = sys.recv_fds(this.sess, buf.span(), fdb.span());
+            for (let i = 0; i < fc; i += 1) { let _ = sys.close(fdb[i]); }
+            if (rerr != nil || n <= 0) {
+                let _ = sys.close(this.sess);
+                this.sess = -1;
+                break;
+            }
+            let r = new proto.Reader(buf, n);
+            if (r.bad) { continue; }
+            if (r.opcode == EV_USER) {
+                let u = new UserInfo();
+                u.uid = r.next_int();
+                u.logged_in = r.next_int() != 0;
+                u.name = r.next_text();
+                u.full_name = r.next_text();
+                this.incoming_users.push(u);
+            } else if (r.opcode == EV_USERS_DONE) {
+                this.users = this.incoming_users;
+                this.incoming_users = [];
+                changed = true;
+            } else if (r.opcode == EV_OP_OK) {
+                let _ = r.next_int();
+                let msg = r.next_text();
+                this.set_status(msg, false);
+                this.old_pw = "";
+                this.new_pw = "";
+                this.add_name = "";
+                this.add_full = "";
+                this.add_pw = "";
+                this.request_users();
+                changed = true;
+            } else if (r.opcode == EV_SESSION_ERROR) {
+                let _ = r.next_int();
+                this.set_status(r.next_text(), true);
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    // ---- field editing ----
+
+    func get_field(id: int) -> string {
+        if (id == 1) { return this.old_pw; }
+        if (id == 2) { return this.new_pw; }
+        if (id == 3) { return this.add_name; }
+        if (id == 4) { return this.add_full; }
+        if (id == 5) { return this.add_pw; }
+        return "";
+    }
+
+    func set_field(id: int, val: string) {
+        if (id == 1) { this.old_pw = val; }
+        else if (id == 2) { this.new_pw = val; }
+        else if (id == 3) { this.add_name = val; }
+        else if (id == 4) { this.add_full = val; }
+        else if (id == 5) { this.add_pw = val; }
+    }
+
+    func submit_password() {
+        if (this.old_pw.len() == 0 || this.new_pw.len() == 0) {
+            this.set_status("Enter current and new password", true);
+            return;
+        }
+        this.send_sess(new proto.Message(proto.DISPLAY, SESS_CHANGE_PASSWORD)
+            .text(this.old_pw).text(this.new_pw));
+    }
+
+    func submit_add_user() {
+        if (this.add_name.len() == 0 || this.add_pw.len() == 0) {
+            this.set_status("Username and password required", true);
+            return;
+        }
+        this.send_sess(new proto.Message(proto.DISPLAY, SESS_ADD_USER)
+            .text(this.add_name).text(this.add_full).text(this.add_pw));
+    }
+
+    // ---- drawing ----
+
+    func draw_sidebar(c: paint.Canvas, h: int) {
+        c.round_rect(0, 0, SIDEBAR_W, h, 0.0, COL_SIDEBAR, 255);
+        c.round_rect(SIDEBAR_W - 1, 0, 1, h, 0.0, COL_BORDER, 255);
+        let _ = c.text(this.small, 16, 16, COL_MUTED, 255, "SETTINGS");
+        let labels = ["Wallpaper", "Date & Time", "Users", "Display"];
+        let colors: vector<u32> = [0x4c9aff, 0xf25c54, 0x34c759, 0x5856d6];
+        for (let i = 0; i < 4; i += 1) {
+            let y = 40 + i * 34;
+            let active = this.pane == i;
+            if (active) { c.round_rect(10, y, SIDEBAR_W - 20, 28, 7.0, COL_ACCENT_SOFT, 255); }
+            c.round_rect(18, y + 6, 16, 16, 4.0, colors[i], 255);
+            let fg = COL_TEXT;
+            if (active) { fg = COL_ACCENT; }
+            let ty = y + (28 - c.line_height(this.medium)) / 2;
+            let _ = c.text(this.medium, 42, ty, fg, 255, labels[i]);
+        }
+    }
+
+    func draw_wallpaper_pane(c: paint.Canvas, x0: int, w: int) {
+        let _ = c.text(this.title_font, x0, 20, COL_TEXT, 255, "Wallpaper");
+        let _ = c.text(this.small, x0, 44, COL_MUTED, 255, "Click a wallpaper to apply it to your desktop immediately.");
+        let cw = (w - 18) / 2;
+        let ch = 128;
+        for (let i = 0; i < this.wallpapers.len(); i += 1) {
+            let wp = this.wallpapers[i];
+            let col = i % 2;
+            let row = i / 2;
+            let x = x0 + col * (cw + 18);
+            let y = 74 + row * (ch + 16);
+            let sel = this.cur_wallpaper == wp.path;
+            if (sel) {
+                c.round_rect(x - 3, y - 3, cw + 6, ch + 6, 12.0, COL_ACCENT, 255);
+            }
+            c.round_rect(x, y, cw, ch, 10.0, COL_CARD, 255);
+            c.round_rect_shaded(x + 6, y + 6, cw - 12, ch - 34, 7.0, wp.top, wp.bot, 255);
+            c.disc(f64(x + cw - 34), f64(y + 30), 12.0, wp.accent, 210);
+            let tag = wp.name;
+            let fg = COL_TEXT;
+            if (sel) { tag = wp.name + "  (Active)"; fg = COL_ACCENT; }
+            let _ = c.text(this.medium, x + 10, y + ch - 22, fg, 255, tag);
+        }
+    }
+
+    func draw_time_pane(c: paint.Canvas, x0: int, w: int, h: int) {
+        let _ = c.text(this.title_font, x0, 20, COL_TEXT, 255, "Date & Time");
+        let now = std.time();
+        let clock = std.format_time(now, "%A, %B %e  %H:%M:%S");
+        c.round_rect(x0, 56, w, 58, 10.0, COL_CARD, 255);
+        c.round_rect(x0, 56, w, 1, 0.0, COL_BORDER, 255);
+        let _ = c.text(this.bold, x0 + 16, 68, COL_TEXT, 255, clock);
+        let _ = c.text(this.small, x0 + 16, 90, COL_MUTED, 255, f"Current timezone: {this.cur_tz}");
+
+        let list_y = 128;
+        let list_h = imax(80, h - list_y - 44);
+        c.round_rect(x0, list_y, w, list_h, 10.0, COL_CARD, 255);
+        let row_h = 26;
+        let visible = list_h / row_h;
+        let max_s = imax(0, this.zones.len() - visible);
+        if (this.tz_scroll > max_s) { this.tz_scroll = max_s; }
+        if (this.tz_scroll < 0) { this.tz_scroll = 0; }
+        for (let i = 0; i < visible && this.tz_scroll + i < this.zones.len(); i += 1) {
+            let z = this.zones[this.tz_scroll + i];
+            let ry = list_y + 4 + i * row_h;
+            let sel = z == this.cur_tz;
+            if (sel) { c.round_rect(x0 + 6, ry, w - 12, row_h - 2, 5.0, COL_ACCENT, 255); }
+            let fg = COL_TEXT;
+            if (sel) { fg = u32(0xffffff); }
+            let ty = ry + (row_h - 2 - c.line_height(this.sans)) / 2;
+            let _ = c.text(this.sans, x0 + 14, ty, fg, 255, z);
+        }
+    }
+
+    func draw_input(c: paint.Canvas, x: int, y: int, w: int, h: int, text_val: string,
+                    placeholder: string, focused: bool, masked: bool) {
+        let bg = COL_CARD;
+        let border = COL_BORDER;
+        if (focused) { border = COL_ACCENT; }
+        c.round_rect(x, y, w, h, 5.0, border, 255);
+        c.round_rect(x + 1, y + 1, w - 2, h - 2, 4.0, bg, 255);
+        let shown = text_val;
+        if (masked) { shown = repeat_char("*", text_val.len()); }
+        let fg = COL_TEXT;
+        if (shown.len() == 0) { shown = placeholder; fg = COL_MUTED; }
+        if (focused && masked && text_val.len() > 0) { shown = shown + "|"; }
+        else if (focused && !masked) { shown = text_val + "|"; fg = COL_TEXT; }
+        let ty = y + (h - c.line_height(this.small)) / 2;
+        let _ = c.text(this.small, x + 8, ty, fg, 255, trunc_text(c, this.small, shown, w - 16));
+    }
+
+    func draw_button(c: paint.Canvas, x: int, y: int, w: int, h: int, label: string, primary: bool) {
+        let bg = COL_BTN;
+        let fg = COL_TEXT;
+        if (primary) { bg = COL_ACCENT; fg = u32(0xffffff); }
+        c.round_rect(x, y, w, h, 6.0, bg, 255);
+        let tx = x + (w - c.text_width(this.medium, label)) / 2;
+        let ty = y + (h - c.line_height(this.medium)) / 2;
+        let _ = c.text(this.medium, tx, ty, fg, 255, label);
+    }
+
+    func draw_users_pane(c: paint.Canvas, x0: int, w: int) {
+        let _ = c.text(this.title_font, x0, 20, COL_TEXT, 255, "Users");
+        c.round_rect(x0, 52, w, 92, 10.0, COL_CARD, 255);
+        if (this.users.len() == 0) {
+            let _ = c.text(this.small, x0 + 14, 86, COL_MUTED, 255, "No users loaded from vsession.");
+        } else {
+            let shown = imin(this.users.len(), 3);
+            for (let i = 0; i < shown; i += 1) {
+                let u = this.users[i];
+                let ry = 60 + i * 26;
+                let badge = "";
+                if (u.logged_in) { badge = "  (logged in)"; }
+                let label = f"{u.name}  uid={u.uid}{badge}";
+                if (u.full_name.len() > 0) { label = f"{u.full_name} ({u.name}, uid={u.uid}){badge}"; }
+                c.disc(f64(x0 + 18), f64(ry + 10), 4.0, COL_ACCENT, 220);
+                let _ = c.text(this.sans, x0 + 30, ry + 2, COL_TEXT, 255, trunc_text(c, this.sans, label, w - 44));
+            }
+        }
+
+        // Change password card
+        c.round_rect(x0, 158, w, 104, 10.0, COL_CARD, 255);
+        let _ = c.text(this.bold, x0 + 14, 168, COL_TEXT, 255, "Change My Password");
+        let fw = (w - 40) / 2;
+        this.draw_input(c, x0 + 14, 192, fw, 26, this.old_pw, "Current password", this.active_field == 1, true);
+        this.draw_input(c, x0 + 26 + fw, 192, fw, 26, this.new_pw, "New password", this.active_field == 2, true);
+        this.draw_button(c, x0 + 14, 226, 130, 26, "Update Password", true);
+
+        // Add user card (root only)
+        if (this.is_root) {
+            c.round_rect(x0, 276, w, 118, 10.0, COL_CARD, 255);
+            let _ = c.text(this.bold, x0 + 14, 286, COL_TEXT, 255, "Add User (Admin)");
+            let tw = (w - 52) / 3;
+            this.draw_input(c, x0 + 14, 312, tw, 26, this.add_name, "username", this.active_field == 3, false);
+            this.draw_input(c, x0 + 26 + tw, 312, tw, 26, this.add_full, "Full Name", this.active_field == 4, false);
+            this.draw_input(c, x0 + 38 + 2 * tw, 312, tw, 26, this.add_pw, "Password", this.active_field == 5, true);
+            this.draw_button(c, x0 + 14, 350, 110, 26, "Add User", true);
+        }
+    }
+
+    func draw_display_pane(c: paint.Canvas, x0: int, w: int) {
+        let _ = c.text(this.title_font, x0, 20, COL_TEXT, 255, "Display");
+        c.round_rect(x0, 56, w, 84, 10.0, COL_CARD, 255);
+        let _ = c.text(this.bold, x0 + 16, 72, COL_TEXT, 255, "Current Resolution");
+        let _ = c.text(this.sans, x0 + 16, 98, COL_MUTED, 255,
+                       f"{this.conn.width} x {this.conn.height} px  (active scale: {this.conn.scale}x)");
+
+        c.round_rect(x0, 158, w, 108, 10.0, COL_CARD, 255);
+        let _ = c.text(this.bold, x0 + 16, 174, COL_TEXT, 255, "Interface Scale");
+        let _ = c.text(this.small, x0 + 16, 196, COL_MUTED, 255, "Saved to ~/.config/vos/desktop.conf (takes effect on next restart or reload).");
+        let opts = ["Auto", "1x", "2x"];
+        let vals = ["auto", "1", "2"];
+        for (let i = 0; i < 3; i += 1) {
+            let bx = x0 + 16 + i * 96;
+            this.draw_button(c, bx, 224, 84, 28, opts[i], this.cur_scale == vals[i]);
+        }
+    }
+
+    func draw() -> error {
+        let k = this.conn.scale;
+        let w = this.win_w();
+        let h = this.win_h();
+        let c = new paint.Canvas(this.win.width, this.win.height);
+        c.scale = k;
+        c.clear(paint.premul(COL_CONTENT, 255));
+        this.draw_sidebar(c, h);
+        let x0 = SIDEBAR_W + 24;
+        let cw = imax(100, w - SIDEBAR_W - 48);
+        if (this.pane == PANE_WALLPAPER) { this.draw_wallpaper_pane(c, x0, cw); }
+        else if (this.pane == PANE_TIME) { this.draw_time_pane(c, x0, cw, h); }
+        else if (this.pane == PANE_USERS) { this.draw_users_pane(c, x0, cw); }
+        else { this.draw_display_pane(c, x0, cw); }
+
+        if (this.status.len() > 0) {
+            let sc = COL_OK;
+            if (this.status_err) { sc = COL_ERR; }
+            let _ = c.text(this.small, x0, h - 28, sc, 255, trunc_text(c, this.small, this.status, cw));
+        }
+        this.win.pixels().span().copy_from(c.px.span());
+        return this.win.present();
+    }
+
+    // ---- input ----
+
+    func handle_click(px: int, py: int) -> bool {
+        let w = this.win_w();
+        let h = this.win_h();
+        if (px < SIDEBAR_W) {
+            for (let i = 0; i < 4; i += 1) {
+                let y = 40 + i * 34;
+                if (py >= y && py < y + 28) {
+                    this.pane = i;
+                    this.active_field = 0;
+                    if (i == PANE_USERS) { this.connect_session(); }
+                    return true;
+                }
+            }
+            return false;
+        }
+        let x0 = SIDEBAR_W + 24;
+        let cw = imax(100, w - SIDEBAR_W - 48);
+        if (this.pane == PANE_WALLPAPER) {
+            let card_w = (cw - 18) / 2;
+            let card_h = 128;
+            for (let i = 0; i < this.wallpapers.len(); i += 1) {
+                let x = x0 + (i % 2) * (card_w + 18);
+                let y = 74 + (i / 2) * (card_h + 16);
+                if (px >= x && py >= y && px < x + card_w && py < y + card_h) {
+                    let wp = this.wallpapers[i];
+                    if (run_cmd(["vsettings", "set", "wallpaper", wp.path])) {
+                        this.cur_wallpaper = wp.path;
+                        let _ = this.conn.reload_settings();
+                        this.set_status(f"Wallpaper set to {wp.name}", false);
+                    } else {
+                        this.set_status("Failed to save wallpaper", true);
+                    }
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (this.pane == PANE_TIME) {
+            let list_y = 128;
+            let list_h = imax(80, h - list_y - 44);
+            if (px >= x0 && px < x0 + cw && py >= list_y + 4 && py < list_y + list_h) {
+                let idx = this.tz_scroll + (py - (list_y + 4)) / 26;
+                if (idx >= 0 && idx < this.zones.len()) {
+                    let z = this.zones[idx];
+                    if (run_cmd(["vsettings", "tz", z])) {
+                        this.cur_tz = z;
+                        this.set_status(f"Timezone set to {z}", false);
+                    } else {
+                        this.set_status("Changing system timezone requires root", true);
+                    }
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (this.pane == PANE_USERS) {
+            let fw = (cw - 40) / 2;
+            if (new Rect(x0 + 14, 192, fw, 26).hit(px, py)) { this.active_field = 1; return true; }
+            if (new Rect(x0 + 26 + fw, 192, fw, 26).hit(px, py)) { this.active_field = 2; return true; }
+            if (new Rect(x0 + 14, 226, 130, 26).hit(px, py)) { this.submit_password(); return true; }
+            if (this.is_root) {
+                let tw = (cw - 52) / 3;
+                if (new Rect(x0 + 14, 312, tw, 26).hit(px, py)) { this.active_field = 3; return true; }
+                if (new Rect(x0 + 26 + tw, 312, tw, 26).hit(px, py)) { this.active_field = 4; return true; }
+                if (new Rect(x0 + 38 + 2 * tw, 312, tw, 26).hit(px, py)) { this.active_field = 5; return true; }
+                if (new Rect(x0 + 14, 350, 110, 26).hit(px, py)) { this.submit_add_user(); return true; }
+            }
+            this.active_field = 0;
+            return true;
+        }
+        if (this.pane == PANE_DISPLAY) {
+            let vals = ["auto", "1", "2"];
+            for (let i = 0; i < 3; i += 1) {
+                if (new Rect(x0 + 16 + i * 96, 224, 84, 28).hit(px, py)) {
+                    if (run_cmd(["vsettings", "set", "scale", vals[i]])) {
+                        this.cur_scale = vals[i];
+                        let _ = this.conn.reload_settings();
+                        this.set_status(f"Scale preference saved: {vals[i]}", false);
+                    } else {
+                        this.set_status("Failed to save scale preference", true);
+                    }
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    func handle_key(code: int, ch: int) -> bool {
+        if (this.pane != PANE_USERS || this.active_field == 0) { return false; }
+        if (code == KEY_ESCAPE) { this.active_field = 0; return true; }
+        if (code == KEY_TAB) {
+            let max_f = 2;
+            if (this.is_root) { max_f = 5; }
+            this.active_field = (this.active_field % max_f) + 1;
+            return true;
+        }
+        if (code == KEY_ENTER) {
+            if (this.active_field <= 2) { this.submit_password(); }
+            else { this.submit_add_user(); }
+            return true;
+        }
+        if (code == KEY_BACKSPACE) {
+            let cur = this.get_field(this.active_field);
+            if (cur.len() > 0) { this.set_field(this.active_field, cur.substr(0, cur.len() - 1)); }
+            return true;
+        }
+        if (ch >= 32 && ch < 127) {
+            let cur = this.get_field(this.active_field);
+            if (cur.len() < 64) {
+                let b: vector<byte> = [byte(ch)];
+                this.set_field(this.active_field, cur + string(b.span()));
+            }
+            return true;
+        }
+        return false;
+    }
+}
+
+func start() -> error {
+    let limit: i64 = -1;
+    let init_pane = PANE_WALLPAPER;
+    let args = os.args();
+    for (let i = 1; i < args.len(); i += 1) {
+        if (args[i] == "--seconds" && i + 1 < args.len()) {
+            let n, _ = parse_int(args[i + 1]);
+            limit = n;
+            i += 1;
+        } else if (args[i] == "--pane" && i + 1 < args.len()) {
+            let p = args[i + 1];
+            if (p == "wallpaper") { init_pane = PANE_WALLPAPER; }
+            else if (p == "time") { init_pane = PANE_TIME; }
+            else if (p == "users") { init_pane = PANE_USERS; }
+            else if (p == "display") { init_pane = PANE_DISPLAY; }
+            i += 1;
+        }
+    }
+
+    let conn = try display.connect();
+    let k = conn.scale;
+    let win_w = imin(DEFAULT_W * k, imax(MIN_W * k, conn.width - 80 * k));
+    let win_h = imin(DEFAULT_H * k, imax(MIN_H * k, conn.height - 120 * k));
+    let win = try conn.create_window(win_w, win_h, "System Settings");
+    try win.set_scale(k);
+
+    let p = new Prefs();
+    p.conn = conn;
+    p.win = win;
+    p.title_font = try text.open(text.SANS_BOLD, 20 * k);
+    p.bold = try text.open(text.SANS_BOLD, 13 * k);
+    p.medium = try text.open(text.SANS_MEDIUM, 12 * k);
+    p.sans = try text.open(text.SANS, 13 * k);
+    p.small = try text.open(text.SANS, 11 * k);
+    p.pane = init_pane;
+    p.home = os.env("HOME");
+    if (p.home.len() == 0) { p.home = "/root"; }
+    let euid: u32 = 1;
+    unsafe { euid = geteuid(); }
+    p.is_root = euid == u32(0);
+    p.status = "";
+    p.status_err = false;
+    p.wallpapers = [
+        new Wallpaper("Dusk", "/usr/share/vos/wallpapers/dusk.ppm", u32(0x1f254f), u32(0xe28d6b), u32(0xffd5a0)),
+        new Wallpaper("Aurora", "/usr/share/vos/wallpapers/aurora.ppm", u32(0x0b1a2e), u32(0x28b88a), u32(0x9fffe0)),
+        new Wallpaper("Ocean", "/usr/share/vos/wallpapers/ocean.ppm", u32(0x0e2a47), u32(0x2980b9), u32(0x80d8ff)),
+        new Wallpaper("Dawn", "/usr/share/vos/wallpapers/dawn.ppm", u32(0x52345e), u32(0xf6b98d), u32(0xfff1c1)),
+    ];
+    p.zones = [
+        "UTC", "Asia/Shanghai", "Asia/Tokyo", "Asia/Seoul", "Asia/Singapore",
+        "Asia/Hong_Kong", "Asia/Kolkata", "Asia/Dubai", "Europe/London", "Europe/Berlin",
+        "Europe/Paris", "Europe/Moscow", "America/New_York", "America/Chicago",
+        "America/Denver", "America/Los_Angeles", "America/Sao_Paulo",
+        "Australia/Sydney", "Pacific/Auckland", "Etc/UTC",
+    ];
+    p.tz_scroll = 0;
+    p.sess = -1;
+    p.users = [];
+    p.incoming_users = [];
+    p.active_field = 0;
+    p.old_pw = "";
+    p.new_pw = "";
+    p.add_name = "";
+    p.add_full = "";
+    p.add_pw = "";
+    p.reload_conf();
+    if (init_pane == PANE_USERS) { p.connect_session(); }
+
+    let began = std.time();
+    try p.draw();
+    println("vprefs: ready");
+
+    let last_sec = std.time();
+    while (limit < 0 || std.time() - began < limit) {
+        let wait = 200;
+        if (limit >= 0) {
+            let left = (limit - (std.time() - began)) * 1000;
+            if (left <= 0) { break; }
+            if (left < i64(wait)) { wait = int(left); }
+        }
+        let events = try conn.events(wait);
+        let dirty = p.poll_session();
+        if (p.pane == PANE_TIME && std.time() != last_sec) {
+            last_sec = std.time();
+            dirty = true;
+        }
+        for ev in events {
+            match ev {
+                case Close(_) { return nil; }
+                case Configure(_, w, h) {
+                    let nw = imax(MIN_W * k, w);
+                    let nh = imax(MIN_H * k, h);
+                    if (nw != win.width || nh != win.height) {
+                        try win.resize(nw, nh);
+                        dirty = true;
+                    }
+                }
+                case PointerButton(_, button, pressed, x, y) {
+                    if (button == proto.BTN_LEFT && pressed) {
+                        if (p.handle_click(x / k, y / k)) { dirty = true; }
+                    }
+                }
+                case Scroll(_, _, dy) {
+                    if (p.pane == PANE_TIME) {
+                        p.tz_scroll -= dy * 2;
+                        dirty = true;
+                    }
+                }
+                case Key(_, code, pressed, ch, _) {
+                    if (pressed && p.handle_key(code, ch)) { dirty = true; }
+                }
+                default { }
+            }
+        }
+        if (dirty) { try p.draw(); }
+    }
+    if (p.sess >= 0) { let _ = sys.close(p.sess); }
+    return nil;
+}
+
+func main() -> int {
+    let err = start();
+    if (err != nil) { eprintln("vprefs:", err); return 1; }
+    return 0;
+}
