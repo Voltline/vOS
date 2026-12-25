@@ -25,6 +25,7 @@ struct cpu {
     bool in_irq; // Handling a device interrupt; must not sleep
     volatile bool online;
     volatile bool idle_waiting; // Parked waiting for an interrupt; needs an IPI to notice new work
+    volatile bool resched; // A more important thread woke: switch before returning to user mode
     volatile uint64_t barrier_seen; // Last memory barrier request this hart has carried out
 };
 

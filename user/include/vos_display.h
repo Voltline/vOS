@@ -73,6 +73,10 @@ int vd_set_title(vd_window *w, const char *title);
 int vd_set_cursor(vd_window *w, int shape);
 int vd_minimize(vd_window *w);
 
+// Run the calling thread with real-time round-robin priority `priority` (1-99), as the window
+// server does so that busy programs cannot delay its frames. Needs root; 0 on success.
+int vd_realtime(int priority);
+
 // The canvas: width * height pixels of 0x00RRGGBB, row by row. vd_resize replaces it (cleared).
 uint32_t *vd_pixels(vd_window *w);
 int vd_width(vd_window *w);

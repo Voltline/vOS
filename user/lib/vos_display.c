@@ -11,8 +11,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sched.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
+#include <unistd.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -612,4 +615,11 @@ int vd_next_event(vd_connection *c, vd_event *ev, int timeout_ms)
             p.revents = 0;
         } while (poll(&p, 1, 0) > 0);
     }
+}
+
+int vd_realtime(int priority)
+{
+    // musl's sched_setscheduler() always fails with ENOSYS, so make the system call directly
+    struct sched_param sp = {.sched_priority = priority};
+    return syscall(SYS_sched_setscheduler, 0, SCHED_RR, &sp) == 0 ? 0 : -1;
 }

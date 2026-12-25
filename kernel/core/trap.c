@@ -24,6 +24,10 @@ void trap_enter(struct trap_frame *f, bool from_user)
 void trap_exit(struct trap_frame *f, bool from_user)
 {
     if (from_user) {
+        if (smp_cpu()->resched) {
+            smp_cpu()->resched = false;
+            proc_yield();
+        }
         signal_deliver(f);
         proc_account(TIME_SYS);
         smp_cpu()->in_user = true;

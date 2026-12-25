@@ -15,6 +15,7 @@ import text;
 
 extern "C" func lseek(fd: i32, offset: i64, whence: i32) -> i64;
 extern "C" func sqrt(x: f64) -> f64;
+extern "C" func vd_realtime(priority: i32) -> i32;
 extern "C" func sin(x: f64) -> f64;
 
 const FBIOGET_VSCREENINFO: u64 = 0x4600;
@@ -42,7 +43,7 @@ const EVENT_SIZE = 24;
 // Decorations: a light title bar with three round buttons on the left (close, minimize, zoom)
 // and the title in the middle, rounded corners, a hairline edge, and a soft shadow
 const TITLE = 28;
-const RADIUS = 24;          // how far the frame's corner curve reaches along each edge
+const RADIUS = 22;          // how far the frame's corner curve reaches along each edge
 const RESIZE = 5;           // the invisible band around a frame that resizes it
 const CORNER = 18;          // how far along the band from a corner both edges move
 const BUTTON = 12;          // diameter of the title bar buttons
@@ -235,6 +236,14 @@ class Window {
         return Rect(x: this.x, y: this.y + TITLE, w: this.width, h: this.height);
     }
 
+    // What the window covers completely: the frame without the rows of its rounded corners,
+    // unless the content is translucent
+    func opaque() -> Rect {
+        if (!this.normal() || this.alpha) { return Rect(x: 0, y: 0, w: 0, h: 0); }
+        let o = this.outer();
+        return Rect(x: o.x, y: o.y + RADIUS, w: o.w, h: o.h - 2 * RADIUS);
+    }
+
     // Where the shadow is darkest; it fades out over SHADOW pixels around this
     func shadow_core() -> Rect {
         let o = this.outer();
@@ -386,6 +395,21 @@ class Server {
     let damage: vector<Rect>;
     let armed: bool;
     let last_frame: i64;
+
+    // Frame statistics, printed every 2 seconds with --stats
+    let stats: bool;
+    let stat_start: i64;
+    let stat_frames: int;
+    let stat_pixels: int;
+    let stat_compose: i64;          // nanoseconds in compose()
+    let stat_copy: i64;             // copying to the screen
+    let stat_flush: i64;            // the pan ioctl that sends the frame to the display
+    let stat_commit: i64;           // copying clients' buffers in commit()
+    let stat_worst: i64;            // the slowest frame
+    let stat_worst_compose: i64;
+    let stat_worst_flush: i64;
+    let stat_late: i64;             // the latest the frame timer was handled, after it was due
+    let timer_due: i64;
     let cascade: int;
 
     // ---- setup ----
@@ -575,6 +599,7 @@ class Server {
                     let tick = vector<byte>(8, 0);
                     _, _ = sys.read(this.timer, tick.span());
                     this.armed = false;
+                    if (this.stats && sys.monotonic_ns() - this.timer_due > this.stat_late) { this.stat_late = sys.monotonic_ns() - this.timer_due; }
                     this.render();
                 }
                 else if (key == KEY_FB) { this.display_changed(); }
@@ -604,7 +629,7 @@ class Server {
         if (!wanted) { return; }
         let wait = this.last_frame + FRAME_NS - sys.monotonic_ns();
         if (wait < 1000000) { wait = 1000000; }
-        if (sys.timerfd_set(this.timer, wait, 0) == nil) { this.armed = true; }
+        if (sys.timerfd_set(this.timer, wait, 0) == nil) { this.armed = true; this.timer_due = sys.monotonic_ns() + wait; }
     }
 
     // ---- clients ----
@@ -938,6 +963,7 @@ class Server {
             damage = [Rect(x: 0, y: 0, w: b.width, h: b.height)];
         }
         let bounds = Rect(x: 0, y: 0, w: b.width, h: b.height);
+        let t0 = sys.monotonic_ns();
         unsafe {
             let src = rawptr<u32>(b.mapping.addr).as_span(b.stride * b.height);
             for d in damage {
@@ -952,6 +978,7 @@ class Server {
                 }
             }
         }
+        if (this.stats) { this.stat_commit += sys.monotonic_ns() - t0; }
         c.send(new proto.Message(b.id, proto.BUFFER_RELEASE));
         if (!win.mapped) {
             win.mapped = true;
@@ -1386,7 +1413,9 @@ class Server {
         this.last_frame = sys.monotonic_ns();
         if (this.damage.len() > 0) {
             let w = this.width;
+            let t0 = this.last_frame;
             for r in this.damage { this.compose(r); }
+            let t1 = sys.monotonic_ns();
             unsafe {
                 let screen = rawptr<u32>(this.screen.addr).as_span(this.width * this.height);
                 for r in this.damage {
@@ -1395,13 +1424,26 @@ class Server {
                     }
                 }
             }
-            this.damage.clear();
+            let t2 = sys.monotonic_ns();
             let var: FbVar;
             unsafe {
                 _, _ = sys.ioctl(this.fbfd, FBIOGET_VSCREENINFO, addr_of(var).addr());
                 _, _ = sys.ioctl(this.fbfd, FBIOPAN_DISPLAY, addr_of(var).addr());
             }
+            if (this.stats) {
+                let t3 = sys.monotonic_ns();
+                this.stat_frames += 1;
+                for r in this.damage { this.stat_pixels += r.w * r.h; }
+                this.stat_compose += t1 - t0;
+                this.stat_copy += t2 - t1;
+                this.stat_flush += t3 - t2;
+                if (t3 - t0 > this.stat_worst) { this.stat_worst = t3 - t0; }
+                if (t1 - t0 > this.stat_worst_compose) { this.stat_worst_compose = t1 - t0; }
+                if (t3 - t2 > this.stat_worst_flush) { this.stat_worst_flush = t3 - t2; }
+            }
+            this.damage.clear();
         }
+        if (this.stats) { this.report_stats(); }
         // Callbacks of windows that are not shown are done too, so hidden clients keep running
         let now = this.now_ms();
         for fd in this.clients.keys() {
@@ -1417,12 +1459,75 @@ class Server {
         }
     }
 
+    func report_stats() {
+        let now = sys.monotonic_ns();
+        if (this.stat_start == 0) { this.stat_start = now; return; }
+        let span = now - this.stat_start;
+        if (span < 2000000000) { return; }
+        let n = i64(max(this.stat_frames, 1));
+        let fps = i64(this.stat_frames) * 1000000000 / span;
+        let compose = this.stat_compose / n / 1000;
+        let copy = this.stat_copy / n / 1000;
+        let flush = this.stat_flush / n / 1000;
+        let commit = this.stat_commit / n / 1000;
+        let worst = this.stat_worst / 1000;
+        let kpx = this.stat_pixels / max(this.stat_frames, 1) / 1000;
+        let wc = this.stat_worst_compose / 1000;
+        let wf = this.stat_worst_flush / 1000;
+        let late = this.stat_late / 1000;
+        eprintln(f"vdisplay: stats fps={fps} compose_us={compose} copy_us={copy} flush_us={flush} commit_us={commit} worst_us={worst} (compose {wc}, flush {wf}) late_us={late} kpx={kpx}");
+        this.stat_start = now;
+        this.stat_frames = 0;
+        this.stat_pixels = 0;
+        this.stat_compose = 0;
+        this.stat_copy = 0;
+        this.stat_flush = 0;
+        this.stat_commit = 0;
+        this.stat_worst = 0;
+        this.stat_worst_compose = 0;
+        this.stat_worst_flush = 0;
+        this.stat_late = 0;
+    }
+
+    // Draw what is in r into the back buffer. Parts of r that a window covers completely start
+    // at that window, without the wallpaper and the windows below it.
     func compose(r: Rect) {
-        let w = this.width;
-        for (let y = r.y; y < r.y + r.h; y += 1) {
-            this.back.span(y * w + r.x, r.w).copy_from(this.wallpaper.span(y * w + r.x, r.w));
+        let parts: vector<Rect> = [r];
+        let limits: vector<int> = [this.stack.len()];   // windows from here up do not cover the part
+        for (let k = 0; k < parts.len(); k += 1) {
+            let p = parts[k];
+            let base = -1;
+            let cover = Rect(x: 0, y: 0, w: 0, h: 0);
+            for (let i = limits[k] - 1; i >= 0; i -= 1) {
+                let o = this.stack[i].opaque().intersect(p);
+                if (!o.empty()) { base = i; cover = o; break; }
+            }
+            if (base < 0) {
+                this.compose_part(p, 0, true);
+                continue;
+            }
+            this.compose_part(cover, base, false);
+            // The rest of the part, around what that window covers, as up to four rectangles
+            let top = Rect(x: p.x, y: p.y, w: p.w, h: cover.y - p.y);
+            let bottom = Rect(x: p.x, y: cover.y + cover.h, w: p.w, h: p.y + p.h - (cover.y + cover.h));
+            let left = Rect(x: p.x, y: cover.y, w: cover.x - p.x, h: cover.h);
+            let right = Rect(x: cover.x + cover.w, y: cover.y, w: p.x + p.w - (cover.x + cover.w), h: cover.h);
+            for q in [top, bottom, left, right] {
+                if (!q.empty()) { parts.push(q); limits.push(base); }
+            }
         }
-        for win in this.stack {
+    }
+
+    // Draw r from window `first` of the stack up, and the bars; from the wallpaper if asked
+    func compose_part(r: Rect, first: int, wallpaper: bool) {
+        let w = this.width;
+        if (wallpaper) {
+            for (let y = r.y; y < r.y + r.h; y += 1) {
+                this.back.span(y * w + r.x, r.w).copy_from(this.wallpaper.span(y * w + r.x, r.w));
+            }
+        }
+        for (let i = first; i < this.stack.len(); i += 1) {
+            let win = this.stack[i];
             if (!win.bounds().intersect(r).empty()) { this.compose_window(win, r); }
         }
         for win in this.panels {
@@ -1801,18 +1906,25 @@ func double_arrow(image: vector<u32>, shape: int) {
 }
 
 func usage() {
-    eprintln("usage: vdisplay [--keymap FILE]");
+    eprintln("usage: vdisplay [--keymap FILE] [--stats]");
     os.exit(2);
 }
 
 func main() -> int {
     let layout = "/usr/share/vos/keymaps/us.map";
+    let stats = false;
     let args = os.args();
     for (let i = 1; i < args.len(); i += 1) {
         if (args[i] == "--keymap" && i + 1 < args.len()) { layout = args[i + 1]; i += 1; }
+        else if (args[i] == "--stats") { stats = true; }
         else { usage(); }
     }
+    // Programs that keep every hart busy must not delay frames or the pointer
+    let rt: i32 = 0;
+    unsafe { rt = vd_realtime(i32(10)); }
+    if (rt != 0) { eprintln("vdisplay: running without real-time priority"); }
     let server = new Server();
+    server.stats = stats;
     let err = server.start(layout);
     if (err == nil) { err = server.run(); }
     if (err != nil) { eprintln("vdisplay:", err); return 1; }

@@ -94,7 +94,7 @@ pub class Canvas {
     }
 
     // A rounded rectangle; radius 0 gives square corners. The corners are G2-continuous
-    // (quarter superellipses, |x|^3 + |y|^3 = 1) reaching 2 * radius along each edge, so they
+    // (quarter superellipses, |x|^3 + |y|^3 = 1) reaching 1.8 * radius along each edge, so they
     // look about as round as a circular arc of that radius, without its visible kink.
     func round_rect(x: int, y: int, w: int, h: int, radius: f64, color: u32, alpha: int) {
         this.round_rect_shaded(x, y, w, h, radius, color, color, alpha);
@@ -102,7 +102,7 @@ pub class Canvas {
 
     // The same with a vertical gradient from top to bottom
     func round_rect_shaded(x: int, y: int, w: int, h: int, radius: f64, top: u32, bottom: u32, alpha: int) {
-        let r = radius * 2.0;
+        let r = radius * 1.8;
         let half = f64(imin(w, h)) / 2.0;
         if (r > half) { r = half; }
         let x0 = f64(x);

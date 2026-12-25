@@ -194,8 +194,27 @@ void sched_wake_locked(struct process *p, int reason)
             if (h != smp_hartid()) {
                 smp_send_ipi(1UL << h);
             }
-            break;
+            return;
         }
+    }
+    // No hart is idle. A real-time thread takes a hart from a less important one at once,
+    // instead of waiting for that hart's next tick: the window server keeps its frame rate
+    // while programs keep every hart busy.
+    if (p->rt_priority == 0) {
+        return;
+    }
+    for (uint64_t h = 0; h < SMP_MAX_HARTS; h++) {
+        struct cpu *c = smp_cpu_by_id(h);
+        struct process *cur = c->current;
+        if (!c->online || (p->cpu_mask != 0 && !(p->cpu_mask & (1UL << h))) || !cur ||
+            cur->rt_priority >= p->rt_priority) {
+            continue;
+        }
+        c->resched = true;
+        if (h != smp_hartid()) {
+            smp_send_ipi(1UL << h);
+        }
+        return;
     }
 }
 
