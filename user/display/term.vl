@@ -1,0 +1,828 @@
+// The terminal model of vterm: a grid of cells and a parser for the byte stream a program writes
+// to its terminal. It follows xterm closely enough for TERM=xterm-256color: cursor movement,
+// erasing, insert and delete, scroll regions, SGR with 16, 256, and 24-bit colours, the
+// alternate screen, DEC line drawing, bracketed paste, mouse reporting modes, and the replies
+// programs ask for (device attributes, cursor position). It draws nothing; vterm.vl does.
+
+// Cell attributes
+const BOLD = 1;
+const UNDERLINE = 2;
+const REVERSE = 4;
+const ITALIC = 8;
+const DIM = 16;
+const INVISIBLE = 32;
+const STRIKE = 64;
+const WIDE = 128;        // The left half of a double-width character; the right half has ch -1
+
+// A cell's colour: DEFAULT, a palette index 0-255, or RGB | 0x1000000
+const DEFAULT = -1;
+const RGB = 0x1000000;
+
+const BLANK = 32;
+
+// Parser states
+const GROUND = 0;
+const ESCAPE = 1;
+const CSI = 2;
+const OSC = 3;
+const OSC_ESCAPE = 4;
+const CHARSET = 5;
+const IGNORE_STRING = 6;    // DCS, SOS, PM, and APC, up to the string terminator
+const IGNORE_ESCAPE = 7;
+const HASH = 8;
+
+// Mouse reporting
+const MOUSE_OFF = 0;
+const MOUSE_CLICKS = 1000;
+const MOUSE_DRAG = 1002;
+const MOUSE_MOTION = 1003;
+
+// One screen's cells, row by row
+class Grid {
+    let cols: int;
+    let rows: int;
+    let ch: vector<int>;
+    let fg: vector<int>;
+    let bg: vector<int>;
+    let at: vector<int>;
+
+    Grid(cols: int, rows: int) {
+        this.cols = cols;
+        this.rows = rows;
+        this.ch = vector<int>(cols * rows, BLANK);
+        this.fg = vector<int>(cols * rows, DEFAULT);
+        this.bg = vector<int>(cols * rows, DEFAULT);
+        this.at = vector<int>(cols * rows, 0);
+    }
+
+    func clear(start: int, n: int, bg: int) {
+        if (n <= 0) { return; }
+        this.ch.span(start, n).fill(BLANK);
+        this.fg.span(start, n).fill(DEFAULT);
+        this.bg.span(start, n).fill(bg);
+        this.at.span(start, n).fill(0);
+    }
+
+    // Copies n cells from src to dst; the ranges may overlap
+    func move(dst: int, src: int, n: int) {
+        if (n <= 0 || dst == src) { return; }
+        if (dst < src) {
+            for (let i = 0; i < n; i += 1) { this.copy_cell(dst + i, src + i); }
+        } else {
+            for (let i = n - 1; i >= 0; i -= 1) { this.copy_cell(dst + i, src + i); }
+        }
+    }
+
+    func copy_cell(dst: int, src: int) {
+        this.ch[dst] = this.ch[src];
+        this.fg[dst] = this.fg[src];
+        this.bg[dst] = this.bg[src];
+        this.at[dst] = this.at[src];
+    }
+
+    func copy_row(dst: int, src: int) {
+        let c = this.cols;
+        this.ch.span(dst * c, c).copy_from(this.ch.span(src * c, c));
+        this.fg.span(dst * c, c).copy_from(this.fg.span(src * c, c));
+        this.bg.span(dst * c, c).copy_from(this.bg.span(src * c, c));
+        this.at.span(dst * c, c).copy_from(this.at.span(src * c, c));
+    }
+
+    // A grid of another size holding this one's rows from `first` on, cut or padded
+    func resized(cols: int, rows: int, first: int) -> Grid {
+        let g = new Grid(cols, rows);
+        let w = min(cols, this.cols);
+        for (let y = 0; y < rows && first + y < this.rows; y += 1) {
+            let src = (first + y) * this.cols;
+            let dst = y * cols;
+            g.ch.span(dst, w).copy_from(this.ch.span(src, w));
+            g.fg.span(dst, w).copy_from(this.fg.span(src, w));
+            g.bg.span(dst, w).copy_from(this.bg.span(src, w));
+            g.at.span(dst, w).copy_from(this.at.span(src, w));
+            // A double-width character cut in half becomes a blank
+            if (w > 0 && (g.at[dst + w - 1] & WIDE) != 0 && w < this.cols) { g.clear(dst + w - 1, 1, DEFAULT); }
+        }
+        return g;
+    }
+}
+
+class Terminal {
+    let cols: int;
+    let rows: int;
+    let main: Grid;
+    let alt: Grid;
+    let g: Grid;              // The screen shown: main or alt
+    let dirty: vector<bool>;  // Rows to redraw
+
+    // Cursor and pen
+    let cx: int;
+    let cy: int;
+    let wrap_pending: bool;
+    let pen_fg: int;
+    let pen_bg: int;
+    let pen_at: int;
+    let saved: vector<int>;   // cx, cy, fg, bg, at, charset of DECSC
+    let alt_saved: vector<int>;
+
+    // Modes
+    let top: int;             // The scroll region, inclusive
+    let bottom: int;
+    let app_cursor: bool;
+    let app_keypad: bool;
+    let autowrap: bool;
+    let cursor_on: bool;
+    let insert: bool;
+    let origin: bool;
+    let bracketed_paste: bool;
+    let mouse: int;
+    let mouse_sgr: bool;
+    let focus_events: bool;
+    let charsets: vector<bool>;   // G0 and G1: true for DEC line drawing
+    let shift_out: bool;          // G1 in use
+    let tabs: vector<bool>;
+
+    // Parser
+    let state: int;
+    let params: vector<int>;
+    let param: int;
+    let has_param: bool;
+    let private: int;
+    let intermediate: int;
+    let osc: vector<byte>;
+    let charset_slot: int;
+    let utf8_left: int;
+    let utf8_cp: int;
+    let last_char: int;
+
+    // For vterm
+    let reply: vector<byte>;  // Bytes to write back to the program
+    let title: string;
+    let title_changed: bool;
+    let scrolled_out: vector<int>;  // Rows that scrolled off the top of the main screen, as cells
+
+    Terminal(cols: int, rows: int) {
+        this.cols = cols;
+        this.rows = rows;
+        this.main = new Grid(cols, rows);
+        this.alt = new Grid(cols, rows);
+        this.g = this.main;
+        this.dirty = vector<bool>(rows, true);
+        this.pen_fg = DEFAULT;
+        this.pen_bg = DEFAULT;
+        this.saved = [0, 0, DEFAULT, DEFAULT, 0, 0];
+        this.alt_saved = [0, 0, DEFAULT, DEFAULT, 0, 0];
+        this.top = 0;
+        this.bottom = rows - 1;
+        this.autowrap = true;
+        this.cursor_on = true;
+        this.charsets = [false, false];
+        this.reset_tabs();
+        this.params = [];
+        this.title = "";
+    }
+
+    func reset_tabs() {
+        this.tabs = vector<bool>(this.cols, false);
+        for (let x = 8; x < this.cols; x += 8) { this.tabs[x] = true; }
+    }
+
+    func reset() {
+        let t = new Terminal(this.cols, this.rows);
+        this.main = t.main;
+        this.alt = t.alt;
+        this.g = this.main;
+        this.cx = 0;
+        this.cy = 0;
+        this.wrap_pending = false;
+        this.pen_fg = DEFAULT;
+        this.pen_bg = DEFAULT;
+        this.pen_at = 0;
+        this.top = 0;
+        this.bottom = this.rows - 1;
+        this.app_cursor = false;
+        this.app_keypad = false;
+        this.autowrap = true;
+        this.cursor_on = true;
+        this.insert = false;
+        this.origin = false;
+        this.bracketed_paste = false;
+        this.mouse = MOUSE_OFF;
+        this.mouse_sgr = false;
+        this.focus_events = false;
+        this.charsets = [false, false];
+        this.shift_out = false;
+        this.reset_tabs();
+        this.touch_all();
+    }
+
+    func touch_all() { this.dirty.span().fill(true); }
+    func touch(y: int) { if (y >= 0 && y < this.rows) { this.dirty[y] = true; } }
+
+    // ===== Size =====
+
+    func resize(cols: int, rows: int) {
+        if (cols == this.cols && rows == this.rows) { return; }
+        // Keep the cursor's row on screen: drop rows from the top if it would fall off
+        let first = 0;
+        if (this.cy >= rows) { first = this.cy - rows + 1; }
+        for (let y = 0; y < first; y += 1) { this.save_row(this.main, y); }
+        let on_alt = this.g == this.alt;
+        this.main = this.main.resized(cols, rows, first);
+        this.alt = this.alt.resized(cols, rows, 0);
+        if (on_alt) { this.g = this.alt; } else { this.g = this.main; }
+        this.cy -= first;
+        this.cols = cols;
+        this.rows = rows;
+        this.cx = min(this.cx, cols - 1);
+        this.cy = min(max(this.cy, 0), rows - 1);
+        this.wrap_pending = false;
+        this.top = 0;
+        this.bottom = rows - 1;
+        this.dirty = vector<bool>(rows, true);
+        this.reset_tabs();
+    }
+
+    // ===== Input from the program =====
+
+    func feed(data: span<readonly byte>) {
+        for b in data { this.byte(int(b)); }
+    }
+
+    func byte(b: int) {
+        let st = this.state;
+        if (st == GROUND) {
+            if (this.utf8_left > 0) {
+                if ((b & 0xc0) == 0x80) {
+                    this.utf8_cp = (this.utf8_cp << 6) | (b & 0x3f);
+                    this.utf8_left -= 1;
+                    if (this.utf8_left == 0) { this.print(this.utf8_cp); }
+                    return;
+                }
+                this.utf8_left = 0;
+                this.print(0xfffd);
+            }
+            if (b < 0x20 || b == 0x7f) { this.control(b); }
+            else if (b < 0x80) { this.print(b); }
+            else if ((b & 0xe0) == 0xc0) { this.utf8_cp = b & 0x1f; this.utf8_left = 1; }
+            else if ((b & 0xf0) == 0xe0) { this.utf8_cp = b & 0x0f; this.utf8_left = 2; }
+            else if ((b & 0xf8) == 0xf0) { this.utf8_cp = b & 0x07; this.utf8_left = 3; }
+            else { this.print(0xfffd); }
+            return;
+        }
+        if (st == ESCAPE) { this.escape(b); return; }
+        if (st == CSI) { this.csi_byte(b); return; }
+        if (st == OSC) {
+            if (b == 7) { this.osc_end(); }
+            else if (b == 0x1b) { this.state = OSC_ESCAPE; }
+            else if (this.osc.len() < 4096) { this.osc.push(byte(b)); }
+            return;
+        }
+        if (st == OSC_ESCAPE) {
+            if (b == '\\') { this.osc_end(); } else { this.state = GROUND; this.byte(b); }
+            return;
+        }
+        if (st == CHARSET) {
+            if (this.charset_slot < 2) { this.charsets[this.charset_slot] = b == '0'; }
+            this.state = GROUND;
+            return;
+        }
+        if (st == IGNORE_STRING) {
+            if (b == 0x1b) { this.state = IGNORE_ESCAPE; } else if (b == 7) { this.state = GROUND; }
+            return;
+        }
+        if (st == IGNORE_ESCAPE) {
+            if (b == '\\') { this.state = GROUND; } else { this.state = IGNORE_STRING; }
+            return;
+        }
+        if (st == HASH) {
+            if (b == '8') { this.alignment_test(); }
+            this.state = GROUND;
+        }
+    }
+
+    func control(b: int) {
+        if (b == 8) {
+            if (this.cx > 0) { this.cx -= 1; }
+            this.wrap_pending = false;
+        } else if (b == 9) {
+            this.tab_forward(1);
+        } else if (b == 10 || b == 11 || b == 12) {
+            this.linefeed();
+        } else if (b == 13) {
+            this.cx = 0;
+            this.wrap_pending = false;
+        } else if (b == 14) {
+            this.shift_out = true;
+        } else if (b == 15) {
+            this.shift_out = false;
+        } else if (b == 0x1b) {
+            this.state = ESCAPE;
+        } else if (b == 0x18 || b == 0x1a) {
+            this.state = GROUND;
+        }
+    }
+
+    func escape(b: int) {
+        this.state = GROUND;
+        if (b == '[') {
+            this.state = CSI;
+            this.params = [];
+            this.param = 0;
+            this.has_param = false;
+            this.private = 0;
+            this.intermediate = 0;
+        } else if (b == ']') {
+            this.state = OSC;
+            this.osc = [];
+        } else if (b == 'P' || b == 'X' || b == '^' || b == '_') {
+            this.state = IGNORE_STRING;
+        } else if (b == '(' || b == ')' || b == '*' || b == '+') {
+            this.state = CHARSET;
+            this.charset_slot = b - '(';
+        } else if (b == '#') {
+            this.state = HASH;
+        } else if (b == '7') {
+            this.save_cursor();
+        } else if (b == '8') {
+            this.restore_cursor();
+        } else if (b == 'D') {
+            this.linefeed();
+        } else if (b == 'E') {
+            this.cx = 0;
+            this.linefeed();
+        } else if (b == 'M') {
+            this.reverse_index();
+        } else if (b == 'H') {
+            if (this.cx < this.cols) { this.tabs[this.cx] = true; }
+        } else if (b == 'c') {
+            this.reset();
+        } else if (b == '=') {
+            this.app_keypad = true;
+        } else if (b == '>') {
+            this.app_keypad = false;
+        } else if (b < 0x20) {
+            this.control(b);
+        }
+    }
+
+    func csi_byte(b: int) {
+        if (b >= '0' && b <= '9') {
+            this.param = min(this.param * 10 + (b - '0'), 65535);
+            this.has_param = true;
+        } else if (b == ';' || b == ':') {
+            this.params.push(this.param);
+            this.param = 0;
+            this.has_param = false;
+        } else if (b >= 0x3c && b <= 0x3f) {
+            this.private = b;
+        } else if (b >= 0x20 && b <= 0x2f) {
+            this.intermediate = b;
+        } else if (b >= 0x40 && b <= 0x7e) {
+            if (this.has_param || this.params.len() > 0) { this.params.push(this.param); }
+            this.state = GROUND;
+            this.dispatch(b);
+        } else if (b == 0x1b) {
+            this.state = ESCAPE;
+        } else if (b == 0x18 || b == 0x1a) {
+            this.state = GROUND;
+        } else if (b < 0x20) {
+            this.control(b);
+        }
+    }
+
+    // Parameter i, or def when it is missing or 0
+    func p(i: int, def: int) -> int {
+        if (i < this.params.len() && this.params[i] > 0) { return this.params[i]; }
+        return def;
+    }
+
+    func dispatch(f: int) {
+        if (this.private == '?') {
+            if (f == 'h' || f == 'l') {
+                for v in this.params { this.set_private_mode(v, f == 'h'); }
+            }
+            return;
+        }
+        if (this.private == '>') {
+            if (f == 'c') { this.send("\x1b[>0;276;0c"); }
+            return;
+        }
+        if (this.private != 0 || this.intermediate != 0) {
+            if (this.intermediate == '!' && f == 'p') { this.soft_reset(); }
+            return;
+        }
+        let n = this.p(0, 1);
+        if (f == 'A') { this.cursor_to(this.cx, max(this.cy - n, this.upper_limit())); }
+        else if (f == 'B' || f == 'e') { this.cursor_to(this.cx, min(this.cy + n, this.lower_limit())); }
+        else if (f == 'C' || f == 'a') { this.cursor_to(this.cx + n, this.cy); }
+        else if (f == 'D') { this.cursor_to(this.cx - n, this.cy); }
+        else if (f == 'E') { this.cursor_to(0, min(this.cy + n, this.lower_limit())); }
+        else if (f == 'F') { this.cursor_to(0, max(this.cy - n, this.upper_limit())); }
+        else if (f == 'G' || f == '`') { this.cursor_to(n - 1, this.cy); }
+        else if (f == 'H' || f == 'f') { this.cursor_position(this.p(0, 1) - 1, this.p(1, 1) - 1); }
+        else if (f == 'd') { this.cursor_position(n - 1, this.cx); }
+        else if (f == 'J') { this.erase_display(this.p(0, 0)); }
+        else if (f == 'K') { this.erase_line(this.p(0, 0)); }
+        else if (f == 'L') { this.insert_lines(n); }
+        else if (f == 'M') { this.delete_lines(n); }
+        else if (f == '@') { this.insert_chars(n); }
+        else if (f == 'P') { this.delete_chars(n); }
+        else if (f == 'X') { this.erase_chars(n); }
+        else if (f == 'S') { this.scroll_up(this.top, this.bottom, n); }
+        else if (f == 'T') { if (this.params.len() <= 1) { this.scroll_down(this.top, this.bottom, n); } }
+        else if (f == 'r') { this.set_region(this.p(0, 1) - 1, this.p(1, this.rows) - 1); }
+        else if (f == 's') { this.save_cursor(); }
+        else if (f == 'u') { this.restore_cursor(); }
+        else if (f == 'm') { this.sgr(); }
+        else if (f == 'n') {
+            if (this.p(0, 0) == 5) { this.send("\x1b[0n"); }
+            else if (this.p(0, 0) == 6) {
+                let y = this.cy;
+                if (this.origin) { y -= this.top; }
+                this.send(f"\x1b[{y + 1};{this.cx + 1}R");
+            }
+        }
+        else if (f == 'c') { if (this.p(0, 0) == 0) { this.send("\x1b[?62;22c"); } }
+        else if (f == 'g') {
+            if (this.p(0, 0) == 0 && this.cx < this.cols) { this.tabs[this.cx] = false; }
+            else if (this.p(0, 0) == 3) { this.tabs.span().fill(false); }
+        }
+        else if (f == 'h' || f == 'l') { for v in this.params { if (v == 4) { this.insert = f == 'h'; } } }
+        else if (f == 'b') { for (let i = 0; i < min(n, 65535) && this.last_char != 0; i += 1) { this.print(this.last_char); } }
+        else if (f == 'I') { this.tab_forward(n); }
+        else if (f == 'Z') { this.tab_back(n); }
+    }
+
+    func set_private_mode(mode: int, on: bool) {
+        if (mode == 1) { this.app_cursor = on; }
+        else if (mode == 6) { this.origin = on; this.cursor_position(0, 0); }
+        else if (mode == 7) { this.autowrap = on; }
+        else if (mode == 25) { this.cursor_on = on; this.touch(this.cy); }
+        else if (mode == 47 || mode == 1047) { this.use_alt(on, mode == 1047); }
+        else if (mode == 1048) { if (on) { this.save_cursor(); } else { this.restore_cursor(); } }
+        else if (mode == 1049) {
+            if (on) {
+                this.save_cursor();
+                this.use_alt(true, true);
+            } else {
+                this.use_alt(false, false);
+                this.restore_cursor();
+            }
+        }
+        else if (mode == 1000 || mode == 1002 || mode == 1003) { if (on) { this.mouse = mode; } else { this.mouse = MOUSE_OFF; } }
+        else if (mode == 1006) { this.mouse_sgr = on; }
+        else if (mode == 1004) { this.focus_events = on; }
+        else if (mode == 2004) { this.bracketed_paste = on; }
+    }
+
+    func use_alt(on: bool, clear: bool) {
+        let target = this.main;
+        if (on) { target = this.alt; }
+        if (this.g == target) { return; }
+        this.g = target;
+        if (on && clear) { this.alt.clear(0, this.cols * this.rows, DEFAULT); }
+        this.touch_all();
+    }
+
+    func soft_reset() {
+        this.cursor_on = true;
+        this.insert = false;
+        this.origin = false;
+        this.autowrap = true;
+        this.app_cursor = false;
+        this.app_keypad = false;
+        this.top = 0;
+        this.bottom = this.rows - 1;
+        this.pen_fg = DEFAULT;
+        this.pen_bg = DEFAULT;
+        this.pen_at = 0;
+        this.charsets = [false, false];
+        this.shift_out = false;
+    }
+
+    func osc_end() {
+        this.state = GROUND;
+        let s = string(this.osc.span());
+        let semi = s.find(";");
+        if (semi <= 0) { return; }
+        let code = s.substr(0, semi);
+        if (code == "0" || code == "2") {
+            this.title = s.substr(semi + 1, s.len() - semi - 1);
+            this.title_changed = true;
+        }
+    }
+
+    func send(s: string) {
+        for b in s.bytes() { this.reply.push(b); }
+    }
+
+    // ===== Characters =====
+
+    func print(c: int) {
+        let cp = c;
+        let w = char_width(cp);
+        if (w == 0) { return; }   // Combining marks and other zero-width characters
+        let set = 0;
+        if (this.shift_out) { set = 1; }
+        if (this.charsets[set] && cp >= 0x5f && cp <= 0x7e) { cp = dec_graphics(cp); }
+        if (this.wrap_pending && this.autowrap) {
+            this.cx = 0;
+            this.linefeed();
+        }
+        this.wrap_pending = false;
+        if (w == 2 && this.cx == this.cols - 1) {
+            if (this.autowrap) {
+                this.put(this.cx, this.cy, BLANK, 0);
+                this.cx = 0;
+                this.linefeed();
+            } else {
+                w = 1;
+                cp = '?';
+            }
+        }
+        if (this.insert) { this.insert_chars(w); }
+        this.put(this.cx, this.cy, cp, 0);
+        if (w == 2) {
+            let i = this.cy * this.cols + this.cx;
+            this.g.at[i] |= WIDE;
+            this.put(this.cx + 1, this.cy, -1, 0);
+        }
+        this.last_char = c;
+        if (this.cx + w >= this.cols) {
+            this.cx = this.cols - 1;
+            this.wrap_pending = this.autowrap;
+        } else {
+            this.cx += w;
+        }
+    }
+
+    // Writes one cell with the pen, blanking the other half of a double-width character it hits
+    func put(x: int, y: int, cp: int, extra: int) {
+        if (x < 0 || x >= this.cols || y < 0 || y >= this.rows) { return; }
+        let g = this.g;
+        let i = y * this.cols + x;
+        if ((g.at[i] & WIDE) != 0 && x + 1 < this.cols && cp != -1) { g.clear(i + 1, 1, g.bg[i]); }
+        if (g.ch[i] == -1 && x > 0) { g.clear(i - 1, 1, g.bg[i - 1]); }
+        g.ch[i] = cp;
+        g.fg[i] = this.pen_fg;
+        g.bg[i] = this.pen_bg;
+        g.at[i] = this.pen_at | extra;
+        this.dirty[y] = true;
+    }
+
+    func alignment_test() {
+        this.g.clear(0, this.cols * this.rows, DEFAULT);
+        this.g.ch.span().fill('E');
+        this.cursor_position(0, 0);
+        this.touch_all();
+    }
+
+    // ===== Cursor =====
+
+    func upper_limit() -> int { if (this.cy >= this.top) { return this.top; } return 0; }
+    func lower_limit() -> int { if (this.cy <= this.bottom) { return this.bottom; } return this.rows - 1; }
+
+    func cursor_to(x: int, y: int) {
+        this.touch(this.cy);
+        this.cx = min(max(x, 0), this.cols - 1);
+        this.cy = min(max(y, 0), this.rows - 1);
+        this.wrap_pending = false;
+        this.touch(this.cy);
+    }
+
+    // CUP: row and column from 0, within the scroll region in origin mode
+    func cursor_position(row: int, col: int) {
+        if (this.origin) {
+            this.cursor_to(col, min(this.top + row, this.bottom));
+        } else {
+            this.cursor_to(col, row);
+        }
+    }
+
+    func save_cursor() {
+        let cs = 0;
+        if (this.charsets[0]) { cs = 1; }
+        let s: vector<int> = [this.cx, this.cy, this.pen_fg, this.pen_bg, this.pen_at, cs];
+        if (this.g == this.alt) { this.alt_saved = s; } else { this.saved = s; }
+    }
+
+    func restore_cursor() {
+        let s = this.saved;
+        if (this.g == this.alt) { s = this.alt_saved; }
+        this.cursor_to(s[0], s[1]);
+        this.pen_fg = s[2];
+        this.pen_bg = s[3];
+        this.pen_at = s[4];
+        this.charsets[0] = s[5] == 1;
+    }
+
+    func tab_forward(n: int) {
+        let x = this.cx;
+        for (let i = 0; i < n; i += 1) {
+            x += 1;
+            while (x < this.cols - 1 && !this.tabs[x]) { x += 1; }
+        }
+        this.cursor_to(x, this.cy);
+    }
+
+    func tab_back(n: int) {
+        let x = this.cx;
+        for (let i = 0; i < n; i += 1) {
+            x -= 1;
+            while (x > 0 && !this.tabs[x]) { x -= 1; }
+        }
+        this.cursor_to(x, this.cy);
+    }
+
+    func linefeed() {
+        this.wrap_pending = false;
+        if (this.cy == this.bottom) {
+            this.scroll_up(this.top, this.bottom, 1);
+        } else if (this.cy < this.rows - 1) {
+            this.cursor_to(this.cx, this.cy + 1);
+        }
+    }
+
+    func reverse_index() {
+        this.wrap_pending = false;
+        if (this.cy == this.top) {
+            this.scroll_down(this.top, this.bottom, 1);
+        } else if (this.cy > 0) {
+            this.cursor_to(this.cx, this.cy - 1);
+        }
+    }
+
+    func set_region(top: int, bottom: int) {
+        let t = max(top, 0);
+        let b = min(bottom, this.rows - 1);
+        if (t >= b) { return; }
+        this.top = t;
+        this.bottom = b;
+        this.cursor_position(0, 0);
+    }
+
+    // ===== Scrolling and erasing =====
+
+    // Keeps a row that leaves the top of the main screen, for vterm's scrollback
+    func save_row(g: Grid, y: int) {
+        if (g != this.main) { return; }
+        this.scrolled_out.push(this.cols);
+        let start = y * this.cols;
+        for (let x = 0; x < this.cols; x += 1) {
+            this.scrolled_out.push(g.ch[start + x]);
+            this.scrolled_out.push(g.fg[start + x]);
+            this.scrolled_out.push(g.bg[start + x]);
+            this.scrolled_out.push(g.at[start + x]);
+        }
+    }
+
+    func scroll_up(top: int, bottom: int, count: int) {
+        let n = min(count, bottom - top + 1);
+        let g = this.g;
+        if (top == 0) { for (let y = 0; y < n; y += 1) { this.save_row(g, y); } }
+        for (let y = top; y + n <= bottom; y += 1) { g.copy_row(y, y + n); }
+        g.clear((bottom - n + 1) * this.cols, n * this.cols, this.pen_bg);
+        for (let y = top; y <= bottom; y += 1) { this.dirty[y] = true; }
+    }
+
+    func scroll_down(top: int, bottom: int, count: int) {
+        let n = min(count, bottom - top + 1);
+        let g = this.g;
+        for (let y = bottom; y - n >= top; y -= 1) { g.copy_row(y, y - n); }
+        g.clear(top * this.cols, n * this.cols, this.pen_bg);
+        for (let y = top; y <= bottom; y += 1) { this.dirty[y] = true; }
+    }
+
+    func erase_display(mode: int) {
+        let here = this.cy * this.cols + this.cx;
+        let all = this.cols * this.rows;
+        if (mode == 0) { this.g.clear(here, all - here, this.pen_bg); for (let y = this.cy; y < this.rows; y += 1) { this.dirty[y] = true; } }
+        else if (mode == 1) { this.g.clear(0, here + 1, this.pen_bg); for (let y = 0; y <= this.cy; y += 1) { this.dirty[y] = true; } }
+        else if (mode == 2 || mode == 3) { this.g.clear(0, all, this.pen_bg); this.touch_all(); }
+        this.wrap_pending = false;
+    }
+
+    func erase_line(mode: int) {
+        let start = this.cy * this.cols;
+        if (mode == 0) { this.g.clear(start + this.cx, this.cols - this.cx, this.pen_bg); }
+        else if (mode == 1) { this.g.clear(start, this.cx + 1, this.pen_bg); }
+        else if (mode == 2) { this.g.clear(start, this.cols, this.pen_bg); }
+        this.dirty[this.cy] = true;
+        this.wrap_pending = false;
+    }
+
+    func erase_chars(count: int) {
+        let n = min(count, this.cols - this.cx);
+        this.g.clear(this.cy * this.cols + this.cx, n, this.pen_bg);
+        this.dirty[this.cy] = true;
+        this.wrap_pending = false;
+    }
+
+    func insert_chars(count: int) {
+        let n = min(count, this.cols - this.cx);
+        let start = this.cy * this.cols;
+        this.g.move(start + this.cx + n, start + this.cx, this.cols - this.cx - n);
+        this.g.clear(start + this.cx, n, this.pen_bg);
+        this.dirty[this.cy] = true;
+        this.wrap_pending = false;
+    }
+
+    func delete_chars(count: int) {
+        let n = min(count, this.cols - this.cx);
+        let start = this.cy * this.cols;
+        this.g.move(start + this.cx, start + this.cx + n, this.cols - this.cx - n);
+        this.g.clear(start + this.cols - n, n, this.pen_bg);
+        this.dirty[this.cy] = true;
+        this.wrap_pending = false;
+    }
+
+    func insert_lines(count: int) {
+        if (this.cy < this.top || this.cy > this.bottom) { return; }
+        this.scroll_down(this.cy, this.bottom, count);
+        this.cx = 0;
+        this.wrap_pending = false;
+    }
+
+    func delete_lines(count: int) {
+        if (this.cy < this.top || this.cy > this.bottom) { return; }
+        // Not into the scrollback, even when the region starts at the top
+        let n = min(count, this.bottom - this.cy + 1);
+        let g = this.g;
+        for (let y = this.cy; y + n <= this.bottom; y += 1) { g.copy_row(y, y + n); }
+        g.clear((this.bottom - n + 1) * this.cols, n * this.cols, this.pen_bg);
+        for (let y = this.cy; y <= this.bottom; y += 1) { this.dirty[y] = true; }
+        this.cx = 0;
+        this.wrap_pending = false;
+    }
+
+    // ===== Colours and attributes =====
+
+    func sgr() {
+        if (this.params.len() == 0) { this.params.push(0); }
+        let i = 0;
+        while (i < this.params.len()) {
+            let v = this.params[i];
+            if (v == 0) { this.pen_fg = DEFAULT; this.pen_bg = DEFAULT; this.pen_at = 0; }
+            else if (v == 1) { this.pen_at |= BOLD; }
+            else if (v == 2) { this.pen_at |= DIM; }
+            else if (v == 3) { this.pen_at |= ITALIC; }
+            else if (v == 4) { this.pen_at |= UNDERLINE; }
+            else if (v == 7) { this.pen_at |= REVERSE; }
+            else if (v == 8) { this.pen_at |= INVISIBLE; }
+            else if (v == 9) { this.pen_at |= STRIKE; }
+            else if (v == 21 || v == 22) { this.pen_at &= ~(BOLD | DIM); }
+            else if (v == 23) { this.pen_at &= ~ITALIC; }
+            else if (v == 24) { this.pen_at &= ~UNDERLINE; }
+            else if (v == 27) { this.pen_at &= ~REVERSE; }
+            else if (v == 28) { this.pen_at &= ~INVISIBLE; }
+            else if (v == 29) { this.pen_at &= ~STRIKE; }
+            else if (v >= 30 && v <= 37) { this.pen_fg = v - 30; }
+            else if (v == 39) { this.pen_fg = DEFAULT; }
+            else if (v >= 40 && v <= 47) { this.pen_bg = v - 40; }
+            else if (v == 49) { this.pen_bg = DEFAULT; }
+            else if (v >= 90 && v <= 97) { this.pen_fg = v - 90 + 8; }
+            else if (v >= 100 && v <= 107) { this.pen_bg = v - 100 + 8; }
+            else if (v == 38 || v == 48) {
+                let color = DEFAULT;
+                if (i + 2 < this.params.len() && this.params[i + 1] == 5) {
+                    color = this.params[i + 2] & 255;
+                    i += 2;
+                } else if (i + 4 < this.params.len() && this.params[i + 1] == 2) {
+                    color = RGB | ((this.params[i + 2] & 255) << 16) | ((this.params[i + 3] & 255) << 8) | (this.params[i + 4] & 255);
+                    i += 4;
+                } else {
+                    i = this.params.len();
+                }
+                if (v == 38) { this.pen_fg = color; } else { this.pen_bg = color; }
+            }
+            i += 1;
+        }
+    }
+}
+
+// ===== Character tables =====
+
+func min(a: int, b: int) -> int { if (a < b) { return a; } return b; }
+func max(a: int, b: int) -> int { if (a > b) { return a; } return b; }
+
+// Columns a character takes: 0 for combining marks, 2 for East Asian wide ones, else 1
+func char_width(cp: int) -> int {
+    if (cp < 0x300) { return 1; }
+    if ((cp >= 0x300 && cp <= 0x36f) || (cp >= 0x200b && cp <= 0x200f) || (cp >= 0xfe00 && cp <= 0xfe0f) ||
+        (cp >= 0x1ab0 && cp <= 0x1aff) || (cp >= 0x20d0 && cp <= 0x20ff)) { return 0; }
+    if ((cp >= 0x1100 && cp <= 0x115f) || (cp >= 0x2e80 && cp <= 0x303e) || (cp >= 0x3041 && cp <= 0x33ff) ||
+        (cp >= 0x3400 && cp <= 0x4dbf) || (cp >= 0x4e00 && cp <= 0x9fff) || (cp >= 0xa000 && cp <= 0xa4cf) ||
+        (cp >= 0xac00 && cp <= 0xd7a3) || (cp >= 0xf900 && cp <= 0xfaff) || (cp >= 0xfe30 && cp <= 0xfe4f) ||
+        (cp >= 0xff00 && cp <= 0xff60) || (cp >= 0xffe0 && cp <= 0xffe6) || (cp >= 0x1f300 && cp <= 0x1f64f) ||
+        (cp >= 0x1f900 && cp <= 0x1f9ff) || (cp >= 0x20000 && cp <= 0x3fffd)) { return 2; }
+    return 1;
+}
+
+// The DEC Special Graphics set (ESC ( 0), which curses uses for lines and boxes
+func dec_graphics(c: int) -> int {
+    let table: vector<int> = [
+        0x00a0, 0x25c6, 0x2592, 0x2409, 0x240c, 0x240d, 0x240a, 0x00b0, 0x00b1, 0x2424, 0x240b, 0x2518,
+        0x2510, 0x250c, 0x2514, 0x253c, 0x23ba, 0x23bb, 0x2500, 0x23bc, 0x23bd, 0x251c, 0x2524, 0x2534,
+        0x252c, 0x2502, 0x2264, 0x2265, 0x03c0, 0x2260, 0x00a3, 0x00b7];
+    return table[c - 0x5f];
+}

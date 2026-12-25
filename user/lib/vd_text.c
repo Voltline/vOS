@@ -213,6 +213,34 @@ static void blend(uint32_t *px, uint32_t color, unsigned a)
     *px = rb | g;
 }
 
+static void draw_glyph(uint32_t *pixels, int width, int height, int gx, int gy, uint32_t color,
+                       const vd_glyph *g)
+{
+    int x0 = gx < 0 ? 0 : gx, x1 = gx + g->width > width ? width : gx + g->width;
+    int y0 = gy < 0 ? 0 : gy, y1 = gy + g->height > height ? height : gy + g->height;
+    for (int py = y0; py < y1; py++) {
+        const uint8_t *src = g->alpha + (py - gy) * g->width;
+        uint32_t *dst = pixels + (size_t)py * (size_t)width;
+        for (int px = x0; px < x1; px++) {
+            unsigned a = src[px - gx];
+            if (a) {
+                blend(&dst[px], color, a);
+            }
+        }
+    }
+}
+
+int vd_draw_glyph(uint32_t *pixels, int width, int height, int x, int y, uint32_t color,
+                  vd_font *f, uint32_t cp)
+{
+    vd_glyph *g = lookup(f, cp);
+    if (!g) {
+        return x;
+    }
+    draw_glyph(pixels, width, height, x + g->left, y + f->ascent - g->top, color & 0xffffff, g);
+    return x + g->advance;
+}
+
 int vd_draw_text(uint32_t *pixels, int width, int height, int x, int y, uint32_t color,
                  vd_font *f, const char *utf8)
 {
@@ -230,19 +258,7 @@ int vd_draw_text(uint32_t *pixels, int width, int height, int x, int y, uint32_t
         if (!g) {
             continue;
         }
-        int gx = pen + g->left, gy = baseline - g->top;
-        int x0 = gx < 0 ? 0 : gx, x1 = gx + g->width > width ? width : gx + g->width;
-        int y0 = gy < 0 ? 0 : gy, y1 = gy + g->height > height ? height : gy + g->height;
-        for (int py = y0; py < y1; py++) {
-            const uint8_t *src = g->alpha + (py - gy) * g->width;
-            uint32_t *dst = pixels + (size_t)py * (size_t)width;
-            for (int px = x0; px < x1; px++) {
-                unsigned a = src[px - gx];
-                if (a) {
-                    blend(&dst[px], color, a);
-                }
-            }
-        }
+        draw_glyph(pixels, width, height, pen + g->left, baseline - g->top, color, g);
         pen += g->advance;
     }
     return pen;

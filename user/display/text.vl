@@ -12,6 +12,8 @@ extern "C" func vd_font_close(font: rawptr<void>) -> void;
 extern "C" func vd_font_line_height(font: rawptr<void>) -> i32;
 extern "C" func vd_font_ascent(font: rawptr<void>) -> i32;
 extern "C" func vd_text_width(font: rawptr<void>, utf8: string) -> i32;
+extern "C" func vd_draw_glyph(pixels: rawptr<u32>, width: i32, height: i32, x: i32, y: i32, color: u32,
+                              font: rawptr<void>, cp: u32) -> i32;
 extern "C" func vd_draw_text(pixels: rawptr<u32>, width: i32, height: i32, x: i32, y: i32, color: u32,
                              font: rawptr<void>, utf8: string) -> i32;
 
@@ -60,6 +62,17 @@ class Font {
         unsafe {
             end = vd_draw_text(canvas.span().raw_ptr(), i32(width), i32(height), i32(x), i32(y), color,
                                this.handle, s);
+        }
+        return int(end);
+    }
+
+    // Draws one character (a Unicode code point) like draw(); returns x plus its advance
+    func draw_char(canvas: vector<u32>, width: int, height: int, x: int, y: int, color: u32, cp: int) -> int {
+        if (canvas.len() < width * height) { return x; }
+        let end: i32 = 0;
+        unsafe {
+            end = vd_draw_glyph(canvas.span().raw_ptr(), i32(width), i32(height), i32(x), i32(y), color,
+                                this.handle, u32(cp));
         }
         return int(end);
     }

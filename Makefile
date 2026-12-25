@@ -45,6 +45,7 @@ DISPLAY_SRC         := $(wildcard $(USER_DIR)/display/*.vl)
 USER_VDISPLAY_ELF   := $(BUILD_DIR)/user_vdisplay.elf
 USER_WSDEMO_ELF     := $(BUILD_DIR)/user_wsdemo.elf
 USER_WSHELLO_ELF    := $(BUILD_DIR)/user_wshello.elf
+USER_VTERM_ELF      := $(BUILD_DIR)/user_vterm.elf
 DISPLAY_LIB         := $(SYSROOT)/usr/lib/libvosdisplay.a
 DISPLAY_HEADER      := $(SYSROOT)/usr/include/vos_display.h
 # FreeType and the DejaVu fonts, for text in window server clients
@@ -214,6 +215,7 @@ USER_ELFS := \
 	$(USER_VDISPLAY_ELF) \
 	$(USER_WSDEMO_ELF) \
 	$(USER_WSHELLO_ELF) \
+	$(USER_VTERM_ELF) \
 	$(USER_PTY_TEST_ELF) \
 	$(USER_UNIX_TEST_ELF) \
 	$(LIBC_TEST_STAMP) \
@@ -396,12 +398,17 @@ $(USER_WSDEMO_ELF): $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 $(FREETYPE_LIB): toolchain/build_freetype.sh $(MUSL_LIBC) $(BUILTINS_LIB)
 	./toolchain/build_freetype.sh
 
+$(USER_VTERM_ELF): $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
+	@mkdir -p $(dir $@)
+	$(VLANG_VOS) $(USER_DIR)/display/vterm.vl -o $@ -lvosdisplay -lfreetype
+
 # The C client library goes into the sysroot, so programs built for vOS (and in vOS) can use it
 $(DISPLAY_HEADER): $(USER_DIR)/include/vos_display.h $(MUSL_LIBC)
 	@mkdir -p $(dir $@)
 	cp $< $@
 
-DISPLAY_LIB_SRC := $(USER_DIR)/lib/vos_display.c $(USER_DIR)/lib/vd_text.c $(USER_DIR)/lib/vd_font_file.c
+DISPLAY_LIB_SRC := $(USER_DIR)/lib/vos_display.c $(USER_DIR)/lib/vd_text.c $(USER_DIR)/lib/vd_font_file.c \
+                   $(USER_DIR)/lib/vd_pty.c
 DISPLAY_LIB_OBJ := $(patsubst $(USER_DIR)/lib/%.c,$(BUILD_DIR)/display-lib/%.o,$(DISPLAY_LIB_SRC))
 $(DISPLAY_LIB): $(DISPLAY_LIB_SRC) $(USER_DIR)/lib/vd_font8x8.h $(USER_DIR)/lib/vd_text_impl.h $(DISPLAY_HEADER) \
 		$(FREETYPE_LIB) $(MUSL_LIBC) $(BUILTINS_LIB)
@@ -524,6 +531,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /usr/vos/bin/fbtest=$(USER_FBTEST_ELF) \
 		--file /usr/vos/bin/sdl_demo=$(USER_SDL_DEMO_ELF) \
 		--file /usr/bin/vdisplay=$(USER_VDISPLAY_ELF) \
+		--file /usr/bin/vterm=$(USER_VTERM_ELF) \
 		--file /usr/share/vos/keymaps/us.map=$(USER_DIR)/display/keymaps/us.map \
 		--file /usr/vos/bin/wsdemo=$(USER_WSDEMO_ELF) \
 		--file /usr/vos/bin/wshello=$(USER_WSHELLO_ELF) \

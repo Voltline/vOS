@@ -108,6 +108,20 @@ int vd_text_width(vd_font *f, const char *utf8);
 int vd_draw_text(uint32_t *pixels, int width, int height, int x, int y, uint32_t color,
                  vd_font *f, const char *utf8);
 
+// Draws one character (a Unicode code point) with the top of its line at (x, y); returns x
+// plus its advance.
+int vd_draw_glyph(uint32_t *pixels, int width, int height, int x, int y, uint32_t color,
+                  vd_font *f, uint32_t cp);
+
+// ===== Pseudo-terminals =====
+// Starts program with /bin/sh -c (NULL or "": the user's shell) on a new pseudo-terminal of
+// rows x cols, with TERM=xterm-256color and the terminal as its controlling terminal. Returns
+// the master's descriptor (non-blocking, close-on-exec) and the child's pid in *pid, or -1 with
+// errno set.
+int vd_pty_spawn(const char *program, int rows, int cols, int *pid);
+// Tells the program on the terminal its new size (it gets SIGWINCH)
+int vd_pty_resize(int master, int rows, int cols);
+
 #ifdef __cplusplus
 }
 #endif

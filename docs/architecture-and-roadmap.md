@@ -565,6 +565,18 @@ A windowed desktop for vOS, with the window server written in vLang. QEMU on the
   - **Fonts.** There are two kinds. The first is the built-in 8x8 font at any integer scale. The second is TrueType or OpenType files through FreeType 2.13.3, anti-aliased with light hinting; that code is in `vd_font_file.c`, so only programs that open font files link `-lfreetype`.
   - **Build and disk.** `toolchain/build_freetype.sh` builds FreeType without zlib, bzip2, libpng, Brotli, or HarfBuzz; the archive is 2.6 MB, SHA-256 pinned. It also unpacks DejaVu Sans, Sans Mono, and their bold faces from the 5.4 MB DejaVu 2.37 archive, also pinned. The fonts go into `/usr/share/fonts/dejavu`. The disk also gets `libfreetype.a` and its headers.
   - **Bindings and checks.** The vLang module `user/display/text.vl` wraps the engine through `extern "C"`, and `toolchain/vlang-vos` now passes link arguments such as `-lvosdisplay` through. `wsdemo` labels its frames in DejaVu Sans and `wshello` in the built-in font. The `gui` smoke group checks the label on screen, and a C program compiled on vOS opens DejaVu Sans and measures text with both fonts.
+- **Terminal (A2, first round).** `vterm` (`user/display/vterm.vl`, `/usr/bin/vterm`) is a terminal emulator in vLang.
+  - **Model.** `term.vl` follows xterm closely enough for `TERM=xterm-256color`, which ncurses has built in:
+    - cursor movement, erasing, insert and delete of characters and lines, and scroll regions;
+    - SGR with 16, 256, and 24-bit colours, plus bold, dim, underline, reverse, and strike;
+    - the alternate screen, DEC line drawing, double-width characters, tab stops, and OSC titles;
+    - bracketed-paste and mouse modes;
+    - replies to device-attribute and cursor-position queries.
+  - **Window.** `vterm.vl` runs the user's shell, or `-e COMMAND`, on a pseudo-terminal through `vd_pty_spawn()`, a new helper in the C library.
+    - Cells are drawn in DejaVu Sans Mono (bold for bold), with box-drawing lines and full blocks drawn to fill their cells.
+    - Keys become xterm sequences: cursor and function keys with modifiers, application cursor mode, and Alt as an Esc prefix. They repeat while held.
+    - Resizing the window resizes the terminal (`TIOCSWINSZ`, so the program gets `SIGWINCH`).
+  - **Status.** fish and Vim run in it. The `gui` smoke group checks a red block printed through the pty, and keys typed into vterm reaching its program.
 
 **Later:** a Wayland compatibility layer (libwayland and the core protocols translated to the native ones) for GTK and Qt, virgl 3D acceleration with Mesa, multiple displays, input methods, and the display on real hardware once Phase 19 or a RISC-V board brings native drivers.
 

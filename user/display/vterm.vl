@@ -1,0 +1,440 @@
+// vterm - a terminal emulator for the vOS window server
+//
+//     vterm [--font-size N] [--size COLSxROWS] [-e COMMAND]
+//
+// It runs the user's shell (or COMMAND, with /bin/sh -c) on a pseudo-terminal with
+// TERM=xterm-256color, and draws the terminal (term.vl) in DejaVu Sans Mono. The window can be
+// resized; the program gets SIGWINCH. Keys repeat while held. vterm exits when the program does.
+
+import os;
+import sys;
+import display;
+import text;
+import term;
+
+extern "C" func vd_pty_spawn(program: string, rows: i32, cols: i32, pid: rawptr<i32>) -> i32;
+extern "C" func vd_pty_resize(master: i32, rows: i32, cols: i32) -> i32;
+extern "C" func waitpid(pid: i32, status: rawptr<i32>, options: i32) -> i32;
+
+const PAD = 4;
+const FG = 0xd8d8d8;
+const BG = 0x1c1f24;
+const CURSOR = 0xd8d8d8;
+const REPEAT_DELAY_NS = 400000000;
+const REPEAT_INTERVAL_NS = 33000000;
+
+// Modifier keys, which neither send bytes nor repeat
+func is_modifier(code: int) -> bool {
+    return code == 29 || code == 97 || code == 42 || code == 54 || code == 56 || code == 100 ||
+           code == 58 || code == 125 || code == 126;
+}
+
+func palette() -> vector<u32> {
+    let p: vector<u32> = [
+        u32(0x1c1f24), u32(0xcd3131), u32(0x0dbc79), u32(0xe5e510), u32(0x2472c8), u32(0xbc3fbc), u32(0x11a8cd), u32(0xe5e5e5),
+        u32(0x666666), u32(0xf14c4c), u32(0x23d18b), u32(0xf5f543), u32(0x3b8eea), u32(0xd670d6), u32(0x29b8db), u32(0xffffff)];
+    let levels: vector<int> = [0, 95, 135, 175, 215, 255];
+    for (let i = 0; i < 216; i += 1) {
+        p.push(u32((levels[i / 36] << 16) | (levels[(i / 6) % 6] << 8) | levels[i % 6]));
+    }
+    for (let i = 0; i < 24; i += 1) {
+        let v = 8 + 10 * i;
+        p.push(u32((v << 16) | (v << 8) | v));
+    }
+    return p;
+}
+
+class Vterm {
+    let conn: display.Connection;
+    let win: display.Window;
+    let font: text.Font;
+    let bold: text.Font;
+    let cw: int;              // Cell size in pixels
+    let chh: int;
+    let t: term.Terminal;
+    let master: int;
+    let pid: int;
+    let colors: vector<u32>;
+    let focused: bool;
+    let frame_pending: bool;
+    let full_redraw: bool;
+    let cursor_row: int;      // Where the cursor was last drawn
+    let timer: int;           // Key repeat
+    let repeat_code: int;
+    let repeat_bytes: vector<byte>;
+
+    func color(c: int, fg: bool, at: int) -> u32 {
+        if (c == term.DEFAULT) {
+            if (fg) { return u32(FG); }
+            return u32(BG);
+        }
+        if ((c & term.RGB) != 0) { return u32(c & 0xffffff); }
+        let i = c & 255;
+        if (fg && (at & term.BOLD) != 0 && i < 8) { i += 8; }
+        return this.colors[i];
+    }
+
+    // ===== Drawing =====
+
+    func render() {
+        let w = this.win.width;
+        let h = this.win.height;
+        let px = this.win.pixels();
+        let t = this.t;
+        if (this.full_redraw) {
+            px.span().fill(u32(BG));
+            t.touch_all();
+            this.full_redraw = false;
+            this.win.damage_rect(0, 0, w, h);
+        }
+        if (this.cursor_row != t.cy) { t.touch(this.cursor_row); }
+        t.touch(t.cy);
+        for (let y = 0; y < t.rows; y += 1) {
+            if (!t.dirty[y]) { continue; }
+            t.dirty[y] = false;
+            this.draw_row(px, w, h, y);
+            this.win.damage_rect(0, PAD + y * this.chh, w, this.chh);
+        }
+        this.cursor_row = t.cy;
+    }
+
+    func draw_row(px: vector<u32>, w: int, h: int, y: int) {
+        let t = this.t;
+        let g = t.g;
+        let top = PAD + y * this.chh;
+        if (top + this.chh > h) { return; }
+        let start = y * t.cols;
+        let show_cursor = t.cursor_on && y == t.cy;
+        for (let x = 0; x < t.cols; x += 1) {
+            let i = start + x;
+            let at = g.at[i];
+            let fg = this.color(g.fg[i], true, at);
+            let bg = this.color(g.bg[i], false, at);
+            if ((at & term.REVERSE) != 0) { let s = fg; fg = bg; bg = s; }
+            if ((at & term.DIM) != 0) { fg = (fg >> 1) & u32(0x7f7f7f); }
+            if ((at & term.INVISIBLE) != 0) { fg = bg; }
+            let cell_w = this.cw;
+            if ((at & term.WIDE) != 0) { cell_w = 2 * this.cw; }
+            let block = show_cursor && x == t.cx && this.focused;
+            if (block) { fg = bg; bg = u32(CURSOR); }
+            let left = PAD + x * this.cw;
+            if (g.ch[i] == -1) { continue; }  // The right half of a double-width character
+            for (let row = top; row < top + this.chh; row += 1) {
+                px.span(row * w + left, min(cell_w, w - left)).fill(bg);
+            }
+            let c = g.ch[i];
+            if (c > term.BLANK) {
+                let f = this.font;
+                if ((at & term.BOLD) != 0) { f = this.bold; }
+                if (!draw_box(px, w, left, top, this.cw, this.chh, c, fg)) {
+                    let _ = f.draw_char(px, w, h, left, top, fg, c);
+                }
+            }
+            if ((at & term.UNDERLINE) != 0) {
+                px.span((top + this.font.ascent() + 1) * w + left, cell_w).fill(fg);
+            }
+            if ((at & term.STRIKE) != 0) {
+                px.span((top + this.chh / 2) * w + left, cell_w).fill(fg);
+            }
+            if (show_cursor && x == t.cx && !this.focused) {
+                px.span(top * w + left, cell_w).fill(u32(CURSOR));
+                px.span((top + this.chh - 1) * w + left, cell_w).fill(u32(CURSOR));
+                for (let row = top; row < top + this.chh; row += 1) {
+                    px[row * w + left] = u32(CURSOR);
+                    px[row * w + left + cell_w - 1] = u32(CURSOR);
+                }
+            }
+        }
+    }
+
+    func present() {
+        if (this.frame_pending) { return; }
+        let any = this.full_redraw || this.cursor_row != this.t.cy;
+        for d in this.t.dirty { if (d) { any = true; } }
+        if (!any) { return; }
+        this.render();
+        if (this.win.present() == nil) { this.frame_pending = true; }
+    }
+
+    // ===== The program =====
+
+    func write(data: span<readonly byte>) {
+        let off = 0;
+        while (off < data.len()) {
+            let n, err = sys.write(this.master, data.span(off, data.len() - off));
+            if (err != nil) {
+                if (err.kind() == sys.Kind.WOULD_BLOCK) {
+                    let fds: vector<sys.PollFd> = [sys.PollFd(fd: this.master, events: sys.POLLOUT, revents: 0)];
+                    _, _ = sys.poll(fds.span(), 100);
+                    continue;
+                }
+                return;
+            }
+            off += n;
+        }
+    }
+
+    // Reads what the program wrote; false once it is gone
+    func read_program() -> bool {
+        let buf = vector<byte>(65536, 0);
+        // A bounded amount per wakeup, so a flood of output still lets the window update
+        for (let round = 0; round < 16; round += 1) {
+            let n, err = sys.read(this.master, buf.span());
+            if (err != nil) { return err.kind() == sys.Kind.WOULD_BLOCK || err.kind() == sys.Kind.INTERRUPTED; }
+            if (n == 0) { return false; }
+            this.t.feed(buf.span(0, n));
+            if (this.t.reply.len() > 0) {
+                let r = this.t.reply;
+                this.t.reply = [];
+                this.write(r.span());
+            }
+        }
+        if (this.t.title_changed) {
+            this.t.title_changed = false;
+            let _ = this.win.set_title(this.t.title);
+        }
+        return true;
+    }
+
+    func resize(width: int, height: int) {
+        let cols = max(2, (width - 2 * PAD) / this.cw);
+        let rows = max(2, (height - 2 * PAD) / this.chh);
+        let _ = this.win.resize(width, height);
+        this.t.resize(cols, rows);
+        unsafe { let _ = vd_pty_resize(i32(this.master), i32(rows), i32(cols)); }
+        this.full_redraw = true;
+    }
+
+    // ===== Keys =====
+
+    func key(code: int, pressed: bool, ch: int, mods: int) {
+        if (!pressed) {
+            if (code == this.repeat_code) { this.stop_repeat(); }
+            return;
+        }
+        if (is_modifier(code)) { return; }
+        let bytes = this.key_bytes(code, ch, mods);
+        if (bytes.len() == 0) { return; }
+        this.write(bytes.span());
+        this.repeat_code = code;
+        this.repeat_bytes = bytes;
+        let _ = sys.timerfd_set(this.timer, i64(REPEAT_DELAY_NS), i64(REPEAT_INTERVAL_NS));
+    }
+
+    func stop_repeat() {
+        this.repeat_code = -1;
+        let _ = sys.timerfd_set(this.timer, 0, 0);
+    }
+
+    func key_bytes(code: int, ch: int, mods: int) -> vector<byte> {
+        let shift = (mods & 1) != 0;
+        let ctrl = (mods & 2) != 0;
+        let alt = (mods & 4) != 0;
+        let m = 1;
+        if (shift) { m += 1; }
+        if (alt) { m += 2; }
+        if (ctrl) { m += 4; }
+        let out: vector<byte> = [];
+        // Cursor keys: ESC [ X, ESC O X in application mode, ESC [ 1 ; m X with modifiers
+        let letter = 0;
+        if (code == 103) { letter = 'A'; }
+        else if (code == 108) { letter = 'B'; }
+        else if (code == 106) { letter = 'C'; }
+        else if (code == 105) { letter = 'D'; }
+        else if (code == 102) { letter = 'H'; }
+        else if (code == 107) { letter = 'F'; }
+        else if (code >= 59 && code <= 62) { letter = 'P' + (code - 59); }
+        if (letter != 0) {
+            let s = "";
+            if (m > 1) { s = f"\x1b[1;{m}"; }
+            else if (this.t.app_cursor || (code >= 59 && code <= 62)) { s = "\x1bO"; }
+            else { s = "\x1b["; }
+            append(out, s);
+            out.push(byte(letter));
+            return out;
+        }
+        // Keys with a number: ESC [ n ~
+        let n = 0;
+        if (code == 110) { n = 2; }
+        else if (code == 111) { n = 3; }
+        else if (code == 104) { n = 5; }
+        else if (code == 109) { n = 6; }
+        else if (code >= 63 && code <= 66) { n = 15 + (code - 63); if (n >= 16) { n += 1; } }
+        else if (code == 67 || code == 68) { n = 20 + (code - 67); }
+        else if (code == 87 || code == 88) { n = 23 + (code - 87); }
+        if (n != 0) {
+            if (m > 1) { append(out, f"\x1b[{n};{m}~"); } else { append(out, f"\x1b[{n}~"); }
+            return out;
+        }
+        if (code == 15 && shift) { append(out, "\x1b[Z"); return out; }
+        if (code == 57 && ctrl) { out.push(byte(0)); return out; }
+        if (ch == 0) { return out; }
+        if (alt) { out.push(byte(0x1b)); }
+        put_utf8(out, ch);
+        return out;
+    }
+
+    // ===== Main loop =====
+
+    func run() -> error {
+        let fds: vector<sys.PollFd> = [
+            sys.PollFd(fd: this.conn.fd, events: sys.POLLIN, revents: 0),
+            sys.PollFd(fd: this.master, events: sys.POLLIN, revents: 0),
+            sys.PollFd(fd: this.timer, events: sys.POLLIN, revents: 0)];
+        while (true) {
+            fds[0].revents = 0;
+            fds[1].revents = 0;
+            fds[2].revents = 0;
+            let _ = try sys.poll(fds.span(), -1);
+            if (fds[1].revents != 0) {
+                if (!this.read_program()) { return nil; }
+            }
+            if (fds[2].revents != 0) {
+                let tick = vector<byte>(8, 0);
+                _, _ = sys.read(this.timer, tick.span());
+                if (this.repeat_code >= 0) { this.write(this.repeat_bytes.span()); }
+            }
+            if (fds[0].revents != 0) {
+                let events = try this.conn.events(0);
+                for e in events {
+                    match e {
+                        case Configure(_, width, height) { this.resize(width, height); }
+                        case Close(_) { return nil; }
+                        case Focus(_, focused) {
+                            this.focused = focused;
+                            this.t.touch(this.t.cy);
+                            if (!focused) { this.stop_repeat(); }
+                            if (this.t.focus_events) {
+                                if (focused) { this.write("\x1b[I".bytes()); } else { this.write("\x1b[O".bytes()); }
+                            }
+                        }
+                        case Key(_, code, pressed, ch, mods) { this.key(code, pressed, ch, mods); }
+                        case Frame(_, _) { this.frame_pending = false; }
+                        case PointerEnter(_, _, _) { }
+                        case PointerLeave(_) { }
+                        case PointerMotion(_, _, _) { }
+                        case PointerButton(_, _, _, _, _) { }
+                        case Scroll(_, _, _) { }
+                    }
+                }
+            }
+            this.present();
+        }
+        return nil;
+    }
+}
+
+func append(out: vector<byte>, s: string) {
+    for b in s.bytes() { out.push(b); }
+}
+
+func put_utf8(out: vector<byte>, c: int) {
+    if (c < 0x80) { out.push(byte(c)); }
+    else if (c < 0x800) { out.push(byte(0xc0 | (c >> 6))); out.push(byte(0x80 | (c & 0x3f))); }
+    else if (c < 0x10000) {
+        out.push(byte(0xe0 | (c >> 12)));
+        out.push(byte(0x80 | ((c >> 6) & 0x3f)));
+        out.push(byte(0x80 | (c & 0x3f)));
+    } else {
+        out.push(byte(0xf0 | (c >> 18)));
+        out.push(byte(0x80 | ((c >> 12) & 0x3f)));
+        out.push(byte(0x80 | ((c >> 6) & 0x3f)));
+        out.push(byte(0x80 | (c & 0x3f)));
+    }
+}
+
+func min(a: int, b: int) -> int { if (a < b) { return a; } return b; }
+func max(a: int, b: int) -> int { if (a > b) { return a; } return b; }
+
+// Box drawing (U+2500-U+257F, the light and heavy lines) and full blocks drawn to fill the cell,
+// so that lines join across cells; false for characters left to the font
+func draw_box(px: vector<u32>, w: int, left: int, top: int, cw: int, chh: int, c: int, color: u32) -> bool {
+    if (c == 0x2588) {
+        for (let y = top; y < top + chh; y += 1) { px.span(y * w + left, cw).fill(color); }
+        return true;
+    }
+    // Which arms each character has: up, down, left, right (light lines only)
+    let arms = 0;
+    if (c == 0x2500) { arms = 12; }       // ─
+    else if (c == 0x2502) { arms = 3; }   // │
+    else if (c == 0x250c) { arms = 10; }  // ┌
+    else if (c == 0x2510) { arms = 6; }   // ┐
+    else if (c == 0x2514) { arms = 9; }   // └
+    else if (c == 0x2518) { arms = 5; }   // ┘
+    else if (c == 0x251c) { arms = 11; }  // ├
+    else if (c == 0x2524) { arms = 7; }   // ┤
+    else if (c == 0x252c) { arms = 14; }  // ┬
+    else if (c == 0x2534) { arms = 13; }  // ┴
+    else if (c == 0x253c) { arms = 15; }  // ┼
+    else { return false; }
+    let mx = left + cw / 2;
+    let my = top + chh / 2;
+    if ((arms & 1) != 0) { for (let y = top; y <= my; y += 1) { px[y * w + mx] = color; } }
+    if ((arms & 2) != 0) { for (let y = my; y < top + chh; y += 1) { px[y * w + mx] = color; } }
+    if ((arms & 4) != 0) { px.span(my * w + left, mx - left + 1).fill(color); }
+    if ((arms & 8) != 0) { px.span(my * w + mx, left + cw - mx).fill(color); }
+    return true;
+}
+
+func parse_int_or(s: string, def: int) -> int {
+    let v, err = parse_int(s);
+    if (err != nil) { return def; }
+    return int(v);
+}
+
+func start() -> error {
+    let size = 15;
+    let cols = 80;
+    let rows = 24;
+    let program = "";
+    let args = os.args();
+    let i = 1;
+    while (i < args.len()) {
+        let a = args[i];
+        if (a == "-e" && i + 1 < args.len()) {
+            // The rest is the command
+            program = args[i + 1];
+            for (let j = i + 2; j < args.len(); j += 1) { program = program + " " + args[j]; }
+            break;
+        } else if (a == "--font-size" && i + 1 < args.len()) {
+            size = parse_int_or(args[i + 1], 15);
+            i += 2;
+        } else if (a == "--size" && i + 1 < args.len()) {
+            let parts = args[i + 1].split("x");
+            cols = max(2, parse_int_or(parts[0], 80));
+            rows = max(2, parse_int_or(parts[parts.len() - 1], 24));
+            i += 2;
+        } else {
+            return error(f"usage: vterm [--font-size N] [--size COLSxROWS] [-e COMMAND]");
+        }
+    }
+    let v = new Vterm();
+    v.font = try text.open(text.MONO, size);
+    v.bold = try text.open(text.MONO_BOLD, size);
+    v.cw = max(1, v.font.width("M"));
+    v.chh = max(1, v.font.line_height());
+    v.colors = palette();
+    v.t = new term.Terminal(cols, rows);
+    v.repeat_code = -1;
+    v.timer = try sys.timerfd_create(sys.TFD_NONBLOCK);
+    v.conn = try display.connect();
+    v.win = try v.conn.create_window(cols * v.cw + 2 * PAD, rows * v.chh + 2 * PAD, "vterm");
+    let pid: i32 = 0;
+    let master: i32 = -1;
+    unsafe { master = vd_pty_spawn(program, i32(rows), i32(cols), addr_of(pid)); }
+    if (master < 0) { return error("vterm: cannot start a program on a pseudo-terminal"); }
+    v.master = int(master);
+    v.pid = int(pid);
+    v.full_redraw = true;
+    v.present();
+    let err = v.run();
+    let status: i32 = 0;
+    unsafe { let _ = waitpid(pid, addr_of(status), 1); }
+    return err;
+}
+
+func main() -> int {
+    let err = start();
+    if (err != nil) { eprintln("vterm:", err); return 1; }
+    return 0;
+}

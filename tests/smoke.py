@@ -755,6 +755,37 @@ def ws_gone(_port: int) -> str:
     return "echo WSGONE=$((40+2))\n" if at(300, 300) != "336699" else "echo WSGONE=stale\n"
 
 
+_QCODES = {" ": "spc", "\n": "ret", "-": "minus", "/": "slash", ".": "dot"}
+
+
+def _type(text: str) -> None:
+    """Types text (lower case letters, digits, and _QCODES) on the virtio keyboard."""
+    for c in text:
+        q = _QCODES.get(c, c)
+        for down in (True, False):
+            qmp(_events({"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": q}}}))
+        time.sleep(0.02)
+
+
+def _chord(*qcodes: str) -> None:
+    key = lambda q, down: _events({"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": q}}})
+    for q in qcodes:
+        qmp(key(q, True))
+    for q in reversed(qcodes):
+        qmp(key(q, False))
+
+
+def vt_check(_port: int) -> str:
+    """vterm shows the red block its program printed, and passes typed keys to the program."""
+    def red(at):
+        return sum(at(x, y) == "cd3131" for x in range(0, 1280, 4) for y in range(0, 800, 4))
+    at = _screen_until(lambda at: red(at) > 40)
+    shown = "red" if red(at) > 40 else f"missing:{red(at)}"
+    _type("vterm-in\n")
+    _chord("ctrl", "d")
+    return f"echo VTSHOT={shown}; wait $!; echo VTIN=$(cat /tmp/vtin)\n"
+
+
 WS_HELLO = [  # A C client built in vOS against <vos_display.h> and libvosdisplay.a
     "#include <stdio.h>",
     "#include <vos_display.h>",
@@ -802,7 +833,9 @@ GUI_COMMANDS = [
     ("WSGONE", "wshello --frames 100\n"),
     ("WSC DONE", "; ".join(f"echo '{line}' >> /tmp/vd.c" for line in WS_HELLO) +
                  "; cc /tmp/vd.c -lvosdisplay -lfreetype -o /tmp/vd && /tmp/vd\n"),
-    (PROMPT, "kill %1; wait; echo WSEND\n"),
+    (PROMPT, "vterm -e 'printf \"\\033[41m%40s\\033[0m\\n\" x; cat > /tmp/vtin' & sleep 3; echo VTREADY\n"),
+    ("VTREADY\r\n", vt_check),
+    ("VTIN=", "kill %1; wait; echo WSEND\n"),
     (PROMPT, "exit\n"),
 ]
 GUI_REQUIRED = ["[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[TEST] fbtest draw: PASS", "SHOT=42",
@@ -815,7 +848,8 @@ GUI_REQUIRED = ["[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[TEST] fbtest draw: 
                 "WS CONNECTED 1280x800", "WSSHOT content=336699", "label=text", "WS ENTER", "WS BUTTON 272 true",
                 "WS KEY 30 true 97 0", "WSMOVED old=wallpaper new=336699", "WS CONFIGURE 420x250",
                 "WSRESIZED inside=336699 outside=wallpaper", "WS CLOSE", "WSGONE=42", "WSC CONNECTED 1280x800",
-                "WSC DONE 100 frames", "VDHELLO=1280x800 text=48 sans=36/21", "WSEND"]
+                "WSC DONE 100 frames", "VDHELLO=1280x800 text=48 sans=36/21",
+                "VTSHOT=red", "VTIN=vterm-in", "WSEND"]
 GUI_GROUPS = {"gui"}
 
 # Conformance suite (Phase 22 step 1): musl libc-test (functional + regression)
