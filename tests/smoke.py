@@ -402,7 +402,7 @@ CLANG_COMMANDS = [
     (PROMPT, "exit\n"),
 ]
 CLANG_REQUIRED = ["K1=42", "K2=22", "K3=42", "K4=gdb", "K5=42"]
-SLOW_GROUPS = {"clang": (300.0, 120.0), "gui": (300.0, 120.0)}  # Boot and idle limits in seconds
+SLOW_GROUPS = {"clang": (300.0, 120.0), "gui": (300.0, 120.0), "conform": (300.0, 120.0)}  # Boot and idle limits in seconds
 
 # Everyday tools; markers are split with "" so the echoed command line cannot match them. Vim edits a vLang file on the console: the plugin indents it and highlights it.
 TOOLS_COMMANDS = [
@@ -818,6 +818,16 @@ GUI_REQUIRED = ["[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[TEST] fbtest draw: 
                 "WSC DONE 100 frames", "VDHELLO=1280x800 text=48 sans=36/21", "WSEND"]
 GUI_GROUPS = {"gui"}
 
+# Conformance suite (Phase 22 step 1): musl libc-test (functional + regression)
+CONFORM_COMMANDS = [
+    (PROMPT, "LIBC_TEST_TIMEOUT=5 /usr/vos/libc-test/run-libc-test.sh > /tmp/lc.out; "
+             "grep '^LIBC_TEST_SUMMARY:' /tmp/lc.out; "
+             "pass=$(awk '/^LIBC_TEST_SUMMARY:/{split($2,a,\"/\"); print a[1]}' /tmp/lc.out); "
+             "[ \"${pass:-0}\" -ge 118 ] && echo CONFORM_LC=O\"\"K\n"),
+    (PROMPT, "exit\n"),
+]
+CONFORM_REQUIRED = ["LIBC_TEST_SUMMARY:", "CONFORM_LC=OK"]
+
 GROUPS = {
     "core": [(in_vsh(CORE_COMMANDS), CORE_REQUIRED), (in_vsh(PERSIST_COMMANDS), PERSIST_REQUIRED)],
     "posix": [(in_vsh(POSIX_COMMANDS), POSIX_REQUIRED)],
@@ -834,6 +844,7 @@ GROUPS = {
     "clang": [(CLANG_COMMANDS, CLANG_REQUIRED)],
     "toolchain": [(in_vsh(TOOLCHAIN_COMMANDS), TOOLCHAIN_REQUIRED)],
     "extras": [(EXTRAS_COMMANDS, EXTRAS_REQUIRED)],
+    "conform": [(CONFORM_COMMANDS, CONFORM_REQUIRED)],
     "users": [(USERS_COMMANDS, USERS_REQUIRED)],
     "gui": [(GUI_COMMANDS, GUI_REQUIRED)],
 }

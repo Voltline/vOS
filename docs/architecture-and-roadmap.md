@@ -588,11 +588,15 @@ A windowed desktop for vOS, with the window server written in vLang. QEMU on the
 **Later:** an OpenGL ES 2.0/3.0 compatibility layer on Vitra, so ported programs and SDL2's renderer can use it, then compute shaders.
 
 
-### Phase 22: Conformance, Services, and Speed (Planned)
+### Phase 22: Conformance, Services, and Speed (In Progress)
 
 Gemini develops this phase while Claude works on Phases 20 and 21; [work-split.md](work-split.md) assigns the steps and the files. It takes over items 2 and 4 of the Next Horizons below.
 
-**Step 1: conformance.** musl `libc-test` and the Open POSIX Test Suite are built for vOS and run on both architectures. Their pass rates are recorded here, and kernel failures are fixed, worst areas first.
+**Step 1: conformance (In Progress).** musl `libc-test` (`63e36e9`, functional + regression suites: 134 standalone static tests) and the Open POSIX Test Suite are built for vOS and run on both architectures.
+- **musl `libc-test` baseline (2026-12-25):**
+  - RISC-V (`riscv64`): **120 / 134 passed (89.6%)**, 14 failed
+  - AArch64 (`aarch64`): **121 / 134 passed (90.3%)**, 13 failed
+  - Kernel-side failure areas to fix next: `RLIMIT_AS` enforcement (4 OOM/brk-fail tests), robust/PI futex support (`set_robust_list` / `PTHREAD_MUTEX_ROBUST` / `PTHREAD_PRIO_INHERIT`, 3 tests), and `raise-race` on RISC-V (1 test). Remaining 6 failures (`mntent`, `strptime %F`, `strtold`, `wordexp`, `regex-backref-oob`, `regexec-backref`) are upstream musl 1.2.5 behavior.
 
 **Step 2: names and terminals.**
 - DNS servers from DHCP are written to `/etc/resolv.conf`, alongside `/etc/hosts`, with tests of `getaddrinfo`.

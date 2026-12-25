@@ -54,6 +54,7 @@ SDL_STAMP           := $(SDL_EXAMPLES)/testsprite2
 USER_FS_TEST_ELF    := $(BUILD_DIR)/user_fs_test.elf
 USER_TIMER_TEST_ELF := $(BUILD_DIR)/user_timer_test.elf
 USER_UNIX_TEST_ELF  := $(BUILD_DIR)/user_unix_test.elf
+LIBC_TEST_STAMP     := $(BUILD_DIR)/libc-test/run-libc-test.sh
 USER_BASH_ELF       := $(BUILD_DIR)/user_bash.elf
 USER_FISH_ELF       := $(BUILD_DIR)/fish-bin/fish
 USER_VIM_ELF        := $(BUILD_DIR)/vim-bin/vim
@@ -215,6 +216,7 @@ USER_ELFS := \
 	$(USER_WSHELLO_ELF) \
 	$(USER_PTY_TEST_ELF) \
 	$(USER_UNIX_TEST_ELF) \
+	$(LIBC_TEST_STAMP) \
 	$(USER_BASH_ELF) \
 	$(USER_VLANG_HELLO_ELF) \
 	$(USER_VLANG_TOOL_ELF) \
@@ -358,6 +360,9 @@ $(USER_DYN_TEST_ELF): $(USER_DIR)/apps/dyn_test.c $(USER_DYN_LIB)
 $(USER_PTY_TEST_ELF): $(USER_DIR)/apps/pty_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=c11 -O2 -Wall -Wextra -Werror $< -o $@
+
+$(LIBC_TEST_STAMP): toolchain/build_libc_test.sh $(MUSL_LIBC) $(BUILTINS_LIB)
+	./toolchain/build_libc_test.sh
 
 $(USER_MM_TEST_ELF): $(USER_DIR)/apps/mm_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
@@ -535,6 +540,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /usr/lib/libSDL2.a=$(SYSROOT)/usr/lib/libSDL2.a \
 		--file /usr/lib/libSDL2main.a=$(SYSROOT)/usr/lib/libSDL2main.a \
 		--file /usr/vos/bin/unix_test=$(USER_UNIX_TEST_ELF) \
+		--tree /usr/vos/libc-test=$(BUILD_DIR)/libc-test \
 		--file /usr/vos/bin/boot_test=$(USER_BOOT_TEST_ELF) \
 		--file /usr/vos/bin/vlang_hello=$(USER_VLANG_HELLO_ELF) \
 		--file /usr/vos/bin/vlang_tool=$(USER_VLANG_TOOL_ELF) \
