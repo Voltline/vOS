@@ -22,7 +22,8 @@ pub const SET_CLIPBOARD = 4;    // length; fd (when length > 0): memfd holding t
 pub const GET_CLIPBOARD = 5;    // new callback id, answered with CLIPBOARD_DATA on it
 pub const WATCH_WINDOWS = 6;    // from now on, TOPLEVEL and TOPLEVEL_GONE for every client's normal windows
 pub const ACTIVATE = 7;         // toplevel handle: show it if minimized, raise it, and give it the keyboard
-// 8 and 9 are vsession's SET_ACTIVE_SESSION and END_SESSION
+pub const SET_ACTIVE_SESSION = 8;  // uid, or -1 for the login screen: whose windows are shown (root only)
+pub const END_SESSION = 9;      // uid: that user's session ended; their clients are disconnected (root only)
 pub const MENU_ACTION = 10;     // toplevel handle, item id: the user chose an item of its menus
 
 // Display events
@@ -64,6 +65,7 @@ pub const WINDOW_SET_MENUS = 12;    // the program's menus for the menu bar, one
 pub const ROLE_NORMAL = 0;
 pub const ROLE_MENU_BAR = 1;    // along the top edge, as wide as the screen
 pub const ROLE_DOCK = 2;        // centred on the bottom edge
+pub const ROLE_GREETER = 3;     // the login and lock screen: the whole screen, with the keyboard (root only)
 pub const ROLE_MENU = 4;        // a menu over everything, placed with WINDOW_MOVE; CLOSE when the
                                 // user clicks elsewhere or presses Escape
 

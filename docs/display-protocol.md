@@ -247,6 +247,17 @@ Translation rules:
 | 5 | `USERS_DONE` | |
 | 6 | `SESSION_ERROR` | code, message |
 
+### The window server's side
+
+`vdisplay` makes `/run/vos-display` mode `0666` and learns each client's uid with `SO_PEERCRED` when it connects. Until the first `SET_ACTIVE_SESSION` every window is shown, as before sessions existed (a desktop started without `vsession`). After it, each uid's windows form a desk of their own, and greeter windows (role 3, root only) one more:
+
+- Only the active desk is on the screen and gets the pointer and keyboard. `SET_ACTIVE_SESSION(-1)` shows the greeters' desk, and the greeter window has the keyboard.
+- A client sees only its own user's windows: `WATCH_WINDOWS`, `TOPLEVEL`, `ACTIVATE`, and `MENU_ACTION` leave out other users' windows. Each user has a clipboard of their own.
+- Windows of a desk that is not shown keep running; their frame callbacks come at a tenth of the rate.
+- `END_SESSION(uid)` disconnects the user's clients. For root it leaves out the client that asked (`vsession`) and clients with a greeter window.
+
+`vgreeter` is the greeter: it lists the users (`LIST_USERS`), takes a password, and sends `AUTHENTICATE`. On `SHOW_LOCK` it shows only the locked user. Left and Right pick a user, Enter logs in, Escape clears the password. Its Restart and Shut Down buttons send `RESTART` and `SHUT_DOWN`. The vOS menu in `vshell` sends `LOCK`, `SWITCH_USER`, `LOG_OUT`, `RESTART`, and `SHUT_DOWN`.
+
 ## Client libraries
 
 ### vLang

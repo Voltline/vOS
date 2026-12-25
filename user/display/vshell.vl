@@ -614,6 +614,12 @@ func draw_icon(c: paint.Canvas, s: Shell, app: string, x: int, y: int) {
         c.line(fx + mid, fy + mid, fx + mid + 6.0, fy + mid - 12.0, 2.0, u32(0x1f2023), 255);
         c.line(fx + mid, fy + mid + 3.0, fx + mid + 3.0, fy + mid - 14.0, 1.0, u32(0xf05138), 255);
         c.disc(fx + mid, fy + mid, 2.2, u32(0xf05138), 255);
+    } else if (app == "vfiles") {
+        // A folder on blue
+        c.round_rect_shaded(x, y, ICON, ICON, 11.0, u32(0x56b4ff), u32(0x1f6fd6), 255);
+        c.round_rect(x + 9, y + 12, 15, 8, 2.0, u32(0xb9dcff), 255);
+        c.round_rect(x + 9, y + 15, 30, 22, 3.0, u32(0xe9f4ff), 255);
+        c.round_rect(x + 9, y + 19, 30, 2, 1.0, u32(0xb9dcff), 255);
     } else if (app == "vview") {
         c.round_rect_shaded(x, y, ICON, ICON, 11.0, u32(0x5fb4f5), u32(0xcfe9ff), 255);
         c.disc(fx + 33.0, fy + 15.0, 6.0, u32(0xffd54a), 255);

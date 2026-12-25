@@ -1,0 +1,500 @@
+// vgreeter - the login and lock screen. vsession starts it as root; it covers the screen
+// (ROLE_GREETER), so the window server shows it over a blur of the wallpaper whenever no session
+// is active. It lists the users, takes a password, and asks vsession to start or unlock that
+// user's session. Restart and Shut Down are at the bottom.
+// Keys: Left and Right pick a user, Enter logs in, Escape clears the password.
+
+import os;
+import std;
+import sys;
+import display;
+import proto;
+import text;
+import paint;
+
+// vsession (docs/display-protocol.md, "Sessions"), on object 1
+const SESS_LIST_USERS = 0;
+const SESS_AUTHENTICATE = 1;
+const SESS_RESTART = 5;
+const SESS_SHUT_DOWN = 6;
+const SESS_GREETER_HELLO = 7;
+const EV_USER = 0;
+const EV_AUTH_OK = 1;
+const EV_AUTH_FAILED = 2;
+const EV_SHOW_LOGIN = 3;
+const EV_SHOW_LOCK = 4;
+const EV_USERS_DONE = 5;
+const EV_SESSION_ERROR = 6;
+
+const KEY_ESC = 1;
+const KEY_BACKSPACE = 14;
+const KEY_ENTER = 28;
+const KEY_LEFT = 105;
+const KEY_RIGHT = 106;
+
+const AVATAR = 96;      // points
+const FIELD_W = 220;
+const FIELD_H = 32;
+const POWER = 40;       // the round Restart and Shut Down buttons
+
+const WHITE = 0xffffff;
+
+class User {
+    let uid: int;
+    let name: string;
+    let full_name: string;
+    let logged_in: bool;
+}
+
+class Greeter {
+    let conn: display.Connection;
+    let win: display.Window;
+    let sess: int;                  // the vsession socket, or -1
+    let users: vector<User>;
+    let incoming: vector<User>;     // while LIST_USERS answers
+    let selected: int;
+    let locked: string;             // the user whose session is locked, or ""
+    let password: vector<byte>;
+    let message: string;            // under the password field
+    let busy: bool;                 // waiting for AUTHENTICATE's answer
+    let minute: i64;
+    let hover: int;                 // the button under the pointer: 0 none, 1 Restart, 2 Shut Down
+    let clock: text.Font;
+    let date: text.Font;
+    let initial: text.Font;
+    let mid: text.Font;             // the initials of users not chosen
+    let name: text.Font;
+    let small: text.Font;
+
+    // ---- vsession ----
+
+    func connect_session() {
+        for (let i = 0; i < 30; i += 1) {
+            let fd, err = sys.unix_connect("/run/vos-session", sys.SOCK_SEQPACKET);
+            if (err == nil) {
+                this.sess = fd;
+                let _ = this.request(new proto.Message(proto.DISPLAY, SESS_GREETER_HELLO));
+                let _ = this.request(new proto.Message(proto.DISPLAY, SESS_LIST_USERS));
+                return;
+            }
+            std.sleep_ms(100);
+        }
+        this.sess = -1;
+        this.message = "The session manager is not running";
+    }
+
+    func request(m: proto.Message) -> bool {
+        if (this.sess < 0) { return false; }
+        if (m.send(this.sess) != nil) {
+            let _ = sys.close(this.sess);
+            this.sess = -1;
+            this.message = "The session manager went away";
+            return false;
+        }
+        return true;
+    }
+
+    // Handles one message from vsession; true when the screen needs drawing again
+    func session_message() -> bool {
+        let buf = vector<byte>(proto.MAX_MESSAGE, 0);
+        let n, err = sys.read(this.sess, buf.span());
+        if (err != nil || n <= 0) {
+            let _ = sys.close(this.sess);
+            this.sess = -1;
+            this.message = "The session manager went away";
+            return true;
+        }
+        let r = new proto.Reader(buf, n);
+        if (r.bad) { return false; }
+        if (r.opcode == EV_USER) {
+            let u = new User();
+            u.uid = r.next_int();
+            u.logged_in = r.next_int() != 0;
+            u.name = r.next_text();
+            u.full_name = r.next_text();
+            if (u.full_name == "") { u.full_name = u.name; }
+            if (!r.bad) { this.incoming.push(u); }
+            return false;
+        }
+        if (r.opcode == EV_USERS_DONE) {
+            let previous = "";
+            if (this.selected >= 0 && this.selected < this.users.len()) { previous = this.users[this.selected].name; }
+            this.users = this.incoming;
+            this.incoming = [];
+            this.selected = this.pick(previous);
+            return true;
+        }
+        if (r.opcode == EV_AUTH_OK) {
+            this.busy = false;
+            this.clear_password();
+            this.message = "";
+            this.locked = "";
+            return true;
+        }
+        if (r.opcode == EV_AUTH_FAILED || r.opcode == EV_SESSION_ERROR) {
+            if (r.opcode == EV_SESSION_ERROR) { let _ = r.next_int(); }
+            let text = r.next_text();
+            this.busy = false;
+            this.clear_password();
+            this.message = "Incorrect password";
+            if (text != "" && text != "incorrect password") { this.message = capitalized(text); }
+            return true;
+        }
+        if (r.opcode == EV_SHOW_LOGIN || r.opcode == EV_SHOW_LOCK) {
+            this.locked = "";
+            if (r.opcode == EV_SHOW_LOCK) {
+                let _ = r.next_int();
+                this.locked = r.next_text();
+            }
+            this.busy = false;
+            this.clear_password();
+            this.message = "";
+            let _ = this.request(new proto.Message(proto.DISPLAY, SESS_LIST_USERS));
+            this.selected = this.pick(this.locked);
+            return true;
+        }
+        return false;
+    }
+
+    // The user to show first: `name` if it is listed, else the first one who is not root
+    func pick(name: string) -> int {
+        for (let i = 0; i < this.users.len(); i += 1) {
+            if (this.users[i].name == name) { return i; }
+        }
+        for (let i = 0; i < this.users.len(); i += 1) {
+            if (this.users[i].uid != 0) { return i; }
+        }
+        if (this.users.len() > 0) { return 0; }
+        return -1;
+    }
+
+    func clear_password() {
+        this.password.span().fill(byte(0));
+        this.password = [];
+    }
+
+    func log_in() {
+        if (this.busy || this.selected < 0) { return; }
+        let pw = string(this.password.span());
+        let m = new proto.Message(proto.DISPLAY, SESS_AUTHENTICATE).text(this.users[this.selected].name).text(pw);
+        if (this.request(m)) {
+            this.busy = true;
+            this.message = "";
+        }
+    }
+
+    // ---- input ----
+
+    func key(code: int, pressed: bool, ch: int) -> bool {
+        if (!pressed || this.busy) { return false; }
+        if (code == KEY_ENTER) { this.log_in(); return true; }
+        if (code == KEY_ESC) { this.clear_password(); this.message = ""; return true; }
+        if (code == KEY_BACKSPACE) {
+            if (this.password.len() > 0) { this.password.erase(this.password.len() - 1); }
+            return true;
+        }
+        if ((code == KEY_LEFT || code == KEY_RIGHT) && this.locked == "" && this.users.len() > 1) {
+            let n = this.users.len();
+            if (code == KEY_LEFT) { this.selected = (this.selected + n - 1) % n; }
+            else { this.selected = (this.selected + 1) % n; }
+            this.clear_password();
+            this.message = "";
+            return true;
+        }
+        if (ch >= 32 && ch < 127 && this.password.len() < 120) {
+            this.password.push(byte(ch));
+            this.message = "";
+            return true;
+        }
+        return false;
+    }
+
+    // What is at (x, y) in points: a user's index, or -2 Restart, -3 Shut Down, -1 nothing
+    func hit(x: int, y: int) -> int {
+        let w = this.win.width / this.conn.scale;
+        let h = this.win.height / this.conn.scale;
+        let by = h - 96;
+        for (let b = 0; b < 2; b += 1) {
+            let cx = w / 2 - 50 + b * 100;
+            if (x >= cx - 40 && x < cx + 40 && y >= by && y < by + POWER + 24) { return -2 - b; }
+        }
+        let shown = this.shown();
+        let row = this.avatar_row(w, shown.len());
+        let ay = this.avatar_y(h);
+        for (let i = 0; i < shown.len(); i += 1) {
+            let size = this.avatar_size(shown[i]);
+            let cx = row + i * (AVATAR + 40) + AVATAR / 2;
+            if (x >= cx - size / 2 && x < cx + size / 2 && y >= ay + (AVATAR - size) / 2 && y < ay + AVATAR) { return shown[i]; }
+        }
+        return -1;
+    }
+
+    func click(x: int, y: int) -> bool {
+        let at = this.hit(x, y);
+        if (at == -2) { let _ = this.request(new proto.Message(proto.DISPLAY, SESS_RESTART)); return false; }
+        if (at == -3) { let _ = this.request(new proto.Message(proto.DISPLAY, SESS_SHUT_DOWN)); return false; }
+        if (at >= 0 && at != this.selected && !this.busy) {
+            this.selected = at;
+            this.clear_password();
+            this.message = "";
+            return true;
+        }
+        return false;
+    }
+
+    func motion(x: int, y: int) -> bool {
+        let at = this.hit(x, y);
+        let h = 0;
+        if (at == -2) { h = 1; } else if (at == -3) { h = 2; }
+        if (h == this.hover) { return false; }
+        this.hover = h;
+        let cursor = proto.CURSOR_ARROW;
+        if (h != 0 || at >= 0) { cursor = proto.CURSOR_HAND; }
+        let _ = this.win.set_cursor(cursor);
+        return true;
+    }
+
+    // ---- drawing, in points ----
+
+    // The users in the row: all of them, or only the locked one
+    func shown() -> vector<int> {
+        let out: vector<int> = [];
+        for (let i = 0; i < this.users.len(); i += 1) {
+            if (this.locked == "" || this.users[i].name == this.locked) { out.push(i); }
+        }
+        return out;
+    }
+    func avatar_size(i: int) -> int {
+        if (i == this.selected) { return AVATAR; }
+        return AVATAR * 3 / 4;
+    }
+    func avatar_row(w: int, n: int) -> int { return (w - (n * AVATAR + (n - 1) * 40)) / 2; }
+    func avatar_y(h: int) -> int { return h / 2 - 10; }
+
+    func draw() -> error {
+        let k = this.conn.scale;
+        let w = this.win.width / k;
+        let h = this.win.height / k;
+        let c = new paint.Canvas(this.win.width, this.win.height);
+        c.scale = k;
+        // Translucent: the window server lays this over a blur of the wallpaper
+        c.clear(paint.premul(u32(0x0c0d18), 90));
+        let now = std.time();
+        let day = std.format_time(now, "%A, %B %e");
+        let time = std.format_time(now, "%H:%M");
+        let _ = c.text(this.date, (w - c.text_width(this.date, day)) / 2, h / 8, u32(WHITE), 230, day);
+        let _ = c.text(this.clock, (w - c.text_width(this.clock, time)) / 2, h / 8 + 26, u32(WHITE), 235, time);
+
+        let shown = this.shown();
+        let row = this.avatar_row(w, shown.len());
+        let ay = this.avatar_y(h);
+        for (let i = 0; i < shown.len(); i += 1) {
+            let u = this.users[shown[i]];
+            let size = this.avatar_size(shown[i]);
+            let cx = f64(row + i * (AVATAR + 40) + AVATAR / 2);
+            let cy = f64(ay + AVATAR - size / 2);
+            let r = f64(size) / 2.0;
+            let alpha = 255;
+            if (shown[i] != this.selected) { alpha = 150; }
+            c.disc(cx, cy + 2.0, r + 1.0, u32(0x000000), 50);
+            c.disc(cx, cy, r, avatar_color(u.name), alpha);
+            c.ring(cx, cy, r, 1.5, u32(WHITE), alpha / 4);
+            let letter = initial_of(u.full_name);
+            let lx = int(cx) - c.text_width(this.initial, letter) / 2;
+            let ly = int(cy) - c.line_height(this.initial) / 2;
+            if (shown[i] == this.selected) { let _ = c.text(this.initial, lx, ly, u32(WHITE), 255, letter); }
+            else {
+                let _ = c.text(this.mid, int(cx) - c.text_width(this.mid, letter) / 2, int(cy) - c.line_height(this.mid) / 2,
+                               u32(WHITE), 220, letter);
+            }
+            let nm = u.full_name;
+            let nw = c.text_width(this.name, nm);
+            let tint = 255;
+            if (shown[i] != this.selected) { tint = 170; }
+            let _ = c.text(this.name, int(cx) - nw / 2, ay + AVATAR + 14, u32(WHITE), tint, nm);
+        }
+
+        // The password field under the chosen user
+        if (this.selected >= 0) {
+            let fx = (w - FIELD_W) / 2;
+            let fy = ay + AVATAR + 50;
+            c.round_rect(fx, fy, FIELD_W, FIELD_H, f64(FIELD_H) / 2.0 / 1.8, u32(WHITE), 46);
+            let n = this.password.len();
+            if (n == 0) {
+                let hint = "Enter Password";
+                if (this.locked != "") { hint = "Enter Password to Unlock"; }
+                let _ = c.text(this.small, fx + 14, fy + (FIELD_H - c.line_height(this.small)) / 2, u32(WHITE), 140, hint);
+            } else {
+                let dots = min(n, 22);
+                for (let i = 0; i < dots; i += 1) {
+                    c.disc(f64(fx + 18 + i * 12), f64(fy) + f64(FIELD_H) / 2.0, 3.6, u32(WHITE), 235);
+                }
+            }
+            // The arrow that logs in
+            let ax = f64(fx + FIELD_W - FIELD_H / 2);
+            let ayc = f64(fy) + f64(FIELD_H) / 2.0;
+            c.disc(ax, ayc, 11.0, u32(WHITE), 60);
+            c.line(ax - 4.5, ayc, ax + 4.5, ayc, 1.8, u32(WHITE), 230);
+            c.line(ax + 0.5, ayc - 4.0, ax + 4.5, ayc, 1.8, u32(WHITE), 230);
+            c.line(ax + 0.5, ayc + 4.0, ax + 4.5, ayc, 1.8, u32(WHITE), 230);
+            let note = this.message;
+            if (note == "" && this.busy) { note = "Logging in\u2026"; }
+            if (note == "" && this.locked != "") { note = "Locked"; }
+            if (note != "") {
+                let _ = c.text(this.small, (w - c.text_width(this.small, note)) / 2, fy + FIELD_H + 14, u32(WHITE), 200, note);
+            }
+        } else if (this.message != "") {
+            let _ = c.text(this.small, (w - c.text_width(this.small, this.message)) / 2, ay + AVATAR + 50, u32(WHITE), 200, this.message);
+        }
+
+        // Restart and Shut Down
+        let by = h - 96;
+        let labels: vector<string> = ["Restart", "Shut Down"];
+        for (let b = 0; b < 2; b += 1) {
+            let cx = f64(w / 2 - 50 + b * 100);
+            let cy = f64(by) + f64(POWER) / 2.0;
+            let fill = 40;
+            if (this.hover == b + 1) { fill = 80; }
+            c.disc(cx, cy, f64(POWER) / 2.0, u32(WHITE), fill);
+            if (b == 0) { restart_icon(c, cx, cy); } else { power_icon(c, cx, cy); }
+            let lw = c.text_width(this.small, labels[b]);
+            let _ = c.text(this.small, int(cx) - lw / 2, by + POWER + 6, u32(WHITE), 210, labels[b]);
+        }
+        this.win.pixels().span().copy_from(c.px.span());
+        return this.win.present();
+    }
+
+    // ---- main loop ----
+
+    func run() -> error {
+        try this.draw();
+        println("vgreeter: ready");
+        while (true) {
+            let fds: vector<sys.PollFd> = [sys.PollFd(fd: this.conn.fd, events: sys.POLLIN, revents: 0)];
+            if (this.sess >= 0) { fds.push(sys.PollFd(fd: this.sess, events: sys.POLLIN, revents: 0)); }
+            let wait = 1000 - int(std.clock_ms()) % 1000;
+            let _ = try sys.poll(fds.span(), wait);
+            let dirty = false;
+            if (fds.len() > 1 && fds[1].revents != 0) {
+                if (this.session_message()) { dirty = true; }
+            }
+            let events = try this.conn.events(0);
+            let k = this.conn.scale;
+            for ev in events {
+                match ev {
+                    case Key(_, code, pressed, ch, _) { if (this.key(code, pressed, ch)) { dirty = true; } }
+                    case PointerButton(_, button, pressed, x, y) {
+                        if (button == proto.BTN_LEFT && !pressed && this.click(x / k, y / k)) { dirty = true; }
+                    }
+                    case PointerEnter(_, x, y) { if (this.motion(x / k, y / k)) { dirty = true; } }
+                    case PointerMotion(_, x, y) { if (this.motion(x / k, y / k)) { dirty = true; } }
+                    case Screen(width, height) {
+                        try this.win.resize(width, height);
+                        dirty = true;
+                    }
+                    case Close(_) { }      // the login screen stays
+                    default { }
+                }
+            }
+            if (std.time() / 60 != this.minute) {
+                this.minute = std.time() / 60;
+                dirty = true;
+            }
+            if (dirty) { try this.draw(); }
+        }
+        return nil;
+    }
+}
+
+func min(a: int, b: int) -> int { if (a < b) { return a; } return b; }
+
+const CAPITALS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+func capitalized(s: string) -> string {
+    if (s.len() == 0) { return s; }
+    return initial_of(s) + s.substr(1, s.len() - 1);
+}
+
+// The first letter of a name, as a capital
+func initial_of(name: string) -> string {
+    if (name.len() == 0) { return "?"; }
+    let c = int(name.bytes()[0]);
+    if (c >= 97 && c <= 122) { return CAPITALS.substr(c - 97, 1); }
+    return name.substr(0, 1);
+}
+
+// A colour for each user, from their name
+func avatar_color(name: string) -> u32 {
+    let palette: vector<u32> = [u32(0x5e8bea), u32(0x9a6cf0), u32(0xe0699a), u32(0xec8a43), u32(0x3fb47c), u32(0x41a6c9)];
+    let h = 0;
+    for b in name.bytes() { h = (h * 31 + int(b)) % 1000003; }
+    return palette[h % palette.len()];
+}
+
+// A circle with a gap at the top and a line through it
+func power_icon(c: paint.Canvas, cx: f64, cy: f64) {
+    let r = 8.0;
+    // The ring as short strokes, leaving out the top
+    let steps = 28;
+    for (let i = 3; i < steps - 2; i += 1) {
+        let a0 = f64(i) / f64(steps) * 6.283185307;
+        let a1 = f64(i + 1) / f64(steps) * 6.283185307;
+        c.line(cx + r * sine(a0), cy - r * cosine(a0), cx + r * sine(a1), cy - r * cosine(a1), 1.8, u32(WHITE), 235);
+    }
+    c.line(cx, cy - r - 1.5, cx, cy - 1.0, 1.8, u32(WHITE), 235);
+}
+
+// Most of a circle with an arrowhead at its end
+func restart_icon(c: paint.Canvas, cx: f64, cy: f64) {
+    let r = 7.5;
+    let steps = 28;
+    for (let i = 4; i < steps; i += 1) {
+        let a0 = f64(i) / f64(steps) * 6.283185307;
+        let a1 = f64(i + 1) / f64(steps) * 6.283185307;
+        c.line(cx + r * sine(a0), cy - r * cosine(a0), cx + r * sine(a1), cy - r * cosine(a1), 1.8, u32(WHITE), 235);
+    }
+    let a = 4.0 / f64(steps) * 6.283185307;
+    let tx = cx + r * sine(a);
+    let ty = cy - r * cosine(a);
+    c.line(tx, ty, tx - 4.5, ty - 1.5, 1.8, u32(WHITE), 235);
+    c.line(tx, ty, tx + 0.5, ty - 4.5, 1.8, u32(WHITE), 235);
+}
+
+extern "C" func sin(x: f64) -> f64;
+extern "C" func cos(x: f64) -> f64;
+func sine(a: f64) -> f64 { let v: f64 = 0.0; unsafe { v = sin(a); } return v; }
+func cosine(a: f64) -> f64 { let v: f64 = 0.0; unsafe { v = cos(a); } return v; }
+
+func start() -> error {
+    let conn = try display.connect();
+    let g = new Greeter();
+    g.conn = conn;
+    let k = conn.scale;
+    g.clock = try text.open(text.SANS_BOLD, 84 * k);
+    g.date = try text.open(text.SANS_MEDIUM, 20 * k);
+    g.initial = try text.open(text.SANS_MEDIUM, 40 * k);
+    g.mid = try text.open(text.SANS_MEDIUM, 30 * k);
+    g.name = try text.open(text.SANS_MEDIUM, 15 * k);
+    g.small = try text.open(text.SANS, 13 * k);
+    g.selected = -1;
+    g.minute = std.time() / 60;
+    g.win = try conn.create_window(conn.width, conn.height, "Login");
+    try g.win.set_scale(k);
+    try g.win.set_role(proto.ROLE_GREETER);
+    try g.win.set_alpha(true);
+    try g.win.set_cursor(proto.CURSOR_ARROW);
+    g.connect_session();
+    // The users arrive before the first frame when vsession is there
+    for (let i = 0; i < 20 && g.sess >= 0 && g.users.len() == 0; i += 1) {
+        let fds: vector<sys.PollFd> = [sys.PollFd(fd: g.sess, events: sys.POLLIN, revents: 0)];
+        let ready = try sys.poll(fds.span(), 100);
+        if (ready > 0) { let _ = g.session_message(); }
+    }
+    return g.run();
+}
+
+func main() -> int {
+    let err = start();
+    if (err != nil) { eprintln("vgreeter:", err); return 1; }
+    return 0;
+}

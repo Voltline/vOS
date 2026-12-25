@@ -16,6 +16,7 @@ import text;
 extern "C" func lseek(fd: i32, offset: i64, whence: i32) -> i64;
 extern "C" func sqrt(x: f64) -> f64;
 extern "C" func vd_realtime(priority: i32) -> i32;
+extern "C" func vd_peer_uid(fd: i32) -> i32;
 extern "C" func sin(x: f64) -> f64;
 
 const FBIOGET_VSCREENINFO: u64 = 0x4600;
@@ -38,6 +39,10 @@ const REL_X = 0;
 const REL_Y = 1;
 const REL_HWHEEL = 6;
 const REL_WHEEL = 8;
+// Sessions (vsession sends SET_ACTIVE_SESSION): until the first, every window is shown
+const ALL_SESSIONS = -2;
+const GREETER = -1;     // the login and lock screen's desk
+
 const KEY_ESC = 1;
 const KEY_TAB = 15;
 const KEY_F4 = 62;
@@ -358,8 +363,16 @@ class Window {
     }
 }
 
+// One session's windows. Only the active session's are on screen; vsession switches sessions.
+class Desk {
+    let stack: vector<Window>;      // normal windows, bottom to top
+    let panels: vector<Window>;     // the menu bar, the Dock, menus, and greeters, above them
+    let focus: Window;              // while the desk is not shown
+}
+
 class Client {
     let fd: int;
+    let uid: int;       // of the process at the other end (SO_PEERCRED), -1 if unknown
     let buffers: map<int, Buffer>;
     let windows: map<int, Window>;
     let dead: bool;
@@ -401,7 +414,7 @@ class Server {
     let wallpaper: vector<u32>;
     let title_font: text.Font;
     let keys: keymap.Keymap;
-    let clipboard: vector<byte>;    // the text clients copied, shared by all of them
+    let clipboards: map<int, vector<byte>>;     // the text each user's clients copied
 
     let epfd: int;
     let listen_fd: int;
@@ -410,8 +423,9 @@ class Server {
     let clients: map<int, Client>;
     let inputs: vector<Input>;
 
-    let stack: vector<Window>;      // normal windows on screen, bottom to top
-    let panels: vector<Window>;     // the menu bar and Dock, above them
+    let desk: Desk;                 // the windows on screen: those of the active session
+    let desks: map<int, Desk>;      // those of the other sessions, by uid (GREETER for greeters)
+    let active: int;                // the uid whose windows are shown, GREETER, or ALL_SESSIONS
     let handles: map<int, Window>;
     let next_handle: int;
     let work: Rect;                 // the screen less the menu bar and Dock
@@ -454,6 +468,7 @@ class Server {
 
     let damage: vector<Rect>;
     let armed: bool;
+    let frame_no: int;              // frames rendered, to slow the callbacks of hidden sessions
     let last_frame: i64;
 
     // Frame statistics, printed every 2 seconds with --stats
@@ -519,9 +534,9 @@ class Server {
         this.screen.unmap();
         let err = this.map_screen();
         if (err != nil) { eprintln("vdisplay:", err); os.exit(1); }
-        for p in this.panels { this.place_panel(p); }
+        for p in this.desk.panels { this.place_panel(p); }
         this.update_work();
-        for win in this.stack {
+        for win in this.desk.stack {
             win.x = min(win.x, this.width - 64 * this.m.scale);
             win.y = max(this.work.y, min(win.y, this.height - this.m.title));
         }
@@ -613,6 +628,8 @@ class Server {
         }
         if (os.exists(this.path)) { let _ = os.remove(this.path); }
         this.listen_fd = try sys.unix_listen(this.path, sys.SOCK_SEQPACKET);
+        // Every user's session connects; who may do what is decided by each client's uid
+        try os.chmod(this.path, 0x1b6);     // 0666
         try sys.epoll_ctl(this.epfd, sys.EPOLL_CTL_ADD, this.listen_fd, u32(sys.EPOLLIN), KEY_LISTEN);
         return nil;
     }
@@ -629,6 +646,8 @@ class Server {
         try sys.epoll_ctl(this.epfd, sys.EPOLL_CTL_ADD, this.repeat_timer, u32(sys.EPOLLIN), KEY_REPEAT);
         this.repeat_code = -1;
         this.next_handle = 1;
+        this.desk = new_desk();
+        this.active = ALL_SESSIONS;
         try this.open_display();
         this.min_width = this.width;
         this.min_height = this.height;
@@ -708,6 +727,7 @@ class Server {
         let _ = sys.set_nonblocking(fd, true);
         let c = new Client();
         c.fd = fd;
+        unsafe { c.uid = int(vd_peer_uid(i32(fd))); }
         this.clients[fd] = c;
         if (sys.epoll_ctl(this.epfd, sys.EPOLL_CTL_ADD, fd, u32(sys.EPOLLIN), KEY_CLIENT + u64(fd)) != nil) {
             c.dead = true;
@@ -788,21 +808,27 @@ class Server {
                     let other = this.clients[fd];
                     for id in other.windows.keys() {
                         let win = other.windows[id];
-                        if (win.announced) { this.send_toplevel(c, win); }
+                        if (win.announced && this.sees(c, win)) { this.send_toplevel(c, win); }
                     }
                 }
             } else if (r.opcode == proto.ACTIVATE) {
                 let handle = r.next_int();
                 if (r.bad) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad activate"); return; }
-                if (this.handles.contains(handle)) { this.activate(this.handles[handle]); }
+                if (this.handles.contains(handle) && this.sees(c, this.handles[handle])) { this.activate(this.handles[handle]); }
             } else if (r.opcode == proto.MENU_ACTION) {
                 let handle = r.next_int();
                 let item = r.next_int();
                 if (r.bad) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad menu action"); return; }
-                if (this.handles.contains(handle)) {
+                if (this.handles.contains(handle) && this.sees(c, this.handles[handle])) {
                     let win = this.handles[handle];
                     win.client.send(new proto.Message(win.id, proto.MENU).arg(item));
                 }
+            } else if (r.opcode == proto.SET_ACTIVE_SESSION || r.opcode == proto.END_SESSION) {
+                let uid = r.next_int();
+                if (r.bad || uid < -1) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad session request"); return; }
+                if (c.uid != 0) { c.error(obj, proto.ERR_INVALID_REQUEST, "only root changes sessions"); return; }
+                if (r.opcode == proto.SET_ACTIVE_SESSION) { this.switch_session(uid); }
+                else if (uid >= 0) { this.end_session(uid, c); }
             } else if (r.opcode == proto.SYNC) {
                 let id = r.next_int();
                 c.send(new proto.Message(id, proto.DONE).arg(this.now_ms()));
@@ -855,7 +881,8 @@ class Server {
             this.announce(win);
         } else if (r.opcode == proto.WINDOW_SET_ROLE) {
             let role = r.next_int();
-            if (r.bad || role < proto.ROLE_NORMAL || role > proto.ROLE_MENU || role == 3) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad role"); return; }
+            if (r.bad || role < proto.ROLE_NORMAL || role > proto.ROLE_MENU) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad role"); return; }
+            if (role == proto.ROLE_GREETER && c.uid != 0) { c.error(obj, proto.ERR_INVALID_REQUEST, "only root shows a greeter"); return; }
             if (win.mapped) { c.error(obj, proto.ERR_INVALID_REQUEST, "the role must be set before the window is shown"); return; }
             win.role = role;
         } else if (r.opcode == proto.WINDOW_SET_APP_ID) {
@@ -894,7 +921,7 @@ class Server {
 
     // Copies the text out of a client's memfd; like buffers, it must be sealed against shrinking
     func set_clipboard(c: Client, n: int, fd: int) {
-        if (n == 0) { this.clipboard = []; return; }
+        if (n == 0) { this.clipboards[c.uid] = []; return; }
         let seals, serr = sys.get_seals(fd);
         let size: i64 = 0;
         unsafe { size = lseek(i32(fd), 0, 2); }
@@ -904,13 +931,16 @@ class Server {
         }
         let m, merr = sys.mmap(fd, i64(n), sys.PROT_READ, sys.MAP_SHARED, 0);
         if (merr != nil) { c.error(proto.DISPLAY, proto.ERR_INVALID_REQUEST, "cannot map clipboard text"); return; }
-        this.clipboard = vector<byte>(n, 0);
-        this.clipboard.span().copy_from(m.bytes().span(0, n));
+        let text = vector<byte>(n, 0);
+        text.span().copy_from(m.bytes().span(0, n));
+        this.clipboards[c.uid] = text;
         m.unmap();
     }
 
     func send_clipboard(c: Client, id: int) {
-        let n = this.clipboard.len();
+        let clip: vector<byte> = [];
+        if (this.clipboards.contains(c.uid)) { clip = this.clipboards[c.uid]; }
+        let n = clip.len();
         let m = new proto.Message(id, proto.CLIPBOARD_DATA).arg(n);
         let fd = -1;
         if (n > 0) {
@@ -920,7 +950,7 @@ class Server {
                 fd = mfd;
                 let off = 0;
                 while (off < n) {
-                    let w, werr = sys.write(fd, this.clipboard.span(off, n - off));
+                    let w, werr = sys.write(fd, clip.span(off, n - off));
                     if (werr != nil || w <= 0) { break; }
                     off += w;
                 }
@@ -987,12 +1017,18 @@ class Server {
 
     // Takes a window off the screen's lists
     func unstack(win: Window) {
-        for (let i = 0; i < this.stack.len(); i += 1) {
-            if (this.stack[i] == win) { this.stack.erase(i); break; }
+        let d = this.desk_for(win);
+        for (let i = 0; i < d.stack.len(); i += 1) {
+            if (d.stack[i] == win) { d.stack.erase(i); break; }
         }
-        for (let i = 0; i < this.panels.len(); i += 1) {
-            if (this.panels[i] == win) { this.panels.erase(i); this.update_work(); break; }
+        for (let i = 0; i < d.panels.len(); i += 1) {
+            if (d.panels[i] == win) {
+                d.panels.erase(i);
+                if (d == this.desk) { this.update_work(); }
+                break;
+            }
         }
+        if (d.focus == win) { d.focus = nil; }
         if (this.hover == win) { this.hover = nil; }
         if (this.grab == win) { this.grab = nil; this.buttons = 0; }
         if (this.drag_win == win) { this.drag = DRAG_NONE; this.drag_win = nil; }
@@ -1094,16 +1130,26 @@ class Server {
         c.send(new proto.Message(b.id, proto.BUFFER_RELEASE));
         if (!win.mapped) {
             win.mapped = true;
+            let d = this.desk_for(win);
             if (win.normal()) {
-                this.stack.push(win);
-                this.add_damage(win.bounds());
-                this.set_focus(win);
+                d.stack.push(win);
+                if (d == this.desk) {
+                    this.add_damage(win.bounds());
+                    this.set_focus(win);
+                } else {
+                    d.focus = win;
+                }
                 this.announce(win);
             } else {
-                this.panels.push(win);
+                d.panels.push(win);
                 this.place_panel(win);
-                this.update_work();
-                this.add_damage(win.bounds());
+                if (d == this.desk) {
+                    this.update_work();
+                    this.add_damage(win.bounds());
+                    if (win.role == proto.ROLE_GREETER) { this.set_focus(win); }
+                } else if (win.role == proto.ROLE_GREETER) {
+                    d.focus = win;
+                }
             }
             this.update_cursor();
         } else if (full && shown) {
@@ -1118,7 +1164,7 @@ class Server {
             // Where the program put it, but on the screen
             win.x = max(0, min(win.x, this.width - win.width));
             win.y = max(0, min(win.y, this.height - win.height));
-        } else if (win.role == proto.ROLE_MENU_BAR) {
+        } else if (win.role == proto.ROLE_MENU_BAR || win.role == proto.ROLE_GREETER) {
             win.x = 0;
             win.y = 0;
         } else {
@@ -1131,12 +1177,12 @@ class Server {
     func update_work() {
         let top = 0;
         let bottom = this.height;
-        for p in this.panels {
+        for p in this.desk.panels {
             if (p.role == proto.ROLE_MENU_BAR) { top = max(top, p.y + p.height); }
             else if (p.role == proto.ROLE_DOCK) { bottom = min(bottom, p.y); }
         }
         this.work = Rect(x: 0, y: top, w: this.width, h: max(this.m.title, bottom - top));
-        for win in this.stack {
+        for win in this.desk.stack {
             if (win.y < top) {
                 this.add_damage(win.bounds());
                 win.y = top;
@@ -1147,8 +1193,79 @@ class Server {
 
     // ---- minimizing, zooming, and the window list ----
 
+    // ---- sessions ----
+
+    // The desk a window belongs to: its client's session, or the greeters'
+    func desk_for(win: Window) -> Desk {
+        if (this.active == ALL_SESSIONS) { return this.desk; }
+        let group = win.client.uid;
+        if (win.role == proto.ROLE_GREETER) { group = GREETER; }
+        if (group == this.active) { return this.desk; }
+        if (!this.desks.contains(group)) { this.desks[group] = new_desk(); }
+        return this.desks[group];
+    }
+
+    // Whether client c may see and act on win: a session sees only its own windows
+    func sees(c: Client, win: Window) -> bool {
+        return this.active == ALL_SESSIONS || c.uid == win.client.uid;
+    }
+
+    // Shows the windows of session `uid` (GREETER for the login screen) instead of the current ones
+    func switch_session(uid: int) {
+        if (uid == this.active) { return; }
+        let _ = this.close_menus(nil);
+        this.set_focus(nil);
+        this.stop_repeat();
+        this.grab = nil;
+        this.buttons = 0;
+        this.drag = DRAG_NONE;
+        this.drag_win = nil;
+        this.hover = nil;
+        this.hot = nil;
+        this.last_click_win = nil;
+        if (this.active == ALL_SESSIONS) {
+            // The first switch: sort the windows into their sessions' desks
+            let all = this.desk;
+            this.desk = new_desk();
+            this.active = uid;
+            for win in all.stack { this.desk_for(win).stack.push(win); }
+            for win in all.panels { this.desk_for(win).panels.push(win); }
+        } else {
+            this.desks[this.active] = this.desk;
+            this.active = uid;
+        }
+        if (this.desks.contains(uid)) {
+            this.desk = this.desks[uid];
+            this.desks.erase(uid);
+        } else {
+            this.desk = new_desk();
+        }
+        for p in this.desk.panels { this.place_panel(p); }
+        this.update_work();
+        let f = this.desk.focus;
+        this.desk.focus = nil;
+        if (f != nil && f.mapped && !f.minimized) { this.set_focus(f); } else { this.focus_top(); }
+        this.add_damage(Rect(x: 0, y: 0, w: this.width, h: this.height));
+        this.moved = true;
+        this.update_cursor();
+    }
+
+    // Disconnects every client of user `uid`: their session ended. For root that leaves out the
+    // session manager that asked and the login screen.
+    func end_session(uid: int, asker: Client) {
+        for fd in this.clients.keys() {
+            let c = this.clients[fd];
+            if (c.uid != uid || c == asker) { continue; }
+            let greeter = false;
+            for id in c.windows.keys() {
+                if (c.windows[id].role == proto.ROLE_GREETER) { greeter = true; }
+            }
+            if (!greeter) { c.dead = true; }
+        }
+    }
+
     func minimize(win: Window) {
-        if (!win.normal() || !win.mapped || win.minimized) { return; }
+        if (!win.normal() || !win.mapped || win.minimized || this.desk_for(win) != this.desk) { return; }
         this.add_damage(win.bounds());
         this.unstack(win);
         win.minimized = true;
@@ -1160,9 +1277,10 @@ class Server {
     // Shows a window again, on top and with the keyboard
     func activate(win: Window) {
         if (!win.normal() || !win.mapped) { return; }
+        if (this.desk_for(win) != this.desk) { return; }
         if (win.minimized) {
             win.minimized = false;
-            this.stack.push(win);
+            this.desk.stack.push(win);
             this.add_damage(win.bounds());
         }
         this.raise(win);
@@ -1215,7 +1333,7 @@ class Server {
         if (!shown && !win.announced) { return; }
         for fd in this.clients.keys() {
             let c = this.clients[fd];
-            if (!c.watch) { continue; }
+            if (!c.watch || !this.sees(c, win)) { continue; }
             if (shown) { this.send_toplevel(c, win); }
             else { c.send(new proto.Message(proto.DISPLAY, proto.TOPLEVEL_GONE).arg(win.handle)); }
         }
@@ -1246,17 +1364,21 @@ class Server {
     }
 
     func focus_top() {
-        if (this.stack.len() > 0) { this.set_focus(this.stack[this.stack.len() - 1]); }
+        // The login screen has the keyboard while it is up
+        for (let i = this.desk.panels.len() - 1; i >= 0; i -= 1) {
+            if (this.desk.panels[i].role == proto.ROLE_GREETER) { this.set_focus(this.desk.panels[i]); return; }
+        }
+        if (this.desk.stack.len() > 0) { this.set_focus(this.desk.stack[this.desk.stack.len() - 1]); }
         else { this.set_focus(nil); }
     }
 
     func raise(win: Window) {
-        let n = this.stack.len();
-        if (n == 0 || this.stack[n - 1] == win) { return; }
+        let n = this.desk.stack.len();
+        if (n == 0 || this.desk.stack[n - 1] == win) { return; }
         for (let i = 0; i < n; i += 1) {
-            if (this.stack[i] == win) { this.stack.erase(i); break; }
+            if (this.desk.stack[i] == win) { this.desk.stack.erase(i); break; }
         }
-        this.stack.push(win);
+        this.desk.stack.push(win);
         this.add_damage(win.bounds());
     }
 
@@ -1267,12 +1389,12 @@ class Server {
 
     // The topmost window under a point and which part of it is there
     func window_at(x: int, y: int) -> (Window, int) {
-        for (let i = this.panels.len() - 1; i >= 0; i -= 1) {
-            if (this.panels[i].area(x, y) != AREA_NONE) { return this.panels[i], AREA_CONTENT; }
+        for (let i = this.desk.panels.len() - 1; i >= 0; i -= 1) {
+            if (this.desk.panels[i].area(x, y) != AREA_NONE) { return this.desk.panels[i], AREA_CONTENT; }
         }
-        for (let i = this.stack.len() - 1; i >= 0; i -= 1) {
-            let a = this.stack[i].area(x, y);
-            if (a != AREA_NONE) { return this.stack[i], a; }
+        for (let i = this.desk.stack.len() - 1; i >= 0; i -= 1) {
+            let a = this.desk.stack[i].area(x, y);
+            if (a != AREA_NONE) { return this.desk.stack[i], a; }
         }
         return nil, AREA_NONE;
     }
@@ -1478,7 +1600,7 @@ class Server {
     func close_menus(except: Window) -> bool {
         if (except != nil && except.role == proto.ROLE_MENU) { return false; }
         let any = false;
-        for p in this.panels {
+        for p in this.desk.panels {
             if (p.role == proto.ROLE_MENU) {
                 p.client.send(new proto.Message(p.id, proto.CLOSE));
                 any = true;
@@ -1494,9 +1616,9 @@ class Server {
         let is_mod = this.keys.update_modifiers(code, pressed);
         if (!pressed && code == this.repeat_code) { this.stop_repeat(); }
         if (pressed && !is_mod && (this.keys.mods & proto.MOD_ALT) != 0) {
-            if (code == KEY_TAB && this.stack.len() > 1) {
+            if (code == KEY_TAB && this.desk.stack.len() > 1) {
                 // Alt+Tab: bring the bottom window to the top
-                let win = this.stack[0];
+                let win = this.desk.stack[0];
                 this.raise(win);
                 this.set_focus(win);
                 return;
@@ -1556,7 +1678,7 @@ class Server {
             // A frosted panel shows a blur of what is behind it, so all of it is drawn again when
             // any of that changes, after everything else
             for (let pass = 0; pass < 2; pass += 1) {
-                for p in this.panels {
+                for p in this.desk.panels {
                     if (!p.frosted()) { continue; }
                     let o = p.outer();
                     for (let i = 0; i < this.damage.len(); i += 1) {
@@ -1566,7 +1688,7 @@ class Server {
             }
             for r in this.damage { this.compose(r); }
             let screen_rect = Rect(x: 0, y: 0, w: this.width, h: this.height);
-            for p in this.panels {
+            for p in this.desk.panels {
                 if (!p.frosted()) { continue; }
                 let o = p.outer().intersect(screen_rect);
                 let hit = false;
@@ -1616,11 +1738,15 @@ class Server {
         }
         if (this.stats) { this.report_stats(); }
         // Callbacks of windows that are not shown are done too, so hidden clients keep running
+        // Those of other sessions come at a tenth of the rate
         let now = this.now_ms();
+        this.frame_no += 1;
+        let slow = this.frame_no % 10 == 0;
         for fd in this.clients.keys() {
             let c = this.clients[fd];
             for id in c.windows.keys() {
                 let win = c.windows[id];
+                if (!slow && win.frame_waiting.len() > 0 && this.desk_for(win) != this.desk) { continue; }
                 for cb in win.frame_waiting {
                     c.send(new proto.Message(cb, proto.DONE).arg(now));
                     c.send(new proto.Message(proto.DISPLAY, proto.DELETE_ID).arg(cb));
@@ -1664,13 +1790,13 @@ class Server {
     // at that window, without the wallpaper and the windows below it.
     func compose(r: Rect) {
         let parts: vector<Rect> = [r];
-        let limits: vector<int> = [this.stack.len()];   // windows from here up do not cover the part
+        let limits: vector<int> = [this.desk.stack.len()];   // windows from here up do not cover the part
         for (let k = 0; k < parts.len(); k += 1) {
             let p = parts[k];
             let base = -1;
             let cover = Rect(x: 0, y: 0, w: 0, h: 0);
             for (let i = limits[k] - 1; i >= 0; i -= 1) {
-                let o = this.stack[i].opaque().intersect(p);
+                let o = this.desk.stack[i].opaque().intersect(p);
                 if (!o.empty()) { base = i; cover = o; break; }
             }
             if (base < 0) {
@@ -1697,11 +1823,11 @@ class Server {
                 this.back.span(y * w + r.x, r.w).copy_from(this.wallpaper.span(y * w + r.x, r.w));
             }
         }
-        for (let i = first; i < this.stack.len(); i += 1) {
-            let win = this.stack[i];
+        for (let i = first; i < this.desk.stack.len(); i += 1) {
+            let win = this.desk.stack[i];
             if (!win.bounds().intersect(r).empty()) { this.compose_window(win, r); }
         }
-        for win in this.panels {
+        for win in this.desk.panels {
             if (!win.frosted() && !win.bounds().intersect(r).empty()) { this.compose_window(win, r); }
         }
     }
@@ -2193,6 +2319,13 @@ func double_arrow(image: vector<u32>, shape: int) {
             if (near) { image[2 + y * 64 + x] = u32(0xffffffff); }
         }
     }
+}
+
+func new_desk() -> Desk {
+    let d = new Desk();
+    d.stack = [];
+    d.panels = [];
+    return d;
 }
 
 func usage() {

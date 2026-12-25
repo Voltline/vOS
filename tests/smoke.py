@@ -795,6 +795,16 @@ def _chord(*qcodes: str) -> None:
         qmp(key(q, False))
 
 
+def greeter_login(_port: int) -> str:
+    """The desktop /etc/rc started shows vgreeter; typing vos's password starts vos's session."""
+    time.sleep(2)           # vgreeter has its user list
+    _type("vos\n")
+    for _ in range(20):     # The password check and vshell's start take a while under load
+        time.sleep(0.5)
+    return ("busybox ps -o user,comm | busybox grep -q 'vos *vshell' && echo GREETER=$((1+1))vos; "
+            "desktop stop; ls -l /dev/fb0 /dev/input; id vos\n")
+
+
 def vt_check(_port: int) -> str:
     """vterm shows the red block its program printed, and passes typed keys to the program."""
     def red(at):
@@ -895,8 +905,8 @@ def dock_check(_port: int) -> str:
 
     def count(at):
         return sum(at(x, y) == face for x in range(0, 1280, 4) for y in range(26, 720, 4))
-    # Five icons of 48 with gaps of 10 and padding of 8, centred: the Clock is the second
-    icon = (640 - 148 + 8 + 58 + 24, 800 - 70 + 8 + 24)   # The Dock is 70 high
+    # Six icons of 48 with gaps of 10 and padding of 8, centred: the Clock is the third
+    icon = (640 - 177 + 8 + 2 * 58 + 24, 800 - 70 + 8 + 24)   # The Dock is 70 high
     time.sleep(1)           # The Dock's first frame reaches the screen
     qmp(_pointer(*icon))
     time.sleep(0.2)
@@ -961,7 +971,9 @@ WS_HELLO = [  # A C client built in vOS against <vos_display.h> and libvosdispla
 
 GUI_COMMANDS = [
     # /etc/rc starts the desktop when there is a display; the framebuffer tests need it gone
-    (PROMPT, "busybox pidof vshell > /dev/null && echo AUTODESK=yes; desktop stop; ls -l /dev/fb0 /dev/input; id vos\n"),
+    # It shows the login screen; log in as vos there, then stop it
+    (PROMPT, "echo GREETER_UP=$(busybox pidof vgreeter | wc -w)\n"),
+    ("GREETER_UP=1", greeter_login),
     (PROMPT, "fbtest info\n"),
     (PROMPT, "fbtest draw\n"),
     ("FB=", check_screen),
@@ -1008,14 +1020,14 @@ GUI_REQUIRED = ["[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[TEST] fbtest draw: 
                 "crw-rw----    1 root     video      29,   0", "44(video),105(input)",
                 "SDL driver=vosfb window=1280x800 display=1280x800", "SDLSHOT=42", "SDL KEY A down",
                 "SDL TEXT a", "SDL MOTION 640 200", "SDL input: ok", "HELLO=vosfb", "INFO: Video driver: vosfb", "frames per second", "TS=0",
-                "vdisplay: listening on /run/vos-display, display 1280x800, 2 input devices", "srwx",
+                "vdisplay: listening on /run/vos-display, display 1280x800, 2 input devices", "srw-rw-rw-",
                 "WS CONNECTED 1280x800", "WSSHOT content=336699", "label=text", "WS ENTER", "WS BUTTON 272 true",
                 "WS KEY 30 true 97 0", "WSMOVED old=wallpaper new=336699", "WS CONFIGURE 420x250",
                 "WSRESIZED inside=336699 outside=wallpaper", "WS CLOSE", "WSGONE=42", "WSC CONNECTED 1280x800",
                 "WSC DONE 100 frames", "VDHELLO=1280x800 text=48 sans=36/21",
                 "VTSHOT=red", "VTIN=vterm-in", "HTOP=colour", "VTPASTE=history",
                 "SDL driver=vosdisplay window=400x300 display=1280x800", "SDLWIN=42",
-                "INFO: Video driver: vosdisplay", "AUTODESK=yes", "vshell: ready", "vclock: ready", "DOCK=minimized,restored", "MENU=opened,closed",
+                "INFO: Video driver: vosdisplay", "GREETER=2vos", "vshell: ready", "vclock: ready", "DOCK=minimized,restored", "MENU=opened,closed",
                 "WSEND"]
 GUI_GROUPS = {"gui"}
 

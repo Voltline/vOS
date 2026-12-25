@@ -623,3 +623,14 @@ int vd_realtime(int priority)
     struct sched_param sp = {.sched_priority = priority};
     return syscall(SYS_sched_setscheduler, 0, SCHED_RR, &sp) == 0 ? 0 : -1;
 }
+
+int vd_peer_uid(int fd)
+{
+    // The user of the process at the other end of a Unix socket, for the window server's sessions
+    struct ucred cred;
+    socklen_t len = sizeof(cred);
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0 || len < sizeof(cred)) {
+        return -1;
+    }
+    return (int)cred.uid;
+}
