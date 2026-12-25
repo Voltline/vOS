@@ -629,6 +629,29 @@ func draw_icon(c: paint.Canvas, s: Shell, app: string, x: int, y: int) {
         c.disc(fx + 33.0, fy + 15.0, 6.0, u32(0xffd54a), 255);
         c.round_rect(x, y + 27, ICON, ICON - 27, 11.0, u32(0x4caf50), 255);
         c.round_rect(x, y + 35, ICON, ICON - 35, 11.0, u32(0x2f7d3a), 255);
+    } else if (app == "vedit") {
+        // A page with lines of text and a pencil, on amber
+        c.round_rect_shaded(x, y, ICON, ICON, 11.0, u32(0xffd36b), u32(0xf0a020), 255);
+        c.round_rect(x + 11, y + 8, 26, 32, 3.0, u32(0xfffdf6), 255);
+        for (let i = 0; i < 5; i += 1) {
+            let w = 18;
+            if (i == 4) { w = 11; }
+            c.round_rect(x + 15, y + 14 + i * 5, w, 2, 1.0, u32(0x9a8f7a), 255);
+        }
+        c.line(fx + 40.0, fy + 20.0, fx + 27.0, fy + 37.0, 4.0, u32(0x3b3f46), 255);
+        c.line(fx + 27.6, fy + 36.2, fx + 25.6, fy + 39.6, 2.0, u32(0xf3c58a), 255);
+    } else if (app == "vprefs") {
+        // A gear on graphite
+        c.round_rect_shaded(x, y, ICON, ICON, 11.0, u32(0x8e939c), u32(0x4b5059), 255);
+        for (let i = 0; i < 8; i += 1) {
+            let a = f64(i) * 0.7854;
+            let sx: f64 = 0.0;
+            let sy: f64 = 0.0;
+            unsafe { sx = sin(a); sy = cos(a); }
+            c.line(fx + mid + sx * 9.0, fy + mid - sy * 9.0, fx + mid + sx * 16.5, fy + mid - sy * 16.5, 6.0, u32(0xe8eaee), 255);
+        }
+        c.disc(fx + mid, fy + mid, 12.5, u32(0xe8eaee), 255);
+        c.disc(fx + mid, fy + mid, 5.0, u32(0x5d626b), 255);
     } else if (app == "sdl_demo") {
         c.round_rect_shaded(x, y, ICON, ICON, 11.0, u32(0x2c5aa8), u32(0x173064), 255);
         c.round_rect(x + 9, y + 10, 14, 14, 3.0, u32(0xffc800), 255);
