@@ -29,7 +29,7 @@ OUT_LLD="${VOS_OUT}/user_lld.elf"
 OUT_ROOT="${VOS_OUT}/clang-root"
 TRIPLE="${VOS_TRIPLE}"
 # The libraries the native vlangc links (toolchain/build_vlangc_target.sh)
-VLANGC_LIBS=(BitWriter Analysis Object MCParser MC BitReader ProfileData Core Remarks
+VLANGC_LIBS=(TransformUtils BitWriter Analysis Object MCParser MC BitReader ProfileData Core Remarks
              BitstreamReader BinaryFormat TargetParser Support Demangle)
 
 if [ -x /Library/Developer/CommandLineTools/usr/bin/git ]; then

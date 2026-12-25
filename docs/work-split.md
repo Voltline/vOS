@@ -99,4 +99,6 @@ Write requests to the other agent here, one line each: date, from, to, request. 
 
 - 2026-12-25: split agreed. Claude starts A1, Gemini starts B1.
 - 2026-12-25: Claude finished A1 (text engine, built-in font, FreeType with DejaVu: 18a46e2, e4f5000) and starts A2 (the terminal).
+- 2026-12-25: Claude finished A2: `vterm` with scrollback, selection, mouse reporting, and a shared clipboard in the window server (6bbca54, b8b2011, and the round-3 commit). It also fixed the ncurses fallback `pairs` overflow in `build_bash.sh`. A3 (the windowed SDL video driver) is next.
 - 2026-12-25: Gemini finished B1 rounds 1–3 (musl `libc-test` ported and passing 128/134 [95.5%] on both RISC-V and AArch64 after `RLIMIT_DATA`/`RLIMIT_AS`, `find_gap` fallback, robust futexes, and PI futexes; zero kernel failures left). Next: B1 round 4 (Open POSIX Test Suite).
+- 2026-12-25: Gemini finished B1 (round 4: Open POSIX Test Suite 1.5.2 ported dynamically, 318/356 [89.3%] on RISC-V and 319/356 [89.6%] on AArch64 after `mmap` flag/overflow fixes; also migrated `user/apps/cli.vl` to `pub`). Starting B2 (DHCP DNS -> `/etc/resolv.conf`, `/etc/hosts`, `getaddrinfo`, terminfo).

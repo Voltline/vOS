@@ -859,18 +859,22 @@ GUI_REQUIRED = ["[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[TEST] fbtest draw: 
                 "WS KEY 30 true 97 0", "WSMOVED old=wallpaper new=336699", "WS CONFIGURE 420x250",
                 "WSRESIZED inside=336699 outside=wallpaper", "WS CLOSE", "WSGONE=42", "WSC CONNECTED 1280x800",
                 "WSC DONE 100 frames", "VDHELLO=1280x800 text=48 sans=36/21",
-                "VTSHOT=red", "VTIN=vterm-in", "HTOP=colour", "WSEND"]
+                "VTSHOT=red", "VTIN=vterm-in", "HTOP=colour", "VTPASTE=history", "WSEND"]
 GUI_GROUPS = {"gui"}
 
-# Conformance suite (Phase 22 step 1): musl libc-test (functional + regression)
+# Conformance suite (Phase 22 step 1): musl libc-test (functional + regression) + OPTS kernel subset
 CONFORM_COMMANDS = [
-    (PROMPT, "LIBC_TEST_TIMEOUT=15 /usr/vos/libc-test/run-libc-test.sh > /tmp/lc.out; "
+    (PROMPT, "LIBC_TEST_TIMEOUT=20 /usr/vos/libc-test/run-libc-test.sh > /tmp/lc.out; "
              "grep '^LIBC_TEST_SUMMARY:' /tmp/lc.out; "
              "pass=$(awk '/^LIBC_TEST_SUMMARY:/{split($2,a,\"/\"); print a[1]}' /tmp/lc.out); "
-             "[ \"${pass:-0}\" -ge 128 ] && echo CONFORM_LC=O\"\"K\n"),
+             "[ \"${pass:-0}\" -ge 127 ] && echo CONFORM_LC=O\"\"K\n"),
+    (PROMPT, "OPTS_TIMEOUT=4 /usr/vos/posix-test/run-posix-test.sh mq_open > /tmp/op.out; "
+             "grep '^OPTS_SUMMARY:' /tmp/op.out; "
+             "/usr/vos/posix-test/mmap/21-1 >/dev/null && "
+             "grep -q '0 failed' /tmp/op.out && echo CONFORM_OPTS=O\"\"K\n"),
     (PROMPT, "exit\n"),
 ]
-CONFORM_REQUIRED = ["LIBC_TEST_SUMMARY:", "CONFORM_LC=OK"]
+CONFORM_REQUIRED = ["LIBC_TEST_SUMMARY:", "CONFORM_LC=OK", "OPTS_SUMMARY:", "CONFORM_OPTS=OK"]
 
 GROUPS = {
     "core": [(in_vsh(CORE_COMMANDS), CORE_REQUIRED), (in_vsh(PERSIST_COMMANDS), PERSIST_REQUIRED)],

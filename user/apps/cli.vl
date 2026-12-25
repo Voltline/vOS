@@ -2,7 +2,7 @@
 
 import os;
 
-class Options {
+pub class Options {
     let program: string;
     let flags: string;                  // letters of the options given, in order
     let values: map<string, string>;    // argument of each option that takes one
@@ -27,7 +27,7 @@ class Options {
     }
 }
 
-func fail(program: string, message: string) -> void {
+pub func fail(program: string, message: string) -> void {
     eprintln(f"{program}: {message}");
     os.exit(1);
 }
@@ -35,12 +35,12 @@ func fail(program: string, message: string) -> void {
 // spec lists the accepted letters; ':' after a letter means that it takes an argument.
 // '#' accepts a number as in "head -5", stored as the value of 'n'.
 // Options and operands may be mixed; "--" ends the options.
-func parse(program: string, usage: string, spec: string) -> Options {
+pub func parse(program: string, usage: string, spec: string) -> Options {
     return parse_long(program, usage, spec, []);
 }
 
 // Also accepts --name and --name=value for the given names, stored in values
-func parse_long(program: string, usage: string, spec: string, names: vector<string>) -> Options {
+pub func parse_long(program: string, usage: string, spec: string, names: vector<string>) -> Options {
     let result = new Options();
     result.program = program;
     let args = os.args();
@@ -100,19 +100,19 @@ func parse_long(program: string, usage: string, spec: string, names: vector<stri
 }
 
 // Opens an operand for reading; "-" is the standard input
-func open_input(path: string) -> (os.File, error) {
+pub func open_input(path: string) -> (os.File, error) {
     if (path == "-") { return os.stdin(), nil; }
     if (os.is_dir(path)) { return nil, error(f"{path}: Is a directory"); }
     return os.open(path, "r");
 }
 
-func join(dir: string, name: string) -> string {
+pub func join(dir: string, name: string) -> string {
     if (dir.len() > 0 && dir[dir.len() - 1] == '/') { return dir + name; }
     return dir + "/" + name;
 }
 
 // The part after the last '/'
-func base_name(path: string) -> string {
+pub func base_name(path: string) -> string {
     let start = 0;
     for (let i = 0; i + 1 < path.len(); i += 1) {
         if (path[i] == '/') { start = i + 1; }
@@ -121,13 +121,13 @@ func base_name(path: string) -> string {
 }
 
 // The name shown in the "==> name <==" headers of head and tail
-func title(path: string) -> string {
+pub func title(path: string) -> string {
     if (path == "-") { return "standard input"; }
     return path;
 }
 
 // The number of characters in UTF-8 text
-func text_width(text: string) -> int {
+pub func text_width(text: string) -> int {
     let width = 0;
     for c in text {
         if ((c & 192) != 128) { width += 1; }
@@ -135,7 +135,7 @@ func text_width(text: string) -> int {
     return width;
 }
 
-func pad(text: string, width: int) -> string {
+pub func pad(text: string, width: int) -> string {
     for (let i = text_width(text); i < width; i += 1) { text += " "; }
     return text;
 }

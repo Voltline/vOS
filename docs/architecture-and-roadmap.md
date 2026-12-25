@@ -607,11 +607,14 @@ A windowed desktop for vOS, with the window server written in vLang. QEMU on the
 
 Gemini develops this phase while Claude works on Phases 20 and 21; [work-split.md](work-split.md) assigns the steps and the files. It takes over items 2 and 4 of the Next Horizons below.
 
-**Step 1: conformance (In Progress).** musl `libc-test` (`63e36e9`, functional + regression suites: 134 standalone static tests) and the Open POSIX Test Suite are built for vOS and run on both architectures.
-- **musl `libc-test` progress (2026-12-25):**
+**Step 1: conformance (Done).** musl `libc-test` (`63e36e9`, functional + regression suites: 134 standalone static tests) and the Open POSIX Test Suite (`1.5.2`, 370 dynamically linked core kernel/POSIX tests across signals, timers, mmap, mqueue, semaphores, and pthreads) are built for vOS (`toolchain/build_libc_test.sh`, `toolchain/build_posix_test.sh`) and run on both architectures.
+- **musl `libc-test` (2026-12-25):**
   - Baseline: RISC-V **120 / 134 (89.6%)**, AArch64 **121 / 134 (90.3%)**.
   - Round 2 (`RLIMIT_DATA` / `RLIMIT_AS` enforcement in `vma.c`/`prlimit64`, `find_gap` fallback below `mmap_base`, `-fno-builtin -frounding-math`): RISC-V **124 / 134 (92.5%)**, AArch64 **125 / 134 (93.3%)**.
   - Round 3 (`SYS_set_robust_list` / `SYS_get_robust_list` + `exit_robust_list`, `FUTEX_LOCK_PI` / `FUTEX_TRYLOCK_PI` / `FUTEX_UNLOCK_PI`): RISC-V **128 / 134 (95.5%)**, AArch64 **128 / 134 (95.5%)** — all kernel-side failures resolved (`pthread_robust`, `pthread-robust-detach`, `pthread_mutex_pi`, `raise-race` all pass; remaining 6 failures are upstream musl 1.2.5 behavior: `mntent`, `strptime %F`, `strtold`, `wordexp`, `regex-backref-oob`, `regexec-backref`).
+- **Open POSIX Test Suite 1.5.2 (2026-12-25):**
+  - Baseline (3s timeout, before status 4/5 separation): RISC-V **296 / 370 (80.0%)**, AArch64 **297 / 370 (80.3%)**.
+  - Round 4 (`mm_mmap` rejecting `MAP_SHARED | MAP_PRIVATE` with `EINVAL` and checking file `offset + len` `EOVERFLOW`, proper `PTS_UNSUPPORTED`/`PTS_UNTESTED` separation, 6s timer timeout): RISC-V **318 / 356 (89.3%)**, AArch64 **319 / 356 (89.6%)** (14 unsupported/untested; `mq_open`/`mq_send` 0 failures; remaining failures are mainly `mmap` edge cases [8], `timer_settime`/`timer_create` [9], `pthread_rwlock` priority/writer-preference tests [8], and `fork` [4]).
 
 **Step 2: names and terminals.**
 - DNS servers from DHCP are written to `/etc/resolv.conf`, alongside `/etc/hosts`, with tests of `getaddrinfo`.

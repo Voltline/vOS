@@ -36,7 +36,11 @@ mkdir -p "${OBJ_DIR}" "$(dirname "${OUT_ELF}")"
 
 SRCS=(lexer.cpp parser.tab.cpp)
 for f in "${VLANG_DIR}"/src/*.cpp; do
-    SRCS+=("src/$(basename "${f}")")
+    base="$(basename "${f}")"
+    case "${base}" in
+        vlangfmt.cpp|vlang_lsp.cpp|vlang-lsp.cpp) continue ;;
+    esac
+    SRCS+=("src/${base}")
 done
 
 CXXFLAGS=(
@@ -70,6 +74,7 @@ echo "==> Linking native ${VOS_ARCH} vlangc -> ${OUT_ELF}"
 "${VOS_CXX}" -Os -Wl,--gc-sections \
     "${OBJS[@]}" \
     -Wl,--start-group \
+    "${LLVM_PREFIX}/lib/libLLVMTransformUtils.a" \
     "${LLVM_PREFIX}/lib/libLLVMBitWriter.a" \
     "${LLVM_PREFIX}/lib/libLLVMAnalysis.a" \
     "${LLVM_PREFIX}/lib/libLLVMObject.a" \

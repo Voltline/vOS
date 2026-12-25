@@ -899,7 +899,13 @@ int mm_map_program(struct mm *mm, vaddr_t start, vaddr_t end, int prot, struct v
 long mm_mmap(struct mm *mm, vaddr_t addr, size_t len, int prot, int flags, struct file *f, int64_t offset)
 {
     int type = flags & (MAP_SHARED | MAP_PRIVATE);
-    if (len == 0 || offset < 0 || offset % (int64_t)PAGE_SIZE != 0 || type == 0) {
+    if (len == 0 || offset % (int64_t)PAGE_SIZE != 0 || (type != MAP_SHARED && type != MAP_PRIVATE)) {
+        return -EINVAL;
+    }
+    if (f && ((uint64_t)offset + len < (uint64_t)offset || (uint64_t)offset + len < len)) {
+        return -EOVERFLOW;
+    }
+    if (offset < 0) {
         return -EINVAL;
     }
     if (len > USER_STACK_TOP) {
