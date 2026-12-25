@@ -221,6 +221,11 @@ PERSIST_REQUIRED = [
 KERNEL_COMMANDS = ["kernel_test", "simd_test", "exit"]
 KERNEL_REQUIRED = ["[TEST] kernel_test: PASS", "[TEST] simd_test: PASS"]
 
+# Vitra, the software 3D renderer (docs/vitra-plan.md): its unit tests with the default worker
+# count and with one worker, whose results must match
+VITRA_COMMANDS = ["busybox env VITRA_VALIDATE=1 vitra_test", "busybox env VITRA_WORKERS=1 vitra_test workers_same", "exit"]
+VITRA_REQUIRED = ["[TEST] vitra_test: PASS", "[TEST] vitra workers_same: PASS"]
+
 # Real terminal job control. A (marker, text) step waits for new output containing the marker
 # before typing the text verbatim.
 JOBS_COMMANDS = [
@@ -998,7 +1003,7 @@ GUI_COMMANDS = [
     ("WSMOVED", ws_resize),
     ("WS CONFIGURE 420x250", ws_close),
     ("WS CLOSE", ws_gone),
-    ("WSGONE", "wshello --frames 100\n"),
+    ("WSGONE", "vitra_test window 1 && wshello --frames 100\n"),
     ("WSC DONE", "; ".join(f"echo '{line}' >> /tmp/vd.c" for line in WS_HELLO) +
                  "; cc /tmp/vd.c -lvosdisplay -lfreetype -o /tmp/vd && /tmp/vd\n"),
     (PROMPT, "vterm -e 'printf \"\\033[41m%40s\\033[0m\\n\" x; cat > /tmp/vtin' & sleep 3; echo VTREADY\n"),
@@ -1023,7 +1028,7 @@ GUI_REQUIRED = ["[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[TEST] fbtest draw: 
                 "vdisplay: listening on /run/vos-display, display 1280x800, 2 input devices", "srw-rw-rw-",
                 "WS CONNECTED 1280x800", "WSSHOT content=336699", "label=text", "WS ENTER", "WS BUTTON 272 true",
                 "WS KEY 30 true 97 0", "WSMOVED old=wallpaper new=336699", "WS CONFIGURE 420x250",
-                "WSRESIZED inside=336699 outside=wallpaper", "WS CLOSE", "WSGONE=42", "WSC CONNECTED 1280x800",
+                "WSRESIZED inside=336699 outside=wallpaper", "WS CLOSE", "WSGONE=42", "VITRA WINDOW READY", "WSC CONNECTED 1280x800",
                 "WSC DONE 100 frames", "VDHELLO=1280x800 text=48 sans=36/21",
                 "VTSHOT=red", "VTIN=vterm-in", "HTOP=colour", "VTPASTE=history",
                 "SDL driver=vosdisplay window=400x300 display=1280x800", "SDLWIN=42",
@@ -1099,6 +1104,7 @@ GROUPS = {
     "timers": [(in_vsh(TIMER_COMMANDS), TIMER_REQUIRED)],
     "unix": [(in_vsh(UNIX_COMMANDS), UNIX_REQUIRED)],
     "kernel": [(in_vsh(KERNEL_COMMANDS), KERNEL_REQUIRED)],
+    "vitra": [(in_vsh(VITRA_COMMANDS), VITRA_REQUIRED)],
     "bash": [(BASH_COMMANDS, BASH_REQUIRED)],
     "jobs": [(JOBS_COMMANDS, JOBS_REQUIRED)],
     "fish": [(FISH_COMMANDS, FISH_REQUIRED)],

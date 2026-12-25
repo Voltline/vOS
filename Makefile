@@ -45,6 +45,9 @@ DISPLAY_SRC         := $(wildcard $(USER_DIR)/display/*.vl)
 USER_VDISPLAY_ELF   := $(BUILD_DIR)/user_vdisplay.elf
 USER_WSDEMO_ELF     := $(BUILD_DIR)/user_wsdemo.elf
 USER_WSHELLO_ELF    := $(BUILD_DIR)/user_wshello.elf
+VITRA_LIB           := $(SYSROOT)/usr/lib/libvitra.a
+VITRA_HEADERS       := $(SYSROOT)/usr/include/vitra.h $(SYSROOT)/usr/include/vitra_math.h
+USER_VITRA_TEST_ELF := $(BUILD_DIR)/user_vitra_test.elf
 USER_VTERM_ELF      := $(BUILD_DIR)/user_vterm.elf
 USER_VSHELL_ELF     := $(BUILD_DIR)/user_vshell.elf
 USER_VCLOCK_ELF     := $(BUILD_DIR)/user_vclock.elf
@@ -218,6 +221,7 @@ KERNEL_OBJS := $(patsubst $(KERNEL_DIR)/%.c,$(BUILD_DIR)/kernel/%.o,$(KERNEL_C_S
 
 USER_ELFS := \
 	$(USER_INIT_ELF) \
+	$(USER_VITRA_TEST_ELF) \
 	$(USER_FISH_ELF) \
 	$(USER_VIM_ELF) \
 	$(USER_TOOLS_STAMP) \
@@ -552,6 +556,29 @@ $(DISPLAY_LIB): $(DISPLAY_LIB_SRC) $(USER_DIR)/lib/vd_font8x8.h $(USER_DIR)/lib/
 	rm -f $@
 	$(dir $(CC))llvm-ar rcs $@ $(DISPLAY_LIB_OBJ)
 
+# Vitra (docs/vitra-plan.md): libvitra.a and its headers go into the sysroot like libvosdisplay
+VITRA_SRC := $(wildcard $(USER_DIR)/vitra/src/*.c)
+VITRA_OBJ := $(patsubst $(USER_DIR)/vitra/src/%.c,$(BUILD_DIR)/vitra/%.o,$(VITRA_SRC))
+VITRA_CFLAGS := -std=gnu11 -O2 -msimd -Wall -Wextra -Werror -D__EXPORTED_HEADERS__ -I$(USER_DIR)/vitra/include \
+	-I$(USER_DIR)/vitra/src -I$(USER_DIR)/include -idirafter $(BUILD_DIR)/linux-headers/include
+
+$(VITRA_HEADERS): $(SYSROOT)/usr/include/%: $(USER_DIR)/vitra/include/% $(MUSL_LIBC)
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+$(BUILD_DIR)/vitra/%.o: $(USER_DIR)/vitra/src/%.c $(USER_DIR)/vitra/src/internal.h $(VITRA_HEADERS) $(DISPLAY_HEADER) \
+		$(USER_DIR)/include/vos_fb.h $(MUSL_LIBC) $(BUILTINS_LIB) $(USER_DEBUG_STAMP)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) $(VITRA_CFLAGS) -c $< -o $@
+
+$(VITRA_LIB): $(VITRA_OBJ)
+	rm -f $@
+	$(dir $(CC))llvm-ar rcs $@ $(VITRA_OBJ)
+
+$(USER_VITRA_TEST_ELF): $(USER_DIR)/vitra/tests/vitra_test.c $(VITRA_LIB) $(DISPLAY_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) $(VITRA_CFLAGS) $< -L$(SYSROOT)/usr/lib -lvitra -lvosdisplay -lfreetype -lm -o $@
+
 $(USER_WSHELLO_ELF): $(USER_DIR)/apps/wshello.c $(DISPLAY_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -L$(SYSROOT)/usr/lib -lvosdisplay -o $@
@@ -680,6 +707,8 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /usr/vos/bin/wsdemo=$(USER_WSDEMO_ELF) \
 		--file /usr/vos/bin/wshello=$(USER_WSHELLO_ELF) \
 		--file /usr/lib/libvosdisplay.a=$(DISPLAY_LIB) \
+		--file /usr/lib/libvitra.a=$(VITRA_LIB) \
+		--file /usr/vos/bin/vitra_test=$(USER_VITRA_TEST_ELF) \
 		--file /usr/lib/libfreetype.a=$(FREETYPE_LIB) \
 		--tree /usr/share/fonts/dejavu=build/fonts/dejavu \
 		--tree /usr/share/fonts/inter=build/fonts/inter \
