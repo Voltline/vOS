@@ -1,0 +1,105 @@
+// ln - Make hard or symbolic links between files
+import os;
+import cli;
+
+extern "C" func link(oldpath: string, newpath: string) -> i32;
+extern "C" func symlink(target: string, linkpath: string) -> i32;
+extern "C" func unlink(path: string) -> i32;
+extern "C" func __errno_location() -> rawptr<i32>;
+
+func c_errno() -> i32 {
+    unsafe {
+        let p = __errno_location();
+        return p.read();
+    }
+}
+
+func err_msg(op: string, path: string, code: i32) -> error {
+    if (code == 2) { return error(f"{op} '{path}': No such file or directory"); }
+    if (code == 17) { return error(f"{op} '{path}': File exists"); }
+    if (code == 18) { return error(f"{op} '{path}': Invalid cross-device link"); }
+    if (code == 20) { return error(f"{op} '{path}': Not a directory"); }
+    if (code == 21) { return error(f"{op} '{path}': Is a directory"); }
+    if (code == 1) { return error(f"{op} '{path}': Operation not permitted"); }
+    if (code == 13) { return error(f"{op} '{path}': Permission denied"); }
+    return error(f"{op} '{path}': errno {code}");
+}
+
+func is_real_dir(path: string, no_deref: bool) -> bool {
+    if (no_deref) {
+        let info, err = os.lstat(path);
+        return err == nil && info.is_dir();
+    }
+    return os.is_dir(path);
+}
+
+func make_link(target: string, dest: string, sym: bool, force: bool, verbose: bool) -> error {
+    if (force) {
+        let info, err = os.lstat(dest);
+        if (err == nil && !info.is_dir()) {
+            unsafe { let _ = unlink(dest); }
+        }
+    }
+    let rc: i32 = 0;
+    if (sym) {
+        unsafe { rc = symlink(target, dest); }
+    } else {
+        unsafe { rc = link(target, dest); }
+    }
+    if (rc != 0) {
+        let code = c_errno();
+        return err_msg("failed to create link", dest, code);
+    }
+    if (verbose) {
+        if (sym) { println(f"'{dest}' -> '{target}'"); }
+        else { println(f"'{dest}' => '{target}'"); }
+    }
+    return nil;
+}
+
+func main() -> int {
+    let options = cli.parse("ln", "[-sfnv] target [link_name] | target... dir", "sfnv");
+    let sym = options.has("s");
+    let force = options.has("f");
+    let no_deref = options.has("n");
+    let verbose = options.has("v");
+    let n = options.args.len();
+    if (n == 0) { cli.fail("ln", "missing file operand"); }
+
+    let status = 0;
+    if (n == 1) {
+        let target = options.args[0];
+        let dest = cli.base_name(target);
+        let err = make_link(target, dest, sym, force, verbose);
+        if (err != nil) {
+            eprintln(f"ln: {err}");
+            status = 1;
+        }
+        return status;
+    }
+
+    let last = options.args[n - 1];
+    if (n == 2 && !is_real_dir(last, no_deref)) {
+        let err = make_link(options.args[0], last, sym, force, verbose);
+        if (err != nil) {
+            eprintln(f"ln: {err}");
+            status = 1;
+        }
+        return status;
+    }
+
+    if (!is_real_dir(last, no_deref)) {
+        cli.fail("ln", f"target '{last}' is not a directory");
+    }
+
+    for (let i = 0; i + 1 < n; i += 1) {
+        let target = options.args[i];
+        let dest = cli.join(last, cli.base_name(target));
+        let err = make_link(target, dest, sym, force, verbose);
+        if (err != nil) {
+            eprintln(f"ln: {err}");
+            status = 1;
+        }
+    }
+    return status;
+}

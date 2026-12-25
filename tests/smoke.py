@@ -306,7 +306,8 @@ BASH_CHECKS = [
     # Commands written in vLang
     ("mkdir o; touch o/b o/a o/B; ls -r o; ls --color=always -d o | od -An -c | tr -d ' '; rm -r o", "b a B 033[1;34mo033[0m\\n"),
     ("printf 'b\\na\\nab\\nB\\n' | /usr/vos/bin/sort -r", "b ab a B"),
-    ("for c in cat head ls mkdir tail tee tree uniq wc; do readlink /bin/$c; done; type -P ls; readlink /bin/cut", "/bin/ls busybox"),
+    ("for c in cat head ls ln mkdir mv rm tail tee tree uniq wc; do readlink /bin/$c; done; type -P ls; readlink /bin/cut", "/bin/ls busybox"),
+    ("cd /tmp; echo one >mf1; echo two >mf2; mv -n mf1 mf2; cat mf2; mv mf1 /home/mf1; cat /home/mf1; mv /home/mf1 mf3; ln mf3 mh3; ln -sf mf3 ms3; echo $(readlink ms3); rm -f missing; mkdir -p rd/sub; echo hi >rd/sub/f; ln -s rd rlink; rm rlink; test -f rd/sub/f && echo KEPT; rm -r rd mf2 mf3 mh3 ms3", "two one mf3 KEPT"),
     ("printf 'a\\n\\n\\nb' >c1; cat -n c1; cat -sE c1; cat - c1 </dev/null | wc -c", " 1 a 2 3 4 ba$ $ b5"),
     ("seq 20 | tail -n +19; seq 9 | head -n -7; seq 9 | tail -c 4; head -c 3 /etc/hostname | wc -c", "19 20 1 2 8 9 3"),
     ("(seq 2 >f1; sleep 0.3; echo 3 >>f1) & sleep 0.1; timeout 2 tail -n 1 -f f1; echo $?", "2 3 143"),

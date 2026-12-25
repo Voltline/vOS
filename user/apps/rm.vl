@@ -1,0 +1,81 @@
+// rm - Remove files or directories
+import os;
+import cli;
+
+extern "C" func unlink(path: string) -> i32;
+extern "C" func rmdir(path: string) -> i32;
+
+func is_dot_or_root(path: string) -> bool {
+    if (path == "/" || path == "." || path == "..") { return true; }
+    let end = path.len();
+    while (end > 0 && path[end - 1] == '/') { end -= 1; }
+    if (end == 0) { return true; }
+    let trimmed = path.substr(0, end);
+    let base = cli.base_name(trimmed);
+    return base == "." || base == "..";
+}
+
+func remove_entry(path: string, recursive: bool, force: bool, dir_ok: bool, verbose: bool) -> error {
+    if (is_dot_or_root(path)) {
+        return error(f"cannot remove '{path}': Is a directory or reserved path");
+    }
+    let info, err = os.lstat(path);
+    if (err != nil) {
+        if (force && err.kind() == os.Kind.NOT_FOUND) { return nil; }
+        return err;
+    }
+    if (info.is_dir()) {
+        if (recursive) {
+            let names = try os.list_dir(path);
+            for name in names {
+                let child = cli.join(path, name);
+                try remove_entry(child, true, force, dir_ok, verbose);
+            }
+            let rc: i32 = 0;
+            unsafe { rc = rmdir(path); }
+            if (rc != 0) { return os.remove(path); }
+            if (verbose) { println(f"removed directory '{path}'"); }
+            return nil;
+        }
+        if (dir_ok) {
+            let rc: i32 = 0;
+            unsafe { rc = rmdir(path); }
+            if (rc != 0) { return os.remove(path); }
+            if (verbose) { println(f"removed directory '{path}'"); }
+            return nil;
+        }
+        return error(f"cannot remove '{path}': Is a directory");
+    }
+    let rc: i32 = 0;
+    unsafe { rc = unlink(path); }
+    if (rc != 0) {
+        let rm_err = os.remove(path);
+        if (rm_err != nil) {
+            if (force && rm_err.kind() == os.Kind.NOT_FOUND) { return nil; }
+            return rm_err;
+        }
+    }
+    if (verbose) { println(f"removed '{path}'"); }
+    return nil;
+}
+
+func main() -> int {
+    let options = cli.parse("rm", "[-frRdv] file...", "frRdv");
+    let force = options.has("f");
+    let recursive = options.has("r") || options.has("R");
+    let dir_ok = options.has("d");
+    let verbose = options.has("v");
+    if (options.args.len() == 0) {
+        if (force) { return 0; }
+        cli.fail("rm", "missing operand");
+    }
+    let status = 0;
+    for path in options.args {
+        let err = remove_entry(path, recursive, force, dir_ok, verbose);
+        if (err != nil) {
+            eprintln(f"rm: {err}");
+            status = 1;
+        }
+    }
+    return status;
+}

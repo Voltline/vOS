@@ -1,0 +1,121 @@
+// mv - Move (rename) files and directories, including across filesystems
+import os;
+import cli;
+
+extern "C" func rename(oldpath: string, newpath: string) -> i32;
+extern "C" func unlink(path: string) -> i32;
+extern "C" func rmdir(path: string) -> i32;
+extern "C" func symlink(target: string, linkpath: string) -> i32;
+extern "C" func __errno_location() -> rawptr<i32>;
+
+func c_errno() -> i32 {
+    unsafe {
+        let p = __errno_location();
+        return p.read();
+    }
+}
+
+func err_msg(src: string, dst: string, code: i32) -> error {
+    if (code == 2) { return error(f"cannot stat '{src}': No such file or directory"); }
+    if (code == 13) { return error(f"cannot move '{src}' to '{dst}': Permission denied"); }
+    if (code == 17) { return error(f"cannot move '{src}' to '{dst}': File exists"); }
+    if (code == 20) { return error(f"cannot move '{src}' to '{dst}': Not a directory"); }
+    if (code == 21) { return error(f"cannot overwrite directory '{dst}' with non-directory"); }
+    if (code == 39) { return error(f"cannot move '{src}' to '{dst}': Directory not empty"); }
+    return error(f"cannot move '{src}' to '{dst}': errno {code}");
+}
+
+func copy_and_remove(src: string, dst: string, force: bool) -> error {
+    let info = try os.lstat(src);
+    if (info.is_symlink()) {
+        let target = try os.readlink(src);
+        let dinfo, derr = os.lstat(dst);
+        if (derr == nil && !dinfo.is_dir()) {
+            unsafe { let _ = unlink(dst); }
+        }
+        let rc: i32 = 0;
+        unsafe { rc = symlink(target, dst); }
+        if (rc != 0) { return err_msg(src, dst, c_errno()); }
+        unsafe { rc = unlink(src); }
+        if (rc != 0) { return os.remove(src); }
+        return nil;
+    }
+    if (info.is_dir()) {
+        let err = os.mkdir(dst);
+        if (err != nil && !os.is_dir(dst)) { return err; }
+        let names = try os.list_dir(src);
+        for name in names {
+            try copy_and_remove(cli.join(src, name), cli.join(dst, name), force);
+        }
+        let _ = os.chmod(dst, info.mode & 4095);
+        let rc: i32 = 0;
+        unsafe { rc = rmdir(src); }
+        if (rc != 0) { return os.remove(src); }
+        return nil;
+    }
+    let data = try os.read_file(src);
+    if (force) {
+        let dinfo, derr = os.lstat(dst);
+        if (derr == nil && !dinfo.is_dir()) {
+            unsafe { let _ = unlink(dst); }
+        }
+    }
+    try os.write_file(dst, data);
+    let _ = os.chmod(dst, info.mode & 4095);
+    let rc: i32 = 0;
+    unsafe { rc = unlink(src); }
+    if (rc != 0) { return os.remove(src); }
+    return nil;
+}
+
+func move_one(src: string, dst: string, force: bool, no_clobber: bool, verbose: bool) -> error {
+    let _, serr = os.lstat(src);
+    if (serr != nil) { return error(f"cannot stat '{src}': No such file or directory"); }
+    if (no_clobber) {
+        let _, derr = os.lstat(dst);
+        if (derr == nil) { return nil; }
+    }
+    let rc: i32 = 0;
+    unsafe { rc = rename(src, dst); }
+    if (rc != 0) {
+        let code = c_errno();
+        if (code == 18) { // EXDEV: copy across filesystems and remove source
+            try copy_and_remove(src, dst, force);
+        } else {
+            return err_msg(src, dst, code);
+        }
+    }
+    if (verbose) { println(f"renamed '{src}' -> '{dst}'"); }
+    return nil;
+}
+
+func main() -> int {
+    let options = cli.parse("mv", "[-fnvi] source... dest", "fnvi");
+    let mode = options.last("fni");
+    let force = mode != "n";
+    let no_clobber = mode == "n";
+    let verbose = options.has("v");
+    let n = options.args.len();
+    if (n < 2) { cli.fail("mv", "missing file operand"); }
+
+    let last = options.args[n - 1];
+    let last_is_dir = os.is_dir(last);
+    if (n > 2 && !last_is_dir) {
+        cli.fail("mv", f"target '{last}' is not a directory");
+    }
+
+    let status = 0;
+    for (let i = 0; i + 1 < n; i += 1) {
+        let src = options.args[i];
+        let dst = last;
+        if (last_is_dir) {
+            dst = cli.join(last, cli.base_name(src));
+        }
+        let err = move_one(src, dst, force, no_clobber, verbose);
+        if (err != nil) {
+            eprintln(f"mv: {err}");
+            status = 1;
+        }
+    }
+    return status;
+}
