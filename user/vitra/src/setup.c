@@ -1,6 +1,6 @@
 // setup.c - triangle setup: snaps the vertices to 28.4 fixed point, builds the three edge
 // functions with the top-left fill rule, the bounding box, and the planes that interpolate
-// depth, 1/w, and each varying/w across the screen, then bins the triangle
+// depth, 1/w, and each varying/w across the screen
 #include "internal.h"
 
 #include <math.h>
@@ -20,7 +20,8 @@ static void plane(float out[3], const float x[3], const float y[3], const float 
     out[2] = b;
 }
 
-void vt_setup_triangle(vt_pass *pass, uint32_t draw, const vt_wvertex *v0, const vt_wvertex *v1, const vt_wvertex *v2, bool front)
+void vt_setup_triangle(vt_tri_sink *sink, const vt_pass *pass, uint32_t draw, const vt_wvertex *v0,
+                       const vt_wvertex *v1, const vt_wvertex *v2, bool front)
 {
     const vt_draw *d = &pass->draws[draw];
     const vt_wvertex *v[3] = {v0, v1, v2};
@@ -49,14 +50,14 @@ void vt_setup_triangle(vt_pass *pass, uint32_t draw, const vt_wvertex *v0, const
     if (maxx > d->scissor[2] - 1) maxx = d->scissor[2] - 1;
     if (maxy > d->scissor[3] - 1) maxy = d->scissor[3] - 1;
     if (minx > maxx || miny > maxy) return;
-    if (pass->ntris == pass->cap_tris) {
-        uint32_t cap = pass->cap_tris ? pass->cap_tris * 2 : 256;
-        vt_tri *t = realloc(pass->tris, (size_t)cap * sizeof(*t));
-        if (!t) { pass->error = VITRA_ERROR_OUT_OF_MEMORY; return; }
-        pass->tris = t;
-        pass->cap_tris = cap;
+    if (sink->n == sink->cap) {
+        uint32_t cap = sink->cap ? sink->cap * 2 : 320;
+        vt_tri *t = realloc(sink->tris, (size_t)cap * sizeof(*t));
+        if (!t) { sink->failed = true; return; }
+        sink->tris = t;
+        sink->cap = cap;
     }
-    vt_tri *t = &pass->tris[pass->ntris];
+    vt_tri *t = &sink->tris[sink->n];
     for (int i = 0; i < 3; i++) {
         int j = i, k = (i + 1) % 3;
         int64_t dx = X[k] - X[j], dy = Y[k] - Y[j];
@@ -86,5 +87,5 @@ void vt_setup_triangle(vt_pass *pass, uint32_t draw, const vt_wvertex *v0, const
     }
     t->draw = draw;
     t->front = front;
-    vt_bin_triangle(pass, pass->ntris++);
+    sink->n++;
 }

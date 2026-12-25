@@ -208,7 +208,9 @@ static void pass_free(vt_pass *p)
     }
     free(p->bins);
     free(p->draws);
-    free(p->tris);
+    for (uint32_t i = 0; i < p->nblocks; i++) free(p->blocks[i]);
+    free(p->blocks);
+    free(p->tri);
     memset(p, 0, sizeof(*p));
 }
 

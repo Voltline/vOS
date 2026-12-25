@@ -3,6 +3,7 @@
 // wide in x and y, so that nothing past the guard band reaches the 28.4 fixed-point setup.
 #include "internal.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #define GUARD 64.0f
@@ -59,7 +60,8 @@ static void to_window(const vt_draw *d, const cvert *c, vt_wvertex *w, uint32_t 
     memcpy(w->var, c->var, nvar * sizeof(float));
 }
 
-static void triangle(vt_pass *pass, uint32_t draw, const vt_vertex *a, const vt_vertex *b, const vt_vertex *c)
+static void triangle(vt_tri_sink *sink, const vt_pass *pass, uint32_t draw, const vt_vertex *a, const vt_vertex *b,
+                     const vt_vertex *c)
 {
     const vt_draw *d = &pass->draws[draw];
     const vitra_pipeline_desc *p = &d->pipeline->d;
@@ -97,7 +99,39 @@ static void triangle(vt_pass *pass, uint32_t draw, const vt_vertex *a, const vt_
     bool ccw = area < 0.0f;                 // counter-clockwise in clip space, where y points up
     bool front = p->front_face == VITRA_CCW ? ccw : !ccw;
     if ((p->cull == VITRA_CULL_BACK && !front) || (p->cull == VITRA_CULL_FRONT && front)) return;
-    for (int i = 1; i + 1 < n; i++) vt_setup_triangle(pass, draw, &w[0], &w[i], &w[i + 1], front);
+    for (int i = 1; i + 1 < n; i++) vt_setup_triangle(sink, pass, draw, &w[0], &w[i], &w[i + 1], front);
+}
+
+#define CHUNK 256                // triangles per job
+
+typedef struct {
+    const vt_pass *pass;
+    uint32_t draw;
+    const vt_vertex *verts;
+    const uint32_t *list;
+    uint32_t per, per_tris;     // vertices and triangles per instance
+    uint32_t total;             // triangles in the draw
+    bool strip;
+    vt_tri_sink *sinks;
+} assemble_job;
+
+static void assemble_chunk(void *ctx, uint32_t job, vt_worker *w)
+{
+    (void)w;
+    assemble_job *j = ctx;
+    vt_tri_sink *sink = &j->sinks[job];
+    uint32_t end = (job + 1) * CHUNK < j->total ? (job + 1) * CHUNK : j->total;
+    for (uint32_t t = job * CHUNK; t < end; t++) {
+        uint32_t k = t / j->per_tris, i = t % j->per_tris;
+        const uint32_t *l = j->list + (size_t)k * j->per;
+        const vt_vertex *v = j->verts;
+        if (j->strip) {
+            if (i & 1) triangle(sink, j->pass, j->draw, &v[l[i + 1]], &v[l[i]], &v[l[i + 2]]);
+            else triangle(sink, j->pass, j->draw, &v[l[i]], &v[l[i + 1]], &v[l[i + 2]]);
+        } else {
+            triangle(sink, j->pass, j->draw, &v[l[3 * i]], &v[l[3 * i + 1]], &v[l[3 * i + 2]]);
+        }
+    }
 }
 
 void vt_assemble(vt_pass *pass, uint32_t draw, const vt_vertex *verts, const uint32_t *list, uint32_t nlist)
@@ -105,15 +139,42 @@ void vt_assemble(vt_pass *pass, uint32_t draw, const vt_vertex *verts, const uin
     const vt_draw *d = &pass->draws[draw];
     uint32_t per = d->call.count;           // vertices per instance
     if (per == 0) return;
-    for (uint32_t base = 0; base + per <= nlist; base += per) {
-        const uint32_t *l = list + base;
-        if (d->pipeline->d.topology == VITRA_TRIANGLE_STRIP) {
-            for (uint32_t i = 0; i + 2 < per; i++) {
-                if (i & 1) triangle(pass, draw, &verts[l[i + 1]], &verts[l[i]], &verts[l[i + 2]]);
-                else triangle(pass, draw, &verts[l[i]], &verts[l[i + 1]], &verts[l[i + 2]]);
-            }
-        } else {
-            for (uint32_t i = 0; i + 2 < per; i += 3) triangle(pass, draw, &verts[l[i]], &verts[l[i + 1]], &verts[l[i + 2]]);
+    bool strip = d->pipeline->d.topology == VITRA_TRIANGLE_STRIP;
+    uint32_t per_tris = strip ? (per >= 3 ? per - 2 : 0) : per / 3;
+    uint32_t total = per_tris * (nlist / per);
+    if (total == 0) return;
+    uint32_t chunks = (total + CHUNK - 1) / CHUNK;
+    vt_tri_sink *sinks = calloc(chunks, sizeof(*sinks));
+    if (!sinks) { pass->error = VITRA_ERROR_OUT_OF_MEMORY; return; }
+    assemble_job job = {pass, draw, verts, list, per, per_tris, total, strip, sinks};
+    vt_pool_run(pass->dev->pool, chunks, assemble_chunk, &job);
+    // Keep each chunk's storage and point at its triangles: copying them would cost more than setup
+    uint32_t added = 0;
+    for (uint32_t c = 0; c < chunks; c++) added += sinks[c].n;
+    bool ok = pass->error == VITRA_OK;
+    if (ok && pass->ntris + added > pass->cap_tris) {
+        uint32_t cap = pass->cap_tris ? pass->cap_tris : 1024;
+        while (cap < pass->ntris + added) cap *= 2;
+        vt_tri **t = realloc(pass->tri, (size_t)cap * sizeof(*t));
+        if (t) { pass->tri = t; pass->cap_tris = cap; } else ok = false;
+    }
+    if (ok && pass->nblocks + chunks > pass->cap_blocks) {
+        uint32_t cap = pass->cap_blocks ? pass->cap_blocks : 64;
+        while (cap < pass->nblocks + chunks) cap *= 2;
+        vt_tri **bl = realloc(pass->blocks, (size_t)cap * sizeof(*bl));
+        if (bl) { pass->blocks = bl; pass->cap_blocks = cap; } else ok = false;
+    }
+    for (uint32_t c = 0; c < chunks; c++) {
+        vt_tri_sink *s = &sinks[c];
+        if (s->failed) ok = false;
+        if (!ok) { free(s->tris); continue; }
+        if (!s->tris) continue;
+        pass->blocks[pass->nblocks++] = s->tris;
+        for (uint32_t i = 0; i < s->n; i++) {
+            pass->tri[pass->ntris] = &s->tris[i];
+            vt_bin_triangle(pass, pass->ntris++);
         }
     }
+    if (!ok) pass->error = VITRA_ERROR_OUT_OF_MEMORY;
+    free(sinks);
 }

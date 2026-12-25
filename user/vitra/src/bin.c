@@ -14,7 +14,7 @@ static int64_t edge_max(const vt_tri *t, int i, int x0, int y0, int x1, int y1)
 
 void vt_bin_triangle(vt_pass *pass, uint32_t index)
 {
-    const vt_tri *t = &pass->tris[index];
+    const vt_tri *t = pass->tri[index];
     int tx0 = t->minx / VT_TILE, tx1 = t->maxx / VT_TILE;
     int ty0 = t->miny / VT_TILE, ty1 = t->maxy / VT_TILE;
     for (int ty = ty0; ty <= ty1; ty++) {

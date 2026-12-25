@@ -141,7 +141,7 @@ typedef struct {                // a triangle after setup, as the tile rasterize
 } vt_tri;
 
 typedef struct {                // one tile's triangles, in submission order
-    uint32_t *tri;              // indices into vt_pass.tris
+    uint32_t *tri;              // indices into vt_pass.tri
     uint32_t count, cap;
 } vt_bin;
 
@@ -152,8 +152,10 @@ typedef struct {
     int tiles_x, tiles_y;
     vt_draw *draws;
     uint32_t ndraws, cap_draws;
-    vt_tri *tris;
+    vt_tri **tri;               // every set-up triangle in submission order, pointing into blocks
     uint32_t ntris, cap_tris;
+    vt_tri **blocks;            // the storage of the triangles (one block per assembly chunk)
+    uint32_t nblocks, cap_blocks;
     vt_bin *bins;               // [tiles_x * tiles_y]
     vitra_result error;
 } vt_pass;
@@ -184,12 +186,20 @@ void vt_pool_destroy(vt_pool *pool);
 vitra_result vt_shade_vertices(vt_pass *pass, const vt_draw *d, vt_vertex **out, uint32_t **list, uint32_t *nlist);
 
 // clip.c (V2): assembles triangles from `list` (3 per triangle for TRIANGLES, a strip for
-// TRIANGLE_STRIP), clips them, culls them, applies the viewport, and calls vt_setup_triangle
-// for each one that is left, in order.
+// TRIANGLE_STRIP), clips them, culls them, applies the viewport, and sets up each one that is
+// left. Runs in chunks on all workers, each into its own vt_tri_sink; then appends the chunks'
+// triangles to pass->tri in order and bins them, so the result does not depend on the workers.
 void vt_assemble(vt_pass *pass, uint32_t draw, const vt_vertex *verts, const uint32_t *list, uint32_t nlist);
 
-// setup.c (V3): makes a vt_tri from three window-space vertices and bins it (bin.c)
-void vt_setup_triangle(vt_pass *pass, uint32_t draw, const vt_wvertex *v0, const vt_wvertex *v1, const vt_wvertex *v2, bool front);
+typedef struct {                // set-up triangles of one chunk, in order
+    vt_tri *tris;
+    uint32_t n, cap;
+    bool failed;                // out of memory
+} vt_tri_sink;
+
+// setup.c (V3): makes a vt_tri from three window-space vertices and appends it to `sink`
+void vt_setup_triangle(vt_tri_sink *sink, const vt_pass *pass, uint32_t draw, const vt_wvertex *v0,
+                       const vt_wvertex *v1, const vt_wvertex *v2, bool front);
 
 // bin.c (V3): adds triangle `tri` to the bins of the tiles its bounding box touches
 void vt_bin_triangle(vt_pass *pass, uint32_t tri);

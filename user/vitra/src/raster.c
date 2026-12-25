@@ -11,7 +11,7 @@ void vt_raster_tile(vt_pass *pass, uint32_t tile, vt_worker *w)
     vitra_fs_quad q;
     static const float lx[4] = {0.5f, 1.5f, 0.5f, 1.5f}, ly[4] = {0.5f, 0.5f, 1.5f, 1.5f};
     for (uint32_t n = 0; n < bin->count; n++) {
-        const vt_tri *t = &pass->tris[bin->tri[n]];
+        const vt_tri *t = pass->tri[bin->tri[n]];
         const vt_draw *d = &pass->draws[t->draw];
         int x0 = t->minx > tl->x0 ? t->minx : tl->x0;
         int y0 = t->miny > tl->y0 ? t->miny : tl->y0;
