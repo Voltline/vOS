@@ -73,6 +73,8 @@ The arguments follow:
 | 5 | `GET_CLIPBOARD` | new callback id. Its `CLIPBOARD_DATA` carries the clipboard's text. |
 | 6 | `WATCH_WINDOWS` | From now on the client gets `TOPLEVEL` and `TOPLEVEL_GONE` for every client's normal windows, starting with those already shown. |
 | 7 | `ACTIVATE` | toplevel handle: show the window if minimized, raise it, and give it the keyboard |
+| 8 | `SET_ACTIVE_SESSION` | uid (or `-1` for the greeter only). Root only (`SO_PEERCRED`). |
+| 9 | `END_SESSION` | uid: disconnect remaining clients belonging to that user. Root only (`SO_PEERCRED`). |
 
 The formats are `XRGB8888` (1) and `ARGB8888` (2, premultiplied alpha, blended over what is behind). The descriptor of `CREATE_BUFFER` must be a memfd sealed with `F_SEAL_SHRINK` and at least `stride * height` bytes long. The seal keeps the server's mapping from losing pages while it reads them.
 
@@ -85,12 +87,12 @@ The formats are `XRGB8888` (1) and `ARGB8888` (2, premultiplied alpha, blended o
 
 | Opcode | Event | Arguments |
 |---|---|---|
-| 0 | `WELCOME` | version, screen width, screen height |
+| 0 | `WELCOME` | version, screen width, screen height, scale (screen pixels per point; see HiDPI below) |
 | 1 | `ERROR` | object, code, message. The server disconnects after sending it. |
 | 2 | `DELETE_ID` | id |
 | 3 | `TOPLEVEL` | handle, state, app id, title: a normal window appeared or changed. State bits: focused 1, minimized 2. |
 | 4 | `TOPLEVEL_GONE` | handle |
-| 5 | `SCREEN` | width, height: the screen changed size |
+| 5 | `SCREEN` | width, height, scale: the screen changed size |
 
 The error codes are:
 
@@ -119,14 +121,15 @@ The error codes are:
 | 3 | `FRAME` | new callback id |
 | 4 | `COMMIT` | |
 | 5 | `SET_TITLE` | title |
-| 6 | `SET_ROLE` | role: normal 0, menu bar 1, Dock 2. Only before the window is first shown. |
+| 6 | `SET_ROLE` | role: normal 0, menu bar 1, Dock 2, greeter 3 (root only). Only before the window is first shown. |
 | 7 | `SET_APP_ID` | app id: the program, for docks (both client libraries send the program's name) |
 | 8 | `SET_CURSOR` | shape over the content: arrow 0, text 1, hand 2, none 3 |
 | 9 | `MINIMIZE` | |
+| 10 | `SET_SCALE` | pixels per point the buffers are drawn at, 1 to 4 (1 at first) |
 
 Attach, damage, and frame requests take effect together at the next `COMMIT`.
 
-**Roles.** The menu bar and the Dock are the desktop shell's windows. They have no frame, sit above all normal windows, and take pointer input but never the keyboard. The server places them: the menu bar at the top left (it should be as wide as the screen), the Dock centred on the bottom edge. New, moved, and zoomed normal windows stay in the free area between them. Bars usually use `ARGB8888` buffers to look translucent.
+**Roles.** The menu bar and the Dock are the desktop shell's windows. They have no frame, sit above all normal windows, and take pointer input but never the keyboard. The server places them: the menu bar at the top left (it should be as wide as the screen), the Dock centred on the bottom edge. New, moved, and zoomed normal windows stay in the free area between them. Bars usually use `ARGB8888` buffers to look translucent. The greeter role (`ROLE_GREETER = 3`, root only) covers the login, lock, and user-switcher screen and receives the keyboard when `active_uid == -1`.
 
 **Events**
 
@@ -167,8 +170,16 @@ Attach, damage, and frame requests take effect together at the next `COMMIT`.
 4. The server renders at most about 60 times a second, from a one-shot `timerfd`:
    1. It composites only the damaged parts of the screen into a back buffer: wallpaper, then windows from bottom to top with their decorations.
    2. It copies those parts to the mapped framebuffer.
-   3. It calls `FBIOPAN_DISPLAY`.
+   3. It sends the rectangle around them to the display with `VOSFB_FLUSH`, without waiting (`FBIOPAN_DISPLAY`, which sends the whole screen, on kernels without it).
 5. After the frame is on screen, the server sends `DONE` for each `FRAME` callback. A client that draws on each `DONE` runs at the display's rate, about 57 frames a second in QEMU. Windows that are not shown get `DONE` right away.
+
+## HiDPI
+
+The server draws its decorations, shadows, and the cursor at a scale: screen pixels per point. It is 2 on screens of at least 2560x1600 pixels (`make run-gui` on a Mac starts at 2880x1800), 1 otherwise, or what `vdisplay --scale N` says. Clients learn it from `WELCOME` and `SCREEN`.
+
+A window's buffers are drawn at scale 1 unless the client says otherwise with `SET_SCALE`. The server enlarges a buffer drawn below the screen's scale, each pixel becoming a square of screen pixels. Programs that know nothing of scales, such as SDL programs, thus keep their size in points. For such a window, `CONFIGURE` sizes and pointer positions are in its buffer pixels.
+
+A client that sends `SET_SCALE` with the screen's scale draws pixel for pixel, and all its sizes and positions are screen pixels. `vterm`, `vshell`, and `vclock` do this: they open fonts at size times the scale, and draw with `paint.Canvas`, whose `scale` multiplies positions given in points.
 
 ## Input
 
@@ -193,6 +204,35 @@ Translation rules:
 
 - Caps Lock swaps the case of letters.
 - Ctrl with a letter gives the control character.
+
+## Sessions
+
+`vsession` runs as root alongside `vdisplay` and listens on `/run/vos-session` (`SOCK_SEQPACKET`, mode `0666`). It uses the same 8-byte header and little-endian argument framing as `/run/vos-display` (object id `1`). Every peer is identified via `SO_PEERCRED`.
+
+### Requests (client -> `vsession`)
+
+| Opcode | Request | Arguments | Caller |
+|---|---|---|---|
+| 0 | `LIST_USERS` | | any (replies with `USER` events + `USERS_DONE`) |
+| 1 | `AUTHENTICATE` | name, password | root / greeter only (`AUTH_OK` or `AUTH_FAILED`) |
+| 2 | `LOCK` | | active session user or root |
+| 3 | `LOG_OUT` | | active session user or root |
+| 4 | `SWITCH_USER` | | active session user or root |
+| 5 | `RESTART` | | active session user or root / greeter |
+| 6 | `SHUT_DOWN` | | active session user or root / greeter |
+| 7 | `GREETER_HELLO` | | root only (registers greeter; replies `SHOW_LOGIN` or `SHOW_LOCK`) |
+
+### Events (`vsession` -> client)
+
+| Opcode | Event | Arguments |
+|---|---|---|
+| 0 | `USER` | uid, logged_in (0/1), name, full_name (GECOS) |
+| 1 | `AUTH_OK` | uid |
+| 2 | `AUTH_FAILED` | message |
+| 3 | `SHOW_LOGIN` | |
+| 4 | `SHOW_LOCK` | uid, name |
+| 5 | `USERS_DONE` | |
+| 6 | `SESSION_ERROR` | code, message |
 
 ## Client libraries
 

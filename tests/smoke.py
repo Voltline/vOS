@@ -586,13 +586,14 @@ USERS_COMMANDS = [
     ("U17=root", "exit\n"),
     (PROMPT, "deluser --remove-home alice; cat /etc/passwd /etc/shadow /etc/group | grep -c alice | sed s/^/U10=/; "
              "ls /home | tr '\\n' ' ' | sed 's/^/U11=/'; echo\n"),
+    (PROMPT, "/usr/vos/bin/session_test\n"),
     (PROMPT, "exit\n"),
 ]
 USERS_REQUIRED = ["U1=/home/alice:/bin/fish", "U2=alice", "U3=-rw------- root -rwsr-xr-x root ", "U4=noshadow",
                   "U5=nowrite", "U6=nokill", "U7=noexe", "U8=/bin/busybox", "U9=alice", "su: incorrect password",
                   "U12=ok", "U13=refused", "U10=0", "U11=calc.vl vos ",
                   "U14=uid=1001(alice) gid=1001(alice) groups=1001(alice)",
-                  "U15=root", "U16=denied", "U17=root"]
+                  "U15=root", "U16=denied", "U17=root", "[TEST] session_test: PASS"]
 
 
 # ===== Graphics and input (Phase 20): QEMU gets a GPU, a keyboard, a tablet, and a QMP socket =====

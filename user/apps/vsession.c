@@ -1,0 +1,857 @@
+// FILE: user/apps/vsession.c
+// vOS session daemon (Phase 23 step G1).
+// Listens on /run/vos-session (SOCK_SEQPACKET, 0666) using the same framing as /run/vos-display.
+// Authenticates users against /etc/shadow, manages per-user sessions (/run/user/<uid>, vshell,
+// ~/.config/vos/autostart), switches the active session on vdisplay via SO_PEERCRED-authorized
+// SET_ACTIVE_SESSION / END_SESSION requests, and handles lock, logout, user switching, restart,
+// and shutdown.
+
+#define _GNU_SOURCE
+
+#include <crypt.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <grp.h>
+#include <poll.h>
+#include <pwd.h>
+#include <shadow.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#ifndef SO_PEERCRED
+#define SO_PEERCRED 17
+#endif
+
+// Wire protocol constants (docs/display-protocol.md).
+#define PROTO_HEADER          8
+#define PROTO_MAX_MESSAGE     4096
+#define PROTO_DISPLAY_OBJ     1
+
+// Display server requests sent by vsession (root only).
+#define DP_HELLO              0
+#define DP_SET_ACTIVE_SESSION 8
+#define DP_END_SESSION        9
+#define DP_VERSION            1
+
+// Session requests (client -> vsession).
+#define SESS_LIST_USERS       0
+#define SESS_AUTHENTICATE     1
+#define SESS_LOCK             2
+#define SESS_LOG_OUT          3
+#define SESS_SWITCH_USER      4
+#define SESS_RESTART          5
+#define SESS_SHUT_DOWN        6
+#define SESS_GREETER_HELLO    7
+
+// Session events (vsession -> client).
+#define EV_USER               0
+#define EV_AUTH_OK            1
+#define EV_AUTH_FAILED        2
+#define EV_SHOW_LOGIN         3
+#define EV_SHOW_LOCK          4
+#define EV_USERS_DONE         5
+#define EV_SESSION_ERROR      6
+
+#define MAX_CLIENTS           32
+#define MAX_SESSIONS          16
+
+struct msg_buf {
+    uint8_t data[PROTO_MAX_MESSAGE];
+    size_t len;
+};
+
+struct client {
+    int fd;
+    uid_t uid;
+    pid_t pid;
+    bool is_greeter;
+};
+
+struct session {
+    bool active;
+    uid_t uid;
+    gid_t gid;
+    char name[64];
+    pid_t shell_pid;
+};
+
+static const char *opt_socket = "/run/vos-session";
+static const char *opt_display = "/run/vos-display";
+static const char *opt_autologin = NULL;
+static bool opt_no_display = false;
+static bool opt_no_spawn = false;
+
+static volatile sig_atomic_t running = 1;
+static volatile sig_atomic_t child_exited = 0;
+
+static int listen_fd = -1;
+static int display_fd = -1;
+static struct client clients[MAX_CLIENTS];
+static struct session sessions[MAX_SESSIONS];
+static int32_t active_uid = -1;   // -1 = locked / login screen
+static int32_t locked_uid = -1;   // >= 0 when locked for a specific user
+static pid_t greeter_pid = -1;
+
+static void on_term(int sig)
+{
+    (void)sig;
+    running = 0;
+}
+
+static void on_chld(int sig)
+{
+    (void)sig;
+    child_exited = 1;
+}
+
+static void write_u16_le(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v & 0xff);
+    p[1] = (uint8_t)((v >> 8) & 0xff);
+}
+
+static void write_u32_le(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xff);
+    p[1] = (uint8_t)((v >> 8) & 0xff);
+    p[2] = (uint8_t)((v >> 16) & 0xff);
+    p[3] = (uint8_t)((v >> 24) & 0xff);
+}
+
+static uint16_t read_u16_le(const uint8_t *p)
+{
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t read_u32_le(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void msg_init(struct msg_buf *m, uint32_t obj, uint16_t op)
+{
+    memset(m->data, 0, PROTO_HEADER);
+    write_u32_le(m->data, obj);
+    write_u16_le(m->data + 4, op);
+    m->len = PROTO_HEADER;
+}
+
+static bool msg_i32(struct msg_buf *m, int32_t v)
+{
+    if (m->len + 4 > PROTO_MAX_MESSAGE) {
+        return false;
+    }
+    write_u32_le(m->data + m->len, (uint32_t)v);
+    m->len += 4;
+    return true;
+}
+
+static bool msg_str(struct msg_buf *m, const char *s)
+{
+    size_t n = s ? strlen(s) : 0;
+    size_t padded = ((n + 3) / 4) * 4;
+    if (m->len + 4 + padded > PROTO_MAX_MESSAGE) {
+        return false;
+    }
+    write_u32_le(m->data + m->len, (uint32_t)n);
+    m->len += 4;
+    if (n > 0) {
+        memcpy(m->data + m->len, s, n);
+    }
+    if (padded > n) {
+        memset(m->data + m->len + n, 0, padded - n);
+    }
+    m->len += padded;
+    return true;
+}
+
+static int msg_send(int fd, struct msg_buf *m)
+{
+    if (fd < 0) {
+        return -1;
+    }
+    write_u16_le(m->data + 6, (uint16_t)m->len);
+    ssize_t n = send(fd, m->data, m->len, MSG_NOSIGNAL);
+    return n == (ssize_t)m->len ? 0 : -1;
+}
+
+static bool read_str(const uint8_t *data, size_t size, size_t *off, char *out, size_t out_cap)
+{
+    if (*off + 4 > size) {
+        return false;
+    }
+    uint32_t n = read_u32_le(data + *off);
+    *off += 4;
+    size_t padded = ((size_t)(n + 3) / 4) * 4;
+    if (*off + padded > size || n >= out_cap) {
+        return false;
+    }
+    if (n > 0) {
+        memcpy(out, data + *off, n);
+    }
+    out[n] = '\0';
+    *off += padded;
+    return true;
+}
+
+static bool const_time_eq(const char *a, const char *b)
+{
+    size_t la = strlen(a), lb = strlen(b);
+    if (la != lb) {
+        return false;
+    }
+    unsigned char diff = 0;
+    for (size_t i = 0; i < la; i++) {
+        diff |= (unsigned char)(a[i] ^ b[i]);
+    }
+    return diff == 0;
+}
+
+static bool verify_password(const char *user, const char *password)
+{
+    if (!user || !user[0] || !password) {
+        return false;
+    }
+    const struct spwd *sp = getspnam(user);
+    if (!sp || !sp->sp_pwdp || !sp->sp_pwdp[0] || sp->sp_pwdp[0] == '!' || sp->sp_pwdp[0] == '*') {
+        return false;
+    }
+    const char *hash = crypt(password, sp->sp_pwdp);
+    if (!hash) {
+        return false;
+    }
+    return const_time_eq(hash, sp->sp_pwdp);
+}
+
+static void display_disconnect(void)
+{
+    if (display_fd >= 0) {
+        close(display_fd);
+        display_fd = -1;
+    }
+}
+
+static bool display_connect(void)
+{
+    if (opt_no_display) {
+        return false;
+    }
+    if (display_fd >= 0) {
+        return true;
+    }
+    int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return false;
+    }
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", opt_display);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return false;
+    }
+    struct msg_buf m;
+    msg_init(&m, PROTO_DISPLAY_OBJ, DP_HELLO);
+    msg_i32(&m, DP_VERSION);
+    if (msg_send(fd, &m) != 0) {
+        close(fd);
+        return false;
+    }
+    uint8_t reply[PROTO_MAX_MESSAGE];
+    struct pollfd pf = {.fd = fd, .events = POLLIN};
+    if (poll(&pf, 1, 500) <= 0 || recv(fd, reply, sizeof(reply), 0) < PROTO_HEADER) {
+        close(fd);
+        return false;
+    }
+    display_fd = fd;
+    return true;
+}
+
+static void display_drain(void)
+{
+    if (display_fd < 0) {
+        return;
+    }
+    uint8_t buf[PROTO_MAX_MESSAGE];
+    for (;;) {
+        ssize_t n = recv(display_fd, buf, sizeof(buf), MSG_DONTWAIT);
+        if (n == 0) {
+            display_disconnect();
+            return;
+        }
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                return;
+            }
+            display_disconnect();
+            return;
+        }
+        // Ignore older vdisplay ERROR replies before C5 implements opcodes 8/9.
+    }
+}
+
+static void display_send_session_op(uint16_t op, int32_t uid)
+{
+    if (opt_no_display || !display_connect()) {
+        return;
+    }
+    struct msg_buf m;
+    msg_init(&m, PROTO_DISPLAY_OBJ, op);
+    msg_i32(&m, uid);
+    if (msg_send(display_fd, &m) != 0) {
+        display_disconnect();
+        return;
+    }
+    display_drain();
+}
+
+static struct session *find_session(uid_t uid)
+{
+    for (int i = 0; i < MAX_SESSIONS; i++) {
+        if (sessions[i].active && sessions[i].uid == uid) {
+            return &sessions[i];
+        }
+    }
+    return NULL;
+}
+
+static void notify_greeters(uint16_t op, int32_t uid, const char *name)
+{
+    struct msg_buf m;
+    msg_init(&m, PROTO_DISPLAY_OBJ, op);
+    if (op == EV_SHOW_LOCK) {
+        msg_i32(&m, uid);
+        msg_str(&m, name ? name : "");
+    }
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (clients[i].fd >= 0 && clients[i].is_greeter) {
+            msg_send(clients[i].fd, &m);
+        }
+    }
+}
+
+static bool ensure_runtime_dir(uid_t uid, gid_t gid, char *out, size_t cap)
+{
+    if (mkdir("/run/user", 0755) != 0 && errno != EEXIST) {
+        return false;
+    }
+    chmod("/run/user", 0755);
+    snprintf(out, cap, "/run/user/%u", (unsigned)uid);
+    if (mkdir(out, 0700) != 0 && errno != EEXIST) {
+        return false;
+    }
+    if (chown(out, uid, gid) != 0 || chmod(out, 0700) != 0) {
+        return false;
+    }
+    return true;
+}
+
+static void run_autostart(const char *home)
+{
+    char path[256];
+    snprintf(path, sizeof(path), "%s/.config/vos/autostart", home);
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        return;
+    }
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        const char *p = line;
+        while (*p == ' ' || *p == '\t') {
+            p++;
+        }
+        if (!*p || *p == '#') {
+            continue;
+        }
+        pid_t pid = fork();
+        if (pid == 0) {
+            execl("/bin/sh", "sh", "-c", p, (char *)NULL);
+            _exit(127);
+        }
+    }
+    fclose(f);
+}
+
+static bool start_user_session(const struct passwd *pw)
+{
+    struct session *s = find_session(pw->pw_uid);
+    if (s) {
+        active_uid = (int32_t)pw->pw_uid;
+        locked_uid = -1;
+        display_send_session_op(DP_SET_ACTIVE_SESSION, active_uid);
+        return true;
+    }
+
+    int slot = -1;
+    for (int i = 0; i < MAX_SESSIONS; i++) {
+        if (!sessions[i].active) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        return false;
+    }
+
+    char runtime_dir[64];
+    if (!ensure_runtime_dir(pw->pw_uid, pw->pw_gid, runtime_dir, sizeof(runtime_dir))) {
+        return false;
+    }
+
+    pid_t pid = -1;
+    if (!opt_no_spawn) {
+        pid = fork();
+        if (pid < 0) {
+            return false;
+        }
+        if (pid == 0) {
+            setsid();
+            if (initgroups(pw->pw_name, pw->pw_gid) != 0 || setgid(pw->pw_gid) != 0 || setuid(pw->pw_uid) != 0) {
+                _exit(126);
+            }
+            const char *home = pw->pw_dir && pw->pw_dir[0] ? pw->pw_dir : "/";
+            const char *shell = pw->pw_shell && pw->pw_shell[0] ? pw->pw_shell : "/bin/sh";
+            setenv("HOME", home, 1);
+            setenv("USER", pw->pw_name, 1);
+            setenv("LOGNAME", pw->pw_name, 1);
+            setenv("SHELL", shell, 1);
+            setenv("PATH", "/usr/vos/bin:/usr/bin:/bin", 1);
+            setenv("XDG_RUNTIME_DIR", runtime_dir, 1);
+            setenv("VOS_DISPLAY", opt_display, 1);
+            if (chdir(home) != 0) {
+                (void)!chdir("/");
+            }
+            run_autostart(home);
+            int log_fd = open("/tmp/vshell.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+            if (log_fd >= 0) {
+                dup2(log_fd, 1);
+                dup2(log_fd, 2);
+                if (log_fd > 2) {
+                    close(log_fd);
+                }
+            }
+            execl("/usr/bin/vshell", "vshell", (char *)NULL);
+            _exit(127);
+        }
+    }
+
+    s = &sessions[slot];
+    s->active = true;
+    s->uid = pw->pw_uid;
+    s->gid = pw->pw_gid;
+    snprintf(s->name, sizeof(s->name), "%s", pw->pw_name);
+    s->shell_pid = pid;
+    active_uid = (int32_t)pw->pw_uid;
+    locked_uid = -1;
+    display_send_session_op(DP_SET_ACTIVE_SESSION, active_uid);
+    return true;
+}
+
+static void end_user_session(uid_t uid)
+{
+    struct session *s = find_session(uid);
+    if (!s) {
+        return;
+    }
+    if (s->shell_pid > 0) {
+        kill(-s->shell_pid, SIGTERM);
+    }
+    s->active = false;
+    s->shell_pid = -1;
+    display_send_session_op(DP_END_SESSION, (int32_t)uid);
+    if (active_uid == (int32_t)uid) {
+        active_uid = -1;
+        locked_uid = -1;
+        display_send_session_op(DP_SET_ACTIVE_SESSION, -1);
+        notify_greeters(EV_SHOW_LOGIN, -1, NULL);
+    } else if (locked_uid == (int32_t)uid) {
+        locked_uid = -1;
+        notify_greeters(EV_SHOW_LOGIN, -1, NULL);
+    }
+}
+
+static void spawn_greeter(void)
+{
+    if (opt_no_spawn || access("/usr/bin/vgreeter", X_OK) != 0) {
+        return;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        setenv("PATH", "/usr/vos/bin:/usr/bin:/bin", 1);
+        setenv("VOS_DISPLAY", opt_display, 1);
+        execl("/usr/bin/vgreeter", "vgreeter", (char *)NULL);
+        _exit(127);
+    }
+    if (pid > 0) {
+        greeter_pid = pid;
+    }
+}
+
+static void send_error(int fd, int32_t code, const char *msg)
+{
+    struct msg_buf m;
+    msg_init(&m, PROTO_DISPLAY_OBJ, EV_SESSION_ERROR);
+    msg_i32(&m, code);
+    msg_str(&m, msg);
+    msg_send(fd, &m);
+}
+
+static void handle_list_users(int fd)
+{
+    setpwent();
+    struct passwd *pw;
+    while ((pw = getpwent()) != NULL) {
+        if (pw->pw_uid != 0 && (pw->pw_uid < 1000 || pw->pw_uid >= 65000)) {
+            continue;
+        }
+        char full[128];
+        snprintf(full, sizeof(full), "%s", pw->pw_gecos ? pw->pw_gecos : "");
+        char *comma = strchr(full, ',');
+        if (comma) {
+            *comma = '\0';
+        }
+        struct msg_buf m;
+        msg_init(&m, PROTO_DISPLAY_OBJ, EV_USER);
+        msg_i32(&m, (int32_t)pw->pw_uid);
+        msg_i32(&m, find_session(pw->pw_uid) ? 1 : 0);
+        msg_str(&m, pw->pw_name);
+        msg_str(&m, full);
+        msg_send(fd, &m);
+    }
+    endpwent();
+    struct msg_buf done;
+    msg_init(&done, PROTO_DISPLAY_OBJ, EV_USERS_DONE);
+    msg_send(fd, &done);
+}
+
+static bool can_control_session(const struct client *c)
+{
+    return c->uid == 0 || (active_uid >= 0 && (uid_t)active_uid == c->uid);
+}
+
+static void handle_request(struct client *c, const uint8_t *buf, size_t size)
+{
+    if (size < PROTO_HEADER) {
+        send_error(c->fd, 1, "short message");
+        return;
+    }
+    uint32_t obj = read_u32_le(buf);
+    uint16_t op = read_u16_le(buf + 4);
+    if (obj != PROTO_DISPLAY_OBJ) {
+        send_error(c->fd, 1, "invalid object");
+        return;
+    }
+    size_t off = PROTO_HEADER;
+    switch (op) {
+    case SESS_LIST_USERS:
+        handle_list_users(c->fd);
+        break;
+    case SESS_GREETER_HELLO:
+        if (c->uid != 0) {
+            send_error(c->fd, 2, "greeter requires root");
+            return;
+        }
+        c->is_greeter = true;
+        if (locked_uid >= 0) {
+            struct session *s = find_session((uid_t)locked_uid);
+            struct msg_buf m;
+            msg_init(&m, PROTO_DISPLAY_OBJ, EV_SHOW_LOCK);
+            msg_i32(&m, locked_uid);
+            msg_str(&m, s ? s->name : "");
+            msg_send(c->fd, &m);
+        } else {
+            struct msg_buf m;
+            msg_init(&m, PROTO_DISPLAY_OBJ, EV_SHOW_LOGIN);
+            msg_send(c->fd, &m);
+        }
+        break;
+    case SESS_AUTHENTICATE: {
+        if (c->uid != 0) {
+            send_error(c->fd, 2, "authentication requires root");
+            return;
+        }
+        char name[64], password[128];
+        if (!read_str(buf, size, &off, name, sizeof(name)) ||
+            !read_str(buf, size, &off, password, sizeof(password))) {
+            send_error(c->fd, 1, "bad AUTHENTICATE arguments");
+            return;
+        }
+        bool ok = verify_password(name, password);
+        memset(password, 0, sizeof(password));
+        if (!ok) {
+            struct msg_buf m;
+            msg_init(&m, PROTO_DISPLAY_OBJ, EV_AUTH_FAILED);
+            msg_str(&m, "incorrect password");
+            msg_send(c->fd, &m);
+            return;
+        }
+        const struct passwd *pw = getpwnam(name);
+        if (!pw || !start_user_session(pw)) {
+            struct msg_buf m;
+            msg_init(&m, PROTO_DISPLAY_OBJ, EV_AUTH_FAILED);
+            msg_str(&m, "cannot start session");
+            msg_send(c->fd, &m);
+            return;
+        }
+        struct msg_buf m;
+        msg_init(&m, PROTO_DISPLAY_OBJ, EV_AUTH_OK);
+        msg_i32(&m, (int32_t)pw->pw_uid);
+        msg_send(c->fd, &m);
+        break;
+    }
+    case SESS_LOCK: {
+        if (!can_control_session(c) || active_uid < 0) {
+            send_error(c->fd, 2, "cannot lock session");
+            return;
+        }
+        struct session *s = find_session((uid_t)active_uid);
+        locked_uid = active_uid;
+        active_uid = -1;
+        display_send_session_op(DP_SET_ACTIVE_SESSION, -1);
+        notify_greeters(EV_SHOW_LOCK, locked_uid, s ? s->name : "");
+        break;
+    }
+    case SESS_LOG_OUT: {
+        // Any logged-in user may end their own session (even if switched away); root may end active.
+        uid_t target = (uid_t)-1;
+        if (c->uid == 0) {
+            target = active_uid >= 0 ? (uid_t)active_uid : (uid_t)-1;
+        } else if (find_session(c->uid)) {
+            target = c->uid;
+        } else {
+            send_error(c->fd, 2, "cannot log out");
+            return;
+        }
+        if (target != (uid_t)-1) {
+            end_user_session(target);
+        }
+        break;
+    }
+    case SESS_SWITCH_USER:
+        if (!can_control_session(c)) {
+            send_error(c->fd, 2, "cannot switch user");
+            return;
+        }
+        active_uid = -1;
+        locked_uid = -1;
+        display_send_session_op(DP_SET_ACTIVE_SESSION, -1);
+        notify_greeters(EV_SHOW_LOGIN, -1, NULL);
+        break;
+    case SESS_RESTART:
+        if (!can_control_session(c) && !c->is_greeter) {
+            send_error(c->fd, 2, "permission denied");
+            return;
+        }
+        kill(1, SIGTERM);
+        break;
+    case SESS_SHUT_DOWN:
+        if (!can_control_session(c) && !c->is_greeter) {
+            send_error(c->fd, 2, "permission denied");
+            return;
+        }
+        kill(1, SIGUSR2);
+        break;
+    default:
+        send_error(c->fd, 1, "unknown opcode");
+        break;
+    }
+}
+
+static void reap_children(void)
+{
+    int status;
+    pid_t pid;
+    while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
+        if (pid == greeter_pid) {
+            greeter_pid = -1;
+        }
+        for (int i = 0; i < MAX_SESSIONS; i++) {
+            if (sessions[i].active && sessions[i].shell_pid == pid) {
+                end_user_session(sessions[i].uid);
+                break;
+            }
+        }
+    }
+}
+
+static void close_client(struct client *c)
+{
+    if (c->fd >= 0) {
+        close(c->fd);
+        c->fd = -1;
+    }
+    c->is_greeter = false;
+}
+
+static void accept_client(void)
+{
+    int fd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC);
+    if (fd < 0) {
+        return;
+    }
+    struct ucred uc;
+    socklen_t ulen = sizeof(uc);
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &uc, &ulen) != 0) {
+        close(fd);
+        return;
+    }
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (clients[i].fd < 0) {
+            clients[i].fd = fd;
+            clients[i].uid = uc.uid;
+            clients[i].pid = uc.pid;
+            clients[i].is_greeter = false;
+            return;
+        }
+    }
+    close(fd);
+}
+
+int main(int argc, char **argv)
+{
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--autologin") == 0 && i + 1 < argc) {
+            opt_autologin = argv[++i];
+        } else if (strcmp(argv[i], "--socket") == 0 && i + 1 < argc) {
+            opt_socket = argv[++i];
+        } else if (strcmp(argv[i], "--display") == 0 && i + 1 < argc) {
+            opt_display = argv[++i];
+        } else if (strcmp(argv[i], "--no-display") == 0) {
+            opt_no_display = true;
+        } else if (strcmp(argv[i], "--no-spawn") == 0) {
+            opt_no_spawn = true;
+        } else {
+            fprintf(stderr, "usage: vsession [--autologin USER] [--socket PATH] [--display PATH] [--no-display] [--no-spawn]\n");
+            return 2;
+        }
+    }
+
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        clients[i].fd = -1;
+    }
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_term;
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+    sa.sa_handler = on_chld;
+    sigaction(SIGCHLD, &sa, NULL);
+
+    listen_fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    if (listen_fd < 0) {
+        perror("vsession: socket");
+        return 1;
+    }
+    unlink(opt_socket);
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", opt_socket);
+    if (bind(listen_fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
+        chmod(opt_socket, 0666) != 0 ||
+        listen(listen_fd, 16) != 0) {
+        perror("vsession: listen");
+        close(listen_fd);
+        return 1;
+    }
+
+    if (!opt_no_display) {
+        display_connect();
+    }
+
+    if (opt_autologin) {
+        const struct passwd *pw = getpwnam(opt_autologin);
+        if (pw) {
+            start_user_session(pw);
+        }
+    } else if (!opt_no_spawn && access("/usr/bin/vgreeter", X_OK) == 0) {
+        spawn_greeter();
+    } else if (!opt_no_spawn) {
+        // Fallback until vgreeter (Phase 23 step C5) exists: start root's desktop session.
+        const struct passwd *pw = getpwuid(0);
+        if (pw) {
+            start_user_session(pw);
+        }
+    }
+
+    printf("vsession: listening on %s\n", opt_socket);
+    fflush(stdout);
+
+    while (running) {
+        if (child_exited) {
+            child_exited = 0;
+            reap_children();
+        }
+        struct pollfd fds[MAX_CLIENTS + 2];
+        int map[MAX_CLIENTS + 2];
+        nfds_t nfds = 0;
+
+        fds[nfds].fd = listen_fd;
+        fds[nfds].events = POLLIN;
+        map[nfds++] = -1;
+
+        if (display_fd >= 0) {
+            fds[nfds].fd = display_fd;
+            fds[nfds].events = POLLIN;
+            map[nfds++] = -2;
+        }
+        for (int i = 0; i < MAX_CLIENTS; i++) {
+            if (clients[i].fd >= 0) {
+                fds[nfds].fd = clients[i].fd;
+                fds[nfds].events = POLLIN;
+                map[nfds++] = i;
+            }
+        }
+
+        int rc = poll(fds, nfds, 500);
+        if (rc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (rc == 0) {
+            continue;
+        }
+        for (nfds_t i = 0; i < nfds; i++) {
+            if (!(fds[i].revents & (POLLIN | POLLHUP | POLLERR))) {
+                continue;
+            }
+            if (map[i] == -1) {
+                accept_client();
+            } else if (map[i] == -2) {
+                display_drain();
+            } else {
+                struct client *c = &clients[map[i]];
+                uint8_t buf[PROTO_MAX_MESSAGE];
+                ssize_t n = recv(c->fd, buf, sizeof(buf), 0);
+                if (n <= 0) {
+                    close_client(c);
+                } else {
+                    handle_request(c, buf, (size_t)n);
+                }
+            }
+        }
+    }
+
+    display_disconnect();
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        close_client(&clients[i]);
+    }
+    close(listen_fd);
+    unlink(opt_socket);
+    return 0;
+}

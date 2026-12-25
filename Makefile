@@ -64,6 +64,8 @@ LIBC_TEST_STAMP     := $(BUILD_DIR)/libc-test/run-libc-test.sh
 POSIX_TEST_STAMP    := $(BUILD_DIR)/posix-test/run-posix-test.sh
 USER_DNS_TEST_ELF   := $(BUILD_DIR)/user_dns_test.elf
 USER_VPROF_ELF      := $(BUILD_DIR)/user_vprof.elf
+USER_VSESSION_ELF   := $(BUILD_DIR)/user_vsession.elf
+USER_SESSION_TEST_ELF := $(BUILD_DIR)/user_session_test.elf
 USER_DOAS_ELF       := $(BUILD_DIR)/user_doas.elf
 USER_DROPBEAR_ELF   := $(BUILD_DIR)/user_dropbear.elf
 TERMINFO_STAMP      := build/terminfo/x/xterm-256color
@@ -240,6 +242,8 @@ USER_ELFS := \
 	$(POSIX_TEST_STAMP) \
 	$(USER_DNS_TEST_ELF) \
 	$(USER_VPROF_ELF) \
+	$(USER_VSESSION_ELF) \
+	$(USER_SESSION_TEST_ELF) \
 	$(USER_DOAS_ELF) \
 	$(USER_DROPBEAR_ELF) \
 	$(TERMINFO_STAMP) \
@@ -408,6 +412,14 @@ $(USER_DNS_TEST_ELF): $(USER_DIR)/apps/dns_test.c $(USER_BASH_ELF) $(MUSL_LIBC) 
 	$(VOS_CC) -std=c11 -O2 -Wall -Wextra -Werror -I$(SYSROOT)/usr/include/ncurses $< -lncurses -o $@
 
 $(USER_VPROF_ELF): $(USER_DIR)/apps/vprof.c $(USER_DIR)/include/vos_fb.h $(MUSL_LIBC) $(BUILTINS_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -o $@
+
+$(USER_VSESSION_ELF): $(USER_DIR)/apps/vsession.c $(MUSL_LIBC) $(BUILTINS_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -o $@
+
+$(USER_SESSION_TEST_ELF): $(USER_DIR)/apps/session_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -o $@
 
@@ -624,6 +636,9 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--tree /usr/vos/posix-test=$(BUILD_DIR)/posix-test \
 		--file /usr/vos/bin/dns_test=$(USER_DNS_TEST_ELF) \
 		--file /usr/vos/bin/vprof=$(USER_VPROF_ELF) \
+		--file /usr/sbin/vsession=$(USER_VSESSION_ELF) \
+		--symlink /usr/bin/vsession=/usr/sbin/vsession \
+		--file /usr/vos/bin/session_test=$(USER_SESSION_TEST_ELF) \
 		--file /usr/bin/doas=$(USER_DOAS_ELF) \
 		--mode /usr/bin/doas=4755 \
 		--file /usr/bin/dropbearmulti=$(USER_DROPBEAR_ELF) \
@@ -700,9 +715,13 @@ run: $(QEMU_KERNEL) $(DISK_IMG)
 
 # The same machine with a display window, a keyboard, and a tablet (/dev/fb0, /dev/input/*).
 # The serial console stays in the terminal.
-GUI_DEVICES := -device virtio-gpu-device -device virtio-keyboard-device -device virtio-tablet-device
-# On macOS the display scales with the QEMU window (drag it larger, or go full screen), so the
-# 1280x800 screen is not tiny on a Retina display. GUI_DISPLAY= turns this off.
+# The screen starts at 1440x900 points: on a Mac at twice the pixels (2880x1800), which vdisplay
+# draws at scale 2 so that it is sharp on a Retina display. GUI_SIZE=WxH picks another size.
+GUI_SIZE ?= $(shell [ "$$(uname -s)" = "Darwin" ] && echo 2880x1800 || echo 1440x900)
+GUI_DEVICES := -device virtio-gpu-device,xres=$(word 1,$(subst x, ,$(GUI_SIZE))),yres=$(word 2,$(subst x, ,$(GUI_SIZE))) \
+	-device virtio-keyboard-device -device virtio-tablet-device
+# On macOS the picture scales with the QEMU window (drag it larger, or go full screen).
+# GUI_DISPLAY= turns this off.
 GUI_DISPLAY ?= $(shell [ "$$(uname -s)" = "Darwin" ] && echo "-display cocoa,zoom-to-fit=on,zoom-interpolation=on")
 run-gui: $(QEMU_KERNEL) $(DISK_IMG)
 	$(QEMU) -serial mon:stdio $(filter-out -nographic,$(QEMU_FLAGS)) $(GUI_DEVICES) $(GUI_DISPLAY)
