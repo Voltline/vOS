@@ -622,7 +622,7 @@ A windowed desktop for vOS, with the window server written in vLang. QEMU on the
 
 ### Phase 22: Conformance, Services, and Speed (In Progress)
 
-Gemini develops this phase while Claude works on Phases 20 and 21; [work-split.md](work-split.md) assigns the steps and the files. It takes over items 2 and 4 of the Next Horizons below.
+Conformance, system services, native compiler performance, and additional first-party vLang utilities, taking over items 2 and 4 of the Next Horizons below.
 
 **Step 1: conformance (Done).** musl `libc-test` (`63e36e9`, functional + regression suites: 134 standalone static tests) and the Open POSIX Test Suite (`1.5.2`, 370 dynamically linked core kernel/POSIX tests across signals, timers, mmap, mqueue, semaphores, and pthreads) are built for vOS (`toolchain/build_libc_test.sh`, `toolchain/build_posix_test.sh`) and run on both architectures.
 - **musl `libc-test` (2026-12-25):**
@@ -641,11 +641,21 @@ Gemini develops this phase while Claude works on Phases 20 and 21; [work-split.m
 - Dropbear 2024.86 (`toolchain/build_dropbear.sh`, multi-call static binary: `dropbear`, `dbclient`/`ssh`, `dropbearkey`, `scp`). `/etc/rc` generates `/etc/dropbear/dropbear_ed25519_host_key` on first boot and starts `dropbear -p 22`; `make run` forwards `127.0.0.1:2222` to port 22 (`SSH_PORT=2222`). Covered by the `ssh` smoke group (loopback `ssh` as `root` and `vos`, `scp`, forwarded banner check, and host-key persistence across reboot).
 - OpenDoas 6.8.2 (`toolchain/build_doas.sh`, setuid `/usr/bin/doas`, `/etc/doas.conf` permitting `:users` as root and `nopass root`). Covered by the `users` smoke group.
 
-**Step 4: faster native compiling.**
-- clang built at `-O2` with ThinLTO, linked with mimalloc.
-- Precompiled libc++ headers, with `-include-pch` documented.
-- clang's pages kept in the page cache between runs.
-- Timings measured before and after, against the numbers in section 7.
+**Step 4: faster native compiling (Done).**
+- **LRU page cache + cached `vfs_pread` (`kernel/fs/vfs.c`):** switched page cache eviction from LIFO to LRU (`last_used` / `cache_clock`) and routed regular disk reads (`DEV_DISK && VNODE_FILE`) through `cache_load()`, keeping hot `clang` pages and libc++ headers in RAM across runs.
+- **Precompiled libc++ headers (`toolchain/vos_std.hpp`, `toolchain/build_libcxx_pch.sh`):** relocatable PCHs (`/usr/include/c++/v1/vos_std.hpp.pch` for `-O0` and `vos_std.O2.hpp.pch` for `-O2`, ~15–16 MiB each) built with the matching LLVM 19.1.7 host frontend and `-fpch-validate-input-files-content` enabled in `clang++.cfg`/`c++.cfg`. Documented in `README.md` and covered in the `clang` smoke group.
+- **Native `clang`, `llc`, and `ld.lld` at `-O2` + ThinLTO + `mimalloc` (`toolchain/build_mimalloc.sh`, `toolchain/build_llvm_tree.sh`):** switched the LLVM cross-build from `MinSizeRel` to `-O2` with `-DLLVM_ENABLE_LTO=Thin` and linked `mimalloc` 2.1.7 (`mimalloc.o`, 64 MiB arena reserve for 512 MiB guests) as the allocator (`clang` binary: 66 MiB RISC-V, 77 MiB AArch64; disk image: 320 / 346 of 512 MiB).
+- **Before / after timings** (`<iostream>` + `<vector>` + `<string>`, 80,431 preprocessed lines, Apple Silicon host, 2026-12-25):
+
+  | Benchmark | RISC-V before (Sec. 7) | RISC-V after (warm) | AArch64 before (HVF) | AArch64 after (warm) |
+  |---|---:|---:|---:|---:|
+  | `clang++ --version` | 1.5 s | **0.12 s** (0.45 s cold) | 0.21 s (cold) | **0.00 s** (0.17 s cold) |
+  | Preprocess (`-E`) | 8.3 s | **1.64 s** (1.97 s cold) | 0.26–0.38 s | **0.10 s** (0.28 s cold) |
+  | Compile + link (`-O0`, no PCH) | 20.6 s | **10.59 s** | 0.8–1.06 s | **0.72 s** |
+  | Compile + link (`-O2`, no PCH) | 20.8 s | **10.08 s** | 0.6–0.79 s | **0.43 s** |
+  | Compile + link (`-O0`, `-include-pch`) | — | **2.79 s** (3.04 s cold) | — | **0.12 s** (0.24 s cold) |
+  | Compile + link (`-O2`, `-include-pch`) | — | **3.13 s** (3.31 s cold) | — | **0.13 s** (0.26 s cold) |
+  | Link only (`.o` → ELF) | 1.0 s | **0.27 s** | — | **0.01 s** |
 
 **Step 5: more vLang commands.** `mv`, `rm`, `ln`, `du`, `df`, and a simple `grep`, which replace their BusyBox applets.
 
@@ -666,6 +676,10 @@ The target is the mandatory part of **POSIX.1-2024** plus threads, `mmap`, and j
    - A terminfo database.
 3. **fish 4:** it is written in Rust and needs a Rust target for vOS first.
 4. **Later:** an SSH server (it needs Step 3's TCP), `sudo` or OpenDoas, and DNS configuration from DHCP.
+5. **`Visor` (first-party vOS-only dual-layer UI framework in vLang):** shipped exclusively in vOS's sysroot (not in cross-platform vLang), pairing a UIKit-style imperative/low-level control layer (`visor.kit`: explicit `View`/`Layer` tree, manual `frame` and constraint layout, dirty-rect rendering, full event/focus chain, direct 2D/`Vitra` canvas hooks over `vdisplay` + FreeType) with a SwiftUI-style declarative reactive MVVM layer (`visor`: `State`/`Binding`/`Observable` ViewModel + incremental reconciler mapping directly onto the same `View` tree with seamless escape hatches). Phased: **V1** (`visor.core`: window, runloop, events, dirty-rect backend) → **V2** (`visor.kit`: layout and core widgets) → **V3** (`visor`: declarative reactive MVVM) → **V4** (`Vitra` backend, animations, and desktop apps). Supported via general-purpose vLang proposals (user generics/traits, named/default arguments, trailing/receiver closures, property wrappers/decorators) rather than UI-specific compiler syntax.
+6. **High-performance computing in vLang (layered concurrency + SIMD):**
+   - *Layered concurrency* (avoiding an opaque Go-style M:N runtime for systems code): **L0** hardware/OS primitives (`Atomic<T>` with explicit memory orderings, OS `Thread` with affinity/priority, futex-backed `Mutex`/`RwLock`/`Barrier`), **L1** data-parallel and customizable work-stealing executors (scoped threads, `parallel_for`/`parallel_reduce` for `Vitra` and compilers), **L2** message passing (`Channel<T>`, `select`, lightweight async tasks on pluggable executors).
+   - *SIMD and vector ISA support:* portable fixed-width vector types (`f32x4`/`f32x8`/`f32x16`, `mask<N>`) lowered directly to LLVM vector IR (x86_64 AVX2/AVX-512, AArch64 NEON/SVE, RISC-V RVV), plus `@target_feature(...)` runtime CPU dispatch, architecture-specific intrinsics modules, and explicit alignment (`@align(64)`).
 
 In parallel, first-party vLang tools keep replacing BusyBox applets, next `cp`, `mv`, `rm`, `sort`, and `find`.
 

@@ -96,10 +96,14 @@ if [ ! -x "${TBLGEN_BIN}" ] || [ ! -x "${CLANG_TBLGEN}" ]; then
 fi
 
 # 3. The cross build
-echo "==> Configuring the ${VOS_ARCH} LLVM tree (llc, lld, clang)"
+echo "==> Configuring the ${VOS_ARCH} LLVM tree (llc, lld, clang: -O2, ThinLTO, mimalloc)"
 "${CMAKE_BIN}" -G Ninja -S "${LLVM_REPO}/llvm" -B "${TARGET_BUILD}" \
     -DCMAKE_TOOLCHAIN_FILE="${VOS_CMAKE_TOOLCHAIN}" \
-    -DCMAKE_BUILD_TYPE=MinSizeRel \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_C_FLAGS_RELEASE="-O2 -DNDEBUG" \
+    -DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG" \
+    -DLLVM_ENABLE_LTO=Thin \
+    -DCMAKE_EXE_LINKER_FLAGS="${SYSROOT_USR}/lib/mimalloc.o" \
     -DLLVM_TABLEGEN="${TBLGEN_BIN}" \
     -DCLANG_TABLEGEN="${CLANG_TBLGEN}" \
     -DLLVM_HOST_TRIPLE="${TRIPLE}" \
@@ -177,8 +181,12 @@ for part in crtbegin crtend; do
 done
 # Programs link dynamically against /usr/lib/libc.so (the dynamic linker) like on Linux; -static
 # still gives a static one.
-for drv in clang clang++; do
-    printf '%s\n' '# vOS: dynamic linking by default; pass -static for a static program' > "${OUT_ROOT}/bin/${TRIPLE}-${drv}.cfg"
+printf '%s\n' '# vOS: dynamic linking by default; pass -static for a static program' > "${OUT_ROOT}/bin/${TRIPLE}-clang.cfg"
+for drv in clang++ c++; do
+    printf '%s\n%s\n' \
+        '# vOS: dynamic linking by default; pass -static for a static program' \
+        '-fpch-validate-input-files-content' \
+        > "${OUT_ROOT}/bin/${TRIPLE}-${drv}.cfg"
 done
 # clang++ links -lc++ only, so libc++.a is a linker script that adds libc++abi.
 cp "${SYSROOT_USR}/lib/libc++.a" "${OUT_ROOT}/lib/libc++_static.a"

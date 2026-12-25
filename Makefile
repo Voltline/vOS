@@ -91,6 +91,7 @@ USER_ETC            := $(shell find $(USER_DIR)/etc $(USER_DIR)/root -type f -no
 MUSL_LIBC    := $(SYSROOT)/usr/lib/libc.a
 BUILTINS_LIB := $(SYSROOT)/usr/lib/libclang_rt.builtins.a
 LIBCXX_LIB   := $(SYSROOT)/usr/lib/libc++.a
+MIMALLOC_OBJ := $(SYSROOT)/usr/lib/mimalloc.o
 LLVM_CORE_LIB := $(SYSROOT)/usr/llvm/lib/libLLVMCore.a
 VLANGRT_LIB  := $(SYSROOT)/usr/lib/libvlangrt.a
 
@@ -299,9 +300,12 @@ $(BUILTINS_LIB): $(MUSL_LIBC)
 $(LIBCXX_LIB): $(MUSL_LIBC) $(BUILTINS_LIB)
 	./toolchain/build_libcxx.sh
 
+$(MIMALLOC_OBJ): $(MUSL_LIBC) toolchain/build_mimalloc.sh
+	./toolchain/build_mimalloc.sh
+
 # llc, lld, clang, and the LLVM libraries the native vlangc links come from one LLVM build tree.
 LLVM_STAMP := $(BUILD_DIR)/llvm-tree.stamp
-$(LLVM_STAMP): toolchain/build_llvm_tree.sh $(LIBCXX_LIB)
+$(LLVM_STAMP): toolchain/build_llvm_tree.sh $(LIBCXX_LIB) $(MIMALLOC_OBJ)
 	./toolchain/build_llvm_tree.sh
 	touch $@
 
