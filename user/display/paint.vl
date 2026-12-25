@@ -55,6 +55,19 @@ func root(v: f64) -> f64 {
 func imin(a: int, b: int) -> int { if (a < b) { return a; } return b; }
 func imax(a: int, b: int) -> int { if (a > b) { return a; } return b; }
 
+// How much of a pixel, whose centre is (dx, dy) into a corner square of side r, lies inside the
+// quarter superellipse: from the distance along the radius, which is close enough for one pixel
+func corner_cover(dx: f64, dy: f64, r: f64) -> f64 {
+    let u = dx / r;
+    let v = dy / r;
+    let f = u * u * u * u + v * v * v * v;
+    if (f <= 0.0) { return 1.0; }
+    // The curve's point in this direction is at r / f^(1/4) from the corner's centre
+    let d = root(dx * dx + dy * dy);
+    let edge = d / root(root(f));
+    return clamp01(edge - d + 0.5);
+}
+
 pub class Canvas {
     let w: int;
     let h: int;
@@ -77,14 +90,18 @@ pub class Canvas {
         this.px[at] = over(premul(color, a), this.px[at]);
     }
 
-    // A rounded rectangle; radius 0 gives square corners
+    // A rounded rectangle; radius 0 gives square corners. The corners are G2-continuous
+    // (quarter superellipses, |x|^4 + |y|^4 = 1) reaching 1.6 * radius along each edge, so they
+    // look about as round as a circular arc of that radius, without its visible kink.
     func round_rect(x: int, y: int, w: int, h: int, radius: f64, color: u32, alpha: int) {
         this.round_rect_shaded(x, y, w, h, radius, color, color, alpha);
     }
 
     // The same with a vertical gradient from top to bottom
     func round_rect_shaded(x: int, y: int, w: int, h: int, radius: f64, top: u32, bottom: u32, alpha: int) {
-        let r = radius;
+        let r = radius * 1.6;
+        let half = f64(imin(w, h)) / 2.0;
+        if (r > half) { r = half; }
         let x0 = f64(x);
         let y0 = f64(y);
         let x1 = f64(x + w);
@@ -100,7 +117,7 @@ pub class Canvas {
                 if (cx < x0 + r) { dx = x0 + r - cx; } else if (cx > x1 - r) { dx = cx - (x1 - r); }
                 if (cy < y0 + r) { dy = y0 + r - cy; } else if (cy > y1 - r) { dy = cy - (y1 - r); }
                 let cover = 1.0;
-                if (dx > 0.0 && dy > 0.0) { cover = clamp01(r - root(dx * dx + dy * dy) + 0.5); }
+                if (dx > 0.0 && dy > 0.0) { cover = corner_cover(dx, dy, r); }
                 this.blend(qx, py, color, alpha, cover);
             }
         }

@@ -42,7 +42,7 @@ const EVENT_SIZE = 24;
 // Decorations: a light title bar with three round buttons on the left (close, minimize, zoom)
 // and the title in the middle, rounded corners, a hairline edge, and a soft shadow
 const TITLE = 28;
-const RADIUS = 10;          // of the frame's corners
+const RADIUS = 16;          // how far the frame's corner curve reaches along each edge
 const RESIZE = 5;           // the invisible band around a frame that resizes it
 const CORNER = 18;          // how far along the band from a corner both edges move
 const BUTTON = 12;          // diameter of the title bar buttons
@@ -381,7 +381,7 @@ class Server {
 
     // Tables for drawing
     let shadow_alpha: vector<int>;  // by squared distance from the shadow's core, 0-256
-    let corner_cover: vector<int>;  // RADIUS x RADIUS coverage of a rounded corner, 0-256
+    let corner_cover: vector<int>;  // RADIUS x RADIUS coverage of a corner, 0-256
 
     let damage: vector<Rect>;
     let armed: bool;
@@ -1604,18 +1604,22 @@ class Server {
             let t = 1.0 - d / f64(SHADOW);
             this.shadow_alpha[d2] = int(110.0 * t * t * t);
         }
-        // How much of each pixel of the top left corner lies inside a circle of RADIUS
+        // The corners are quarter superellipses, |x|^4 + |y|^4 = 1 scaled to RADIUS: unlike a
+        // circular arc, the curve meets the straight edges with matching curvature (G2), as on
+        // macOS. Each pixel's coverage comes from 4 x 4 samples.
         this.corner_cover = vector<int>(RADIUS * RADIUS, 256);
         let r = f64(RADIUS);
         for (let y = 0; y < RADIUS; y += 1) {
             for (let x = 0; x < RADIUS; x += 1) {
-                let dx = r - (f64(x) + 0.5);
-                let dy = r - (f64(y) + 0.5);
-                let d: f64 = 0.0;
-                unsafe { d = sqrt(dx * dx + dy * dy); }
-                let cover = r - d + 0.5;
-                let k = 256;
-                if (cover <= 0.0) { k = 0; } else if (cover < 1.0) { k = int(cover * 256.0); }
+                let inside = 0;
+                for (let sy = 0; sy < 4; sy += 1) {
+                    for (let sx = 0; sx < 4; sx += 1) {
+                        let dx = (r - (f64(x) + (f64(sx) + 0.5) / 4.0)) / r;
+                        let dy = (r - (f64(y) + (f64(sy) + 0.5) / 4.0)) / r;
+                        if (dx * dx * dx * dx + dy * dy * dy * dy <= 1.0) { inside += 1; }
+                    }
+                }
+                let k = inside * 16;
                 this.corner_cover[y * RADIUS + x] = k;
             }
         }

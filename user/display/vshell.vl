@@ -24,9 +24,8 @@ const BAR_H = 26;
 const ICON = 48;
 const GAP = 10;
 const PAD = 8;
-const DOT = 6;                  // room for the running dots below the icons
 const LIFT = 6;                 // the Dock floats this far above the bottom edge
-const DOCK_H = ICON + 2 * PAD + DOT + LIFT;
+const DOCK_H = ICON + 2 * PAD + LIFT;   // the same padding on every side of the icons
 const SEPARATOR = 13;           // between the pinned programs and the others
 
 const INK: u32 = 0x1d1d1f;
@@ -213,7 +212,8 @@ class Shell {
             draw_icon(c, this, item.app_id, x, PAD);
             if (i == this.pressed) { c.round_rect(x, PAD, ICON, ICON, 11.0, u32(0x000000), 70); }
             if (this.running(item.app_id)) {
-                c.disc(f64(x) + f64(ICON) / 2.0, f64(PAD + ICON) + 4.0, 2.0, u32(0x2a2a2e), 220);
+                // Centred in the padding below the icon
+                c.disc(f64(x) + f64(ICON) / 2.0, f64(PAD + ICON) + f64(PAD) / 2.0, 1.8, u32(0x2a2a2e), 220);
             }
         }
         this.dock.pixels().span().copy_from(c.px.span());
