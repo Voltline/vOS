@@ -640,7 +640,7 @@ A windowed desktop for vOS, with the window server written in vLang. QEMU on the
 **Later:** an OpenGL ES 2.0/3.0 compatibility layer on Vitra, so ported programs and SDL2's renderer can use it, then compute shaders.
 
 
-### Phase 22: Conformance, Services, and Speed (In Progress)
+### Phase 22: Conformance, Services, and Speed (Done)
 
 Conformance, system services, native compiler performance, and additional first-party vLang utilities, taking over items 2 and 4 of the Next Horizons below.
 
@@ -677,7 +677,7 @@ Conformance, system services, native compiler performance, and additional first-
   | Compile + link (`-O2`, `-include-pch`) | — | **3.13 s** (3.31 s cold) | — | **0.13 s** (0.26 s cold) |
   | Link only (`.o` → ELF) | 1.0 s | **0.27 s** | — | **0.01 s** |
 
-**Step 5: more vLang commands.** `mv`, `rm`, `ln`, `du`, `df`, and a simple `grep`, which replace their BusyBox applets.
+**Step 5: more vLang commands (Done).** First-party vLang implementations of `mv`, `rm`, `ln`, `du`, `df`, and `grep` (`user/apps/*.vl`) replace their BusyBox applets in `/bin`, alongside the existing `cat`, `head`, `ls`, `mkdir`, `tail`, `tee`, `tree`, `uniq`, and `wc`. `mv` falls back to recursive copy+remove across filesystems (`EXDEV`), `rm` refuses `/`/`.`/`..` and unlinks symlinks without descending into target directories, `ln` supports hard/symbolic links with `-f`/`-n`, `du` supports `-abchks` and `-d`, `df` reports `/proc/mounts` via `statvfs` (`-hkPi`), and `grep` uses musl `regcomp`/`regexec` for POSIX BRE/ERE (`-E`) plus `-F`/`-i`/`-v`/`-n`/`-c`/`-q`/`-l`/`-h`/`-H`/`-o`/`-w`/`-x`/`-e`. Covered in the `bash` and full dual-arch smoke suites.
 
 
 

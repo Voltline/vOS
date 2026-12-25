@@ -1,0 +1,429 @@
+// grep - Print lines that match patterns (POSIX BRE/ERE via musl regex)
+import os;
+
+const REG_EXTENDED: i32 = 1;
+const REG_ICASE: i32 = 2;
+const REG_NEWLINE: i32 = 4;
+const REG_NOSUB: i32 = 8;
+
+extern "C" func regcomp(preg: rawptr<u64>, pattern: string, cflags: i32) -> i32;
+extern "C" func regexec(preg: rawptr<u64>, text: string, nmatch: u64, pmatch: rawptr<i64>, eflags: i32) -> i32;
+extern "C" func regfree(preg: rawptr<u64>) -> void;
+extern "C" func calloc(nmemb: u64, size: u64) -> rawptr<void>;
+extern "C" func free(ptr: rawptr<void>) -> void;
+
+class GrepOpts {
+    let extended: bool;
+    let fixed: bool;
+    let icase: bool;
+    let invert: bool;
+    let line_num: bool;
+    let count_only: bool;
+    let quiet: bool;
+    let list_files: bool;
+    let no_filename: bool;
+    let with_filename: bool;
+    let only_matching: bool;
+    let word: bool;
+    let line_match: bool;
+    let patterns: vector<string>;
+    let files: vector<string>;
+}
+
+func is_word_byte(c: byte) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+func to_lower_ascii(s: string) -> string {
+    let out = "";
+    for c in s {
+        if (c >= 'A' && c <= 'Z') {
+            let lc: int = c + 32;
+            out += f"{lc:c}";
+        } else {
+            out += f"{c:c}";
+        }
+    }
+    return out;
+}
+
+func parse_args() -> GrepOpts {
+    let opts = new GrepOpts();
+    let args = os.args();
+    let only_files = false;
+    let i = 1;
+    while (i < args.len()) {
+        let arg = args[i];
+        if (!only_files && arg == "--") {
+            only_files = true;
+            i += 1;
+            continue;
+        }
+        if (!only_files && arg == "--help") {
+            println("usage: grep [-EFivncqlhHowx] [-e pattern] [pattern] [file...]");
+            os.exit(0);
+        }
+        if (!only_files && arg.len() >= 2 && arg[0] == '-' && arg[1] == '-') {
+            if (arg == "--color" || arg == "--color=auto" || arg == "--color=never" || arg == "--color=always") {
+                // Accept color flags from shell aliases (e.g. bash.bashrc) without altering plain output.
+            } else if (arg == "--extended-regexp") { opts.extended = true; }
+            else if (arg == "--fixed-strings") { opts.fixed = true; }
+            else if (arg == "--ignore-case") { opts.icase = true; }
+            else if (arg == "--invert-match") { opts.invert = true; }
+            else if (arg == "--line-number") { opts.line_num = true; }
+            else if (arg == "--count") { opts.count_only = true; }
+            else if (arg == "--quiet" || arg == "--silent") { opts.quiet = true; }
+            else if (arg == "--files-with-matches") { opts.list_files = true; }
+            else if (arg == "--no-filename") { opts.no_filename = true; opts.with_filename = false; }
+            else if (arg == "--with-filename") { opts.with_filename = true; opts.no_filename = false; }
+            else if (arg == "--only-matching") { opts.only_matching = true; }
+            else if (arg == "--word-regexp") { opts.word = true; }
+            else if (arg == "--line-regexp") { opts.line_match = true; }
+            else if (arg.find("--regexp=") == 0) {
+                opts.patterns.push(arg.substr(9, arg.len() - 9));
+            } else {
+                eprintln(f"grep: unknown option '{arg}'");
+                os.exit(2);
+            }
+            i += 1;
+            continue;
+        }
+        if (!only_files && arg.len() >= 2 && arg[0] == '-') {
+            let k = 1;
+            while (k < arg.len()) {
+                let c = arg[k];
+                if (c == 'E') { opts.extended = true; }
+                else if (c == 'F') { opts.fixed = true; }
+                else if (c == 'i') { opts.icase = true; }
+                else if (c == 'v') { opts.invert = true; }
+                else if (c == 'n') { opts.line_num = true; }
+                else if (c == 'c') { opts.count_only = true; }
+                else if (c == 'q') { opts.quiet = true; }
+                else if (c == 'l') { opts.list_files = true; }
+                else if (c == 'h') { opts.no_filename = true; opts.with_filename = false; }
+                else if (c == 'H') { opts.with_filename = true; opts.no_filename = false; }
+                else if (c == 'o') { opts.only_matching = true; }
+                else if (c == 'w') { opts.word = true; }
+                else if (c == 'x') { opts.line_match = true; }
+                else if (c == 'e') {
+                    let pat = arg.substr(k + 1, arg.len() - k - 1);
+                    if (pat == "") {
+                        i += 1;
+                        if (i >= args.len()) {
+                            eprintln("grep: option '-e' requires an argument");
+                            os.exit(2);
+                        }
+                        pat = args[i];
+                    }
+                    opts.patterns.push(pat);
+                    break;
+                } else {
+                    eprintln(f"grep: unknown option '-{c:c}'");
+                    os.exit(2);
+                }
+                k += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if (opts.patterns.len() == 0) {
+            opts.patterns.push(arg);
+        } else {
+            opts.files.push(arg);
+        }
+        i += 1;
+    }
+    if (opts.patterns.len() == 0) {
+        eprintln("grep: no pattern specified");
+        os.exit(2);
+    }
+    if (opts.files.len() == 0) {
+        opts.files.push("-");
+    }
+    return opts;
+}
+
+class CompiledPattern {
+    let fixed_pat: string;
+    let preg_raw: rawptr<void>;
+    let is_regex: bool;
+}
+
+func check_boundaries(line: string, start: int, end: int, word: bool, line_match: bool) -> bool {
+    if (line_match) {
+        return start == 0 && end == line.len();
+    }
+    if (word) {
+        if (start > 0 && is_word_byte(line[start - 1])) { return false; }
+        if (end < line.len() && is_word_byte(line[end])) { return false; }
+    }
+    return true;
+}
+
+func match_fixed_from(line: string, pat: string, from: int, icase: bool, word: bool, line_match: bool) -> (bool, int, int) {
+    let hay = line;
+    let needle = pat;
+    if (icase) {
+        hay = to_lower_ascii(line);
+        needle = to_lower_ascii(pat);
+    }
+    if (needle.len() == 0) {
+        if (check_boundaries(line, from, from, word, line_match)) {
+            return true, from, from;
+        }
+        return false, -1, -1;
+    }
+    let pos = from;
+    while (pos + needle.len() <= hay.len()) {
+        let sub = hay.substr(pos, hay.len() - pos);
+        let idx = sub.find(needle);
+        if (idx < 0) { return false, -1, -1; }
+        let start = pos + idx;
+        let end = start + needle.len();
+        if (check_boundaries(line, start, end, word, line_match)) {
+            return true, start, end;
+        }
+        pos = start + 1;
+    }
+    return false, -1, -1;
+}
+
+func match_regex_from(line: string, preg_raw: rawptr<void>, pmatch_raw: rawptr<void>, from: int, word: bool, line_match: bool) -> (bool, int, int) {
+    let pos = from;
+    while (pos <= line.len()) {
+        let sub = line.substr(pos, line.len() - pos);
+        let eflags: i32 = 0;
+        if (pos > 0) { eflags = 1; } // REG_NOTBOL
+        let rc: i32 = 1;
+        let so: i64 = -1;
+        let eo: i64 = -1;
+        unsafe {
+            let preg = rawptr<u64>(preg_raw);
+            let pmatch = rawptr<i64>(pmatch_raw);
+            rc = regexec(preg, sub, 1, pmatch, eflags);
+            if (rc == 0) {
+                let m = pmatch.as_span(2);
+                so = m[0];
+                eo = m[1];
+            }
+        }
+        if (rc != 0 || so < 0 || eo < so) { return false, -1, -1; }
+        let abs_so = pos + int(so);
+        let abs_eo = pos + int(eo);
+        if (check_boundaries(line, abs_so, abs_eo, word, line_match)) {
+            return true, abs_so, abs_eo;
+        }
+        if (abs_eo > pos) {
+            pos = abs_so + 1;
+        } else {
+            pos += 1;
+        }
+    }
+    return false, -1, -1;
+}
+
+func line_matches(line: string, compiled: vector<CompiledPattern>, opts: GrepOpts, pmatch_raw: rawptr<void>) -> bool {
+    for cp in compiled {
+        let ok = false;
+        let _so = 0;
+        let _eo = 0;
+        if (cp.is_regex) {
+            ok, _so, _eo = match_regex_from(line, cp.preg_raw, pmatch_raw, 0, opts.word, opts.line_match);
+        } else {
+            ok, _so, _eo = match_fixed_from(line, cp.fixed_pat, 0, opts.icase, opts.word, opts.line_match);
+        }
+        if (ok) { return true; }
+    }
+    return false;
+}
+
+func print_only_matches(line: string, compiled: vector<CompiledPattern>, opts: GrepOpts, pmatch_raw: rawptr<void>, prefix: string) -> void {
+    let pos = 0;
+    while (pos <= line.len()) {
+        let found = false;
+        let best_so = line.len() + 1;
+        let best_eo = line.len() + 1;
+        for cp in compiled {
+            let ok = false;
+            let so = 0;
+            let eo = 0;
+            if (cp.is_regex) {
+                ok, so, eo = match_regex_from(line, cp.preg_raw, pmatch_raw, pos, opts.word, opts.line_match);
+            } else {
+                ok, so, eo = match_fixed_from(line, cp.fixed_pat, pos, opts.icase, opts.word, opts.line_match);
+            }
+            if (ok && (so < best_so || (so == best_so && eo > best_eo))) {
+                found = true;
+                best_so = so;
+                best_eo = eo;
+            }
+        }
+        if (!found) { break; }
+        println(f"{prefix}{line.substr(best_so, best_eo - best_so)}");
+        if (best_eo > pos) { pos = best_eo; } else { pos += 1; }
+    }
+}
+
+func process_file(path: string, compiled: vector<CompiledPattern>, opts: GrepOpts, show_name: bool, pmatch_raw: rawptr<void>) -> (bool, bool) {
+    let file: os.File = nil;
+    let err: error = nil;
+    if (path == "-") {
+        file = os.stdin();
+    } else if (os.is_dir(path)) {
+        eprintln(f"grep: {path}: Is a directory");
+        return false, true;
+    } else {
+        file, err = os.open(path, "r");
+    }
+    if (err != nil) {
+        eprintln(f"grep: {err}");
+        return false, true;
+    }
+    defer {
+        if (path != "-") { file.close(); }
+    }
+
+    let pending = "";
+    let lineno: i64 = 0;
+    let count: i64 = 0;
+    let any_match = false;
+    let done = false;
+
+    while (!done) {
+        let chunk, rerr = file.read(16384);
+        if (rerr != nil) {
+            eprintln(f"grep: {rerr}");
+            return any_match, true;
+        }
+        let eof = chunk.len() == 0;
+        let data = pending + chunk;
+        let start = 0;
+        for (let i = 0; i < data.len(); i += 1) {
+            if (data[i] == '\n') {
+                let line = data.substr(start, i - start);
+                start = i + 1;
+                lineno += 1;
+                let matched = line_matches(line, compiled, opts, pmatch_raw);
+                if (opts.invert) { matched = !matched; }
+                if (matched) {
+                    any_match = true;
+                    count += 1;
+                    if (opts.quiet) { return true, false; }
+                    if (opts.list_files) {
+                        println(path);
+                        return true, false;
+                    }
+                    if (!opts.count_only) {
+                        let prefix = "";
+                        if (show_name) { prefix += f"{path}:"; }
+                        if (opts.line_num) { prefix += f"{lineno}:"; }
+                        if (opts.only_matching && !opts.invert) {
+                            print_only_matches(line, compiled, opts, pmatch_raw, prefix);
+                        } else {
+                            println(f"{prefix}{line}");
+                        }
+                    }
+                }
+            }
+        }
+        pending = data.substr(start, data.len() - start);
+        if (eof) {
+            if (pending.len() > 0) {
+                lineno += 1;
+                let matched = line_matches(pending, compiled, opts, pmatch_raw);
+                if (opts.invert) { matched = !matched; }
+                if (matched) {
+                    any_match = true;
+                    count += 1;
+                    if (opts.quiet) { return true, false; }
+                    if (opts.list_files) {
+                        println(path);
+                        return true, false;
+                    }
+                    if (!opts.count_only) {
+                        let prefix = "";
+                        if (show_name) { prefix += f"{path}:"; }
+                        if (opts.line_num) { prefix += f"{lineno}:"; }
+                        if (opts.only_matching && !opts.invert) {
+                            print_only_matches(pending, compiled, opts, pmatch_raw, prefix);
+                        } else {
+                            println(f"{prefix}{pending}");
+                        }
+                    }
+                }
+            }
+            done = true;
+        }
+    }
+
+    if (opts.count_only && !opts.quiet && !opts.list_files) {
+        if (show_name) { println(f"{path}:{count}"); }
+        else { println(f"{count}"); }
+    }
+    return any_match, false;
+}
+
+func main() -> int {
+    let opts = parse_args();
+    let compiled: vector<CompiledPattern> = [];
+    let cflags: i32 = 0;
+    if (opts.extended) { cflags = cflags | REG_EXTENDED; }
+    if (opts.icase) { cflags = cflags | REG_ICASE; }
+
+    for pat in opts.patterns {
+        let cp = new CompiledPattern();
+        if (opts.fixed) {
+            cp.fixed_pat = pat;
+            cp.is_regex = false;
+        } else {
+            let preg_raw = calloc(8, 8);
+            if (preg_raw == nil) {
+                eprintln("grep: out of memory");
+                return 2;
+            }
+            let rc: i32 = 0;
+            unsafe {
+                rc = regcomp(rawptr<u64>(preg_raw), pat, cflags);
+            }
+            if (rc != 0) {
+                unsafe { free(preg_raw); }
+                eprintln(f"grep: invalid regex '{pat}'");
+                return 2;
+            }
+            cp.preg_raw = preg_raw;
+            cp.is_regex = true;
+        }
+        compiled.push(cp);
+    }
+
+    let pmatch_raw = calloc(2, 8);
+    if (pmatch_raw == nil) {
+        eprintln("grep: out of memory");
+        return 2;
+    }
+
+    let show_name = opts.with_filename || (!opts.no_filename && opts.files.len() > 1);
+    let any_match = false;
+    let had_error = false;
+    for path in opts.files {
+        let matched, err = process_file(path, compiled, opts, show_name, pmatch_raw);
+        if (matched) { any_match = true; }
+        if (err) { had_error = true; }
+        if (matched && opts.quiet) { break; }
+    }
+
+    unsafe {
+        free(pmatch_raw);
+        for cp in compiled {
+            if (cp.is_regex) {
+                regfree(rawptr<u64>(cp.preg_raw));
+                free(cp.preg_raw);
+            }
+        }
+    }
+
+    if (any_match && opts.quiet) { return 0; }
+    if (had_error) { return 2; }
+    if (any_match) { return 0; }
+    return 1;
+}

@@ -1,0 +1,98 @@
+// du - Estimate file space usage
+import os;
+import cli;
+
+func format_human(kb: i64) -> string {
+    if (kb < 1024) { return f"{kb}K"; }
+    let mb = (kb + 512) / 1024;
+    if (mb < 1024) { return f"{mb}M"; }
+    let gb = (mb + 512) / 1024;
+    return f"{gb}G";
+}
+
+func print_size(amount: i64, path: string, human: bool, bytes: bool) -> void {
+    if (human) {
+        let kb = amount;
+        if (bytes) { kb = (amount + 1023) / 1024; }
+        println(f"{format_human(kb)}\t{path}");
+    } else {
+        println(f"{amount}\t{path}");
+    }
+}
+
+class DuState {
+    let show_all: bool;
+    let bytes: bool;
+    let human: bool;
+    let summarize: bool;
+    let max_depth: int;
+    let status: int;
+}
+
+func entry_usage(info: os.Stat, bytes: bool) -> i64 {
+    if (bytes) { return info.size; }
+    if (info.size <= 0) { return 0; }
+    return (info.size + 1023) / 1024;
+}
+
+func walk(path: string, depth: int, state: DuState) -> (i64, error) {
+    let info, err = os.lstat(path);
+    if (err != nil) {
+        return 0, err;
+    }
+    if (!info.is_dir()) {
+        let usage = entry_usage(info, state.bytes);
+        if (depth == 0 || (state.show_all && !state.summarize && (state.max_depth < 0 || depth <= state.max_depth))) {
+            print_size(usage, path, state.human, state.bytes);
+        }
+        return usage, nil;
+    }
+    let total: i64 = 0;
+    let names, derr = os.list_dir(path);
+    if (derr != nil) {
+        return 0, derr;
+    }
+    for name in names {
+        let child = cli.join(path, name);
+        let sub, serr = walk(child, depth + 1, state);
+        if (serr != nil) {
+            eprintln(f"du: {serr}");
+            state.status = 1;
+        } else {
+            total += sub;
+        }
+    }
+    if (depth == 0 || (!state.summarize && (state.max_depth < 0 || depth <= state.max_depth))) {
+        print_size(total, path, state.human, state.bytes);
+    }
+    return total, nil;
+}
+
+func main() -> int {
+    let options = cli.parse("du", "[-abchks] [-d depth] [file...]", "abchksd:");
+    let state = new DuState();
+    state.show_all = options.has("a");
+    state.bytes = options.has("b");
+    state.human = options.has("h");
+    state.summarize = options.has("s");
+    state.max_depth = -1;
+    if (options.has("d")) {
+        state.max_depth = int(options.number("d", -1));
+        if (state.max_depth < 0) { cli.fail("du", "invalid max depth"); }
+    }
+    if (options.args.len() == 0) { options.args.push("."); }
+    let grand: i64 = 0;
+    for path in options.args {
+        let total, err = walk(path, 0, state);
+        if (err != nil) {
+            eprintln(f"du: {err}");
+            state.status = 1;
+        } else {
+            grand += total;
+        }
+    }
+    if (options.has("c")) {
+        print_size(grand, "total", state.human, state.bytes);
+    }
+    return state.status;
+}

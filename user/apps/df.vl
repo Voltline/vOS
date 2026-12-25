@@ -1,0 +1,210 @@
+// df - Report file system disk space usage
+import os;
+import cli;
+
+extern "C" func statvfs(path: string, buf: rawptr<u64>) -> i32;
+extern "C" func calloc(nmemb: u64, size: u64) -> rawptr<void>;
+extern "C" func free(ptr: rawptr<void>) -> void;
+
+class Mount {
+    let dev: string;
+    let target: string;
+    let fstype: string;
+}
+
+func split_fields(line: string) -> vector<string> {
+    let fields: vector<string> = [];
+    let start = -1;
+    for (let i = 0; i < line.len(); i += 1) {
+        let c = line[i];
+        let ws = c == ' ' || c == '\t' || c == '\r';
+        if (!ws && start < 0) {
+            start = i;
+        } else if (ws && start >= 0) {
+            fields.push(line.substr(start, i - start));
+            start = -1;
+        }
+    }
+    if (start >= 0) { fields.push(line.substr(start, line.len() - start)); }
+    return fields;
+}
+
+func read_mounts() -> vector<Mount> {
+    let result: vector<Mount> = [];
+    let data, err = os.read_file("/proc/mounts");
+    if (err != nil) { return result; }
+    let start = 0;
+    for (let i = 0; i <= data.len(); i += 1) {
+        if (i == data.len() || data[i] == '\n') {
+            if (i > start) {
+                let fields = split_fields(data.substr(start, i - start));
+                if (fields.len() >= 3) {
+                    let m = new Mount();
+                    m.dev = fields[0];
+                    m.target = fields[1];
+                    m.fstype = fields[2];
+                    result.push(m);
+                }
+            }
+            start = i + 1;
+        }
+    }
+    return result;
+}
+
+func starts_with(s: string, prefix: string) -> bool {
+    if (prefix.len() > s.len()) { return false; }
+    return s.substr(0, prefix.len()) == prefix;
+}
+
+func find_mount(path: string, mounts: vector<Mount>) -> Mount {
+    let abs = path;
+    if (path.len() == 0 || path[0] != '/') {
+        let cwd, cerr = os.cwd();
+        if (cerr == nil) { abs = cli.join(cwd, path); }
+    }
+    let best: Mount = nil;
+    let best_len = -1;
+    for m in mounts {
+        let matches = false;
+        if (m.target == "/") {
+            matches = starts_with(abs, "/");
+        } else if (abs == m.target) {
+            matches = true;
+        } else if (starts_with(abs, m.target + "/")) {
+            matches = true;
+        }
+        if (matches && m.target.len() > best_len) {
+            best = m;
+            best_len = m.target.len();
+        }
+    }
+    return best;
+}
+
+func format_human_bytes(b: u64) -> string {
+    if (b < 1024) { return f"{b}"; }
+    let k = (b + 512) / 1024;
+    if (k < 1024) { return f"{k}K"; }
+    let m = (k + 512) / 1024;
+    if (m < 1024) { return f"{m}M"; }
+    let g = (m + 512) / 1024;
+    return f"{g}G";
+}
+
+func pad_left(s: string, width: int) -> string {
+    while (s.len() < width) { s = " " + s; }
+    return s;
+}
+
+func print_entry(dev: string, target: string, human: bool, inodes: bool) -> error {
+    let p_raw = calloc(14, 8);
+    if (p_raw == nil) { return error("out of memory"); }
+    defer { unsafe { free(p_raw); } }
+    let rc: i32 = 0;
+    let f_frsize: u64 = 0;
+    let f_blocks: u64 = 0;
+    let f_bfree: u64 = 0;
+    let f_bavail: u64 = 0;
+    let f_files: u64 = 0;
+    let f_ffree: u64 = 0;
+    unsafe {
+        let p = rawptr<u64>(p_raw);
+        rc = statvfs(target, p);
+        if (rc == 0) {
+            let s = p.as_span(14);
+            let f_bsize = s[0];
+            f_frsize = s[1];
+            if (f_frsize == 0) { f_frsize = f_bsize; }
+            f_blocks = s[2];
+            f_bfree = s[3];
+            f_bavail = s[4];
+            f_files = s[5];
+            f_ffree = s[6];
+        }
+    }
+    if (rc != 0) { return error(f"{target}: cannot stat filesystem"); }
+
+    let dev_col = cli.pad(dev, 20);
+    if (inodes) {
+        let iused: u64 = 0;
+        if (f_files >= f_ffree) { iused = f_files - f_ffree; }
+        let ipct: u64 = 0;
+        if (f_files > 0) { ipct = (iused * 100 + f_files - 1) / f_files; }
+        let s_total = pad_left(f"{f_files}", 9);
+        let s_used = pad_left(f"{iused}", 9);
+        let s_free = pad_left(f"{f_ffree}", 9);
+        let s_pct = pad_left(f"{ipct}%", 4);
+        println(f"{dev_col} {s_total} {s_used} {s_free} {s_pct} {target}");
+        return nil;
+    }
+
+    let total_b = f_blocks * f_frsize;
+    let free_b = f_bfree * f_frsize;
+    let avail_b = f_bavail * f_frsize;
+    let used_b: u64 = 0;
+    if (total_b >= free_b) { used_b = total_b - free_b; }
+    let pct: u64 = 0;
+    let denom = used_b + avail_b;
+    if (denom > 0) { pct = (used_b * 100 + denom - 1) / denom; }
+
+    let s_pct = pad_left(f"{pct}%", 4);
+    if (human) {
+        let s_total = pad_left(format_human_bytes(total_b), 9);
+        let s_used = pad_left(format_human_bytes(used_b), 9);
+        let s_avail = pad_left(format_human_bytes(avail_b), 9);
+        println(f"{dev_col} {s_total} {s_used} {s_avail} {s_pct} {target}");
+    } else {
+        let tk = total_b / 1024;
+        let uk = used_b / 1024;
+        let ak = avail_b / 1024;
+        let s_total = pad_left(f"{tk}", 10);
+        let s_used = pad_left(f"{uk}", 9);
+        let s_avail = pad_left(f"{ak}", 9);
+        println(f"{dev_col} {s_total} {s_used} {s_avail} {s_pct} {target}");
+    }
+    return nil;
+}
+
+func main() -> int {
+    let options = cli.parse("df", "[-hkPi] [file...]", "hkPi");
+    let human = options.has("h");
+    let inodes = options.has("i");
+    let mounts = read_mounts();
+
+    if (inodes) {
+        println("Filesystem              Inodes     IUsed     IFree IUse% Mounted on");
+    } else if (human) {
+        println("Filesystem                Size      Used Available Use% Mounted on");
+    } else {
+        println("Filesystem           1K-blocks      Used Available Use% Mounted on");
+    }
+
+    let status = 0;
+    if (options.args.len() == 0) {
+        for m in mounts {
+            let err = print_entry(m.dev, m.target, human, inodes);
+            if (err != nil) {
+                eprintln(f"df: {err}");
+                status = 1;
+            }
+        }
+        return status;
+    }
+
+    for path in options.args {
+        let m = find_mount(path, mounts);
+        let dev = path;
+        let target = path;
+        if (m != nil) {
+            dev = m.dev;
+            target = m.target;
+        }
+        let err = print_entry(dev, target, human, inodes);
+        if (err != nil) {
+            eprintln(f"df: {err}");
+            status = 1;
+        }
+    }
+    return status;
+}

@@ -81,7 +81,7 @@ USER_FIND_ELF       := $(BUILD_DIR)/user_find.elf
 USER_HEXDUMP_ELF    := $(BUILD_DIR)/user_hexdump.elf
 USER_CALC_ELF       := $(BUILD_DIR)/user_calc.elf
 # vLang commands that replace their BusyBox counterparts in /bin
-VLANG_COMMANDS      := cat head ls ln mkdir mv rm tail tee tree uniq wc
+VLANG_COMMANDS      := cat df du grep head ls ln mkdir mv rm tail tee tree uniq wc
 VLANG_COMMAND_ELFS  := $(VLANG_COMMANDS:%=$(BUILD_DIR)/user_%.elf)
 USER_VLANGC_ELF     := $(BUILD_DIR)/user_vlangc.elf
 USER_LLC_ELF        := $(BUILD_DIR)/user_llc.elf
