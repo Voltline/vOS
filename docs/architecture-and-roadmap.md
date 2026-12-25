@@ -607,8 +607,8 @@ Gemini develops this phase while Claude works on Phases 20 and 21; [work-split.m
 **Step 1: conformance (In Progress).** musl `libc-test` (`63e36e9`, functional + regression suites: 134 standalone static tests) and the Open POSIX Test Suite are built for vOS and run on both architectures.
 - **musl `libc-test` progress (2026-12-25):**
   - Baseline: RISC-V **120 / 134 (89.6%)**, AArch64 **121 / 134 (90.3%)**.
-  - After Round 2 (`RLIMIT_DATA` / `RLIMIT_AS` enforcement in `vma.c`/`prlimit64`, `find_gap` fallback below `mmap_base`, `-fno-builtin -frounding-math`): RISC-V **124 / 134 (92.5%)**, AArch64 **125 / 134 (93.3%)** (+4 tests on both arches: `malloc-brk-fail`, `malloc-oom`, `pthread_create-oom`, `setenv-oom`).
-  - Remaining kernel-side failure areas: robust/PI futex support (`set_robust_list` / `PTHREAD_MUTEX_ROBUST` / `PTHREAD_PRIO_INHERIT`, 3 tests), and `raise-race` on RISC-V (1 test). Remaining 6 failures (`mntent`, `strptime %F`, `strtold`, `wordexp`, `regex-backref-oob`, `regexec-backref`) are upstream musl 1.2.5 behavior.
+  - Round 2 (`RLIMIT_DATA` / `RLIMIT_AS` enforcement in `vma.c`/`prlimit64`, `find_gap` fallback below `mmap_base`, `-fno-builtin -frounding-math`): RISC-V **124 / 134 (92.5%)**, AArch64 **125 / 134 (93.3%)**.
+  - Round 3 (`SYS_set_robust_list` / `SYS_get_robust_list` + `exit_robust_list`, `FUTEX_LOCK_PI` / `FUTEX_TRYLOCK_PI` / `FUTEX_UNLOCK_PI`): RISC-V **128 / 134 (95.5%)**, AArch64 **128 / 134 (95.5%)** — all kernel-side failures resolved (`pthread_robust`, `pthread-robust-detach`, `pthread_mutex_pi`, `raise-race` all pass; remaining 6 failures are upstream musl 1.2.5 behavior: `mntent`, `strptime %F`, `strtold`, `wordexp`, `regex-backref-oob`, `regexec-backref`).
 
 **Step 2: names and terminals.**
 - DNS servers from DHCP are written to `/etc/resolv.conf`, alongside `/etc/hosts`, with tests of `getaddrinfo`.

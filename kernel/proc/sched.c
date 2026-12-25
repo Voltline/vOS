@@ -520,3 +520,97 @@ long proc_futex_wake(vaddr_t uaddr, int max_wake)
 {
     return proc_futex_requeue(uaddr, 0, max_wake, 0);
 }
+
+static bool futex_has_waiters_locked(uint64_t key)
+{
+    for_each_proc(q) {
+        if (q->state == PROC_SLEEPING && q->wait_chan == key) {
+            return true;
+        }
+    }
+    return false;
+}
+
+long proc_futex_lock_pi(vaddr_t uaddr, uint64_t deadline, bool trylock)
+{
+    struct process *p = proc_current();
+    for (;;) {
+        uint64_t key = 0;
+        if (!mm_futex_key(p->group->mm, uaddr, &key)) {
+            return -EFAULT;
+        }
+        spin_lock(&proc_lock);
+        uint32_t val = 0;
+        if (!copy_from_user(p->root_pt, &val, uaddr, sizeof(val))) {
+            spin_unlock(&proc_lock);
+            continue;
+        }
+        uint32_t owner = val & FUTEX_TID_MASK;
+        if (owner == (uint32_t)p->pid) {
+            spin_unlock(&proc_lock);
+            return -EDEADLK;
+        }
+        if (owner == 0) {
+            uint32_t nval = (uint32_t)p->pid | (val & FUTEX_OWNER_DIED);
+            if (futex_has_waiters_locked(key)) {
+                nval |= FUTEX_WAITERS;
+            }
+            bool wrote = copy_to_user(p->root_pt, uaddr, &nval, sizeof(nval));
+            spin_unlock(&proc_lock);
+            if (!wrote) {
+                continue;
+            }
+            return 0;
+        }
+        if (trylock) {
+            spin_unlock(&proc_lock);
+            return -EAGAIN;
+        }
+        if (!(val & FUTEX_WAITERS)) {
+            uint32_t nval = val | FUTEX_WAITERS;
+            if (!copy_to_user(p->root_pt, uaddr, &nval, sizeof(nval))) {
+                spin_unlock(&proc_lock);
+                continue;
+            }
+        }
+        long ret = sched_sleep_locked(key, deadline, true);
+        spin_unlock(&proc_lock);
+        if (ret != 0) {
+            return ret;
+        }
+    }
+}
+
+long proc_futex_unlock_pi(vaddr_t uaddr)
+{
+    struct process *p = proc_current();
+    for (;;) {
+        uint64_t key = 0;
+        if (!mm_futex_key(p->group->mm, uaddr, &key)) {
+            return -EFAULT;
+        }
+        spin_lock(&proc_lock);
+        uint32_t val = 0;
+        if (!copy_from_user(p->root_pt, &val, uaddr, sizeof(val))) {
+            spin_unlock(&proc_lock);
+            continue;
+        }
+        if ((val & FUTEX_TID_MASK) != (uint32_t)p->pid) {
+            spin_unlock(&proc_lock);
+            return -EPERM;
+        }
+        uint32_t nval = 0;
+        if (!copy_to_user(p->root_pt, uaddr, &nval, sizeof(nval))) {
+            spin_unlock(&proc_lock);
+            continue;
+        }
+        for_each_proc(q) {
+            if (q->state == PROC_SLEEPING && q->wait_chan == key) {
+                sched_wake_locked(q, 0);
+                break;
+            }
+        }
+        spin_unlock(&proc_lock);
+        return 0;
+    }
+}

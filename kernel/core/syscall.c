@@ -1730,6 +1730,25 @@ static long sys_futex(struct trap_frame *f)
     }
     case FUTEX_REQUEUE:
         return proc_futex_requeue(uaddr, arch_syscall_arg(f, 4), (int)val, (int)arch_syscall_arg(f, 3));
+    case FUTEX_LOCK_PI: {
+        uint64_t deadline = 0;
+        if (timeout_va != 0) {
+            uint64_t ns = 0;
+            int err = read_timespec(timeout_va, &ns);
+            if (err != 0) {
+                return err;
+            }
+            deadline = clock_deadline(CLOCK_REALTIME, ns);
+            proc_current()->wake_realtime = ns;
+        }
+        long ret = proc_futex_lock_pi(uaddr, deadline, false);
+        proc_current()->wake_realtime = 0;
+        return ret;
+    }
+    case FUTEX_TRYLOCK_PI:
+        return proc_futex_lock_pi(uaddr, 0, true);
+    case FUTEX_UNLOCK_PI:
+        return proc_futex_unlock_pi(uaddr);
     default:
         return -ENOSYS;
     }
@@ -2449,6 +2468,26 @@ void syscall_dispatch(struct trap_frame *f)
     case SYS_futex:
         ret = sys_futex(f);
         break;
+    case SYS_set_robust_list:
+        if (a1 != 24) {
+            ret = -EINVAL;
+        } else {
+            proc_current()->robust_list = (vaddr_t)a0;
+            ret = 0;
+        }
+        break;
+    case SYS_get_robust_list: {
+        struct process *cur = proc_current();
+        if ((int)a0 != 0 && (int)a0 != cur->pid) {
+            ret = -EPERM;
+        } else {
+            uint64_t head = cur->robust_list;
+            uint64_t len = 24;
+            ret = copy_to_user(cur->root_pt, (vaddr_t)a1, &head, sizeof(head)) &&
+                  copy_to_user(cur->root_pt, (vaddr_t)a2, &len, sizeof(len)) ? 0 : -EFAULT;
+        }
+        break;
+    }
     case SYS_nanosleep:
         ret = sys_clock_nanosleep(1, 0, (vaddr_t)a0, (vaddr_t)a1);
         break;

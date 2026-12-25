@@ -124,6 +124,8 @@ struct trap_frame;
 #define SYS_exit_group      94
 #define SYS_set_tid_address 96
 #define SYS_futex           98
+#define SYS_set_robust_list 99
+#define SYS_get_robust_list 100
 #define SYS_nanosleep       101
 #define SYS_clock_gettime   113
 #define SYS_clock_nanosleep 115
@@ -242,6 +244,7 @@ struct trap_frame;
 #define EPIPE     32
 #define EDOM      33
 #define ERANGE    34
+#define EDEADLK   35
 #define ENOSYS    38
 #define ENOTEMPTY 39
 #define ENXIO     6

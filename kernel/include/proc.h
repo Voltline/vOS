@@ -124,11 +124,17 @@
 #define FUTEX_WAKE           1
 #define FUTEX_REQUEUE        3
 #define FUTEX_CMP_REQUEUE    4
+#define FUTEX_LOCK_PI        6
+#define FUTEX_UNLOCK_PI      7
+#define FUTEX_TRYLOCK_PI     8
 #define FUTEX_WAIT_BITSET    9
 #define FUTEX_WAKE_BITSET    10
 #define FUTEX_PRIVATE_FLAG   128
 #define FUTEX_CLOCK_REALTIME 256
 #define FUTEX_CMD_MASK       (~(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME))
+#define FUTEX_WAITERS        0x80000000U
+#define FUTEX_OWNER_DIED     0x40000000U
+#define FUTEX_TID_MASK       0x3fffffffU
 
 enum proc_state {
     PROC_UNUSED = 0,
@@ -249,6 +255,7 @@ struct process {
     paddr_t kstack;
     struct proc_group *group;
     vaddr_t clear_child_tid;
+    vaddr_t robust_list;
     uint64_t utime, stime; // In timebase units
     uint64_t nvcsw, nivcsw; // Voluntary and involuntary context switches
 
@@ -351,6 +358,8 @@ long proc_sched_get(int tid, int *policy, int *priority);
 long proc_futex_wait(vaddr_t uaddr, uint32_t expected, uint64_t deadline);
 long proc_futex_wake(vaddr_t uaddr, int max_wake);
 long proc_futex_requeue(vaddr_t uaddr, vaddr_t uaddr2, int max_wake, int max_requeue);
+long proc_futex_lock_pi(vaddr_t uaddr, uint64_t deadline, bool trylock);
+long proc_futex_unlock_pi(vaddr_t uaddr);
 void proc_exit_thread(int wstatus) __attribute__((noreturn));
 void proc_exit_group(int wstatus) __attribute__((noreturn));
 bool proc_exited(int pid, int *out_wstatus);

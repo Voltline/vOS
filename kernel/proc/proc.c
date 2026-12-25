@@ -1207,6 +1207,7 @@ static int execve_depth(struct trap_frame *tf, const char *path, int argc, const
         }
     }
     p->clear_child_tid = 0;
+    p->robust_list = 0;
     p->altstack_sp = 0;
     p->altstack_size = 0;
     memset(p->fp, 0, sizeof(p->fp));
@@ -1502,6 +1503,60 @@ static void reparent_children_locked(int tgid)
     }
 }
 
+struct linux_robust_list_head {
+    uint64_t list;
+    int64_t futex_offset;
+    uint64_t list_op_pending;
+};
+
+static void handle_robust_futex_death(struct process *p, vaddr_t entry, int64_t offset)
+{
+    bool is_pi = (entry & 1UL) != 0;
+    vaddr_t uaddr = (entry & ~1UL) + (uint64_t)offset;
+    uint32_t val = 0;
+    if (!copy_from_user(p->root_pt, &val, uaddr, sizeof(val))) {
+        return;
+    }
+    if ((val & FUTEX_TID_MASK) != (uint32_t)p->pid) {
+        return;
+    }
+    uint32_t nval = (val & FUTEX_WAITERS) | FUTEX_OWNER_DIED;
+    if (!copy_to_user(p->root_pt, uaddr, &nval, sizeof(nval))) {
+        return;
+    }
+    if (is_pi || (val & FUTEX_WAITERS)) {
+        proc_futex_wake(uaddr, 1);
+    }
+}
+
+static void exit_robust_list(struct process *p)
+{
+    vaddr_t head_va = p->robust_list;
+    p->robust_list = 0;
+    if (head_va == 0) {
+        return;
+    }
+    struct linux_robust_list_head head;
+    if (!copy_from_user(p->root_pt, &head, head_va, sizeof(head))) {
+        return;
+    }
+    vaddr_t pending = head.list_op_pending;
+    vaddr_t entry = head.list;
+    for (int count = 0; count < 2048 && entry != 0 && (entry & ~1UL) != head_va; count++) {
+        uint64_t next = 0;
+        if (!copy_from_user(p->root_pt, &next, entry & ~1UL, sizeof(next))) {
+            break;
+        }
+        if ((entry & ~1UL) != (pending & ~1UL)) {
+            handle_robust_futex_death(p, entry, head.futex_offset);
+        }
+        entry = next;
+    }
+    if (pending != 0) {
+        handle_robust_futex_death(p, pending, head.futex_offset);
+    }
+}
+
 // Exit the calling thread. The last thread out releases the process's resources.
 void proc_exit_thread(int wstatus)
 {
@@ -1509,11 +1564,14 @@ void proc_exit_thread(int wstatus)
     struct proc_group *g = p->group;
     proc_release_held();
 
+    exit_robust_list(p);
+
     if (p->clear_child_tid != 0) {
         int zero = 0;
         copy_to_user(p->root_pt, p->clear_child_tid, &zero, sizeof(zero));
         proc_futex_wake(p->clear_child_tid, 1);
         p->clear_child_tid = 0;
+    p->robust_list = 0;
     }
 
     spin_lock(&proc_lock);
