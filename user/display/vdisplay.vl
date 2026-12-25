@@ -373,6 +373,8 @@ class Server {
     let last_click_win: Window;
 
     let cursor_shape: int;          // shown now, -1 before the first
+    let min_width: int;             // the display's size at start, which it never goes below
+    let min_height: int;
 
     let repeat_timer: int;
     let repeat_code: int;           // key held for repeating, -1 for none
@@ -416,8 +418,10 @@ class Server {
         unsafe {
             if (!ioctl(this.fbfd, VOSFB_DISPLAY_SIZE, addr_of(size).addr())) { return; }
         }
-        let w = int(size[0]);
-        let h = int(size[1]);
+        // Never below the size the display started at: a small QEMU window that scales the picture
+        // (zoom-to-fit on a Retina Mac) asks for less, and following it would only shrink the desktop
+        let w = max(int(size[0]), this.min_width);
+        let h = max(int(size[1]), this.min_height);
         if ((w == this.width && h == this.height) || w <= 0 || h <= 0) { return; }
         let var: FbVar;
         unsafe {
@@ -545,6 +549,8 @@ class Server {
         this.next_handle = 1;
         this.make_tables();
         try this.open_display();
+        this.min_width = this.width;
+        this.min_height = this.height;
         try sys.epoll_ctl(this.epfd, sys.EPOLL_CTL_ADD, this.fbfd, u32(sys.EPOLLPRI), KEY_FB);
         this.setup_cursor();
         this.open_inputs();
