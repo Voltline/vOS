@@ -30,4 +30,3 @@ To use a different language standard (e.g. `-std=c++20`), rebuild a matching PCH
 
 - [Architecture Assessment and Long-Term System Roadmap](docs/architecture-and-roadmap.md)
 - [The vOS Display Protocol](docs/display-protocol.md)
-- [Work Split: Claude and Gemini](docs/work-split.md)
