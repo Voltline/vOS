@@ -67,8 +67,15 @@ The arguments follow:
 | 1 | `CREATE_BUFFER` | new id, width, height, stride, format, plus one descriptor |
 | 2 | `CREATE_WINDOW` | new id, width, height, title |
 | 3 | `SYNC` | new callback id. Its `DONE` arrives after every earlier request has been handled. |
+| 4 | `SET_CLIPBOARD` | length, plus one descriptor when length > 0 |
+| 5 | `GET_CLIPBOARD` | new callback id. Its `CLIPBOARD_DATA` carries the clipboard's text. |
 
 The only format is `XRGB8888` (1). The descriptor of `CREATE_BUFFER` must be a memfd sealed with `F_SEAL_SHRINK` and at least `stride * height` bytes long. The seal keeps the server's mapping from losing pages while it reads them.
+
+**The clipboard.** The server keeps one clipboard of UTF-8 text, shared by all its clients.
+- Text travels in memfds, so it is not bound by the 4096-byte message limit. The limit is 1 MiB.
+- `SET_CLIPBOARD` takes a memfd holding `length` bytes of text, sealed with `F_SEAL_SHRINK` like a buffer. The server copies the text, so the client may close the memfd. A length of 0 empties the clipboard.
+- `GET_CLIPBOARD` asks for the text: see Callback below.
 
 **Events**
 
@@ -136,6 +143,7 @@ Attach, damage, and frame requests take effect together at the next `COMMIT`.
 | Kind | Opcode | Message |
 |---|---|---|
 | Event | 0 | `DONE`, with the time in milliseconds, followed by `DELETE_ID` |
+| Event | 0 | `CLIPBOARD_DATA`, for a `GET_CLIPBOARD` callback: length, plus one descriptor (a sealed memfd holding the text) when length > 0, followed by `DELETE_ID` |
 
 ## How a frame works
 
@@ -185,6 +193,8 @@ win.pixels()[0] = 0x336699;
 win.damage_rect(0, 0, 320, 200);
 win.present();                  // Attach, damage, frame, and commit
 let events, eerr = conn.events(16);   // Waits up to 16 ms: Configure, Close, Key, Frame, ...
+conn.set_clipboard("copied text");
+conn.request_clipboard();       // The text comes back as a Clipboard event
 ```
 
 ### C
@@ -199,7 +209,7 @@ vd_event ev;
 while (vd_next_event(c, &ev, 16) > 0) { /* ev.type is VD_KEY, VD_CONFIGURE, ... */ }
 ```
 
-`vd_fd()` returns the socket for `poll`.
+`vd_fd()` returns the socket for `poll`. The C library has no clipboard calls yet.
 
 ### Text
 

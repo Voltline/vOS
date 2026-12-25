@@ -250,6 +250,7 @@ class Server {
     let wallpaper: vector<u32>;
     let glyphs: vector<byte>;
     let keys: keymap.Keymap;
+    let clipboard: vector<byte>;    // the text clients copied, shared by all of them
 
     let epfd: int;
     let listen_fd: int;
@@ -544,6 +545,17 @@ class Server {
                 if (id < 2 || c.known(id)) { c.error(obj, proto.ERR_INVALID_OBJECT, f"bad new id {id}"); return; }
                 if (w < 1 || h < 1 || w > MAX_SIZE || h > MAX_SIZE) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad window size"); return; }
                 this.create_window(c, id, w, h, title);
+            } else if (r.opcode == proto.SET_CLIPBOARD) {
+                let n = r.next_int();
+                if (r.bad || n < 0 || n > proto.MAX_CLIPBOARD || (n > 0 && count < 1)) {
+                    c.error(obj, proto.ERR_INVALID_REQUEST, "bad set_clipboard");
+                    return;
+                }
+                this.set_clipboard(c, n, fds[0]);
+            } else if (r.opcode == proto.GET_CLIPBOARD) {
+                let id = r.next_int();
+                if (r.bad) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad get_clipboard"); return; }
+                this.send_clipboard(c, id);
             } else if (r.opcode == proto.SYNC) {
                 let id = r.next_int();
                 c.send(new proto.Message(id, proto.DONE).arg(this.now_ms()));
@@ -595,6 +607,47 @@ class Server {
         } else {
             c.error(obj, proto.ERR_INVALID_REQUEST, f"unknown window request {r.opcode}");
         }
+    }
+
+    // Copies the text out of a client's memfd; like buffers, it must be sealed against shrinking
+    func set_clipboard(c: Client, n: int, fd: int) {
+        if (n == 0) { this.clipboard = []; return; }
+        let seals, serr = sys.get_seals(fd);
+        let size: i64 = 0;
+        unsafe { size = lseek(i32(fd), 0, 2); }
+        if (serr != nil || (seals & sys.F_SEAL_SHRINK) == 0 || size < i64(n)) {
+            c.error(proto.DISPLAY, proto.ERR_INVALID_REQUEST, "clipboard text is not a memfd sealed against shrinking");
+            return;
+        }
+        let m, merr = sys.mmap(fd, i64(n), sys.PROT_READ, sys.MAP_SHARED, 0);
+        if (merr != nil) { c.error(proto.DISPLAY, proto.ERR_INVALID_REQUEST, "cannot map clipboard text"); return; }
+        this.clipboard = vector<byte>(n, 0);
+        this.clipboard.span().copy_from(m.bytes().span(0, n));
+        m.unmap();
+    }
+
+    func send_clipboard(c: Client, id: int) {
+        let n = this.clipboard.len();
+        let m = new proto.Message(id, proto.CLIPBOARD_DATA).arg(n);
+        let fd = -1;
+        if (n > 0) {
+            let mfd, err = sys.memfd_create("clipboard", sys.MFD_ALLOW_SEALING);
+            if (err != nil) { m = new proto.Message(id, proto.CLIPBOARD_DATA).arg(0); }
+            else {
+                fd = mfd;
+                let off = 0;
+                while (off < n) {
+                    let w, werr = sys.write(fd, this.clipboard.span(off, n - off));
+                    if (werr != nil || w <= 0) { break; }
+                    off += w;
+                }
+                let _ = sys.add_seals(fd, sys.F_SEAL_SHRINK | sys.F_SEAL_GROW | sys.F_SEAL_WRITE);
+                m.fd(fd);
+            }
+        }
+        c.send(m);
+        c.send(new proto.Message(proto.DISPLAY, proto.DELETE_ID).arg(id));
+        if (fd >= 0) { let _ = sys.close(fd); }
     }
 
     func map_buffer(c: Client, id: int, w: int, h: int, stride: int, format: int, fd: int) -> Buffer {

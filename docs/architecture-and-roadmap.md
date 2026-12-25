@@ -576,7 +576,17 @@ A windowed desktop for vOS, with the window server written in vLang. QEMU on the
     - Cells are drawn in DejaVu Sans Mono (bold for bold), with box-drawing lines and full blocks drawn to fill their cells.
     - Keys become xterm sequences: cursor and function keys with modifiers, application cursor mode, and Alt as an Esc prefix. They repeat while held.
     - Resizing the window resizes the terminal (`TIOCSWINSZ`, so the program gets `SIGWINCH`).
-  - **Status.** fish, Vim, htop, and tmux (splits included) run in it. The `gui` smoke group checks a red block printed through the pty, keys typed into vterm reaching its program, and htop drawing in colour.
+  - **Scrollback, selection, and the mouse** (third round):
+    - **Scrollback.** The main screen keeps 2000 rows. The wheel, Shift+PgUp, and Shift+PgDn scroll the view, and a bar in the right margin shows where it is. A key that goes to the program returns to the live screen; new output keeps the view where it is.
+    - **Selection.** Dragging selects, a double click takes a word, a triple click takes a line, and dragging past an edge scrolls. Releasing the button copies the text. Rows that autowrap are marked, so a long line copies as one line.
+    - **Paste.** The middle button, Shift+Insert, and Ctrl+Shift+V paste (Ctrl+Shift+C copies again). Text is wrapped in the bracketed-paste markers when the program asked for them.
+    - **Clipboard.** The window server now keeps one clipboard of text for all its clients (`SET_CLIPBOARD` and `GET_CLIPBOARD`; the text travels in memfds).
+    - **Mouse reporting.** Programs that ask for the mouse get its events: clicks (mode 1000), drags (1002), and all motion (1003), in the original encoding or SGR (1006), with modifiers. Shift keeps the mouse for selecting. On the alternate screen, the wheel sends cursor keys to programs that did not ask for the mouse.
+  - **Status.** fish, Vim, htop, and tmux (splits included) run in it, and Vim with `mouse=a` takes clicks. The `gui` smoke group checks:
+    - a red block printed through the pty;
+    - keys typed into vterm reaching its program;
+    - htop drawing in colour;
+    - scrollback, selection, and paste, by double-clicking a number that is only in the scrollback and pasting it back into the program.
   - **Fixes found through vterm.**
     - ncurses is built without extended colours, so it keeps numbers in shorts. The generated fallback entries for the 256-colour terminals said `pairs#65536`, which wrapped to 0: `has_colors()` still answered yes, but no colour pair could be set, and htop drew in monochrome. `build_bash.sh` now clamps the value to 32767, as `tic` does, and `build_tools.sh` relinks htop and tmux whenever `libncurses.a` changes.
     - The text engine blended red and blue packed into one word, so red's remainder leaked into blue and glyph edges had blue fringes. It now blends each channel separately.

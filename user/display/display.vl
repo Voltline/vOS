@@ -33,6 +33,7 @@ pub enum Event {
     Scroll(window: int, dx: int, dy: int),
     Key(window: int, code: int, pressed: bool, ch: int, mods: int),
     Frame(window: int, time: int),                      // the last present() is on screen
+    Clipboard(text: string),                            // the answer to request_clipboard()
 }
 
 pub class Connection {
@@ -45,6 +46,7 @@ pub class Connection {
     let callbacks: map<int, Window>;    // frame callback id to its window
     let pending: vector<Event>;
     let synced: map<int, bool>;
+    let clipboard_requests: map<int, bool>;
 
     func new_id() -> int {
         let id = this.next_id;
@@ -65,6 +67,32 @@ pub class Connection {
         try win.resize(width, height);
         this.windows[win.id] = win;
         return win, nil;
+    }
+
+    // Puts text on the clipboard that all clients of the window server share
+    func set_clipboard(text: string) -> error {
+        let bytes = text.bytes();
+        let n = bytes.len();
+        if (n > proto.MAX_CLIPBOARD) { return error("display: clipboard text is too long"); }
+        if (n == 0) { return this.send(new proto.Message(proto.DISPLAY, proto.SET_CLIPBOARD).arg(0)); }
+        let fd = try sys.memfd_create("clipboard", sys.MFD_ALLOW_SEALING);
+        let off = 0;
+        while (off < n) {
+            let w, err = sys.write(fd, bytes.span(off, n - off));
+            if (err != nil || w <= 0) { let _ = sys.close(fd); return error("display: cannot write clipboard text"); }
+            off += w;
+        }
+        let _ = sys.add_seals(fd, sys.F_SEAL_SHRINK | sys.F_SEAL_GROW | sys.F_SEAL_WRITE);
+        let err = this.send(new proto.Message(proto.DISPLAY, proto.SET_CLIPBOARD).arg(n).fd(fd));
+        let _ = sys.close(fd);
+        return err;
+    }
+
+    // Asks for the clipboard's text; it comes back as a Clipboard event
+    func request_clipboard() -> error {
+        let id = this.new_id();
+        this.clipboard_requests[id] = true;
+        return this.send(new proto.Message(proto.DISPLAY, proto.GET_CLIPBOARD).arg(id));
     }
 
     // Waits up to timeout_ms (-1: forever, 0: not at all) for events and returns them
@@ -107,15 +135,33 @@ pub class Connection {
         let buf = vector<byte>(proto.MAX_MESSAGE, 0);
         let fds = vector<int>(4, -1);
         let n, count = try sys.recv_fds(this.fd, buf.span(), fds.span());
+        let err: error = nil;
+        if (n == 0) { err = error("display: the window server closed the connection"); }
+        else {
+            let r = new proto.Reader(buf, n);
+            if (r.bad) { err = error("display: malformed message from the server"); }
+            else { err = this.handle(r, fds, count); }
+        }
         for (let i = 0; i < count; i += 1) { let _ = sys.close(fds[i]); }
-        if (n == 0) { return error("display: the window server closed the connection"); }
-        let r = new proto.Reader(buf, n);
-        if (r.bad) { return error("display: malformed message from the server"); }
-        return this.handle(r);
+        return err;
     }
 
-    func handle(r: proto.Reader) -> error {
+    func handle(r: proto.Reader, fds: vector<int>, count: int) -> error {
         let obj = r.object;
+        if (this.clipboard_requests.contains(obj)) {
+            this.clipboard_requests.erase(obj);
+            let n = r.next_int();
+            let text = "";
+            if (n > 0 && n <= proto.MAX_CLIPBOARD && count > 0) {
+                let m, merr = sys.mmap(fds[0], i64(n), sys.PROT_READ, sys.MAP_SHARED, 0);
+                if (merr == nil) {
+                    text = string(m.bytes().span(0, n));
+                    m.unmap();
+                }
+            }
+            this.pending.push(Event.Clipboard(text: text));
+            return nil;
+        }
         if (obj == proto.DISPLAY) {
             if (r.opcode == proto.WELCOME) {
                 let _ = r.next_int();

@@ -9,6 +9,7 @@
 import os;
 import sys;
 import display;
+import proto;
 import text;
 import term;
 
@@ -22,6 +23,15 @@ const BG = 0x1c1f24;
 const CURSOR = 0xd8d8d8;
 const REPEAT_DELAY_NS = 400000000;
 const REPEAT_INTERVAL_NS = 33000000;
+const SELECTION = 0x3a5f8f;
+const SCROLLBAR = 0x7a8290;
+const CLICK_NS = 400000000;     // Clicks closer than this make a double or triple click
+const WHEEL_LINES = 3;
+
+// Selection units
+const BY_CHAR = 1;
+const BY_WORD = 2;
+const BY_LINE = 3;
 
 // Modifier keys, which neither send bytes nor repeat
 func is_modifier(code: int) -> bool {
@@ -63,6 +73,26 @@ class Vterm {
     let repeat_code: int;
     let repeat_bytes: vector<byte>;
 
+    // Scrollback: how many lines up from the live screen the view is
+    let view: int;
+    // Selection, in absolute line numbers (term.lines_saved counts) and columns, both ends inclusive
+    let sel_on: bool;
+    let selecting: bool;      // The left button is down and dragging extends the selection
+    let sel_unit: int;
+    let anchor_line: int;
+    let anchor_col: int;
+    let cur_line: int;
+    let cur_col: int;
+    let click_ns: i64;
+    let clicks: int;
+    // Keyboard modifiers held (proto.MOD_*), and mouse buttons held for mouse reporting
+    let mods: int;
+    let buttons: int;
+    let last_report_col: int;
+    let last_report_row: int;
+    let pointer_x: int;
+    let pointer_y: int;
+
     func color(c: int, fg: bool, at: int) -> u32 {
         if (c == term.DEFAULT) {
             if (fg) { return u32(FG); }
@@ -96,21 +126,39 @@ class Vterm {
             this.win.damage_rect(0, PAD + y * this.chh, w, this.chh);
         }
         this.cursor_row = t.cy;
+        if (this.view > 0) { this.draw_scrollbar(px, w, h); }
+    }
+
+    // A thin bar in the right margin while the view is scrolled back
+    func draw_scrollbar(px: vector<u32>, w: int, h: int) {
+        let t = this.t;
+        let total = t.history_count + t.rows;
+        let track = h - 2 * PAD;
+        let size = max(8, track * t.rows / total);
+        let first = t.history_count - this.view;   // The top visible line
+        let top = PAD + (track - size) * first / max(1, total - t.rows);
+        let x = w - PAD + 1;
+        if (x + 2 > w) { return; }
+        for (let y = top; y < top + size && y < h; y += 1) { px.span(y * w + x, 2).fill(u32(SCROLLBAR)); }
+        this.win.damage_rect(x, 0, 2, h);
     }
 
     func draw_row(px: vector<u32>, w: int, h: int, y: int) {
         let t = this.t;
-        let g = t.g;
         let top = PAD + y * this.chh;
         if (top + this.chh > h) { return; }
-        let start = y * t.cols;
-        let show_cursor = t.cursor_on && y == t.cy;
+        let n = t.history_count - this.view + y;
+        let g, start = t.line(n);
+        if (g == nil) { return; }
+        let abs = t.lines_saved - this.view + y;
+        let show_cursor = t.cursor_on && y == t.cy && this.view == 0;
         for (let x = 0; x < t.cols; x += 1) {
             let i = start + x;
             let at = g.at[i];
             let fg = this.color(g.fg[i], true, at);
             let bg = this.color(g.bg[i], false, at);
             if ((at & term.REVERSE) != 0) { let s = fg; fg = bg; bg = s; }
+            if (this.selected(abs, x)) { bg = u32(SELECTION); if ((at & term.REVERSE) != 0) { fg = u32(FG); } }
             if ((at & term.DIM) != 0) { fg = (fg >> 1) & u32(0x7f7f7f); }
             if ((at & term.INVISIBLE) != 0) { fg = bg; }
             let cell_w = this.cw;
@@ -149,7 +197,7 @@ class Vterm {
 
     func present() {
         if (this.frame_pending) { return; }
-        let any = this.full_redraw || this.cursor_row != this.t.cy;
+        let any = this.full_redraw || (this.cursor_row != this.t.cy && this.view == 0);
         for d in this.t.dirty { if (d) { any = true; } }
         if (!any) { return; }
         this.render();
@@ -176,6 +224,26 @@ class Vterm {
 
     // Reads what the program wrote; false once it is gone
     func read_program() -> bool {
+        let saved = this.t.lines_saved;
+        let ok = this.read_output();
+        let t = this.t;
+        if (this.view > 0) {
+            // Keep showing the same lines while new ones arrive below
+            this.view = min(this.view + t.lines_saved - saved, t.history_count);
+            this.full_redraw = true;
+        }
+        if (this.sel_on) {
+            let lo = min(this.anchor_line, this.cur_line);
+            let hi = max(this.anchor_line, this.cur_line);
+            for (let y = 0; y < t.rows; y += 1) {
+                let abs = t.lines_saved + y;
+                if (t.dirty[y] && abs >= lo && abs <= hi && !this.selecting) { this.clear_selection(); break; }
+            }
+        }
+        return ok;
+    }
+
+    func read_output() -> bool {
         let buf = vector<byte>(65536, 0);
         // A bounded amount per wakeup, so a flood of output still lets the window update
         for (let round = 0; round < 16; round += 1) {
@@ -202,23 +270,289 @@ class Vterm {
         let _ = this.win.resize(width, height);
         this.t.resize(cols, rows);
         unsafe { let _ = vd_pty_resize(i32(this.master), i32(rows), i32(cols)); }
+        this.view = 0;
+        this.sel_on = false;
         this.full_redraw = true;
     }
 
     // ===== Keys =====
 
     func key(code: int, pressed: bool, ch: int, mods: int) {
+        this.track_modifier(code, pressed);
         if (!pressed) {
             if (code == this.repeat_code) { this.stop_repeat(); }
             return;
         }
         if (is_modifier(code)) { return; }
+        let shift = (mods & 1) != 0;
+        let ctrl = (mods & 2) != 0;
+        // vterm's own keys: scrollback, copy, and paste
+        if (shift && !ctrl && (code == 104 || code == 109) && this.t.g == this.t.main) {
+            let page = max(1, this.t.rows - 1);
+            if (code == 104) { this.scroll_view(page); } else { this.scroll_view(-page); }
+            return;
+        }
+        if (shift && !ctrl && code == 110) { let _ = this.conn.request_clipboard(); return; }
+        if (shift && ctrl && code == 46) { this.copy_selection(); return; }
+        if (shift && ctrl && code == 47) { let _ = this.conn.request_clipboard(); return; }
         let bytes = this.key_bytes(code, ch, mods);
         if (bytes.len() == 0) { return; }
+        this.scroll_view(-this.view);
         this.write(bytes.span());
         this.repeat_code = code;
         this.repeat_bytes = bytes;
         let _ = sys.timerfd_set(this.timer, i64(REPEAT_DELAY_NS), i64(REPEAT_INTERVAL_NS));
+    }
+
+    // Shift, Ctrl, and Alt, from their own key events
+    func track_modifier(code: int, pressed: bool) {
+        let bit = 0;
+        if (code == 42 || code == 54) { bit = 1; }
+        else if (code == 29 || code == 97) { bit = 2; }
+        else if (code == 56 || code == 100) { bit = 4; }
+        if (bit == 0) { return; }
+        if (pressed) { this.mods |= bit; } else { this.mods &= ~bit; }
+    }
+
+    // ===== Scrollback =====
+
+    // Moves the view up (positive) or down (negative) by lines
+    func scroll_view(lines: int) {
+        let v = min(max(this.view + lines, 0), this.t.history_count);
+        if (v == this.view) { return; }
+        this.view = v;
+        this.full_redraw = true;
+    }
+
+    // ===== Selection =====
+
+    func selected(abs: int, x: int) -> bool {
+        if (!this.sel_on) { return false; }
+        let sl = 0;
+        let sc = 0;
+        let el = 0;
+        let ec = 0;
+        sl, sc, el, ec = this.selection_bounds();
+        if (abs < sl || abs > el) { return false; }
+        if (abs == sl && x < sc) { return false; }
+        if (abs == el && x > ec) { return false; }
+        return true;
+    }
+
+    // The selection's ordered ends, widened to words or lines
+    func selection_bounds() -> (int, int, int, int) {
+        let sl = this.anchor_line;
+        let sc = this.anchor_col;
+        let el = this.cur_line;
+        let ec = this.cur_col;
+        if (el < sl || (el == sl && ec < sc)) {
+            sl = this.cur_line;
+            sc = this.cur_col;
+            el = this.anchor_line;
+            ec = this.anchor_col;
+        }
+        if (this.sel_unit == BY_LINE) {
+            sc = 0;
+            ec = this.t.cols - 1;
+        } else if (this.sel_unit == BY_WORD) {
+            sc = this.word_edge(sl, sc, -1);
+            ec = this.word_edge(el, ec, 1);
+        }
+        return sl, sc, el, ec;
+    }
+
+    // The last column of the word at (abs, col) in direction dir
+    func word_edge(abs: int, col: int, dir: int) -> int {
+        let t = this.t;
+        let g, start = t.line(abs - (t.lines_saved - t.history_count));
+        if (g == nil || !is_word(g.ch[start + col])) { return col; }
+        let x = col;
+        while (x + dir >= 0 && x + dir < t.cols && (is_word(g.ch[start + x + dir]) || g.ch[start + x + dir] == -1)) { x += dir; }
+        return x;
+    }
+
+    func selection_text() -> string {
+        let t = this.t;
+        let sl = 0;
+        let sc = 0;
+        let el = 0;
+        let ec = 0;
+        sl, sc, el, ec = this.selection_bounds();
+        let base = t.lines_saved - t.history_count;   // The absolute number of line 0
+        let out = "";
+        for (let abs = sl; abs <= el; abs += 1) {
+            let from = 0;
+            let to = t.cols;
+            if (abs == sl) { from = sc; }
+            if (abs == el) { to = ec + 1; }
+            out = out + t.line_text(abs - base, from, to);
+            if (abs < el && !t.line_wrapped(abs - base)) { out = out + "\n"; }
+        }
+        return out;
+    }
+
+    func copy_selection() {
+        if (!this.sel_on) { return; }
+        let text = this.selection_text();
+        if (text != "") { let _ = this.conn.set_clipboard(text); }
+    }
+
+    func clear_selection() {
+        if (!this.sel_on) { return; }
+        this.sel_on = false;
+        this.selecting = false;
+        this.full_redraw = true;
+    }
+
+    // The cell under a pointer position: column, and absolute line
+    func cell_at(x: int, y: int) -> (int, int) {
+        let t = this.t;
+        let col = min(max((x - PAD) / this.cw, 0), t.cols - 1);
+        let row = min(max((y - PAD) / this.chh, 0), t.rows - 1);
+        if (y < PAD) { row = 0; }
+        return col, t.lines_saved - this.view + row;
+    }
+
+    func paste(text: string) {
+        let out: vector<byte> = [];
+        let bracketed = this.t.bracketed_paste;
+        if (bracketed) { append(out, "\x1b[200~"); }
+        let bytes = text.bytes();
+        let i = 0;
+        while (i < bytes.len()) {
+            let b = bytes[i];
+            if (b == byte(13) && i + 1 < bytes.len() && bytes[i + 1] == byte(10)) { i += 1; continue; }
+            if (b == byte(10)) { out.push(byte(13)); }
+            else if (!(bracketed && b == byte(0x1b))) { out.push(b); }
+            i += 1;
+        }
+        if (bracketed) { append(out, "\x1b[201~"); }
+        this.scroll_view(-this.view);
+        this.write(out.span());
+    }
+
+    // ===== Mouse =====
+
+    // True when the program asked for mouse events; Shift keeps the mouse for selecting
+    func reporting() -> bool {
+        return this.t.mouse != term.MOUSE_OFF && (this.mods & 1) == 0;
+    }
+
+    func report(button: int, pressed: bool, motion: bool, x: int, y: int) {
+        let t = this.t;
+        let col = min(max((x - PAD) / this.cw, 0), t.cols - 1) + 1;
+        let row = min(max((y - PAD) / this.chh, 0), t.rows - 1) + 1;
+        let b = button;
+        if ((this.mods & 1) != 0) { b += 4; }
+        if ((this.mods & 4) != 0) { b += 8; }
+        if ((this.mods & 2) != 0) { b += 16; }
+        if (motion) { b += 32; }
+        let out: vector<byte> = [];
+        if (t.mouse_sgr) {
+            let end = "M";
+            if (!pressed) { end = "m"; }
+            append(out, f"\x1b[<{b};{col};{row}{end}");
+        } else {
+            if (!pressed) { b = (b & ~3) | 3; }
+            if (col > 223 || row > 223) { return; }
+            append(out, "\x1b[M");
+            out.push(byte(32 + b));
+            out.push(byte(32 + col));
+            out.push(byte(32 + row));
+        }
+        this.write(out.span());
+    }
+
+    func pointer_button(button: int, pressed: bool, x: int, y: int) {
+        let code = -1;
+        if (button == proto.BTN_LEFT) { code = 0; }
+        else if (button == proto.BTN_MIDDLE) { code = 1; }
+        else if (button == proto.BTN_RIGHT) { code = 2; }
+        if (code < 0) { return; }
+        let bit = 1 << code;
+        if (this.reporting()) {
+            if (pressed) { this.buttons |= bit; } else { this.buttons &= ~bit; }
+            this.report(code, pressed, false, x, y);
+            return;
+        }
+        if (code == 1) {
+            if (pressed) { let _ = this.conn.request_clipboard(); }
+            return;
+        }
+        if (code != 0) { return; }
+        if (!pressed) {
+            if (this.selecting) {
+                this.selecting = false;
+                this.copy_selection();
+            }
+            return;
+        }
+        let col = 0;
+        let line = 0;
+        col, line = this.cell_at(x, y);
+        let now = sys.monotonic_ns();
+        if (now - this.click_ns < i64(CLICK_NS) && line == this.cur_line && this.clicks < 3) { this.clicks += 1; }
+        else { this.clicks = 1; }
+        this.click_ns = now;
+        this.sel_unit = this.clicks;
+        this.anchor_line = line;
+        this.anchor_col = col;
+        this.cur_line = line;
+        this.cur_col = col;
+        // A single click only starts a selection; it shows once the pointer moves
+        this.sel_on = this.clicks > 1;
+        this.selecting = true;
+        this.full_redraw = true;
+    }
+
+    func pointer_motion(x: int, y: int) {
+        let t = this.t;
+        if (this.reporting()) {
+            let col = min(max((x - PAD) / this.cw, 0), t.cols - 1);
+            let row = min(max((y - PAD) / this.chh, 0), t.rows - 1);
+            if (col == this.last_report_col && row == this.last_report_row) { return; }
+            this.last_report_col = col;
+            this.last_report_row = row;
+            let held = -1;
+            for (let b = 0; b < 3; b += 1) { if ((this.buttons & (1 << b)) != 0 && held < 0) { held = b; } }
+            if (t.mouse == term.MOUSE_MOTION || (t.mouse == term.MOUSE_DRAG && held >= 0)) {
+                if (held < 0) { held = 3; }
+                this.report(held, true, true, x, y);
+            }
+            return;
+        }
+        if (!this.selecting) { return; }
+        // Dragging past the top or bottom edge scrolls the view
+        if (y < PAD && t.g == t.main) { this.scroll_view(1); }
+        else if (y >= PAD + t.rows * this.chh && this.view > 0) { this.scroll_view(-1); }
+        let col = 0;
+        let line = 0;
+        col, line = this.cell_at(x, y);
+        if (line == this.cur_line && col == this.cur_col && this.sel_on) { return; }
+        this.cur_line = line;
+        this.cur_col = col;
+        this.sel_on = true;
+        this.full_redraw = true;
+    }
+
+    func wheel(dy: int, x: int, y: int) {
+        if (dy == 0) { return; }
+        if (this.reporting()) {
+            let b = 64;
+            if (dy > 0) { b = 65; }
+            for (let i = 0; i < min(abs_int(dy), 10); i += 1) { this.report(b, true, false, x, y); }
+            return;
+        }
+        let t = this.t;
+        if (t.g == t.alt) {
+            // Programs on the alternate screen have no scrollback: send cursor keys instead
+            let key = "\x1b[A";
+            if (dy > 0) { key = "\x1b[B"; }
+            if (t.app_cursor) { key = "\x1bOA"; if (dy > 0) { key = "\x1bOB"; } }
+            for (let i = 0; i < min(abs_int(dy), 10) * WHEEL_LINES; i += 1) { this.write(key.bytes()); }
+            return;
+        }
+        this.scroll_view(-dy * WHEEL_LINES);
     }
 
     func stop_repeat() {
@@ -270,7 +604,7 @@ class Vterm {
         if (code == 57 && ctrl) { out.push(byte(0)); return out; }
         if (ch == 0) { return out; }
         if (alt) { out.push(byte(0x1b)); }
-        put_utf8(out, ch);
+        term.put_utf8(out, ch);
         return out;
     }
 
@@ -310,11 +644,16 @@ class Vterm {
                         }
                         case Key(_, code, pressed, ch, mods) { this.key(code, pressed, ch, mods); }
                         case Frame(_, _) { this.frame_pending = false; }
-                        case PointerEnter(_, _, _) { }
+                        case PointerEnter(_, x, y) { this.pointer_x = x; this.pointer_y = y; }
                         case PointerLeave(_) { }
-                        case PointerMotion(_, _, _) { }
-                        case PointerButton(_, _, _, _, _) { }
-                        case Scroll(_, _, _) { }
+                        case PointerMotion(_, x, y) {
+                            this.pointer_x = x;
+                            this.pointer_y = y;
+                            this.pointer_motion(x, y);
+                        }
+                        case PointerButton(_, button, pressed, x, y) { this.pointer_button(button, pressed, x, y); }
+                        case Scroll(_, _, dy) { this.wheel(dy, this.pointer_x, this.pointer_y); }
+                        case Clipboard(text) { if (text != "") { this.paste(text); } }
                     }
                 }
             }
@@ -328,19 +667,16 @@ func append(out: vector<byte>, s: string) {
     for b in s.bytes() { out.push(b); }
 }
 
-func put_utf8(out: vector<byte>, c: int) {
-    if (c < 0x80) { out.push(byte(c)); }
-    else if (c < 0x800) { out.push(byte(0xc0 | (c >> 6))); out.push(byte(0x80 | (c & 0x3f))); }
-    else if (c < 0x10000) {
-        out.push(byte(0xe0 | (c >> 12)));
-        out.push(byte(0x80 | ((c >> 6) & 0x3f)));
-        out.push(byte(0x80 | (c & 0x3f)));
-    } else {
-        out.push(byte(0xf0 | (c >> 18)));
-        out.push(byte(0x80 | ((c >> 12) & 0x3f)));
-        out.push(byte(0x80 | ((c >> 6) & 0x3f)));
-        out.push(byte(0x80 | (c & 0x3f)));
-    }
+
+func abs_int(v: int) -> int { if (v < 0) { return -v; } return v; }
+
+// Characters a double click takes as part of a word
+func is_word(c: int) -> bool {
+    if (c <= 32) { return false; }
+    if (c >= 128) { return true; }
+    let stops = "\"'`()[]{}<>|;,";
+    for b in stops.bytes() { if (int(b) == c) { return false; } }
+    return true;
 }
 
 func min(a: int, b: int) -> int { if (a < b) { return a; } return b; }

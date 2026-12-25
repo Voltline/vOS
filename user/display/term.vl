@@ -13,12 +13,16 @@ pub const DIM = 16;
 pub const INVISIBLE = 32;
 pub const STRIKE = 64;
 pub const WIDE = 128;        // The left half of a double-width character; the right half has ch -1
+pub const WRAPPED = 256;     // On a row's last cell: the text goes on in the next row (autowrap)
 
 // A cell's colour: DEFAULT, a palette index 0-255, or RGB | 0x1000000
 pub const DEFAULT = -1;
 pub const RGB = 0x1000000;
 
 pub const BLANK = 32;
+
+// Rows of scrollback the main screen keeps
+pub const HISTORY = 2000;
 
 // Parser states
 const GROUND = 0;
@@ -86,6 +90,15 @@ pub class Grid {
         this.fg.span(dst * c, c).copy_from(this.fg.span(src * c, c));
         this.bg.span(dst * c, c).copy_from(this.bg.span(src * c, c));
         this.at.span(dst * c, c).copy_from(this.at.span(src * c, c));
+    }
+
+    // Copies row src of another grid of the same width into row dst
+    func copy_row_from(other: Grid, src: int, dst: int) {
+        let c = this.cols;
+        this.ch.span(dst * c, c).copy_from(other.ch.span(src * c, c));
+        this.fg.span(dst * c, c).copy_from(other.fg.span(src * c, c));
+        this.bg.span(dst * c, c).copy_from(other.bg.span(src * c, c));
+        this.at.span(dst * c, c).copy_from(other.at.span(src * c, c));
     }
 
     // A grid of another size holding this one's rows from `first` on, cut or padded
@@ -158,7 +171,11 @@ pub class Terminal {
     let reply: vector<byte>;  // Bytes to write back to the program
     let title: string;
     let title_changed: bool;
-    let scrolled_out: vector<int>;  // Rows that scrolled off the top of the main screen, as cells
+    // Scrollback: rows that left the top of the main screen, oldest first, in a ring
+    let history: Grid;
+    let history_start: int;   // The ring slot of the oldest row
+    let history_count: int;
+    let lines_saved: int;     // Rows ever saved, so a line keeps one number while the ring turns
 
     Terminal(cols: int, rows: int) {
         this.cols = cols;
@@ -179,6 +196,7 @@ pub class Terminal {
         this.reset_tabs();
         this.params = [];
         this.title = "";
+        this.history = new Grid(cols, HISTORY);
     }
 
     func reset_tabs() {
@@ -231,6 +249,18 @@ pub class Terminal {
         this.alt = this.alt.resized(cols, rows, 0);
         if (on_alt) { this.g = this.alt; } else { this.g = this.main; }
         this.cy -= first;
+        let h = new Grid(cols, HISTORY);
+        let w = min(cols, this.cols);
+        for (let r = 0; r < this.history_count; r += 1) {
+            let src = ((this.history_start + r) % HISTORY) * this.cols;
+            h.ch.span(r * cols, w).copy_from(this.history.ch.span(src, w));
+            h.fg.span(r * cols, w).copy_from(this.history.fg.span(src, w));
+            h.bg.span(r * cols, w).copy_from(this.history.bg.span(src, w));
+            h.at.span(r * cols, w).copy_from(this.history.at.span(src, w));
+            if (w < this.cols) { h.at[r * cols + w - 1] &= ~WRAPPED; }
+        }
+        this.history = h;
+        this.history_start = 0;
         this.cols = cols;
         this.rows = rows;
         this.cx = min(this.cx, cols - 1);
@@ -526,13 +556,14 @@ pub class Terminal {
         if (this.shift_out) { set = 1; }
         if (this.charsets[set] && cp >= 0x5f && cp <= 0x7e) { cp = dec_graphics(cp); }
         if (this.wrap_pending && this.autowrap) {
+            this.g.at[this.cy * this.cols + this.cols - 1] |= WRAPPED;
             this.cx = 0;
             this.linefeed();
         }
         this.wrap_pending = false;
         if (w == 2 && this.cx == this.cols - 1) {
             if (this.autowrap) {
-                this.put(this.cx, this.cy, BLANK, 0);
+                this.put(this.cx, this.cy, BLANK, WRAPPED);
                 this.cx = 0;
                 this.linefeed();
             } else {
@@ -663,17 +694,48 @@ pub class Terminal {
 
     // ===== Scrolling and erasing =====
 
-    // Keeps a row that leaves the top of the main screen, for vterm's scrollback
+    // Keeps a row that leaves the top of the main screen in the scrollback
     func save_row(g: Grid, y: int) {
         if (g != this.main) { return; }
-        this.scrolled_out.push(this.cols);
-        let start = y * this.cols;
-        for (let x = 0; x < this.cols; x += 1) {
-            this.scrolled_out.push(g.ch[start + x]);
-            this.scrolled_out.push(g.fg[start + x]);
-            this.scrolled_out.push(g.bg[start + x]);
-            this.scrolled_out.push(g.at[start + x]);
+        let slot = 0;
+        if (this.history_count < HISTORY) {
+            slot = (this.history_start + this.history_count) % HISTORY;
+            this.history_count += 1;
+        } else {
+            slot = this.history_start;
+            this.history_start = (this.history_start + 1) % HISTORY;
         }
+        this.history.copy_row_from(g, y, slot);
+        this.lines_saved += 1;
+    }
+
+    // Where a line's cells start, and in which grid. Lines count from the oldest row of
+    // scrollback (0) through the screen rows (history_count + y); nil for lines out of range.
+    func line(n: int) -> (Grid, int) {
+        if (n < 0 || n >= this.history_count + this.rows) { return nil, 0; }
+        if (n < this.history_count) { return this.history, ((this.history_start + n) % HISTORY) * this.cols; }
+        return this.g, (n - this.history_count) * this.cols;
+    }
+
+    // The text of columns [from, to) of a line, without trailing blanks
+    func line_text(n: int, from: int, to: int) -> string {
+        let g, start = this.line(n);
+        if (g == nil) { return ""; }
+        let out: vector<byte> = [];
+        let end = min(to, this.cols);
+        for (let x = max(from, 0); x < end; x += 1) {
+            let c = g.ch[start + x];
+            if (c == -1) { continue; }
+            put_utf8(out, c);
+        }
+        let n_out = out.len();
+        while (n_out > 0 && out[n_out - 1] == byte(BLANK)) { n_out -= 1; }
+        return string(out.span(0, n_out));
+    }
+
+    func line_wrapped(n: int) -> bool {
+        let g, start = this.line(n);
+        return g != nil && (g.at[start + this.cols - 1] & WRAPPED) != 0;
     }
 
     func scroll_up(top: int, bottom: int, count: int) {
@@ -825,4 +887,19 @@ pub func dec_graphics(c: int) -> int {
         0x2510, 0x250c, 0x2514, 0x253c, 0x23ba, 0x23bb, 0x2500, 0x23bc, 0x23bd, 0x251c, 0x2524, 0x2534,
         0x252c, 0x2502, 0x2264, 0x2265, 0x03c0, 0x2260, 0x00a3, 0x00b7];
     return table[c - 0x5f];
+}
+
+pub func put_utf8(out: vector<byte>, c: int) {
+    if (c < 0x80) { out.push(byte(c)); }
+    else if (c < 0x800) { out.push(byte(0xc0 | (c >> 6))); out.push(byte(0x80 | (c & 0x3f))); }
+    else if (c < 0x10000) {
+        out.push(byte(0xe0 | (c >> 12)));
+        out.push(byte(0x80 | ((c >> 6) & 0x3f)));
+        out.push(byte(0x80 | (c & 0x3f)));
+    } else {
+        out.push(byte(0xf0 | (c >> 18)));
+        out.push(byte(0x80 | ((c >> 12) & 0x3f)));
+        out.push(byte(0x80 | ((c >> 6) & 0x3f)));
+        out.push(byte(0x80 | (c & 0x3f)));
+    }
 }

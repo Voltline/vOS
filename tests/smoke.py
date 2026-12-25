@@ -792,7 +792,56 @@ def htop_check(_port: int) -> str:
         return sum(at(x, y) == "11a8cd" for x in range(0, 1280, 2) for y in range(0, 800, 4))
     at = _screen_until(lambda at: cyan(at) > 300)
     shown = "colour" if cyan(at) > 300 else f"missing:{cyan(at)}"
-    return f"echo HTOP={shown}; kill $!; wait $! 2>/dev/null; kill %1; wait; echo WSEND\n"
+    return f"echo HTOP={shown}; kill $!; wait $! 2>/dev/null; " \
+           "vterm -e 'seq 1 100; cat > /tmp/vtpaste' & sleep 3; echo SBREADY\n"
+
+
+def _wheel_up(steps: int) -> None:
+    for _ in range(steps):
+        for down in (True, False):
+            qmp(_events({"type": "btn", "data": {"down": down, "button": "wheel-up"}}))
+        time.sleep(0.05)
+
+
+def sb_check(_port: int) -> str:
+    """Scrollback, selection, and the clipboard: wheel up, double-click a number that is only in
+    the scrollback (the screen shows 78-100), and paste it with the middle button into cat."""
+    bg = "1c1f24"
+
+    def corner(at):
+        """The top left of the terminal's background, or None while htop's window still shows."""
+        if any(at(x, y) == "11a8cd" for x in range(0, 1280, 8) for y in range(0, 800, 8)):
+            return None
+        for y in range(0, 800, 4):
+            xs = [x for x in range(0, 1280, 4) if at(x, y) == bg]
+            if xs:
+                return xs[0], y
+        return None
+    at = _screen_until(lambda at: corner(at) is not None)
+    left, top = corner(at) or (0, 0)
+    # Step back to the exact edge
+    while left > 0 and at(left - 1, top + 8) == bg:
+        left -= 1
+    while top > 0 and at(left + 8, top - 1) == bg:
+        top -= 1
+    qmp(_pointer(left + 40, top + 200))
+    time.sleep(0.2)
+    _wheel_up(2)
+    time.sleep(0.5)
+    x, y = left + 6, top + 10       # The first cell of the top row
+    qmp(_pointer(x, y))
+    for _ in range(2):
+        qmp(_button(True))
+        qmp(_button(False))
+        time.sleep(0.05)
+    time.sleep(0.3)
+    for down in (True, False):
+        qmp(_events({"type": "btn", "data": {"down": down, "button": "middle"}}))
+    time.sleep(0.5)
+    _chord("ctrl", "d")
+    _chord("ctrl", "d")
+    return "wait $!; v=$(cat /tmp/vtpaste); echo pasted=$v; [ \"$v\" -ge 1 ] && [ \"$v\" -lt 78 ] && " \
+           "echo VTPASTE=history; kill %1; wait; echo WSEND\n"
 
 
 WS_HELLO = [  # A C client built in vOS against <vos_display.h> and libvosdisplay.a
@@ -846,6 +895,7 @@ GUI_COMMANDS = [
     ("VTREADY\r\n", vt_check),
     ("VTIN=", "vterm -e htop & sleep 4; echo HTREADY\n"),
     ("HTREADY\r\n", htop_check),
+    ("SBREADY\r\n", sb_check),
     (PROMPT, "exit\n"),
 ]
 GUI_REQUIRED = ["[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[TEST] fbtest draw: PASS", "SHOT=42",

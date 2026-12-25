@@ -18,6 +18,8 @@ pub const HELLO = 0;            // version
 pub const CREATE_BUFFER = 1;    // new_id, width, height, stride, format; fd: memfd sealed against shrinking
 pub const CREATE_WINDOW = 2;    // new_id, width, height, title
 pub const SYNC = 3;             // new callback id
+pub const SET_CLIPBOARD = 4;    // length; fd (when length > 0): memfd holding the UTF-8 text, sealed against shrinking
+pub const GET_CLIPBOARD = 5;    // new callback id, answered with CLIPBOARD_DATA on it
 
 // Display events
 pub const WELCOME = 0;          // version, screen width, screen height
@@ -49,6 +51,8 @@ pub const KEY = 8;              // evdev code, pressed, character (Unicode, 0 if
 
 // Callback events
 pub const DONE = 0;             // time in milliseconds
+pub const CLIPBOARD_DATA = 0;   // length; fd (when length > 0): sealed memfd holding the text
+pub const MAX_CLIPBOARD = 1048576;
 
 // Buffer formats
 pub const XRGB8888 = 1;

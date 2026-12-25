@@ -122,6 +122,7 @@ func run() -> error {
                 case PointerButton(_, button, pressed, x, y) { println(f"WS BUTTON {button} {pressed} {x} {y}"); }
                 case Scroll(_, dx, dy) { println(f"WS SCROLL {dx} {dy}"); }
                 case Key(_, code, pressed, ch, mods) { println(f"WS KEY {code} {pressed} {ch} {mods}"); }
+                case Clipboard(_) { }
             }
         }
     }
