@@ -15,6 +15,7 @@ sysroot/
 *.ilk
 *.map
 *.exp
+!user/display/keymaps/*.map
 
 # Precompiled Headers
 *.gch
