@@ -242,6 +242,10 @@ struct vnode *devfs_create_root(void)
             ev->gid = 105;
         }
     }
+    if (virtio_snd_present()) {
+        struct vnode *dsp = add_device(root, "dsp", MKDEV(14, 3), 0666, virtio_snd_dsp_ops());
+        dsp->gid = 0;
+    }
     first = false;
 
     struct vnode *shm = root->ops->alloc(root, S_IFDIR | S_ISVTX | 0777);

@@ -8,6 +8,7 @@
 
 #define VIRTIO_DEV_GPU   16U
 #define VIRTIO_DEV_INPUT 18U
+#define VIRTIO_DEV_SND   25U
 
 #define VRING_DESC_F_NEXT  1U
 #define VRING_DESC_F_WRITE 2U
@@ -70,8 +71,11 @@ void virtio_gpu_tick(void); // From the timer interrupt: push the framebuffer to
 bool virtio_gpu_present(void);
 void virtio_input_init(void);
 int virtio_input_count(void);
+void virtio_snd_init(void);
+bool virtio_snd_present(void);
 struct vnode_ops;
 struct vnode;
 const struct vnode_ops *virtio_gpu_fb_ops(void);
 const struct vnode_ops *virtio_input_ops(void);
+const struct vnode_ops *virtio_snd_dsp_ops(void);
 void virtio_gpu_set_node(struct vnode *vn); // The /dev/fb0 vnode, to tell whether it is in use

@@ -128,6 +128,7 @@ void kernel_main(uint64_t boot_hartid, const uint8_t *dtb)
     vfs_mount(NULL, disk_root);
     virtio_gpu_init();   // Before devfs, which makes /dev/fb0 and /dev/input/* for them
     virtio_input_init();
+    virtio_snd_init();
     vfs_init();
     printf("[INIT] VFS ready (vFS v3 root, tmpfs on /tmp, devfs on /dev, procfs on /proc)\n");
 

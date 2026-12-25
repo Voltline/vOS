@@ -37,9 +37,17 @@ echo "${SDL_SHA256}  ${SDL_SRC}.tar.gz" | shasum -a 256 -c - > /dev/null
 
 # The vOS driver, registered like SDL's own; and without udev, find input devices by scanning
 # /dev/input, which SDL leaves as a TODO.
-mkdir -p "${SDL_SRC}/src/video/vosfb" "${SDL_SRC}/src/video/vosdisplay"
+mkdir -p "${SDL_SRC}/src/video/vosfb" "${SDL_SRC}/src/video/vosdisplay" "${SDL_SRC}/src/audio/vosdsp"
 cp "${ROOT_DIR}/toolchain/sdl/SDL_vosfbvideo.c" "${SDL_SRC}/src/video/vosfb/"
 cp "${ROOT_DIR}/toolchain/sdl/SDL_vosdisplayvideo.c" "${SDL_SRC}/src/video/vosdisplay/"
+cp "${ROOT_DIR}/toolchain/sdl/SDL_vosdspaudio.c" "${SDL_SRC}/src/audio/vosdsp/"
+cat > "${SDL_SRC}/src/audio/vosdsp/SDL_vosdspaudio.h" <<'HDR'
+#ifndef SDL_vosdspaudio_h_
+#define SDL_vosdspaudio_h_
+#include "../SDL_sysaudio.h"
+#define _THIS SDL_AudioDevice *this
+#endif
+HDR
 python3 - "${SDL_SRC}" <<'PY'
 import sys
 src = sys.argv[1]
@@ -86,6 +94,23 @@ patch("src/video/SDL_sysvideo.h", "extern VideoBootStrap VOSFB_bootstrap;",
 patch("src/video/SDL_video.c", "#ifdef SDL_VIDEO_DRIVER_VOSFB\n    &VOSFB_bootstrap,",
       "#ifdef SDL_VIDEO_DRIVER_VOSDISPLAY\n    &VOSDISPLAY_bootstrap,\n#endif\n"
       "#ifdef SDL_VIDEO_DRIVER_VOSFB\n    &VOSFB_bootstrap,", "VOSDISPLAY_bootstrap")
+# The vOS /dev/dsp audio driver, tried before disk and dummy audio
+patch("CMakeLists.txt", "  if(SDL_DUMMYAUDIO)\n",
+      "  if(SDL_VOSDSP)\n"
+      "    set(SDL_AUDIO_DRIVER_VOSDSP 1)\n"
+      "    file(GLOB VOSDSP_SOURCES ${SDL2_SOURCE_DIR}/src/audio/vosdsp/*.c)\n"
+      "    list(APPEND SOURCE_FILES ${VOSDSP_SOURCES})\n"
+      "    set(HAVE_SDL_AUDIO TRUE)\n"
+      "  endif()\n"
+      "  if(SDL_DUMMYAUDIO)\n", "SDL_VOSDSP")
+patch("include/SDL_config.h.cmake", "#cmakedefine SDL_AUDIO_DRIVER_DUMMY",
+      "#cmakedefine SDL_AUDIO_DRIVER_VOSDSP @SDL_AUDIO_DRIVER_VOSDSP@\n#cmakedefine SDL_AUDIO_DRIVER_DUMMY",
+      "SDL_AUDIO_DRIVER_VOSDSP")
+patch("src/audio/SDL_sysaudio.h", "extern AudioBootStrap DISKAUDIO_bootstrap;",
+      "extern AudioBootStrap VOSDSP_bootstrap;\nextern AudioBootStrap DISKAUDIO_bootstrap;", "VOSDSP_bootstrap")
+patch("src/audio/SDL_audio.c", "#ifdef SDL_AUDIO_DRIVER_DISK\n    &DISKAUDIO_bootstrap,",
+      "#ifdef SDL_AUDIO_DRIVER_VOSDSP\n    &VOSDSP_bootstrap,\n#endif\n"
+      "#ifdef SDL_AUDIO_DRIVER_DISK\n    &DISKAUDIO_bootstrap,", "VOSDSP_bootstrap")
 patch("src/core/linux/SDL_evdev.c", "                /* TODO: Scan the devices manually, like a caveman */\n",
       """                /* vOS: no udev, so look at each event device's capabilities */
                 int i;
@@ -119,14 +144,15 @@ CMAKE_OFF=()
 for o in "${OFF[@]}"; do
     CMAKE_OFF+=("-DSDL_${o}=OFF")
 done
-# Configure again when the cache predates the window server driver
-if [ ! -f "${SDL_BUILD}/build.ninja" ] || ! grep -q '^SDL_VOSDISPLAY:' "${SDL_BUILD}/CMakeCache.txt"; then
+# Configure again when the cache predates the window server or audio driver
+if [ ! -f "${SDL_BUILD}/build.ninja" ] || ! grep -q '^SDL_VOSDISPLAY:' "${SDL_BUILD}/CMakeCache.txt" \
+        || ! grep -q '^SDL_VOSDSP:' "${SDL_BUILD}/CMakeCache.txt"; then
     cmake -S "${SDL_SRC}" -B "${SDL_BUILD}" -G Ninja \
         -DCMAKE_TOOLCHAIN_FILE="${VOS_CMAKE_TOOLCHAIN}" -DCMAKE_MAKE_PROGRAM="$(command -v ninja)" \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX="${SYSROOT_USR}" \
         -DCMAKE_C_FLAGS="-D__EXPORTED_HEADERS__ -idirafter ${LINUX_HEADERS}" \
-        -DSDL_STATIC=ON -DSDL_TEST=ON -DSDL_VOSDISPLAY=ON -DSDL_VOSFB=ON -DSDL_DUMMYVIDEO=ON \
+        -DSDL_STATIC=ON -DSDL_TEST=ON -DSDL_VOSDISPLAY=ON -DSDL_VOSFB=ON -DSDL_VOSDSP=ON -DSDL_DUMMYVIDEO=ON \
         "${CMAKE_OFF[@]}" > "${SDL_BUILD}.log" 2>&1 || { tail -40 "${SDL_BUILD}.log"; exit 1; }
 fi
 ninja -C "${SDL_BUILD}" -j "${JOBS}" > "${SDL_BUILD}.log" 2>&1 || { tail -40 "${SDL_BUILD}.log"; exit 1; }
@@ -141,6 +167,7 @@ cp "${CLIENT_DIR}/vos_display.o" "${CLIENT_DIR}/SDL_vosdisplay_client.o"
 "${AR_TOOL}" rs "${SYSROOT_USR}/lib/libSDL2.a" "${CLIENT_DIR}/SDL_vosdisplay_client.o"
 grep -q 'define SDL_VIDEO_DRIVER_VOSFB 1' "${SYSROOT_USR}/include/SDL2/SDL_config.h"
 grep -q 'define SDL_VIDEO_DRIVER_VOSDISPLAY 1' "${SYSROOT_USR}/include/SDL2/SDL_config.h"
+grep -q 'define SDL_AUDIO_DRIVER_VOSDSP 1' "${SYSROOT_USR}/include/SDL2/SDL_config.h"
 grep -q 'define SDL_INPUT_LINUXEV 1' "${SYSROOT_USR}/include/SDL2/SDL_config.h"
 
 # ===== Examples =====

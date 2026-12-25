@@ -1082,6 +1082,14 @@ SSH_REBOOT_COMMANDS = [
 ]
 SSH_REBOOT_REQUIRED = ["SSH_PERSIST=ok"]
 
+SOUND_COMMANDS = [
+    (PROMPT, "test -c /dev/dsp && echo DSP_DEV=ok\n"),
+    (PROMPT, "vplay --write-wav /tmp/tone.wav 440 200 && vplay /tmp/tone.wav && echo VPLAY_OK=1\n"),
+    (PROMPT, "/usr/vos/bin/sdl_audio_test\n"),
+    (PROMPT, "exit\n"),
+]
+SOUND_REQUIRED = ["[INIT] VirtIO-snd ready:", "DSP_DEV=ok", "VPLAY_OK=1", "[TEST] sdl_audio: PASS (driver=vosdsp)"]
+
 GROUPS = {
     "core": [(in_vsh(CORE_COMMANDS), CORE_REQUIRED), (in_vsh(PERSIST_COMMANDS), PERSIST_REQUIRED)],
     "posix": [(in_vsh(POSIX_COMMANDS), POSIX_REQUIRED)],
@@ -1102,6 +1110,7 @@ GROUPS = {
     "ssh": [(SSH_COMMANDS, SSH_REQUIRED), (SSH_REBOOT_COMMANDS, SSH_REBOOT_REQUIRED)],
     "users": [(USERS_COMMANDS, USERS_REQUIRED)],
     "gui": [(GUI_COMMANDS, GUI_REQUIRED)],
+    "sound": [(SOUND_COMMANDS, SOUND_REQUIRED)],
 }
 
 FORBIDDEN_MARKERS = ["PANIC:", "FAIL"]
@@ -1121,13 +1130,16 @@ def qemu_machine() -> list:
 
 
 def run_boot(kernel_elf: str, disk_img: str, commands: list, timeouts: tuple = (BOOT_TIMEOUT, IDLE_TIMEOUT),
-             gui: bool = False) -> str:
+             gui: bool = False, sound_wav: str = "") -> str:
     global QMP_PATH, SSH_HOST_PORT
     commands = BOOT_PREFIX + list(commands) + BOOT_SUFFIX
     extra = []
     if gui:
         QMP_PATH = os.path.join(os.path.dirname(disk_img), "qmp.sock")
         extra = GUI_DEVICES + ["-qmp", f"unix:{QMP_PATH},server=on,wait=off"]
+    if sound_wav:
+        extra += ["-audiodev", f"wav,id=snd0,path={sound_wav}",
+                  "-device", "virtio-sound-device,audiodev=snd0"]
     with socket.socket() as probe:  # Free host ports for telnet and SSH into the guest
         probe.bind(("127.0.0.1", 0))
         telnet_port = probe.getsockname()[1]
@@ -1195,14 +1207,32 @@ def copy_image(src: str, dst: str) -> None:
         shutil.copyfile(src, dst)
 
 
+def check_wav_output(path: str) -> str:
+    if not os.path.exists(path):
+        return f"missing WAV output {path}"
+    data = open(path, "rb").read()
+    if len(data) < 44 + 16000 or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+        return f"bad WAV output (len={len(data)})"
+    pcm = data[44:]
+    peak = 0
+    for i in range(0, len(pcm) - 1, 2):
+        sample = int.from_bytes(pcm[i:i + 2], "little", signed=True)
+        if abs(sample) > peak:
+            peak = abs(sample)
+    if peak <= 1000:
+        return f"WAV output appears silent (len={len(data)}, peak={peak})"
+    return ""
+
+
 def run_group(name: str, kernel_elf: str, disk_img: str) -> tuple[bool, str]:
     start = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="vos_smoke_") as tmp:
         disk = os.path.join(tmp, "disk.img")
         copy_image(disk_img, disk)
+        wav_path = os.path.join(tmp, "out.wav") if name == "sound" else ""
         for boot, (commands, required) in enumerate(GROUPS[name], 1):
             output = run_boot(kernel_elf, disk, commands, SLOW_GROUPS.get(name, (BOOT_TIMEOUT, IDLE_TIMEOUT)),
-                              gui=name in GUI_GROUPS)
+                              gui=name in GUI_GROUPS, sound_wav=wav_path)
             bad = [m for m in FORBIDDEN_MARKERS if m in output]
             missing = [m for m in BOOT_REQUIRED + required if m not in output]
             if name == "jobs":  # Ends by powering off instead of leaving the shell
@@ -1210,6 +1240,10 @@ def run_group(name: str, kernel_elf: str, disk_img: str) -> tuple[bool, str]:
             if bad or missing:
                 return False, (f"{output}\n{name} (boot {boot}) FAILED: "
                                f"forbidden={bad} missing={missing}")
+        if wav_path:
+            wav_err = check_wav_output(wav_path)
+            if wav_err:
+                return False, f"{name} FAILED: {wav_err}"
         problems = fsckvfs.check(disk)
         if problems:
             return False, f"{name} FAILED: the disk image is inconsistent\n" + "\n".join(problems[:20])

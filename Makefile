@@ -52,6 +52,7 @@ USER_VGREETER_ELF   := $(BUILD_DIR)/user_vgreeter.elf
 USER_VVIEW_ELF      := $(BUILD_DIR)/user_vview.elf
 DISPLAY_LIB         := $(SYSROOT)/usr/lib/libvosdisplay.a
 DISPLAY_HEADER      := $(SYSROOT)/usr/include/vos_display.h
+DSP_HEADER          := $(SYSROOT)/usr/include/vos_dsp.h
 # FreeType and the DejaVu fonts, for text in window server clients
 FREETYPE_LIB        := $(SYSROOT)/usr/lib/libfreetype.a
 # Inter UI and JetBrains Mono monospace fonts (Phase 23 step G3)
@@ -65,6 +66,8 @@ LIBC_TEST_STAMP     := $(BUILD_DIR)/libc-test/run-libc-test.sh
 POSIX_TEST_STAMP    := $(BUILD_DIR)/posix-test/run-posix-test.sh
 USER_DNS_TEST_ELF   := $(BUILD_DIR)/user_dns_test.elf
 USER_VPROF_ELF      := $(BUILD_DIR)/user_vprof.elf
+USER_VPLAY_ELF      := $(BUILD_DIR)/user_vplay.elf
+USER_SDL_AUDIO_TEST_ELF := $(BUILD_DIR)/user_sdl_audio_test.elf
 USER_SIMD_TEST_ELF  := $(BUILD_DIR)/user_simd_test.elf
 USER_VSETTINGS_ELF  := $(BUILD_DIR)/user_vsettings.elf
 USER_VFILES_ELF     := $(BUILD_DIR)/user_vfiles.elf
@@ -204,6 +207,7 @@ KERNEL_C_SRCS := \
 	$(KERNEL_DIR)/drivers/virtio_mmio.c \
 	$(KERNEL_DIR)/drivers/virtio_gpu.c \
 	$(KERNEL_DIR)/drivers/virtio_input.c \
+	$(KERNEL_DIR)/drivers/virtio_snd.c \
 	$(KERNEL_DIR)/net/net.c \
 	$(KERNEL_DIR)/net/socket.c \
 	$(KERNEL_DIR)/net/unix.c
@@ -249,6 +253,8 @@ USER_ELFS := \
 	$(POSIX_TEST_STAMP) \
 	$(USER_DNS_TEST_ELF) \
 	$(USER_VPROF_ELF) \
+	$(USER_VPLAY_ELF) \
+	$(USER_SDL_AUDIO_TEST_ELF) \
 	$(USER_SIMD_TEST_ELF) \
 	$(USER_VSETTINGS_ELF) \
 	$(USER_VFILES_ELF) \
@@ -427,6 +433,19 @@ $(USER_VPROF_ELF): $(USER_DIR)/apps/vprof.c $(USER_DIR)/include/vos_fb.h $(MUSL_
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -o $@
 
+$(DSP_HEADER): $(USER_DIR)/include/vos_dsp.h $(MUSL_LIBC)
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+$(USER_VPLAY_ELF): $(USER_DIR)/apps/vplay.c $(DSP_HEADER) $(MUSL_LIBC) $(BUILTINS_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -lm -o $@
+
+$(USER_SDL_AUDIO_TEST_ELF): $(USER_DIR)/apps/sdl_audio_test.c $(SDL_STAMP)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I$(SYSROOT)/usr/include/SDL2 $< \
+		-L$(SYSROOT)/usr/lib -lSDL2 -lm -o $@
+
 $(USER_SIMD_TEST_ELF): $(USER_DIR)/apps/simd_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=gnu11 -O2 -msimd -Wall -Wextra -Werror $< -o $@
@@ -473,7 +492,7 @@ $(USER_FBTEST_ELF): $(USER_DIR)/apps/fbtest.c $(USER_DIR)/include/vos_fb.h $(USE
 # SDL2 with the vOS drivers (window server and framebuffer), as a static library in the sysroot,
 # and its examples
 $(SDL_STAMP): toolchain/build_sdl.sh toolchain/sdl/SDL_vosfbvideo.c toolchain/sdl/SDL_vosdisplayvideo.c \
-		$(DISPLAY_LIB) $(DISPLAY_HEADER) $(MUSL_LIBC) $(BUILTINS_LIB) $(USER_DEBUG_STAMP)
+		toolchain/sdl/SDL_vosdspaudio.c $(DISPLAY_LIB) $(DISPLAY_HEADER) $(DSP_HEADER) $(MUSL_LIBC) $(BUILTINS_LIB) $(USER_DEBUG_STAMP)
 	./toolchain/build_sdl.sh
 	touch $@
 
@@ -667,6 +686,8 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--tree /usr/vos/posix-test=$(BUILD_DIR)/posix-test \
 		--file /usr/vos/bin/dns_test=$(USER_DNS_TEST_ELF) \
 		--file /usr/vos/bin/vprof=$(USER_VPROF_ELF) \
+		--file /usr/bin/vplay=$(USER_VPLAY_ELF) \
+		--file /usr/vos/bin/sdl_audio_test=$(USER_SDL_AUDIO_TEST_ELF) \
 		--file /usr/vos/bin/simd_test=$(USER_SIMD_TEST_ELF) \
 		--file /usr/bin/vsettings=$(USER_VSETTINGS_ELF) \
 		--file /usr/bin/vfiles=$(USER_VFILES_ELF) \
@@ -757,11 +778,13 @@ run: $(QEMU_KERNEL) $(DISK_IMG)
 GUI_SIZE ?= $(shell [ "$$(uname -s)" = "Darwin" ] && echo 2880x1800 || echo 1440x900)
 GUI_DEVICES := -device virtio-gpu-device,xres=$(word 1,$(subst x, ,$(GUI_SIZE))),yres=$(word 2,$(subst x, ,$(GUI_SIZE))) \
 	-device virtio-keyboard-device -device virtio-tablet-device
+AUDIO_BACKEND ?= $(shell [ "$$(uname -s)" = "Darwin" ] && echo coreaudio || echo none)
+AUDIO_DEVICES := -audiodev $(AUDIO_BACKEND),id=snd0 -device virtio-sound-device,audiodev=snd0
 # On macOS the picture scales with the QEMU window (drag it larger, or go full screen).
 # GUI_DISPLAY= turns this off.
 GUI_DISPLAY ?= $(shell [ "$$(uname -s)" = "Darwin" ] && echo "-display cocoa,zoom-to-fit=on,zoom-interpolation=on")
 run-gui: $(QEMU_KERNEL) $(DISK_IMG)
-	$(QEMU) -serial mon:stdio $(filter-out -nographic,$(QEMU_FLAGS)) $(GUI_DEVICES) $(GUI_DISPLAY)
+	$(QEMU) -serial mon:stdio $(filter-out -nographic,$(QEMU_FLAGS)) $(GUI_DEVICES) $(AUDIO_DEVICES) $(GUI_DISPLAY)
 
 test: $(QEMU_KERNEL) $(DISK_IMG)
 	python3 tests/smoke.py $(QEMU_KERNEL) $(DISK_IMG)
