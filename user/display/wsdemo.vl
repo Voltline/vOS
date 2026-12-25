@@ -123,6 +123,7 @@ func run() -> error {
                 case Scroll(_, dx, dy) { println(f"WS SCROLL {dx} {dy}"); }
                 case Key(_, code, pressed, ch, mods) { println(f"WS KEY {code} {pressed} {ch} {mods}"); }
                 case Clipboard(_) { }
+                default { }
             }
         }
     }

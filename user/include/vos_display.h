@@ -30,7 +30,7 @@ enum vd_event_type {
     VD_POINTER_MOTION,  // x, y
     VD_POINTER_BUTTON,  // button (VD_BTN_*), pressed, x, y
     VD_SCROLL,          // dx, dy in wheel steps, positive is right and down
-    VD_KEY,             // code (evdev KEY_*), pressed, ch (Unicode, 0 if none), mods (VD_MOD_*)
+    VD_KEY,             // code (evdev KEY_*), pressed (2: a repeat), ch (Unicode, 0 if none), mods (VD_MOD_*)
     VD_FRAME,           // time: the last vd_present() is on screen; a good moment to draw the next
 };
 
@@ -65,6 +65,13 @@ void vd_screen_size(vd_connection *c, int *width, int *height);
 vd_window *vd_create_window(vd_connection *c, int width, int height, const char *title);
 void vd_destroy_window(vd_window *w);
 int vd_set_title(vd_window *w, const char *title);
+// The pointer's shape over the window's content
+#define VD_CURSOR_ARROW 0
+#define VD_CURSOR_TEXT  1
+#define VD_CURSOR_HAND  2
+#define VD_CURSOR_NONE  3
+int vd_set_cursor(vd_window *w, int shape);
+int vd_minimize(vd_window *w);
 
 // The canvas: width * height pixels of 0x00RRGGBB, row by row. vd_resize replaces it (cleared).
 uint32_t *vd_pixels(vd_window *w);

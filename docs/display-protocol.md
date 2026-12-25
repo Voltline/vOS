@@ -28,9 +28,11 @@ Clients look in this order:
 ### Controls
 
 - A click focuses a window and raises it.
-- Drag the title bar to move a window, and the grip in its bottom-right corner to resize it.
-- The box at the right of the title bar closes a window.
+- Drag the title bar to move a window. Drag any edge or corner to resize it; the pointer turns into a double arrow there.
+- The three round buttons on the left of the title bar close (red), minimize (yellow), and zoom (green) a window. They act when released over the same button, and show their symbols while the pointer is over them. Zoom fills the free area and toggles back; so does a double click on the title bar.
+- A minimized window leaves the screen until a Dock activates it.
 - Alt+Tab cycles the focus, and Alt+F4 closes the focused window.
+- A held key repeats after 450 ms, 30 times a second; modifiers never repeat.
 
 ## Wire format
 
@@ -69,8 +71,10 @@ The arguments follow:
 | 3 | `SYNC` | new callback id. Its `DONE` arrives after every earlier request has been handled. |
 | 4 | `SET_CLIPBOARD` | length, plus one descriptor when length > 0 |
 | 5 | `GET_CLIPBOARD` | new callback id. Its `CLIPBOARD_DATA` carries the clipboard's text. |
+| 6 | `WATCH_WINDOWS` | From now on the client gets `TOPLEVEL` and `TOPLEVEL_GONE` for every client's normal windows, starting with those already shown. |
+| 7 | `ACTIVATE` | toplevel handle: show the window if minimized, raise it, and give it the keyboard |
 
-The only format is `XRGB8888` (1). The descriptor of `CREATE_BUFFER` must be a memfd sealed with `F_SEAL_SHRINK` and at least `stride * height` bytes long. The seal keeps the server's mapping from losing pages while it reads them.
+The formats are `XRGB8888` (1) and `ARGB8888` (2, premultiplied alpha, blended over what is behind). The descriptor of `CREATE_BUFFER` must be a memfd sealed with `F_SEAL_SHRINK` and at least `stride * height` bytes long. The seal keeps the server's mapping from losing pages while it reads them.
 
 **The clipboard.** The server keeps one clipboard of UTF-8 text, shared by all its clients.
 - Text travels in memfds, so it is not bound by the 4096-byte message limit. The limit is 1 MiB.
@@ -84,6 +88,9 @@ The only format is `XRGB8888` (1). The descriptor of `CREATE_BUFFER` must be a m
 | 0 | `WELCOME` | version, screen width, screen height |
 | 1 | `ERROR` | object, code, message. The server disconnects after sending it. |
 | 2 | `DELETE_ID` | id |
+| 3 | `TOPLEVEL` | handle, state, app id, title: a normal window appeared or changed. State bits: focused 1, minimized 2. |
+| 4 | `TOPLEVEL_GONE` | handle |
+| 5 | `SCREEN` | width, height: the screen changed size |
 
 The error codes are:
 
@@ -112,8 +119,14 @@ The error codes are:
 | 3 | `FRAME` | new callback id |
 | 4 | `COMMIT` | |
 | 5 | `SET_TITLE` | title |
+| 6 | `SET_ROLE` | role: normal 0, menu bar 1, Dock 2. Only before the window is first shown. |
+| 7 | `SET_APP_ID` | app id: the program, for docks (both client libraries send the program's name) |
+| 8 | `SET_CURSOR` | shape over the content: arrow 0, text 1, hand 2, none 3 |
+| 9 | `MINIMIZE` | |
 
 Attach, damage, and frame requests take effect together at the next `COMMIT`.
+
+**Roles.** The menu bar and the Dock are the desktop shell's windows. They have no frame, sit above all normal windows, and take pointer input but never the keyboard. The server places them: the menu bar at the top left (it should be as wide as the screen), the Dock centred on the bottom edge. New, moved, and zoomed normal windows stay in the free area between them. Bars usually use `ARGB8888` buffers to look translucent.
 
 **Events**
 
@@ -135,6 +148,7 @@ Attach, damage, and frame requests take effect together at the next `COMMIT`.
 - Buttons are evdev codes: `BTN_LEFT` is `0x110`, `BTN_RIGHT` is `0x111`, and `BTN_MIDDLE` is `0x112`.
 - In `KEY`:
   - `code` is the evdev key code.
+  - `pressed` is 0 for a release, 1 for a press, and 2 for a repeat while the key is held. The server makes the repeats.
   - `character` is the Unicode character from the keymap, or 0.
   - `modifiers` is a bit mask: Shift 1, Ctrl 2, Alt 4, Caps Lock 8.
 

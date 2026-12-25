@@ -416,9 +416,9 @@ $(USER_SDL_DEMO_ELF): $(USER_DIR)/apps/sdl_demo.c $(SDL_STAMP)
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I$(SYSROOT)/usr/include/SDL2 $< \
 		-L$(SYSROOT)/usr/lib -lSDL2 -lm -o $@
 
-$(USER_VDISPLAY_ELF): $(DISPLAY_SRC) $(VLANGRT_LIB) $(VLANGC)
+$(USER_VDISPLAY_ELF): $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
-	$(VLANG_VOS) $(USER_DIR)/display/vdisplay.vl -o $@
+	$(VLANG_VOS) $(USER_DIR)/display/vdisplay.vl -o $@ -lvosdisplay -lfreetype
 
 $(USER_WSDEMO_ELF): $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)

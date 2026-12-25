@@ -737,7 +737,7 @@ def ws_click(_port: int) -> str:
 
 def ws_move(_port: int) -> str:
     """Drag the title bar by (200, 200); the content follows."""
-    _drag((100, 50), (300, 250))
+    _drag((200, 50), (400, 250))   # Clear of the title bar buttons on the left
     at = _screen_until(lambda at: at(260, 270) == "336699" and at(60, 70) != "336699")
     old = "wallpaper" if at(60, 70) != "336699" else "window"
     return f"echo WSMOVED old={old} new={at(260, 270)}\n"
@@ -753,7 +753,8 @@ def ws_close(_port: int) -> str:
     at = _screen_until(lambda at: at(660, 500) == "336699" and at(690, 530) != "336699")
     inside = at(660, 500)
     outside = "wallpaper" if at(690, 530) != "336699" else "window"
-    qmp(_pointer(663, 251), _button(True), _button(False))  # The close box of the resized window
+    # The close button, the first on the left of the moved window's title bar
+    qmp(_pointer(266, 248), _button(True), _button(False))
     return f"echo WSRESIZED inside={inside} outside={outside}\n"
 
 

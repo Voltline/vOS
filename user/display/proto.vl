@@ -20,11 +20,20 @@ pub const CREATE_WINDOW = 2;    // new_id, width, height, title
 pub const SYNC = 3;             // new callback id
 pub const SET_CLIPBOARD = 4;    // length; fd (when length > 0): memfd holding the UTF-8 text, sealed against shrinking
 pub const GET_CLIPBOARD = 5;    // new callback id, answered with CLIPBOARD_DATA on it
+pub const WATCH_WINDOWS = 6;    // from now on, TOPLEVEL and TOPLEVEL_GONE for every client's normal windows
+pub const ACTIVATE = 7;         // toplevel handle: show it if minimized, raise it, and give it the keyboard
 
 // Display events
 pub const WELCOME = 0;          // version, screen width, screen height
 pub const ERROR = 1;            // object, code, message
 pub const DELETE_ID = 2;        // id
+pub const TOPLEVEL = 3;         // handle, state (TOPLEVEL_*), app id, title: a window appeared or changed
+pub const TOPLEVEL_GONE = 4;    // handle
+pub const SCREEN = 5;           // width, height: the screen changed size
+
+// State bits of TOPLEVEL
+pub const TOPLEVEL_FOCUSED = 1;
+pub const TOPLEVEL_MINIMIZED = 2;
 
 // Buffer requests and events
 pub const BUFFER_DESTROY = 0;
@@ -37,6 +46,22 @@ pub const WINDOW_DAMAGE = 2;    // x, y, width, height in buffer pixels
 pub const WINDOW_FRAME = 3;     // new callback id: done once the next frame showing the window is on screen
 pub const WINDOW_COMMIT = 4;
 pub const WINDOW_SET_TITLE = 5; // title
+pub const WINDOW_SET_ROLE = 6;  // role (ROLE_*), before the first commit
+pub const WINDOW_SET_APP_ID = 7;    // app id: the program, for docks and window lists
+pub const WINDOW_SET_CURSOR = 8;    // shape (CURSOR_*) shown over the window's content
+pub const WINDOW_MINIMIZE = 9;
+
+// Window roles. The shell's bars have no frame, stay above other windows, never take the
+// keyboard, and keep normal windows out of the screen edge they sit on.
+pub const ROLE_NORMAL = 0;
+pub const ROLE_MENU_BAR = 1;    // along the top edge, as wide as the screen
+pub const ROLE_DOCK = 2;        // centred on the bottom edge
+
+// Cursor shapes
+pub const CURSOR_ARROW = 0;
+pub const CURSOR_TEXT = 1;
+pub const CURSOR_HAND = 2;
+pub const CURSOR_NONE = 3;
 
 // Window events
 pub const CONFIGURE = 0;        // width, height: the size the user asked for
@@ -47,7 +72,7 @@ pub const POINTER_LEAVE = 4;
 pub const POINTER_MOTION = 5;   // x, y
 pub const POINTER_BUTTON = 6;   // button (evdev code), pressed, x, y
 pub const SCROLL = 7;           // dx, dy in wheel steps
-pub const KEY = 8;              // evdev code, pressed, character (Unicode, 0 if none), modifiers
+pub const KEY = 8;              // evdev code, pressed (0, 1, or 2 for a repeat while held), character (Unicode, 0 if none), modifiers
 
 // Callback events
 pub const DONE = 0;             // time in milliseconds
@@ -56,6 +81,7 @@ pub const MAX_CLIPBOARD = 1048576;
 
 // Buffer formats
 pub const XRGB8888 = 1;
+pub const ARGB8888 = 2;         // premultiplied alpha
 
 // Error codes
 pub const ERR_INVALID_OBJECT = 1;

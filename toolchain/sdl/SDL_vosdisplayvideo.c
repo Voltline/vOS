@@ -36,7 +36,44 @@ typedef struct
 {
     vd_connection *conn;
     int width, height; /* of the screen */
+    int cursor_hidden; /* SDL_ShowCursor(SDL_DISABLE) */
 } VOSDISPLAY_Data;
+
+/* The server draws the pointer; SDL may only show or hide it. Every cursor is the arrow. */
+static SDL_Cursor *VOSDISPLAY_CreateDefaultCursor(void)
+{
+    return (SDL_Cursor *)SDL_calloc(1, sizeof(SDL_Cursor));
+}
+
+static SDL_Cursor *VOSDISPLAY_CreateSystemCursor(SDL_SystemCursor id)
+{
+    (void)id;
+    return VOSDISPLAY_CreateDefaultCursor();
+}
+
+static void VOSDISPLAY_FreeCursor(SDL_Cursor *cursor)
+{
+    SDL_free(cursor);
+}
+
+static int VOSDISPLAY_ShowCursor(SDL_Cursor *cursor)
+{
+    SDL_VideoDevice *dev = SDL_GetVideoDevice();
+    VOSDISPLAY_Data *data;
+    SDL_Window *window;
+
+    if (!dev || !dev->driverdata) {
+        return 0;
+    }
+    data = (VOSDISPLAY_Data *)dev->driverdata;
+    data->cursor_hidden = cursor == NULL;
+    for (window = dev->windows; window; window = window->next) {
+        if (window->driverdata) {
+            vd_set_cursor((vd_window *)window->driverdata, data->cursor_hidden ? VD_CURSOR_NONE : VD_CURSOR_ARROW);
+        }
+    }
+    return 0;
+}
 
 static int VOSDISPLAY_Available(void)
 {
@@ -68,6 +105,14 @@ static int VOSDISPLAY_VideoInit(_THIS)
         return -1;
     }
     SDL_AddDisplayMode(&_this->displays[0], &mode);
+
+    {
+        SDL_Mouse *mouse = SDL_GetMouse();
+        mouse->CreateSystemCursor = VOSDISPLAY_CreateSystemCursor;
+        mouse->ShowCursor = VOSDISPLAY_ShowCursor;
+        mouse->FreeCursor = VOSDISPLAY_FreeCursor;
+        SDL_SetDefaultCursor(VOSDISPLAY_CreateDefaultCursor());
+    }
     return 0;
 }
 
@@ -108,6 +153,9 @@ static int VOSDISPLAY_CreateWindow(_THIS, SDL_Window *window)
         return SDL_SetError("vosdisplay: cannot create a window: %s", strerror(errno));
     }
     window->driverdata = w;
+    if (data->cursor_hidden) {
+        vd_set_cursor(w, VD_CURSOR_NONE);
+    }
     /* The server places windows itself and does not say where */
     return 0;
 }

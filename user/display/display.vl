@@ -14,8 +14,9 @@
 //         }
 //     }
 //
-// A window draws into its canvas, pixels(), of width * height 0x00RRGGBB values. present()
-// copies the damaged part into a shared buffer and shows it; Frame events say when to draw next.
+// A window draws into its canvas, pixels(), of width * height 0x00RRGGBB values (premultiplied
+// 0xAARRGGBB after set_alpha(true)). present() copies the damaged part into a shared buffer and
+// shows it; Frame events say when to draw next.
 
 import os;
 import sys;
@@ -31,9 +32,13 @@ pub enum Event {
     PointerMotion(window: int, x: int, y: int),
     PointerButton(window: int, button: int, pressed: bool, x: int, y: int),
     Scroll(window: int, dx: int, dy: int),
-    Key(window: int, code: int, pressed: bool, ch: int, mods: int),
+    Key(window: int, code: int, pressed: bool, ch: int, mods: int),   // presses repeat while a key is held
     Frame(window: int, time: int),                      // the last present() is on screen
     Clipboard(text: string),                            // the answer to request_clipboard()
+    // After watch_windows(): every client's normal windows, for a Dock or window list
+    Toplevel(handle: int, state: int, app_id: string, title: string),   // appeared or changed
+    ToplevelGone(handle: int),
+    Screen(width: int, height: int),                    // the screen changed size
 }
 
 pub class Connection {
@@ -64,6 +69,13 @@ pub class Connection {
         win.id = this.new_id();
         win.title = title;
         try this.send(new proto.Message(proto.DISPLAY, proto.CREATE_WINDOW).arg(win.id).arg(width).arg(height).text(title));
+        // The program's name is the app id, which docks match windows by
+        let args = os.args();
+        if (args.len() > 0) {
+            let parts = args[0].split("/");
+            let name = parts[parts.len() - 1];
+            try this.send(new proto.Message(win.id, proto.WINDOW_SET_APP_ID).text(name));
+        }
         try win.resize(width, height);
         this.windows[win.id] = win;
         return win, nil;
@@ -93,6 +105,16 @@ pub class Connection {
         let id = this.new_id();
         this.clipboard_requests[id] = true;
         return this.send(new proto.Message(proto.DISPLAY, proto.GET_CLIPBOARD).arg(id));
+    }
+
+    // From now on, Toplevel and ToplevelGone events tell of every client's normal windows
+    func watch_windows() -> error {
+        return this.send(new proto.Message(proto.DISPLAY, proto.WATCH_WINDOWS));
+    }
+
+    // Shows a window a Toplevel event named, restoring it if minimized, and gives it the keyboard
+    func activate(handle: int) -> error {
+        return this.send(new proto.Message(proto.DISPLAY, proto.ACTIVATE).arg(handle));
     }
 
     // Waits up to timeout_ms (-1: forever, 0: not at all) for events and returns them
@@ -173,6 +195,17 @@ pub class Connection {
                 return error(f"display: server error {code} on object {object}: {r.next_text()}");
             } else if (r.opcode == proto.DELETE_ID) {
                 let _ = r.next_int();
+            } else if (r.opcode == proto.TOPLEVEL) {
+                let handle = r.next_int();
+                let state = r.next_int();
+                let app = r.next_text();
+                this.pending.push(Event.Toplevel(handle: handle, state: state, app_id: app, title: r.next_text()));
+            } else if (r.opcode == proto.TOPLEVEL_GONE) {
+                this.pending.push(Event.ToplevelGone(handle: r.next_int()));
+            } else if (r.opcode == proto.SCREEN) {
+                this.width = r.next_int();
+                this.height = r.next_int();
+                this.pending.push(Event.Screen(width: this.width, height: this.height));
             }
             return nil;
         }
@@ -248,6 +281,7 @@ pub class Window {
     let busy: bool;             // the server has not released the buffer yet
     let waiting: bool;          // present() was called while busy
     let frame_pending: bool;
+    let alpha: bool;            // the canvas has premultiplied alpha
     let damage: vector<int>;    // x, y, w, h of each damaged rectangle since the last present
 
     // The canvas: width * height pixels, row by row
@@ -322,10 +356,39 @@ pub class Window {
         this.buffer_id = c.new_id();
         c.buffers[this.buffer_id] = this;
         try c.send(new proto.Message(proto.DISPLAY, proto.CREATE_BUFFER).arg(this.buffer_id).arg(width).arg(height)
-            .arg(width * 4).arg(proto.XRGB8888).fd(this.memfd));
+            .arg(width * 4).arg(this.format()).fd(this.memfd));
         this.busy = false;
         this.damage.clear();
         return nil;
+    }
+
+    func format() -> int {
+        if (this.alpha) { return proto.ARGB8888; }
+        return proto.XRGB8888;
+    }
+
+    // Makes the canvas premultiplied 0xAARRGGBB, so what is behind shows through (cleared)
+    func set_alpha(on: bool) -> error {
+        this.alpha = on;
+        return this.resize(this.width, this.height);
+    }
+
+    // proto.ROLE_MENU_BAR or ROLE_DOCK, for the desktop's shell; before the first present()
+    func set_role(role: int) -> error {
+        return this.conn.send(new proto.Message(this.id, proto.WINDOW_SET_ROLE).arg(role));
+    }
+
+    func set_app_id(app: string) -> error {
+        return this.conn.send(new proto.Message(this.id, proto.WINDOW_SET_APP_ID).text(app));
+    }
+
+    // The pointer's shape over the window: proto.CURSOR_ARROW, CURSOR_TEXT, CURSOR_HAND, CURSOR_NONE
+    func set_cursor(shape: int) -> error {
+        return this.conn.send(new proto.Message(this.id, proto.WINDOW_SET_CURSOR).arg(shape));
+    }
+
+    func minimize() -> error {
+        return this.conn.send(new proto.Message(this.id, proto.WINDOW_MINIMIZE));
     }
 
     func set_title(title: string) -> error {

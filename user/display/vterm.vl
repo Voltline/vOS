@@ -4,7 +4,7 @@
 //
 // It runs the user's shell (or COMMAND, with /bin/sh -c) on a pseudo-terminal with
 // TERM=xterm-256color, and draws the terminal (term.vl) in DejaVu Sans Mono. The window can be
-// resized; the program gets SIGWINCH. Keys repeat while held. vterm exits when the program does.
+// resized; the program gets SIGWINCH. vterm exits when the program does.
 
 import os;
 import sys;
@@ -21,8 +21,6 @@ const PAD = 4;
 const FG = 0xd8d8d8;
 const BG = 0x1c1f24;
 const CURSOR = 0xd8d8d8;
-const REPEAT_DELAY_NS = 400000000;
-const REPEAT_INTERVAL_NS = 33000000;
 const SELECTION = 0x3a5f8f;
 const SCROLLBAR = 0x7a8290;
 const CLICK_NS = 400000000;     // Clicks closer than this make a double or triple click
@@ -33,7 +31,7 @@ const BY_CHAR = 1;
 const BY_WORD = 2;
 const BY_LINE = 3;
 
-// Modifier keys, which neither send bytes nor repeat
+// Modifier keys, which send no bytes
 func is_modifier(code: int) -> bool {
     return code == 29 || code == 97 || code == 42 || code == 54 || code == 56 || code == 100 ||
            code == 58 || code == 125 || code == 126;
@@ -69,9 +67,6 @@ class Vterm {
     let frame_pending: bool;
     let full_redraw: bool;
     let cursor_row: int;      // Where the cursor was last drawn
-    let timer: int;           // Key repeat
-    let repeat_code: int;
-    let repeat_bytes: vector<byte>;
 
     // Scrollback: how many lines up from the live screen the view is
     let view: int;
@@ -279,10 +274,7 @@ class Vterm {
 
     func key(code: int, pressed: bool, ch: int, mods: int) {
         this.track_modifier(code, pressed);
-        if (!pressed) {
-            if (code == this.repeat_code) { this.stop_repeat(); }
-            return;
-        }
+        if (!pressed) { return; }
         if (is_modifier(code)) { return; }
         let shift = (mods & 1) != 0;
         let ctrl = (mods & 2) != 0;
@@ -299,9 +291,6 @@ class Vterm {
         if (bytes.len() == 0) { return; }
         this.scroll_view(-this.view);
         this.write(bytes.span());
-        this.repeat_code = code;
-        this.repeat_bytes = bytes;
-        let _ = sys.timerfd_set(this.timer, i64(REPEAT_DELAY_NS), i64(REPEAT_INTERVAL_NS));
     }
 
     // Shift, Ctrl, and Alt, from their own key events
@@ -555,11 +544,6 @@ class Vterm {
         this.scroll_view(-dy * WHEEL_LINES);
     }
 
-    func stop_repeat() {
-        this.repeat_code = -1;
-        let _ = sys.timerfd_set(this.timer, 0, 0);
-    }
-
     func key_bytes(code: int, ch: int, mods: int) -> vector<byte> {
         let shift = (mods & 1) != 0;
         let ctrl = (mods & 2) != 0;
@@ -613,20 +597,13 @@ class Vterm {
     func run() -> error {
         let fds: vector<sys.PollFd> = [
             sys.PollFd(fd: this.conn.fd, events: sys.POLLIN, revents: 0),
-            sys.PollFd(fd: this.master, events: sys.POLLIN, revents: 0),
-            sys.PollFd(fd: this.timer, events: sys.POLLIN, revents: 0)];
+            sys.PollFd(fd: this.master, events: sys.POLLIN, revents: 0)];
         while (true) {
             fds[0].revents = 0;
             fds[1].revents = 0;
-            fds[2].revents = 0;
             let _ = try sys.poll(fds.span(), -1);
             if (fds[1].revents != 0) {
                 if (!this.read_program()) { return nil; }
-            }
-            if (fds[2].revents != 0) {
-                let tick = vector<byte>(8, 0);
-                _, _ = sys.read(this.timer, tick.span());
-                if (this.repeat_code >= 0) { this.write(this.repeat_bytes.span()); }
             }
             if (fds[0].revents != 0) {
                 let events = try this.conn.events(0);
@@ -637,7 +614,6 @@ class Vterm {
                         case Focus(_, focused) {
                             this.focused = focused;
                             this.t.touch(this.t.cy);
-                            if (!focused) { this.stop_repeat(); }
                             if (this.t.focus_events) {
                                 if (focused) { this.write("\x1b[I".bytes()); } else { this.write("\x1b[O".bytes()); }
                             }
@@ -654,6 +630,7 @@ class Vterm {
                         case PointerButton(_, button, pressed, x, y) { this.pointer_button(button, pressed, x, y); }
                         case Scroll(_, _, dy) { this.wheel(dy, this.pointer_x, this.pointer_y); }
                         case Clipboard(text) { if (text != "") { this.paste(text); } }
+                        default { }
                     }
                 }
             }
@@ -751,10 +728,9 @@ func start() -> error {
     v.chh = max(1, v.font.line_height());
     v.colors = palette();
     v.t = new term.Terminal(cols, rows);
-    v.repeat_code = -1;
-    v.timer = try sys.timerfd_create(sys.TFD_NONBLOCK);
     v.conn = try display.connect();
     v.win = try v.conn.create_window(cols * v.cw + 2 * PAD, rows * v.chh + 2 * PAD, "vterm");
+    let _ = v.win.set_cursor(proto.CURSOR_TEXT);
     let pid: i32 = 0;
     let master: i32 = -1;
     unsafe { master = vd_pty_spawn(program, i32(rows), i32(cols), addr_of(pid)); }

@@ -24,7 +24,7 @@ enum {
     // Buffers, windows, callbacks
     BUFFER_DESTROY = 0,
     WINDOW_DESTROY = 0, WINDOW_ATTACH = 1, WINDOW_DAMAGE = 2, WINDOW_FRAME = 3, WINDOW_COMMIT = 4,
-    WINDOW_SET_TITLE = 5,
+    WINDOW_SET_TITLE = 5, WINDOW_SET_APP_ID = 7, WINDOW_SET_CURSOR = 8, WINDOW_MINIMIZE = 9,
     CONFIGURE = 0, CLOSE = 1, FOCUS = 2, POINTER_ENTER = 3, POINTER_LEAVE = 4, POINTER_MOTION = 5,
     POINTER_BUTTON = 6, SCROLL = 7, KEY = 8,
     XRGB8888 = 1,
@@ -424,7 +424,11 @@ vd_window *vd_create_window(vd_connection *c, int width, int height, const char 
     put(&m, width);
     put(&m, height);
     put_text(&m, title ? title : "");
-    if (send_message(c, &m, -1) < 0 || vd_resize(w, width, height) < 0) {
+    // The program's name is the app id, which docks match windows by
+    struct message app;
+    begin(&app, w->id, WINDOW_SET_APP_ID);
+    put_text(&app, program_invocation_short_name ? program_invocation_short_name : "");
+    if (send_message(c, &m, -1) < 0 || send_message(c, &app, -1) < 0 || vd_resize(w, width, height) < 0) {
         int saved = errno;
         release_buffer(w);
         free(w->canvas);
@@ -464,6 +468,21 @@ int vd_set_title(vd_window *w, const char *title)
     struct message m;
     begin(&m, w->id, WINDOW_SET_TITLE);
     put_text(&m, title ? title : "");
+    return send_message(w->conn, &m, -1);
+}
+
+int vd_set_cursor(vd_window *w, int shape)
+{
+    struct message m;
+    begin(&m, w->id, WINDOW_SET_CURSOR);
+    put(&m, shape);
+    return send_message(w->conn, &m, -1);
+}
+
+int vd_minimize(vd_window *w)
+{
+    struct message m;
+    begin(&m, w->id, WINDOW_MINIMIZE);
     return send_message(w->conn, &m, -1);
 }
 

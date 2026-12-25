@@ -4,15 +4,18 @@
 // (docs/display-protocol.md). Clients draw into shared memfd buffers; the server copies the
 // damaged part of each committed buffer into the window, composites the damaged parts of the
 // screen into a back buffer, and pushes them to the display. It draws window decorations and
-// handles focus, stacking, moving, resizing, the hardware cursor, and keyboard layouts.
+// handles focus, stacking, moving, resizing, minimizing and zooming, the shell's menu bar and
+// Dock, the hardware cursor, key repeat, and keyboard layouts.
 
 import os;
 import sys;
 import proto;
-import font;
 import keymap;
+import text;
 
 extern "C" func lseek(fd: i32, offset: i64, whence: i32) -> i64;
+extern "C" func sqrt(x: f64) -> f64;
+extern "C" func sin(x: f64) -> f64;
 
 const FBIOGET_VSCREENINFO: u64 = 0x4600;
 const FBIOPUT_VSCREENINFO: u64 = 0x4601;
@@ -36,27 +39,41 @@ const KEY_TAB = 15;
 const KEY_F4 = 62;
 const EVENT_SIZE = 24;
 
-// Decorations
-const TITLE = 22;
-const BORDER = 4;
-const CLOSE_SIZE = 14;
-const GRIP = 16;
-const MIN_W = 64;
+// Decorations: a light title bar with three round buttons on the left (close, minimize, zoom)
+// and the title in the middle, rounded corners, a hairline edge, and a soft shadow
+const TITLE = 28;
+const RADIUS = 10;          // of the frame's corners
+const RESIZE = 5;           // the invisible band around a frame that resizes it
+const CORNER = 18;          // how far along the band from a corner both edges move
+const BUTTON = 12;          // diameter of the title bar buttons
+const BUTTON_X = 14;        // centre of the first button, from the frame's left edge
+const BUTTON_STEP = 20;
+const SHADOW = 22;          // reach of the shadow beyond its core
+const SHADOW_Y = 6;         // the shadow falls below the window
+const MIN_W = 120;
 const MIN_H = 32;
 const MAX_SIZE = 8192;
 const FRAME_NS: i64 = 16666667;
+const REPEAT_DELAY_NS: i64 = 450000000;
+const REPEAT_NS: i64 = 33000000;
+const DOUBLE_CLICK_MS = 400;
 
-const COLOR_TITLE_FOCUS: u32 = 0x3a6ea5;
-const COLOR_TITLE: u32 = 0x4a5058;
-const COLOR_TEXT_FOCUS: u32 = 0xffffff;
-const COLOR_TEXT: u32 = 0xb8bcc0;
-const COLOR_CLOSE: u32 = 0xc8463c;
-const COLOR_EMPTY: u32 = 0x202428;
+const COLOR_TITLE_TOP: u32 = 0xe9e7e9;      // focused title bar, a slight gradient
+const COLOR_TITLE_BOTTOM: u32 = 0xd5d3d5;
+const COLOR_TITLE: u32 = 0xf4f4f4;          // unfocused
+const COLOR_TITLE_LINE: u32 = 0xb9b9b9;     // between title bar and content
+const COLOR_TITLE_LINE_OFF: u32 = 0xdcdcdc;
+const COLOR_TEXT_FOCUS: u32 = 0x3b3b3b;
+const COLOR_TEXT: u32 = 0xa9a9a9;
+const COLOR_EMPTY: u32 = 0xececec;
+const COLOR_OFF: u32 = 0xd8d8d8;            // buttons of unfocused windows
+const COLOR_OFF_EDGE: u32 = 0xc3c3c3;
 
 // epoll keys
 const KEY_LISTEN: u64 = 1;
 const KEY_TIMER: u64 = 2;
 const KEY_FB: u64 = 3;
+const KEY_REPEAT: u64 = 4;
 const KEY_INPUT: u64 = 100;
 const KEY_CLIENT: u64 = 1000;
 
@@ -64,14 +81,28 @@ const KEY_CLIENT: u64 = 1000;
 const AREA_NONE = 0;
 const AREA_CONTENT = 1;
 const AREA_TITLE = 2;
-const AREA_CLOSE = 3;
-const AREA_GRIP = 4;
-const AREA_BORDER = 5;
+const AREA_CLOSE = 3;       // the three buttons, in order
+const AREA_MINIMIZE = 4;
+const AREA_ZOOM = 5;
+const AREA_EDGE = 6;        // the resize band
+
+// Edges a resize moves
+const EDGE_LEFT = 1;
+const EDGE_RIGHT = 2;
+const EDGE_TOP = 4;
+const EDGE_BOTTOM = 8;
 
 // Drag modes
 const DRAG_NONE = 0;
 const DRAG_MOVE = 1;
 const DRAG_RESIZE = 2;
+const DRAG_BUTTON = 3;      // a title bar button, which acts when released over it
+
+// Cursor shapes beyond the protocol's
+const CURSOR_EW = 4;
+const CURSOR_NS = 5;
+const CURSOR_NWSE = 6;
+const CURSOR_NESW = 7;
 
 struct FbBitfield {
     let offset: u32;
@@ -160,51 +191,104 @@ class Buffer {
     let width: int;
     let height: int;
     let stride: int;    // in pixels
+    let alpha: bool;
     let mapping: sys.Mapping;
 }
 
 class Window {
     let id: int;
     let client: Client;
+    let handle: int;    // the id other clients know it by (TOPLEVEL)
+    let role: int;
+    let app_id: string;
+    let cursor: int;
     let x: int;         // top left corner of the frame
     let y: int;
     let width: int;     // size of the content
     let height: int;
     let pixels: vector<u32>;
+    let alpha: bool;    // the content has premultiplied alpha
     let title: string;
     let mapped: bool;   // has shown a buffer
+    let minimized: bool;
+    let zoomed: bool;
+    let saved: Rect;    // where it was before zooming
+    let announced: bool;    // watchers know it
+    let frame: vector<u32>; // the title bar, drawn when it changes
+    let frame_dirty: bool;
+    let hot: bool;      // the pointer is over the title bar buttons
     let attached: int;  // buffer of the next commit, -1 for none, 0 to hide the window
     let damage: vector<Rect>;
     let frame_requests: vector<int>;   // callbacks of the next commit
     let frame_waiting: vector<int>;    // callbacks of committed content, done at the next frame
 
+    func normal() -> bool { return this.role == proto.ROLE_NORMAL; }
+
+    // The frame: the title bar and the content below it
     func outer() -> Rect {
-        return Rect(x: this.x, y: this.y, w: this.width + 2 * BORDER, h: this.height + TITLE + BORDER);
+        if (!this.normal()) { return Rect(x: this.x, y: this.y, w: this.width, h: this.height); }
+        return Rect(x: this.x, y: this.y, w: this.width, h: this.height + TITLE);
     }
 
     func content() -> Rect {
-        return Rect(x: this.x + BORDER, y: this.y + TITLE, w: this.width, h: this.height);
+        if (!this.normal()) { return Rect(x: this.x, y: this.y, w: this.width, h: this.height); }
+        return Rect(x: this.x, y: this.y + TITLE, w: this.width, h: this.height);
     }
 
-    func close_box() -> Rect {
+    // Where the shadow is darkest; it fades out over SHADOW pixels around this
+    func shadow_core() -> Rect {
         let o = this.outer();
-        return Rect(x: o.x + o.w - BORDER - CLOSE_SIZE - 2, y: o.y + (TITLE - CLOSE_SIZE) / 2, w: CLOSE_SIZE, h: CLOSE_SIZE);
+        return Rect(x: o.x + 4, y: o.y + SHADOW_Y + 4, w: o.w - 8, h: o.h - 8);
+    }
+
+    // Everything the window draws on: the frame and its shadow
+    func bounds() -> Rect {
+        let o = this.outer();
+        if (!this.normal()) { return o; }
+        let c = this.shadow_core();
+        return o.join(Rect(x: c.x - SHADOW, y: c.y - SHADOW, w: c.w + 2 * SHADOW, h: c.h + 2 * SHADOW));
+    }
+
+    func title_bar() -> Rect {
+        return Rect(x: this.x, y: this.y, w: this.width, h: TITLE);
     }
 
     func area(px: int, py: int) -> int {
         let o = this.outer();
-        if (!o.contains(px, py)) { return AREA_NONE; }
-        let right = o.x + o.w;
-        let bottom = o.y + o.h;
-        if ((px >= right - GRIP && py >= bottom - BORDER) || (py >= bottom - GRIP && px >= right - BORDER)) {
-            return AREA_GRIP;
+        if (!this.normal()) {
+            if (o.contains(px, py)) { return AREA_CONTENT; }
+            return AREA_NONE;
         }
+        let band = Rect(x: o.x - RESIZE, y: o.y - RESIZE, w: o.w + 2 * RESIZE, h: o.h + 2 * RESIZE);
+        if (!band.contains(px, py)) { return AREA_NONE; }
+        if (!o.contains(px, py)) { return AREA_EDGE; }
         if (this.content().contains(px, py)) { return AREA_CONTENT; }
-        if (py < o.y + TITLE) {
-            if (this.close_box().contains(px, py)) { return AREA_CLOSE; }
-            return AREA_TITLE;
+        let r = BUTTON / 2 + 2;
+        for (let i = 0; i < 3; i += 1) {
+            let dx = px - (o.x + BUTTON_X + i * BUTTON_STEP);
+            let dy = py - (o.y + TITLE / 2);
+            if (dx * dx + dy * dy <= r * r) { return AREA_CLOSE + i; }
         }
-        return AREA_BORDER;
+        return AREA_TITLE;
+    }
+
+    // The edges a press in the resize band moves; near a corner, both
+    func edges(px: int, py: int) -> int {
+        let o = this.outer();
+        let e = 0;
+        if (px < o.x) { e |= EDGE_LEFT; }
+        if (px >= o.x + o.w) { e |= EDGE_RIGHT; }
+        if (py < o.y) { e |= EDGE_TOP; }
+        if (py >= o.y + o.h) { e |= EDGE_BOTTOM; }
+        if ((e & (EDGE_LEFT | EDGE_RIGHT)) != 0) {
+            if (py < o.y + CORNER) { e |= EDGE_TOP; }
+            if (py >= o.y + o.h - CORNER) { e |= EDGE_BOTTOM; }
+        }
+        if ((e & (EDGE_TOP | EDGE_BOTTOM)) != 0) {
+            if (px < o.x + CORNER) { e |= EDGE_LEFT; }
+            if (px >= o.x + o.w - CORNER) { e |= EDGE_RIGHT; }
+        }
+        return e;
     }
 }
 
@@ -213,6 +297,7 @@ class Client {
     let buffers: map<int, Buffer>;
     let windows: map<int, Window>;
     let dead: bool;
+    let watch: bool;    // gets TOPLEVEL events
 
     func send(m: proto.Message) {
         if (this.dead) { return; }
@@ -248,7 +333,7 @@ class Server {
     let screen: sys.Mapping;
     let back: vector<u32>;
     let wallpaper: vector<u32>;
-    let glyphs: vector<byte>;
+    let title_font: text.Font;
     let keys: keymap.Keymap;
     let clipboard: vector<byte>;    // the text clients copied, shared by all of them
 
@@ -259,7 +344,11 @@ class Server {
     let clients: map<int, Client>;
     let inputs: vector<Input>;
 
-    let stack: vector<Window>;      // bottom to top
+    let stack: vector<Window>;      // normal windows on screen, bottom to top
+    let panels: vector<Window>;     // the menu bar and Dock, above them
+    let handles: map<int, Window>;
+    let next_handle: int;
+    let work: Rect;                 // the screen less the menu bar and Dock
     let focus: Window;
     let hover: Window;              // window whose content is under the pointer
     let grab: Window;               // window that got the button press, until release
@@ -277,6 +366,20 @@ class Server {
     let drag_start: Rect;
     let drag_w: int;
     let drag_h: int;
+    let drag_edges: int;
+    let drag_area: int;             // the button of DRAG_BUTTON
+    let hot: Window;                // whose title bar buttons are under the pointer
+    let last_click: i64;            // when the last title bar press was, for double clicks
+    let last_click_win: Window;
+
+    let cursor_shape: int;          // shown now, -1 before the first
+
+    let repeat_timer: int;
+    let repeat_code: int;           // key held for repeating, -1 for none
+
+    // Tables for drawing
+    let shadow_alpha: vector<int>;  // by squared distance from the shadow's core, 0-256
+    let corner_cover: vector<int>;  // RADIUS x RADIUS coverage of a rounded corner, 0-256
 
     let damage: vector<Rect>;
     let armed: bool;
@@ -301,14 +404,7 @@ class Server {
         this.screen = try sys.mmap(this.fbfd, i64(n) * 4, sys.PROT_READ | sys.PROT_WRITE, sys.MAP_SHARED, 0);
         this.back = vector<u32>(n, u32(0));
         this.wallpaper = vector<u32>(n, u32(0));
-        for (let y = 0; y < this.height; y += 1) {
-            // A vertical gradient from slate blue to dark blue
-            let t = y * 256 / this.height;
-            let r = 0x2a - (0x18 * t) / 256;
-            let g = 0x44 - (0x2a * t) / 256;
-            let b = 0x66 - (0x36 * t) / 256;
-            this.wallpaper.span(y * this.width, this.width).fill(u32((r << 16) | (g << 8) | b));
-        }
+        this.paint_wallpaper();
         this.damage.clear();
         this.add_damage(Rect(x: 0, y: 0, w: this.width, h: this.height));
         return nil;
@@ -335,41 +431,56 @@ class Server {
         this.screen.unmap();
         let err = this.map_screen();
         if (err != nil) { eprintln("vdisplay:", err); os.exit(1); }
+        for p in this.panels { this.place_panel(p); }
+        this.update_work();
         for win in this.stack {
             win.x = min(win.x, this.width - 64);
-            win.y = min(win.y, this.height - TITLE);
+            win.y = max(this.work.y, min(win.y, this.height - TITLE));
         }
         this.px = min(this.px, this.width - 1);
         this.py = min(this.py, this.height - 1);
+        for fd in this.clients.keys() {
+            this.clients[fd].send(new proto.Message(proto.DISPLAY, proto.SCREEN).arg(this.width).arg(this.height));
+        }
         println(f"vdisplay: display is now {this.width}x{this.height}");
     }
 
     func setup_cursor() {
-        // A 12x19 arrow: '#' outline, '.' fill
-        let arrow: vector<string> = [
-            "#", "##", "#.#", "#..#", "#...#", "#....#", "#.....#", "#......#", "#.......#",
-            "#........#", "#.........#", "#......#####", "#...#..#", "#..##..#", "#.#  #..#",
-            "##   #..#", "#     #..#", "      #..#", "       ##"];
-        let image = vector<u32>(2 + 64 * 64, u32(0));
-        for (let y = 0; y < arrow.len(); y += 1) {
-            let row = arrow[y];
-            for (let x = 0; x < row.len(); x += 1) {
-                let c = row.char_at(x);
-                if (c == '#') { image[2 + y * 64 + x] = u32(0xff000000); }
-                else if (c == '.') { image[2 + y * 64 + x] = u32(0xffffffff); }
-            }
-        }
-        unsafe {
-            _, _ = sys.ioctl(this.fbfd, VOSFB_CURSOR_IMAGE, image.span().raw_ptr().addr());
-        }
+        this.cursor_shape = -1;
         this.px = this.width / 2;
         this.py = this.height / 2;
+        this.set_cursor(proto.CURSOR_ARROW);
+    }
+
+    func set_cursor(shape: int) {
+        if (shape == this.cursor_shape) { return; }
+        this.cursor_shape = shape;
+        if (shape != proto.CURSOR_NONE) {
+            let image = cursor_image(shape);
+            unsafe { _, _ = sys.ioctl(this.fbfd, VOSFB_CURSOR_IMAGE, image.span().raw_ptr().addr()); }
+        }
         this.move_cursor();
     }
 
     func move_cursor() {
-        let pos = CursorPos(x: i32(this.px), y: i32(this.py), visible: u32(1));
+        let visible = 1;
+        if (this.cursor_shape == proto.CURSOR_NONE) { visible = 0; }
+        let pos = CursorPos(x: i32(this.px), y: i32(this.py), visible: u32(visible));
         unsafe { _, _ = sys.ioctl(this.fbfd, VOSFB_CURSOR_MOVE, addr_of(pos).addr()); }
+    }
+
+    // The shape for where the pointer is: the window's own over its content, arrows on the edges
+    func update_cursor() {
+        let shape = proto.CURSOR_ARROW;
+        if (this.drag == DRAG_RESIZE) { shape = edge_cursor(this.drag_edges); }
+        else if (this.drag == DRAG_NONE) {
+            let win = this.grab;
+            let area = AREA_CONTENT;
+            if (win == nil) { win, area = this.window_at(this.px, this.py); }
+            if (win != nil && area == AREA_CONTENT) { shape = win.cursor; }
+            else if (win != nil && area == AREA_EDGE) { shape = edge_cursor(win.edges(this.px, this.py)); }
+        }
+        this.set_cursor(shape);
     }
 
     func open_inputs() {
@@ -419,19 +530,27 @@ class Server {
     }
 
     func start(layout: string) -> error {
-        this.glyphs = font.glyphs();
+        let tf, ferr = text.open(text.SANS, 13);
+        if (ferr != nil) { tf, ferr = text.builtin(1); }
+        this.title_font = tf;
         this.keys = new keymap.Keymap();
         let kerr = this.keys.load(layout);
         if (kerr != nil) { eprintln("vdisplay: no keyboard layout:", kerr); }
         this.epfd = try sys.epoll_create();
         this.timer = try sys.timerfd_create(sys.TFD_NONBLOCK);
         try sys.epoll_ctl(this.epfd, sys.EPOLL_CTL_ADD, this.timer, u32(sys.EPOLLIN), KEY_TIMER);
+        this.repeat_timer = try sys.timerfd_create(sys.TFD_NONBLOCK);
+        try sys.epoll_ctl(this.epfd, sys.EPOLL_CTL_ADD, this.repeat_timer, u32(sys.EPOLLIN), KEY_REPEAT);
+        this.repeat_code = -1;
+        this.next_handle = 1;
+        this.make_tables();
         try this.open_display();
         try sys.epoll_ctl(this.epfd, sys.EPOLL_CTL_ADD, this.fbfd, u32(sys.EPOLLPRI), KEY_FB);
         this.setup_cursor();
         this.open_inputs();
         try this.listen();
         this.cascade = 0;
+        this.update_work();
         this.render();
         println(f"vdisplay: listening on {this.path}, display {this.width}x{this.height}, {this.inputs.len()} input devices");
         return nil;
@@ -453,6 +572,11 @@ class Server {
                     this.render();
                 }
                 else if (key == KEY_FB) { this.display_changed(); }
+                else if (key == KEY_REPEAT) {
+                    let tick = vector<byte>(8, 0);
+                    _, _ = sys.read(this.repeat_timer, tick.span());
+                    this.repeat_key();
+                }
                 else if (key >= KEY_CLIENT) { this.client_readable(int(key - KEY_CLIENT)); }
                 else if (key >= KEY_INPUT) { this.input_readable(this.inputs[int(key - KEY_INPUT)]); }
             }
@@ -465,8 +589,11 @@ class Server {
     func schedule() {
         if (this.armed) { return; }
         let wanted = this.damage.len() > 0;
-        for win in this.stack {
-            if (win.frame_waiting.len() > 0) { wanted = true; }
+        for fd in this.clients.keys() {
+            let c = this.clients[fd];
+            for id in c.windows.keys() {
+                if (c.windows[id].frame_waiting.len() > 0) { wanted = true; }
+            }
         }
         if (!wanted) { return; }
         let wait = this.last_frame + FRAME_NS - sys.monotonic_ns();
@@ -556,6 +683,19 @@ class Server {
                 let id = r.next_int();
                 if (r.bad) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad get_clipboard"); return; }
                 this.send_clipboard(c, id);
+            } else if (r.opcode == proto.WATCH_WINDOWS) {
+                c.watch = true;
+                for fd in this.clients.keys() {
+                    let other = this.clients[fd];
+                    for id in other.windows.keys() {
+                        let win = other.windows[id];
+                        if (win.announced) { this.send_toplevel(c, win); }
+                    }
+                }
+            } else if (r.opcode == proto.ACTIVATE) {
+                let handle = r.next_int();
+                if (r.bad) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad activate"); return; }
+                if (this.handles.contains(handle)) { this.activate(this.handles[handle]); }
             } else if (r.opcode == proto.SYNC) {
                 let id = r.next_int();
                 c.send(new proto.Message(id, proto.DONE).arg(this.now_ms()));
@@ -603,7 +743,26 @@ class Server {
             let title = r.next_text();
             if (r.bad) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad title"); return; }
             win.title = title;
+            win.frame_dirty = true;
             if (win.mapped) { this.damage_title(win); }
+            this.announce(win);
+        } else if (r.opcode == proto.WINDOW_SET_ROLE) {
+            let role = r.next_int();
+            if (r.bad || role < proto.ROLE_NORMAL || role > proto.ROLE_DOCK) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad role"); return; }
+            if (win.mapped) { c.error(obj, proto.ERR_INVALID_REQUEST, "the role must be set before the window is shown"); return; }
+            win.role = role;
+        } else if (r.opcode == proto.WINDOW_SET_APP_ID) {
+            let app = r.next_text();
+            if (r.bad) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad app id"); return; }
+            win.app_id = app;
+            this.announce(win);
+        } else if (r.opcode == proto.WINDOW_SET_CURSOR) {
+            let shape = r.next_int();
+            if (r.bad || shape < proto.CURSOR_ARROW || shape > proto.CURSOR_NONE) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad cursor"); return; }
+            win.cursor = shape;
+            this.update_cursor();
+        } else if (r.opcode == proto.WINDOW_MINIMIZE) {
+            this.minimize(win);
         } else {
             c.error(obj, proto.ERR_INVALID_REQUEST, f"unknown window request {r.opcode}");
         }
@@ -651,7 +810,7 @@ class Server {
     }
 
     func map_buffer(c: Client, id: int, w: int, h: int, stride: int, format: int, fd: int) -> Buffer {
-        if (format != proto.XRGB8888) { c.error(id, proto.ERR_INVALID_BUFFER, "unsupported format"); return nil; }
+        if (format != proto.XRGB8888 && format != proto.ARGB8888) { c.error(id, proto.ERR_INVALID_BUFFER, "unsupported format"); return nil; }
         if (w < 1 || h < 1 || w > MAX_SIZE || h > MAX_SIZE || stride < w * 4 || stride % 4 != 0 || stride > MAX_SIZE * 4) {
             c.error(id, proto.ERR_INVALID_BUFFER, "bad buffer size");
             return nil;
@@ -673,6 +832,7 @@ class Server {
         b.width = w;
         b.height = h;
         b.stride = stride / 4;
+        b.alpha = format == proto.ARGB8888;
         b.mapping = m;
         return b;
     }
@@ -681,33 +841,51 @@ class Server {
         let win = new Window();
         win.id = id;
         win.client = c;
+        win.handle = this.next_handle;
+        this.next_handle += 1;
         win.width = w;
         win.height = h;
         win.pixels = vector<u32>(w * h, COLOR_EMPTY);
         win.title = title;
         win.attached = -1;
-        // Cascade new windows from the top left, centered when they are large
-        let ow = w + 2 * BORDER;
-        let oh = h + TITLE + BORDER;
-        let step = 32 * (this.cascade % 8);
+        win.frame_dirty = true;
+        // Cascade new windows from the top left of the free area
+        let step = 28 * (this.cascade % 8);
         this.cascade += 1;
-        win.x = max(0, min(48 + step, this.width - ow));
-        win.y = max(0, min(40 + step, this.height - oh));
+        let a = this.work;
+        win.x = max(a.x, min(a.x + 52 + step, a.x + a.w - w));
+        win.y = max(a.y, min(a.y + 34 + step, a.y + a.h - h - TITLE));
         c.windows[id] = win;
+        this.handles[win.handle] = win;
     }
 
-    func destroy_window(win: Window) {
-        if (win.mapped) { this.add_damage(win.outer()); }
+    // Takes a window off the screen's lists
+    func unstack(win: Window) {
         for (let i = 0; i < this.stack.len(); i += 1) {
             if (this.stack[i] == win) { this.stack.erase(i); break; }
+        }
+        for (let i = 0; i < this.panels.len(); i += 1) {
+            if (this.panels[i] == win) { this.panels.erase(i); this.update_work(); break; }
         }
         if (this.hover == win) { this.hover = nil; }
         if (this.grab == win) { this.grab = nil; this.buttons = 0; }
         if (this.drag_win == win) { this.drag = DRAG_NONE; this.drag_win = nil; }
+        if (this.hot == win) { this.hot = nil; }
+        if (this.last_click_win == win) { this.last_click_win = nil; }
+    }
+
+    func destroy_window(win: Window) {
+        if (win.mapped && !win.minimized) { this.add_damage(win.bounds()); }
+        this.unstack(win);
+        win.mapped = false;
+        this.announce(win);
+        this.handles.erase(win.handle);
         if (this.focus == win) {
             this.focus = nil;
-            if (this.stack.len() > 0) { this.set_focus(this.stack[this.stack.len() - 1]); }
+            this.stop_repeat();
+            this.focus_top();
         }
+        this.update_cursor();
     }
 
     func commit(win: Window) {
@@ -720,26 +898,36 @@ class Server {
             // Hide the window
             win.attached = -1;
             if (win.mapped) {
-                this.add_damage(win.outer());
+                if (!win.minimized) { this.add_damage(win.bounds()); }
+                this.unstack(win);
                 win.mapped = false;
-                for (let i = 0; i < this.stack.len(); i += 1) {
-                    if (this.stack[i] == win) { this.stack.erase(i); break; }
-                }
-                if (this.focus == win) { this.focus = nil; }
-                if (this.hover == win) { this.hover = nil; }
+                win.minimized = false;
+                this.announce(win);
+                if (this.focus == win) { this.focus = nil; this.focus_top(); }
+                this.update_cursor();
             }
             return;
         }
         if (win.attached < 0) { return; }
         let b = c.buffers[win.attached];
         win.attached = -1;
-        let full = !win.mapped || b.width != win.width || b.height != win.height;
-        if (b.width != win.width || b.height != win.height) {
-            if (win.mapped) { this.add_damage(win.outer()); }
+        let shown = win.mapped && !win.minimized;
+        let resized = b.width != win.width || b.height != win.height;
+        let full = !win.mapped || resized || b.alpha != win.alpha;
+        if (resized) {
+            if (shown) { this.add_damage(win.bounds()); }
+            // A resize from the left or top keeps the opposite edge in place
+            if (this.drag == DRAG_RESIZE && this.drag_win == win) {
+                if ((this.drag_edges & EDGE_LEFT) != 0) { win.x = this.drag_start.x + this.drag_start.w - b.width; }
+                if ((this.drag_edges & EDGE_TOP) != 0) { win.y = this.drag_start.y + this.drag_start.h - b.height; }
+            }
             win.width = b.width;
             win.height = b.height;
             win.pixels = vector<u32>(b.width * b.height, COLOR_EMPTY);
+            win.frame_dirty = true;
+            if (!win.normal()) { this.place_panel(win); this.update_work(); }
         }
+        win.alpha = b.alpha;
         if (full) {
             damage = [Rect(x: 0, y: 0, w: b.width, h: b.height)];
         }
@@ -752,19 +940,130 @@ class Server {
                 for (let y = r.y; y < r.y + r.h; y += 1) {
                     win.pixels.span(y * win.width + r.x, r.w).copy_from(src.span(y * b.stride + r.x, r.w));
                 }
-                let cr = win.content();
-                this.add_damage(Rect(x: cr.x + r.x, y: cr.y + r.y, w: r.w, h: r.h));
+                if (win.mapped && !win.minimized) {
+                    let cr = win.content();
+                    this.add_damage(Rect(x: cr.x + r.x, y: cr.y + r.y, w: r.w, h: r.h));
+                }
             }
         }
         c.send(new proto.Message(b.id, proto.BUFFER_RELEASE));
         if (!win.mapped) {
             win.mapped = true;
-            this.stack.push(win);
-            this.add_damage(win.outer());
-            this.set_focus(win);
-        } else if (full) {
-            this.add_damage(win.outer());
+            if (win.normal()) {
+                this.stack.push(win);
+                this.add_damage(win.bounds());
+                this.set_focus(win);
+                this.announce(win);
+            } else {
+                this.panels.push(win);
+                this.place_panel(win);
+                this.update_work();
+                this.add_damage(win.bounds());
+            }
+            this.update_cursor();
+        } else if (full && shown) {
+            this.add_damage(win.bounds());
         }
+    }
+
+    // ---- the shell's bars ----
+
+    func place_panel(win: Window) {
+        if (win.role == proto.ROLE_MENU_BAR) {
+            win.x = 0;
+            win.y = 0;
+        } else {
+            win.x = (this.width - win.width) / 2;
+            win.y = this.height - win.height;
+        }
+    }
+
+    // The free area is what the menu bar and Dock leave; normal windows stay below the menu bar
+    func update_work() {
+        let top = 0;
+        let bottom = this.height;
+        for p in this.panels {
+            if (p.role == proto.ROLE_MENU_BAR) { top = max(top, p.y + p.height); }
+            else { bottom = min(bottom, p.y); }
+        }
+        this.work = Rect(x: 0, y: top, w: this.width, h: max(TITLE, bottom - top));
+        for win in this.stack {
+            if (win.y < top) {
+                this.add_damage(win.bounds());
+                win.y = top;
+                this.add_damage(win.bounds());
+            }
+        }
+    }
+
+    // ---- minimizing, zooming, and the window list ----
+
+    func minimize(win: Window) {
+        if (!win.normal() || !win.mapped || win.minimized) { return; }
+        this.add_damage(win.bounds());
+        this.unstack(win);
+        win.minimized = true;
+        if (this.focus == win) { this.focus = nil; this.stop_repeat(); this.focus_top(); }
+        this.announce(win);
+        this.update_cursor();
+    }
+
+    // Shows a window again, on top and with the keyboard
+    func activate(win: Window) {
+        if (!win.normal() || !win.mapped) { return; }
+        if (win.minimized) {
+            win.minimized = false;
+            this.stack.push(win);
+            this.add_damage(win.bounds());
+        }
+        this.raise(win);
+        this.set_focus(win);
+        this.announce(win);
+        this.update_cursor();
+    }
+
+    // Fills the free area, or goes back to the size and place it had before
+    func zoom(win: Window) {
+        let w = 0;
+        let h = 0;
+        this.add_damage(win.bounds());
+        if (win.zoomed) {
+            win.zoomed = false;
+            win.x = win.saved.x;
+            win.y = win.saved.y;
+            w = win.saved.w;
+            h = win.saved.h;
+        } else {
+            win.zoomed = true;
+            win.saved = Rect(x: win.x, y: win.y, w: win.width, h: win.height);
+            win.x = this.work.x;
+            win.y = this.work.y;
+            w = this.work.w;
+            h = max(MIN_H, this.work.h - TITLE);
+        }
+        this.add_damage(win.bounds());
+        win.client.send(new proto.Message(win.id, proto.CONFIGURE).arg(w).arg(h));
+    }
+
+    func send_toplevel(c: Client, win: Window) {
+        let state = 0;
+        if (this.focus == win) { state |= proto.TOPLEVEL_FOCUSED; }
+        if (win.minimized) { state |= proto.TOPLEVEL_MINIMIZED; }
+        c.send(new proto.Message(proto.DISPLAY, proto.TOPLEVEL).arg(win.handle).arg(state).text(win.app_id).text(win.title));
+    }
+
+    // Tells the watchers that a normal window appeared, changed, or went away
+    func announce(win: Window) {
+        if (!win.normal()) { return; }
+        let shown = win.mapped;
+        if (!shown && !win.announced) { return; }
+        for fd in this.clients.keys() {
+            let c = this.clients[fd];
+            if (!c.watch) { continue; }
+            if (shown) { this.send_toplevel(c, win); }
+            else { c.send(new proto.Message(proto.DISPLAY, proto.TOPLEVEL_GONE).arg(win.handle)); }
+        }
+        win.announced = shown;
     }
 
     func now_ms() -> int {
@@ -777,14 +1076,22 @@ class Server {
         if (this.focus == win) { return; }
         let old = this.focus;
         this.focus = win;
+        this.stop_repeat();
         if (old != nil) {
             old.client.send(new proto.Message(old.id, proto.FOCUS).arg(0));
             this.damage_title(old);
+            this.announce(old);
         }
         if (win != nil) {
             win.client.send(new proto.Message(win.id, proto.FOCUS).arg(1));
             this.damage_title(win);
+            this.announce(win);
         }
+    }
+
+    func focus_top() {
+        if (this.stack.len() > 0) { this.set_focus(this.stack[this.stack.len() - 1]); }
+        else { this.set_focus(nil); }
     }
 
     func raise(win: Window) {
@@ -794,16 +1101,19 @@ class Server {
             if (this.stack[i] == win) { this.stack.erase(i); break; }
         }
         this.stack.push(win);
-        this.add_damage(win.outer());
+        this.add_damage(win.bounds());
     }
 
     func damage_title(win: Window) {
-        let o = win.outer();
-        this.add_damage(Rect(x: o.x, y: o.y, w: o.w, h: TITLE));
+        win.frame_dirty = true;
+        if (win.mapped && !win.minimized && win.normal()) { this.add_damage(win.title_bar()); }
     }
 
     // The topmost window under a point and which part of it is there
     func window_at(x: int, y: int) -> (Window, int) {
+        for (let i = this.panels.len() - 1; i >= 0; i -= 1) {
+            if (this.panels[i].area(x, y) != AREA_NONE) { return this.panels[i], AREA_CONTENT; }
+        }
         for (let i = this.stack.len() - 1; i >= 0; i -= 1) {
             let a = this.stack[i].area(x, y);
             if (a != AREA_NONE) { return this.stack[i], a; }
@@ -852,28 +1162,50 @@ class Server {
         this.rel_dx = 0;
         this.rel_dy = 0;
         this.move_cursor();
+        this.pointer_moved();
+        this.update_cursor();
+    }
+
+    func pointer_moved() {
         if (this.drag == DRAG_MOVE) {
             let win = this.drag_win;
-            this.add_damage(win.outer());
+            this.add_damage(win.bounds());
             win.x = this.drag_start.x + this.px - this.drag_px;
-            win.y = max(0, this.drag_start.y + this.py - this.drag_py);
-            this.add_damage(win.outer());
+            win.y = max(this.work.y, this.drag_start.y + this.py - this.drag_py);
+            win.zoomed = false;
+            this.add_damage(win.bounds());
             return;
         }
         if (this.drag == DRAG_RESIZE) {
-            let w = max(MIN_W, min(MAX_SIZE, this.drag_start.w + this.px - this.drag_px));
-            let h = max(MIN_H, min(MAX_SIZE, this.drag_start.h + this.py - this.drag_py));
+            let dx = this.px - this.drag_px;
+            let dy = this.py - this.drag_py;
+            let w = this.drag_start.w;
+            let h = this.drag_start.h;
+            if ((this.drag_edges & EDGE_RIGHT) != 0) { w += dx; }
+            if ((this.drag_edges & EDGE_LEFT) != 0) { w -= dx; }
+            if ((this.drag_edges & EDGE_BOTTOM) != 0) { h += dy; }
+            if ((this.drag_edges & EDGE_TOP) != 0) { h -= max(dy, this.work.y - this.drag_start.y); }
+            w = max(MIN_W, min(MAX_SIZE, w));
+            h = max(MIN_H, min(MAX_SIZE, h));
             if (w != this.drag_w || h != this.drag_h) {
                 this.drag_w = w;
                 this.drag_h = h;
+                this.drag_win.zoomed = false;
                 this.drag_win.client.send(new proto.Message(this.drag_win.id, proto.CONFIGURE).arg(w).arg(h));
             }
             return;
         }
+        if (this.drag == DRAG_BUTTON) { return; }
         let target = this.grab;
-        if (target == nil) {
-            let win, area = this.window_at(this.px, this.py);
-            if (area == AREA_CONTENT) { target = win; }
+        let under, area = this.window_at(this.px, this.py);
+        if (target == nil && area == AREA_CONTENT) { target = under; }
+        // The title bar buttons show their symbols while the pointer is over them
+        let hot: Window = nil;
+        if (this.grab == nil && area >= AREA_CLOSE && area <= AREA_ZOOM) { hot = under; }
+        if (hot != this.hot) {
+            if (this.hot != nil) { this.hot.hot = false; this.damage_title(this.hot); }
+            this.hot = hot;
+            if (hot != nil) { hot.hot = true; this.damage_title(hot); }
         }
         if (target != this.hover) {
             if (this.hover != nil) { this.hover.client.send(new proto.Message(this.hover.id, proto.POINTER_LEAVE)); }
@@ -896,28 +1228,55 @@ class Server {
                 this.send_button(this.grab, code, true);
                 return;
             }
+            if (this.drag != DRAG_NONE) { return; }
             let win, area = this.window_at(this.px, this.py);
             if (win == nil) { return; }
-            this.raise(win);
-            this.set_focus(win);
+            // The menu bar and Dock take clicks but never the keyboard
+            if (win.normal()) {
+                this.raise(win);
+                this.set_focus(win);
+            }
             if (area == AREA_CONTENT) {
                 this.grab = win;
                 this.buttons = bit;
                 this.send_button(win, code, true);
             } else if (code == proto.BTN_LEFT) {
-                if (area == AREA_CLOSE) {
-                    win.client.send(new proto.Message(win.id, proto.CLOSE));
-                } else if (area == AREA_GRIP) {
+                if (area >= AREA_CLOSE && area <= AREA_ZOOM) {
+                    this.start_drag(win, DRAG_BUTTON);
+                    this.drag_area = area;
+                } else if (area == AREA_EDGE) {
                     this.start_drag(win, DRAG_RESIZE);
+                    this.drag_edges = win.edges(this.px, this.py);
                 } else {
-                    this.start_drag(win, DRAG_MOVE);
+                    let now = sys.monotonic_ns();
+                    if (this.last_click_win == win && now - this.last_click < i64(DOUBLE_CLICK_MS) * 1000000) {
+                        this.last_click_win = nil;
+                        this.zoom(win);
+                    } else {
+                        this.last_click_win = win;
+                        this.last_click = now;
+                        this.start_drag(win, DRAG_MOVE);
+                    }
                 }
             }
+            this.update_cursor();
             return;
         }
         if (this.drag != DRAG_NONE && code == proto.BTN_LEFT) {
+            let win = this.drag_win;
+            let mode = this.drag;
             this.drag = DRAG_NONE;
             this.drag_win = nil;
+            if (mode == DRAG_BUTTON && win != nil) {
+                let under, area = this.window_at(this.px, this.py);
+                if (under == win && area == this.drag_area) {
+                    if (area == AREA_CLOSE) { win.client.send(new proto.Message(win.id, proto.CLOSE)); }
+                    else if (area == AREA_MINIMIZE) { this.minimize(win); }
+                    else { this.zoom(win); }
+                }
+            }
+            this.moved = true;
+            this.pointer_frame();
             return;
         }
         if (this.grab != nil && (this.buttons & bit) != 0) {
@@ -940,6 +1299,7 @@ class Server {
         this.drag_start = Rect(x: win.x, y: win.y, w: win.width, h: win.height);
         this.drag_w = win.width;
         this.drag_h = win.height;
+        this.drag_edges = 0;
     }
 
     func send_button(win: Window, code: int, pressed: bool) {
@@ -955,19 +1315,21 @@ class Server {
         if (win != nil) { win.client.send(new proto.Message(win.id, proto.SCROLL).arg(dx).arg(dy)); }
     }
 
-    // value: 0 release, 1 press, 2 autorepeat
+    // value: 0 release, 1 press (the kernel sends no repeats; the server makes them)
     func key(code: int, value: int) {
+        if (value == 2) { return; }
         let pressed = value != 0;
         let is_mod = this.keys.update_modifiers(code, pressed);
+        if (!pressed && code == this.repeat_code) { this.stop_repeat(); }
         if (pressed && !is_mod && (this.keys.mods & proto.MOD_ALT) != 0) {
-            if (code == KEY_TAB && value == 1 && this.stack.len() > 1) {
+            if (code == KEY_TAB && this.stack.len() > 1) {
                 // Alt+Tab: bring the bottom window to the top
                 let win = this.stack[0];
                 this.raise(win);
                 this.set_focus(win);
                 return;
             }
-            if (code == KEY_F4 && value == 1 && this.focus != nil) {
+            if (code == KEY_F4 && this.focus != nil) {
                 this.focus.client.send(new proto.Message(this.focus.id, proto.CLOSE));
                 return;
             }
@@ -978,6 +1340,23 @@ class Server {
         let p = 0;
         if (pressed) { p = 1; }
         this.focus.client.send(new proto.Message(this.focus.id, proto.KEY).arg(code).arg(p).arg(ch).arg(this.keys.mods));
+        if (pressed && !is_mod) {
+            this.repeat_code = code;
+            let _ = sys.timerfd_set(this.repeat_timer, REPEAT_DELAY_NS, REPEAT_NS);
+        }
+    }
+
+    // The held key again, as a press with pressed = 2
+    func repeat_key() {
+        if (this.repeat_code < 0 || this.focus == nil) { this.stop_repeat(); return; }
+        let ch = this.keys.translate(this.repeat_code);
+        this.focus.client.send(new proto.Message(this.focus.id, proto.KEY).arg(this.repeat_code).arg(2).arg(ch).arg(this.keys.mods));
+    }
+
+    func stop_repeat() {
+        if (this.repeat_code < 0) { return; }
+        this.repeat_code = -1;
+        let _ = sys.timerfd_set(this.repeat_timer, 0, 0);
     }
 
     // ---- compositing ----
@@ -1017,20 +1396,12 @@ class Server {
                 _, _ = sys.ioctl(this.fbfd, FBIOPAN_DISPLAY, addr_of(var).addr());
             }
         }
-        let now = this.now_ms();
-        for win in this.stack {
-            for id in win.frame_waiting {
-                win.client.send(new proto.Message(id, proto.DONE).arg(now));
-                win.client.send(new proto.Message(proto.DISPLAY, proto.DELETE_ID).arg(id));
-            }
-            win.frame_waiting.clear();
-        }
         // Callbacks of windows that are not shown are done too, so hidden clients keep running
+        let now = this.now_ms();
         for fd in this.clients.keys() {
             let c = this.clients[fd];
             for id in c.windows.keys() {
                 let win = c.windows[id];
-                if (win.mapped) { continue; }
                 for cb in win.frame_waiting {
                     c.send(new proto.Message(cb, proto.DONE).arg(now));
                     c.send(new proto.Message(proto.DISPLAY, proto.DELETE_ID).arg(cb));
@@ -1046,69 +1417,375 @@ class Server {
             this.back.span(y * w + r.x, r.w).copy_from(this.wallpaper.span(y * w + r.x, r.w));
         }
         for win in this.stack {
-            let o = win.outer();
-            if (o.intersect(r).empty()) { continue; }
-            this.draw_frame(win, r);
-            let cr = win.content();
-            let v = cr.intersect(r);
-            if (v.empty()) { continue; }
-            for (let y = v.y; y < v.y + v.h; y += 1) {
-                let sy = y - cr.y;
-                this.back.span(y * w + v.x, v.w).copy_from(win.pixels.span(sy * win.width + v.x - cr.x, v.w));
-            }
+            if (!win.bounds().intersect(r).empty()) { this.compose_window(win, r); }
+        }
+        for win in this.panels {
+            if (!win.bounds().intersect(r).empty()) { this.compose_window(win, r); }
         }
     }
 
-    func fill(clip: Rect, area: Rect, color: u32) {
-        let v = area.intersect(clip);
-        if (v.empty()) { return; }
-        for (let y = v.y; y < v.y + v.h; y += 1) {
-            this.back.span(y * this.width + v.x, v.w).fill(color);
-        }
-    }
-
-    func draw_frame(win: Window, clip: Rect) {
+    func compose_window(win: Window, r: Rect) {
+        let normal = win.normal();
+        if (normal) { this.draw_shadow(win, r); }
         let o = win.outer();
-        let focused = this.focus == win;
-        let color = COLOR_TITLE;
-        let text = COLOR_TEXT;
-        if (focused) { color = COLOR_TITLE_FOCUS; text = COLOR_TEXT_FOCUS; }
-        this.fill(clip, Rect(x: o.x, y: o.y, w: o.w, h: TITLE), color);
-        this.fill(clip, Rect(x: o.x, y: o.y + TITLE, w: BORDER, h: o.h - TITLE), color);
-        this.fill(clip, Rect(x: o.x + o.w - BORDER, y: o.y + TITLE, w: BORDER, h: o.h - TITLE), color);
-        this.fill(clip, Rect(x: o.x, y: o.y + o.h - BORDER, w: o.w, h: BORDER), color);
-        let cb = win.close_box();
-        let box = COLOR_TITLE;
-        if (focused) { box = COLOR_CLOSE; }
-        this.fill(clip, cb, box);
-        this.draw_text(clip, cb, cb.x + (CLOSE_SIZE - font.WIDTH) / 2, cb.y + (CLOSE_SIZE - font.HEIGHT) / 2, "x", COLOR_TEXT_FOCUS);
-        let area = Rect(x: o.x + BORDER + 4, y: o.y, w: cb.x - o.x - BORDER - 8, h: TITLE);
-        this.draw_text(clip, area, area.x, o.y + (TITLE - font.HEIGHT) / 2, win.title, text);
-    }
-
-    // Draws text in the font, clipped to both rectangles
-    func draw_text(clip: Rect, area: Rect, x: int, y: int, text: string, color: u32) {
-        let v = area.intersect(clip);
+        let v = o.intersect(r);
         if (v.empty()) { return; }
-        let gx = x;
-        let bytes = text.bytes();
-        for (let i = 0; i < bytes.len(); i += 1) {
-            if (gx >= v.x + v.w) { break; }
-            let c = int(bytes[i]) & 0xff;
-            if (c < font.FIRST || c > font.LAST) { c = '?'; }
-            let base = (c - font.FIRST) * font.HEIGHT;
-            for (let row = 0; row < font.HEIGHT; row += 1) {
-                let py = y + row;
-                if (py < v.y || py >= v.y + v.h) { continue; }
-                let bits = int(this.glyphs[base + row]) & 0xff;
-                for (let col = 0; col < font.WIDTH; col += 1) {
-                    let px = gx + col;
-                    if ((bits & (1 << col)) != 0 && px >= v.x && px < v.x + v.w) {
-                        this.back[py * this.width + px] = color;
-                    }
+        if (normal && win.frame_dirty) { this.build_frame(win); }
+        let w = this.width;
+        let cr = win.content();
+        let saved = vector<u32>(2 * RADIUS, u32(0));
+        for (let y = v.y; y < v.y + v.h; y += 1) {
+            let row = y * w;
+            // Rows in the rounded corners keep what is behind, to blend it in afterwards
+            let cy = -1;
+            if (normal) {
+                if (y < o.y + RADIUS) { cy = y - o.y; }
+                else if (y >= o.y + o.h - RADIUS) { cy = o.y + o.h - 1 - y; }
+            }
+            if (cy >= 0) {
+                for (let i = 0; i < RADIUS; i += 1) {
+                    let lx = o.x + i;
+                    let rx = o.x + o.w - 1 - i;
+                    if (lx >= v.x && lx < v.x + v.w) { saved[i] = this.back[row + lx]; }
+                    if (rx >= v.x && rx < v.x + v.w) { saved[RADIUS + i] = this.back[row + rx]; }
                 }
             }
-            gx += font.WIDTH;
+            if (normal && y < cr.y) {
+                this.back.span(row + v.x, v.w).copy_from(win.frame.span((y - o.y) * o.w + v.x - o.x, v.w));
+            } else if (win.alpha) {
+                let src = (y - cr.y) * win.width - cr.x;
+                for (let x = v.x; x < v.x + v.w; x += 1) {
+                    this.back[row + x] = over(win.pixels[src + x], this.back[row + x]);
+                }
+            } else {
+                this.back.span(row + v.x, v.w).copy_from(win.pixels.span((y - cr.y) * win.width + v.x - cr.x, v.w));
+            }
+            if (!normal) { continue; }
+            // A hairline edge around the content
+            if (y >= cr.y) {
+                if (o.x >= v.x) { this.back[row + o.x] = shade(this.back[row + o.x], 48); }
+                if (o.x + o.w - 1 < v.x + v.w) { this.back[row + o.x + o.w - 1] = shade(this.back[row + o.x + o.w - 1], 48); }
+                if (y == o.y + o.h - 1) {
+                    for (let x = v.x; x < v.x + v.w; x += 1) { this.back[row + x] = shade(this.back[row + x], 48); }
+                }
+            }
+            if (cy >= 0) {
+                for (let i = 0; i < RADIUS; i += 1) {
+                    let k = this.corner_cover[cy * RADIUS + i];
+                    if (k >= 256) { break; }
+                    let lx = o.x + i;
+                    let rx = o.x + o.w - 1 - i;
+                    if (lx >= v.x && lx < v.x + v.w) { this.back[row + lx] = mix(this.back[row + lx], saved[i], k); }
+                    if (rx >= v.x && rx < v.x + v.w) { this.back[row + rx] = mix(this.back[row + rx], saved[RADIUS + i], k); }
+                }
+            }
+        }
+    }
+
+    // Darkens what is behind a window, most under it and fading outwards
+    func draw_shadow(win: Window, r: Rect) {
+        let b = win.bounds().intersect(r);
+        if (b.empty()) { return; }
+        let o = win.outer();
+        let c = win.shadow_core();
+        let strength = 150;
+        if (this.focus == win) { strength = 256; }
+        let w = this.width;
+        for (let y = b.y; y < b.y + b.h; y += 1) {
+            let dy = 0;
+            if (y < c.y) { dy = c.y - y; } else if (y >= c.y + c.h) { dy = y - (c.y + c.h - 1); }
+            if (dy >= SHADOW) { continue; }
+            // Under the frame only the rounded corners let the shadow through
+            let inside = y >= o.y + RADIUS && y < o.y + o.h - RADIUS;
+            for (let x = b.x; x < b.x + b.w; x += 1) {
+                if (inside && x >= o.x && x < o.x + o.w) { x = o.x + o.w - 1; continue; }
+                let dx = 0;
+                if (x < c.x) { dx = c.x - x; } else if (x >= c.x + c.w) { dx = x - (c.x + c.w - 1); }
+                let d2 = dx * dx + dy * dy;
+                if (d2 >= SHADOW * SHADOW) { continue; }
+                let a = this.shadow_alpha[d2] * strength / 256;
+                if (a > 0) { this.back[y * w + x] = shade(this.back[y * w + x], a); }
+            }
+        }
+    }
+
+    // The title bar: background, buttons, and the title, kept until something in it changes
+    func build_frame(win: Window) {
+        let fw = win.width;
+        if (win.frame.len() != fw * TITLE) { win.frame = vector<u32>(fw * TITLE, u32(0)); }
+        let focused = this.focus == win;
+        for (let y = 0; y < TITLE; y += 1) {
+            let color = COLOR_TITLE;
+            if (focused) { color = mix(COLOR_TITLE_BOTTOM, COLOR_TITLE_TOP, y * 256 / (TITLE - 1)); }
+            if (y == 0) { color = mix(color, u32(0xffffff), 140); }
+            if (y == TITLE - 1) {
+                color = COLOR_TITLE_LINE_OFF;
+                if (focused) { color = COLOR_TITLE_LINE; }
+            }
+            win.frame.span(y * fw, fw).fill(color);
+        }
+        // The hairline edge continues along the sides of the title bar
+        for (let y = 1; y < TITLE; y += 1) {
+            win.frame[y * fw] = shade(win.frame[y * fw], 40);
+            win.frame[y * fw + fw - 1] = shade(win.frame[y * fw + fw - 1], 40);
+        }
+        let fills: vector<u32> = [u32(0xff5f57), u32(0xfebc2e), u32(0x28c840)];
+        let edges: vector<u32> = [u32(0xe0443e), u32(0xdea123), u32(0x1aab29)];
+        let marks: vector<u32> = [u32(0x4d0000), u32(0x995700), u32(0x006500)];
+        for (let i = 0; i < 3; i += 1) {
+            let fill = COLOR_OFF;
+            let edge = COLOR_OFF_EDGE;
+            if (focused || win.hot) { fill = fills[i]; edge = edges[i]; }
+            let cx = BUTTON_X + i * BUTTON_STEP;
+            this.draw_button(win.frame, fw, cx, TITLE / 2, fill, edge);
+            if (win.hot) { draw_mark(win.frame, fw, cx, TITLE / 2, i, marks[i]); }
+        }
+        // The title, centred on the bar, clear of the buttons, shortened with an ellipsis
+        let left = BUTTON_X + 2 * BUTTON_STEP + BUTTON / 2 + 10;
+        let room = fw - 2 * left;
+        let title = win.title;
+        let f = this.title_font;
+        if (room > 0 && f != nil) {
+            if (f.width(title) > room) {
+                let bytes = title.bytes();
+                let n = bytes.len();
+                while (n > 0) {
+                    n -= 1;
+                    while (n > 0 && (int(bytes[n]) & 0xc0) == 0x80) { n -= 1; }
+                    title = string(bytes.span(0, n)) + "…";
+                    if (f.width(title) <= room) { break; }
+                }
+                if (n == 0) { title = ""; }
+            }
+            let tw = f.width(title);
+            let color = COLOR_TEXT;
+            if (focused) { color = COLOR_TEXT_FOCUS; }
+            let tx = max(left, (fw - tw) / 2);
+            let ty = (TITLE - f.line_height()) / 2;
+            let _ = f.draw(win.frame, fw, TITLE, tx, ty, color, title);
+        }
+        win.frame_dirty = false;
+    }
+
+    // A round button of diameter BUTTON centred on (cx, cy), anti-aliased, with a darker rim
+    func draw_button(canvas: vector<u32>, cw: int, cx: int, cy: int, fill: u32, edge: u32) {
+        let r = f64(BUTTON) / 2.0;
+        for (let y = cy - BUTTON / 2 - 1; y <= cy + BUTTON / 2; y += 1) {
+            for (let x = cx - BUTTON / 2 - 1; x <= cx + BUTTON / 2; x += 1) {
+                let dx = f64(x) + 0.5 - f64(cx);
+                let dy = f64(y) + 0.5 - f64(cy);
+                let d: f64 = 0.0;
+                unsafe { d = sqrt(dx * dx + dy * dy); }
+                let cover = r - d + 0.5;
+                if (cover <= 0.0) { continue; }
+                let color = fill;
+                if (d > r - 1.0) { color = edge; }
+                let k = 256;
+                if (cover < 1.0) { k = int(cover * 256.0); }
+                let at = y * cw + x;
+                canvas[at] = mix(color, canvas[at], k);
+            }
+        }
+    }
+
+    // ---- drawing tables and the wallpaper ----
+
+    func make_tables() {
+        this.shadow_alpha = vector<int>(SHADOW * SHADOW, 0);
+        for (let d2 = 0; d2 < SHADOW * SHADOW; d2 += 1) {
+            let d: f64 = 0.0;
+            unsafe { d = sqrt(f64(d2)); }
+            let t = 1.0 - d / f64(SHADOW);
+            this.shadow_alpha[d2] = int(110.0 * t * t * t);
+        }
+        // How much of each pixel of the top left corner lies inside a circle of RADIUS
+        this.corner_cover = vector<int>(RADIUS * RADIUS, 256);
+        let r = f64(RADIUS);
+        for (let y = 0; y < RADIUS; y += 1) {
+            for (let x = 0; x < RADIUS; x += 1) {
+                let dx = r - (f64(x) + 0.5);
+                let dy = r - (f64(y) + 0.5);
+                let d: f64 = 0.0;
+                unsafe { d = sqrt(dx * dx + dy * dy); }
+                let cover = r - d + 0.5;
+                let k = 256;
+                if (cover <= 0.0) { k = 0; } else if (cover < 1.0) { k = int(cover * 256.0); }
+                this.corner_cover[y * RADIUS + x] = k;
+            }
+        }
+    }
+
+    // A dusk gradient, deep blue above and violet to rose below, with a soft band of light
+    // sweeping across it
+    func paint_wallpaper() {
+        let w = this.width;
+        let h = this.height;
+        let corners: vector<u32> = [u32(0x15254f), u32(0x2d2466), u32(0x3b3f8f), u32(0xb0607e)];
+        let glow = vector<int>(2 * h + 1, 0);
+        for (let i = 0; i <= 2 * h; i += 1) {
+            let d = f64(i - h) / (f64(h) * 0.09);
+            let g = 1.0 / (1.0 + d * d);
+            glow[i] = int(70.0 * g * g);
+        }
+        let row_left = vector<u32>(h, u32(0));
+        let row_right = vector<u32>(h, u32(0));
+        for (let y = 0; y < h; y += 1) {
+            let t = y * 256 / max(1, h - 1);
+            row_left[y] = mix(corners[2], corners[0], t);
+            row_right[y] = mix(corners[3], corners[1], t);
+        }
+        for (let x = 0; x < w; x += 1) {
+            let s: f64 = 0.0;
+            unsafe { s = sin(f64(x) / f64(w) * 4.2 + 0.6); }
+            let centre = int(f64(h) * (0.58 + 0.13 * s));
+            let t = x * 256 / max(1, w - 1);
+            for (let y = 0; y < h; y += 1) {
+                let c = mix(row_right[y], row_left[y], t);
+                let a = glow[y - centre + h];
+                if (a > 0) { c = mix(u32(0xf2c7d6), c, a); }
+                this.wallpaper[y * w + x] = c;
+            }
+        }
+    }
+}
+
+// ---- pixels ----
+
+// a * k + b * (256 - k) per channel, k in 0..256
+func mix(a: u32, b: u32, k: int) -> u32 {
+    let ka = u32(k);
+    let kb = u32(256 - k);
+    let rb = (((a & 0xff00ff) * ka + (b & 0xff00ff) * kb) >> 8) & 0xff00ff;
+    let g = (((a & 0x00ff00) * ka + (b & 0x00ff00) * kb) >> 8) & 0x00ff00;
+    return rb | g;
+}
+
+// Darkens c by a / 256
+func shade(c: u32, a: int) -> u32 {
+    let k = u32(256 - a);
+    return ((((c & 0xff00ff) * k) >> 8) & 0xff00ff) | ((((c & 0x00ff00) * k) >> 8) & 0x00ff00);
+}
+
+// A premultiplied ARGB pixel over an opaque one
+func over(src: u32, dst: u32) -> u32 {
+    let a = int(src >> 24);
+    if (a == 255) { return src & 0xffffff; }
+    if (a == 0 && (src & 0xffffff) == 0) { return dst; }
+    let k = u32(256 - a - (a >> 7));
+    let rb = (((dst & 0xff00ff) * k) >> 8) & 0xff00ff;
+    let g = (((dst & 0x00ff00) * k) >> 8) & 0x00ff00;
+    return (rb | g) + (src & 0xffffff);
+}
+
+// The symbols the title bar buttons show under the pointer: a cross, a bar, and a plus
+func draw_mark(canvas: vector<u32>, cw: int, cx: int, cy: int, which: int, color: u32) {
+    for (let i = -3; i < 3; i += 1) {
+        if (which == 0) {
+            canvas[(cy + i) * cw + cx + i] = color;
+            canvas[(cy + i) * cw + cx - 1 - i] = color;
+        } else if (which == 1) {
+            canvas[cy * cw + cx + i] = color;
+            canvas[(cy - 1) * cw + cx + i] = mix(color, canvas[(cy - 1) * cw + cx + i], 96);
+        } else {
+            canvas[cy * cw + cx + i] = color;
+            canvas[(cy - 1) * cw + cx + i] = color;
+            canvas[(cy + i) * cw + cx] = color;
+            canvas[(cy + i) * cw + cx - 1] = color;
+        }
+    }
+}
+
+// ---- cursors ----
+
+func edge_cursor(edges: int) -> int {
+    let h = (edges & (EDGE_LEFT | EDGE_RIGHT)) != 0;
+    let v = (edges & (EDGE_TOP | EDGE_BOTTOM)) != 0;
+    if (h && v) {
+        if (edges == (EDGE_LEFT | EDGE_TOP) || edges == (EDGE_RIGHT | EDGE_BOTTOM)) { return CURSOR_NWSE; }
+        return CURSOR_NESW;
+    }
+    if (h) { return CURSOR_EW; }
+    if (v) { return CURSOR_NS; }
+    return proto.CURSOR_ARROW;
+}
+
+// A cursor for VOSFB_CURSOR_IMAGE: hot spot x and y, then 64x64 ARGB pixels
+func cursor_image(shape: int) -> vector<u32> {
+    let image = vector<u32>(2 + 64 * 64, u32(0));
+    if (shape >= CURSOR_EW) {
+        double_arrow(image, shape);
+        return image;
+    }
+    // 'X' black, 'o' white
+    let art: vector<string> = [];
+    let hx = 0;
+    let hy = 0;
+    if (shape == proto.CURSOR_TEXT) {
+        art = ["ooo ooo", "oXXoXXo", " ooXoo ", "  oXo  ", "  oXo  ", "  oXo  ", "  oXo  ", "  oXo  ", "  oXo  ",
+               "  oXo  ", "  oXo  ", "  oXo  ", "  oXo  ", " ooXoo ", "oXXoXXo", "ooo ooo"];
+        hx = 3;
+        hy = 8;
+    } else if (shape == proto.CURSOR_HAND) {
+        art = ["     XX          ", "    XooX         ", "    XooX         ", "    XooX         ",
+               "    XooXXX       ", "    XooXooXXX    ", "    XooXooXooXX  ", " XX XooXooXooXoX ",
+               "XooXXooooooooXooX", "XoooXoooooooooooX", " XooXoooooooooooX", "  XoXoooooooooooX",
+               "  XooooooooooooX ", "   XoooooooooooX ", "    XoooooooooX  ", "     XooooooooX  ",
+               "     XXXXXXXXXX  "];
+        hx = 6;
+        hy = 0;
+    } else {
+        art = ["o", "oo", "oXo", "oXXo", "oXXXo", "oXXXXo", "oXXXXXo", "oXXXXXXo", "oXXXXXXXo",
+               "oXXXXXXXXo", "oXXXXXXXXXo", "oXXXXXXooooo", "oXXXoXXo", "oXXooXXo", "oXo  oXXo",
+               "oo   oXXo", "o     oXXo", "      oXXo", "       oo"];
+    }
+    image[0] = u32(hx);
+    image[1] = u32(hy);
+    for (let y = 0; y < art.len(); y += 1) {
+        let row = art[y];
+        for (let x = 0; x < row.len(); x += 1) {
+            let c = row.char_at(x);
+            if (c == 'X') { image[2 + y * 64 + x] = u32(0xff000000); }
+            else if (c == 'o') { image[2 + y * 64 + x] = u32(0xffffffff); }
+        }
+    }
+    return image;
+}
+
+// The resize cursors: a black double-headed arrow with a white rim, centred on (12, 12)
+func double_arrow(image: vector<u32>, shape: int) {
+    image[0] = u32(12);
+    image[1] = u32(12);
+    let inside = vector<bool>(25 * 25, false);
+    for (let y = 0; y < 25; y += 1) {
+        for (let x = 0; x < 25; x += 1) {
+            let fx = f64(x - 12);
+            let fy = f64(y - 12);
+            let u = fx;
+            let v = fy;
+            if (shape == CURSOR_NS) { u = fy; v = fx; }
+            else if (shape == CURSOR_NWSE) { u = (fx + fy) * 0.7071; v = (fx - fy) * 0.7071; }
+            else if (shape == CURSOR_NESW) { u = (fx - fy) * 0.7071; v = (fx + fy) * 0.7071; }
+            let au = u;
+            if (au < 0.0) { au = -au; }
+            let av = v;
+            if (av < 0.0) { av = -av; }
+            let shaft = au <= 6.0 && av <= 1.0;
+            let head = au >= 5.0 && au <= 10.0 && av <= (10.0 - au) * 0.85 + 0.2;
+            inside[y * 25 + x] = shaft || head;
+        }
+    }
+    for (let y = 0; y < 25; y += 1) {
+        for (let x = 0; x < 25; x += 1) {
+            if (inside[y * 25 + x]) { image[2 + y * 64 + x] = u32(0xff000000); continue; }
+            let near = false;
+            for (let dy = -1; dy <= 1; dy += 1) {
+                for (let dx = -1; dx <= 1; dx += 1) {
+                    let nx = x + dx;
+                    let ny = y + dy;
+                    if (nx >= 0 && ny >= 0 && nx < 25 && ny < 25 && inside[ny * 25 + nx]) { near = true; }
+                }
+            }
+            if (near) { image[2 + y * 64 + x] = u32(0xffffffff); }
         }
     }
 }

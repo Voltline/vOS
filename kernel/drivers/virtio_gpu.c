@@ -523,6 +523,7 @@ static void cursor_send_locked(uint32_t type, const struct vosfb_cursor_pos *pos
 
 static uint32_t cursor_hot_x, cursor_hot_y;
 static bool cursor_shown;
+static bool cursor_stale; // a new image since the cursor was last shown: MOVE_CURSOR would keep the old one
 
 static int fb_ioctl(struct vnode *vn, unsigned long req, vaddr_t arg)
 {
@@ -591,6 +592,7 @@ static int fb_ioctl(struct vnode *vn, unsigned long req, vaddr_t arg)
         memcpy((void *)(uintptr_t)cursor_mem, img->pixels, sizeof(img->pixels));
         cursor_hot_x = img->hot_x < CURSOR_SIZE ? img->hot_x : 0;
         cursor_hot_y = img->hot_y < CURSOR_SIZE ? img->hot_y : 0;
+        cursor_stale = true;
         struct cmd_transfer_2d t;
         hdr(&t, CMD_TRANSFER_TO_HOST_2D);
         t.r = (struct gpu_rect){0, 0, CURSOR_SIZE, CURSOR_SIZE};
@@ -611,9 +613,12 @@ static int fb_ioctl(struct vnode *vn, unsigned long req, vaddr_t arg)
         bool show = pos.visible != 0;
         if (show != cursor_shown || show) {
             // UPDATE_CURSOR also moves it; it is needed to show, hide, or change the image.
-            uint32_t type = show && cursor_shown ? CMD_MOVE_CURSOR : CMD_UPDATE_CURSOR;
+            uint32_t type = show && cursor_shown && !cursor_stale ? CMD_MOVE_CURSOR : CMD_UPDATE_CURSOR;
             cursor_send_locked(type, &pos, show ? CURSOR_RESOURCE : 0, cursor_hot_x, cursor_hot_y);
             cursor_shown = show;
+            if (show) {
+                cursor_stale = false;
+            }
         }
         spin_unlock(&gpu_lock);
         return 0;
