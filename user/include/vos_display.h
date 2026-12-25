@@ -81,6 +81,24 @@ int vd_present(vd_window *w);
 // -1 with errno set when the connection failed.
 int vd_next_event(vd_connection *c, vd_event *ev, int timeout_ms);
 
+// ===== Text =====
+// Fonts draw UTF-8 text into any canvas of 0x00RRGGBB pixels, such as vd_pixels(). Each font
+// keeps a cache of the glyphs it has drawn. Characters a font lacks are drawn as '?'.
+typedef struct vd_font vd_font;
+
+// The built-in 8x8 bitmap font (ASCII), each pixel drawn as a scale x scale square.
+vd_font *vd_font_builtin(int scale);
+void vd_font_close(vd_font *f);
+// The distance between baselines, and the part of it above the baseline, in pixels
+int vd_font_line_height(vd_font *f);
+int vd_font_ascent(vd_font *f);
+// The width of the widest line of utf8, in pixels
+int vd_text_width(vd_font *f, const char *utf8);
+// Draws utf8 with the top of its first line at (x, y), clipped to the canvas. '\n' starts a new
+// line at x. Returns the x where the last line ends.
+int vd_draw_text(uint32_t *pixels, int width, int height, int x, int y, uint32_t color,
+                 vd_font *f, const char *utf8);
+
 #ifdef __cplusplus
 }
 #endif

@@ -200,3 +200,24 @@ while (vd_next_event(c, &ev, 16) > 0) { /* ev.type is VD_KEY, VD_CONFIGURE, ... 
 ```
 
 `vd_fd()` returns the socket for `poll`.
+
+### Text
+
+Clients draw text themselves; the protocol carries none. Both libraries share one text engine,
+`user/lib/vd_text.c`, which decodes UTF-8, keeps a glyph cache per font, and blends glyph
+coverage into a canvas. Characters a font lacks are drawn as `?`. A font draws into any canvas of
+0x00RRGGBB pixels; `(x, y)` is the top of the first line, and `\n` starts a new line.
+
+```c
+vd_font *f = vd_font_builtin(2);   // The built-in 8x8 font, each pixel 2x2
+vd_draw_text(vd_pixels(w), vd_width(w), vd_height(w), 10, 10, 0xffffff, f, "Hello");
+int width = vd_text_width(f, "Hello"), line = vd_font_line_height(f);
+```
+
+```vl
+import text;                       // Link with -lvosdisplay
+let font = try text.builtin(2);
+font.draw(win.pixels(), win.width, win.height, 10, 10, u32(0xffffff), "Hello");
+```
+
+`toolchain/vlang-vos prog.vl -o prog -lvosdisplay` links a vLang program with the library.

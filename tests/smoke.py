@@ -715,7 +715,10 @@ def _drag(start: tuple, end: tuple, steps: int = 8) -> None:
 def ws_shot(_port: int) -> str:
     """A window with wsdemo's color, its title bar, and the wallpaper around it."""
     at = _screen_until(lambda at: at(60, 70) == "336699")
-    return f"echo WSSHOT content={at(60, 70)} title={at(100, 50)} bg={at(5, 5)}\n"
+    # The frame number in the built-in font, 16 pixels high, 8 pixels above the content's bottom
+    label = sum(at(x, y) == "ffffff" for x in range(60, 200) for y in range(238, 254))
+    return f"echo WSSHOT content={at(60, 70)} title={at(100, 50)} bg={at(5, 5)} " \
+           f"label={'text' if label > 100 else label}\n"
 
 
 def ws_click(_port: int) -> str:
@@ -760,7 +763,8 @@ WS_HELLO = [  # A C client built in vOS against <vos_display.h> and libvosdispla
     "    if (!c) return 1;",
     "    int w, h;",
     "    vd_screen_size(c, &w, &h);",
-    "    printf(\"VDHELLO=%dx%d%c\", w, h, 10);",
+    "    vd_font *f = vd_font_builtin(2);",
+    "    printf(\"VDHELLO=%dx%d text=%d%c\", w, h, vd_text_width(f, \"vOS\"), 10);",
     "    vd_disconnect(c);",
     "    return 0;",
     "}",
@@ -806,10 +810,10 @@ GUI_REQUIRED = ["[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[TEST] fbtest draw: 
                 "SDL driver=vosfb window=1280x800 display=1280x800", "SDLSHOT=42", "SDL KEY A down",
                 "SDL TEXT a", "SDL MOTION 640 200", "SDL input: ok", "HELLO=vosfb", "INFO: Video driver: vosfb", "frames per second", "TS=0",
                 "vdisplay: listening on /run/vos-display, display 1280x800, 2 input devices", "srwx",
-                "WS CONNECTED 1280x800", "WSSHOT content=336699", "WS ENTER", "WS BUTTON 272 true",
+                "WS CONNECTED 1280x800", "WSSHOT content=336699", "label=text", "WS ENTER", "WS BUTTON 272 true",
                 "WS KEY 30 true 97 0", "WSMOVED old=wallpaper new=336699", "WS CONFIGURE 420x250",
                 "WSRESIZED inside=336699 outside=wallpaper", "WS CLOSE", "WSGONE=42", "WSC CONNECTED 1280x800",
-                "WSC DONE 100 frames", "VDHELLO=1280x800", "WSEND"]
+                "WSC DONE 100 frames", "VDHELLO=1280x800 text=48", "WSEND"]
 GUI_GROUPS = {"gui"}
 
 GROUPS = {

@@ -6,6 +6,8 @@
 #include <string.h>
 #include <vos_display.h>
 
+static vd_font *font;
+
 static void draw(vd_window *w, int frame)
 {
     uint32_t *px = vd_pixels(w);
@@ -16,6 +18,9 @@ static void draw(vd_window *w, int frame)
             px[y * width + x] = on ? 0x00c08030 : 0x00302010;
         }
     }
+    char label[32];
+    snprintf(label, sizeof(label), "C frame %d", frame);
+    vd_draw_text(px, width, height, 8, height - 8 - vd_font_line_height(font), 0xffffff, font, label);
 }
 
 int main(int argc, char **argv)
@@ -24,6 +29,7 @@ int main(int argc, char **argv)
     if (argc == 3 && strcmp(argv[1], "--frames") == 0) {
         frames = atoi(argv[2]);
     }
+    font = vd_font_builtin(2);
     vd_connection *c = vd_connect();
     if (!c) {
         perror("wshello: vd_connect");

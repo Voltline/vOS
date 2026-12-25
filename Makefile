@@ -382,20 +382,22 @@ $(USER_VDISPLAY_ELF): $(DISPLAY_SRC) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
 	$(VLANG_VOS) $(USER_DIR)/display/vdisplay.vl -o $@
 
-$(USER_WSDEMO_ELF): $(DISPLAY_SRC) $(VLANGRT_LIB) $(VLANGC)
+$(USER_WSDEMO_ELF): $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
-	$(VLANG_VOS) $(USER_DIR)/display/wsdemo.vl -o $@
+	$(VLANG_VOS) $(USER_DIR)/display/wsdemo.vl -o $@ -lvosdisplay
 
 # The C client library goes into the sysroot, so programs built for vOS (and in vOS) can use it
 $(DISPLAY_HEADER): $(USER_DIR)/include/vos_display.h $(MUSL_LIBC)
 	@mkdir -p $(dir $@)
 	cp $< $@
 
-$(DISPLAY_LIB): $(USER_DIR)/lib/vos_display.c $(DISPLAY_HEADER) $(MUSL_LIBC) $(BUILTINS_LIB)
+DISPLAY_LIB_SRC := $(USER_DIR)/lib/vos_display.c $(USER_DIR)/lib/vd_text.c
+DISPLAY_LIB_OBJ := $(patsubst $(USER_DIR)/lib/%.c,$(BUILD_DIR)/display-lib/%.o,$(DISPLAY_LIB_SRC))
+$(DISPLAY_LIB): $(DISPLAY_LIB_SRC) $(USER_DIR)/lib/vd_font8x8.h $(DISPLAY_HEADER) $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(BUILD_DIR)/display-lib
-	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -c $< -o $(BUILD_DIR)/display-lib/vos_display.o
+	$(foreach src,$(DISPLAY_LIB_SRC),$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -c $(src) -o $(patsubst $(USER_DIR)/lib/%.c,$(BUILD_DIR)/display-lib/%.o,$(src)) &&) true
 	rm -f $@
-	$(dir $(CC))llvm-ar rcs $@ $(BUILD_DIR)/display-lib/vos_display.o
+	$(dir $(CC))llvm-ar rcs $@ $(DISPLAY_LIB_OBJ)
 
 $(USER_WSHELLO_ELF): $(USER_DIR)/apps/wshello.c $(DISPLAY_LIB)
 	@mkdir -p $(dir $@)

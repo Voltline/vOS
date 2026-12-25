@@ -2,19 +2,22 @@
 //
 //     wsdemo [--size WxH] [--color RRGGBB] [--title TEXT] [--frames N] [--seconds S]
 //
-// It draws a square moving across a solid background at the display's frame rate, and prints
+// It draws a square moving across a solid background at the display's frame rate, with the frame
+// number at the bottom in the built-in font, and prints
 // "WS ..." lines for the events it gets. --frames and --seconds end it after that many frames
 // or seconds; otherwise the close button (or Alt+F4) does.
 
 import os;
 import sys;
 import display;
+import text;
 
 class Demo {
     let conn: display.Connection;
     let win: display.Window;
     let color: u32;
     let frame: int;
+    let font: text.Font;
 
     func draw() {
         let w = this.win.width;
@@ -29,6 +32,8 @@ class Demo {
         for (let row = y; row < y + size; row += 1) {
             px.span(row * w + x, size).fill(u32(0xffffff));
         }
+        let label = f"frame {this.frame}";
+        let _ = this.font.draw(px, w, h, 8, h - 8 - this.font.line_height(), u32(0xffffff), label);
     }
 }
 
@@ -71,6 +76,7 @@ func run() -> error {
         else { return error(f"unknown option {args[i]}"); }
     }
     let demo = new Demo();
+    demo.font = try text.builtin(2);
     demo.conn = try display.connect();
     println(f"WS CONNECTED {demo.conn.width}x{demo.conn.height}");
     demo.win = try demo.conn.create_window(width, height, title);
