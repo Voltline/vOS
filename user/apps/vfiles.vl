@@ -1,0 +1,794 @@
+// vfiles - a Finder-like file manager for vOS, written in vLang.
+// Uses paint.vl (G2 superellipses, HiDPI scale), display.vl, and text.vl (Inter).
+// Usage: vfiles [--seconds N] [--view icon|list] [DIR]
+
+import os;
+import std;
+import display;
+import proto;
+import text;
+import paint;
+
+extern "C" func waitpid(pid: i32, status: rawptr<i32>, options: i32) -> i32;
+
+const DEFAULT_W = 760;
+const DEFAULT_H = 500;
+const MIN_W = 420;
+const MIN_H = 300;
+const SIDEBAR_W = 160;
+const TOOLBAR_H = 40;
+const STATUS_H = 26;
+const LIST_HDR_H = 24;
+const ROW_H = 26;
+const ICON_CELL_W = 96;
+const ICON_CELL_H = 88;
+const DBLCLICK_MS: i64 = 450;
+
+// Evdev key codes
+const KEY_BACKSPACE = 14;
+const KEY_ENTER = 28;
+const KEY_UP = 103;
+const KEY_LEFT = 105;
+const KEY_RIGHT = 106;
+const KEY_DOWN = 108;
+
+// Palette
+const COL_SIDEBAR: u32 = 0xeceef2;
+const COL_TOOLBAR: u32 = 0xf7f7f9;
+const COL_CONTENT: u32 = 0xffffff;
+const COL_ALT_ROW: u32 = 0xf6f7fa;
+const COL_BORDER: u32 = 0xd8dbe2;
+const COL_TEXT: u32 = 0x1d1d1f;
+const COL_MUTED: u32 = 0x6e737c;
+const COL_ACCENT: u32 = 0x0a6eff;
+const COL_ACCENT_SOFT: u32 = 0xdce8fc;
+const COL_BTN: u32 = 0xe7eaf0;
+const COL_BTN_ON: u32 = 0xd4e4fd;
+const COL_FOLDER_TOP: u32 = 0x6cb8ff;
+const COL_FOLDER_BOT: u32 = 0x2f86eb;
+const COL_IMAGE_TOP: u32 = 0x62d2a2;
+const COL_IMAGE_BOT: u32 = 0x2fa072;
+const COL_FILE_TOP: u32 = 0xffffff;
+const COL_FILE_BOT: u32 = 0xe5e8ee;
+
+func imin(a: int, b: int) -> int { if (a < b) { return a; } return b; }
+func imax(a: int, b: int) -> int { if (a > b) { return a; } return b; }
+
+func starts_with(s: string, prefix: string) -> bool {
+    if (s.len() < prefix.len()) { return false; }
+    return s.substr(0, prefix.len()) == prefix;
+}
+
+func ends_with(s: string, suffix: string) -> bool {
+    if (s.len() < suffix.len()) { return false; }
+    return s.substr(s.len() - suffix.len(), suffix.len()) == suffix;
+}
+
+func join_path(dir: string, name: string) -> string {
+    if (dir == "/") { return "/" + name; }
+    if (ends_with(dir, "/")) { return dir + name; }
+    return dir + "/" + name;
+}
+
+func parent_path(path: string) -> string {
+    if (path.len() <= 1) { return "/"; }
+    let p = path;
+    while (p.len() > 1 && ends_with(p, "/")) { p = p.substr(0, p.len() - 1); }
+    let parts = p.split("/");
+    if (parts.len() <= 2) { return "/"; }
+    let out = "";
+    for (let i = 1; i < parts.len() - 1; i += 1) {
+        if (parts[i].len() > 0) { out = out + "/" + parts[i]; }
+    }
+    if (out.len() == 0) { return "/"; }
+    return out;
+}
+
+func base_name(path: string) -> string {
+    if (path == "/" || path.len() == 0) { return "/"; }
+    let p = path;
+    while (p.len() > 1 && ends_with(p, "/")) { p = p.substr(0, p.len() - 1); }
+    let parts = p.split("/");
+    let last = parts[parts.len() - 1];
+    if (last.len() == 0) { return "/"; }
+    return last;
+}
+
+func is_image_name(name: string) -> bool {
+    let low = name.to_lower();
+    return ends_with(low, ".ppm") || ends_with(low, ".bmp");
+}
+
+func fmt_size(sz: i64) -> string {
+    if (sz < 1024) { return f"{sz} B"; }
+    let kb = sz / 1024;
+    if (kb < 1024) {
+        let t = (sz % 1024) * 10 / 1024;
+        if (kb < 10) { return f"{kb}.{t} K"; }
+        return f"{kb} K";
+    }
+    let mb = kb / 1024;
+    let mt = (kb % 1024) * 10 / 1024;
+    if (mb < 10) { return f"{mb}.{mt} M"; }
+    return f"{mb} M";
+}
+
+func trunc_text(c: paint.Canvas, font: text.Font, s: string, max_w: int) -> string {
+    if (max_w <= 8) { return ""; }
+    if (c.text_width(font, s) <= max_w) { return s; }
+    let ell = "...";
+    let n = s.len();
+    while (n > 0) {
+        n -= 1;
+        let cand = s.substr(0, n) + ell;
+        if (c.text_width(font, cand) <= max_w) { return cand; }
+    }
+    return ell;
+}
+
+class Favorite {
+    let label: string;
+    let path: string;
+
+    Favorite(label: string, path: string) {
+        this.label = label;
+        this.path = path;
+    }
+}
+
+class Entry {
+    let name: string;
+    let path: string;
+    let is_dir: bool;
+    let is_img: bool;
+    let is_link: bool;
+    let size: i64;
+    let kind: string;
+}
+
+func entry_before(a: Entry, b: Entry) -> bool {
+    if (a.is_dir != b.is_dir) { return a.is_dir; }
+    let al = a.name.to_lower();
+    let bl = b.name.to_lower();
+    if (al != bl) { return al < bl; }
+    return a.name < b.name;
+}
+
+func sort_entries(list: vector<Entry>) -> vector<Entry> {
+    if (list.len() < 2) { return list; }
+    let left: vector<Entry> = [];
+    let right: vector<Entry> = [];
+    let mid = list.len() / 2;
+    for (let i = 0; i < list.len(); i += 1) {
+        if (i < mid) { left.push(list[i]); } else { right.push(list[i]); }
+    }
+    left = sort_entries(left);
+    right = sort_entries(right);
+    let out: vector<Entry> = [];
+    let i = 0;
+    let j = 0;
+    while (i < left.len() || j < right.len()) {
+        if (j == right.len() || (i < left.len() && entry_before(left[i], right[j]))) {
+            out.push(left[i]);
+            i += 1;
+        } else {
+            out.push(right[j]);
+            j += 1;
+        }
+    }
+    return out;
+}
+
+// Button hit rectangle in points
+class Rect {
+    let x: int;
+    let y: int;
+    let w: int;
+    let h: int;
+
+    Rect(x: int, y: int, w: int, h: int) {
+        this.x = x;
+        this.y = y;
+        this.w = w;
+        this.h = h;
+    }
+
+    func hit(px: int, py: int) -> bool {
+        return px >= this.x && py >= this.y && px < this.x + this.w && py < this.y + this.h;
+    }
+}
+
+class FileManager {
+    let conn: display.Connection;
+    let win: display.Window;
+    let sans: text.Font;
+    let medium: text.Font;
+    let bold: text.Font;
+    let small: text.Font;
+    let favorites: vector<Favorite>;
+    let cwd: string;
+    let history: vector<string>;
+    let entries: vector<Entry>;
+    let selected: int;
+    let scroll: int;
+    let icon_view: bool;
+    let show_hidden: bool;
+    let status_note: string;
+    let last_click_idx: int;
+    let last_click_ms: i64;
+    let btn_back: Rect;
+    let btn_up: Rect;
+    let btn_view: Rect;
+    let btn_hidden: Rect;
+
+    func win_w() -> int { return this.win.width / this.conn.scale; }
+    func win_h() -> int { return this.win.height / this.conn.scale; }
+    func content_x() -> int { return SIDEBAR_W; }
+    func content_y() -> int { return TOOLBAR_H; }
+    func content_w() -> int { return imax(1, this.win_w() - SIDEBAR_W); }
+    func content_h() -> int { return imax(1, this.win_h() - TOOLBAR_H - STATUS_H); }
+
+    func cols_in_icon_view() -> int {
+        return imax(1, (this.content_w() - 24) / ICON_CELL_W);
+    }
+
+    func max_scroll() -> int {
+        if (this.icon_view) {
+            let cols = this.cols_in_icon_view();
+            let rows = (this.entries.len() + cols - 1) / cols;
+            let total = 16 + rows * ICON_CELL_H;
+            return imax(0, total - this.content_h());
+        }
+        let total = LIST_HDR_H + this.entries.len() * ROW_H + 8;
+        return imax(0, total - this.content_h());
+    }
+
+    func clamp_scroll() {
+        let m = this.max_scroll();
+        if (this.scroll < 0) { this.scroll = 0; }
+        if (this.scroll > m) { this.scroll = m; }
+    }
+
+    func ensure_selected_visible() {
+        if (this.selected < 0 || this.selected >= this.entries.len()) { return; }
+        if (this.icon_view) {
+            let cols = this.cols_in_icon_view();
+            let row = this.selected / cols;
+            let top = 12 + row * ICON_CELL_H;
+            let bot = top + ICON_CELL_H;
+            if (top < this.scroll) { this.scroll = top; }
+            else if (bot > this.scroll + this.content_h()) { this.scroll = bot - this.content_h(); }
+        } else {
+            let view_h = imax(ROW_H, this.content_h() - LIST_HDR_H);
+            let top = this.selected * ROW_H;
+            let bot = top + ROW_H;
+            if (top < this.scroll) { this.scroll = top; }
+            else if (bot > this.scroll + view_h) { this.scroll = bot - view_h; }
+        }
+        this.clamp_scroll();
+    }
+
+    func load_dir(path: string, push_hist: bool) {
+        let target = path;
+        if (target.len() == 0) { target = "/"; }
+        while (target.len() > 1 && ends_with(target, "/")) { target = target.substr(0, target.len() - 1); }
+        let names, err = os.list_dir(target);
+        if (err != nil) {
+            this.status_note = f"Cannot open {target}: {err}";
+            return;
+        }
+        if (push_hist && this.cwd.len() > 0 && this.cwd != target) {
+            this.history.push(this.cwd);
+        }
+        this.cwd = target;
+        this.scroll = 0;
+        this.selected = -1;
+        this.last_click_idx = -1;
+        this.status_note = "";
+        let list: vector<Entry> = [];
+        for name in names {
+            if (name == "." || name == "..") { continue; }
+            if (!this.show_hidden && starts_with(name, ".")) { continue; }
+            let full = join_path(target, name);
+            let st, serr = os.stat(full);
+            let link = false;
+            if (serr != nil) {
+                st, serr = os.lstat(full);
+                if (serr != nil) { continue; }
+                link = true;
+            } else {
+                let lst, lerr = os.lstat(full);
+                if (lerr == nil && lst.type == 'l') { link = true; }
+            }
+            let e = new Entry();
+            e.name = name;
+            e.path = full;
+            e.is_dir = st.is_dir();
+            e.is_img = !e.is_dir && is_image_name(name);
+            e.is_link = link;
+            e.size = st.size;
+            if (e.is_dir) { e.kind = "Folder"; }
+            else if (e.is_img) { e.kind = "Image"; }
+            else if (link) { e.kind = "Link"; }
+            else if (st.is_file()) { e.kind = "File"; }
+            else { e.kind = "Special"; }
+            list.push(e);
+        }
+        this.entries = sort_entries(list);
+        if (this.entries.len() > 0) { this.selected = 0; }
+        let title = base_name(target);
+        if (title == "/") { title = "Files - /"; } else { title = f"Files - {title}"; }
+        let _ = this.win.set_title(title);
+    }
+
+    func open_entry(idx: int) {
+        if (idx < 0 || idx >= this.entries.len()) { return; }
+        let e = this.entries[idx];
+        if (e.is_dir) {
+            this.load_dir(e.path, true);
+            return;
+        }
+        let cmd: vector<string> = [];
+        if (e.is_img) {
+            cmd = ["vview", e.path];
+        } else {
+            cmd = ["vterm", "-e", "vim", e.path];
+        }
+        let _, err = os.start(cmd, nil, nil);
+        if (err != nil) {
+            this.status_note = f"Launch failed: {err}";
+        } else {
+            this.status_note = f"Opened {e.name}";
+        }
+    }
+
+    func go_back() {
+        if (this.history.len() == 0) { return; }
+        let prev = this.history[this.history.len() - 1];
+        this.history.pop();
+        this.load_dir(prev, false);
+    }
+
+    func go_up() {
+        let up = parent_path(this.cwd);
+        if (up != this.cwd) { this.load_dir(up, true); }
+    }
+
+    // ---- drawing helpers ----
+
+    func draw_folder_icon(c: paint.Canvas, x: int, y: int, w: int, h: int, r: f64) {
+        let tab_w = imax(6, w * 2 / 5);
+        let tab_h = imax(3, h / 5);
+        c.round_rect(x, y, tab_w, tab_h + 4, r * 0.5, COL_FOLDER_BOT, 255);
+        c.round_rect_shaded(x, y + tab_h, w, h - tab_h, r, COL_FOLDER_TOP, COL_FOLDER_BOT, 255);
+        c.round_rect(x + 2, y + tab_h + 2, w - 4, 2, 1.0, u32(0xffffff), 90);
+    }
+
+    func draw_image_icon(c: paint.Canvas, x: int, y: int, w: int, h: int, r: f64) {
+        c.round_rect_shaded(x, y, w, h, r, COL_IMAGE_TOP, COL_IMAGE_BOT, 255);
+        let fx = f64(x);
+        let fy = f64(y);
+        let fw = f64(w);
+        let fh = f64(h);
+        c.disc(fx + fw * 0.72, fy + fh * 0.30, imax(2, h / 8) * 1.0, u32(0xffe082), 255);
+        c.round_rect(x + 2, y + h * 3 / 5, w - 4, h - h * 3 / 5 - 2, r * 0.5, u32(0x1f6e50), 230);
+    }
+
+    func draw_file_icon(c: paint.Canvas, x: int, y: int, w: int, h: int, r: f64) {
+        c.round_rect(x, y, w, h, r, COL_BORDER, 255);
+        c.round_rect_shaded(x + 1, y + 1, w - 2, h - 2, imax(1, int(r)) * 1.0, COL_FILE_TOP, COL_FILE_BOT, 255);
+        if (h >= 24) {
+            let lx = x + 6;
+            let lw = w - 12;
+            c.round_rect(lx, y + 10, lw, 2, 1.0, u32(0xbac0cc), 255);
+            c.round_rect(lx, y + 16, lw * 3 / 4, 2, 1.0, u32(0xc8cdd8), 255);
+            c.round_rect(lx, y + 22, lw * 4 / 5, 2, 1.0, u32(0xc8cdd8), 255);
+        }
+    }
+
+    func draw_entry_icon(c: paint.Canvas, e: Entry, x: int, y: int, w: int, h: int, r: f64) {
+        if (e.is_dir) { this.draw_folder_icon(c, x, y, w, h, r); }
+        else if (e.is_img) { this.draw_image_icon(c, x, y, w, h, r); }
+        else { this.draw_file_icon(c, x, y, w, h, r); }
+    }
+
+    func layout_buttons() {
+        let w = this.win_w();
+        this.btn_back = new Rect(SIDEBAR_W + 10, 8, 28, 24);
+        this.btn_up = new Rect(SIDEBAR_W + 44, 8, 28, 24);
+        this.btn_hidden = new Rect(w - 50, 8, 38, 24);
+        this.btn_view = new Rect(w - 108, 8, 52, 24);
+    }
+
+    func draw_button(c: paint.Canvas, rc: Rect, label: string, active: bool, enabled: bool) {
+        let bg = COL_BTN;
+        let fg = COL_TEXT;
+        if (active) { bg = COL_BTN_ON; fg = COL_ACCENT; }
+        if (!enabled) { fg = u32(0xa5aab4); }
+        c.round_rect(rc.x, rc.y, rc.w, rc.h, 6.0, bg, 255);
+        let tx = rc.x + (rc.w - c.text_width(this.medium, label)) / 2;
+        let ty = rc.y + (rc.h - c.line_height(this.medium)) / 2;
+        let _ = c.text(this.medium, tx, ty, fg, 255, label);
+    }
+
+    func draw_sidebar(c: paint.Canvas, h: int) {
+        c.round_rect(0, 0, SIDEBAR_W, h, 0.0, COL_SIDEBAR, 255);
+        c.round_rect(SIDEBAR_W - 1, 0, 1, h, 0.0, COL_BORDER, 255);
+        let _ = c.text(this.small, 14, 14, COL_MUTED, 255, "FAVORITES");
+        let y = 38;
+        for (let i = 0; i < this.favorites.len(); i += 1) {
+            let fav = this.favorites[i];
+            let active = this.cwd == fav.path;
+            if (active) {
+                c.round_rect(8, y, SIDEBAR_W - 16, 26, 6.0, COL_ACCENT_SOFT, 255);
+            }
+            let fg = COL_TEXT;
+            let dot = COL_MUTED;
+            if (active) { fg = COL_ACCENT; dot = COL_ACCENT; }
+            c.round_rect(16, y + 8, 10, 10, 2.5, dot, 220);
+            let ty = y + (26 - c.line_height(this.sans)) / 2;
+            let lbl = trunc_text(c, this.sans, fav.label, SIDEBAR_W - 44);
+            let _ = c.text(this.sans, 32, ty, fg, 255, lbl);
+            y += 30;
+        }
+    }
+
+    func draw_toolbar(c: paint.Canvas, w: int) {
+        this.layout_buttons();
+        c.round_rect(SIDEBAR_W, 0, w - SIDEBAR_W, TOOLBAR_H, 0.0, COL_TOOLBAR, 255);
+        c.round_rect(SIDEBAR_W, TOOLBAR_H - 1, w - SIDEBAR_W, 1, 0.0, COL_BORDER, 255);
+        this.draw_button(c, this.btn_back, "<", false, this.history.len() > 0);
+        this.draw_button(c, this.btn_up, "^", false, this.cwd != "/");
+        let path_x = SIDEBAR_W + 84;
+        let path_max = imax(40, this.btn_view.x - path_x - 10);
+        let ptxt = trunc_text(c, this.bold, this.cwd, path_max);
+        let ty = (TOOLBAR_H - c.line_height(this.bold)) / 2;
+        let _ = c.text(this.bold, path_x, ty, COL_TEXT, 255, ptxt);
+        let view_lbl = "Icon";
+        if (this.icon_view) { view_lbl = "List"; }
+        this.draw_button(c, this.btn_view, view_lbl, this.icon_view, true);
+        this.draw_button(c, this.btn_hidden, ".*", this.show_hidden, true);
+    }
+
+    func draw_list_view(c: paint.Canvas) {
+        let cx = this.content_x();
+        let cy = this.content_y();
+        let cw = this.content_w();
+        let ch = this.content_h();
+        let size_x = cx + cw - 150;
+        let type_x = cx + cw - 76;
+
+        // Rows first, clipped below the header
+        let start_y = cy + LIST_HDR_H;
+        let max_y = cy + ch;
+        let first = imax(0, this.scroll / ROW_H);
+        let row_y = start_y + first * ROW_H - this.scroll;
+        for (let i = first; i < this.entries.len() && row_y < max_y; i += 1) {
+            if (row_y + ROW_H > start_y) {
+                let e = this.entries[i];
+                let sel = i == this.selected;
+                if (sel) {
+                    c.round_rect(cx + 6, row_y + 1, cw - 12, ROW_H - 2, 5.0, COL_ACCENT, 255);
+                } else if (i % 2 == 1) {
+                    c.round_rect(cx, row_y, cw, ROW_H, 0.0, COL_ALT_ROW, 255);
+                }
+                let fg = COL_TEXT;
+                let mg = COL_MUTED;
+                if (sel) { fg = u32(0xffffff); mg = u32(0xdce8ff); }
+                this.draw_entry_icon(c, e, cx + 14, row_y + 5, 16, 15, 2.5);
+                let ty = row_y + (ROW_H - c.line_height(this.sans)) / 2;
+                let name_max = imax(40, size_x - (cx + 38) - 8);
+                let nm = trunc_text(c, this.sans, e.name, name_max);
+                let _ = c.text(this.sans, cx + 38, ty, fg, 255, nm);
+                let sz_txt = "--";
+                if (!e.is_dir) { sz_txt = fmt_size(e.size); }
+                let _ = c.text(this.sans, size_x, ty, mg, 255, sz_txt);
+                let _ = c.text(this.sans, type_x, ty, mg, 255, e.kind);
+            }
+            row_y += ROW_H;
+        }
+
+        // Column header drawn over scrolled rows
+        c.round_rect(cx, cy, cw, LIST_HDR_H, 0.0, u32(0xfafbfc), 255);
+        c.round_rect(cx, cy + LIST_HDR_H - 1, cw, 1, 0.0, COL_BORDER, 255);
+        let hy = cy + (LIST_HDR_H - c.line_height(this.small)) / 2;
+        let _ = c.text(this.small, cx + 38, hy, COL_MUTED, 255, "Name");
+        let _ = c.text(this.small, size_x, hy, COL_MUTED, 255, "Size");
+        let _ = c.text(this.small, type_x, hy, COL_MUTED, 255, "Type");
+    }
+
+    func draw_icon_view(c: paint.Canvas) {
+        let cx = this.content_x();
+        let cy = this.content_y();
+        let cw = this.content_w();
+        let ch = this.content_h();
+        let cols = this.cols_in_icon_view();
+        let pad_x = cx + (cw - cols * ICON_CELL_W) / 2;
+        let max_y = cy + ch;
+        for (let i = 0; i < this.entries.len(); i += 1) {
+            let col = i % cols;
+            let row = i / cols;
+            let cell_x = pad_x + col * ICON_CELL_W;
+            let cell_y = cy + 12 + row * ICON_CELL_H - this.scroll;
+            if (cell_y + ICON_CELL_H < cy || cell_y > max_y) { continue; }
+            let e = this.entries[i];
+            let sel = i == this.selected;
+            if (sel) {
+                c.round_rect(cell_x + 4, cell_y + 2, ICON_CELL_W - 8, ICON_CELL_H - 6, 8.0, COL_ACCENT_SOFT, 255);
+            }
+            this.draw_entry_icon(c, e, cell_x + (ICON_CELL_W - 44) / 2, cell_y + 10, 44, 38, 6.0);
+            let lbl = trunc_text(c, this.small, e.name, ICON_CELL_W - 12);
+            let tw = c.text_width(this.small, lbl);
+            let tx = cell_x + (ICON_CELL_W - tw) / 2;
+            let fg = COL_TEXT;
+            if (sel) {
+                c.round_rect(tx - 5, cell_y + 54, tw + 10, 18, 4.0, COL_ACCENT, 255);
+                fg = u32(0xffffff);
+            }
+            let ty = cell_y + 54 + (18 - c.line_height(this.small)) / 2;
+            let _ = c.text(this.small, tx, ty, fg, 255, lbl);
+        }
+    }
+
+    func draw_status(c: paint.Canvas, w: int, h: int) {
+        let sy = h - STATUS_H;
+        c.round_rect(SIDEBAR_W, sy, w - SIDEBAR_W, STATUS_H, 0.0, COL_TOOLBAR, 255);
+        c.round_rect(SIDEBAR_W, sy, w - SIDEBAR_W, 1, 0.0, COL_BORDER, 255);
+        let msg = f"{this.entries.len()} items";
+        if (this.entries.len() == 1) { msg = "1 item"; }
+        if (this.selected >= 0 && this.selected < this.entries.len()) {
+            let e = this.entries[this.selected];
+            if (e.is_dir) { msg = f"{msg}  -  {e.name} (Folder)"; }
+            else { msg = f"{msg}  -  {e.name} ({fmt_size(e.size)}, {e.kind})"; }
+        }
+        if (this.status_note.len() > 0) {
+            msg = f"{msg}  |  {this.status_note}";
+        }
+        let ty = sy + (STATUS_H - c.line_height(this.small)) / 2;
+        let max_w = imax(40, w - SIDEBAR_W - 24);
+        let _ = c.text(this.small, SIDEBAR_W + 12, ty, COL_MUTED, 255, trunc_text(c, this.small, msg, max_w));
+    }
+
+    func draw() -> error {
+        let k = this.conn.scale;
+        let w = this.win_w();
+        let h = this.win_h();
+        let c = new paint.Canvas(this.win.width, this.win.height);
+        c.scale = k;
+        c.clear(paint.premul(COL_CONTENT, 255));
+        if (this.icon_view) { this.draw_icon_view(c); }
+        else { this.draw_list_view(c); }
+        this.draw_toolbar(c, w);
+        this.draw_status(c, w, h);
+        this.draw_sidebar(c, h);
+        this.win.pixels().span().copy_from(c.px.span());
+        return this.win.present();
+    }
+
+    // ---- input ----
+
+    func hit_item(px: int, py: int) -> int {
+        let cx = this.content_x();
+        let cy = this.content_y();
+        let cw = this.content_w();
+        let ch = this.content_h();
+        if (px < cx || py < cy || px >= cx + cw || py >= cy + ch) { return -1; }
+        if (this.icon_view) {
+            let cols = this.cols_in_icon_view();
+            let pad_x = cx + (cw - cols * ICON_CELL_W) / 2;
+            let rel_x = px - pad_x;
+            let rel_y = py - (cy + 12) + this.scroll;
+            if (rel_x < 0 || rel_y < 0) { return -1; }
+            let col = rel_x / ICON_CELL_W;
+            let row = rel_y / ICON_CELL_H;
+            if (col >= cols) { return -1; }
+            let idx = row * cols + col;
+            if (idx >= 0 && idx < this.entries.len()) { return idx; }
+            return -1;
+        }
+        let rel_y = py - (cy + LIST_HDR_H) + this.scroll;
+        if (rel_y < 0) { return -1; }
+        let idx = rel_y / ROW_H;
+        if (idx >= 0 && idx < this.entries.len()) { return idx; }
+        return -1;
+    }
+
+    func handle_click(px: int, py: int) -> bool {
+        // Sidebar favorites
+        if (px < SIDEBAR_W) {
+            let y = 38;
+            for (let i = 0; i < this.favorites.len(); i += 1) {
+                if (py >= y && py < y + 26) {
+                    this.load_dir(this.favorites[i].path, true);
+                    return true;
+                }
+                y += 30;
+            }
+            return false;
+        }
+        // Toolbar buttons
+        if (py < TOOLBAR_H) {
+            if (this.btn_back.hit(px, py)) { this.go_back(); return true; }
+            if (this.btn_up.hit(px, py)) { this.go_up(); return true; }
+            if (this.btn_view.hit(px, py)) {
+                this.icon_view = !this.icon_view;
+                this.scroll = 0;
+                this.ensure_selected_visible();
+                return true;
+            }
+            if (this.btn_hidden.hit(px, py)) {
+                this.show_hidden = !this.show_hidden;
+                this.load_dir(this.cwd, false);
+                return true;
+            }
+            return false;
+        }
+        // Content items
+        let idx = this.hit_item(px, py);
+        if (idx < 0) {
+            this.selected = -1;
+            this.last_click_idx = -1;
+            return true;
+        }
+        let now = std.clock_ms();
+        if (idx == this.last_click_idx && now - this.last_click_ms <= DBLCLICK_MS) {
+            this.last_click_idx = -1;
+            this.open_entry(idx);
+        } else {
+            this.selected = idx;
+            this.last_click_idx = idx;
+            this.last_click_ms = now;
+        }
+        return true;
+    }
+
+    func handle_key(code: int) -> bool {
+        if (code == KEY_BACKSPACE) { this.go_up(); return true; }
+        if (code == KEY_ENTER) {
+            if (this.selected >= 0) { this.open_entry(this.selected); return true; }
+            return false;
+        }
+        if (this.entries.len() == 0) { return false; }
+        let step = 1;
+        if (this.icon_view) { step = this.cols_in_icon_view(); }
+        if (code == KEY_DOWN) {
+            if (this.selected < 0) { this.selected = 0; }
+            else { this.selected = imin(this.entries.len() - 1, this.selected + step); }
+            this.ensure_selected_visible();
+            return true;
+        }
+        if (code == KEY_UP) {
+            if (this.selected < 0) { this.selected = 0; }
+            else { this.selected = imax(0, this.selected - step); }
+            this.ensure_selected_visible();
+            return true;
+        }
+        if (code == KEY_RIGHT && this.icon_view) {
+            if (this.selected < 0) { this.selected = 0; }
+            else { this.selected = imin(this.entries.len() - 1, this.selected + 1); }
+            this.ensure_selected_visible();
+            return true;
+        }
+        if (code == KEY_LEFT && this.icon_view) {
+            if (this.selected < 0) { this.selected = 0; }
+            else { this.selected = imax(0, this.selected - 1); }
+            this.ensure_selected_visible();
+            return true;
+        }
+        return false;
+    }
+}
+
+func start() -> error {
+    let limit: i64 = -1;
+    let icon_view = false;
+    let start_dir = "";
+    let args = os.args();
+    for (let i = 1; i < args.len(); i += 1) {
+        if (args[i] == "--seconds" && i + 1 < args.len()) {
+            let n, _ = parse_int(args[i + 1]);
+            limit = n;
+            i += 1;
+        } else if (args[i] == "--view" && i + 1 < args.len()) {
+            if (args[i + 1] == "icon") { icon_view = true; }
+            else if (args[i + 1] == "list") { icon_view = false; }
+            i += 1;
+        } else if (!starts_with(args[i], "-")) {
+            start_dir = args[i];
+        }
+    }
+    let home = os.env("HOME");
+    if (home.len() == 0) { home = "/root"; }
+    if (start_dir.len() == 0) { start_dir = home; }
+
+    let conn = try display.connect();
+    let k = conn.scale;
+    let win_w = imin(DEFAULT_W * k, imax(MIN_W * k, conn.width - 80 * k));
+    let win_h = imin(DEFAULT_H * k, imax(MIN_H * k, conn.height - 120 * k));
+    let win = try conn.create_window(win_w, win_h, "Files");
+    try win.set_scale(k);
+
+    let fm = new FileManager();
+    fm.conn = conn;
+    fm.win = win;
+    fm.sans = try text.open(text.SANS, 13 * k);
+    fm.medium = try text.open(text.SANS_MEDIUM, 12 * k);
+    fm.bold = try text.open(text.SANS_BOLD, 13 * k);
+    fm.small = try text.open(text.SANS, 11 * k);
+    fm.favorites = [
+        new Favorite("Home", home),
+        new Favorite("Root", "/"),
+        new Favorite("Temp", "/tmp"),
+        new Favorite("Config", "/etc"),
+        new Favorite("Wallpapers", "/usr/share/vos/wallpapers"),
+    ];
+    fm.cwd = "";
+    fm.history = [];
+    fm.entries = [];
+    fm.selected = -1;
+    fm.scroll = 0;
+    fm.icon_view = icon_view;
+    fm.show_hidden = false;
+    fm.status_note = "";
+    fm.last_click_idx = -1;
+    fm.last_click_ms = 0;
+    fm.layout_buttons();
+    fm.load_dir(start_dir, false);
+    if (fm.cwd.len() == 0) { fm.load_dir("/", false); }
+
+    let began = std.time();
+    try fm.draw();
+    println("vfiles: ready");
+
+    while (limit < 0 || std.time() - began < limit) {
+        let wait = 250;
+        if (limit >= 0) {
+            let left = (limit - (std.time() - began)) * 1000;
+            if (left <= 0) { break; }
+            if (left < i64(wait)) { wait = int(left); }
+        }
+        let events = try conn.events(wait);
+        let st: i32 = 0;
+        unsafe { while (waitpid(-1, addr_of(st), 1) > 0) { } }
+        let dirty = false;
+        for ev in events {
+            match ev {
+                case Close(_) { return nil; }
+                case Configure(_, w, h) {
+                    let nw = imax(MIN_W * k, w);
+                    let nh = imax(MIN_H * k, h);
+                    if (nw != win.width || nh != win.height) {
+                        try win.resize(nw, nh);
+                        fm.clamp_scroll();
+                        dirty = true;
+                    }
+                }
+                case PointerButton(_, button, pressed, x, y) {
+                    if (button == proto.BTN_LEFT && pressed) {
+                        if (fm.handle_click(x / k, y / k)) { dirty = true; }
+                    }
+                }
+                case Scroll(_, _, dy) {
+                    let before = fm.scroll;
+                    fm.scroll -= dy * 28;
+                    fm.clamp_scroll();
+                    if (fm.scroll != before) { dirty = true; }
+                }
+                case Key(_, code, pressed, _, _) {
+                    if (pressed) {
+                        if (fm.handle_key(code)) { dirty = true; }
+                    }
+                }
+                default { }
+            }
+        }
+        if (dirty) { try fm.draw(); }
+    }
+    return nil;
+}
+
+func main() -> int {
+    let err = start();
+    if (err != nil) { eprintln("vfiles:", err); return 1; }
+    return 0;
+}

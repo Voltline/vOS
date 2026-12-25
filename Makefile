@@ -65,6 +65,7 @@ POSIX_TEST_STAMP    := $(BUILD_DIR)/posix-test/run-posix-test.sh
 USER_DNS_TEST_ELF   := $(BUILD_DIR)/user_dns_test.elf
 USER_VPROF_ELF      := $(BUILD_DIR)/user_vprof.elf
 USER_VSETTINGS_ELF  := $(BUILD_DIR)/user_vsettings.elf
+USER_VFILES_ELF     := $(BUILD_DIR)/user_vfiles.elf
 USER_VSESSION_ELF   := $(BUILD_DIR)/user_vsession.elf
 USER_SESSION_TEST_ELF := $(BUILD_DIR)/user_session_test.elf
 TZDATA_STAMP        := build/zoneinfo/UTC
@@ -246,6 +247,7 @@ USER_ELFS := \
 	$(USER_DNS_TEST_ELF) \
 	$(USER_VPROF_ELF) \
 	$(USER_VSETTINGS_ELF) \
+	$(USER_VFILES_ELF) \
 	$(USER_VSESSION_ELF) \
 	$(USER_SESSION_TEST_ELF) \
 	$(TZDATA_STAMP) \
@@ -424,6 +426,10 @@ $(USER_VPROF_ELF): $(USER_DIR)/apps/vprof.c $(USER_DIR)/include/vos_fb.h $(MUSL_
 $(USER_VSETTINGS_ELF): $(USER_DIR)/apps/vsettings.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -o $@
+
+$(USER_VFILES_ELF): $(USER_DIR)/apps/vfiles.vl $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
+	@mkdir -p $(dir $@)
+	$(VLANG_VOS) -I $(USER_DIR)/display $(USER_DIR)/apps/vfiles.vl -o $@ -lvosdisplay -lfreetype
 
 $(TZDATA_STAMP): toolchain/build_tzdata.py
 	python3 toolchain/build_tzdata.py -o build/zoneinfo
@@ -653,6 +659,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /usr/vos/bin/dns_test=$(USER_DNS_TEST_ELF) \
 		--file /usr/vos/bin/vprof=$(USER_VPROF_ELF) \
 		--file /usr/bin/vsettings=$(USER_VSETTINGS_ELF) \
+		--file /usr/bin/vfiles=$(USER_VFILES_ELF) \
 		--tree /usr/share/zoneinfo=build/zoneinfo \
 		--symlink /etc/localtime=/usr/share/zoneinfo/UTC \
 		--tree /usr/share/vos/wallpapers=build/wallpapers \
