@@ -558,7 +558,7 @@ class Server {
     }
 
     func start(layout: string) -> error {
-        let tf, ferr = text.open(text.SANS, 13);
+        let tf, ferr = text.open(text.SANS_MEDIUM, 13);
         if (ferr != nil) { tf, ferr = text.builtin(1); }
         this.title_font = tf;
         this.keys = new keymap.Keymap();

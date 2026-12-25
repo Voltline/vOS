@@ -17,11 +17,12 @@ extern "C" func vd_draw_glyph(pixels: rawptr<u32>, width: i32, height: i32, x: i
 extern "C" func vd_draw_text(pixels: rawptr<u32>, width: i32, height: i32, x: i32, y: i32, color: u32,
                              font: rawptr<void>, utf8: string) -> i32;
 
-// The fonts on the disk
-pub const SANS = "/usr/share/fonts/dejavu/DejaVuSans.ttf";
-pub const SANS_BOLD = "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf";
-pub const MONO = "/usr/share/fonts/dejavu/DejaVuSansMono.ttf";
-pub const MONO_BOLD = "/usr/share/fonts/dejavu/DejaVuSansMono-Bold.ttf";
+// The fonts on the disk: Inter for the interface, JetBrains Mono for terminals and code
+pub const SANS = "/usr/share/fonts/inter/Inter-Regular.ttf";
+pub const SANS_MEDIUM = "/usr/share/fonts/inter/Inter-Medium.ttf";
+pub const SANS_BOLD = "/usr/share/fonts/inter/Inter-SemiBold.ttf";
+pub const MONO = "/usr/share/fonts/jetbrains-mono/JetBrainsMono-Regular.ttf";
+pub const MONO_BOLD = "/usr/share/fonts/jetbrains-mono/JetBrainsMono-Bold.ttf";
 
 pub class Font {
     let handle: rawptr<void>;
