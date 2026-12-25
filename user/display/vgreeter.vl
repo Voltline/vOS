@@ -338,7 +338,7 @@ class Greeter {
             c.line(ax + 0.5, ayc - 4.0, ax + 4.5, ayc, 1.8, u32(WHITE), 230);
             c.line(ax + 0.5, ayc + 4.0, ax + 4.5, ayc, 1.8, u32(WHITE), 230);
             let note = this.message;
-            if (note == "" && this.busy) { note = "Logging in\u2026"; }
+            if (note == "" && this.busy) { note = "Logging in…"; }
             if (note == "" && this.locked != "") { note = "Locked"; }
             if (note != "") {
                 let _ = c.text(this.small, (w - c.text_width(this.small, note)) / 2, fy + FIELD_H + 14, u32(WHITE), 200, note);

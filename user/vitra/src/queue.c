@@ -1,7 +1,8 @@
 // queue.c - submission: runs command lists. A pass collects its draws, then runs the front end
 // (vertex.c, clip.c, setup.c, bin.c) on the submitting thread and the tiles on all workers:
 // each tile is loaded or cleared, rasterized (raster.c), and stored, with any MSAA resolve.
-// Submission is synchronous for now: the fence is signalled before vitra_submit returns.
+// Submission without a fence drains queued work and runs synchronously; submission with a
+// fence runs asynchronously on the device's submission thread.
 #define _GNU_SOURCE
 #include "internal.h"
 
@@ -194,7 +195,7 @@ static vitra_result pass_begin(vt_pass *p, vitra_device *dev, const vitra_pass_d
     if (!target_ok(dev, d->color, VITRA_TEXTURE_TARGET, "colour") || !target_ok(dev, d->depth, VITRA_TEXTURE_DEPTH, "depth"))
         return VITRA_ERROR_INVALID;
     if ((d->color && d->depth && (d->depth->width != p->width || d->depth->height != p->height || d->depth->samples != p->samples)) ||
-        (d->resolve && (p->samples != 4 || d->resolve->samples != 1 || d->resolve->width != p->width ||
+        (d->resolve && (!d->color || p->samples != 4 || d->resolve->samples != 1 || d->resolve->width != p->width ||
                         d->resolve->height != p->height || d->resolve->format != d->color->format))) {
         vt_warn(dev, "vitra_submit", "the pass's targets differ in size, samples, or format");
         return VITRA_ERROR_INVALID;
@@ -230,10 +231,16 @@ static double seconds(void)
     return (double)t.tv_sec + t.tv_nsec * 1e-9;
 }
 
+#define VT_BIN_FLUSH_TRIS 32768u
+
 static vitra_result pass_run(vt_pass *p)
 {
     double t0 = p->dev->stats ? seconds() : 0;
-    double shade = 0;
+    double shade = 0, tile_time = 0;
+    vitra_pass_desc orig_desc = p->desc;
+    uint64_t total_tris = 0, total_binned = 0;
+    uint32_t flushes = 0;
+
     for (uint32_t i = 0; i < p->ndraws && p->error == VITRA_OK; i++) {
         vt_vertex *verts = NULL;
         uint32_t *list = NULL, nlist = 0;
@@ -242,16 +249,47 @@ static vitra_result pass_run(vt_pass *p)
         if (p->dev->stats) shade += seconds() - ts;
         if (r == VITRA_OK && nlist > 0) vt_assemble(p, i, verts, list, nlist);
         else if (r != VITRA_OK) p->error = r;
+
+        // Early bin flush for very large passes: bound memory kept in triangle blocks and bins.
+        if (p->error == VITRA_OK && p->ntris >= VT_BIN_FLUSH_TRIS && i + 1 < p->ndraws) {
+            double tf = p->dev->stats ? seconds() : 0;
+            p->desc.color_store = VITRA_STORE_KEEP;
+            p->desc.depth_store = VITRA_STORE_KEEP;
+            p->desc.resolve = NULL;
+            vt_pool_run(p->dev->pool, (uint32_t)(p->tiles_x * p->tiles_y), tile_job, p);
+            if (p->dev->stats) {
+                tile_time += seconds() - tf;
+                total_tris += p->ntris;
+                for (int k = 0; k < p->tiles_x * p->tiles_y; k++) total_binned += p->bins[k].count;
+            }
+            vt_bins_reset(p);
+            vitra_device *dev = p->dev;
+            for (uint32_t k = 0; k < p->nblocks; k++) {
+                if (p->block_cap[k] == VT_BLOCK && dev->nfree_blocks < dev->cap_free_blocks)
+                    dev->free_blocks[dev->nfree_blocks++] = p->blocks[k];
+                else
+                    free(p->blocks[k]);
+            }
+            p->nblocks = 0;
+            p->ntris = 0;
+            p->desc = orig_desc;
+            p->desc.color_load = VITRA_LOAD_KEEP;
+            p->desc.depth_load = VITRA_LOAD_KEEP;
+            flushes++;
+        }
     }
     if (p->error != VITRA_OK) return p->error;
     double t1 = p->dev->stats ? seconds() : 0;
+    double fe_time = p->dev->stats ? (t1 - t0) - tile_time : 0;
     vt_pool_run(p->dev->pool, (uint32_t)(p->tiles_x * p->tiles_y), tile_job, p);
     if (p->dev->stats) {
-        uint64_t binned = 0;
-        for (int i = 0; i < p->tiles_x * p->tiles_y; i++) binned += p->bins[i].count;
-        fprintf(stderr, "vitra: pass %dx%d: %u draws, %u triangles (%llu binned), front end %.2f ms (vertices %.2f), tiles %.2f ms\n",
-                p->width, p->height, p->ndraws, p->ntris, (unsigned long long)binned, (t1 - t0) * 1e3, shade * 1e3,
-                (seconds() - t1) * 1e3);
+        double t2 = seconds();
+        tile_time += t2 - t1;
+        total_tris += p->ntris;
+        for (int i = 0; i < p->tiles_x * p->tiles_y; i++) total_binned += p->bins[i].count;
+        fprintf(stderr, "vitra: pass %dx%d: %u draws, %llu triangles (%llu binned, %u flushes), front end %.2f ms (vertices %.2f), tiles %.2f ms\n",
+                p->width, p->height, p->ndraws, (unsigned long long)total_tris, (unsigned long long)total_binned,
+                flushes, fe_time * 1e3, shade * 1e3, tile_time * 1e3);
     }
     return p->error;
 }
@@ -397,7 +435,10 @@ static vitra_result run_lists(vitra_device *dev, vitra_cmdlist *const *lists, in
 {
     vitra_result r = VITRA_OK;
     pthread_mutex_lock(&dev->run);
-    for (int i = 0; i < n && r == VITRA_OK; i++) r = run_list(dev, lists[i]);
+    for (int i = 0; i < n && r == VITRA_OK; i++) {
+        if (!lists[i]) { r = VITRA_ERROR_INVALID; break; }
+        r = run_list(dev, lists[i]);
+    }
     pthread_mutex_unlock(&dev->run);
     return r;
 }
@@ -412,11 +453,14 @@ static void *submitter(void *arg)
         struct vt_submission *s = dev->queue;
         dev->queue = s->next;
         if (!dev->queue) dev->queue_tail = NULL;
+        dev->qbusy = true;
         pthread_mutex_unlock(&dev->qlock);
         fence_signal(s->fence, run_lists(dev, s->lists, s->n));
         free(s->lists);
         free(s);
         pthread_mutex_lock(&dev->qlock);
+        dev->qbusy = false;
+        if (!dev->queue) pthread_cond_broadcast(&dev->qidle);
     }
     pthread_mutex_unlock(&dev->qlock);
     return NULL;
@@ -435,22 +479,17 @@ void vt_submitter_drain(vitra_device *dev, bool stop)
         dev->has_submitter = false;
         return;
     }
+    while (dev->queue || dev->qbusy) pthread_cond_wait(&dev->qidle, &dev->qlock);
     pthread_mutex_unlock(&dev->qlock);
-    // A queued submission holds the run lock while it runs, so taking it twice drains the queue
-    for (;;) {
-        pthread_mutex_lock(&dev->qlock);
-        bool empty = dev->queue == NULL;
-        pthread_mutex_unlock(&dev->qlock);
-        pthread_mutex_lock(&dev->run);
-        pthread_mutex_unlock(&dev->run);
-        if (empty) return;
-    }
 }
 
 vitra_result vitra_submit(vitra_device *dev, vitra_cmdlist *const *lists, int n, vitra_fence *signal)
 {
     if (!dev || n < 0 || (n > 0 && !lists)) return VITRA_ERROR_INVALID;
-    if (!signal) return run_lists(dev, lists, n);
+    if (!signal) {
+        vt_submitter_drain(dev, false);
+        return run_lists(dev, lists, n);
+    }
     struct vt_submission *s = calloc(1, sizeof(*s));
     vitra_cmdlist **copy = n > 0 ? malloc((size_t)n * sizeof(*copy)) : NULL;
     if (!s || (n > 0 && !copy)) { free(s); free(copy); return VITRA_ERROR_OUT_OF_MEMORY; }

@@ -38,9 +38,9 @@ struct vitra_device {
     // goes to the queue, which the submission thread (started with the first one) runs.
     pthread_mutex_t run;
     pthread_t submitter;
-    bool has_submitter, stop;
+    bool has_submitter, stop, qbusy;
     pthread_mutex_t qlock;
-    pthread_cond_t qcond;
+    pthread_cond_t qcond, qidle;
     struct vt_submission *queue, *queue_tail;
 };
 
@@ -235,8 +235,11 @@ void vt_bins_reset(vt_pass *pass);
 void vt_raster_tile(vt_pass *pass, uint32_t tile, vt_worker *w);
 
 // fragment.c (V3 depth and writes; V4 adds stencil, blending, MSAA coverage): tests, shades, and
-// writes one quad whose top-left pixel is at (lx, ly) in the tile; q->mask has the covered lanes
-void vt_fragment_quad(const vt_pass *pass, const vt_draw *draw, vt_tile *tile, int lx, int ly, vitra_fs_quad *q);
+// writes one quad whose top-left pixel is at (lx, ly) in the tile; q->mask has the covered lanes,
+// sample_mask[lane] holds per-sample coverage bits (bits 0..samples-1), and dzdx/dzdy step depth
+// from pixel center to each MSAA sample position.
+void vt_fragment_quad(const vt_pass *pass, const vt_draw *draw, vt_tile *tile, int lx, int ly,
+                      vitra_fs_quad *q, const uint8_t sample_mask[4], float dzdx, float dzdy);
 
 // texture.c (V5): vitra_sample_quad
 

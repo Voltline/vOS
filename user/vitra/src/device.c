@@ -40,6 +40,7 @@ vitra_result vitra_device_create(const vitra_device_desc *d, vitra_device **out)
     pthread_mutex_init(&dev->run, NULL);
     pthread_mutex_init(&dev->qlock, NULL);
     pthread_cond_init(&dev->qcond, NULL);
+    pthread_cond_init(&dev->qidle, NULL);
     dev->pool = vt_pool_create(dev, n);
     if (!dev->pool) { free(dev->worker); free(dev); return VITRA_ERROR_OUT_OF_MEMORY; }
 #if defined(__riscv)
@@ -65,6 +66,7 @@ void vitra_device_destroy(vitra_device *dev)
 {
     if (!dev) return;
     vt_submitter_drain(dev, true);
+    pthread_cond_destroy(&dev->qidle);
     pthread_cond_destroy(&dev->qcond);
     pthread_mutex_destroy(&dev->qlock);
     pthread_mutex_destroy(&dev->run);

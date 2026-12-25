@@ -188,6 +188,165 @@ static void obj_fs(void *user, const vitra_bindings *b, const vitra_fs_quad *q, 
     }
 }
 
+// ---- HUD overlay: textured glyph atlas drawn inside the same Vitra pass ----
+
+#define HUD_ATLAS_W 256
+#define HUD_ATLAS_H 128
+#define HUD_MAX_CHARS 160
+
+typedef struct { float x, y, u, v; } hud_vtx;
+typedef struct { float u0, v0, u1, v1; float w, h, adv; } hud_glyph;
+typedef struct {
+    hud_glyph g[128];
+    float line_h;
+    vitra_texture *tex;
+    vitra_sampler *smp;
+    vitra_pipeline *pipe;
+    vitra_buffer *vb;
+    char last_text[HUD_MAX_CHARS];
+    uint32_t nverts;
+} hud_overlay;
+
+static void hud_vs(void *user, const vitra_bindings *b, const float *const *attrs,
+                   uint32_t vi, uint32_t ii, float *pos, float *var)
+{
+    (void)user; (void)vi; (void)ii;
+    const float *inv = b->uniforms[0]; // {2/w, 2/h}
+    pos[0] = attrs[0][0] * inv[0] - 1.0f;
+    pos[1] = 1.0f - attrs[0][1] * inv[1];
+    pos[2] = 0.0f;
+    pos[3] = 1.0f;
+    var[0] = attrs[1][0];
+    var[1] = attrs[1][1];
+}
+
+static void hud_fs(void *user, const vitra_bindings *b, const vitra_fs_quad *q, vitra_fs_out *out)
+{
+    (void)user;
+    float c[4][4];
+    vitra_sample_quad(b->tex[0], b->smp[0], q->var[0], q->var[1], c);
+    for (int l = 0; l < 4; l++) {
+        out->color[0][l] = (float)0xd8 / 255.0f;
+        out->color[1][l] = (float)0xdc / 255.0f;
+        out->color[2][l] = (float)0xe4 / 255.0f;
+        out->color[3][l] = c[l][3];
+    }
+}
+
+static bool hud_init(hud_overlay *h, vitra_device *dev, vd_font *font)
+{
+    memset(h, 0, sizeof(*h));
+    int lh = vd_font_line_height(font);
+    if (lh < 8) lh = 16;
+    if (lh > 32) lh = 32;
+    h->line_h = (float)lh;
+
+    uint8_t *atlas = calloc((size_t)HUD_ATLAS_W * HUD_ATLAS_H * 4, 1);
+    uint32_t cell[32 * 32];
+    if (!atlas) return false;
+
+    int px = 1, py = 1;
+    for (int ch = 32; ch <= 126; ch++) {
+        char s[2] = {(char)ch, '\0'};
+        int adv = vd_text_width(font, s);
+        int cw = adv > 0 ? adv + 2 : 6;
+        if (cw > 32) cw = 32;
+        if (px + cw + 1 > HUD_ATLAS_W) {
+            px = 1;
+            py += lh + 2;
+        }
+        if (py + lh + 1 > HUD_ATLAS_H) break;
+        memset(cell, 0, sizeof(cell));
+        vd_draw_text(cell, cw, lh, 0, 0, 0xffffffffu, font, s);
+        for (int y = 0; y < lh; y++) {
+            for (int x = 0; x < cw; x++) {
+                uint8_t a = (uint8_t)((cell[y * cw + x] >> 16) & 0xffu);
+                size_t idx = ((size_t)(py + y) * HUD_ATLAS_W + (px + x)) * 4;
+                atlas[idx] = 255;
+                atlas[idx + 1] = 255;
+                atlas[idx + 2] = 255;
+                atlas[idx + 3] = a;
+            }
+        }
+        h->g[ch].u0 = (float)px / (float)HUD_ATLAS_W;
+        h->g[ch].v0 = (float)py / (float)HUD_ATLAS_H;
+        h->g[ch].u1 = (float)(px + cw) / (float)HUD_ATLAS_W;
+        h->g[ch].v1 = (float)(py + lh) / (float)HUD_ATLAS_H;
+        h->g[ch].w = (float)cw;
+        h->g[ch].h = (float)lh;
+        h->g[ch].adv = (float)(adv > 0 ? adv : cw);
+        px += cw + 1;
+    }
+
+    vitra_texture_desc td = {sizeof(td), VITRA_FORMAT_RGBA8, HUD_ATLAS_W, HUD_ATLAS_H, 1, 1, VITRA_TEXTURE_SAMPLED};
+    vitra_sampler_desc sd = {sizeof(sd), VITRA_FILTER_LINEAR, VITRA_FILTER_LINEAR, VITRA_FILTER_NEAREST,
+                             VITRA_ADDRESS_CLAMP, VITRA_ADDRESS_CLAMP, 0, 0, 0};
+    vitra_buffer_desc bd = {sizeof(bd), (size_t)HUD_MAX_CHARS * 6 * sizeof(hud_vtx), VITRA_BUFFER_VERTEX};
+    bool ok = vitra_texture_create(dev, &td, &h->tex) == VITRA_OK &&
+              vitra_texture_write(h->tex, 0, 0, 0, HUD_ATLAS_W, HUD_ATLAS_H, atlas, HUD_ATLAS_W * 4) == VITRA_OK &&
+              vitra_sampler_create(dev, &sd, &h->smp) == VITRA_OK &&
+              vitra_buffer_create(dev, &bd, NULL, &h->vb) == VITRA_OK;
+    free(atlas);
+    if (!ok) return false;
+
+    vitra_pipeline_desc pd;
+    memset(&pd, 0, sizeof(pd));
+    pd.struct_size = sizeof(pd);
+    pd.vertex_fn = hud_vs;
+    pd.fragment_fn = hud_fs;
+    pd.nvaryings = 2;
+    pd.attributes[0] = (vitra_attribute){VITRA_ATTR_FLOAT2, 0, 0};
+    pd.attributes[1] = (vitra_attribute){VITRA_ATTR_FLOAT2, 0, 8};
+    pd.buffers[0].stride = sizeof(hud_vtx);
+    pd.cull = VITRA_CULL_NONE;
+    pd.blend = 1;
+    pd.src_color = VITRA_BLEND_SRC_ALPHA;
+    pd.dst_color = VITRA_BLEND_ONE_MINUS_SRC_ALPHA;
+    pd.src_alpha = VITRA_BLEND_ONE;
+    pd.dst_alpha = VITRA_BLEND_ONE_MINUS_SRC_ALPHA;
+    pd.color_op = VITRA_BLEND_ADD;
+    pd.alpha_op = VITRA_BLEND_ADD;
+    pd.write_mask = VITRA_WRITE_ALL;
+    return vitra_pipeline_create(dev, &pd, &h->pipe) == VITRA_OK;
+}
+
+static void hud_update_text(hud_overlay *h, float start_x, float start_y, const char *text)
+{
+    if (strcmp(h->last_text, text) == 0) return;
+    strncpy(h->last_text, text, HUD_MAX_CHARS - 1);
+    h->last_text[HUD_MAX_CHARS - 1] = '\0';
+
+    hud_vtx verts[HUD_MAX_CHARS * 6];
+    uint32_t nv = 0;
+    float x = start_x, y = start_y;
+    for (const char *p = h->last_text; *p && nv + 6 <= HUD_MAX_CHARS * 6; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c < 32 || c > 126) continue;
+        const hud_glyph *g = &h->g[c];
+        if (c != ' ' && g->w > 0 && g->h > 0) {
+            float x0 = x, y0 = y, x1 = x + g->w, y1 = y + g->h;
+            verts[nv++] = (hud_vtx){x0, y0, g->u0, g->v0};
+            verts[nv++] = (hud_vtx){x0, y1, g->u0, g->v1};
+            verts[nv++] = (hud_vtx){x1, y0, g->u1, g->v0};
+            verts[nv++] = (hud_vtx){x1, y0, g->u1, g->v0};
+            verts[nv++] = (hud_vtx){x0, y1, g->u0, g->v1};
+            verts[nv++] = (hud_vtx){x1, y1, g->u1, g->v1};
+        }
+        x += g->adv;
+    }
+    h->nverts = nv;
+    if (nv > 0) vitra_buffer_write(h->vb, 0, verts, nv * sizeof(hud_vtx));
+}
+
+static void hud_destroy(hud_overlay *h)
+{
+    vitra_pipeline_destroy(h->pipe);
+    vitra_buffer_destroy(h->vb);
+    vitra_sampler_destroy(h->smp);
+    vitra_texture_destroy(h->tex);
+    memset(h, 0, sizeof(*h));
+}
+
 int main(int argc, char **argv)
 {
     const char *path = "/usr/share/vitra/models/knot.obj";
@@ -237,6 +396,11 @@ int main(int argc, char **argv)
         fprintf(stderr, "vitra_obj: cannot set up Vitra\n");
         return 1;
     }
+    hud_overlay hud;
+    bool has_hud = hud_init(&hud, dev, font);
+    vd_font_close(font);
+    font = NULL;
+
     printf("vitra_obj: %s: %u vertices, %u triangles\n", path, m.nv, m.ni / 3);
     printf("vitra_obj: ready\n");
     fflush(stdout);
@@ -288,12 +452,22 @@ int main(int argc, char **argv)
         vitra_cmd_set_vertex_buffer(list, 0, vb, 0);
         vitra_cmd_set_index_buffer(list, ib, 0, VITRA_INDEX_U32);
         vitra_cmd_draw_indexed(list, m.ni, 1, 0, 0, 0);
+        if (has_hud) {
+            char info[HUD_MAX_CHARS];
+            snprintf(info, sizeof(info), "%u triangles   %.1f ms in Vitra   %.0f fps", m.ni / 3, shown_ms, fps);
+            hud_update_text(&hud, 12.0f, 8.0f, info);
+            if (hud.nverts > 0) {
+                float inv_size[2] = {2.0f / (float)w, 2.0f / (float)h};
+                vitra_cmd_set_pipeline(list, hud.pipe);
+                vitra_cmd_set_uniforms(list, 0, inv_size, sizeof(inv_size));
+                vitra_cmd_set_texture(list, 0, hud.tex, hud.smp);
+                vitra_cmd_set_vertex_buffer(list, 0, hud.vb, 0);
+                vitra_cmd_draw(list, hud.nverts, 1, 0, 0);
+            }
+        }
         vitra_cmd_end_pass(list);
         if (vitra_submit(dev, &list, 1, NULL) != VITRA_OK) { fprintf(stderr, "vitra_obj: submit failed\n"); break; }
         render_ms += (now() - t0) * 1000.0;
-        char info[160];
-        snprintf(info, sizeof(info), "%u triangles   %.1f ms in Vitra   %.0f fps", m.ni / 3, shown_ms, fps);
-        vd_draw_text(vd_pixels(win), w, h, 12, 8, 0xffd8dce4, font, info);
         vitra_swapchain_present(sc);
         frames++;
         for (bool shown = false; !shown && running;) {
@@ -334,6 +508,7 @@ int main(int argc, char **argv)
             last = tn;
         }
     }
+    hud_destroy(&hud);
     vitra_cmdlist_destroy(list);
     vitra_texture_destroy(depth);
     vitra_swapchain_destroy(sc);
