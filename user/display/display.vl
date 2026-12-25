@@ -22,7 +22,7 @@ import sys;
 import proto;
 
 // Events, each naming the window it is for
-enum Event {
+pub enum Event {
     Configure(window: int, width: int, height: int),   // the user resized the window
     Close(window: int),                                 // the close button, or Alt+F4
     Focus(window: int, focused: bool),
@@ -35,7 +35,7 @@ enum Event {
     Frame(window: int, time: int),                      // the last present() is on screen
 }
 
-class Connection {
+pub class Connection {
     let fd: int;
     let width: int;     // of the screen
     let height: int;
@@ -189,7 +189,7 @@ class Connection {
     }
 }
 
-class Window {
+pub class Window {
     let conn: Connection;
     let id: int;
     let title: string;
@@ -300,7 +300,7 @@ class Window {
 }
 
 // Connects to the window server ($VOS_DISPLAY, else the default socket)
-func connect() -> (Connection, error) {
+pub func connect() -> (Connection, error) {
     let fd = try sys.unix_connect(proto.socket_path(), sys.SOCK_SEQPACKET);
     let c = new Connection();
     c.fd = fd;

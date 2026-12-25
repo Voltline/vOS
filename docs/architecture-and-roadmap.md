@@ -576,7 +576,10 @@ A windowed desktop for vOS, with the window server written in vLang. QEMU on the
     - Cells are drawn in DejaVu Sans Mono (bold for bold), with box-drawing lines and full blocks drawn to fill their cells.
     - Keys become xterm sequences: cursor and function keys with modifiers, application cursor mode, and Alt as an Esc prefix. They repeat while held.
     - Resizing the window resizes the terminal (`TIOCSWINSZ`, so the program gets `SIGWINCH`).
-  - **Status.** fish and Vim run in it. The `gui` smoke group checks a red block printed through the pty, and keys typed into vterm reaching its program.
+  - **Status.** fish, Vim, htop, and tmux (splits included) run in it. The `gui` smoke group checks a red block printed through the pty, keys typed into vterm reaching its program, and htop drawing in colour.
+  - **Fixes found through vterm.**
+    - ncurses is built without extended colours, so it keeps numbers in shorts. The generated fallback entries for the 256-colour terminals said `pairs#65536`, which wrapped to 0: `has_colors()` still answered yes, but no colour pair could be set, and htop drew in monochrome. `build_bash.sh` now clamps the value to 32767, as `tic` does, and `build_tools.sh` relinks htop and tmux whenever `libncurses.a` changes.
+    - The text engine blended red and blue packed into one word, so red's remainder leaked into blue and glyph edges had blue fringes. It now blends each channel separately.
 
 **Later:** a Wayland compatibility layer (libwayland and the core protocols translated to the native ones) for GTK and Qt, virgl 3D acceleration with Mesa, multiple displays, input methods, and the display on real hardware once Phase 19 or a RISC-V board brings native drivers.
 

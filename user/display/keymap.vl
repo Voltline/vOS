@@ -4,16 +4,16 @@
 import os;
 import proto;
 
-const KEY_LEFTCTRL = 29;
-const KEY_LEFTSHIFT = 42;
-const KEY_RIGHTSHIFT = 54;
-const KEY_LEFTALT = 56;
-const KEY_CAPSLOCK = 58;
-const KEY_RIGHTCTRL = 97;
-const KEY_RIGHTALT = 100;
-const CODES = 256;
+pub const KEY_LEFTCTRL = 29;
+pub const KEY_LEFTSHIFT = 42;
+pub const KEY_RIGHTSHIFT = 54;
+pub const KEY_LEFTALT = 56;
+pub const KEY_CAPSLOCK = 58;
+pub const KEY_RIGHTCTRL = 97;
+pub const KEY_RIGHTALT = 100;
+pub const CODES = 256;
 
-class Keymap {
+pub class Keymap {
     let normal: vector<int>;
     let shifted: vector<int>;
     let mods: int;
@@ -78,12 +78,12 @@ class Keymap {
     }
 }
 
-func is_letter(ch: int) -> bool {
+pub func is_letter(ch: int) -> bool {
     return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
 }
 
 // "x" is the character itself; "U+XXXX" a code point in hexadecimal
-func character(token: string) -> int {
+pub func character(token: string) -> int {
     if (token.len() > 2 && token.substr(0, 2) == "U+") {
         let value = 0;
         for c in token.substr(2, token.len() - 2) {

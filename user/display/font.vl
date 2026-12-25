@@ -2,12 +2,12 @@
 // (font8_8 by Marcel Sondaar, as shipped in SDL's test library).
 // Each glyph is 8 rows, top first; bit 0 of a row is the leftmost pixel.
 
-const WIDTH = 8;
-const HEIGHT = 8;
-const FIRST = 32;
-const LAST = 126;
+pub const WIDTH = 8;
+pub const HEIGHT = 8;
+pub const FIRST = 32;
+pub const LAST = 126;
 
-func glyphs() -> vector<byte> {
+pub func glyphs() -> vector<byte> {
     return [
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,  // ' '
         0x18, 0x3c, 0x3c, 0x18, 0x18, 0x00, 0x18, 0x00,  // '!'

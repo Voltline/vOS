@@ -207,10 +207,13 @@ static void blend(uint32_t *px, uint32_t color, unsigned a)
         *px = color;
         return;
     }
-    uint32_t d = *px;
-    uint32_t rb = ((color & 0xff00ff) * a + (d & 0xff00ff) * (255 - a)) / 255 & 0xff00ff;
-    uint32_t g = ((color & 0xff00) * a + (d & 0xff00) * (255 - a)) / 255 & 0xff00;
-    *px = rb | g;
+    // Channel by channel: dividing packed red and blue together lets red's remainder spill into blue
+    uint32_t d = *px, out = 0;
+    for (int shift = 0; shift <= 16; shift += 8) {
+        uint32_t c = (color >> shift) & 0xff, b = (d >> shift) & 0xff;
+        out |= ((c * a + b * (255 - a) + 127) / 255) << shift;
+    }
+    *px = out;
 }
 
 static void draw_glyph(uint32_t *pixels, int width, int height, int gx, int gy, uint32_t color,

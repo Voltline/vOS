@@ -5,20 +5,20 @@
 // programs ask for (device attributes, cursor position). It draws nothing; vterm.vl does.
 
 // Cell attributes
-const BOLD = 1;
-const UNDERLINE = 2;
-const REVERSE = 4;
-const ITALIC = 8;
-const DIM = 16;
-const INVISIBLE = 32;
-const STRIKE = 64;
-const WIDE = 128;        // The left half of a double-width character; the right half has ch -1
+pub const BOLD = 1;
+pub const UNDERLINE = 2;
+pub const REVERSE = 4;
+pub const ITALIC = 8;
+pub const DIM = 16;
+pub const INVISIBLE = 32;
+pub const STRIKE = 64;
+pub const WIDE = 128;        // The left half of a double-width character; the right half has ch -1
 
 // A cell's colour: DEFAULT, a palette index 0-255, or RGB | 0x1000000
-const DEFAULT = -1;
-const RGB = 0x1000000;
+pub const DEFAULT = -1;
+pub const RGB = 0x1000000;
 
-const BLANK = 32;
+pub const BLANK = 32;
 
 // Parser states
 const GROUND = 0;
@@ -32,13 +32,13 @@ const IGNORE_ESCAPE = 7;
 const HASH = 8;
 
 // Mouse reporting
-const MOUSE_OFF = 0;
-const MOUSE_CLICKS = 1000;
-const MOUSE_DRAG = 1002;
-const MOUSE_MOTION = 1003;
+pub const MOUSE_OFF = 0;
+pub const MOUSE_CLICKS = 1000;
+pub const MOUSE_DRAG = 1002;
+pub const MOUSE_MOTION = 1003;
 
 // One screen's cells, row by row
-class Grid {
+pub class Grid {
     let cols: int;
     let rows: int;
     let ch: vector<int>;
@@ -106,7 +106,7 @@ class Grid {
     }
 }
 
-class Terminal {
+pub class Terminal {
     let cols: int;
     let rows: int;
     let main: Grid;
@@ -806,7 +806,7 @@ func min(a: int, b: int) -> int { if (a < b) { return a; } return b; }
 func max(a: int, b: int) -> int { if (a > b) { return a; } return b; }
 
 // Columns a character takes: 0 for combining marks, 2 for East Asian wide ones, else 1
-func char_width(cp: int) -> int {
+pub func char_width(cp: int) -> int {
     if (cp < 0x300) { return 1; }
     if ((cp >= 0x300 && cp <= 0x36f) || (cp >= 0x200b && cp <= 0x200f) || (cp >= 0xfe00 && cp <= 0xfe0f) ||
         (cp >= 0x1ab0 && cp <= 0x1aff) || (cp >= 0x20d0 && cp <= 0x20ff)) { return 0; }
@@ -819,7 +819,7 @@ func char_width(cp: int) -> int {
 }
 
 // The DEC Special Graphics set (ESC ( 0), which curses uses for lines and boxes
-func dec_graphics(c: int) -> int {
+pub func dec_graphics(c: int) -> int {
     let table: vector<int> = [
         0x00a0, 0x25c6, 0x2592, 0x2409, 0x240c, 0x240d, 0x240a, 0x00b0, 0x00b1, 0x2424, 0x240b, 0x2518,
         0x2510, 0x250c, 0x2514, 0x253c, 0x23ba, 0x23bb, 0x2500, 0x23bc, 0x23bd, 0x251c, 0x2524, 0x2534,

@@ -786,6 +786,15 @@ def vt_check(_port: int) -> str:
     return f"echo VTSHOT={shown}; wait $!; echo VTIN=$(cat /tmp/vtin)\n"
 
 
+def htop_check(_port: int) -> str:
+    """htop in vterm draws its function bar in colour (black on cyan), so ncurses has colour pairs."""
+    def cyan(at):
+        return sum(at(x, y) == "11a8cd" for x in range(0, 1280, 2) for y in range(0, 800, 4))
+    at = _screen_until(lambda at: cyan(at) > 300)
+    shown = "colour" if cyan(at) > 300 else f"missing:{cyan(at)}"
+    return f"echo HTOP={shown}; kill $!; wait $! 2>/dev/null; kill %1; wait; echo WSEND\n"
+
+
 WS_HELLO = [  # A C client built in vOS against <vos_display.h> and libvosdisplay.a
     "#include <stdio.h>",
     "#include <vos_display.h>",
@@ -835,7 +844,8 @@ GUI_COMMANDS = [
                  "; cc /tmp/vd.c -lvosdisplay -lfreetype -o /tmp/vd && /tmp/vd\n"),
     (PROMPT, "vterm -e 'printf \"\\033[41m%40s\\033[0m\\n\" x; cat > /tmp/vtin' & sleep 3; echo VTREADY\n"),
     ("VTREADY\r\n", vt_check),
-    ("VTIN=", "kill %1; wait; echo WSEND\n"),
+    ("VTIN=", "vterm -e htop & sleep 4; echo HTREADY\n"),
+    ("HTREADY\r\n", htop_check),
     (PROMPT, "exit\n"),
 ]
 GUI_REQUIRED = ["[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[TEST] fbtest draw: PASS", "SHOT=42",
@@ -849,7 +859,7 @@ GUI_REQUIRED = ["[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[TEST] fbtest draw: 
                 "WS KEY 30 true 97 0", "WSMOVED old=wallpaper new=336699", "WS CONFIGURE 420x250",
                 "WSRESIZED inside=336699 outside=wallpaper", "WS CLOSE", "WSGONE=42", "WSC CONNECTED 1280x800",
                 "WSC DONE 100 frames", "VDHELLO=1280x800 text=48 sans=36/21",
-                "VTSHOT=red", "VTIN=vterm-in", "WSEND"]
+                "VTSHOT=red", "VTIN=vterm-in", "HTOP=colour", "WSEND"]
 GUI_GROUPS = {"gui"}
 
 # Conformance suite (Phase 22 step 1): musl libc-test (functional + regression)

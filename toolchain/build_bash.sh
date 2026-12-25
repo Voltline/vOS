@@ -36,7 +36,9 @@ NCURSES_TAR="${THIRD_PARTY}/ncurses-${NCURSES_VER}.tar.gz"
 NCURSES_SRC="${THIRD_PARTY}/ncurses-${NCURSES_VER}"
 NCURSES_BLD="${THIRD_PARTY}/ncurses-${VOS_TAG}-build"
 
-if [ ! -f "${SYSROOT_USR}/lib/libncurses.a" ]; then
+# The stamp marks a build with the pairs fix below, so older sysroots rebuild ncurses once
+NCURSES_STAMP="${SYSROOT_USR}/lib/.ncurses-fallback-pairs"
+if [ ! -f "${SYSROOT_USR}/lib/libncurses.a" ] || [ ! -f "${NCURSES_STAMP}" ]; then
     if [ ! -f "${NCURSES_TAR}" ]; then
         echo "==> Downloading ncurses ${NCURSES_VER}"
         curl -fL "${GNU_MIRROR}/ncurses/ncurses-${NCURSES_VER}.tar.gz" -o "${NCURSES_TAR}"
@@ -71,9 +73,17 @@ if [ ! -f "${SYSROOT_USR}/lib/libncurses.a" ]; then
             AR="${AR}" \
             RANLIB="${RANLIB}" \
             CFLAGS="-O2"
+        # Without extended colours ncurses keeps numbers in shorts, but the generated fallback
+        # entries for the 256-colour terminals say pairs#65536, which wraps to 0: has_colors()
+        # still answers yes, yet no colour pair can be set, so htop draws without colour.
+        # Clamp to the largest short, as tic does for such entries.
+        make -C ncurses ./fallback.c
+        sed -i.orig -E 's#(/\* +[0-9]+: pairs +\*/[[:space:]]+)65536,#\132767,#' ncurses/fallback.c
+        if grep -q 'pairs.*65536' ncurses/fallback.c; then echo "ncurses: pairs fix did not apply" >&2; exit 1; fi
         make -j"${JOBS}" libs
         make -j1 install.libs install.includes # Both install the same headers
     )
+    touch "${NCURSES_STAMP}"
 fi
 
 # ===== 2. Cross-compile full GNU Bash 5.2.37 =====

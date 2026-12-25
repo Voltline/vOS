@@ -6,71 +6,71 @@
 import os;
 import sys;
 
-const VERSION = 1;
-const HEADER = 8;
-const MAX_MESSAGE = 4096;
+pub const VERSION = 1;
+pub const HEADER = 8;
+pub const MAX_MESSAGE = 4096;
 
 // Objects: the display is object 1; clients allocate the ids of the others from 2.
-const DISPLAY = 1;
+pub const DISPLAY = 1;
 
 // Display requests
-const HELLO = 0;            // version
-const CREATE_BUFFER = 1;    // new_id, width, height, stride, format; fd: memfd sealed against shrinking
-const CREATE_WINDOW = 2;    // new_id, width, height, title
-const SYNC = 3;             // new callback id
+pub const HELLO = 0;            // version
+pub const CREATE_BUFFER = 1;    // new_id, width, height, stride, format; fd: memfd sealed against shrinking
+pub const CREATE_WINDOW = 2;    // new_id, width, height, title
+pub const SYNC = 3;             // new callback id
 
 // Display events
-const WELCOME = 0;          // version, screen width, screen height
-const ERROR = 1;            // object, code, message
-const DELETE_ID = 2;        // id
+pub const WELCOME = 0;          // version, screen width, screen height
+pub const ERROR = 1;            // object, code, message
+pub const DELETE_ID = 2;        // id
 
 // Buffer requests and events
-const BUFFER_DESTROY = 0;
-const BUFFER_RELEASE = 0;
+pub const BUFFER_DESTROY = 0;
+pub const BUFFER_RELEASE = 0;
 
 // Window requests
-const WINDOW_DESTROY = 0;
-const WINDOW_ATTACH = 1;    // buffer id (0 detaches)
-const WINDOW_DAMAGE = 2;    // x, y, width, height in buffer pixels
-const WINDOW_FRAME = 3;     // new callback id: done once the next frame showing the window is on screen
-const WINDOW_COMMIT = 4;
-const WINDOW_SET_TITLE = 5; // title
+pub const WINDOW_DESTROY = 0;
+pub const WINDOW_ATTACH = 1;    // buffer id (0 detaches)
+pub const WINDOW_DAMAGE = 2;    // x, y, width, height in buffer pixels
+pub const WINDOW_FRAME = 3;     // new callback id: done once the next frame showing the window is on screen
+pub const WINDOW_COMMIT = 4;
+pub const WINDOW_SET_TITLE = 5; // title
 
 // Window events
-const CONFIGURE = 0;        // width, height: the size the user asked for
-const CLOSE = 1;
-const FOCUS = 2;            // 1 when the window gets the keyboard, 0 when it loses it
-const POINTER_ENTER = 3;    // x, y
-const POINTER_LEAVE = 4;
-const POINTER_MOTION = 5;   // x, y
-const POINTER_BUTTON = 6;   // button (evdev code), pressed, x, y
-const SCROLL = 7;           // dx, dy in wheel steps
-const KEY = 8;              // evdev code, pressed, character (Unicode, 0 if none), modifiers
+pub const CONFIGURE = 0;        // width, height: the size the user asked for
+pub const CLOSE = 1;
+pub const FOCUS = 2;            // 1 when the window gets the keyboard, 0 when it loses it
+pub const POINTER_ENTER = 3;    // x, y
+pub const POINTER_LEAVE = 4;
+pub const POINTER_MOTION = 5;   // x, y
+pub const POINTER_BUTTON = 6;   // button (evdev code), pressed, x, y
+pub const SCROLL = 7;           // dx, dy in wheel steps
+pub const KEY = 8;              // evdev code, pressed, character (Unicode, 0 if none), modifiers
 
 // Callback events
-const DONE = 0;             // time in milliseconds
+pub const DONE = 0;             // time in milliseconds
 
 // Buffer formats
-const XRGB8888 = 1;
+pub const XRGB8888 = 1;
 
 // Error codes
-const ERR_INVALID_OBJECT = 1;
-const ERR_INVALID_REQUEST = 2;
-const ERR_INVALID_BUFFER = 3;
+pub const ERR_INVALID_OBJECT = 1;
+pub const ERR_INVALID_REQUEST = 2;
+pub const ERR_INVALID_BUFFER = 3;
 
 // Modifier bits of KEY
-const MOD_SHIFT = 1;
-const MOD_CTRL = 2;
-const MOD_ALT = 4;
-const MOD_CAPS = 8;
+pub const MOD_SHIFT = 1;
+pub const MOD_CTRL = 2;
+pub const MOD_ALT = 4;
+pub const MOD_CAPS = 8;
 
 // Pointer buttons (evdev codes)
-const BTN_LEFT = 0x110;
-const BTN_RIGHT = 0x111;
-const BTN_MIDDLE = 0x112;
+pub const BTN_LEFT = 0x110;
+pub const BTN_RIGHT = 0x111;
+pub const BTN_MIDDLE = 0x112;
 
 // Where the server listens: $VOS_DISPLAY, else /run/vos-display for root, else /tmp/vos-display-<uid>
-func socket_path() -> string {
+pub func socket_path() -> string {
     let path = os.env("VOS_DISPLAY");
     if (path != "") { return path; }
     if (os.uid() == 0) { return "/run/vos-display"; }
@@ -78,7 +78,7 @@ func socket_path() -> string {
 }
 
 // Builds one message
-class Message {
+pub class Message {
     let data: vector<byte>;
     let fds: vector<int>;
 
@@ -126,7 +126,7 @@ class Message {
 }
 
 // Reads the arguments of one received message
-class Reader {
+pub class Reader {
     let data: vector<byte>;
     let size: int;
     let object: int;

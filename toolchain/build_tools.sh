@@ -93,6 +93,8 @@ mkdir -p "${TMUX_SRC}/${VOS_TAG}"
         LIBEVENT_CFLAGS="-I${SYSROOT_USR}/include" LIBEVENT_LIBS="-L${SYSROOT_USR}/lib -levent_core" \
         LIBTINFO_CFLAGS="${NCURSES_FLAGS}" LIBTINFO_LIBS="-L${SYSROOT_USR}/lib -lncurses" \
         LIBNCURSES_CFLAGS="${NCURSES_FLAGS}" LIBNCURSES_LIBS="-L${SYSROOT_USR}/lib -lncurses"
+    # make does not see a rebuilt libncurses.a; link again when it is newer
+    find . -maxdepth 1 -name tmux ! -newer "${SYSROOT_USR}/lib/libncurses.a" -delete
     make -j "${JOBS}"
     cp tmux "${OUT_BIN}/tmux"
 )
@@ -118,6 +120,8 @@ mkdir -p "${HTOP_SRC}/${VOS_TAG}"
         --disable-sensors --disable-capabilities --disable-delayacct --disable-affinity --disable-unwind \
         CFLAGS="-O2 ${NCURSES_FLAGS}" LDFLAGS="-L${SYSROOT_USR}/lib" \
         HTOP_NCURSES_CONFIG_SCRIPT=false ac_cv_lib_ncurses_refresh=yes
+    # make does not see a rebuilt libncurses.a; link again when it is newer
+    find . -maxdepth 1 -name htop ! -newer "${SYSROOT_USR}/lib/libncurses.a" -delete
     make -j "${JOBS}"
     cp htop "${OUT_BIN}/htop"
 )

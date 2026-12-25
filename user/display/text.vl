@@ -18,12 +18,12 @@ extern "C" func vd_draw_text(pixels: rawptr<u32>, width: i32, height: i32, x: i3
                              font: rawptr<void>, utf8: string) -> i32;
 
 // The fonts on the disk
-const SANS = "/usr/share/fonts/dejavu/DejaVuSans.ttf";
-const SANS_BOLD = "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf";
-const MONO = "/usr/share/fonts/dejavu/DejaVuSansMono.ttf";
-const MONO_BOLD = "/usr/share/fonts/dejavu/DejaVuSansMono-Bold.ttf";
+pub const SANS = "/usr/share/fonts/dejavu/DejaVuSans.ttf";
+pub const SANS_BOLD = "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf";
+pub const MONO = "/usr/share/fonts/dejavu/DejaVuSansMono.ttf";
+pub const MONO_BOLD = "/usr/share/fonts/dejavu/DejaVuSansMono-Bold.ttf";
 
-class Font {
+pub class Font {
     let handle: rawptr<void>;
 
     Font(handle: rawptr<void>) {
@@ -79,7 +79,7 @@ class Font {
 }
 
 // The built-in 8x8 bitmap font (ASCII), each pixel drawn as a scale x scale square
-func builtin(scale: int) -> (Font, error) {
+pub func builtin(scale: int) -> (Font, error) {
     let handle: rawptr<void>;
     let addr: u64 = 0;
     unsafe {
@@ -91,7 +91,7 @@ func builtin(scale: int) -> (Font, error) {
 }
 
 // A TrueType or OpenType font file, anti-aliased at pixel_size pixels per em
-func open(path: string, pixel_size: int) -> (Font, error) {
+pub func open(path: string, pixel_size: int) -> (Font, error) {
     let handle: rawptr<void>;
     let addr: u64 = 0;
     unsafe {
