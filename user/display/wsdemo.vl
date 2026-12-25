@@ -3,7 +3,7 @@
 //     wsdemo [--size WxH] [--color RRGGBB] [--title TEXT] [--frames N] [--seconds S]
 //
 // It draws a square moving across a solid background at the display's frame rate, with the frame
-// number at the bottom in the built-in font, and prints
+// number at the bottom in DejaVu Sans (the built-in font if that is missing), and prints
 // "WS ..." lines for the events it gets. --frames and --seconds end it after that many frames
 // or seconds; otherwise the close button (or Alt+F4) does.
 
@@ -76,7 +76,9 @@ func run() -> error {
         else { return error(f"unknown option {args[i]}"); }
     }
     let demo = new Demo();
-    demo.font = try text.builtin(2);
+    let font, ferr = text.open(text.SANS, 18);
+    if (ferr != nil) { font = try text.builtin(2); }
+    demo.font = font;
     demo.conn = try display.connect();
     println(f"WS CONNECTED {demo.conn.width}x{demo.conn.height}");
     demo.win = try demo.conn.create_window(width, height, title);

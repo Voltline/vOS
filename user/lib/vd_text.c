@@ -1,7 +1,8 @@
 // FILE: user/lib/vd_text.c
 // Text for the window server's clients: fonts, a glyph cache per font, UTF-8 decoding, and
 // drawing with coverage blended into 0x00RRGGBB canvases. The vLang library (text.vl) calls
-// these functions too, so both languages share one implementation.
+// these functions too, so both languages share one implementation. Fonts loaded from files
+// (FreeType) are in vd_font_file.c, so programs that only use the built-in font need no FreeType.
 
 #include <errno.h>
 #include <stdlib.h>
@@ -9,34 +10,18 @@
 #include <vos_display.h>
 
 #include "vd_font8x8.h"
+#include "vd_text_impl.h"
 
-enum { FONT_BUILTIN = 1 };
-
-typedef struct glyph {
-    uint32_t cp;         // 0 marks an empty slot
-    int width, height;   // Of the coverage bitmap
-    int left, top;       // From the pen position to the bitmap's top-left corner (top is up)
-    int advance;
-    uint8_t *alpha;      // width * height coverage values, 0..255
-} glyph;
-
-struct vd_font {
-    int kind;
-    int scale;
-    int ascent, line_height;
-    glyph *cache;        // Open addressing, a power of two in size, at most half full
-    size_t cache_size, cache_used;
-};
-
-static vd_font *font_new(int kind)
+vd_font *vd_font_new(int (*render)(vd_font *, vd_glyph *), void (*release)(vd_font *))
 {
     vd_font *f = calloc(1, sizeof(*f));
     if (!f) {
         return NULL;
     }
-    f->kind = kind;
+    f->render = render;
+    f->release = release;
     f->cache_size = 128;
-    f->cache = calloc(f->cache_size, sizeof(glyph));
+    f->cache = calloc(f->cache_size, sizeof(vd_glyph));
     if (!f->cache) {
         free(f);
         return NULL;
@@ -44,45 +29,8 @@ static vd_font *font_new(int kind)
     return f;
 }
 
-vd_font *vd_font_builtin(int scale)
-{
-    if (scale < 1 || scale > 16) {
-        errno = EINVAL;
-        return NULL;
-    }
-    vd_font *f = font_new(FONT_BUILTIN);
-    if (f) {
-        f->scale = scale;
-        f->ascent = 7 * scale; // The glyphs' bottom row is for descenders
-        f->line_height = 8 * scale;
-    }
-    return f;
-}
-
-void vd_font_close(vd_font *f)
-{
-    if (!f) {
-        return;
-    }
-    for (size_t i = 0; i < f->cache_size; i++) {
-        free(f->cache[i].alpha);
-    }
-    free(f->cache);
-    free(f);
-}
-
-int vd_font_line_height(vd_font *f)
-{
-    return f->line_height;
-}
-
-int vd_font_ascent(vd_font *f)
-{
-    return f->ascent;
-}
-
 // Renders one glyph into g (cp already set); false if the font has no such character.
-static int render_builtin(vd_font *f, glyph *g)
+static int render_builtin(vd_font *f, vd_glyph *g)
 {
     if (g->cp < VD_FONT8X8_FIRST || g->cp > VD_FONT8X8_LAST) {
         return 0;
@@ -104,16 +52,47 @@ static int render_builtin(vd_font *f, glyph *g)
     return 1;
 }
 
-static int render(vd_font *f, glyph *g)
+vd_font *vd_font_builtin(int scale)
 {
-    switch (f->kind) {
-    case FONT_BUILTIN:
-        return render_builtin(f, g);
+    if (scale < 1 || scale > 16) {
+        errno = EINVAL;
+        return NULL;
     }
-    return 0;
+    vd_font *f = vd_font_new(render_builtin, NULL);
+    if (f) {
+        f->scale = scale;
+        f->ascent = 7 * scale; // The glyphs' bottom row is for descenders
+        f->line_height = 8 * scale;
+    }
+    return f;
 }
 
-static glyph *slot(glyph *cache, size_t size, uint32_t cp)
+void vd_font_close(vd_font *f)
+{
+    if (!f) {
+        return;
+    }
+    if (f->release) {
+        f->release(f);
+    }
+    for (size_t i = 0; i < f->cache_size; i++) {
+        free(f->cache[i].alpha);
+    }
+    free(f->cache);
+    free(f);
+}
+
+int vd_font_line_height(vd_font *f)
+{
+    return f->line_height;
+}
+
+int vd_font_ascent(vd_font *f)
+{
+    return f->ascent;
+}
+
+static vd_glyph *slot(vd_glyph *cache, size_t size, uint32_t cp)
 {
     size_t i = (cp * 2654435761u) & (size - 1);
     while (cache[i].cp != 0 && cache[i].cp != cp) {
@@ -125,7 +104,7 @@ static glyph *slot(glyph *cache, size_t size, uint32_t cp)
 static int grow(vd_font *f)
 {
     size_t size = f->cache_size * 2;
-    glyph *cache = calloc(size, sizeof(glyph));
+    vd_glyph *cache = calloc(size, sizeof(vd_glyph));
     if (!cache) {
         return 0;
     }
@@ -141,25 +120,25 @@ static int grow(vd_font *f)
 }
 
 // The cached glyph for cp, rendering it on first use; '?' for characters the font lacks.
-static glyph *lookup(vd_font *f, uint32_t cp)
+static vd_glyph *lookup(vd_font *f, uint32_t cp)
 {
     if (cp == 0) {
         cp = 0xfffd;
     }
-    glyph *g = slot(f->cache, f->cache_size, cp);
+    vd_glyph *g = slot(f->cache, f->cache_size, cp);
     if (g->cp == cp) {
         return g;
     }
     if (2 * (f->cache_used + 2) > f->cache_size && !grow(f)) {
         return NULL; // Room for cp and a '?' that it may need
     }
-    glyph fresh = {.cp = cp};
-    if (!render(f, &fresh)) {
+    vd_glyph fresh = {.cp = cp};
+    if (!f->render(f, &fresh)) {
         free(fresh.alpha);
         if (cp == '?') {
             return NULL;
         }
-        glyph *q = lookup(f, '?');
+        vd_glyph *q = lookup(f, '?');
         if (!q) {
             return NULL;
         }
@@ -215,7 +194,7 @@ int vd_text_width(vd_font *f, const char *utf8)
             x = 0;
             continue;
         }
-        glyph *g = lookup(f, c);
+        vd_glyph *g = lookup(f, c);
         x += g ? g->advance : 0;
         widest = x > widest ? x : widest;
     }
@@ -247,7 +226,7 @@ int vd_draw_text(uint32_t *pixels, int width, int height, int x, int y, uint32_t
             baseline += f->line_height;
             continue;
         }
-        glyph *g = lookup(f, c);
+        vd_glyph *g = lookup(f, c);
         if (!g) {
             continue;
         }

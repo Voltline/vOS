@@ -1,17 +1,25 @@
 // Text for vLang clients of the window server. The fonts and their glyph caches live in the C
-// client library (user/lib/vd_text.c), so programs that import this module link -lvosdisplay.
+// client library (user/lib/vd_text.c), so programs that import this module link -lvosdisplay,
+// and -lfreetype as well if they open font files.
 //
 //     import text;
-//     let font = try text.builtin(2);
+//     let font = try text.open(text.SANS, 16);     // Or text.builtin(2)
 //     font.draw(win.pixels(), win.width, win.height, 10, 10, u32(0xffffff), "Hello");
 
 extern "C" func vd_font_builtin(scale: i32) -> rawptr<void>;
+extern "C" func vd_font_open(path: string, pixel_size: i32) -> rawptr<void>;
 extern "C" func vd_font_close(font: rawptr<void>) -> void;
 extern "C" func vd_font_line_height(font: rawptr<void>) -> i32;
 extern "C" func vd_font_ascent(font: rawptr<void>) -> i32;
 extern "C" func vd_text_width(font: rawptr<void>, utf8: string) -> i32;
 extern "C" func vd_draw_text(pixels: rawptr<u32>, width: i32, height: i32, x: i32, y: i32, color: u32,
                              font: rawptr<void>, utf8: string) -> i32;
+
+// The fonts on the disk
+const SANS = "/usr/share/fonts/dejavu/DejaVuSans.ttf";
+const SANS_BOLD = "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf";
+const MONO = "/usr/share/fonts/dejavu/DejaVuSansMono.ttf";
+const MONO_BOLD = "/usr/share/fonts/dejavu/DejaVuSansMono-Bold.ttf";
 
 class Font {
     let handle: rawptr<void>;
@@ -66,5 +74,17 @@ func builtin(scale: int) -> (Font, error) {
         addr = u64(handle.addr());
     }
     if (addr == 0) { return nil, error("text: bad font scale"); }
+    return new Font(handle), nil;
+}
+
+// A TrueType or OpenType font file, anti-aliased at pixel_size pixels per em
+func open(path: string, pixel_size: int) -> (Font, error) {
+    let handle: rawptr<void>;
+    let addr: u64 = 0;
+    unsafe {
+        handle = vd_font_open(path, i32(pixel_size));
+        addr = u64(handle.addr());
+    }
+    if (addr == 0) { return nil, error(f"text: cannot open font {path} at {pixel_size} pixels"); }
     return new Font(handle), nil;
 }

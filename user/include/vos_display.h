@@ -86,8 +86,17 @@ int vd_next_event(vd_connection *c, vd_event *ev, int timeout_ms);
 // keeps a cache of the glyphs it has drawn. Characters a font lacks are drawn as '?'.
 typedef struct vd_font vd_font;
 
+// The fonts on the disk (DejaVu, in /usr/share/fonts/dejavu)
+#define VD_FONT_SANS      "/usr/share/fonts/dejavu/DejaVuSans.ttf"
+#define VD_FONT_SANS_BOLD "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf"
+#define VD_FONT_MONO      "/usr/share/fonts/dejavu/DejaVuSansMono.ttf"
+#define VD_FONT_MONO_BOLD "/usr/share/fonts/dejavu/DejaVuSansMono-Bold.ttf"
+
 // The built-in 8x8 bitmap font (ASCII), each pixel drawn as a scale x scale square.
 vd_font *vd_font_builtin(int scale);
+// A TrueType or OpenType font file, anti-aliased at pixel_size pixels per em. Programs that use
+// it link with -lvosdisplay -lfreetype. NULL with errno set on failure.
+vd_font *vd_font_open(const char *path, int pixel_size);
 void vd_font_close(vd_font *f);
 // The distance between baselines, and the part of it above the baseline, in pixels
 int vd_font_line_height(vd_font *f);

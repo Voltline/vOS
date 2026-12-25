@@ -208,16 +208,24 @@ Clients draw text themselves; the protocol carries none. Both libraries share on
 coverage into a canvas. Characters a font lacks are drawn as `?`. A font draws into any canvas of
 0x00RRGGBB pixels; `(x, y)` is the top of the first line, and `\n` starts a new line.
 
+There are two kinds of font:
+
+- **The built-in 8x8 bitmap font** (ASCII), at any integer scale.
+- **TrueType and OpenType files**, rendered anti-aliased by FreeType 2.13.3 at any pixel size.
+  - The disk has DejaVu Sans, DejaVu Sans Mono, and their bold faces in `/usr/share/fonts/dejavu`, as `VD_FONT_SANS`, `VD_FONT_MONO`, and so on (`text.SANS`, `text.MONO` in vLang).
+  - Their coverage includes Latin, Greek, Cyrillic, box drawing, and block elements; there are no CJK glyphs yet.
+  - Programs that open font files also link `-lfreetype`.
+
 ```c
-vd_font *f = vd_font_builtin(2);   // The built-in 8x8 font, each pixel 2x2
+vd_font *f = vd_font_open(VD_FONT_SANS, 16);   // Or vd_font_builtin(2)
 vd_draw_text(vd_pixels(w), vd_width(w), vd_height(w), 10, 10, 0xffffff, f, "Hello");
 int width = vd_text_width(f, "Hello"), line = vd_font_line_height(f);
 ```
 
 ```vl
-import text;                       // Link with -lvosdisplay
-let font = try text.builtin(2);
+import text;
+let font = try text.open(text.SANS, 16);       // Or text.builtin(2)
 font.draw(win.pixels(), win.width, win.height, 10, 10, u32(0xffffff), "Hello");
 ```
 
-`toolchain/vlang-vos prog.vl -o prog -lvosdisplay` links a vLang program with the library.
+To link, run `cc prog.c -lvosdisplay -lfreetype` on vOS, or `toolchain/vlang-vos prog.vl -o prog -lvosdisplay -lfreetype` on the host.

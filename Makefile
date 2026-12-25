@@ -47,6 +47,8 @@ USER_WSDEMO_ELF     := $(BUILD_DIR)/user_wsdemo.elf
 USER_WSHELLO_ELF    := $(BUILD_DIR)/user_wshello.elf
 DISPLAY_LIB         := $(SYSROOT)/usr/lib/libvosdisplay.a
 DISPLAY_HEADER      := $(SYSROOT)/usr/include/vos_display.h
+# FreeType and the DejaVu fonts, for text in window server clients
+FREETYPE_LIB        := $(SYSROOT)/usr/lib/libfreetype.a
 SDL_EXAMPLES        := $(BUILD_DIR)/sdl-examples
 SDL_STAMP           := $(SDL_EXAMPLES)/testsprite2
 USER_FS_TEST_ELF    := $(BUILD_DIR)/user_fs_test.elf
@@ -384,18 +386,22 @@ $(USER_VDISPLAY_ELF): $(DISPLAY_SRC) $(VLANGRT_LIB) $(VLANGC)
 
 $(USER_WSDEMO_ELF): $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
-	$(VLANG_VOS) $(USER_DIR)/display/wsdemo.vl -o $@ -lvosdisplay
+	$(VLANG_VOS) $(USER_DIR)/display/wsdemo.vl -o $@ -lvosdisplay -lfreetype
+
+$(FREETYPE_LIB): toolchain/build_freetype.sh $(MUSL_LIBC) $(BUILTINS_LIB)
+	./toolchain/build_freetype.sh
 
 # The C client library goes into the sysroot, so programs built for vOS (and in vOS) can use it
 $(DISPLAY_HEADER): $(USER_DIR)/include/vos_display.h $(MUSL_LIBC)
 	@mkdir -p $(dir $@)
 	cp $< $@
 
-DISPLAY_LIB_SRC := $(USER_DIR)/lib/vos_display.c $(USER_DIR)/lib/vd_text.c
+DISPLAY_LIB_SRC := $(USER_DIR)/lib/vos_display.c $(USER_DIR)/lib/vd_text.c $(USER_DIR)/lib/vd_font_file.c
 DISPLAY_LIB_OBJ := $(patsubst $(USER_DIR)/lib/%.c,$(BUILD_DIR)/display-lib/%.o,$(DISPLAY_LIB_SRC))
-$(DISPLAY_LIB): $(DISPLAY_LIB_SRC) $(USER_DIR)/lib/vd_font8x8.h $(DISPLAY_HEADER) $(MUSL_LIBC) $(BUILTINS_LIB)
+$(DISPLAY_LIB): $(DISPLAY_LIB_SRC) $(USER_DIR)/lib/vd_font8x8.h $(USER_DIR)/lib/vd_text_impl.h $(DISPLAY_HEADER) \
+		$(FREETYPE_LIB) $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(BUILD_DIR)/display-lib
-	$(foreach src,$(DISPLAY_LIB_SRC),$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -c $(src) -o $(patsubst $(USER_DIR)/lib/%.c,$(BUILD_DIR)/display-lib/%.o,$(src)) &&) true
+	$(foreach src,$(DISPLAY_LIB_SRC),$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I$(SYSROOT)/usr/include/freetype2 -c $(src) -o $(patsubst $(USER_DIR)/lib/%.c,$(BUILD_DIR)/display-lib/%.o,$(src)) &&) true
 	rm -f $@
 	$(dir $(CC))llvm-ar rcs $@ $(DISPLAY_LIB_OBJ)
 
@@ -517,6 +523,8 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /usr/vos/bin/wsdemo=$(USER_WSDEMO_ELF) \
 		--file /usr/vos/bin/wshello=$(USER_WSHELLO_ELF) \
 		--file /usr/lib/libvosdisplay.a=$(DISPLAY_LIB) \
+		--file /usr/lib/libfreetype.a=$(FREETYPE_LIB) \
+		--tree /usr/share/fonts/dejavu=build/fonts/dejavu \
 		--file /usr/lib/sdl2-examples/testsprite2=$(SDL_EXAMPLES)/testsprite2 \
 		--file /usr/lib/sdl2-examples/testdraw2=$(SDL_EXAMPLES)/testdraw2 \
 		--file /usr/lib/sdl2-examples/icon.bmp=$(SDL_EXAMPLES)/icon.bmp \

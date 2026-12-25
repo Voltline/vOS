@@ -558,12 +558,13 @@ A windowed desktop for vOS, with the window server written in vLang. QEMU on the
 - A launcher or panel, an image viewer, and a clock as small vLang examples.
 
 **Step 4, as built so far.**
-- **Text (A1, first round).** `user/lib/vd_text.c` in `libvosdisplay.a` is the text engine for both client libraries:
+- **Text (A1, done).** `user/lib/vd_text.c` in `libvosdisplay.a` is the text engine for both client libraries:
   - UTF-8 decoding;
   - a glyph cache per font (open addressing, keyed by code point);
   - coverage blended into 0x00RRGGBB canvases, clipped, with `?` for missing characters.
-
-  The first font is the built-in 8x8 one at any integer scale. The vLang module `user/display/text.vl` wraps it through `extern "C"`, and `toolchain/vlang-vos` now passes link arguments such as `-lvosdisplay` through. `wsdemo` and `wshello` draw their frame numbers with it, and the `gui` smoke group checks the label on screen. A C program compiled on vOS also measures text with the library.
+  - **Fonts.** There are two kinds. The first is the built-in 8x8 font at any integer scale. The second is TrueType or OpenType files through FreeType 2.13.3, anti-aliased with light hinting; that code is in `vd_font_file.c`, so only programs that open font files link `-lfreetype`.
+  - **Build and disk.** `toolchain/build_freetype.sh` builds FreeType without zlib, bzip2, libpng, Brotli, or HarfBuzz; the archive is 2.6 MB, SHA-256 pinned. It also unpacks DejaVu Sans, Sans Mono, and their bold faces from the 5.4 MB DejaVu 2.37 archive, also pinned. The fonts go into `/usr/share/fonts/dejavu`. The disk also gets `libfreetype.a` and its headers.
+  - **Bindings and checks.** The vLang module `user/display/text.vl` wraps the engine through `extern "C"`, and `toolchain/vlang-vos` now passes link arguments such as `-lvosdisplay` through. `wsdemo` labels its frames in DejaVu Sans and `wshello` in the built-in font. The `gui` smoke group checks the label on screen, and a C program compiled on vOS opens DejaVu Sans and measures text with both fonts.
 
 **Later:** a Wayland compatibility layer (libwayland and the core protocols translated to the native ones) for GTK and Qt, virgl 3D acceleration with Mesa, multiple displays, input methods, and the display on real hardware once Phase 19 or a RISC-V board brings native drivers.
 
