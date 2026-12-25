@@ -1,0 +1,23 @@
+#!/bin/sh
+# desktop - starts or stops the graphical desktop: the window server (vdisplay) and the shell's
+# menu bar and Dock (vshell). /etc/rc starts it at boot when there is a display, unless
+# /etc/vos/no-desktop exists. Usage: desktop [start|stop]
+
+case "${1:-start}" in
+start)
+    if [ ! -c /dev/fb0 ]; then
+        echo "desktop: no display (/dev/fb0)" >&2
+        exit 1
+    fi
+    vdisplay > /tmp/vdisplay.log 2>&1 &
+    vshell > /tmp/vshell.log 2>&1 &
+    ;;
+stop)
+    killall vshell vdisplay 2> /dev/null
+    sleep 1
+    ;;
+*)
+    echo "usage: desktop [start|stop]" >&2
+    exit 2
+    ;;
+esac

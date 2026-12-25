@@ -13,3 +13,8 @@ if [ ! -f /etc/dropbear/dropbear_ed25519_host_key ]; then
     dropbearkey -t ed25519 -f /etc/dropbear/dropbear_ed25519_host_key > /dev/null 2>&1
 fi
 /usr/sbin/dropbear -r /etc/dropbear/dropbear_ed25519_host_key -P /run/dropbear.pid -p 0.0.0.0:22 > /dev/null 2>&1
+
+# The graphical desktop, when there is a display; /etc/vos/no-desktop turns it off.
+if [ -c /dev/fb0 ] && [ ! -e /etc/vos/no-desktop ]; then
+    desktop start
+fi

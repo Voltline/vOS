@@ -306,8 +306,10 @@ BASH_CHECKS = [
     # Commands written in vLang
     ("mkdir o; touch o/b o/a o/B; ls -r o; ls --color=always -d o | od -An -c | tr -d ' '; rm -r o", "b a B 033[1;34mo033[0m\\n"),
     ("printf 'b\\na\\nab\\nB\\n' | /usr/vos/bin/sort -r", "b ab a B"),
-    ("for c in cat head ls ln mkdir mv rm tail tee tree uniq wc; do readlink /bin/$c; done; type -P ls; readlink /bin/cut", "/bin/ls busybox"),
+    ("for c in cat df du grep head ls ln mkdir mv rm tail tee tree uniq wc; do readlink /bin/$c; done; type -P ls; readlink /bin/cut", "/bin/ls busybox"),
     ("cd /tmp; echo one >mf1; echo two >mf2; mv -n mf1 mf2; cat mf2; mv mf1 /home/mf1; cat /home/mf1; mv /home/mf1 mf3; ln mf3 mh3; ln -sf mf3 ms3; echo $(readlink ms3); rm -f missing; mkdir -p rd/sub; echo hi >rd/sub/f; ln -s rd rlink; rm rlink; test -f rd/sub/f && echo KEPT; rm -r rd mf2 mf3 mh3 ms3", "two one mf3 KEPT"),
+    ("cd /tmp; mkdir -p dut/s; dd if=/dev/zero of=dut/a bs=1k count=3 2>/dev/null; dd if=/dev/zero of=dut/s/b bs=1k count=2 2>/dev/null; du -sk dut | cut -f1; du -sh dut | cut -f1; df -h / | awk 'NR==1{print $2}'; rm -r dut", "5 5K Size"),
+    ("printf 'Alpha\\nbeta\\ngamma\\nalpha beta\\n' >/tmp/gr; grep -ic alpha /tmp/gr; grep -nE '^(beta|gamma)$' /tmp/gr | tr '\\n' ,; grep -v -F alpha /tmp/gr | wc -l; grep -e beta -e gamma /tmp/gr | wc -l; grep -q nomatch /tmp/gr; echo $?; rm /tmp/gr", "2 2:beta,3:gamma, 3 3 1"),
     ("printf 'a\\n\\n\\nb' >c1; cat -n c1; cat -sE c1; cat - c1 </dev/null | wc -c", " 1 a 2 3 4 ba$ $ b5"),
     ("seq 20 | tail -n +19; seq 9 | head -n -7; seq 9 | tail -c 4; head -c 3 /etc/hostname | wc -c", "19 20 1 2 8 9 3"),
     ("(seq 2 >f1; sleep 0.3; echo 3 >>f1) & sleep 0.1; timeout 2 tail -n 1 -f f1; echo $?", "2 3 143"),
@@ -884,6 +886,41 @@ def sdl_window_input(_port: int) -> str:
     return ""
 
 
+def dock_check(_port: int) -> str:
+    """The desktop shell: the Dock's Clock icon starts vclock; the yellow title bar button minimizes
+    its window, and the Dock shows it again."""
+    face = "f3f3f5"     # vclock's background
+
+    def count(at):
+        return sum(at(x, y) == face for x in range(0, 1280, 4) for y in range(26, 720, 4))
+    # Five icons of 48 with gaps of 10 and padding of 8, centred: the Clock is the second
+    icon = (640 - 148 + 8 + 58 + 24, 800 - 76 + 8 + 24)
+    time.sleep(1)           # The Dock's first frame reaches the screen
+    qmp(_pointer(*icon))
+    time.sleep(0.2)
+    qmp(_button(True), _button(False))
+    for _ in range(4):      # vclock takes a while to start under load
+        at = _screen_until(lambda at: count(at) > 300)
+        if count(at) > 300:
+            break
+    shown = count(at)
+    top = min((y for y in range(26, 720) for x in range(0, 1280, 2) if at(x, y) == face), default=0)
+    left = min((x for x in range(0, 1280) if at(x, top) == face), default=0)
+    # The yellow button: the second of the title bar, 34 pixels in and 14 above the content
+    qmp(_pointer(left + 34, top - 14))
+    time.sleep(0.2)
+    qmp(_button(True), _button(False))
+    at = _screen_until(lambda at: count(at) < 20)
+    hidden = count(at)
+    qmp(_pointer(*icon))
+    time.sleep(0.2)
+    qmp(_button(True), _button(False))
+    at = _screen_until(lambda at: count(at) > 300)
+    back = count(at)
+    state = "minimized,restored" if shown > 300 and hidden < 20 and back > 300 else f"bad:{shown},{hidden},{back}"
+    return f"echo DOCK={state}; kill %1; wait; echo WSEND\n"
+
+
 WS_HELLO = [  # A C client built in vOS against <vos_display.h> and libvosdisplay.a
     "#include <stdio.h>",
     "#include <vos_display.h>",
@@ -903,7 +940,8 @@ WS_HELLO = [  # A C client built in vOS against <vos_display.h> and libvosdispla
 
 
 GUI_COMMANDS = [
-    (PROMPT, "ls -l /dev/fb0 /dev/input; id vos\n"),
+    # /etc/rc starts the desktop when there is a display; the framebuffer tests need it gone
+    (PROMPT, "busybox pidof vshell > /dev/null && echo AUTODESK=yes; desktop stop; ls -l /dev/fb0 /dev/input; id vos\n"),
     (PROMPT, "fbtest info\n"),
     (PROMPT, "fbtest draw\n"),
     ("FB=", check_screen),
@@ -939,8 +977,9 @@ GUI_COMMANDS = [
     ("SBDONE\r\n", "sdl_demo --window 400x300 --input 20 | tee /tmp/sd.out\n"),
     ("SDL READY", sdl_window_input),
     # The tablet's 0..32767 do not map back to whole pixels exactly: allow one pixel off
-    ("SDL DONE", "grep -qE 'SDL MOTION (99|100) (79|80)' /tmp/sd.out && echo SDLWIN=$((40+2)); "
-                 "timeout 6 testsprite2 --geometry 320x240 --info video; kill %1; wait; echo WSEND\n"),
+    ("SDL DONE", "busybox grep -qE 'SDL MOTION (99|100) (79|80)' /tmp/sd.out && echo SDLWIN=$((40+2)); "
+                 "timeout 6 testsprite2 --geometry 320x240 --info video; vshell &\n"),
+    ("vshell: ready", dock_check),
     (PROMPT, "exit\n"),
 ]
 GUI_REQUIRED = ["[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[TEST] fbtest draw: PASS", "SHOT=42",
@@ -956,7 +995,8 @@ GUI_REQUIRED = ["[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[TEST] fbtest draw: 
                 "WSC DONE 100 frames", "VDHELLO=1280x800 text=48 sans=36/21",
                 "VTSHOT=red", "VTIN=vterm-in", "HTOP=colour", "VTPASTE=history",
                 "SDL driver=vosdisplay window=400x300 display=1280x800", "SDLWIN=42",
-                "INFO: Video driver: vosdisplay", "WSEND"]
+                "INFO: Video driver: vosdisplay", "AUTODESK=yes", "vshell: ready", "vclock: ready", "DOCK=minimized,restored",
+                "WSEND"]
 GUI_GROUPS = {"gui"}
 
 # Conformance suite (Phase 22 step 1): musl libc-test (functional + regression) + OPTS kernel subset

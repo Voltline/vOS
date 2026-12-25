@@ -1,0 +1,369 @@
+// vshell - the desktop's shell: a translucent menu bar along the top of the screen and a Dock
+// centred on the bottom edge, both windows of the window server (docs/display-protocol.md).
+//
+// The menu bar shows the vOS mark, the name of the program that has the keyboard, and the date
+// and time. The Dock holds the programs in /etc/vos/dock.conf, then any other program with a
+// window open. A dot marks a running program. A click starts a program, or shows its window
+// (restoring it if minimized).
+//
+// dock.conf has one program per line, "app-id|Label|command and arguments"; # starts a comment.
+
+import os;
+import sys;
+import std;
+import display;
+import proto;
+import text;
+import paint;
+
+extern "C" func waitpid(pid: i32, status: rawptr<i32>, options: i32) -> i32;
+extern "C" func sin(x: f64) -> f64;
+extern "C" func cos(x: f64) -> f64;
+
+const BAR_H = 26;
+const ICON = 48;
+const GAP = 10;
+const PAD = 8;
+const DOT = 6;                  // room for the running dots below the icons
+const LIFT = 6;                 // the Dock floats this far above the bottom edge
+const DOCK_H = ICON + 2 * PAD + DOT + LIFT;
+const SEPARATOR = 13;           // between the pinned programs and the others
+
+const INK: u32 = 0x1d1d1f;
+
+class Item {
+    let app_id: string;
+    let label: string;
+    let command: vector<string>;
+    let pinned: bool;
+}
+
+class Toplevel {
+    let handle: int;
+    let state: int;
+    let app_id: string;
+    let title: string;
+}
+
+class Shell {
+    let conn: display.Connection;
+    let bar: display.Window;
+    let dock: display.Window;
+    let sans: text.Font;
+    let bold: text.Font;
+    let mono: text.Font;
+    let big: text.Font;
+    let pinned: vector<Item>;
+    let items: vector<Item>;        // what the Dock shows now
+    let windows: map<int, Toplevel>;
+    let pressed: int;               // the Dock item under a held button, -1 for none
+    let minute: i64;                // of the time the bar shows
+
+    // ---- configuration ----
+
+    func load_dock() {
+        let conf, err = os.read_file("/etc/vos/dock.conf");
+        if (err != nil) {
+            conf = "vterm|Terminal|vterm\nvclock|Clock|vclock\nvview|Preview|vview\n";
+        }
+        for line in conf.split("\n") {
+            let l = line.trim();
+            if (l.len() == 0 || l.char_at(0) == '#') { continue; }
+            let parts = l.split("|");
+            if (parts.len() < 3) { continue; }
+            let item = new Item();
+            item.app_id = parts[0].trim();
+            item.label = parts[1].trim();
+            item.command = [];
+            for word in parts[2].trim().split(" ") {
+                if (word.len() > 0) { item.command.push(word); }
+            }
+            item.pinned = true;
+            if (item.command.len() > 0) { this.pinned.push(item); }
+        }
+    }
+
+    func label_of(app: string) -> string {
+        for item in this.pinned {
+            if (item.app_id == app) { return item.label; }
+        }
+        if (app.len() == 0) { return "Untitled"; }
+        return app.substr(0, 1).to_upper() + app.substr(1, app.len() - 1);
+    }
+
+    // ---- the Dock's contents ----
+
+    // The pinned programs, then one item for every other program with a window
+    func update_items() -> bool {
+        let next: vector<Item> = [];
+        for item in this.pinned { next.push(item); }
+        for h in this.windows.keys() {
+            let app = this.windows[h].app_id;
+            let known = false;
+            for item in next {
+                if (item.app_id == app) { known = true; }
+            }
+            if (!known) {
+                let item = new Item();
+                item.app_id = app;
+                item.label = this.label_of(app);
+                item.command = [];
+                next.push(item);
+            }
+        }
+        let same = next.len() == this.items.len();
+        if (same) {
+            for (let i = 0; i < next.len(); i += 1) {
+                if (next[i].app_id != this.items[i].app_id) { same = false; }
+            }
+        }
+        this.items = next;
+        return !same;
+    }
+
+    func running(app: string) -> bool {
+        for h in this.windows.keys() {
+            if (this.windows[h].app_id == app) { return true; }
+        }
+        return false;
+    }
+
+    func dock_width() -> int {
+        let n = this.items.len();
+        let w = 2 * PAD + n * ICON + max(0, n - 1) * GAP;
+        if (n > this.pinned.len() && this.pinned.len() > 0) { w += SEPARATOR; }
+        return w;
+    }
+
+    func icon_x(i: int) -> int {
+        let x = PAD + i * (ICON + GAP);
+        if (i >= this.pinned.len() && this.pinned.len() > 0) { x += SEPARATOR; }
+        return x;
+    }
+
+    func item_at(x: int, y: int) -> int {
+        if (y < PAD || y >= PAD + ICON) { return -1; }
+        for (let i = 0; i < this.items.len(); i += 1) {
+            let ix = this.icon_x(i);
+            if (x >= ix && x < ix + ICON) { return i; }
+        }
+        return -1;
+    }
+
+    // Shows the program's window, cycling through them if it has several, or starts it
+    func open(item: Item) {
+        let mine: vector<Toplevel> = [];
+        for h in this.windows.keys() {
+            if (this.windows[h].app_id == item.app_id) { mine.push(this.windows[h]); }
+        }
+        if (mine.len() == 0) {
+            if (item.command.len() == 0) { return; }
+            let _, err = os.start(item.command, nil, nil);
+            if (err != nil) { eprintln("vshell:", err); }
+            return;
+        }
+        let pick = mine[0];
+        for (let i = 0; i < mine.len(); i += 1) {
+            if ((mine[i].state & proto.TOPLEVEL_FOCUSED) != 0 && (mine[i].state & proto.TOPLEVEL_MINIMIZED) == 0) {
+                pick = mine[(i + 1) % mine.len()];
+            }
+        }
+        let _ = this.conn.activate(pick.handle);
+    }
+
+    // ---- drawing ----
+
+    func draw_bar() -> error {
+        let w = this.bar.width;
+        let c = new paint.Canvas(w, BAR_H);
+        c.round_rect(0, 0, w, BAR_H, 0.0, u32(0xf2f2f4), 196);
+        c.round_rect(0, BAR_H - 1, w, 1, 0.0, u32(0x000000), 40);
+        // The vOS mark: a rounded square with a "v" cut from it
+        c.round_rect(14, 6, 14, 14, 4.0, INK, 230);
+        c.line(17.5, 10.0, 21.0, 16.5, 2.0, u32(0xf2f2f4), 255);
+        c.line(21.0, 16.5, 24.5, 10.0, 2.0, u32(0xf2f2f4), 255);
+        let app = "Desktop";
+        for h in this.windows.keys() {
+            if ((this.windows[h].state & proto.TOPLEVEL_FOCUSED) != 0) { app = this.label_of(this.windows[h].app_id); }
+        }
+        let ty = (BAR_H - this.bold.line_height()) / 2;
+        let _ = c.text(this.bold, 42, ty, INK, 255, app);
+        let now = std.time();
+        this.minute = now / 60;
+        let clock = std.format_time(now, "%a %b %e  %H:%M");
+        let _ = c.text(this.sans, w - 14 - this.sans.width(clock), ty, INK, 255, clock);
+        this.bar.pixels().span().copy_from(c.px.span());
+        return this.bar.present();
+    }
+
+    func draw_dock() -> error {
+        let w = this.dock_width();
+        if (w != this.dock.width) { try this.dock.resize(w, DOCK_H); }
+        let c = new paint.Canvas(w, DOCK_H);
+        let plate = DOCK_H - LIFT;
+        c.round_rect(0, 0, w, plate, 18.0, u32(0xffffff), 70);
+        c.round_rect(1, 1, w - 2, plate - 2, 17.0, u32(0xeef0f4), 120);
+        if (this.items.len() > this.pinned.len() && this.pinned.len() > 0) {
+            let sx = this.icon_x(this.pinned.len()) - GAP / 2 - SEPARATOR / 2 - 1;
+            c.round_rect(sx, PAD + 4, 1, ICON - 8, 0.0, u32(0x000000), 60);
+        }
+        for (let i = 0; i < this.items.len(); i += 1) {
+            let item = this.items[i];
+            let x = this.icon_x(i);
+            draw_icon(c, this, item.app_id, x, PAD);
+            if (i == this.pressed) { c.round_rect(x, PAD, ICON, ICON, 11.0, u32(0x000000), 70); }
+            if (this.running(item.app_id)) {
+                c.disc(f64(x) + f64(ICON) / 2.0, f64(PAD + ICON) + 4.0, 2.0, u32(0x2a2a2e), 220);
+            }
+        }
+        this.dock.pixels().span().copy_from(c.px.span());
+        return this.dock.present();
+    }
+
+    // ---- the main loop ----
+
+    func run() -> error {
+        while (true) {
+            let wait = int((60 - std.time() % 60) * 1000);
+            let events = try this.conn.events(wait);
+            let bar_dirty = false;
+            let dock_dirty = false;
+            for ev in events {
+                match ev {
+                    case Toplevel(handle, state, app, title) {
+                        let t = new Toplevel();
+                        t.handle = handle;
+                        t.state = state;
+                        t.app_id = app;
+                        t.title = title;
+                        this.windows[handle] = t;
+                        bar_dirty = true;
+                        dock_dirty = true;
+                    }
+                    case ToplevelGone(handle) {
+                        this.windows.erase(handle);
+                        bar_dirty = true;
+                        dock_dirty = true;
+                    }
+                    case Screen(width, _) {
+                        try this.bar.resize(width, BAR_H);
+                        bar_dirty = true;
+                        dock_dirty = true;
+                    }
+                    case PointerButton(win, button, pressed, x, y) {
+                        if (win == this.dock.id && button == proto.BTN_LEFT) {
+                            let i = this.item_at(x, y);
+                            if (pressed) { this.pressed = i; }
+                            else {
+                                if (i >= 0 && i == this.pressed) { this.open(this.items[i]); }
+                                this.pressed = -1;
+                            }
+                            dock_dirty = true;
+                        }
+                    }
+                    default { }
+                }
+            }
+            if (std.time() / 60 != this.minute) { bar_dirty = true; }
+            if (this.update_items()) { dock_dirty = true; }
+            if (bar_dirty) { try this.draw_bar(); }
+            if (dock_dirty) { try this.draw_dock(); }
+            // Programs the Dock started
+            let status: i32 = 0;
+            unsafe {
+                while (waitpid(-1, addr_of(status), 1) > 0) { }
+            }
+        }
+        return nil;
+    }
+}
+
+// ---- icons: original artwork, drawn at ICON pixels ----
+
+func draw_icon(c: paint.Canvas, s: Shell, app: string, x: int, y: int) {
+    let fx = f64(x);
+    let fy = f64(y);
+    let mid = f64(ICON) / 2.0;
+    // A soft shadow under every tile
+    c.round_rect(x + 1, y + 2, ICON - 2, ICON - 1, 11.0, u32(0x000000), 40);
+    if (app == "vterm") {
+        c.round_rect_shaded(x, y, ICON, ICON, 11.0, u32(0x3a3d44), u32(0x15171b), 255);
+        c.round_rect(x + 4, y + 4, ICON - 8, 7, 3.0, u32(0xffffff), 30);
+        let _ = c.text(s.mono, x + 9, y + 15, u32(0x7ee787), 255, ">_");
+    } else if (app == "vclock") {
+        c.round_rect_shaded(x, y, ICON, ICON, 11.0, u32(0xfafafa), u32(0xd9dbe0), 255);
+        c.disc(fx + mid, fy + mid, 19.0, u32(0x1f2023), 255);
+        c.disc(fx + mid, fy + mid, 17.5, u32(0xffffff), 255);
+        for (let i = 0; i < 12; i += 1) {
+            let a = f64(i) * 0.5236;
+            let sx: f64 = 0.0;
+            let sy: f64 = 0.0;
+            unsafe { sx = sin(a); sy = cos(a); }
+            c.line(fx + mid + sx * 14.5, fy + mid - sy * 14.5, fx + mid + sx * 16.0, fy + mid - sy * 16.0, 1.2, u32(0x55575c), 255);
+        }
+        c.line(fx + mid, fy + mid, fx + mid - 7.0, fy + mid - 5.0, 2.6, u32(0x1f2023), 255);
+        c.line(fx + mid, fy + mid, fx + mid + 6.0, fy + mid - 12.0, 2.0, u32(0x1f2023), 255);
+        c.line(fx + mid, fy + mid + 3.0, fx + mid + 3.0, fy + mid - 14.0, 1.0, u32(0xf05138), 255);
+        c.disc(fx + mid, fy + mid, 2.2, u32(0xf05138), 255);
+    } else if (app == "vview") {
+        c.round_rect_shaded(x, y, ICON, ICON, 11.0, u32(0x5fb4f5), u32(0xcfe9ff), 255);
+        c.disc(fx + 33.0, fy + 15.0, 6.0, u32(0xffd54a), 255);
+        c.round_rect(x, y + 27, ICON, ICON - 27, 11.0, u32(0x4caf50), 255);
+        c.round_rect(x, y + 35, ICON, ICON - 35, 11.0, u32(0x2f7d3a), 255);
+    } else if (app == "sdl_demo") {
+        c.round_rect_shaded(x, y, ICON, ICON, 11.0, u32(0x2c5aa8), u32(0x173064), 255);
+        c.round_rect(x + 9, y + 10, 14, 14, 3.0, u32(0xffc800), 255);
+        c.round_rect(x + 25, y + 19, 14, 14, 3.0, u32(0x00dc78), 255);
+        c.round_rect(x + 13, y + 27, 14, 14, 3.0, u32(0xe63c3c), 255);
+    } else if (app == "testsprite2") {
+        c.round_rect_shaded(x, y, ICON, ICON, 11.0, u32(0x9b5de5), u32(0x5a2a9c), 255);
+        c.disc(fx + 16.0, fy + 18.0, 7.0, u32(0xf15bb5), 255);
+        c.disc(fx + 32.0, fy + 22.0, 6.0, u32(0xfee440), 255);
+        c.disc(fx + 22.0, fy + 33.0, 8.0, u32(0x00f5d4), 255);
+    } else {
+        c.round_rect_shaded(x, y, ICON, ICON, 11.0, u32(0x9aa0aa), u32(0x5d636e), 255);
+        let letter = "?";
+        if (app.len() > 0) { letter = app.substr(0, 1).to_upper(); }
+        let _ = c.text(s.big, x + (ICON - s.big.width(letter)) / 2, y + (ICON - s.big.line_height()) / 2,
+                       u32(0xffffff), 255, letter);
+    }
+}
+
+func max(a: int, b: int) -> int { if (a > b) { return a; } return b; }
+
+func start() -> error {
+    let s = new Shell();
+    s.pressed = -1;
+    s.sans = try text.open(text.SANS, 13);
+    s.bold = try text.open(text.SANS_BOLD, 13);
+    s.mono = try text.open(text.MONO_BOLD, 17);
+    s.big = try text.open(text.SANS_BOLD, 24);
+    s.load_dock();
+    // At boot the window server may still be starting: try for a few seconds
+    let conn, cerr = display.connect();
+    for (let i = 0; i < 50 && cerr != nil; i += 1) {
+        std.sleep_ms(100);
+        conn, cerr = display.connect();
+    }
+    if (cerr != nil) { return cerr; }
+    s.conn = conn;
+    s.bar = try s.conn.create_window(s.conn.width, BAR_H, "Menu Bar");
+    try s.bar.set_role(proto.ROLE_MENU_BAR);
+    try s.bar.set_alpha(true);
+    let _ = s.update_items();
+    s.dock = try s.conn.create_window(s.dock_width(), DOCK_H, "Dock");
+    try s.dock.set_role(proto.ROLE_DOCK);
+    try s.dock.set_alpha(true);
+    try s.dock.set_cursor(proto.CURSOR_ARROW);
+    try s.conn.watch_windows();
+    try s.draw_bar();
+    try s.draw_dock();
+    println("vshell: ready");
+    return s.run();
+}
+
+func main() -> int {
+    let err = start();
+    if (err != nil) { eprintln("vshell:", err); return 1; }
+    return 0;
+}

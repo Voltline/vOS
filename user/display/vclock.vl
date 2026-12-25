@@ -1,0 +1,115 @@
+// vclock - an analog clock in a window: a white face with hour marks, hands, and a red second
+// hand, with the date below. Usage: vclock [--seconds N] (quit after N seconds, for tests)
+
+import os;
+import std;
+import display;
+import proto;
+import text;
+import paint;
+
+extern "C" func sin(x: f64) -> f64;
+extern "C" func cos(x: f64) -> f64;
+
+const SIZE = 220;
+const DATE_H = 30;
+
+func hand(c: paint.Canvas, cx: f64, cy: f64, turn: f64, length: f64, tail: f64, width: f64, color: u32) {
+    let a = turn * 6.283185307;
+    let s: f64 = 0.0;
+    let k: f64 = 0.0;
+    unsafe { s = sin(a); k = cos(a); }
+    c.line(cx - s * tail, cy + k * tail, cx + s * length, cy - k * length, width, color, 255);
+}
+
+func draw(win: display.Window, numbers: text.Font, small: text.Font) -> error {
+    let w = win.width;
+    let h = win.height;
+    let c = new paint.Canvas(w, h);
+    c.clear(u32(0xfff3f3f5));
+    let r = f64(min(w, h - DATE_H)) / 2.0 - 12.0;
+    let cx = f64(w) / 2.0;
+    let cy = f64(h - DATE_H) / 2.0 + 4.0;
+    c.disc(cx, cy + 2.0, r + 4.0, u32(0x000000), 30);
+    c.disc(cx, cy, r + 3.0, u32(0x2b2c30), 255);
+    c.disc(cx, cy, r, u32(0xffffff), 255);
+    for (let i = 0; i < 60; i += 1) {
+        let a = f64(i) * 0.104719755;
+        let s: f64 = 0.0;
+        let k: f64 = 0.0;
+        unsafe { s = sin(a); k = cos(a); }
+        let inner = r - 6.0;
+        let width = 1.0;
+        if (i % 5 == 0) { inner = r - 12.0; width = 2.4; }
+        c.line(cx + s * inner, cy - k * inner, cx + s * (r - 3.0), cy - k * (r - 3.0), width, u32(0x2b2c30), 255);
+    }
+    for (let i = 1; i <= 12; i += 1) {
+        let a = f64(i) * 0.523598776;
+        let s: f64 = 0.0;
+        let k: f64 = 0.0;
+        unsafe { s = sin(a); k = cos(a); }
+        let label = f"{i}";
+        let tx = int(cx + s * (r - 24.0)) - numbers.width(label) / 2;
+        let ty = int(cy - k * (r - 24.0)) - numbers.line_height() / 2;
+        let _ = c.text(numbers, tx, ty, u32(0x2b2c30), 255, label);
+    }
+    let now = std.time();
+    let hh, _ = parse_int(std.format_time(now, "%H"));
+    let mm, _ = parse_int(std.format_time(now, "%M"));
+    let ss, _ = parse_int(std.format_time(now, "%S"));
+    let sec = f64(ss);
+    let mins = f64(mm) + sec / 60.0;
+    let hours = f64(hh % 12) + mins / 60.0;
+    hand(c, cx, cy, hours / 12.0, r * 0.52, 10.0, 5.0, u32(0x1d1d1f));
+    hand(c, cx, cy, mins / 60.0, r * 0.78, 12.0, 3.6, u32(0x1d1d1f));
+    hand(c, cx, cy, sec / 60.0, r * 0.86, 18.0, 1.4, u32(0xf05138));
+    c.disc(cx, cy, 4.0, u32(0xf05138), 255);
+    c.disc(cx, cy, 1.6, u32(0xffffff), 255);
+    let date = std.format_time(now, "%A, %B %e");
+    let _ = c.text(small, (w - small.width(date)) / 2, h - DATE_H + 4, u32(0x55575c), 255, date);
+    win.pixels().span().copy_from(c.px.span());
+    return win.present();
+}
+
+func min(a: int, b: int) -> int { if (a < b) { return a; } return b; }
+
+func start() -> error {
+    let limit: i64 = -1;
+    let args = os.args();
+    for (let i = 1; i < args.len(); i += 1) {
+        if (args[i] == "--seconds" && i + 1 < args.len()) {
+            let n, _ = parse_int(args[i + 1]);
+            limit = n;
+            i += 1;
+        }
+    }
+    let numbers = try text.open(text.SANS, 15);
+    let small = try text.open(text.SANS, 13);
+    let conn = try display.connect();
+    let win = try conn.create_window(SIZE, SIZE + DATE_H, "Clock");
+    let began = std.time();
+    try draw(win, numbers, small);
+    println("vclock: ready");
+    while (limit < 0 || std.time() - began < limit) {
+        let events = try conn.events(1000 - int(std.clock_ms()) % 1000);
+        for ev in events {
+            match ev {
+                case Close(_) { return nil; }
+                case Configure(_, w, h) {
+                    try win.resize(max(120, w), max(140, h));
+                }
+                default { }
+            }
+        }
+        try draw(win, numbers, small);
+    }
+    return nil;
+}
+
+func max(a: int, b: int) -> int { if (a > b) { return a; } return b; }
+
+func main() -> int {
+    let err = start();
+    if (err != nil) { eprintln("vclock:", err); return 1; }
+    return 0;
+}

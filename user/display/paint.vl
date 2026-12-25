@@ -1,0 +1,177 @@
+// Anti-aliased drawing for the desktop's programs: discs, rounded rectangles, lines, and text,
+// on canvases of premultiplied 0xAARRGGBB pixels (opaque canvases simply keep alpha 0xff).
+//
+//     import paint;
+//     let c = new paint.Canvas(w, h);
+//     c.round_rect(0, 0, w, h, 12.0, u32(0xf6f6f6), 200);
+//     c.text(font, 10, 4, u32(0x1d1d1f), 255, "Hello");
+//     win.pixels().span().copy_from(c.px.span());
+
+import text;
+
+extern "C" func sqrt(x: f64) -> f64;
+
+// A colour 0xRRGGBB at alpha 0-255, premultiplied
+pub func premul(color: u32, alpha: int) -> u32 {
+    let a = u32(alpha);
+    let r = ((color >> 16) & 0xff) * a / 255;
+    let g = ((color >> 8) & 0xff) * a / 255;
+    let b = (color & 0xff) * a / 255;
+    return (a << 24) | (r << 16) | (g << 8) | b;
+}
+
+// Premultiplied src over premultiplied dst
+pub func over(src: u32, dst: u32) -> u32 {
+    let a = int(src >> 24);
+    if (a == 255) { return src; }
+    if (src == 0) { return dst; }
+    let k = u32(256 - a - (a >> 7));
+    let rb = (((dst & 0xff00ff) * k) >> 8) & 0xff00ff;
+    let ag = ((((dst >> 8) & 0xff00ff) * k) >> 8) & 0xff00ff;
+    return ((ag << 8) | rb) + src;
+}
+
+// a * k + b * (256 - k) per channel of 0xRRGGBB colours, k in 0..256
+pub func mix(a: u32, b: u32, k: int) -> u32 {
+    let ka = u32(k);
+    let kb = u32(256 - k);
+    let rb = (((a & 0xff00ff) * ka + (b & 0xff00ff) * kb) >> 8) & 0xff00ff;
+    let g = (((a & 0x00ff00) * ka + (b & 0x00ff00) * kb) >> 8) & 0x00ff00;
+    return rb | g;
+}
+
+func clamp01(v: f64) -> f64 {
+    if (v < 0.0) { return 0.0; }
+    if (v > 1.0) { return 1.0; }
+    return v;
+}
+
+func root(v: f64) -> f64 {
+    let r: f64 = 0.0;
+    unsafe { r = sqrt(v); }
+    return r;
+}
+
+func imin(a: int, b: int) -> int { if (a < b) { return a; } return b; }
+func imax(a: int, b: int) -> int { if (a > b) { return a; } return b; }
+
+pub class Canvas {
+    let w: int;
+    let h: int;
+    let px: vector<u32>;
+
+    Canvas(w: int, h: int) {
+        this.w = w;
+        this.h = h;
+        this.px = vector<u32>(w * h, u32(0));
+    }
+
+    func clear(pixel: u32) { this.px.span().fill(pixel); }
+
+    // Lays color at alpha * cover (0..1) over one pixel
+    func blend(x: int, y: int, color: u32, alpha: int, cover: f64) {
+        if (x < 0 || y < 0 || x >= this.w || y >= this.h || cover <= 0.0) { return; }
+        let a = int(f64(alpha) * clamp01(cover) + 0.5);
+        if (a <= 0) { return; }
+        let at = y * this.w + x;
+        this.px[at] = over(premul(color, a), this.px[at]);
+    }
+
+    // A rounded rectangle; radius 0 gives square corners
+    func round_rect(x: int, y: int, w: int, h: int, radius: f64, color: u32, alpha: int) {
+        this.round_rect_shaded(x, y, w, h, radius, color, color, alpha);
+    }
+
+    // The same with a vertical gradient from top to bottom
+    func round_rect_shaded(x: int, y: int, w: int, h: int, radius: f64, top: u32, bottom: u32, alpha: int) {
+        let r = radius;
+        let x0 = f64(x);
+        let y0 = f64(y);
+        let x1 = f64(x + w);
+        let y1 = f64(y + h);
+        for (let py = imax(0, y); py < imin(this.h, y + h); py += 1) {
+            let color = mix(bottom, top, (py - y) * 256 / imax(1, h - 1));
+            let cy = f64(py) + 0.5;
+            for (let qx = imax(0, x); qx < imin(this.w, x + w); qx += 1) {
+                let cx = f64(qx) + 0.5;
+                // Distance into the corner circles, if the pixel is in a corner square
+                let dx: f64 = 0.0;
+                let dy: f64 = 0.0;
+                if (cx < x0 + r) { dx = x0 + r - cx; } else if (cx > x1 - r) { dx = cx - (x1 - r); }
+                if (cy < y0 + r) { dy = y0 + r - cy; } else if (cy > y1 - r) { dy = cy - (y1 - r); }
+                let cover = 1.0;
+                if (dx > 0.0 && dy > 0.0) { cover = clamp01(r - root(dx * dx + dy * dy) + 0.5); }
+                this.blend(qx, py, color, alpha, cover);
+            }
+        }
+    }
+
+    // A filled circle
+    func disc(cx: f64, cy: f64, r: f64, color: u32, alpha: int) {
+        for (let y = imax(0, int(cy - r) - 1); y <= imin(this.h - 1, int(cy + r) + 1); y += 1) {
+            for (let x = imax(0, int(cx - r) - 1); x <= imin(this.w - 1, int(cx + r) + 1); x += 1) {
+                let dx = f64(x) + 0.5 - cx;
+                let dy = f64(y) + 0.5 - cy;
+                this.blend(x, y, color, alpha, r - root(dx * dx + dy * dy) + 0.5);
+            }
+        }
+    }
+
+    // A ring of the given thickness
+    func ring(cx: f64, cy: f64, r: f64, thick: f64, color: u32, alpha: int) {
+        for (let y = imax(0, int(cy - r) - 1); y <= imin(this.h - 1, int(cy + r) + 1); y += 1) {
+            for (let x = imax(0, int(cx - r) - 1); x <= imin(this.w - 1, int(cx + r) + 1); x += 1) {
+                let dx = f64(x) + 0.5 - cx;
+                let dy = f64(y) + 0.5 - cy;
+                let d = root(dx * dx + dy * dy);
+                let outer = r - d + 0.5;
+                let inner = d - (r - thick) + 0.5;
+                let cover = outer;
+                if (inner < cover) { cover = inner; }
+                this.blend(x, y, color, alpha, cover);
+            }
+        }
+    }
+
+    // A line with round ends, width pixels wide
+    func line(x0: f64, y0: f64, x1: f64, y1: f64, width: f64, color: u32, alpha: int) {
+        let half = width / 2.0;
+        let vx = x1 - x0;
+        let vy = y1 - y0;
+        let len2 = vx * vx + vy * vy;
+        let lo_x = x0;
+        let hi_x = x1;
+        if (lo_x > hi_x) { lo_x = x1; hi_x = x0; }
+        let lo_y = y0;
+        let hi_y = y1;
+        if (lo_y > hi_y) { lo_y = y1; hi_y = y0; }
+        for (let y = imax(0, int(lo_y - half) - 1); y <= imin(this.h - 1, int(hi_y + half) + 1); y += 1) {
+            for (let x = imax(0, int(lo_x - half) - 1); x <= imin(this.w - 1, int(hi_x + half) + 1); x += 1) {
+                let px = f64(x) + 0.5 - x0;
+                let py = f64(y) + 0.5 - y0;
+                let t: f64 = 0.0;
+                if (len2 > 0.0) { t = clamp01((px * vx + py * vy) / len2); }
+                let dx = px - t * vx;
+                let dy = py - t * vy;
+                this.blend(x, y, color, alpha, half - root(dx * dx + dy * dy) + 0.5);
+            }
+        }
+    }
+
+    // Text with its top left at (x, y); returns where it ends
+    func text(font: text.Font, x: int, y: int, color: u32, alpha: int, s: string) -> int {
+        let tw = font.width(s) + 2;
+        let th = font.line_height() + 2;
+        if (tw <= 2) { return x; }
+        // The font library blends into opaque pixels: draw white on black and use that as coverage
+        let mask = vector<u32>(tw * th, u32(0));
+        let _ = font.draw(mask, tw, th, 1, 1, u32(0xffffff), s);
+        for (let my = 0; my < th; my += 1) {
+            for (let mx = 0; mx < tw; mx += 1) {
+                let k = int((mask[my * tw + mx] >> 8) & 0xff);
+                if (k > 0) { this.blend(x + mx - 1, y + my - 1, color, alpha, f64(k) / 255.0); }
+            }
+        }
+        return x + tw - 2;
+    }
+}

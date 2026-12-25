@@ -555,7 +555,7 @@ A windowed desktop for vOS, with the window server written in vLang. QEMU on the
 - Text: FreeType with a bundled open-licence font (bitmap fonts first if FreeType waits), and a font cache in the client library.
 - A graphical terminal emulator (in vLang) on a pty, so fish, Vim, htop, and tmux run in windows.
 - An SDL2 backend for the window server, which brings ported SDL programs and games (done: the `vosdisplay` driver).
-- A launcher or panel, an image viewer, and a clock as small vLang examples.
+- A launcher or panel, an image viewer, and a clock as small vLang examples (done: `vshell`, `vview`, and `vclock`).
 
 **Step 4, as built so far.**
 - **Text (A1, done).** `user/lib/vd_text.c` in `libvosdisplay.a` is the text engine for both client libraries:
@@ -597,6 +597,26 @@ A windowed desktop for vOS, with the window server written in vLang. QEMU on the
   - **Drawing.** The window surface is the window's canvas. `SDL_UpdateWindowSurface` presents it, then waits (up to 100 ms) until the server has taken the frame. This paces programs that draw as fast as they can: `testsprite2` runs at about 58 frames a second instead of spinning at over 7000. The C library gained `vd_busy()` for this.
   - **Linking.** `libSDL2.a` carries the client library's connection code, so programs still link with `-lSDL2` alone, on the host and on vOS.
   - **Status.** `sdl_demo --window WxH` opens a window instead of filling the screen. The `gui` smoke group runs it on the window server, moves the pointer into its window, and presses a key; SDL must report the vosdisplay driver and the pointer in window coordinates. `testsprite2 --info video` must report the vosdisplay driver too.
+
+- **The desktop (A4).** The desktop takes after macOS, in original artwork.
+  - **The window server.**
+    - Windows have a light title bar with close, minimize, and zoom buttons on the left and a centred title, rounded corners, a hairline edge, and a soft shadow. The wallpaper is a dusk gradient.
+    - Any edge or corner resizes a window, and a double click on the title zooms it.
+    - The server repeats held keys, and clients choose the pointer's shape over their windows.
+    - Buffers may have premultiplied alpha.
+  - **The shell.** Two window roles, a menu bar and a Dock, have no frame and stay above other windows. Normal windows keep to the area between them. Clients that watch the window list get every program's windows, and can show and restore them.
+  - **`vshell`** draws a translucent menu bar and a floating Dock.
+    - The menu bar shows the vOS mark, the program that has the keyboard, and the date and time.
+    - The Dock holds the programs in `/etc/vos/dock.conf`, then any other program with a window. A dot marks the running ones. A click starts a program or shows its window.
+    - `user/display/paint.vl` has the anti-aliased drawing that `vshell`, `vclock`, and `vview` share.
+  - **`vclock`** is an analog clock. **`vview`** shows binary PPM and uncompressed BMP images, scaled to fit, or a sample picture.
+  - **Starting the desktop.** `/etc/rc` runs `desktop start` (the window server and `vshell`) when `/dev/fb0` exists, unless `/etc/vos/no-desktop` does. `desktop stop` ends it. The desktop runs as root, so programs started from the Dock do too.
+  - **Display size.** `make run-gui` on macOS scales the picture with the QEMU window. The desktop never shrinks below the 1280x800 it starts at, and full screen makes it larger.
+  - **Status.** The `gui` smoke group checks:
+    - the desktop started at boot;
+    - starting the clock from the Dock;
+    - minimizing it with the yellow button;
+    - restoring it from the Dock.
 
 **Later:** a Wayland compatibility layer (libwayland and the core protocols translated to the native ones) for GTK and Qt, virgl 3D acceleration with Mesa, multiple displays, input methods, and the display on real hardware once Phase 19 or a RISC-V board brings native drivers.
 

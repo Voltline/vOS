@@ -46,6 +46,9 @@ USER_VDISPLAY_ELF   := $(BUILD_DIR)/user_vdisplay.elf
 USER_WSDEMO_ELF     := $(BUILD_DIR)/user_wsdemo.elf
 USER_WSHELLO_ELF    := $(BUILD_DIR)/user_wshello.elf
 USER_VTERM_ELF      := $(BUILD_DIR)/user_vterm.elf
+USER_VSHELL_ELF     := $(BUILD_DIR)/user_vshell.elf
+USER_VCLOCK_ELF     := $(BUILD_DIR)/user_vclock.elf
+USER_VVIEW_ELF      := $(BUILD_DIR)/user_vview.elf
 DISPLAY_LIB         := $(SYSROOT)/usr/lib/libvosdisplay.a
 DISPLAY_HEADER      := $(SYSROOT)/usr/include/vos_display.h
 # FreeType and the DejaVu fonts, for text in window server clients
@@ -224,6 +227,9 @@ USER_ELFS := \
 	$(USER_WSDEMO_ELF) \
 	$(USER_WSHELLO_ELF) \
 	$(USER_VTERM_ELF) \
+	$(USER_VSHELL_ELF) \
+	$(USER_VCLOCK_ELF) \
+	$(USER_VVIEW_ELF) \
 	$(USER_PTY_TEST_ELF) \
 	$(USER_UNIX_TEST_ELF) \
 	$(LIBC_TEST_STAMP) \
@@ -440,6 +446,12 @@ $(USER_VTERM_ELF): $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
 	$(VLANG_VOS) $(USER_DIR)/display/vterm.vl -o $@ -lvosdisplay -lfreetype
 
+# The desktop: the menu bar and Dock, a clock, and an image viewer
+$(BUILD_DIR)/user_vshell.elf $(BUILD_DIR)/user_vclock.elf $(BUILD_DIR)/user_vview.elf: \
+		$(BUILD_DIR)/user_%.elf: $(USER_DIR)/display/%.vl $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
+	@mkdir -p $(dir $@)
+	$(VLANG_VOS) $< -o $@ -lvosdisplay -lfreetype
+
 # The C client library goes into the sysroot, so programs built for vOS (and in vOS) can use it
 $(DISPLAY_HEADER): $(USER_DIR)/include/vos_display.h $(MUSL_LIBC)
 	@mkdir -p $(dir $@)
@@ -573,6 +585,11 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /usr/vos/bin/sdl_demo=$(USER_SDL_DEMO_ELF) \
 		--file /usr/bin/vdisplay=$(USER_VDISPLAY_ELF) \
 		--file /usr/bin/vterm=$(USER_VTERM_ELF) \
+		--file /usr/bin/vshell=$(USER_VSHELL_ELF) \
+		--file /usr/bin/vclock=$(USER_VCLOCK_ELF) \
+		--file /usr/bin/vview=$(USER_VVIEW_ELF) \
+		--file /usr/bin/desktop=$(USER_DIR)/display/desktop \
+		--mode /usr/bin/desktop=0755 \
 		--file /usr/share/vos/keymaps/us.map=$(USER_DIR)/display/keymaps/us.map \
 		--file /usr/vos/bin/wsdemo=$(USER_WSDEMO_ELF) \
 		--file /usr/vos/bin/wshello=$(USER_WSHELLO_ELF) \
