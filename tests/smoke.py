@@ -821,6 +821,21 @@ def vt_check(_port: int) -> str:
     return f"echo VTSHOT={shown}; wait $!; echo VTIN=$(cat /tmp/vtin)\n"
 
 
+def cube_check(_port: int) -> str:
+    """vitra_cube_vl (Vitra, from vLang) draws its orange checker cube in a window."""
+    def orange(at):
+        n = 0
+        for x in range(0, 1280, 3):
+            for y in range(0, 800, 3):
+                c = at(x, y)
+                r, b = int(c[0:2], 16), int(c[4:6], 16)
+                n += r > 150 and r - b > 140
+        return n
+    at = _screen_until(lambda at: orange(at) > 150)
+    shown = "orange" if orange(at) > 150 else f"missing:{orange(at)}"
+    return f"echo CUBESHOT={shown}; wait $!; vitra_test window 1 && wshello --frames 100\n"
+
+
 def htop_check(_port: int) -> str:
     """htop in vterm draws its function bar in colour (black on cyan), so ncurses has colour pairs."""
     def cyan(at):
@@ -1003,7 +1018,8 @@ GUI_COMMANDS = [
     ("WSMOVED", ws_resize),
     ("WS CONFIGURE 420x250", ws_close),
     ("WS CLOSE", ws_gone),
-    ("WSGONE", "vitra_test window 1 && wshello --frames 100\n"),
+    ("WSGONE", "vitra_cube_vl --seconds 5 & sleep 2; echo CUBEREADY\n"),
+    ("CUBEREADY\r\n", cube_check),
     ("WSC DONE", "; ".join(f"echo '{line}' >> /tmp/vd.c" for line in WS_HELLO) +
                  "; cc /tmp/vd.c -lvosdisplay -lfreetype -o /tmp/vd && /tmp/vd\n"),
     (PROMPT, "vterm -e 'printf \"\\033[41m%40s\\033[0m\\n\" x; cat > /tmp/vtin' & sleep 3; echo VTREADY\n"),
@@ -1028,7 +1044,7 @@ GUI_REQUIRED = ["[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[TEST] fbtest draw: 
                 "vdisplay: listening on /run/vos-display, display 1280x800, 2 input devices", "srw-rw-rw-",
                 "WS CONNECTED 1280x800", "WSSHOT content=336699", "label=text", "WS ENTER", "WS BUTTON 272 true",
                 "WS KEY 30 true 97 0", "WSMOVED old=wallpaper new=336699", "WS CONFIGURE 420x250",
-                "WSRESIZED inside=336699 outside=wallpaper", "WS CLOSE", "WSGONE=42", "VITRA WINDOW READY", "WSC CONNECTED 1280x800",
+                "WSRESIZED inside=336699 outside=wallpaper", "WS CLOSE", "WSGONE=42", "cube: ready", "CUBESHOT=orange", "VITRA WINDOW READY", "WSC CONNECTED 1280x800",
                 "WSC DONE 100 frames", "VDHELLO=1280x800 text=48 sans=36/21",
                 "VTSHOT=red", "VTIN=vterm-in", "HTOP=colour", "VTPASTE=history",
                 "SDL driver=vosdisplay window=400x300 display=1280x800", "SDLWIN=42",
