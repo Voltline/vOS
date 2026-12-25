@@ -72,6 +72,34 @@ static uint32_t index_at(const vt_draw *d, uint32_t i)
     return v;
 }
 
+// Vertex shading runs on all workers, CHUNK vertices per job; each vertex is independent, so
+// the results do not depend on how the jobs are spread
+#define CHUNK 128
+
+typedef struct {
+    const fetch *f;
+    vt_vertex *out;
+    uint32_t span, lo;
+    bool ranged;
+    uint64_t total;             // span * instances
+    _Atomic bool bad;
+} shade_job;
+
+static void shade_chunk(void *ctx, uint32_t job, vt_worker *w)
+{
+    (void)w;
+    shade_job *j = ctx;
+    const vt_draw *d = j->f->d;
+    uint64_t end = (uint64_t)(job + 1) * CHUNK < j->total ? (uint64_t)(job + 1) * CHUNK : j->total;
+    bool ok = true;
+    for (uint64_t s = (uint64_t)job * CHUNK; s < end; s++) {
+        uint32_t k = (uint32_t)(s / j->span), i = (uint32_t)(s % j->span);
+        uint32_t vertex = j->ranged ? j->lo + i : (uint32_t)((int64_t)index_at(d, d->call.first + i) + d->call.base_vertex);
+        ok &= shade(j->f, vertex, d->call.first_instance + k, &j->out[s]);
+    }
+    if (!ok) atomic_store(&j->bad, true);
+}
+
 vitra_result vt_shade_vertices(vt_pass *pass, const vt_draw *d, vt_vertex **out, uint32_t **list, uint32_t *nlist)
 {
     *out = NULL;
@@ -106,14 +134,11 @@ vitra_result vt_shade_vertices(vt_pass *pass, const vt_draw *d, vt_vertex **out,
     vt_vertex *v = malloc((size_t)span * inst * sizeof(*v));
     uint32_t *l = malloc((size_t)n * inst * sizeof(*l));
     if (!v || !l) { free(v); free(l); return VITRA_ERROR_OUT_OF_MEMORY; }
-    bool ok = true;
+    shade_job job = {&f, v, span, lo, ranged, (uint64_t)span * inst, false};
+    uint32_t chunks = (uint32_t)((job.total + CHUNK - 1) / CHUNK);
+    vt_pool_run(pass->dev->pool, chunks, shade_chunk, &job);
+    bool ok = !atomic_load(&job.bad);
     for (uint32_t k = 0; k < inst; k++) {
-        uint32_t instance = c->first_instance + k;
-        vt_vertex *vk = v + (size_t)k * span;
-        for (uint32_t i = 0; i < span; i++) {
-            uint32_t vertex = ranged ? lo + i : (uint32_t)((int64_t)index_at(d, c->first + i) + c->base_vertex);
-            ok &= shade(&f, vertex, instance, &vk[i]);
-        }
         for (uint32_t i = 0; i < n; i++) {
             uint32_t at = i;
             if (c->indexed && ranged) at = (uint32_t)((int64_t)index_at(d, c->first + i) + c->base_vertex) - lo;

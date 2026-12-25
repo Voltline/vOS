@@ -27,6 +27,8 @@ vitra_result vitra_device_create(const vitra_device_desc *d, vitra_device **out)
     if (!dev) return VITRA_ERROR_OUT_OF_MEMORY;
     const char *v = getenv("VITRA_VALIDATE");
     dev->validate = (desc.flags & VITRA_DEVICE_VALIDATE) || (v && v[0] == '1');
+    const char *st = getenv("VITRA_STATS");
+    dev->stats = st && st[0] == '1';
     uint32_t n = desc.workers ? desc.workers : hart_count();
     const char *w = getenv("VITRA_WORKERS");
     if (w && atoi(w) > 0) n = (uint32_t)atoi(w);

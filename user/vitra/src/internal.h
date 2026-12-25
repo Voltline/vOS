@@ -24,6 +24,7 @@ typedef struct vt_worker vt_worker;
 struct vitra_device {
     uint32_t workers;           // including the submitting thread
     bool validate;
+    bool stats;                 // $VITRA_STATS=1: print each pass's timings on stderr
     vt_pool *pool;
     vt_worker *worker;          // [workers]: per-thread tile buffers and scratch
     char renderer[96];

@@ -561,7 +561,10 @@ $(DISPLAY_LIB): $(DISPLAY_LIB_SRC) $(USER_DIR)/lib/vd_font8x8.h $(USER_DIR)/lib/
 # Vitra (docs/vitra-plan.md): libvitra.a and its headers go into the sysroot like libvosdisplay
 VITRA_SRC := $(wildcard $(USER_DIR)/vitra/src/*.c)
 VITRA_OBJ := $(patsubst $(USER_DIR)/vitra/src/%.c,$(BUILD_DIR)/vitra/%.o,$(VITRA_SRC))
-VITRA_CFLAGS := -std=gnu11 -O2 -msimd -Wall -Wextra -Werror -D__EXPORTED_HEADERS__ -I$(USER_DIR)/vitra/include \
+# NEON doubles Vitra's speed on AArch64. On RISC-V, QEMU emulates RVV element by element, and
+# auto-vectorized 4-lane loops ran 1.7x slower than scalar code (vitra_cube, 125 cubes), so not there.
+VITRA_SIMD := $(if $(filter aarch64,$(ARCH)),-msimd,)
+VITRA_CFLAGS := -std=gnu11 -O2 $(VITRA_SIMD) -Wall -Wextra -Werror -D__EXPORTED_HEADERS__ -I$(USER_DIR)/vitra/include \
 	-I$(USER_DIR)/vitra/src -I$(USER_DIR)/include -idirafter $(BUILD_DIR)/linux-headers/include
 
 $(VITRA_HEADERS): $(SYSROOT)/usr/include/%: $(USER_DIR)/vitra/include/% $(MUSL_LIBC)

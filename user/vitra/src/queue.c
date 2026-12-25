@@ -6,6 +6,7 @@
 #include "internal.h"
 
 #include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -211,8 +212,16 @@ static void pass_free(vt_pass *p)
     memset(p, 0, sizeof(*p));
 }
 
+static double seconds(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + t.tv_nsec * 1e-9;
+}
+
 static vitra_result pass_run(vt_pass *p)
 {
+    double t0 = p->dev->stats ? seconds() : 0;
     for (uint32_t i = 0; i < p->ndraws && p->error == VITRA_OK; i++) {
         vt_vertex *verts = NULL;
         uint32_t *list = NULL, nlist = 0;
@@ -223,7 +232,14 @@ static vitra_result pass_run(vt_pass *p)
         free(list);
     }
     if (p->error != VITRA_OK) return p->error;
+    double t1 = p->dev->stats ? seconds() : 0;
     vt_pool_run(p->dev->pool, (uint32_t)(p->tiles_x * p->tiles_y), tile_job, p);
+    if (p->dev->stats) {
+        uint64_t binned = 0;
+        for (int i = 0; i < p->tiles_x * p->tiles_y; i++) binned += p->bins[i].count;
+        fprintf(stderr, "vitra: pass %dx%d: %u draws, %u triangles (%llu binned), front end %.2f ms, tiles %.2f ms\n",
+                p->width, p->height, p->ndraws, p->ntris, (unsigned long long)binned, (t1 - t0) * 1e3, (seconds() - t1) * 1e3);
+    }
     return p->error;
 }
 
