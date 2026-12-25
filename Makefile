@@ -67,6 +67,7 @@ USER_VIM_ELF        := $(BUILD_DIR)/vim-bin/vim
 USER_TOOLS_STAMP    := $(BUILD_DIR)/tools-bin/htop
 USER_DEBUG_STAMP    := $(BUILD_DIR)/debug-bin/gdb
 CLANG_STAMP         := $(BUILD_DIR)/clang-root/bin/clang
+CLANG_PCH_STAMP     := $(BUILD_DIR)/clang-pch/vos_std.hpp.pch
 USER_VLANG_HELLO_ELF  := $(BUILD_DIR)/user_vlang_hello.elf
 USER_VLANG_TOOL_ELF := $(BUILD_DIR)/user_vlang_tool.elf
 USER_TOUCH_ELF      := $(BUILD_DIR)/user_touch.elf
@@ -201,6 +202,7 @@ USER_ELFS := \
 	$(USER_TOOLS_STAMP) \
 	$(USER_DEBUG_STAMP) \
 	$(CLANG_STAMP) \
+	$(CLANG_PCH_STAMP) \
 	$(USER_BOOT_TEST_ELF) \
 	$(USER_HELLO_ELF) \
 	$(USER_MUSL_TEST_ELF) \
@@ -305,6 +307,9 @@ $(LLVM_STAMP): toolchain/build_llvm_tree.sh $(LIBCXX_LIB)
 
 $(LLVM_CORE_LIB) $(USER_LLC_ELF) $(USER_LLD_ELF) $(CLANG_STAMP): $(LLVM_STAMP)
 	touch $@
+
+$(CLANG_PCH_STAMP): toolchain/build_libcxx_pch.sh toolchain/vos_std.hpp $(CLANG_STAMP)
+	./toolchain/build_libcxx_pch.sh
 
 $(VLANGC): $(VLANG_COMPILER_SRC)
 	env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u MAKEFLAGS -u MFLAGS $(MAKE) -C $(VLANG_DIR) vlangc
@@ -529,6 +534,9 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--symlink /usr/bin/cc=clang \
 		--symlink /usr/bin/c++=clang \
 		--tree /usr/include=$(SYSROOT)/usr/include \
+		--file /usr/include/c++/v1/vos_std.hpp=$(BUILD_DIR)/clang-pch/vos_std.hpp \
+		--file /usr/include/c++/v1/vos_std.hpp.pch=$(BUILD_DIR)/clang-pch/vos_std.hpp.pch \
+		--file /usr/include/c++/v1/vos_std.O2.hpp.pch=$(BUILD_DIR)/clang-pch/vos_std.O2.hpp.pch \
 		--file /bin/vsh=$(USER_VSH_ELF) \
 		$(foreach c,$(VLANG_COMMANDS),--file /bin/$(c)=$(BUILD_DIR)/user_$(c).elf) \
 		--file /bin/busybox=$(USER_BUSYBOX_ELF) \

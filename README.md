@@ -15,7 +15,16 @@ make run-gui # The same with a display window, a keyboard, and a tablet: /dev/fb
 
 `ARCH=aarch64` builds and runs the AArch64 port instead, under `build/aarch64/` (`make ARCH=aarch64`, `make ARCH=aarch64 test`, `make ARCH=aarch64 run`); on an Apple Silicon Mac it runs under HVF at native speed. Both architectures have the same userland.
 
-Log in as `root` or `vos`; both passwords start as `vos` (change them with `passwd`). While `make run` is running, `telnet localhost 2323` on the host opens another session. `make run SMP=4 MEM=2G` boots with more harts and memory (up to 8 and 4 GiB).
+Log in as `root` or `vos`; both passwords start as `vos` (change them with `passwd`). While `make run` is running, `ssh -p 2222 root@localhost` or `telnet localhost 2323` on the host opens another session. `make run SMP=4 MEM=2G` boots with more harts and memory (up to 8 and 4 GiB).
+
+For faster native C++ builds on vOS, precompiled libc++ headers (covering `<iostream>`, `<vector>`, `<string>`, `<algorithm>`, `<map>`, `<unordered_map>`, `<memory>`, `<fstream>`, `<sstream>`, etc.) are installed under `/usr/include/c++/v1/`:
+
+```bash
+clang++ -include-pch /usr/include/c++/v1/vos_std.hpp.pch app.cpp -o app
+clang++ -O2 -include-pch /usr/include/c++/v1/vos_std.O2.hpp.pch app.cpp -o app
+```
+
+To use a different language standard (e.g. `-std=c++20`), rebuild a matching PCH on vOS once with `clang++ -std=c++20 -x c++-header /usr/include/c++/v1/vos_std.hpp -o /tmp/std20.pch`.
 
 ## Documentation
 

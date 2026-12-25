@@ -399,9 +399,15 @@ CLANG_COMMANDS = [
              "ldd /tmp/k2 | grep -q 'libc++.so.1 => /usr/lib/libc++.so.1' && ldd /tmp/k1 | grep -q libc.so && "
              "! ldd k1s > /dev/null 2>&1 && ./k1s | grep -q K1=42 && /usr/vos/bin/dyn_test | grep -q PASS && "
              "LD_LIBRARY_PATH=/tmp ./k5; cd\n"),
+    # Precompiled libc++ headers (-include-pch) for both default (-O0) and -O2 builds.
+    (PROMPT, "printf '%s\\n' '#include <iostream>' '#include <string>' '#include <vector>' "
+             "'int main() { std::vector<std::string> v{\"pch0\", \"pch2\"}; std::cout << \"K6=\" << v[0] << std::endl; }' > /tmp/k6.cpp && "
+             "clang++ -include-pch /usr/include/c++/v1/vos_std.hpp.pch /tmp/k6.cpp -o /tmp/k6 && /tmp/k6 && "
+             "clang++ -O2 -include-pch /usr/include/c++/v1/vos_std.O2.hpp.pch /tmp/k6.cpp -o /tmp/k7 && "
+             "/tmp/k7 | sed 's/K6=pch0/K7=pch2/'\n"),
     (PROMPT, "exit\n"),
 ]
-CLANG_REQUIRED = ["K1=42", "K2=22", "K3=42", "K4=gdb", "K5=42"]
+CLANG_REQUIRED = ["K1=42", "K2=22", "K3=42", "K4=gdb", "K5=42", "K6=pch0", "K7=pch2"]
 SLOW_GROUPS = {"clang": (300.0, 120.0), "gui": (300.0, 120.0), "conform": (300.0, 120.0)}  # Boot and idle limits in seconds
 
 # Everyday tools; markers are split with "" so the echoed command line cannot match them. Vim edits a vLang file on the console: the plugin indents it and highlights it.
