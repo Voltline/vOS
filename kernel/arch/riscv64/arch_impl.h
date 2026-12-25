@@ -8,7 +8,8 @@
 #define ARCH_NAME        "riscv64"
 #define ARCH_VERSION     "RV64 Sv39" // In uname(2)
 #define ARCH_ELF_MACHINE 243        // EM_RISCV
-#define ARCH_HWCAP       0x112dUL   // Bits for the extensions I, M, A, F, D, and C
+uint64_t arch_hwcap(void);
+#define ARCH_HWCAP       arch_hwcap()
 #define ARCH_SYSCALL_INSN_SIZE 4    // ecall
 #define ARCH_O_DIRECTORY 00200000   // The generic open(2) flag values
 #define ARCH_O_NOFOLLOW  00400000
@@ -33,6 +34,10 @@
 #define SSTATUS_SIE        (1UL << 1)
 #define SSTATUS_SPIE       (1UL << 5)
 #define SSTATUS_SPP        (1UL << 8)
+#define SSTATUS_VS_MASK    (3UL << 9)  // Vector extension state (RVV)
+#define SSTATUS_VS_INITIAL (1UL << 9)
+#define SSTATUS_VS_CLEAN   (2UL << 9)
+#define SSTATUS_VS_DIRTY   (3UL << 9)
 #define SSTATUS_FS_INITIAL (1UL << 13) // Enable user-mode FPU (rv64gc / lp64d)
 #define SSTATUS_SUM        (1UL << 18) // Allow S-mode access to U-mode pages when needed
 
@@ -157,6 +162,9 @@ static inline void arch_set_cpu_id(uint64_t id)
 static inline bool arch_irq_enabled(void) { return (READ_CSR(sstatus) & SSTATUS_SIE) != 0; }
 static inline void arch_irq_disable(void) { __asm__ __volatile__("csrc sstatus, %0" ::"r"(SSTATUS_SIE) : "memory"); }
 static inline void arch_irq_enable(void) { __asm__ __volatile__("csrs sstatus, %0" ::"r"(SSTATUS_SIE) : "memory"); }
+
+struct process;
+bool arch_vec_handle_trap(struct process *p, struct trap_frame *f, uint64_t stval);
 
 static inline void arch_wait_for_interrupt(void) { __asm__ __volatile__("wfi"); }
 static inline void arch_nop(void) { __asm__ __volatile__("nop"); }

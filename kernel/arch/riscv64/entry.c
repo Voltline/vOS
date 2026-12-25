@@ -4,6 +4,7 @@
 #include "trap.h"
 #include "kernel.h"
 #include "plic.h"
+#include "proc.h"
 #include "smp.h"
 
 void handle_trap(struct trap_frame *f);
@@ -147,6 +148,7 @@ void arch_trap_init(void)
 {
     WRITE_CSR(sscratch, 0);
     WRITE_CSR(stvec, (uintptr_t)kernel_entry);
+    arch_vec_init();
 }
 
 void arch_timer_init(void)
@@ -209,6 +211,8 @@ void handle_trap(struct trap_frame *f)
     } else if (scause == SCAUSE_EXC_ECALL_U) {
         f->sepc += 4; // Advance past the 4-byte ecall instruction.
         trap_syscall(f);
+    } else if (scause == 2 && arch_vec_handle_trap(proc_current(), f, stval)) {
+        // First RVV instruction in this thread: vector state initialized, retry instruction.
     } else {
         trap_user_fault(f, fault_kind(scause), stval);
     }

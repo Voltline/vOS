@@ -65,6 +65,7 @@ LIBC_TEST_STAMP     := $(BUILD_DIR)/libc-test/run-libc-test.sh
 POSIX_TEST_STAMP    := $(BUILD_DIR)/posix-test/run-posix-test.sh
 USER_DNS_TEST_ELF   := $(BUILD_DIR)/user_dns_test.elf
 USER_VPROF_ELF      := $(BUILD_DIR)/user_vprof.elf
+USER_SIMD_TEST_ELF  := $(BUILD_DIR)/user_simd_test.elf
 USER_VSETTINGS_ELF  := $(BUILD_DIR)/user_vsettings.elf
 USER_VFILES_ELF     := $(BUILD_DIR)/user_vfiles.elf
 USER_VSESSION_ELF   := $(BUILD_DIR)/user_vsession.elf
@@ -248,6 +249,7 @@ USER_ELFS := \
 	$(POSIX_TEST_STAMP) \
 	$(USER_DNS_TEST_ELF) \
 	$(USER_VPROF_ELF) \
+	$(USER_SIMD_TEST_ELF) \
 	$(USER_VSETTINGS_ELF) \
 	$(USER_VFILES_ELF) \
 	$(USER_VSESSION_ELF) \
@@ -293,7 +295,7 @@ QEMU_FLAGS := -machine virt,gic-version=3 -accel $(ACCEL) -cpu $(QEMU_CPU) -smp 
               -nographic --no-reboot $(QEMU_DEVICES) -kernel $(KERNEL_IMG)
 QEMU_KERNEL := $(KERNEL_IMG)
 else
-QEMU_FLAGS := -machine virt -smp $(SMP) -m $(MEM) -bios default -nographic --no-reboot \
+QEMU_FLAGS := -machine virt -cpu rv64,v=true -smp $(SMP) -m $(MEM) -bios default -nographic --no-reboot \
               $(QEMU_DEVICES) -kernel $(KERNEL_ELF)
 QEMU_KERNEL := $(KERNEL_ELF)
 endif
@@ -424,6 +426,10 @@ $(USER_DNS_TEST_ELF): $(USER_DIR)/apps/dns_test.c $(USER_BASH_ELF) $(MUSL_LIBC) 
 $(USER_VPROF_ELF): $(USER_DIR)/apps/vprof.c $(USER_DIR)/include/vos_fb.h $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -o $@
+
+$(USER_SIMD_TEST_ELF): $(USER_DIR)/apps/simd_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) -std=gnu11 -O2 -msimd -Wall -Wextra -Werror $< -o $@
 
 $(USER_VSETTINGS_ELF): $(USER_DIR)/apps/vsettings.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
@@ -661,6 +667,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--tree /usr/vos/posix-test=$(BUILD_DIR)/posix-test \
 		--file /usr/vos/bin/dns_test=$(USER_DNS_TEST_ELF) \
 		--file /usr/vos/bin/vprof=$(USER_VPROF_ELF) \
+		--file /usr/vos/bin/simd_test=$(USER_SIMD_TEST_ELF) \
 		--file /usr/bin/vsettings=$(USER_VSETTINGS_ELF) \
 		--file /usr/bin/vfiles=$(USER_VFILES_ELF) \
 		--tree /usr/share/zoneinfo=build/zoneinfo \

@@ -474,6 +474,16 @@ static long sys_sched_getaffinity(int tid, size_t cpusetsize, vaddr_t mask_va)
     if (!copy_to_user(proc_current()->root_pt, mask_va, &mask, sizeof(mask))) {
         return -EFAULT;
     }
+    if (cpusetsize > sizeof(mask)) {
+        static const uint8_t zeros[120] = {0};
+        size_t extra = cpusetsize - sizeof(mask);
+        if (extra > sizeof(zeros)) {
+            extra = sizeof(zeros);
+        }
+        if (!copy_to_user(proc_current()->root_pt, mask_va + sizeof(mask), zeros, extra)) {
+            return -EFAULT;
+        }
+    }
     return (long)sizeof(mask);
 }
 

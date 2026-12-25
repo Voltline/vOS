@@ -218,8 +218,8 @@ PERSIST_REQUIRED = [
     "[TEST] kernel: PASS",
 ]
 
-KERNEL_COMMANDS = ["kernel_test", "exit"]
-KERNEL_REQUIRED = ["[TEST] kernel_test: PASS"]
+KERNEL_COMMANDS = ["kernel_test", "simd_test", "exit"]
+KERNEL_REQUIRED = ["[TEST] kernel_test: PASS", "[TEST] simd_test: PASS"]
 
 # Real terminal job control. A (marker, text) step waits for new output containing the marker
 # before typing the text verbatim.
@@ -1117,7 +1117,7 @@ def qemu_machine() -> list:
         accel = os.environ.get("VOS_ACCEL", "hvf" if native else "tcg")
         cpu = "host" if accel in ("hvf", "kvm") else "cortex-a76"
         return ["qemu-system-aarch64", "-machine", "virt,gic-version=3", "-accel", accel, "-cpu", cpu]
-    return ["qemu-system-riscv64", "-machine", "virt", "-bios", "default"]
+    return ["qemu-system-riscv64", "-machine", "virt", "-cpu", "rv64,v=true", "-bios", "default"]
 
 
 def run_boot(kernel_elf: str, disk_img: str, commands: list, timeouts: tuple = (BOOT_TIMEOUT, IDLE_TIMEOUT),

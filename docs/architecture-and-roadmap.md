@@ -679,6 +679,22 @@ Conformance, system services, native compiler performance, and additional first-
 
 **Step 5: more vLang commands (Done).** First-party vLang implementations of `mv`, `rm`, `ln`, `du`, `df`, and `grep` (`user/apps/*.vl`) replace their BusyBox applets in `/bin`, alongside the existing `cat`, `head`, `ls`, `mkdir`, `tail`, `tee`, `tree`, `uniq`, and `wc`. `mv` falls back to recursive copy+remove across filesystems (`EXDEV`), `rm` refuses `/`/`.`/`..` and unlinks symlinks without descending into target directories, `ln` supports hard/symbolic links with `-f`/`-n`, `du` supports `-abchks` and `-d`, `df` reports `/proc/mounts` via `statvfs` (`-hkPi`), and `grep` uses musl `regcomp`/`regexec` for POSIX BRE/ERE (`-E`) plus `-F`/`-i`/`-v`/`-n`/`-c`/`-q`/`-l`/`-h`/`-H`/`-o`/`-w`/`-x`/`-e`. Covered in the `bash` and full dual-arch smoke suites.
 
+### Phase 23 — Track H1: SIMD for Vitra (Done)
+
+- **RISC-V RVV 1.0 lazy context switching (`kernel/arch/riscv64/cpu.c`, `entry.c`, `proc.c`, `sched.c`):** QEMU RISC-V boots with `-cpu rv64,v=true`. At boot `arch_vec_init()` probes `sstatus.VS` and reads `vlenb`. On a thread's first vector instruction (`OP-V`, vector load/store, or vector CSR), the kernel allocates a `struct rvv_state` (`vstart`, `vcsr`, `vl`, `vtype`, `vlenb`, and `32 * vlenb` bytes) lazily, enables `SSTATUS_VS_INITIAL`, and retries the instruction; genuine illegal instructions still deliver `SIGILL`. Context switches save/restore vector state with `vs8r.v`/`vl8r.v` only for threads that have used RVV. `fork()`/`clone()` copy live vector state, and `execve()`/exit release it.
+- **AArch64 NEON/ASIMD:** all 32 128-bit vector registers (`q0..q31`) plus `fpsr`/`fpcr` are already saved and restored on context switch in `arch_fp_save`/`arch_fp_restore`.
+- **`AT_HWCAP` & `sched_getaffinity`:** `AT_HWCAP` now reports RVV (`1 << 21`, `0x20112d` on RISC-V) and `FP | ASIMD` (`0x1fb` on AArch64). `sys_sched_getaffinity` zeroes bytes past the 8-byte mask in `cpu_set_t` up to 128 bytes so `CPU_COUNT` and `nproc` agree cleanly.
+- **Toolchain `-msimd` / `VOS_SIMD=1` (`toolchain/vos-cc`, `toolchain/vlang-vos`):** enables `-march=rv64gcv -mrvv-vector-bits=zvl -fvectorize -fslp-vectorize` on RISC-V and `-march=armv8-a+simd -fvectorize -fslp-vectorize` on AArch64.
+- **4K-row benchmark (`simd_test --bench`, 4096 pixels × 4096 rows = 64 MiB, Apple Silicon host, 2026-12-25):**
+
+  | Operation (4K row) | RISC-V scalar (TCG) | RISC-V RVV (`-msimd`) | Speedup | AArch64 scalar (HVF) | AArch64 NEON (`-msimd`) | Speedup |
+  |---|---:|---:|---:|---:|---:|---:|
+  | `fill` (`uint32_t`) | 4,656.2 MB/s | **13,114.8 MB/s** | **2.82×** | 14,840.4 MB/s | **108,497.6 MB/s** | **7.31×** |
+  | `blend` (src-over) | 1,869.8 MB/s | **2,591.2 MB/s** | **1.39×** | 4,844.8 MB/s | **19,247.6 MB/s** | **3.97×** |
+  | `memcpy` | 4,006.3 MB/s | **3,889.6 MB/s** | 0.97× | 43,244.5 MB/s | **47,716.7 MB/s** | **1.10×** |
+
+  `memcpy` lowers to musl's `memcpy()` on both scalar and vectorized paths; `fill` and `blend` emit RVV (`vsetivli`, `vs2r.v`, `vl2re32.v`, `vmul.vv`, `vadd.vv`) and NEON (`dup`, `stp q`, `mul v.4s`, `add v.4s`).
+
 
 
 ---

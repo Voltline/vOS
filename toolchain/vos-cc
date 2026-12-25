@@ -43,8 +43,14 @@ TARGET_FLAGS=(
 
 COMPILE_ONLY=0
 RELOCATABLE=0
+ENABLE_SIMD="${VOS_SIMD:-0}"
+USER_ARGS=()
 for arg in "$@"; do
     case "$arg" in
+        -msimd)
+            ENABLE_SIMD=1
+            continue
+            ;;
         -c|-S|-E)
             COMPILE_ONLY=1
             ;;
@@ -52,19 +58,32 @@ for arg in "$@"; do
             RELOCATABLE=1
             ;;
     esac
+    USER_ARGS+=("$arg")
 done
 
+SIMD_FLAGS=()
+if [ "${ENABLE_SIMD}" = "1" ]; then
+    case "${VOS_ARCH}" in
+        riscv64)
+            SIMD_FLAGS=(-march=rv64gcv -mrvv-vector-bits=zvl -fvectorize -fslp-vectorize)
+            ;;
+        aarch64)
+            SIMD_FLAGS=(-march=armv8-a+simd -fvectorize -fslp-vectorize)
+            ;;
+    esac
+fi
+
 if [ "${COMPILE_ONLY}" -eq 1 ]; then
-    exec "${CLANG}" "${TARGET_FLAGS[@]}" "$@"
+    exec "${CLANG}" "${TARGET_FLAGS[@]}" ${SIMD_FLAGS[@]+"${SIMD_FLAGS[@]}"} ${USER_ARGS[@]+"${USER_ARGS[@]}"}
 fi
 
 # A partial link (ld -r) combines objects only: no start files, no libraries.
 if [ "${RELOCATABLE}" -eq 1 ]; then
-    exec "${CLANG}" "${TARGET_FLAGS[@]}" --ld-path="${LLD_BIN}" -nostdlib "$@"
+    exec "${CLANG}" "${TARGET_FLAGS[@]}" --ld-path="${LLD_BIN}" -nostdlib ${USER_ARGS[@]+"${USER_ARGS[@]}"}
 fi
 
 # Full static link against vOS musl sysroot + LLVM compiler-rt builtins
-exec "${CLANG}" "${TARGET_FLAGS[@]}" \
+exec "${CLANG}" "${TARGET_FLAGS[@]}" ${SIMD_FLAGS[@]+"${SIMD_FLAGS[@]}"} \
     --ld-path="${LLD_BIN}" \
     -nostdlib \
     -static \
@@ -72,7 +91,7 @@ exec "${CLANG}" "${TARGET_FLAGS[@]}" \
     -L"${SYSROOT}/usr/lib" \
     "${SYSROOT}/usr/lib/crt1.o" \
     "${SYSROOT}/usr/lib/crti.o" \
-    "$@" \
+    ${USER_ARGS[@]+"${USER_ARGS[@]}"} \
     "${SYSROOT}/usr/lib/libc.a" \
     "${SYSROOT}/usr/lib/libclang_rt.builtins.a" \
     "${SYSROOT}/usr/lib/crtn.o"

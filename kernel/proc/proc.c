@@ -69,6 +69,8 @@ static void release_slot_locked(struct process *p)
         proc_list_tail = p->prev_proc;
     }
     proc_count--;
+    arch_vec_free(p->vec);
+    p->vec = NULL;
     kfree(p);
     free_pages(kstack, PROC_KSTACK_PAGES);
     if (--g->refcount == 0) {
@@ -983,6 +985,12 @@ static int proc_fork_impl(struct trap_frame *parent_tf, uint64_t flags, vaddr_t 
     child->initial_tf = tf;
     arch_context_init(&child->ctx, user_proc_trampoline, (uintptr_t)tf);
     arch_fp_save(child->fp);
+    if (parent->vec) {
+        child->vec = arch_vec_alloc();
+        if (child->vec) {
+            arch_vec_save(child->vec);
+        }
+    }
     ptrace_attach_child_locked(parent, child, flags);
     sched_wake_locked(child, 0);
     spin_unlock(&proc_lock);
@@ -1055,6 +1063,12 @@ int proc_clone(struct trap_frame *parent_tf, uint64_t flags, vaddr_t child_stack
     arch_context_init(&child->ctx, user_proc_trampoline, (uintptr_t)tf);
 
     arch_fp_save(child->fp);
+    if (parent->vec) {
+        child->vec = arch_vec_alloc();
+        if (child->vec) {
+            arch_vec_save(child->vec);
+        }
+    }
     ptrace_attach_child_locked(parent, child, flags);
     sched_wake_locked(child, 0);
     spin_unlock(&proc_lock);
@@ -1212,6 +1226,8 @@ static int execve_depth(struct trap_frame *tf, const char *path, int argc, const
     p->altstack_size = 0;
     memset(p->fp, 0, sizeof(p->fp));
     arch_fp_restore(p->fp);
+    arch_vec_free(p->vec);
+    p->vec = NULL;
     spin_unlock(&g->lock);
 
     spin_lock(&proc_lock);

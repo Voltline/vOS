@@ -40,6 +40,13 @@ void arch_switch_context(struct cpu_context *prev, struct cpu_context *next);
 // only need saving when switching threads or building signal frames.
 void arch_fp_save(uint64_t *fp);
 void arch_fp_restore(const uint64_t *fp);
+// Optional vector register state (RVV on RISC-V, allocated lazily on first vector instruction;
+// AArch64 NEON lives in arch_fp_save/arch_fp_restore so these are no-ops there).
+void arch_vec_init(void);
+void *arch_vec_alloc(void);
+void arch_vec_free(void *vec);
+void arch_vec_save(void *vec);
+void arch_vec_restore(const void *vec);
 
 // ===== Traps: the architecture decodes them and calls these (kernel/core/trap.c) =====
 

@@ -2,6 +2,7 @@
 // Kernel context switch, lazy FP state, and the boot entry point
 
 #include "kernel.h"
+#include "mm.h"
 #include "proc.h"
 
 __attribute__((naked))
@@ -80,6 +81,189 @@ void arch_fp_restore(const uint64_t *fp)
         "ret\n"
         ".option pop\n"
     );
+}
+
+// ===== RVV (RISC-V Vector 1.0) lazy context save/restore =====
+
+struct rvv_state {
+    uint64_t vstart; // offset 0
+    uint64_t vcsr;   // offset 8
+    uint64_t vl;     // offset 16
+    uint64_t vtype;  // offset 24
+    uint64_t vlenb;  // offset 32
+    uint64_t pad;    // offset 40
+    uint8_t vregs[]; // offset 48: 32 * vlenb bytes
+} __attribute__((aligned(16)));
+
+static size_t rvv_vlenb;
+
+void arch_vec_init(void)
+{
+    if (rvv_vlenb != 0) {
+        return;
+    }
+    uint64_t prev = READ_CSR(sstatus);
+    WRITE_CSR(sstatus, (prev & ~SSTATUS_VS_MASK) | SSTATUS_VS_INITIAL);
+    uint64_t probe = READ_CSR(sstatus);
+    if ((probe & SSTATUS_VS_MASK) != 0) {
+        uint64_t vlenb = 0;
+        __asm__ __volatile__("csrr %0, 0xc22" : "=r"(vlenb));
+        if (vlenb >= 16 && vlenb <= 1024 && (vlenb & (vlenb - 1)) == 0) {
+            rvv_vlenb = (size_t)vlenb;
+        }
+    }
+    WRITE_CSR(sstatus, prev & ~SSTATUS_VS_MASK);
+    if (rvv_vlenb != 0 && smp_hartid() == 0) {
+        printf("[INIT] RVV enabled: VLEN=%lu bits (vlenb=%lu)\n",
+               (unsigned long)(rvv_vlenb * 8), (unsigned long)rvv_vlenb);
+    }
+}
+
+uint64_t arch_hwcap(void)
+{
+    uint64_t hwcap = 0x112dUL; // I, M, A, F, D, C
+    if (rvv_vlenb != 0) {
+        hwcap |= 1UL << 21; // V ('V' - 'A')
+    }
+    return hwcap;
+}
+
+void *arch_vec_alloc(void)
+{
+    if (rvv_vlenb == 0) {
+        return NULL;
+    }
+    size_t sz = sizeof(struct rvv_state) + 32 * rvv_vlenb;
+    struct rvv_state *s = (struct rvv_state *)kmalloc(sz);
+    if (!s) {
+        return NULL;
+    }
+    memset(s, 0, sz);
+    s->vlenb = rvv_vlenb;
+    return s;
+}
+
+void arch_vec_free(void *vec)
+{
+    kfree(vec);
+}
+
+void arch_vec_save(void *vec)
+{
+    if (!vec || rvv_vlenb == 0) {
+        return;
+    }
+    struct rvv_state *s = (struct rvv_state *)vec;
+    uint64_t prev = READ_CSR(sstatus);
+    WRITE_CSR(sstatus, (prev & ~SSTATUS_VS_MASK) | SSTATUS_VS_INITIAL);
+    uint64_t vlenb = rvv_vlenb;
+    uint8_t *base = s->vregs;
+    __asm__ __volatile__(
+        ".option push\n"
+        ".option arch, +v\n"
+        "csrr t0, vstart\n"
+        "sd t0, 0(%0)\n"
+        "csrr t0, vcsr\n"
+        "sd t0, 8(%0)\n"
+        "csrr t0, vl\n"
+        "sd t0, 16(%0)\n"
+        "csrr t0, vtype\n"
+        "sd t0, 24(%0)\n"
+        "sd %2, 32(%0)\n"
+        "slli t1, %2, 3\n"
+        "mv t2, %1\n"
+        "vs8r.v v0, (t2)\n"
+        "add t2, t2, t1\n"
+        "vs8r.v v8, (t2)\n"
+        "add t2, t2, t1\n"
+        "vs8r.v v16, (t2)\n"
+        "add t2, t2, t1\n"
+        "vs8r.v v24, (t2)\n"
+        ".option pop\n"
+        :
+        : "r"(s), "r"(base), "r"(vlenb)
+        : "t0", "t1", "t2", "memory");
+    WRITE_CSR(sstatus, prev & ~SSTATUS_VS_MASK);
+}
+
+void arch_vec_restore(const void *vec)
+{
+    if (!vec || rvv_vlenb == 0) {
+        return;
+    }
+    const struct rvv_state *s = (const struct rvv_state *)vec;
+    uint64_t prev = READ_CSR(sstatus);
+    WRITE_CSR(sstatus, (prev & ~SSTATUS_VS_MASK) | SSTATUS_VS_INITIAL);
+    uint64_t vlenb = s->vlenb ? s->vlenb : rvv_vlenb;
+    const uint8_t *base = s->vregs;
+    __asm__ __volatile__(
+        ".option push\n"
+        ".option arch, +v\n"
+        "slli t1, %2, 3\n"
+        "mv t2, %1\n"
+        "vl8r.v v0, (t2)\n"
+        "add t2, t2, t1\n"
+        "vl8r.v v8, (t2)\n"
+        "add t2, t2, t1\n"
+        "vl8r.v v16, (t2)\n"
+        "add t2, t2, t1\n"
+        "vl8r.v v24, (t2)\n"
+        "ld t0, 16(%0)\n"
+        "ld t1, 24(%0)\n"
+        "vsetvl t2, t0, t1\n"
+        "ld t0, 8(%0)\n"
+        "csrw vcsr, t0\n"
+        "ld t0, 0(%0)\n"
+        "csrw vstart, t0\n"
+        ".option pop\n"
+        :
+        : "r"(s), "r"(base), "r"(vlenb)
+        : "t0", "t1", "t2", "memory");
+    WRITE_CSR(sstatus, (prev & ~SSTATUS_VS_MASK) | SSTATUS_VS_INITIAL);
+}
+
+static bool is_rvv_insn(uint32_t insn)
+{
+    uint32_t op = insn & 0x7fU;
+    if (op == 0x57U) { // OP-V
+        return true;
+    }
+    if (op == 0x07U || op == 0x27U) { // LOAD-FP / STORE-FP vector widths
+        uint32_t f3 = (insn >> 12) & 0x7U;
+        return f3 == 0U || f3 == 5U || f3 == 6U || f3 == 7U;
+    }
+    if (op == 0x73U) { // SYSTEM: CSR instructions touching vector CSRs
+        uint32_t f3 = (insn >> 12) & 0x7U;
+        if (f3 != 0U) {
+            uint32_t csr = (insn >> 20) & 0xfffU;
+            return csr == 0x008U || csr == 0x009U || csr == 0x00aU || csr == 0x00fU ||
+                   csr == 0xc20U || csr == 0xc21U || csr == 0xc22U;
+        }
+    }
+    return false;
+}
+
+bool arch_vec_handle_trap(struct process *p, struct trap_frame *f, uint64_t stval)
+{
+    if (rvv_vlenb == 0 || !p || (f->sstatus & SSTATUS_VS_MASK) != 0) {
+        return false;
+    }
+    uint32_t insn = (uint32_t)stval;
+    if (insn == 0 && !copy_from_user(p->root_pt, &insn, f->sepc, sizeof(insn))) {
+        return false;
+    }
+    if (!is_rvv_insn(insn)) {
+        return false;
+    }
+    if (!p->vec) {
+        p->vec = arch_vec_alloc();
+        if (!p->vec) {
+            return false;
+        }
+    }
+    arch_vec_restore(p->vec);
+    f->sstatus = (f->sstatus & ~SSTATUS_VS_MASK) | SSTATUS_VS_INITIAL;
+    return true;
 }
 
 void kernel_main(uint64_t boot_cpu, const uint8_t *dtb);

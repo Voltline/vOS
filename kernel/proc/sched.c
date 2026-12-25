@@ -126,9 +126,15 @@ void sched_switch_locked(void)
 
     if (prev != c->idle) {
         arch_fp_save(prev->fp);
+        if (prev->vec) {
+            arch_vec_save(prev->vec);
+        }
     }
     if (next != c->idle) {
         arch_fp_restore(next->fp);
+        if (next->vec) {
+            arch_vec_restore(next->vec);
+        }
     }
     // The interrupt-enable state belongs to the interrupted context, not the hart.
     bool intena = c->intena;

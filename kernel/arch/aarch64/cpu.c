@@ -234,3 +234,10 @@ void arch_fp_restore(const uint64_t *fp)
         "ret\n"
     );
 }
+
+// AArch64 NEON (q0..q31, fpsr, fpcr) is saved and restored in arch_fp_save/arch_fp_restore.
+void arch_vec_init(void) {}
+void *arch_vec_alloc(void) { return NULL; }
+void arch_vec_free(void *vec) { (void)vec; }
+void arch_vec_save(void *vec) { (void)vec; }
+void arch_vec_restore(const void *vec) { (void)vec; }
