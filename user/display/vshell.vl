@@ -172,9 +172,17 @@ class Shell {
 
     // ---- drawing ----
 
+    // A canvas of w x h points for one of the shell's windows
+    func canvas(w: int, h: int) -> paint.Canvas {
+        let k = this.conn.scale;
+        let c = new paint.Canvas(w * k, h * k);
+        c.scale = k;
+        return c;
+    }
+
     func draw_bar() -> error {
-        let w = this.bar.width;
-        let c = new paint.Canvas(w, BAR_H);
+        let w = this.bar.width / this.conn.scale;
+        let c = this.canvas(w, BAR_H);
         c.round_rect(0, 0, w, BAR_H, 0.0, u32(0xf2f2f4), 196);
         c.round_rect(0, BAR_H - 1, w, 1, 0.0, u32(0x000000), 40);
         // The vOS mark: a rounded square with a "v" cut from it
@@ -185,20 +193,21 @@ class Shell {
         for h in this.windows.keys() {
             if ((this.windows[h].state & proto.TOPLEVEL_FOCUSED) != 0) { app = this.label_of(this.windows[h].app_id); }
         }
-        let ty = (BAR_H - this.bold.line_height()) / 2;
+        let ty = (BAR_H - c.line_height(this.bold)) / 2;
         let _ = c.text(this.bold, 42, ty, INK, 255, app);
         let now = std.time();
         this.minute = now / 60;
         let clock = std.format_time(now, "%a %b %e  %H:%M");
-        let _ = c.text(this.sans, w - 14 - this.sans.width(clock), ty, INK, 255, clock);
+        let _ = c.text(this.sans, w - 14 - c.text_width(this.sans, clock), ty, INK, 255, clock);
         this.bar.pixels().span().copy_from(c.px.span());
         return this.bar.present();
     }
 
     func draw_dock() -> error {
+        let k = this.conn.scale;
         let w = this.dock_width();
-        if (w != this.dock.width) { try this.dock.resize(w, DOCK_H); }
-        let c = new paint.Canvas(w, DOCK_H);
+        if (w * k != this.dock.width) { try this.dock.resize(w * k, DOCK_H * k); }
+        let c = this.canvas(w, DOCK_H);
         let plate = DOCK_H - LIFT;
         c.round_rect(0, 0, w, plate, 18.0, u32(0xffffff), 70);
         c.round_rect(1, 1, w - 2, plate - 2, 17.0, u32(0xeef0f4), 120);
@@ -246,13 +255,13 @@ class Shell {
                         dock_dirty = true;
                     }
                     case Screen(width, _) {
-                        try this.bar.resize(width, BAR_H);
+                        try this.bar.resize(width, BAR_H * this.conn.scale);
                         bar_dirty = true;
                         dock_dirty = true;
                     }
                     case PointerButton(win, button, pressed, x, y) {
                         if (win == this.dock.id && button == proto.BTN_LEFT) {
-                            let i = this.item_at(x, y);
+                            let i = this.item_at(x / this.conn.scale, y / this.conn.scale);
                             if (pressed) { this.pressed = i; }
                             else {
                                 if (i >= 0 && i == this.pressed) { this.open(this.items[i]); }
@@ -324,7 +333,7 @@ func draw_icon(c: paint.Canvas, s: Shell, app: string, x: int, y: int) {
         c.round_rect_shaded(x, y, ICON, ICON, 11.0, u32(0x9aa0aa), u32(0x5d636e), 255);
         let letter = "?";
         if (app.len() > 0) { letter = app.substr(0, 1).to_upper(); }
-        let _ = c.text(s.big, x + (ICON - s.big.width(letter)) / 2, y + (ICON - s.big.line_height()) / 2,
+        let _ = c.text(s.big, x + (ICON - c.text_width(s.big, letter)) / 2, y + (ICON - c.line_height(s.big)) / 2,
                        u32(0xffffff), 255, letter);
     }
 }
@@ -334,10 +343,6 @@ func max(a: int, b: int) -> int { if (a > b) { return a; } return b; }
 func start() -> error {
     let s = new Shell();
     s.pressed = -1;
-    s.sans = try text.open(text.SANS, 13);
-    s.bold = try text.open(text.SANS_BOLD, 13);
-    s.mono = try text.open(text.MONO_BOLD, 17);
-    s.big = try text.open(text.SANS_BOLD, 24);
     s.load_dock();
     // At boot the window server may still be starting: try for a few seconds
     let conn, cerr = display.connect();
@@ -347,11 +352,19 @@ func start() -> error {
     }
     if (cerr != nil) { return cerr; }
     s.conn = conn;
-    s.bar = try s.conn.create_window(s.conn.width, BAR_H, "Menu Bar");
+    // Drawn at the screen's scale, in points
+    let k = conn.scale;
+    s.sans = try text.open(text.SANS, 13 * k);
+    s.bold = try text.open(text.SANS_BOLD, 13 * k);
+    s.mono = try text.open(text.MONO_BOLD, 17 * k);
+    s.big = try text.open(text.SANS_BOLD, 24 * k);
+    s.bar = try s.conn.create_window(s.conn.width, BAR_H * k, "Menu Bar");
+    try s.bar.set_scale(k);
     try s.bar.set_role(proto.ROLE_MENU_BAR);
     try s.bar.set_alpha(true);
     let _ = s.update_items();
-    s.dock = try s.conn.create_window(s.dock_width(), DOCK_H, "Dock");
+    s.dock = try s.conn.create_window(s.dock_width() * k, DOCK_H * k, "Dock");
+    try s.dock.set_scale(k);
     try s.dock.set_role(proto.ROLE_DOCK);
     try s.dock.set_alpha(true);
     try s.dock.set_cursor(proto.CURSOR_ARROW);

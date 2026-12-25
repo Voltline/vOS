@@ -36,9 +36,10 @@
 #define CURSOR_RESOURCE 2U
 #define CURSOR_SIZE     64U
 
-// The framebuffer is sized for the largest mode the display may switch to.
-#define FB_MAX_W 1920U
-#define FB_MAX_H 1200U
+// The framebuffer is sized for the largest mode the display may switch to: room for a HiDPI
+// desktop at twice the points of a large Retina window (37 MiB).
+#define FB_MAX_W 3840U
+#define FB_MAX_H 2400U
 
 struct gpu_hdr {
     uint32_t type;

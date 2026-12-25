@@ -53,6 +53,7 @@ func palette() -> vector<u32> {
 }
 
 class Vterm {
+    let pad: int;       // around the cells, in pixels
     let conn: display.Connection;
     let win: display.Window;
     let font: text.Font;
@@ -118,7 +119,7 @@ class Vterm {
             if (!t.dirty[y]) { continue; }
             t.dirty[y] = false;
             this.draw_row(px, w, h, y);
-            this.win.damage_rect(0, PAD + y * this.chh, w, this.chh);
+            this.win.damage_rect(0, this.pad + y * this.chh, w, this.chh);
         }
         this.cursor_row = t.cy;
         if (this.view > 0) { this.draw_scrollbar(px, w, h); }
@@ -128,11 +129,11 @@ class Vterm {
     func draw_scrollbar(px: vector<u32>, w: int, h: int) {
         let t = this.t;
         let total = t.history_count + t.rows;
-        let track = h - 2 * PAD;
+        let track = h - 2 * this.pad;
         let size = max(8, track * t.rows / total);
         let first = t.history_count - this.view;   // The top visible line
-        let top = PAD + (track - size) * first / max(1, total - t.rows);
-        let x = w - PAD + 1;
+        let top = this.pad + (track - size) * first / max(1, total - t.rows);
+        let x = w - this.pad + 1;
         if (x + 2 > w) { return; }
         for (let y = top; y < top + size && y < h; y += 1) { px.span(y * w + x, 2).fill(u32(SCROLLBAR)); }
         this.win.damage_rect(x, 0, 2, h);
@@ -140,7 +141,7 @@ class Vterm {
 
     func draw_row(px: vector<u32>, w: int, h: int, y: int) {
         let t = this.t;
-        let top = PAD + y * this.chh;
+        let top = this.pad + y * this.chh;
         if (top + this.chh > h) { return; }
         let n = t.history_count - this.view + y;
         let g, start = t.line(n);
@@ -160,7 +161,7 @@ class Vterm {
             if ((at & term.WIDE) != 0) { cell_w = 2 * this.cw; }
             let block = show_cursor && x == t.cx && this.focused;
             if (block) { fg = bg; bg = u32(CURSOR); }
-            let left = PAD + x * this.cw;
+            let left = this.pad + x * this.cw;
             if (g.ch[i] == -1) { continue; }  // The right half of a double-width character
             for (let row = top; row < top + this.chh; row += 1) {
                 px.span(row * w + left, min(cell_w, w - left)).fill(bg);
@@ -260,8 +261,8 @@ class Vterm {
     }
 
     func resize(width: int, height: int) {
-        let cols = max(2, (width - 2 * PAD) / this.cw);
-        let rows = max(2, (height - 2 * PAD) / this.chh);
+        let cols = max(2, (width - 2 * this.pad) / this.cw);
+        let rows = max(2, (height - 2 * this.pad) / this.chh);
         let _ = this.win.resize(width, height);
         this.t.resize(cols, rows);
         unsafe { let _ = vd_pty_resize(i32(this.master), i32(rows), i32(cols)); }
@@ -396,9 +397,9 @@ class Vterm {
     // The cell under a pointer position: column, and absolute line
     func cell_at(x: int, y: int) -> (int, int) {
         let t = this.t;
-        let col = min(max((x - PAD) / this.cw, 0), t.cols - 1);
-        let row = min(max((y - PAD) / this.chh, 0), t.rows - 1);
-        if (y < PAD) { row = 0; }
+        let col = min(max((x - this.pad) / this.cw, 0), t.cols - 1);
+        let row = min(max((y - this.pad) / this.chh, 0), t.rows - 1);
+        if (y < this.pad) { row = 0; }
         return col, t.lines_saved - this.view + row;
     }
 
@@ -429,8 +430,8 @@ class Vterm {
 
     func report(button: int, pressed: bool, motion: bool, x: int, y: int) {
         let t = this.t;
-        let col = min(max((x - PAD) / this.cw, 0), t.cols - 1) + 1;
-        let row = min(max((y - PAD) / this.chh, 0), t.rows - 1) + 1;
+        let col = min(max((x - this.pad) / this.cw, 0), t.cols - 1) + 1;
+        let row = min(max((y - this.pad) / this.chh, 0), t.rows - 1) + 1;
         let b = button;
         if ((this.mods & 1) != 0) { b += 4; }
         if ((this.mods & 4) != 0) { b += 8; }
@@ -497,8 +498,8 @@ class Vterm {
     func pointer_motion(x: int, y: int) {
         let t = this.t;
         if (this.reporting()) {
-            let col = min(max((x - PAD) / this.cw, 0), t.cols - 1);
-            let row = min(max((y - PAD) / this.chh, 0), t.rows - 1);
+            let col = min(max((x - this.pad) / this.cw, 0), t.cols - 1);
+            let row = min(max((y - this.pad) / this.chh, 0), t.rows - 1);
             if (col == this.last_report_col && row == this.last_report_row) { return; }
             this.last_report_col = col;
             this.last_report_row = row;
@@ -512,8 +513,8 @@ class Vterm {
         }
         if (!this.selecting) { return; }
         // Dragging past the top or bottom edge scrolls the view
-        if (y < PAD && t.g == t.main) { this.scroll_view(1); }
-        else if (y >= PAD + t.rows * this.chh && this.view > 0) { this.scroll_view(-1); }
+        if (y < this.pad && t.g == t.main) { this.scroll_view(1); }
+        else if (y >= this.pad + t.rows * this.chh && this.view > 0) { this.scroll_view(-1); }
         let col = 0;
         let line = 0;
         col, line = this.cell_at(x, y);
@@ -722,14 +723,18 @@ func start() -> error {
         }
     }
     let v = new Vterm();
-    v.font = try text.open(text.MONO, size);
-    v.bold = try text.open(text.MONO_BOLD, size);
+    v.conn = try display.connect();
+    // Drawn pixel for pixel at the screen's scale
+    let k = v.conn.scale;
+    v.pad = PAD * k;
+    v.font = try text.open(text.MONO, size * k);
+    v.bold = try text.open(text.MONO_BOLD, size * k);
     v.cw = max(1, v.font.width("M"));
     v.chh = max(1, v.font.line_height());
     v.colors = palette();
     v.t = new term.Terminal(cols, rows);
-    v.conn = try display.connect();
-    v.win = try v.conn.create_window(cols * v.cw + 2 * PAD, rows * v.chh + 2 * PAD, "vterm");
+    v.win = try v.conn.create_window(cols * v.cw + 2 * v.pad, rows * v.chh + 2 * v.pad, "vterm");
+    try v.win.set_scale(k);
     let _ = v.win.set_cursor(proto.CURSOR_TEXT);
     let pid: i32 = 0;
     let master: i32 = -1;

@@ -24,12 +24,12 @@ pub const WATCH_WINDOWS = 6;    // from now on, TOPLEVEL and TOPLEVEL_GONE for e
 pub const ACTIVATE = 7;         // toplevel handle: show it if minimized, raise it, and give it the keyboard
 
 // Display events
-pub const WELCOME = 0;          // version, screen width, screen height
+pub const WELCOME = 0;          // version, screen width, screen height, scale (screen pixels per point)
 pub const ERROR = 1;            // object, code, message
 pub const DELETE_ID = 2;        // id
 pub const TOPLEVEL = 3;         // handle, state (TOPLEVEL_*), app id, title: a window appeared or changed
 pub const TOPLEVEL_GONE = 4;    // handle
-pub const SCREEN = 5;           // width, height: the screen changed size
+pub const SCREEN = 5;           // width, height, scale: the screen changed
 
 // State bits of TOPLEVEL
 pub const TOPLEVEL_FOCUSED = 1;
@@ -50,6 +50,8 @@ pub const WINDOW_SET_ROLE = 6;  // role (ROLE_*), before the first commit
 pub const WINDOW_SET_APP_ID = 7;    // app id: the program, for docks and window lists
 pub const WINDOW_SET_CURSOR = 8;    // shape (CURSOR_*) shown over the window's content
 pub const WINDOW_MINIMIZE = 9;
+pub const WINDOW_SET_SCALE = 10;    // pixels per point the buffers are drawn at (1 at first); the
+                                    // server enlarges buffers drawn below the screen's scale
 
 // Window roles. The shell's bars have no frame, stay above other windows, never take the
 // keyboard, and keep normal windows out of the screen edge they sit on.

@@ -6,6 +6,10 @@
 //     c.round_rect(0, 0, w, h, 12.0, u32(0xf6f6f6), 200);
 //     c.text(font, 10, 4, u32(0x1d1d1f), 255, "Hello");
 //     win.pixels().span().copy_from(c.px.span());
+//
+// On a HiDPI screen, new paint.Canvas(w * scale, h * scale) with c.scale = scale keeps every
+// position and size in points: the drawing methods multiply them by the scale. Fonts are then
+// opened at size * scale, and text_width() and line_height() give points.
 
 import text;
 
@@ -72,15 +76,21 @@ func corner_cover(dx: f64, dy: f64, r: f64) -> f64 {
 }
 
 pub class Canvas {
-    let w: int;
+    let w: int;         // in pixels
     let h: int;
     let px: vector<u32>;
+    let scale: int;     // pixels per point of the drawing methods' positions and sizes
 
     Canvas(w: int, h: int) {
         this.w = w;
         this.h = h;
         this.px = vector<u32>(w * h, u32(0));
+        this.scale = 1;
     }
+
+    // The width of s and the height of a line in font, in points
+    func text_width(font: text.Font, s: string) -> int { return font.width(s) / this.scale; }
+    func line_height(font: text.Font) -> int { return font.line_height() / this.scale; }
 
     func clear(pixel: u32) { this.px.span().fill(pixel); }
 
@@ -101,8 +111,13 @@ pub class Canvas {
     }
 
     // The same with a vertical gradient from top to bottom
-    func round_rect_shaded(x: int, y: int, w: int, h: int, radius: f64, top: u32, bottom: u32, alpha: int) {
-        let r = radius * 1.8;
+    func round_rect_shaded(px: int, py0: int, pw: int, ph: int, radius: f64, top: u32, bottom: u32, alpha: int) {
+        let k = this.scale;
+        let x = px * k;
+        let y = py0 * k;
+        let w = pw * k;
+        let h = ph * k;
+        let r = radius * 1.8 * f64(k);
         let half = f64(imin(w, h)) / 2.0;
         if (r > half) { r = half; }
         let x0 = f64(x);
@@ -127,7 +142,11 @@ pub class Canvas {
     }
 
     // A filled circle
-    func disc(cx: f64, cy: f64, r: f64, color: u32, alpha: int) {
+    func disc(pcx: f64, pcy: f64, pr: f64, color: u32, alpha: int) {
+        let k = f64(this.scale);
+        let cx = pcx * k;
+        let cy = pcy * k;
+        let r = pr * k;
         for (let y = imax(0, int(cy - r) - 1); y <= imin(this.h - 1, int(cy + r) + 1); y += 1) {
             for (let x = imax(0, int(cx - r) - 1); x <= imin(this.w - 1, int(cx + r) + 1); x += 1) {
                 let dx = f64(x) + 0.5 - cx;
@@ -138,7 +157,12 @@ pub class Canvas {
     }
 
     // A ring of the given thickness
-    func ring(cx: f64, cy: f64, r: f64, thick: f64, color: u32, alpha: int) {
+    func ring(pcx: f64, pcy: f64, pr: f64, pthick: f64, color: u32, alpha: int) {
+        let k = f64(this.scale);
+        let cx = pcx * k;
+        let cy = pcy * k;
+        let r = pr * k;
+        let thick = pthick * k;
         for (let y = imax(0, int(cy - r) - 1); y <= imin(this.h - 1, int(cy + r) + 1); y += 1) {
             for (let x = imax(0, int(cx - r) - 1); x <= imin(this.w - 1, int(cx + r) + 1); x += 1) {
                 let dx = f64(x) + 0.5 - cx;
@@ -154,8 +178,13 @@ pub class Canvas {
     }
 
     // A line with round ends, width pixels wide
-    func line(x0: f64, y0: f64, x1: f64, y1: f64, width: f64, color: u32, alpha: int) {
-        let half = width / 2.0;
+    func line(px0: f64, py0: f64, px1: f64, py1: f64, pwidth: f64, color: u32, alpha: int) {
+        let k = f64(this.scale);
+        let x0 = px0 * k;
+        let y0 = py0 * k;
+        let x1 = px1 * k;
+        let y1 = py1 * k;
+        let half = pwidth * k / 2.0;
         let vx = x1 - x0;
         let vy = y1 - y0;
         let len2 = vx * vx + vy * vy;
@@ -179,10 +208,12 @@ pub class Canvas {
     }
 
     // Text with its top left at (x, y); returns where it ends
-    func text(font: text.Font, x: int, y: int, color: u32, alpha: int, s: string) -> int {
+    func text(font: text.Font, tx: int, ty: int, color: u32, alpha: int, s: string) -> int {
+        let x = tx * this.scale;
+        let y = ty * this.scale;
         let tw = font.width(s) + 2;
         let th = font.line_height() + 2;
-        if (tw <= 2) { return x; }
+        if (tw <= 2) { return tx; }
         // The font library blends into opaque pixels: draw white on black and use that as coverage
         let mask = vector<u32>(tw * th, u32(0));
         let _ = font.draw(mask, tw, th, 1, 1, u32(0xffffff), s);
@@ -192,6 +223,6 @@ pub class Canvas {
                 if (k > 0) { this.blend(x + mx - 1, y + my - 1, color, alpha, f64(k) / 255.0); }
             }
         }
-        return x + tw - 2;
+        return tx + (tw - 2) / this.scale;
     }
 }
