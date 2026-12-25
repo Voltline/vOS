@@ -579,6 +579,28 @@ A windowed desktop for vOS, with the window server written in vLang. QEMU on the
 **Later:** an OpenGL ES 2.0/3.0 compatibility layer on Vitra, so ported programs and SDL2's renderer can use it, then compute shaders.
 
 
+### Phase 22: Conformance, Services, and Speed (Planned)
+
+Gemini develops this phase while Claude works on Phases 20 and 21; [work-split.md](work-split.md) assigns the steps and the files. It takes over items 2 and 4 of the Next Horizons below.
+
+**Step 1: conformance.** musl `libc-test` and the Open POSIX Test Suite are built for vOS and run on both architectures. Their pass rates are recorded here, and kernel failures are fixed, worst areas first.
+
+**Step 2: names and terminals.**
+- DNS servers from DHCP are written to `/etc/resolv.conf`, alongside `/etc/hosts`, with tests of `getaddrinfo`.
+- A terminfo database, so `TERM` values beyond the built-in ones work.
+
+**Step 3: remote access and privilege.**
+- Dropbear as the SSH server and client. Host keys are made on first boot, and the port is forwarded like telnet's.
+- OpenDoas, configured by `/etc/doas.conf`.
+
+**Step 4: faster native compiling.**
+- clang built at `-O2` with ThinLTO, linked with mimalloc.
+- Precompiled libc++ headers, with `-include-pch` documented.
+- clang's pages kept in the page cache between runs.
+- Timings measured before and after, against the numbers in section 7.
+
+**Step 5: more vLang commands.** `mv`, `rm`, `ln`, `du`, `df`, and a simple `grep`, which replace their BusyBox applets.
+
 
 
 ---
@@ -599,4 +621,4 @@ The target is the mandatory part of **POSIX.1-2024** plus threads, `mmap`, and j
 
 In parallel, first-party vLang tools keep replacing BusyBox applets, next `cp`, `mv`, `rm`, `sort`, and `find`.
 
-Known simplifications that remain: the TCP stack has no retransmission of data or congestion control and does not resend a SYN|ACK on its own, telnet sends passwords in the clear (it is forwarded only from the host's loopback address), and the `*_ALARM` clocks do not wake a suspended system (vOS does not suspend).
+Known simplifications that remain: telnet sends passwords in the clear (it is forwarded only from the host's loopback address), and the `*_ALARM` clocks do not wake a suspended system (vOS does not suspend).

@@ -21,3 +21,4 @@ Log in as `root` or `vos`; both passwords start as `vos` (change them with `pass
 
 - [Architecture Assessment and Long-Term System Roadmap](docs/architecture-and-roadmap.md)
 - [The vOS Display Protocol](docs/display-protocol.md)
+- [Work Split: Claude and Gemini](docs/work-split.md)
