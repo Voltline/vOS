@@ -82,6 +82,7 @@ POSIX_TEST_STAMP    := $(BUILD_DIR)/posix-test/run-posix-test.sh
 USER_DNS_TEST_ELF   := $(BUILD_DIR)/user_dns_test.elf
 USER_VPROF_ELF      := $(BUILD_DIR)/user_vprof.elf
 USER_KCOV_TEST_ELF  := $(BUILD_DIR)/user_kcov_test.elf
+USER_VTRACE_ELF     := $(BUILD_DIR)/user_vtrace.elf
 USER_VPLAY_ELF      := $(BUILD_DIR)/user_vplay.elf
 USER_SDL_AUDIO_TEST_ELF := $(BUILD_DIR)/user_sdl_audio_test.elf
 USER_SIMD_TEST_ELF  := $(BUILD_DIR)/user_simd_test.elf
@@ -207,6 +208,7 @@ KERNEL_C_SRCS := \
 	$(KERNEL_DIR)/core/smp.c \
 	$(KERNEL_DIR)/core/random.c \
 	$(KERNEL_DIR)/core/syscall.c \
+	$(KERNEL_DIR)/core/trace.c \
 	$(KERNEL_DIR)/mm/pmm.c \
 	$(KERNEL_DIR)/mm/vmm.c \
 	$(KERNEL_DIR)/mm/vma.c \
@@ -298,6 +300,7 @@ USER_ELFS := \
 	$(USER_DNS_TEST_ELF) \
 	$(USER_VPROF_ELF) \
 	$(USER_KCOV_TEST_ELF) \
+	$(USER_VTRACE_ELF) \
 	$(USER_VPLAY_ELF) \
 	$(USER_SDL_AUDIO_TEST_ELF) \
 	$(USER_SIMD_TEST_ELF) \
@@ -531,6 +534,10 @@ $(USER_VPROF_ELF): $(USER_DIR)/apps/vprof.c $(USER_DIR)/include/vos_fb.h $(MUSL_
 $(USER_KCOV_TEST_ELF): $(USER_DIR)/apps/kcov_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -o $@
+
+$(USER_VTRACE_ELF): $(USER_DIR)/apps/vtrace.c $(USER_DIR)/include/vos_trace.h $(MUSL_LIBC) $(BUILTINS_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I$(USER_DIR)/include $< -o $@
 
 $(DSP_HEADER): $(USER_DIR)/include/vos_dsp.h $(MUSL_LIBC)
 	@mkdir -p $(dir $@)
@@ -886,6 +893,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /usr/vos/bin/dns_test=$(USER_DNS_TEST_ELF) \
 		--file /usr/vos/bin/vprof=$(USER_VPROF_ELF) \
 		--file /usr/vos/bin/kcov_test=$(USER_KCOV_TEST_ELF) \
+		--file /usr/bin/vtrace=$(USER_VTRACE_ELF) \
 		--file /usr/bin/vplay=$(USER_VPLAY_ELF) \
 		--file /usr/vos/bin/sdl_audio_test=$(USER_SDL_AUDIO_TEST_ELF) \
 		--file /usr/vos/bin/simd_test=$(USER_SIMD_TEST_ELF) \

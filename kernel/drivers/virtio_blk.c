@@ -5,6 +5,7 @@
 #include "kernel.h"
 #include "mm.h"
 #include "smp.h"
+#include "trace.h"
 
 // QEMU virt VirtIO MMIO bus slots: 8 slots of 4 KiB starting at 0x10001000.
 #define VIRTIO_MMIO_SLOT_BASE  MMIO_VA(PLAT_VIRTIO_BASE)
@@ -244,6 +245,7 @@ static int virtio_blk_rw(uint64_t sector, void *buf, size_t len, bool is_write)
     vq_avail->idx++;
     mb();
 
+    TRACE(TRACE_BLK_SUBMIT, sector, len / VIRTIO_BLK_SECTOR_SIZE, is_write);
     mmio_write32(blk_base, REG_QUEUE_NOTIFY, 0);
 
     // Poll until device completes the request
@@ -251,6 +253,7 @@ static int virtio_blk_rw(uint64_t sector, void *buf, size_t len, bool is_write)
         mb();
     }
     vq_last_used_idx++;
+    TRACE(TRACE_BLK_DONE, sector, req_status, 0);
 
     uint32_t isr = mmio_read32(blk_base, REG_INTERRUPT_STATUS);
     if (isr) {

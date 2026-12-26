@@ -10,6 +10,7 @@
 #include "tty.h"
 #include "vfs.h"
 #include "virtio_mmio.h"
+#include "trace.h"
 
 static ssize_t null_read(struct vnode *vn, size_t offset, void *buf, size_t len, int flags)
 {
@@ -208,6 +209,7 @@ struct vnode *devfs_create_root(void)
     add_device(root, "kcov", MKDEV(10, 241), 0666, kcov_dev_ops());
     add_device(root, "tty", MKDEV(5, 0), 0666, &ctty_ops);
     add_device(root, "ptmx", MKDEV(5, 2), 0666, &ptmx_ops);
+    add_device(root, "trace", MKDEV(10, 240), 0600, trace_dev_ops()); // Kernel tracepoints (root)
 
     struct vnode *console = tty_console_node();
     console->ino = 900;

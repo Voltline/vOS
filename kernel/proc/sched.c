@@ -5,6 +5,7 @@
 #include "kernel.h"
 #include "mm.h"
 #include "syscall.h"
+#include "trace.h"
 
 struct spinlock proc_lock = SPINLOCK_INIT("proc");
 static uint64_t poll_generation = 0;
@@ -112,6 +113,11 @@ void sched_switch_locked(void)
     if (prev->state == PROC_RUNNING) {
         prev->state = PROC_RUNNABLE;
     }
+    if (next != prev) {
+        bool to_idle = next == c->idle;
+        TRACE(TRACE_SWITCH, to_idle ? 0 : next->pid, to_idle ? 0 : next->tgid,
+              prev->state == PROC_RUNNABLE ? 0 : prev->state);
+    }
     next->state = PROC_RUNNING;
     c->current = next;
     if (next == prev) {
@@ -193,6 +199,7 @@ void sched_wake_locked(struct process *p, int reason)
     p->wake_time = 0;
     p->wake_reason = reason;
     p->state = PROC_RUNNABLE;
+    TRACE(TRACE_WAKE, p->pid, p->tgid, reason);
     for (uint64_t h = 0; h < SMP_MAX_HARTS; h++) {
         struct cpu *c = smp_cpu_by_id(h);
         if (c->idle_waiting && (p->cpu_mask == 0 || (p->cpu_mask & (1UL << h)))) {

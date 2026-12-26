@@ -12,6 +12,7 @@
 #include "trap.h"
 #include "tty.h"
 #include "vfs.h"
+#include "trace.h"
 
 #define SYS_IO_BUF_MAX 4096
 #define MAX_RW_COUNT_SYS 0x7ffff000UL // Most one read or write transfers, as on Linux
@@ -2208,6 +2209,7 @@ void syscall_dispatch(struct trap_frame *f)
     const uint64_t a0 = arch_syscall_arg(f, 0), a1 = arch_syscall_arg(f, 1), a2 = arch_syscall_arg(f, 2);
     const uint64_t a3 = arch_syscall_arg(f, 3), a4 = arch_syscall_arg(f, 4), a5 = arch_syscall_arg(f, 5);
     long ret = -ENOSYS;
+    TRACE(TRACE_SYSCALL, sysno, a0, 0);
 
     switch (sysno) {
     case SYS_getcwd:
@@ -2872,6 +2874,7 @@ void syscall_dispatch(struct trap_frame *f)
     }
     }
 
+    TRACE(TRACE_SYSRET, sysno, ret, 0);
     arch_syscall_set_ret(f, (uint64_t)ret);
     proc_current()->restarting = false;
     proc_release_held();

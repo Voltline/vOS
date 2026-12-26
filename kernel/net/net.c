@@ -13,6 +13,7 @@
 #include "trap.h"
 #include "vfs.h"
 #include "virtio_net.h"
+#include "trace.h"
 
 // Default QEMU SLIRP user-net static configuration:
 //   Guest IP : 10.0.2.15
@@ -143,6 +144,7 @@ static int net_xmit(const void *frame, size_t len)
 {
     __atomic_fetch_add(&eth_tx_packets, 1, __ATOMIC_RELAXED);
     __atomic_fetch_add(&eth_tx_bytes, len, __ATOMIC_RELAXED);
+    TRACE(TRACE_NET_TX, len, 0, 0);
     return virtio_net_send(frame, len);
 }
 
@@ -1521,6 +1523,7 @@ bool net_poll(void)
         }
         __atomic_fetch_add(&eth_rx_packets, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&eth_rx_bytes, (uint64_t)n, __ATOMIC_RELAXED);
+        TRACE(TRACE_NET_RX, n, 0, 0);
         const struct eth_hdr *eth = (const struct eth_hdr *)frame;
         uint16_t etype = ntohs(eth->ethertype);
         const uint8_t *payload = frame + sizeof(struct eth_hdr);

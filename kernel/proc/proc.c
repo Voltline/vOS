@@ -10,6 +10,7 @@
 #include "smp.h"
 #include "syscall.h"
 #include "tty.h"
+#include "trace.h"
 
 struct process *proc_list;
 static struct process *proc_list_tail;
@@ -685,6 +686,7 @@ static void set_program(struct proc_group *g, const char *path, char *exe_path, 
         n++;
     }
     g->comm[n] = '\0';
+    trace_name(proc_current());
     char *old_cmdline = g->cmdline;
     char *old_path = g->exe_path;
     g->cmdline = cmdline;
@@ -993,6 +995,7 @@ static int proc_fork_impl(struct trap_frame *parent_tf, uint64_t flags, vaddr_t 
         }
     }
     ptrace_attach_child_locked(parent, child, flags);
+    trace_name(child);
     sched_wake_locked(child, 0);
     spin_unlock(&proc_lock);
     return child_pid;
@@ -1071,6 +1074,7 @@ int proc_clone(struct trap_frame *parent_tf, uint64_t flags, vaddr_t child_stack
         }
     }
     ptrace_attach_child_locked(parent, child, flags);
+    trace_name(child);
     sched_wake_locked(child, 0);
     spin_unlock(&proc_lock);
     return child_tid;
@@ -1580,6 +1584,7 @@ void proc_exit_thread(int wstatus)
     struct process *p = proc_current();
     struct proc_group *g = p->group;
     proc_release_held();
+    TRACE(TRACE_EXIT, p->tgid, wstatus, 0);
 
     exit_robust_list(p);
     kcov_task_exit(p);
@@ -1695,5 +1700,6 @@ void proc_set_comm(struct process *p, const char name[16])
     spin_lock(&proc_lock);
     memcpy(p->group->comm, name, sizeof(p->group->comm));
     p->group->comm[sizeof(p->group->comm) - 1] = '\0';
+    trace_name(p);
     spin_unlock(&proc_lock);
 }

@@ -11,6 +11,7 @@
 #include "smp.h"
 #include "syscall.h"
 #include "tty.h"
+#include "trace.h"
 
 void trap_enter(struct trap_frame *f, bool from_user)
 {
@@ -86,6 +87,7 @@ void trap_user_fault(struct trap_frame *f, enum user_fault kind, vaddr_t addr)
     default: {
         int access = kind == FAULT_PAGE_EXEC ? PROT_EXEC : kind == FAULT_PAGE_WRITE ? PROT_WRITE : PROT_READ;
         sig = mm_fault(proc_current()->group->mm, addr, access, &code);
+        TRACE(TRACE_FAULT, addr, access, sig);
         if (sig == 0) {
             return;
         }

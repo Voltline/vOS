@@ -22,13 +22,11 @@ func hand(c: paint.Canvas, cx: f64, cy: f64, turn: f64, length: f64, tail: f64, 
     c.line(cx - s * tail, cy + k * tail, cx + s * length, cy - k * length, width, color, 255);
 }
 
-// Draws in points, at the screen's scale
-func draw(win: display.Window, numbers: text.Font, small: text.Font) -> error {
+// Draws in points, at the screen's scale, into `c` (the window's size)
+func draw(win: display.Window, c: paint.Canvas, numbers: text.Font, small: text.Font) -> error {
     let k = win.conn.scale;
     let w = win.width / k;
     let h = win.height / k;
-    let c = new paint.Canvas(win.width, win.height);
-    c.scale = k;
     c.clear(u32(0xfff3f3f5));
     let r = f64(min(w, h - DATE_H)) / 2.0 - 12.0;
     let cx = f64(w) / 2.0;
@@ -93,20 +91,35 @@ func start() -> error {
     let win = try conn.create_window(SIZE * k, (SIZE + DATE_H) * k, "Clock");
     try win.set_scale(k);
     let began = std.time();
-    try draw(win, numbers, small);
+    // One canvas for the window's life, replaced only when the window changes size
+    let c = new paint.Canvas(win.width, win.height);
+    c.scale = k;
+    try draw(win, c, numbers, small);
+    let drawn = std.time();
     println("vclock: ready");
     while (limit < 0 || std.time() - began < limit) {
         let events = try conn.events(1000 - int(std.clock_ms()) % 1000);
+        let resized = false;
         for ev in events {
             match ev {
                 case Close(_) { return nil; }
                 case Configure(_, w, h) {
                     try win.resize(max(120 * k, w), max(140 * k, h));
+                    resized = true;
                 }
                 default { }
             }
         }
-        try draw(win, numbers, small);
+        // Other events (frame callbacks, focus, the pointer) change nothing on the face: redraw
+        // when the second turns or the size changes, not after every event
+        if (resized) {
+            c = new paint.Canvas(win.width, win.height);
+            c.scale = k;
+        }
+        if (resized || std.time() != drawn) {
+            try draw(win, c, numbers, small);
+            drawn = std.time();
+        }
     }
     return nil;
 }

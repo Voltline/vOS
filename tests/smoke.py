@@ -25,6 +25,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import fsckvfs  # noqa: E402
 
 ARCH = os.environ.get("VOS_ARCH", "riscv64")  # The Makefile passes ARCH as VOS_ARCH
+# QEMU's record/replay (VOS_RECORD=DIR) supports one CPU only: record single-hart runs
+if os.environ.get("VOS_RECORD"):
+    os.environ.setdefault("VOS_SMP", "1")
 TRIPLE = f"{ARCH}-unknown-linux-musl"
 LLC_ARCH_FLAGS = {
     "riscv64": "-march=riscv64 -mattr=+m,+a,+f,+d,+c",
@@ -337,8 +340,8 @@ BASH_COMMANDS = [(PROMPT, "stty -echo; bind 'set enable-bracketed-paste off'; se
 ] + ["exit"]
 BASH_REQUIRED = [f"<{i}:{want}:{i}>" for i, (_, want) in enumerate(BASH_CHECKS)]
 
-MM_COMMANDS = ["mm_test", "exit"]
-MM_REQUIRED = ["[TEST] mm_test: PASS"]
+MM_COMMANDS = ["mm_test", "asid_test", "exit"]
+MM_REQUIRED = ["[TEST] mm_test: PASS", "[TEST] asid_test: PASS"]
 
 PTY_COMMANDS = ["pty_test", "exit"]
 PTY_REQUIRED = ["[TEST] pty_test: PASS"]
@@ -1118,6 +1121,21 @@ SOUND_COMMANDS = [
 ]
 SOUND_REQUIRED = ["[INIT] VirtIO-snd ready:", "DSP_DEV=ok", "VPLAY_OK=1", "[TEST] sdl_audio: PASS (driver=vosdsp)"]
 
+# Kernel tracepoints (Phase 24, step 2): vtrace records a command and writes Chrome trace JSON.
+# The markers are printed with printf, so the echoed command line does not match them.
+TRACE_COMMANDS = [
+    (PROMPT, "vtrace record -o /tmp/t.json -- busybox ls /usr/bin > /dev/null 2> /tmp/t.txt; busybox cat /tmp/t.txt\n"),
+    (PROMPT, "busybox grep -q '\"cat\":\"syscall\"' /tmp/t.json && busybox grep -q '\"name\":\"getdents64\"' /tmp/t.json && "
+             "busybox grep -q '\"cat\":\"running\"' /tmp/t.json && busybox grep -q 'busybox' /tmp/t.json && "
+             "busybox tail -c 4 /tmp/t.json | busybox grep -q ']}' && busybox printf 'TRACE_%s\\n' JSON_OK\n"),
+    (PROMPT, "vtrace record -e blk,syscall -o /tmp/b.json -- busybox dd if=/dev/urandom of=/root/trace.bin bs=4096 count=32 2> /dev/null; "
+             "busybox rm /root/trace.bin; busybox grep -q '\"cat\":\"blk\"' /tmp/b.json && busybox printf 'TRACE_%s\\n' BLK_OK\n"),
+    (PROMPT, "su vos -c 'vtrace stat' 2>&1 | busybox grep -q 'run as root' && busybox printf 'TRACE_%s\\n' ROOT_ONLY\n"),
+    (PROMPT, "exit\n"),
+]
+TRACE_REQUIRED = ["vtrace: ", "system calls by time:", "getdents64", "threads by time on a hart:",
+                  "TRACE_JSON_OK", "TRACE_BLK_OK", "TRACE_ROOT_ONLY"]
+
 # Kernel sanitizers (Phase 24, step 1): opt-in group run against build/kernel-san.{elf,img}.
 SANITIZE_COMMANDS = [
     (PROMPT, "busybox cat /proc/vos/sanitizers\n"),
@@ -1209,6 +1227,7 @@ GROUPS = {
     "users": [(USERS_COMMANDS, USERS_REQUIRED)],
     "gui": [(GUI_COMMANDS, GUI_REQUIRED)],
     "sound": [(SOUND_COMMANDS, SOUND_REQUIRED)],
+    "trace": [(TRACE_COMMANDS, TRACE_REQUIRED)],
 }
 
 FORBIDDEN_MARKERS = ["PANIC:", "FAIL"]
@@ -1216,19 +1235,24 @@ BOOT_TIMEOUT = 60.0
 IDLE_TIMEOUT = 20.0  # Longest silent stretch in a healthy run is a few seconds
 
 
-def qemu_machine() -> list:
+def qemu_machine(record: bool = False) -> list:
     """The QEMU program and machine for ARCH; the kernel goes in with -kernel either way."""
     if ARCH == "aarch64":
-        # Native speed under the Hypervisor framework on Apple Silicon, else emulation
+        # Native speed under the Hypervisor framework on Apple Silicon, else emulation.
+        # Record/replay needs TCG.
         native = os.uname().sysname == "Darwin" and os.uname().machine == "arm64"
-        accel = os.environ.get("VOS_ACCEL", "hvf" if native else "tcg")
+        accel = "tcg" if record else os.environ.get("VOS_ACCEL", "hvf" if native else "tcg")
         cpu = "host" if accel in ("hvf", "kvm") else "cortex-a76"
         return ["qemu-system-aarch64", "-machine", "virt,gic-version=3", "-accel", accel, "-cpu", cpu]
     return ["qemu-system-riscv64", "-machine", "virt", "-cpu", "rv64,v=true", "-bios", "default"]
 
 
 def run_boot(kernel_elf: str, disk_img: str, commands: list, timeouts: tuple = (BOOT_TIMEOUT, IDLE_TIMEOUT),
-             gui: bool = False, sound_wav: str = "") -> str:
+             gui: bool = False, sound_wav: str = "", record: str = "") -> str:
+    """Boots once and drives the console. With `record` (a path prefix), QEMU records the run
+    (record/replay): PREFIX.rr is the event log, PREFIX.img the disk as it was at power-on,
+    PREFIX.kernel the kernel, PREFIX.json the command line, and PREFIX.log the console;
+    tests/replay.py PREFIX runs it again exactly."""
     global QMP_PATH, SSH_HOST_PORT
     commands = BOOT_PREFIX + list(commands) + BOOT_SUFFIX
     extra = []
@@ -1245,19 +1269,36 @@ def run_boot(kernel_elf: str, disk_img: str, commands: list, timeouts: tuple = (
         probe2.bind(("127.0.0.1", 0))
         ssh_port = probe2.getsockname()[1]
     SSH_HOST_PORT = ssh_port
+    drive = ["-drive", f"file={disk_img},format=raw,if=none,id=hd0"]
+    if record:
+        # The disk goes through blkreplay and the network through filter-replay, so both replay
+        # from the log; the disk as it is at power-on is kept for the replay to start from.
+        copy_image(disk_img, record + ".img")
+        shutil.copyfile(kernel_elf, record + ".kernel")  # A rebuild must not change the replay
+        kernel_elf = record + ".kernel"
+        drive = ["-drive", f"file={disk_img},format=raw,if=none,id=hd0-direct",
+                 "-drive", "driver=blkreplay,if=none,image=hd0-direct,id=hd0"]
+        # -seed fixes what QEMU itself randomizes, such as the device tree's rng-seed, which the
+        # event log does not hold: without it the guest's randomness differs in the replay
+        extra += ["-object", "filter-replay,id=replay0,netdev=net0",
+                  "-icount", f"shift=auto,rr=record,rrfile={record}.rr", "-seed", "1"]
+    argv = qemu_machine(bool(record)) + [
+        "-smp", os.environ.get("VOS_SMP", "2"),  # Harts and memory can be varied per run
+        "-m", os.environ.get("VOS_MEM", "512M"),
+        "-nographic",
+        "--no-reboot",
+    ] + drive + [
+        "-device", "virtio-blk-device,drive=hd0",
+        # 10.0.2.100:7 echoes what a connection sends: QEMU runs cat for each one.
+        "-netdev", f"user,id=net0,guestfwd=tcp:10.0.2.100:7-cmd:cat,hostfwd=tcp:127.0.0.1:{telnet_port}-:23,hostfwd=tcp:127.0.0.1:{ssh_port}-:22",
+        "-device", "virtio-net-device,netdev=net0",
+        "-kernel", os.path.abspath(kernel_elf),
+    ] + extra
+    if record:
+        with open(record + ".json", "w") as f:
+            json.dump({"argv": argv, "disk": disk_img, "arch": ARCH}, f, indent=1)
     proc = subprocess.Popen(
-        qemu_machine() + [
-            "-smp", os.environ.get("VOS_SMP", "2"),  # Harts and memory can be varied per run
-            "-m", os.environ.get("VOS_MEM", "512M"),
-            "-nographic",
-            "--no-reboot",
-            "-drive", f"file={disk_img},format=raw,if=none,id=hd0",
-            "-device", "virtio-blk-device,drive=hd0",
-            # 10.0.2.100:7 echoes what a connection sends: QEMU runs cat for each one.
-            "-netdev", f"user,id=net0,guestfwd=tcp:10.0.2.100:7-cmd:cat,hostfwd=tcp:127.0.0.1:{telnet_port}-:23,hostfwd=tcp:127.0.0.1:{ssh_port}-:22",
-            "-device", "virtio-net-device,netdev=net0",
-            "-kernel", kernel_elf,
-        ] + extra,
+        argv,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -1294,8 +1335,18 @@ def run_boot(kernel_elf: str, disk_img: str, commands: list, timeouts: tuple = (
         if len(steps) > len(BOOT_SUFFIX):
             output += f"\n<ended while waiting for {steps[0][0]!r}>\nFAIL"
     finally:
+        if record:
+            # QEMU completes the event log's header when it exits: let it shut down cleanly
+            proc.terminate()
+            try:
+                proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                pass
         proc.kill()
         proc.wait()
+    if record:
+        with open(record + ".log", "w") as f:
+            f.write(output)
     return output
 
 
@@ -1328,14 +1379,20 @@ def run_group(name: str, kernel_elf: str, disk_img: str) -> tuple[bool, str]:
         disk = os.path.join(tmp, "disk.img")
         copy_image(disk_img, disk)
         wav_path = os.path.join(tmp, "out.wav") if name == "sound" else ""
+        record_dir = os.environ.get("VOS_RECORD", "")
+        if record_dir:
+            os.makedirs(record_dir, exist_ok=True)
         boots = OPT_GROUPS[name] if name in OPT_GROUPS else GROUPS[name]
         for boot, (commands, required) in enumerate(boots, 1):
             expect_panic = (name, boot) in PANIC_BOOTS
+            record = os.path.join(os.path.abspath(record_dir), f"{name}-boot{boot}") if record_dir else ""
             timeouts = SLOW_GROUPS.get(name, (BOOT_TIMEOUT, IDLE_TIMEOUT))
             if expect_panic:
                 timeouts = (BOOT_TIMEOUT, 5.0)
+            if record:  # Recording runs under icount, a dozen times slower (fish starts slowly)
+                timeouts = (timeouts[0] * 12, timeouts[1] * 12)
             output = run_boot(kernel_elf, disk, commands, timeouts,
-                              gui=name in GUI_GROUPS, sound_wav=wav_path)
+                              gui=name in GUI_GROUPS, sound_wav=wav_path, record=record)
             bad = [] if expect_panic else [m for m in FORBIDDEN_MARKERS if m in output]
             base_req = [] if expect_panic else BOOT_REQUIRED
             missing = [m for m in base_req + required if m not in output]
