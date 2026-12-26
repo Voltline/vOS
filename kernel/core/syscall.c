@@ -19,6 +19,75 @@
 
 // ===== Files and directories =====
 
+static inline bool in_cap_mode(void)
+{
+    const struct process *p = proc_current();
+    return p && p->group && p->group->cap_mode;
+}
+
+static struct file *cap_fd_get(struct process *p, int fd, uint64_t need, int *err_out)
+{
+    struct file *f = proc_fd_get(p, fd);
+    if (!f) {
+        if (err_out) *err_out = -EBADF;
+        return NULL;
+    }
+    uint64_t rights = __atomic_load_n(&f->rights, __ATOMIC_ACQUIRE);
+    if ((rights & need) != need) {
+        if (err_out) *err_out = -ENOTCAPABLE;
+        return NULL;
+    }
+    if (err_out) *err_out = 0;
+    return f;
+}
+
+static long sys_cap_enter(void)
+{
+    struct process *p = proc_current();
+    if (!p || !p->group) {
+        return -EINVAL;
+    }
+    __atomic_store_n(&p->group->cap_mode, true, __ATOMIC_RELEASE);
+    return 0;
+}
+
+static long sys_cap_getmode(vaddr_t mode_va)
+{
+    unsigned int mode = in_cap_mode() ? 1U : 0U;
+    return copy_to_user(proc_current()->root_pt, mode_va, &mode, sizeof(mode)) ? 0 : -EFAULT;
+}
+
+static long sys_cap_rights_limit(int fd, uint64_t rights)
+{
+    if (rights & ~CAP_ALL) {
+        return -EINVAL;
+    }
+    struct file *f = proc_fd_get(proc_current(), fd);
+    if (!f) {
+        return -EBADF;
+    }
+    for (;;) {
+        uint64_t cur = __atomic_load_n(&f->rights, __ATOMIC_ACQUIRE);
+        if (rights & ~cur) {
+            return -ENOTCAPABLE;
+        }
+        if (__atomic_compare_exchange_n(&f->rights, &cur, rights, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return 0;
+        }
+    }
+}
+
+static long sys_cap_rights_get(int fd, vaddr_t rights_va)
+{
+    struct file *f = proc_fd_get(proc_current(), fd);
+    if (!f) {
+        return -EBADF;
+    }
+    uint64_t rights = __atomic_load_n(&f->rights, __ATOMIC_ACQUIRE);
+    return copy_to_user(proc_current()->root_pt, rights_va, &rights, sizeof(rights)) ? 0 : -EFAULT;
+}
+
 // Copy a path from user space into a new kernel buffer, which the caller frees.
 static int get_path(vaddr_t va, char **out)
 {
@@ -38,10 +107,17 @@ static int get_path(vaddr_t va, char **out)
     return 0;
 }
 
-// Resolve the directory argument of an *at() call. Absolute paths ignore it.
-static int get_dir(int dirfd, const char *path, struct vnode **out)
+// Resolve the directory argument of an *at() call. Absolute paths ignore it outside cap mode.
+static int get_dir_cap(int dirfd, const char *path, uint64_t need_rights,
+                       struct vnode **out, uint64_t *dir_rights_out)
 {
     *out = NULL;
+    if (dir_rights_out) {
+        *dir_rights_out = CAP_ALL;
+    }
+    if (in_cap_mode() && (dirfd == AT_FDCWD || path[0] == '/')) {
+        return -ECAPMODE;
+    }
     if (dirfd == AT_FDCWD || path[0] == '/') {
         return 0;
     }
@@ -52,14 +128,22 @@ static int get_dir(int dirfd, const char *path, struct vnode **out)
     if (f->vnode->type != VNODE_DIR) {
         return -ENOTDIR;
     }
+    uint64_t rights = __atomic_load_n(&f->rights, __ATOMIC_ACQUIRE);
+    if ((rights & need_rights) != need_rights) {
+        return -ENOTCAPABLE;
+    }
     *out = f->vnode;
+    if (dir_rights_out) {
+        *dir_rights_out = rights;
+    }
     return 0;
 }
 
-static int get_path_at(int dirfd, vaddr_t va, char **path, struct vnode **dir)
+static int get_path_at_cap(int dirfd, vaddr_t va, uint64_t need_rights,
+                           char **path, struct vnode **dir, uint64_t *dir_rights_out)
 {
     int err = get_path(va, path);
-    if (err == 0 && (err = get_dir(dirfd, *path, dir)) != 0) {
+    if (err == 0 && (err = get_dir_cap(dirfd, *path, need_rights, dir, dir_rights_out)) != 0) {
         kfree(*path);
     }
     return err;
@@ -67,7 +151,8 @@ static int get_path_at(int dirfd, vaddr_t va, char **path, struct vnode **dir)
 
 // Look up the vnode an *at() call refers to; the caller drops the reference. With AT_EMPTY_PATH
 // an empty path (or a NULL one, for utimensat) means `dirfd` itself.
-static int get_vnode_at(int dirfd, vaddr_t va, int flags, struct vnode **out)
+static int get_vnode_at_cap(int dirfd, vaddr_t va, int flags,
+                            uint64_t fd_rights, uint64_t lookup_rights, struct vnode **out)
 {
     char *path = NULL;
     int err = va ? get_path(va, &path) : 0;
@@ -77,21 +162,34 @@ static int get_vnode_at(int dirfd, vaddr_t va, int flags, struct vnode **out)
     if (!path || (path[0] == '\0' && (flags & AT_EMPTY_PATH))) {
         struct file *f = proc_fd_get(proc_current(), dirfd);
         if (f) {
-            *out = vnode_get(f->vnode);
+            uint64_t rights = __atomic_load_n(&f->rights, __ATOMIC_ACQUIRE);
+            if ((rights & fd_rights) != fd_rights) {
+                err = -ENOTCAPABLE;
+            } else {
+                *out = vnode_get(f->vnode);
+            }
         } else if (dirfd == AT_FDCWD) {
-            err = vfs_lookupat(NULL, ".", true, out);
+            if (in_cap_mode()) {
+                err = -ECAPMODE;
+            } else {
+                err = vfs_lookupat(NULL, ".", true, out);
+            }
         } else {
             err = -EBADF;
         }
     } else {
         struct vnode *dir = NULL;
-        err = get_dir(dirfd, path, &dir);
+        err = get_dir_cap(dirfd, path, lookup_rights, &dir, NULL);
         if (err == 0) {
             err = vfs_lookupat(dir, path, !(flags & AT_SYMLINK_NOFOLLOW), out);
         }
     }
     kfree(path);
     if (err == 0 && (*out)->type == VNODE_FD && !(flags & AT_SYMLINK_NOFOLLOW)) {
+        if (in_cap_mode()) {
+            vnode_put(*out);
+            return -ECAPMODE;
+        }
         struct file *f = proc_fd_get(proc_current(), (int)(*out)->rdev);
         vnode_put(*out);
         if (!f) {
@@ -102,8 +200,16 @@ static int get_vnode_at(int dirfd, vaddr_t va, int flags, struct vnode **out)
     return err;
 }
 
+static int get_vnode_at(int dirfd, vaddr_t va, int flags, struct vnode **out)
+{
+    return get_vnode_at_cap(dirfd, va, flags, CAP_FSTAT, CAP_LOOKUP, out);
+}
+
 static long sys_getcwd(vaddr_t buf_va, size_t size)
 {
+    if (in_cap_mode()) {
+        return -ECAPMODE;
+    }
     char *buf = (char *)kmalloc(VFS_PATH_MAX);
     long ret = vfs_getcwd(buf, size < VFS_PATH_MAX ? size : VFS_PATH_MAX);
     if (ret > 0 && !copy_to_user(proc_current()->root_pt, buf_va, buf, (size_t)ret)) {
@@ -131,6 +237,9 @@ static long change_dir(struct vnode *vn)
 
 static long sys_chdir(vaddr_t path_va)
 {
+    if (in_cap_mode()) {
+        return -ECAPMODE;
+    }
     struct vnode *vn = NULL;
     int err = get_vnode_at(AT_FDCWD, path_va, 0, &vn);
     return err != 0 ? err : change_dir(vn);
@@ -138,15 +247,16 @@ static long sys_chdir(vaddr_t path_va)
 
 static long sys_fchdir(int fd)
 {
-    struct file *f = proc_fd_get(proc_current(), fd);
-    return f ? change_dir(vnode_get(f->vnode)) : -EBADF;
+    int err = 0;
+    struct file *f = cap_fd_get(proc_current(), fd, CAP_FCHDIR, &err);
+    return f ? change_dir(vnode_get(f->vnode)) : err;
 }
 
 static long sys_mkdirat(int dirfd, vaddr_t path_va, uint32_t mode)
 {
     char *path;
     struct vnode *dir;
-    int err = get_path_at(dirfd, path_va, &path, &dir);
+    int err = get_path_at_cap(dirfd, path_va, CAP_LOOKUP | CAP_CREATE, &path, &dir, NULL);
     if (err == 0) {
         err = vfs_mkdirat(dir, path, mode);
         kfree(path);
@@ -158,7 +268,7 @@ static long sys_mknodat(int dirfd, vaddr_t path_va, uint32_t mode, uint64_t dev)
 {
     char *path;
     struct vnode *dir;
-    int err = get_path_at(dirfd, path_va, &path, &dir);
+    int err = get_path_at_cap(dirfd, path_va, CAP_LOOKUP | CAP_CREATE, &path, &dir, NULL);
     if (err == 0) {
         err = vfs_mknodat(dir, path, mode, dev);
         kfree(path);
@@ -170,7 +280,7 @@ static long sys_unlinkat(int dirfd, vaddr_t path_va, int flags)
 {
     char *path;
     struct vnode *dir;
-    int err = get_path_at(dirfd, path_va, &path, &dir);
+    int err = get_path_at_cap(dirfd, path_va, CAP_LOOKUP | CAP_UNLINKAT, &path, &dir, NULL);
     if (err == 0) {
         err = vfs_unlinkat(dir, path, (flags & AT_REMOVEDIR) != 0);
         kfree(path);
@@ -187,7 +297,7 @@ static long sys_symlinkat(vaddr_t target_va, int dirfd, vaddr_t path_va)
     if (err != 0) {
         return err;
     }
-    err = get_path_at(dirfd, path_va, &path, &dir);
+    err = get_path_at_cap(dirfd, path_va, CAP_LOOKUP | CAP_CREATE, &path, &dir, NULL);
     if (err == 0) {
         err = vfs_symlinkat(target, dir, path);
         kfree(path);
@@ -201,11 +311,13 @@ struct path_pair {
     struct vnode *old_dir, *new_dir;
 };
 
-static int get_path_pair(int olddirfd, vaddr_t old_va, int newdirfd, vaddr_t new_va, struct path_pair *pp)
+static int get_path_pair_cap(int olddirfd, vaddr_t old_va, uint64_t old_need,
+                             int newdirfd, vaddr_t new_va, uint64_t new_need,
+                             struct path_pair *pp)
 {
-    int err = get_path_at(olddirfd, old_va, &pp->old_path, &pp->old_dir);
+    int err = get_path_at_cap(olddirfd, old_va, old_need, &pp->old_path, &pp->old_dir, NULL);
     if (err == 0) {
-        err = get_path_at(newdirfd, new_va, &pp->new_path, &pp->new_dir);
+        err = get_path_at_cap(newdirfd, new_va, new_need, &pp->new_path, &pp->new_dir, NULL);
         if (err != 0) {
             kfree(pp->old_path);
         }
@@ -216,7 +328,8 @@ static int get_path_pair(int olddirfd, vaddr_t old_va, int newdirfd, vaddr_t new
 static long sys_linkat(int olddirfd, vaddr_t old_va, int newdirfd, vaddr_t new_va, int flags)
 {
     struct path_pair pp;
-    int err = get_path_pair(olddirfd, old_va, newdirfd, new_va, &pp);
+    int err = get_path_pair_cap(olddirfd, old_va, CAP_LOOKUP,
+                                newdirfd, new_va, CAP_LOOKUP | CAP_CREATE, &pp);
     if (err == 0) {
         err = vfs_linkat(pp.old_dir, pp.old_path, pp.new_dir, pp.new_path, (flags & AT_SYMLINK_FOLLOW) != 0);
         kfree(pp.old_path);
@@ -231,7 +344,8 @@ static long sys_renameat2(int olddirfd, vaddr_t old_va, int newdirfd, vaddr_t ne
         return -EINVAL;
     }
     struct path_pair pp;
-    int err = get_path_pair(olddirfd, old_va, newdirfd, new_va, &pp);
+    int err = get_path_pair_cap(olddirfd, old_va, CAP_LOOKUP | CAP_RENAMEAT,
+                                newdirfd, new_va, CAP_LOOKUP | CAP_RENAMEAT, &pp);
     if (err == 0) {
         err = vfs_renameat(pp.old_dir, pp.old_path, pp.new_dir, pp.new_path, flags != 0);
         kfree(pp.old_path);
@@ -262,6 +376,9 @@ static long sys_readlinkat(int dirfd, vaddr_t path_va, vaddr_t buf_va, size_t si
 
 static long sys_truncate(vaddr_t path_va, int64_t length)
 {
+    if (in_cap_mode()) {
+        return -ECAPMODE;
+    }
     if (length < 0) {
         return -EINVAL;
     }
@@ -279,9 +396,10 @@ static long sys_truncate(vaddr_t path_va, int64_t length)
 
 static long sys_ftruncate(int fd, int64_t length)
 {
-    struct file *f = proc_fd_get(proc_current(), fd);
+    int err = 0;
+    struct file *f = cap_fd_get(proc_current(), fd, CAP_FTRUNCATE, &err);
     if (!f) {
-        return -EBADF;
+        return err;
     }
     if (length < 0 || (f->flags & O_ACCMODE) == O_RDONLY) {
         return -EINVAL;
@@ -323,8 +441,12 @@ static long sys_faccessat(int dirfd, vaddr_t path_va, int mode, int flags)
 
 static long set_attr_at(int dirfd, vaddr_t path_va, int flags, const struct vattr *attr, bool times_now)
 {
+    uint64_t fd_rights = 0;
+    if (attr->set_mode) fd_rights |= CAP_FCHMOD;
+    if (attr->set_uid || attr->set_gid) fd_rights |= CAP_FCHOWN;
+    if (attr->set_atime || attr->set_mtime) fd_rights |= CAP_FUTIMES;
     struct vnode *vn = NULL;
-    long ret = get_vnode_at(dirfd, path_va, flags, &vn);
+    long ret = get_vnode_at_cap(dirfd, path_va, flags, fd_rights, CAP_LOOKUP | fd_rights, &vn);
     if (ret == 0) {
         ret = vfs_setattr(vn, attr, times_now);
         vnode_put(vn);
@@ -371,6 +493,9 @@ static long copy_statfs(struct vnode *vn, vaddr_t buf_va)
 
 static long sys_statfs(vaddr_t path_va, vaddr_t buf_va)
 {
+    if (in_cap_mode()) {
+        return -ECAPMODE;
+    }
     struct vnode *vn = NULL;
     long ret = get_vnode_at(AT_FDCWD, path_va, 0, &vn);
     if (ret == 0) {
@@ -382,8 +507,9 @@ static long sys_statfs(vaddr_t path_va, vaddr_t buf_va)
 
 static long sys_fstatfs(int fd, vaddr_t buf_va)
 {
-    struct file *f = proc_fd_get(proc_current(), fd);
-    return f ? copy_statfs(f->vnode, buf_va) : -EBADF;
+    int err = 0;
+    struct file *f = cap_fd_get(proc_current(), fd, CAP_FSTAT, &err);
+    return f ? copy_statfs(f->vnode, buf_va) : err;
 }
 
 // ===== Credentials =====
@@ -534,9 +660,26 @@ static long sys_sched_rr_get_interval(int tid, vaddr_t ts_va)
 
 static long sys_openat(int dirfd, vaddr_t path_va, int flags, uint32_t mode)
 {
+    uint64_t need = CAP_LOOKUP;
+    int acc = flags & O_ACCMODE;
+    if (!(flags & O_PATH)) {
+        if (acc == O_RDONLY || acc == O_RDWR) {
+            need |= CAP_READ;
+        }
+        if (acc == O_WRONLY || acc == O_RDWR) {
+            need |= CAP_WRITE;
+        }
+        if (flags & O_CREAT) {
+            need |= CAP_CREATE;
+        }
+        if (flags & O_TRUNC) {
+            need |= CAP_FTRUNCATE;
+        }
+    }
     char *path;
     struct vnode *dir;
-    int err = get_path_at(dirfd, path_va, &path, &dir);
+    uint64_t dir_rights = CAP_ALL;
+    int err = get_path_at_cap(dirfd, path_va, need, &path, &dir, &dir_rights);
     if (err != 0) {
         return err;
     }
@@ -545,6 +688,9 @@ static long sys_openat(int dirfd, vaddr_t path_va, int flags, uint32_t mode)
     kfree(path);
     if (err != 0) {
         return err;
+    }
+    if (dir) {
+        f->rights &= dir_rights;
     }
     int fd = proc_fd_alloc_flags(proc_current(), f, (flags & O_CLOEXEC) ? FD_CLOEXEC : 0);
     if (fd < 0) {
@@ -607,16 +753,27 @@ static long sys_fcntl(int fd, int cmd, uint64_t arg)
     case 2: // F_SETFD
         return proc_fd_set_flags(p, fd, (uint8_t)arg);
     case 3: // F_GETFL
-        return f->flags;
-    case 4: // F_SETFL
+    case 4: { // F_SETFL
+        uint64_t rights = __atomic_load_n(&f->rights, __ATOMIC_ACQUIRE);
+        if (!(rights & CAP_FCNTL)) {
+            return -ENOTCAPABLE;
+        }
+        if (cmd == 3) {
+            return f->flags;
+        }
         f->flags = (f->flags & O_ACCMODE) | ((int)arg & (O_APPEND | O_NONBLOCK));
         return 0;
+    }
     case 5:  // F_GETLK
     case 6:  // F_SETLK
     case 7:  // F_SETLKW
     case 36: // F_OFD_GETLK
     case 37: // F_OFD_SETLK
     case 38: { // F_OFD_SETLKW
+        uint64_t rights = __atomic_load_n(&f->rights, __ATOMIC_ACQUIRE);
+        if (!(rights & CAP_FLOCK)) {
+            return -ENOTCAPABLE;
+        }
         bool ofd = cmd >= 36;
         int op = ofd ? cmd - 36 : cmd - 5;
         struct linux_flock fl;
@@ -630,9 +787,16 @@ static long sys_fcntl(int fd, int cmd, uint64_t arg)
         return ret;
     }
     case 1033: // F_ADD_SEALS
-        return add_seals(f, (uint32_t)arg);
-    case 1034: // F_GET_SEALS
+    case 1034: { // F_GET_SEALS
+        uint64_t rights = __atomic_load_n(&f->rights, __ATOMIC_ACQUIRE);
+        if (!(rights & CAP_FCNTL)) {
+            return -ENOTCAPABLE;
+        }
+        if (cmd == 1033) {
+            return add_seals(f, (uint32_t)arg);
+        }
         return (f->vnode->seals & VNODE_SEALABLE) ? (long)(f->vnode->seals & F_SEAL_ALL) : -EINVAL;
+    }
     default:
         return -EINVAL;
     }
@@ -709,9 +873,10 @@ static long sys_pipe2(vaddr_t pipefd_va, int flags)
 static long sys_getdents64(int fd, vaddr_t buf_va, size_t count)
 {
     struct process *p = proc_current();
-    struct file *f = proc_fd_get(p, fd);
+    int err = 0;
+    struct file *f = cap_fd_get(p, fd, CAP_READ, &err);
     if (!f) {
-        return -EBADF;
+        return err;
     }
     if (count == 0) {
         return 0;
@@ -730,9 +895,10 @@ static long sys_getdents64(int fd, vaddr_t buf_va, size_t count)
 
 static long sys_lseek(int fd, int64_t offset, int whence)
 {
-    struct file *f = proc_fd_get(proc_current(), fd);
+    int err = 0;
+    struct file *f = cap_fd_get(proc_current(), fd, CAP_SEEK, &err);
     if (!f) {
-        return -EBADF;
+        return err;
     }
     return vfs_lseek(f, offset, whence);
 }
@@ -742,9 +908,10 @@ static long sys_lseek(int fd, int64_t offset, int whence)
 static long read_common(int fd, vaddr_t buf_va, size_t count, bool positioned, size_t offset)
 {
     struct process *p = proc_current();
-    struct file *f = proc_fd_get(p, fd);
+    int cap_err = 0;
+    struct file *f = cap_fd_get(p, fd, CAP_READ | (positioned ? CAP_SEEK : 0), &cap_err);
     if (!f) {
-        return -EBADF;
+        return cap_err;
     }
     if (positioned && f->vnode->type != VNODE_FILE && !vfs_seekable_device(f->vnode)) {
         return -ESPIPE;
@@ -782,9 +949,10 @@ static long read_common(int fd, vaddr_t buf_va, size_t count, bool positioned, s
 static long write_common(int fd, vaddr_t buf_va, size_t count, bool positioned, size_t offset)
 {
     struct process *p = proc_current();
-    struct file *f = proc_fd_get(p, fd);
+    int cap_err = 0;
+    struct file *f = cap_fd_get(p, fd, CAP_WRITE | (positioned ? CAP_SEEK : 0), &cap_err);
     if (!f) {
-        return -EBADF;
+        return cap_err;
     }
     if (positioned && f->vnode->type != VNODE_FILE && !vfs_seekable_device(f->vnode)) {
         return -ESPIPE;
@@ -826,6 +994,9 @@ static long write_common(int fd, vaddr_t buf_va, size_t count, bool positioned, 
 
 static long sys_mount(vaddr_t source_va, vaddr_t target_va, vaddr_t type_va, unsigned long flags, vaddr_t data_va)
 {
+    if (in_cap_mode()) {
+        return -ECAPMODE;
+    }
     char *source = NULL, *target = NULL, *type = NULL, *data = NULL;
     int err = get_path(target_va, &target);
     if (err == 0 && source_va) {
@@ -849,6 +1020,9 @@ static long sys_mount(vaddr_t source_va, vaddr_t target_va, vaddr_t type_va, uns
 
 static long sys_umount2(vaddr_t target_va, int flags)
 {
+    if (in_cap_mode()) {
+        return -ECAPMODE;
+    }
     char *target = NULL;
     int err = get_path(target_va, &target);
     if (err == 0) {
@@ -860,6 +1034,9 @@ static long sys_umount2(vaddr_t target_va, int flags)
 
 static long sys_chroot(vaddr_t path_va)
 {
+    if (in_cap_mode()) {
+        return -ECAPMODE;
+    }
     struct vnode *vn = NULL;
     int err = get_vnode_at(AT_FDCWD, path_va, 0, &vn);
     return err != 0 ? err : vfs_chroot(vn);
@@ -867,6 +1044,9 @@ static long sys_chroot(vaddr_t path_va)
 
 static long sys_inotify_add_watch(int fd, vaddr_t path_va, uint32_t mask)
 {
+    if (in_cap_mode()) {
+        return -ECAPMODE;
+    }
     struct file *f = proc_fd_get(proc_current(), fd);
     if (!f) {
         return -EBADF;
@@ -946,9 +1126,13 @@ static long move_bytes(struct file *in, int64_t *in_pos, struct file *out, int64
 static long sys_splice(int fd_in, vaddr_t off_in_va, int fd_out, vaddr_t off_out_va, size_t len, unsigned flags)
 {
     struct process *p = proc_current();
-    struct file *in = proc_fd_get(p, fd_in);
-    struct file *out = proc_fd_get(p, fd_out);
-    if (!in || !out || (in->flags & O_ACCMODE) == O_WRONLY || (out->flags & O_ACCMODE) == O_RDONLY) {
+    int in_err = 0, out_err = 0;
+    struct file *in = cap_fd_get(p, fd_in, CAP_READ, &in_err);
+    struct file *out = cap_fd_get(p, fd_out, CAP_WRITE, &out_err);
+    if (!in || !out) {
+        return !in ? in_err : out_err;
+    }
+    if ((in->flags & O_ACCMODE) == O_WRONLY || (out->flags & O_ACCMODE) == O_RDONLY) {
         return -EBADF;
     }
     bool in_pipe = in->vnode->type == VNODE_PIPE;
@@ -982,9 +1166,13 @@ static long sys_copy_file_range(int fd_in, vaddr_t off_in_va, int fd_out, vaddr_
                                 unsigned flags)
 {
     struct process *p = proc_current();
-    struct file *in = proc_fd_get(p, fd_in);
-    struct file *out = proc_fd_get(p, fd_out);
-    if (!in || !out || (in->flags & O_ACCMODE) == O_WRONLY || (out->flags & O_ACCMODE) == O_RDONLY ||
+    int in_err = 0, out_err = 0;
+    struct file *in = cap_fd_get(p, fd_in, CAP_READ, &in_err);
+    struct file *out = cap_fd_get(p, fd_out, CAP_WRITE, &out_err);
+    if (!in || !out) {
+        return !in ? in_err : out_err;
+    }
+    if ((in->flags & O_ACCMODE) == O_WRONLY || (out->flags & O_ACCMODE) == O_RDONLY ||
         (out->flags & O_APPEND)) {
         return -EBADF;
     }
@@ -1042,9 +1230,13 @@ static long sys_copy_file_range(int fd_in, vaddr_t off_in_va, int fd_out, vaddr_
 static long sys_sendfile(int out_fd, int in_fd, vaddr_t off_va, size_t count)
 {
     struct process *p = proc_current();
-    struct file *in = proc_fd_get(p, in_fd);
-    struct file *out = proc_fd_get(p, out_fd);
-    if (!in || !out || (in->flags & O_ACCMODE) == O_WRONLY || (out->flags & O_ACCMODE) == O_RDONLY) {
+    int in_err = 0, out_err = 0;
+    struct file *in = cap_fd_get(p, in_fd, CAP_READ, &in_err);
+    struct file *out = cap_fd_get(p, out_fd, CAP_WRITE, &out_err);
+    if (!in || !out) {
+        return !in ? in_err : out_err;
+    }
+    if ((in->flags & O_ACCMODE) == O_WRONLY || (out->flags & O_ACCMODE) == O_RDONLY) {
         return -EBADF;
     }
     if (in->vnode->type != VNODE_FILE || (out->flags & O_APPEND)) {
@@ -1111,8 +1303,12 @@ static long sys_readv(int fd, vaddr_t iov_va, int iovcnt)
         return -EINVAL;
     }
     struct process *p = proc_current();
-    struct file *f = proc_fd_get(p, fd);
-    if (f && f->vnode->type == VNODE_SOCKET) {
+    int cap_err = 0;
+    struct file *f = cap_fd_get(p, fd, CAP_READ, &cap_err);
+    if (!f) {
+        return cap_err;
+    }
+    if (f->vnode->type == VNODE_SOCKET) {
         return socket_rwv(f, iov_va, iovcnt, false);
     }
     long total = 0;
@@ -1141,9 +1337,10 @@ static long sys_readv(int fd, vaddr_t iov_va, int iovcnt)
 static long write_gathered(int fd, const struct iovec *iov, int iovcnt, size_t bytes)
 {
     struct process *p = proc_current();
-    struct file *f = proc_fd_get(p, fd);
+    int cap_err = 0;
+    struct file *f = cap_fd_get(p, fd, CAP_WRITE, &cap_err);
     if (!f) {
-        return -EBADF;
+        return cap_err;
     }
     uint8_t *kbuf = (uint8_t *)kmalloc(bytes);
     size_t used = 0;
@@ -1170,8 +1367,12 @@ static long sys_writev(int fd, vaddr_t iov_va, int iovcnt)
         return -EINVAL;
     }
     struct process *p = proc_current();
-    struct file *f = proc_fd_get(p, fd);
-    if (f && f->vnode->type == VNODE_SOCKET) {
+    int cap_err = 0;
+    struct file *f = cap_fd_get(p, fd, CAP_WRITE, &cap_err);
+    if (!f) {
+        return cap_err;
+    }
+    if (f->vnode->type == VNODE_SOCKET) {
         return socket_rwv(f, iov_va, iovcnt, true);
     }
     struct iovec small[8];
@@ -1218,8 +1419,9 @@ static long sys_pwrite64(int fd, vaddr_t buf_va, size_t count, int64_t offset)
 
 static long sys_fstat(int fd, vaddr_t stat_va)
 {
-    struct file *f = proc_fd_get(proc_current(), fd);
-    return f ? copy_stat(f->vnode, stat_va) : -EBADF;
+    int err = 0;
+    struct file *f = cap_fd_get(proc_current(), fd, CAP_FSTAT, &err);
+    return f ? copy_stat(f->vnode, stat_va) : err;
 }
 
 static long sys_ioctl(int fd, unsigned long req, vaddr_t arg_va)
@@ -1235,6 +1437,10 @@ static long sys_ioctl(int fd, unsigned long req, vaddr_t arg_va)
     case FIONCLEX:
         return proc_fd_set_flags(p, fd, req == FIOCLEX ? FD_CLOEXEC : 0);
     case FIONBIO: {
+        uint64_t rights = __atomic_load_n(&f->rights, __ATOMIC_ACQUIRE);
+        if (!(rights & CAP_IOCTL)) {
+            return -ENOTCAPABLE;
+        }
         int32_t on = 0;
         if (!copy_from_user(p->root_pt, &on, arg_va, sizeof(on))) {
             return -EFAULT;
@@ -1244,6 +1450,10 @@ static long sys_ioctl(int fd, unsigned long req, vaddr_t arg_va)
     }
     default:
         break;
+    }
+    uint64_t rights = __atomic_load_n(&f->rights, __ATOMIC_ACQUIRE);
+    if (!(rights & CAP_IOCTL)) {
+        return -ENOTCAPABLE;
     }
     const struct vnode_ops *ops = f->vnode->ops;
     return ops && ops->ioctl ? ops->ioctl(f->vnode, req, arg_va) : -ENOTTY;
@@ -1360,6 +1570,10 @@ static long sys_epoll_ctl(int epfd, int op, int fd, vaddr_t event_va)
     struct file *target = proc_fd_get(p, fd);
     if (!epf || !target) {
         return -EBADF;
+    }
+    if (op != EPOLL_CTL_DEL &&
+        !(__atomic_load_n(&target->rights, __ATOMIC_ACQUIRE) & CAP_EVENT)) {
+        return -ENOTCAPABLE;
     }
     return epoll_ctl(epf, op, fd, target, op == EPOLL_CTL_DEL ? NULL : &ev);
 }
@@ -1643,6 +1857,9 @@ static int get_exec_args(struct exec_args *a, vaddr_t path_va, vaddr_t argv_va, 
 
 static long sys_execve(struct trap_frame *tf, vaddr_t path_va, vaddr_t argv_va, vaddr_t envp_va)
 {
+    if (in_cap_mode()) {
+        return -ECAPMODE;
+    }
     struct exec_args a;
     long ret = get_exec_args(&a, path_va, argv_va, envp_va);
     if (ret == 0) {
@@ -1656,8 +1873,22 @@ static long sys_mmap(vaddr_t addr, size_t len, int prot, int flags, int fd, int6
 {
     struct process *p = proc_current();
     struct file *f = NULL;
-    if (!(flags & MAP_ANONYMOUS) && !(f = proc_fd_get(p, fd))) {
-        return -EBADF;
+    if (!(flags & MAP_ANONYMOUS)) {
+        uint64_t need = 0;
+        if (prot & PROT_READ) {
+            need |= CAP_MMAP_R;
+        }
+        if ((prot & PROT_WRITE) && (flags & MAP_SHARED)) {
+            need |= CAP_MMAP_W;
+        }
+        if (prot & PROT_EXEC) {
+            need |= CAP_MMAP_X;
+        }
+        int err = 0;
+        f = cap_fd_get(p, fd, need, &err);
+        if (!f) {
+            return err;
+        }
     }
     return mm_mmap(p->group->mm, addr, len, prot, flags, f, offset);
 }
@@ -1666,6 +1897,9 @@ static char hostname[65] = "vos-rv64";
 
 static long sys_sethostname(vaddr_t name_va, size_t len)
 {
+    if (in_cap_mode()) {
+        return -ECAPMODE;
+    }
     char name[65] = {0};
     if (proc_current()->group->euid != 0) {
         return -EPERM;
@@ -2002,6 +2236,9 @@ static long sys_sysinfo(vaddr_t info_va)
 
 static long sys_reboot(uint32_t magic, uint32_t cmd)
 {
+    if (in_cap_mode()) {
+        return -ECAPMODE;
+    }
     if (proc_current()->group->euid != 0) {
         return -EPERM;
     }
@@ -2162,6 +2399,9 @@ static long sys_prctl(int option, uint64_t arg2)
 
 static long sys_vos_spawn_common(vaddr_t path_va, vaddr_t argv_va, vaddr_t envp_va)
 {
+    if (in_cap_mode()) {
+        return -ECAPMODE;
+    }
     struct exec_args a;
     long ret = get_exec_args(&a, path_va, argv_va, envp_va);
     if (ret == 0) {
@@ -2262,8 +2502,9 @@ void syscall_dispatch(struct trap_frame *f)
         ret = sys_fchdir((int)a0);
         break;
     case SYS_flock: {
-        struct file *file = proc_fd_get(proc_current(), (int)a0);
-        ret = file ? lock_flock(file, (int)a1) : -EBADF;
+        int err = 0;
+        struct file *file = cap_fd_get(proc_current(), (int)a0, CAP_FLOCK, &err);
+        ret = file ? lock_flock(file, (int)a1) : err;
         break;
     }
     case SYS_fchmod: {
@@ -2303,8 +2544,9 @@ void syscall_dispatch(struct trap_frame *f)
     case SYS_fsync:
     case SYS_fdatasync:
     {
-        struct file *file = proc_fd_get(proc_current(), (int)a0);
-        ret = file ? vfs_fsync(file->vnode) : -EBADF;
+        int err = 0;
+        struct file *file = cap_fd_get(proc_current(), (int)a0, CAP_FSYNC, &err);
+        ret = file ? vfs_fsync(file->vnode) : err;
     }
         break;
     case SYS_sync:
@@ -2354,6 +2596,10 @@ void syscall_dispatch(struct trap_frame *f)
     }
     case SYS_mq_open:
     case SYS_mq_unlink: {
+        if (in_cap_mode()) {
+            ret = -ECAPMODE;
+            break;
+        }
         char *name = NULL;
         ret = get_path((vaddr_t)a0, &name);
         if (ret == 0) {
@@ -2376,7 +2622,7 @@ void syscall_dispatch(struct trap_frame *f)
         ret = mq_getsetattr_kernel((int)a0, (vaddr_t)a1, (vaddr_t)a2);
         break;
     case SYS_shmget:
-        ret = ipc_shmget((int32_t)a0, (size_t)a1, (int)a2);
+        ret = in_cap_mode() ? -ECAPMODE : ipc_shmget((int32_t)a0, (size_t)a1, (int)a2);
         break;
     case SYS_shmat:
         ret = ipc_shmat((int)a0, (vaddr_t)a1, (int)a2);
@@ -2388,7 +2634,7 @@ void syscall_dispatch(struct trap_frame *f)
         ret = ipc_shmctl((int)a0, (int)a1, (vaddr_t)a2);
         break;
     case SYS_msgget:
-        ret = ipc_msgget((int32_t)a0, (int)a1);
+        ret = in_cap_mode() ? -ECAPMODE : ipc_msgget((int32_t)a0, (int)a1);
         break;
     case SYS_msgsnd:
         ret = ipc_msgsnd((int)a0, (vaddr_t)a1, (size_t)a2, (int)a3);
@@ -2400,7 +2646,7 @@ void syscall_dispatch(struct trap_frame *f)
         ret = ipc_msgctl((int)a0, (int)a1, (vaddr_t)a2);
         break;
     case SYS_semget:
-        ret = ipc_semget((int32_t)a0, (int)a1, (int)a2);
+        ret = in_cap_mode() ? -ECAPMODE : ipc_semget((int32_t)a0, (int)a1, (int)a2);
         break;
     case SYS_semop:
         ret = ipc_semtimedop((int)a0, (vaddr_t)a1, (size_t)a2, 0);
@@ -2573,15 +2819,27 @@ void syscall_dispatch(struct trap_frame *f)
         proc_sched_yield();
         ret = 0;
         break;
-    case SYS_kill:
-        ret = proc_send_signal((int)a0, (int)a1);
+    case SYS_kill: {
+        struct process *cur = proc_current();
+        int target = (int)a0;
+        ret = (in_cap_mode() && target != cur->tgid && target != 0)
+              ? -ECAPMODE : proc_send_signal(target, (int)a1);
         break;
-    case SYS_tkill:
-        ret = proc_send_thread_signal(0, (int)a0, (int)a1);
+    }
+    case SYS_tkill: {
+        struct process *cur = proc_current();
+        int target = (int)a0;
+        ret = (in_cap_mode() && target != cur->pid)
+              ? -ECAPMODE : proc_send_thread_signal(0, target, (int)a1);
         break;
-    case SYS_tgkill:
-        ret = proc_send_thread_signal((int)a0, (int)a1, (int)a2);
+    }
+    case SYS_tgkill: {
+        struct process *cur = proc_current();
+        int tgid = (int)a0, tid = (int)a1;
+        ret = (in_cap_mode() && (tgid != cur->tgid || tid != cur->pid))
+              ? -ECAPMODE : proc_send_thread_signal(tgid, tid, (int)a2);
         break;
+    }
     case SYS_rt_sigaction:
         ret = sys_rt_sigaction((int)a0, (vaddr_t)a1, (vaddr_t)a2);
         break;
@@ -2653,15 +2911,15 @@ void syscall_dispatch(struct trap_frame *f)
         return;
     case SYS_setuid:
     case SYS_setgid:
-        ret = sys_setid(sysno == SYS_setgid, (uint32_t)a0);
+        ret = in_cap_mode() ? -ECAPMODE : sys_setid(sysno == SYS_setgid, (uint32_t)a0);
         break;
     case SYS_setreuid:
     case SYS_setregid:
-        ret = sys_setreid(sysno == SYS_setregid, (uint32_t)a0, (uint32_t)a1);
+        ret = in_cap_mode() ? -ECAPMODE : sys_setreid(sysno == SYS_setregid, (uint32_t)a0, (uint32_t)a1);
         break;
     case SYS_setresuid:
     case SYS_setresgid:
-        ret = sys_setresid(sysno == SYS_setresgid, (uint32_t)a0, (uint32_t)a1, (uint32_t)a2);
+        ret = in_cap_mode() ? -ECAPMODE : sys_setresid(sysno == SYS_setresgid, (uint32_t)a0, (uint32_t)a1, (uint32_t)a2);
         break;
     case SYS_getresuid:
     case SYS_getresgid:
@@ -2671,7 +2929,7 @@ void syscall_dispatch(struct trap_frame *f)
         ret = sys_getgroups((int)a0, (vaddr_t)a1);
         break;
     case SYS_setgroups:
-        ret = sys_setgroups((int)a0, (vaddr_t)a1);
+        ret = in_cap_mode() ? -ECAPMODE : sys_setgroups((int)a0, (vaddr_t)a1);
         break;
     case SYS_times:
         ret = sys_times((vaddr_t)a0);
@@ -2820,11 +3078,11 @@ void syscall_dispatch(struct trap_frame *f)
         break;
     }
     case SYS_ptrace:
-        ret = proc_ptrace((long)a0, (int)a1, (vaddr_t)a2, a3);
+        ret = in_cap_mode() ? -ECAPMODE : proc_ptrace((long)a0, (int)a1, (vaddr_t)a2, a3);
         break;
     case SYS_process_vm_readv:
     case SYS_process_vm_writev:
-        ret = proc_process_vm((int)a0, (vaddr_t)a1, (size_t)a2, (vaddr_t)a3, (size_t)a4, a5,
+        ret = in_cap_mode() ? -ECAPMODE : proc_process_vm((int)a0, (vaddr_t)a1, (size_t)a2, (vaddr_t)a3, (size_t)a4, a5,
                               sysno == SYS_process_vm_writev);
         break;
     case SYS_mmap:
@@ -2862,6 +3120,18 @@ void syscall_dispatch(struct trap_frame *f)
         break;
     case SYS_vos_spawn_ex:
         ret = sys_vos_spawn_common((vaddr_t)a0, (vaddr_t)a1, (vaddr_t)a2);
+        break;
+    case SYS_cap_enter:
+        ret = sys_cap_enter();
+        break;
+    case SYS_cap_getmode:
+        ret = sys_cap_getmode((vaddr_t)a0);
+        break;
+    case SYS_cap_rights_limit:
+        ret = sys_cap_rights_limit((int)a0, a1);
+        break;
+    case SYS_cap_rights_get:
+        ret = sys_cap_rights_get((int)a0, (vaddr_t)a1);
         break;
     default: {
         // Report each missing call once: programs that probe for one may retry it in a loop.

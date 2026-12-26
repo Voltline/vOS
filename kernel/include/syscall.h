@@ -214,6 +214,12 @@ struct trap_frame;
 #define SYS_vos_spawn       400
 #define SYS_vos_spawn_ex    401
 
+// vOS Capsicum capability descriptors (Phase 24 step 8)
+#define SYS_cap_enter        410
+#define SYS_cap_getmode      411
+#define SYS_cap_rights_limit 412
+#define SYS_cap_rights_get   413
+
 // POSIX errno values
 #define EPERM     1
 #define ENOENT    2
@@ -277,6 +283,8 @@ struct trap_frame;
 #define ENETUNREACH  101
 #define ETIMEDOUT    110
 #define ECONNREFUSED 111
+#define ECAPMODE     140
+#define ENOTCAPABLE  141
 
 struct iovec {
     uint64_t iov_base;

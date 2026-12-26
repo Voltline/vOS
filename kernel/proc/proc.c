@@ -959,6 +959,7 @@ static int proc_fork_impl(struct trap_frame *parent_tf, uint64_t flags, vaddr_t 
     cg->pgid = pg->pgid;
     cg->sid = pg->sid;
     cg->no_ctty = pg->no_ctty;
+    cg->cap_mode = pg->cap_mode;
     cg->personality = pg->personality;
     memcpy(cg->auxv, pg->auxv, sizeof(cg->auxv));
     cg->auxv_words = pg->auxv_words;

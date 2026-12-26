@@ -10,6 +10,17 @@ import text;
 import paint;
 
 extern "C" func waitpid(pid: i32, status: rawptr<i32>, options: i32) -> i32;
+extern "C" func malloc(n: u64) -> rawptr<byte>;
+extern "C" func free(p: rawptr<byte>) -> void;
+extern "C" func vos_cap_enter_ffi() -> i32;
+extern "C" func vos_cap_limit_dir_ro(fd: i32) -> i32;
+extern "C" func vos_cap_limit_socket_rw(fd: i32) -> i32;
+extern "C" func vos_cap_open_dir_ro(path: string) -> i32;
+extern "C" func vos_cap_openat_dir(dirfd: i32, name: string) -> i32;
+extern "C" func vos_cap_fd_close(fd: i32) -> i32;
+extern "C" func vos_cap_list_dir(dirfd: i32, buf: rawptr<byte>, cap: i32) -> i32;
+extern "C" func vos_cap_stat_at(dirfd: i32, name: string, kind_out: rawptr<i32>, size_out: rawptr<i64>) -> i32;
+extern "C" func vos_cap_spawn_vview_fd(path: string, title: string) -> i32;
 
 const DEFAULT_W = 760;
 const DEFAULT_H = 500;
@@ -208,6 +219,9 @@ class FileManager {
     let favorites: vector<Favorite>;
     let cwd: string;
     let history: vector<string>;
+    let cap_mode: bool;
+    let cur_dir_fd: int;
+    let dir_fds: vector<int>;
     let entries: vector<Entry>;
     let selected: int;
     let scroll: int;
@@ -321,19 +335,97 @@ class FileManager {
         let _ = this.win.set_title(title);
     }
 
+    func load_cap_dir(dir_fd: int, label: string, push_hist: bool) {
+        let cap: i32 = 16384;
+        let ptr: rawptr<byte> = nil;
+        let n: i32 = 0;
+        unsafe {
+            ptr = malloc(u64(cap));
+            n = vos_cap_list_dir(i32(dir_fd), ptr, cap);
+        }
+        if (n < 0) {
+            unsafe { free(ptr); }
+            this.status_note = f"Cannot list {label}";
+            return;
+        }
+        let text_out = "";
+        unsafe {
+            text_out = string(ptr.as_span(int(n)));
+            free(ptr);
+        }
+        if (push_hist && this.cur_dir_fd >= 0 && this.cur_dir_fd != dir_fd) {
+            this.history.push(this.cwd);
+            this.dir_fds.push(this.cur_dir_fd);
+        }
+        this.cur_dir_fd = dir_fd;
+        this.cwd = label;
+        this.scroll = 0;
+        this.selected = -1;
+        this.last_click_idx = -1;
+        this.status_note = "Sandboxed";
+        let names = text_out.split("\n");
+        let list: vector<Entry> = [];
+        for name in names {
+            if (name.len() == 0 || name == "." || name == "..") { continue; }
+            if (!this.show_hidden && starts_with(name, ".")) { continue; }
+            let kind_i: i32 = 0;
+            let sz: i64 = 0;
+            let rc: i32 = 0;
+            unsafe { rc = vos_cap_stat_at(i32(dir_fd), name, addr_of(kind_i), addr_of(sz)); }
+            if (rc != 0) { continue; }
+            let e = new Entry();
+            e.name = name;
+            e.path = join_path(label, name);
+            e.is_dir = kind_i == 100; // 'd'
+            e.is_img = !e.is_dir && is_image_name(name);
+            e.is_link = kind_i == 108; // 'l'
+            e.size = sz;
+            if (e.is_dir) { e.kind = "Folder"; }
+            else if (e.is_img) { e.kind = "Image"; }
+            else if (e.is_link) { e.kind = "Link"; }
+            else if (kind_i == 102) { e.kind = "File"; } // 'f'
+            else { e.kind = "Special"; }
+            list.push(e);
+        }
+        this.entries = sort_entries(list);
+        if (this.entries.len() > 0) { this.selected = 0; }
+        let title = base_name(label);
+        if (title == "/") { title = "Files - /"; } else { title = f"Files - {title}"; }
+        let _ = this.win.set_title(title);
+    }
+
     func open_entry(idx: int) {
         if (idx < 0 || idx >= this.entries.len()) { return; }
         let e = this.entries[idx];
+        if (this.cap_mode) {
+            if (e.is_dir) {
+                let sub_fd = -1;
+                unsafe { sub_fd = int(vos_cap_openat_dir(i32(this.cur_dir_fd), e.name)); }
+                if (sub_fd < 0) {
+                    this.status_note = f"Cannot open {e.name}";
+                } else {
+                    this.load_cap_dir(sub_fd, e.path, true);
+                }
+            } else {
+                this.status_note = "Sandboxed: external launch disabled";
+            }
+            return;
+        }
         if (e.is_dir) {
             this.load_dir(e.path, true);
             return;
         }
-        let cmd: vector<string> = [];
         if (e.is_img) {
-            cmd = ["vview", e.path];
-        } else {
-            cmd = ["vterm", "-e", "vim", e.path];
+            let pid: i32 = 0;
+            unsafe { pid = vos_cap_spawn_vview_fd(e.path, e.name); }
+            if (pid < 0) {
+                this.status_note = f"Launch failed: {e.name}";
+            } else {
+                this.status_note = f"Opened {e.name}";
+            }
+            return;
         }
+        let cmd = ["vterm", "-e", "vim", e.path];
         let _, err = os.start(cmd, nil, nil);
         if (err != nil) {
             this.status_note = f"Launch failed: {err}";
@@ -344,12 +436,26 @@ class FileManager {
 
     func go_back() {
         if (this.history.len() == 0) { return; }
+        if (this.cap_mode) {
+            let prev_name = this.history[this.history.len() - 1];
+            let prev_fd = this.dir_fds[this.dir_fds.len() - 1];
+            this.history.pop();
+            this.dir_fds.pop();
+            let old_fd = this.cur_dir_fd;
+            this.load_cap_dir(prev_fd, prev_name, false);
+            unsafe { let _ = vos_cap_fd_close(i32(old_fd)); }
+            return;
+        }
         let prev = this.history[this.history.len() - 1];
         this.history.pop();
         this.load_dir(prev, false);
     }
 
     func go_up() {
+        if (this.cap_mode) {
+            this.go_back();
+            return;
+        }
         let up = parent_path(this.cwd);
         if (up != this.cwd) { this.load_dir(up, true); }
     }
@@ -596,6 +702,7 @@ class FileManager {
     func handle_click(px: int, py: int) -> bool {
         // Sidebar favorites
         if (px < SIDEBAR_W) {
+            if (this.cap_mode) { return false; }
             let y = 38;
             for (let i = 0; i < this.favorites.len(); i += 1) {
                 if (py >= y && py < y + 26) {
@@ -618,7 +725,8 @@ class FileManager {
             }
             if (this.btn_hidden.hit(px, py)) {
                 this.show_hidden = !this.show_hidden;
-                this.load_dir(this.cwd, false);
+                if (this.cap_mode) { this.load_cap_dir(this.cur_dir_fd, this.cwd, false); }
+                else { this.load_dir(this.cwd, false); }
                 return true;
             }
             return false;
@@ -683,6 +791,9 @@ func start() -> error {
     let limit: i64 = -1;
     let icon_view = false;
     let start_dir = "";
+    let sandbox = false;
+    let dir_fd = -1;
+    let root_name = "";
     let args = os.args();
     for (let i = 1; i < args.len(); i += 1) {
         if (args[i] == "--seconds" && i + 1 < args.len()) {
@@ -693,6 +804,16 @@ func start() -> error {
             if (args[i + 1] == "icon") { icon_view = true; }
             else if (args[i + 1] == "list") { icon_view = false; }
             i += 1;
+        } else if (args[i] == "--sandbox") {
+            sandbox = true;
+        } else if (args[i] == "--dir-fd" && i + 1 < args.len()) {
+            let n, _ = parse_int(args[i + 1]);
+            dir_fd = int(n);
+            sandbox = true;
+            i += 1;
+        } else if (args[i] == "--root-name" && i + 1 < args.len()) {
+            root_name = args[i + 1];
+            i += 1;
         } else if (!starts_with(args[i], "-")) {
             start_dir = args[i];
         }
@@ -700,6 +821,7 @@ func start() -> error {
     let home = os.env("HOME");
     if (home.len() == 0) { home = "/root"; }
     if (start_dir.len() == 0) { start_dir = home; }
+    if (root_name.len() == 0) { root_name = start_dir; }
 
     let conn = try display.connect();
     let k = conn.scale;
@@ -724,6 +846,9 @@ func start() -> error {
     ];
     fm.cwd = "";
     fm.history = [];
+    fm.cap_mode = false;
+    fm.cur_dir_fd = -1;
+    fm.dir_fds = [];
     fm.entries = [];
     fm.selected = -1;
     fm.scroll = 0;
@@ -733,12 +858,37 @@ func start() -> error {
     fm.last_click_idx = -1;
     fm.last_click_ms = 0;
     fm.layout_buttons();
-    fm.load_dir(start_dir, false);
-    if (fm.cwd.len() == 0) { fm.load_dir("/", false); }
+
+    if (sandbox) {
+        if (dir_fd >= 0) {
+            let rc: i32 = 0;
+            unsafe { rc = vos_cap_limit_dir_ro(i32(dir_fd)); }
+            if (rc != 0) { return error("cannot limit dir fd"); }
+        } else {
+            unsafe { dir_fd = int(vos_cap_open_dir_ro(start_dir)); }
+            if (dir_fd < 0) { return error(f"cannot open {start_dir}"); }
+        }
+        let s_rc: i32 = 0;
+        let e_rc: i32 = 0;
+        unsafe {
+            s_rc = vos_cap_limit_socket_rw(i32(conn.fd));
+            if (s_rc == 0) { e_rc = vos_cap_enter_ffi(); }
+        }
+        if (s_rc != 0 || e_rc != 0) { return error("cannot enter capability mode"); }
+        fm.cap_mode = true;
+        fm.load_cap_dir(dir_fd, root_name, false);
+    } else {
+        fm.load_dir(start_dir, false);
+        if (fm.cwd.len() == 0) { fm.load_dir("/", false); }
+    }
 
     let began = std.time();
     try fm.draw();
-    println("vfiles: ready");
+    if (fm.cap_mode) {
+        println("vfiles: ready (cap)");
+    } else {
+        println("vfiles: ready");
+    }
 
     while (limit < 0 || std.time() - began < limit) {
         let wait = 250;

@@ -123,7 +123,13 @@ int socket_wait(const void *chan, struct spinlock *lk, int flags, uint64_t deadl
 
 // ===== Descriptors, addresses, and vectors =====
 
-static int get_socket(int fd, struct file **out_file, struct socket **out)
+static inline bool sock_in_cap_mode(void)
+{
+    const struct process *p = proc_current();
+    return p && p->group && p->group->cap_mode;
+}
+
+static int get_socket_cap(int fd, uint64_t need, struct file **out_file, struct socket **out)
 {
     struct file *f = proc_fd_get(proc_current(), fd);
     if (!f || (f->flags & O_PATH)) {
@@ -132,9 +138,29 @@ static int get_socket(int fd, struct file **out_file, struct socket **out)
     if (f->vnode->type != VNODE_SOCKET) {
         return -ENOTSOCK;
     }
+    uint64_t rights = __atomic_load_n(&f->rights, __ATOMIC_ACQUIRE);
+    if ((rights & need) != need) {
+        return -ENOTCAPABLE;
+    }
     *out_file = f;
     *out = (struct socket *)f->vnode->priv;
     return 0;
+}
+
+static int install_rights(struct vnode *vn, int flags, uint64_t rights)
+{
+    struct file *f = vfs_file_from_vnode(vn, O_RDWR | (flags & SOCK_NONBLOCK));
+    f->rights &= rights;
+    int fd = proc_fd_alloc_flags(proc_current(), f, (flags & SOCK_CLOEXEC) ? FD_CLOEXEC : 0);
+    if (fd < 0) {
+        vfs_close(f);
+    }
+    return fd;
+}
+
+static int install(struct vnode *vn, int flags)
+{
+    return install_rights(vn, flags, CAP_ALL);
 }
 
 static int file_flags(const struct file *f)
@@ -145,16 +171,6 @@ static int file_flags(const struct file *f)
 static uint64_t deadline_in(uint64_t us)
 {
     return us ? monotonic_ns() + us * 1000UL : 0;
-}
-
-static int install(struct vnode *vn, int flags)
-{
-    struct file *f = vfs_file_from_vnode(vn, O_RDWR | (flags & SOCK_NONBLOCK));
-    int fd = proc_fd_alloc_flags(proc_current(), f, (flags & SOCK_CLOEXEC) ? FD_CLOEXEC : 0);
-    if (fd < 0) {
-        vfs_close(f);
-    }
-    return fd;
 }
 
 static int get_addr(struct socket_addr *addr, vaddr_t va, uint32_t len)
@@ -357,9 +373,12 @@ long socket_rwv(struct file *f, vaddr_t iov_va, int iovcnt, bool write)
 
 long sys_sendto(int fd, vaddr_t buf_va, size_t len, int flags, vaddr_t dest_va, uint32_t addrlen)
 {
+    if (sock_in_cap_mode() && dest_va != 0) {
+        return -ECAPMODE;
+    }
     struct file *f;
     struct socket *s;
-    long ret = get_socket(fd, &f, &s);
+    long ret = get_socket_cap(fd, CAP_WRITE, &f, &s);
     if (ret != 0) {
         return ret;
     }
@@ -379,7 +398,7 @@ long sys_recvfrom(int fd, vaddr_t buf_va, size_t len, int flags, vaddr_t src_va,
 {
     struct file *f;
     struct socket *s;
-    long ret = get_socket(fd, &f, &s);
+    long ret = get_socket_cap(fd, CAP_READ, &f, &s);
     if (ret != 0) {
         return ret;
     }
@@ -548,6 +567,10 @@ static long send_msg(struct file *f, struct socket *s, vaddr_t msg_va, int flags
     if (ret != 0) {
         return ret;
     }
+    if (h.name && h.namelen && sock_in_cap_mode()) {
+        kfree(ub.iov);
+        return -ECAPMODE;
+    }
     struct socket_msg *m = (struct socket_msg *)kzalloc(sizeof(*m));
     m->flags = flags | file_flags(f);
     if (h.name && h.namelen) {
@@ -599,7 +622,7 @@ long sys_sendmsg(int fd, vaddr_t msg_va, int flags)
 {
     struct file *f;
     struct socket *s;
-    int err = get_socket(fd, &f, &s);
+    int err = get_socket_cap(fd, CAP_WRITE, &f, &s);
     return err != 0 ? err : send_msg(f, s, msg_va, flags);
 }
 
@@ -607,7 +630,7 @@ long sys_recvmsg(int fd, vaddr_t msg_va, int flags)
 {
     struct file *f;
     struct socket *s;
-    int err = get_socket(fd, &f, &s);
+    int err = get_socket_cap(fd, CAP_READ, &f, &s);
     return err != 0 ? err : recv_msg(f, s, msg_va, flags);
 }
 
@@ -622,7 +645,7 @@ long sys_sendmmsg(int fd, vaddr_t vec_va, uint32_t vlen, int flags)
 {
     struct file *f;
     struct socket *s;
-    long err = get_socket(fd, &f, &s);
+    long err = get_socket_cap(fd, CAP_WRITE, &f, &s);
     uint32_t done = 0;
     while (err == 0 && done < vlen && done < UIO_MAXIOV) {
         err = send_msg(f, s, vec_va + done * sizeof(struct mmsghdr), flags);
@@ -648,7 +671,7 @@ long sys_recvmmsg(int fd, vaddr_t vec_va, uint32_t vlen, int flags, vaddr_t time
     uint64_t deadline = deadline_in(sec * 1000000UL + (uint64_t)ts.tv_nsec / 1000UL);
     struct file *f;
     struct socket *s;
-    long err = get_socket(fd, &f, &s);
+    long err = get_socket_cap(fd, CAP_READ, &f, &s);
     uint32_t done = 0;
     while (err == 0 && done < vlen && done < UIO_MAXIOV) {
         err = recv_msg(f, s, vec_va + done * sizeof(struct mmsghdr), flags & ~MSG_WAITFORONE);
@@ -675,6 +698,9 @@ static bool valid_type(int type)
 
 long sys_socket(int domain, int type, int protocol)
 {
+    if (sock_in_cap_mode()) {
+        return -ECAPMODE;
+    }
     if (!valid_type(type)) {
         return -EINVAL;
     }
@@ -722,10 +748,13 @@ long sys_socketpair(int domain, int type, int protocol, vaddr_t fds_va)
 
 long sys_bind(int fd, vaddr_t addr_va, uint32_t addrlen)
 {
+    if (sock_in_cap_mode()) {
+        return -ECAPMODE;
+    }
     struct file *f;
     struct socket *s;
     struct socket_addr addr;
-    int err = get_socket(fd, &f, &s);
+    int err = get_socket_cap(fd, CAP_BIND, &f, &s);
     if (err == 0) {
         err = get_addr(&addr, addr_va, addrlen);
     }
@@ -736,7 +765,7 @@ long sys_listen(int fd, int backlog)
 {
     struct file *f;
     struct socket *s;
-    int err = get_socket(fd, &f, &s);
+    int err = get_socket_cap(fd, CAP_LISTEN, &f, &s);
     return err != 0 ? err : s->ops->listen(s, backlog);
 }
 
@@ -748,7 +777,7 @@ long sys_accept(int fd, vaddr_t addr_va, vaddr_t addrlen_va, int flags)
     if (flags & ~(SOCK_NONBLOCK | SOCK_CLOEXEC)) {
         return -EINVAL;
     }
-    int err = get_socket(fd, &f, &s);
+    int err = get_socket_cap(fd, CAP_ACCEPT, &f, &s);
     if (err == 0 && !proc_fd_available(proc_current())) {
         // Leave the connection queued, as Linux does. Another thread may still take the last
         // descriptor before install(), which then closes the connection.
@@ -770,15 +799,18 @@ long sys_accept(int fd, vaddr_t addr_va, vaddr_t addrlen_va, int flags)
             return err;
         }
     }
-    return install(vn, flags);
+    return install_rights(vn, flags, __atomic_load_n(&f->rights, __ATOMIC_ACQUIRE));
 }
 
 long sys_connect(int fd, vaddr_t addr_va, uint32_t addrlen)
 {
+    if (sock_in_cap_mode()) {
+        return -ECAPMODE;
+    }
     struct file *f;
     struct socket *s;
     struct socket_addr addr;
-    int err = get_socket(fd, &f, &s);
+    int err = get_socket_cap(fd, CAP_CONNECT, &f, &s);
     if (err == 0) {
         err = get_addr(&addr, addr_va, addrlen);
     }
@@ -790,7 +822,7 @@ long sys_getsockname(int fd, vaddr_t addr_va, vaddr_t addrlen_va, bool peer)
     struct file *f;
     struct socket *s;
     struct socket_addr addr;
-    int err = get_socket(fd, &f, &s);
+    int err = get_socket_cap(fd, CAP_GETSOCKNAME, &f, &s);
     if (err == 0) {
         err = s->ops->getname(s, &addr, peer);
     }
@@ -801,7 +833,7 @@ long sys_shutdown(int fd, int how)
 {
     struct file *f;
     struct socket *s;
-    int err = get_socket(fd, &f, &s);
+    int err = get_socket_cap(fd, CAP_SOCKOPT, &f, &s);
     if (err != 0) {
         return err;
     }
@@ -827,7 +859,7 @@ long sys_setsockopt(int fd, int level, int opt, vaddr_t val_va, uint32_t len)
 {
     struct file *f;
     struct socket *s;
-    int err = get_socket(fd, &f, &s);
+    int err = get_socket_cap(fd, CAP_SOCKOPT, &f, &s);
     if (err != 0) {
         return err;
     }
@@ -894,7 +926,7 @@ long sys_getsockopt(int fd, int level, int opt, vaddr_t val_va, vaddr_t len_va)
 {
     struct file *f;
     struct socket *s;
-    int err = get_socket(fd, &f, &s);
+    int err = get_socket_cap(fd, CAP_SOCKOPT, &f, &s);
     if (err != 0) {
         return err;
     }

@@ -4,6 +4,7 @@
 #pragma once
 
 #include "common.h"
+#include "cap.h"
 #include "smp.h"
 
 struct vfs_mutex {
@@ -286,6 +287,7 @@ struct file {
     size_t offset;
     int flags;
     int refcount;
+    uint64_t rights;
     struct epitem *epitems; // epoll items watching this file (protected by the epoll lock)
 };
 

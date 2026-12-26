@@ -3,6 +3,8 @@
 // shows a sample picture. Usage: vview [FILE]
 
 import os;
+import std;
+import sys;
 import display;
 import proto;
 import text;
@@ -10,6 +12,29 @@ import paint;
 import image;
 
 extern "C" func sin(x: f64) -> f64;
+extern "C" func vos_cap_enter_ffi() -> i32;
+extern "C" func vos_cap_limit_file_ro(fd: i32) -> i32;
+extern "C" func vos_cap_limit_socket_rw(fd: i32) -> i32;
+extern "C" func vos_cap_open_file_ro(path: string) -> i32;
+extern "C" func vos_cap_fd_size(fd: i32) -> i64;
+extern "C" func vos_cap_fd_close(fd: i32) -> i32;
+
+func read_cap_fd(fd: int) -> (vector<byte>, error) {
+    let empty: vector<byte> = [];
+    let sz: i64 = 0;
+    unsafe { sz = vos_cap_fd_size(i32(fd)); }
+    if (sz <= 0) { return empty, error("cannot stat image fd"); }
+    let data = vector<byte>(int(sz), byte(0));
+    let off = 0;
+    while (off < data.len()) {
+        let n, rerr = sys.read(fd, data.span(off, data.len() - off));
+        if (rerr != nil) { return empty, rerr; }
+        if (n <= 0) { break; }
+        off += n;
+    }
+    if (off <= 0) { return empty, error("cannot read image fd"); }
+    return data, nil;
+}
 
 // A sample picture: hills under an evening sky
 func sample() -> image.Image {
@@ -59,16 +84,57 @@ func max(a: int, b: int) -> int { if (a > b) { return a; } return b; }
 
 func start() -> error {
     let args = os.args();
-    let img: image.Image = nil;
+    let img_fd = -1;
+    let img_path = "";
     let title = "Sample";
-    if (args.len() > 1) {
-        img = try image.load(args[1]);
-        let parts = args[1].split("/");
+    let limit: i64 = -1;
+    for (let i = 1; i < args.len(); i += 1) {
+        if (args[i] == "--fd" && i + 1 < args.len()) {
+            let n, _ = parse_int(args[i + 1]);
+            img_fd = int(n);
+            i += 1;
+        } else if (args[i] == "--title" && i + 1 < args.len()) {
+            title = args[i + 1];
+            i += 1;
+        } else if (args[i] == "--seconds" && i + 1 < args.len()) {
+            let n, _ = parse_int(args[i + 1]);
+            limit = n;
+            i += 1;
+        } else if (img_path.len() == 0) {
+            img_path = args[i];
+        }
+    }
+
+    if (img_fd >= 0) {
+        let rc: i32 = 0;
+        unsafe { rc = vos_cap_limit_file_ro(i32(img_fd)); }
+        if (rc != 0) { return error("cannot limit image fd"); }
+    } else if (img_path.len() > 0) {
+        let parts = img_path.split("/");
         title = parts[parts.len() - 1];
+        unsafe { img_fd = int(vos_cap_open_file_ro(img_path)); }
+        if (img_fd < 0) { return error(f"cannot open {img_path}"); }
+    }
+
+    let conn = try display.connect();
+    let cap_ok = false;
+    let s_rc: i32 = 0;
+    unsafe { s_rc = vos_cap_limit_socket_rw(i32(conn.fd)); }
+    if (s_rc == 0) {
+        let e_rc: i32 = 0;
+        unsafe { e_rc = vos_cap_enter_ffi(); }
+        cap_ok = e_rc == 0;
+    }
+
+    let img: image.Image = nil;
+    if (img_fd >= 0) {
+        let bytes = try read_cap_fd(img_fd);
+        unsafe { let _ = vos_cap_fd_close(i32(img_fd)); }
+        img = try image.load_bytes(bytes);
     } else {
         img = sample();
     }
-    let conn = try display.connect();
+
     // Up to most of the screen, below the menu bar and above the Dock
     let room_w = conn.width - 80;
     let room_h = conn.height - 160;
@@ -81,9 +147,20 @@ func start() -> error {
     }
     let win = try conn.create_window(w, h, title);
     try draw(win, img);
-    println(f"vview: {title} {img.w}x{img.h}");
-    while (true) {
-        let events = try conn.events(-1);
+    if (cap_ok) {
+        println(f"vview: {title} {img.w}x{img.h} (cap)");
+    } else {
+        println(f"vview: {title} {img.w}x{img.h}");
+    }
+    let began = std.time();
+    while (limit < 0 || std.time() - began < limit) {
+        let wait = -1;
+        if (limit >= 0) {
+            let left = (limit - (std.time() - began)) * 1000;
+            if (left <= 0) { break; }
+            wait = int(left);
+        }
+        let events = try conn.events(wait);
         for ev in events {
             match ev {
                 case Close(_) { return nil; }

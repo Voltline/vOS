@@ -84,6 +84,8 @@ USER_VPROF_ELF      := $(BUILD_DIR)/user_vprof.elf
 USER_KCOV_TEST_ELF  := $(BUILD_DIR)/user_kcov_test.elf
 USER_ASID_TEST_ELF  := $(BUILD_DIR)/user_asid_test.elf
 USER_HUGE_TEST_ELF  := $(BUILD_DIR)/user_huge_test.elf
+USER_CAP_TEST_ELF   := $(BUILD_DIR)/user_cap_test.elf
+VOS_CAP_FFI_OBJ     := $(BUILD_DIR)/vos_cap_ffi.o
 USER_BLK_TEST_ELF   := $(BUILD_DIR)/user_blk_test.elf
 USER_JOURNAL_TEST_ELF := $(BUILD_DIR)/user_journal_test.elf
 USER_VTRACE_ELF     := $(BUILD_DIR)/user_vtrace.elf
@@ -309,6 +311,7 @@ USER_ELFS := \
 	$(USER_KCOV_TEST_ELF) \
 	$(USER_ASID_TEST_ELF) \
 	$(USER_HUGE_TEST_ELF) \
+	$(USER_CAP_TEST_ELF) \
 	$(USER_BLK_TEST_ELF) \
 	$(USER_JOURNAL_TEST_ELF) \
 	$(USER_VTRACE_ELF) \
@@ -557,6 +560,14 @@ $(USER_HUGE_TEST_ELF): $(USER_DIR)/apps/huge_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -o $@
 
+$(USER_CAP_TEST_ELF): $(USER_DIR)/apps/cap_test.c $(USER_DIR)/include/vos_cap.h $(MUSL_LIBC) $(BUILTINS_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I$(USER_DIR)/include $< -o $@
+
+$(VOS_CAP_FFI_OBJ): $(USER_DIR)/apps/vos_cap_ffi.c $(USER_DIR)/include/vos_cap.h $(MUSL_LIBC) $(BUILTINS_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I$(USER_DIR)/include -c $< -o $@
+
 $(USER_BLK_TEST_ELF): $(USER_DIR)/apps/blk_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -pthread $< -o $@
@@ -594,9 +605,9 @@ $(USER_VSETTINGS_ELF): $(USER_DIR)/apps/vsettings.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -o $@
 
-$(USER_VFILES_ELF): $(USER_DIR)/apps/vfiles.vl $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
+$(USER_VFILES_ELF): $(USER_DIR)/apps/vfiles.vl $(VOS_CAP_FFI_OBJ) $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
-	$(VLANG_VOS) -I $(USER_DIR)/display $(USER_DIR)/apps/vfiles.vl -o $@ -lvosdisplay -lfreetype
+	$(VLANG_VOS) -I $(USER_DIR)/display $(USER_DIR)/apps/vfiles.vl -o $@ $(VOS_CAP_FFI_OBJ) -lvosdisplay -lfreetype
 
 $(USER_VPREFS_ELF): $(USER_DIR)/apps/vprefs.vl $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
@@ -668,10 +679,14 @@ $(USER_VTERM_ELF): $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	$(VLANG_VOS) $(USER_DIR)/display/vterm.vl -o $@ -lvosdisplay -lfreetype
 
 # The desktop: the menu bar and Dock, a clock, an image viewer, and the login screen
-$(BUILD_DIR)/user_vshell.elf $(BUILD_DIR)/user_vclock.elf $(BUILD_DIR)/user_vview.elf $(BUILD_DIR)/user_vgreeter.elf: \
+$(BUILD_DIR)/user_vshell.elf $(BUILD_DIR)/user_vclock.elf $(BUILD_DIR)/user_vgreeter.elf: \
 		$(BUILD_DIR)/user_%.elf: $(USER_DIR)/display/%.vl $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
 	$(VLANG_VOS) $< -o $@ -lvosdisplay -lfreetype
+
+$(BUILD_DIR)/user_vview.elf: $(USER_DIR)/display/vview.vl $(VOS_CAP_FFI_OBJ) $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
+	@mkdir -p $(dir $@)
+	$(VLANG_VOS) $< -o $@ $(VOS_CAP_FFI_OBJ) -lvosdisplay -lfreetype
 
 # The C client library goes into the sysroot, so programs built for vOS (and in vOS) can use it
 $(DISPLAY_HEADER): $(USER_DIR)/include/vos_display.h $(MUSL_LIBC)
@@ -929,6 +944,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /usr/vos/bin/kcov_test=$(USER_KCOV_TEST_ELF) \
 		--file /usr/vos/bin/asid_test=$(USER_ASID_TEST_ELF) \
 		--file /usr/vos/bin/huge_test=$(USER_HUGE_TEST_ELF) \
+		--file /usr/vos/bin/cap_test=$(USER_CAP_TEST_ELF) \
 		--file /usr/vos/bin/blk_test=$(USER_BLK_TEST_ELF) \
 		--file /usr/vos/bin/journal_test=$(USER_JOURNAL_TEST_ELF) \
 		--file /usr/bin/vtrace=$(USER_VTRACE_ELF) \

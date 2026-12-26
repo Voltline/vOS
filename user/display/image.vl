@@ -88,11 +88,15 @@ func load_bmp(d: vector<byte>) -> (Image, error) {
     return img, nil;
 }
 
-pub func load(path: string) -> (Image, error) {
-    let d = try read_bytes(path);
+pub func load_bytes(d: vector<byte>) -> (Image, error) {
     if (d.len() >= 2 && int(d[0]) == 80 && int(d[1]) == 54) { return load_ppm(d); }
     if (d.len() >= 2 && int(d[0]) == 66 && int(d[1]) == 77) { return load_bmp(d); }
     return nil, error("not a PPM (P6) or BMP file");
+}
+
+pub func load(path: string) -> (Image, error) {
+    let d = try read_bytes(path);
+    return load_bytes(d);
 }
 
 // Scales img to cover a w x h area, cropping what does not fit, with bilinear filtering

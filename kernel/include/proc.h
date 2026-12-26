@@ -192,6 +192,7 @@ struct proc_group {
     uint32_t umask;
     bool execed;     // Has called execve(), so its parent can no longer move it
     bool no_ctty;    // Gave up its controlling terminal with TIOCNOTTY; inherited by fork()
+    bool cap_mode;   // Capsicum capability mode; inherited across fork() and never cleared
     uint32_t personality; // personality(); ADDR_NO_RANDOMIZE turns address randomization off
     uint64_t auxv[PROC_AUXV_WORDS]; // The auxiliary vector of the program, for /proc/PID/auxv
     uint16_t auxv_words;

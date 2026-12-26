@@ -863,7 +863,7 @@ static int expand_symlink(struct vnode *link, char *buf, const char *rest)
     return err;
 }
 
-static int walk_buffer(struct vnode *cur, char *buf, bool follow, struct walk *w)
+static int walk_buffer(struct vnode *cur, struct vnode *cap_root, char *buf, bool follow, struct walk *w)
 {
     const char *p = buf;
     int depth = 0;
@@ -901,6 +901,9 @@ static int walk_buffer(struct vnode *cur, char *buf, bool follow, struct walk *w
         if (err != 0) {
             return err;
         }
+        if (cap_root && strcmp(w->last, "..") == 0 && cur == cap_root) {
+            return -ENOTCAPABLE;
+        }
         struct vnode *next = walk_component(cur, w->last);
         bool special = w->last[0] == '.' && (len == 1 || (len == 2 && w->last[1] == '.'));
         if (!next) {
@@ -923,6 +926,9 @@ static int walk_buffer(struct vnode *cur, char *buf, bool follow, struct walk *w
             }
             p = buf;
             if (*p == '/') {
+                if (cap_root) {
+                    return -ECAPMODE;
+                }
                 cur = root_vnode;
             }
             continue;
@@ -950,9 +956,14 @@ static int walk_path(struct vnode *at, const char *path, bool follow, struct wal
     if (len >= VFS_PATH_MAX) {
         return -ENAMETOOLONG;
     }
+    struct process *cur_p = proc_current();
+    bool cap_mode = cur_p && cur_p->group && cur_p->group->cap_mode;
+    if (cap_mode && (path[0] == '/' || !at)) {
+        return -ECAPMODE;
+    }
     char *buf = (char *)kmalloc(VFS_PATH_MAX);
     memcpy(buf, path, len + 1);
-    int err = walk_buffer(start_dir(at, path), buf, follow, w);
+    int err = walk_buffer(start_dir(at, path), cap_mode ? at : NULL, buf, follow, w);
     kfree(buf);
     return err;
 }
@@ -1909,6 +1920,7 @@ struct file *vfs_file_from_vnode(struct vnode *vn, int flags)
     f->vnode = vn;
     f->flags = flags & ~(O_CREAT | O_EXCL | O_NOCTTY | O_TRUNC | O_CLOEXEC);
     f->refcount = 1;
+    f->rights = CAP_ALL;
     return f;
 }
 
