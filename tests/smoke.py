@@ -437,7 +437,7 @@ CLANG_COMMANDS = [
     (PROMPT, "exit\n"),
 ]
 CLANG_REQUIRED = ["K1=42", "K2=22", "K3=42", "K4=gdb", "K5=42", "K6=pch0", "K7=pch2"]
-SLOW_GROUPS = {"clang": (300.0, 120.0), "gui": (300.0, 120.0), "conform": (300.0, 120.0)}  # Boot and idle limits in seconds
+SLOW_GROUPS = {"clang": (300.0, 120.0), "gui": (300.0, 120.0), "gpu-desktop": (300.0, 120.0), "conform": (300.0, 120.0)}  # Boot and idle limits in seconds
 
 # Everyday tools; markers are split with "" so the echoed command line cannot match them. Vim edits a vLang file on the console: the plugin indents it and highlights it.
 TOOLS_COMMANDS = [
@@ -1280,10 +1280,100 @@ VITRA_GPU_REQUIRED = [
     "[TEST] vitra_gpu_test: PASS",
 ]
 
+# The GPU compositor (Phase 25 U7): the desktop on a VirtIO-GPU 3D device shows what the CPU
+# compositor shows, the right way up
+GPU_SHOTS = {}
+
+
+def _shot_pixels() -> tuple:
+    shot = os.path.join(os.path.dirname(QMP_PATH), "gpu.ppm")
+    reply = qmp({"execute": "screendump", "arguments": {"filename": shot}})[0]
+    if "error" not in reply:
+        return read_ppm(shot)
+    # A GL display has no surface for screendump: take the QEMU window from the X server instead
+    GPU_SHOTS["error"] = reply["error"].get("desc", "?").replace(" ", "_")
+    try:
+        tree = subprocess.run(["xwininfo", "-root", "-tree"], capture_output=True, text=True, timeout=10).stdout
+        ids = [line.split()[0] for line in tree.splitlines() if "QEMU" in line and line.strip().startswith("0x")]
+        best = (0, 0, b"")
+        for wid in ids:  # The largest of the windows that can be taken
+            r = subprocess.run(["import", "-window", wid, "-depth", "8", f"ppm:{shot}"], timeout=20,
+                               capture_output=True, text=True)
+            if r.returncode != 0:
+                GPU_SHOTS["error"] = (r.stderr.strip().split("\n")[0][:60] or "import").replace(" ", "_")
+                continue
+            got = read_ppm(shot)
+            if got[0] * got[1] > best[0] * best[1]:
+                best = got
+        if best[2]:
+            GPU_SHOTS["error"] = ""
+        return best
+    except (OSError, subprocess.SubprocessError) as e:
+        GPU_SHOTS["error"] = type(e).__name__
+        return 0, 0, b""
+
+
+def _keep_shot(name: str) -> None:
+    """With VOS_SHOT_DIR set, the last picture is kept there under name."""
+    shot = os.path.join(os.path.dirname(QMP_PATH), "gpu.ppm")
+    if os.environ.get("VOS_SHOT_DIR") and os.path.exists(shot):
+        shutil.copyfile(shot, os.path.join(os.environ["VOS_SHOT_DIR"], name))
+
+
+def gpu_login(_port: int) -> str:
+    time.sleep(2)
+    _type("vos\n")
+    time.sleep(10)          # The session, its Dock and menu bar, and the GPU's first frames
+    return "busybox ps -o user,comm | busybox grep -q 'vos *vshell' && echo GPUSESSION=up; echo GPUSHOT1\n"
+
+
+def gpu_shot_gpu(_port: int) -> str:
+    GPU_SHOTS["gpu"] = _shot_pixels()
+    _keep_shot("gpu-compositor.ppm")
+    return "vsettings set --system compositor cpu; sleep 4; echo GPUSHOT2\n"
+
+
+def gpu_shot_cpu(_port: int) -> str:
+    """Compares the GPU's picture with the CPU's, as it is and upside down."""
+    w, h, gpu = GPU_SHOTS.get("gpu", (0, 0, b""))
+    w2, h2, cpu = _shot_pixels()
+    _keep_shot("cpu-compositor.ppm")
+    if not gpu or (w, h) != (w2, h2) or not cpu:
+        return f"echo GPUCMP=noshot:{w}x{h}:{w2}x{h2}:{GPU_SHOTS.get('error', '')}\n"
+    def diff(flip):
+        total = n = 0
+        for y in range(0, h, 7):
+            gy = h - 1 - y if flip else y
+            for x in range(0, w, 7):
+                i, j = (y * w + x) * 3, (gy * w + x) * 3
+                total += abs(gpu[j] - cpu[i]) + abs(gpu[j + 1] - cpu[i + 1]) + abs(gpu[j + 2] - cpu[i + 2])
+                n += 3
+        return total / max(n, 1)
+    up, down = diff(False), diff(True)
+    verdict = "match" if up < down and up < 12 else ("flipped" if down < up else "different")
+    print(f"gpu-desktop: GPU against CPU picture: {verdict}, mean difference {up:.1f} (upside down {down:.1f})",
+          file=sys.stderr)
+    lit = sum(1 for k in range(0, len(gpu), 3 * 97) if gpu[k] + gpu[k + 1] + gpu[k + 2] > 30)
+    return f"echo GPUCMP={verdict} up={up:.1f} down={down:.1f} lit={lit}; vsettings set --system compositor auto\n"
+
+
+GPU_DESKTOP_COMMANDS = [
+    (PROMPT, "echo GREETER_UP=$(busybox pidof vgreeter | wc -w)\n"),
+    ("GREETER_UP=1", gpu_login),
+    ("GPUSHOT1\r\n", gpu_shot_gpu),
+    ("GPUSHOT2\r\n", gpu_shot_cpu),
+    # Started on the GPU, and never fell back to the CPU
+    (PROMPT, "busybox grep -q 'GPU compositor, 1280x800' /tmp/vdisplay.log && "
+             "! busybox grep -q 'compositor failed' /tmp/vdisplay.log && echo GPUCOMP=$((40+2)); "
+             "busybox grep -i 'gpu' /tmp/vdisplay.log; exit\n"),
+]
+GPU_DESKTOP_REQUIRED = ["[INIT] VirtIO-GPU 3D", "GPUSESSION=up", "GPUCMP=match", "GPUCOMP=42"]
+
 OPT_GROUPS = {
     "sanitize": [(SANITIZE_COMMANDS, SANITIZE_REQUIRED), (SANITIZE_SSP_COMMANDS, SANITIZE_SSP_REQUIRED)],
     "kasan": [(KASAN_COMMANDS, KASAN_REQUIRED)],
     "vitra-gpu": [(in_vsh(VITRA_GPU_COMMANDS), VITRA_GPU_REQUIRED)],
+    "gpu-desktop": [(GPU_DESKTOP_COMMANDS, GPU_DESKTOP_REQUIRED)],
 }
 PANIC_BOOTS = {("sanitize", 2)}
 
@@ -1344,7 +1434,11 @@ def run_boot(kernel_elf: str, disk_img: str, commands: list, timeouts: tuple = (
         QMP_PATH = os.path.join(os.path.dirname(disk_img), "qmp.sock")
         extra = GUI_DEVICES + ["-qmp", f"unix:{QMP_PATH},server=on,wait=off"]
     if gpu_3d:
-        extra += ["-device", "virtio-gpu-gl-device", "-display", "sdl,gl=on", "-serial", "stdio", "-monitor", "none"]
+        if gui:  # The desktop on the 3D device, with input and QMP
+            extra = [d.replace("virtio-gpu-device", "virtio-gpu-gl-device") for d in extra]
+        else:
+            extra += ["-device", "virtio-gpu-gl-device"]
+        extra += ["-display", "sdl,gl=on", "-serial", "stdio", "-monitor", "none"]
     if sound_wav:
         extra += ["-audiodev", f"wav,id=snd0,path={sound_wav}",
                   "-device", "virtio-sound-device,audiodev=snd0"]
@@ -1383,8 +1477,12 @@ def run_boot(kernel_elf: str, disk_img: str, commands: list, timeouts: tuple = (
     if record:
         with open(record + ".json", "w") as f:
             json.dump({"argv": argv, "disk": disk_img, "arch": ARCH}, f, indent=1)
+    env = None
+    if gpu_3d and gui:  # On X11, so the window can be captured (see _shot_pixels)
+        env = dict(os.environ, SDL_VIDEODRIVER="x11", DISPLAY=os.environ.get("DISPLAY", ":0"))
     proc = subprocess.Popen(
         argv,
+        env=env,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -1573,7 +1671,8 @@ def run_group(name: str, kernel_elf: str, disk_img: str) -> tuple[bool, str]:
             if record:  # Recording runs under icount, a dozen times slower (fish starts slowly)
                 timeouts = (timeouts[0] * 12, timeouts[1] * 12)
             output = run_boot(kernel_elf, disk, commands, timeouts,
-                              gui=name in GUI_GROUPS, gpu_3d=name == "vitra-gpu",
+                              gui=name in GUI_GROUPS or name == "gpu-desktop",
+                              gpu_3d=name in ("vitra-gpu", "gpu-desktop"),
                               sound_wav=wav_path, record=record)
             bad = [] if expect_panic else [m for m in FORBIDDEN_MARKERS if m in output]
             base_req = [] if expect_panic else BOOT_REQUIRED
@@ -1600,8 +1699,17 @@ def main() -> int:
     # Each guest has two harts, so cap concurrency at half of the host CPUs.
     workers = max(1, min(len(names), (os.cpu_count() or 2) // 2))
     ok = True
+    # The groups that drive QEMU over QMP share QMP_PATH (and the X display), so they take turns
+    qmp_lock = threading.Lock()
+
+    def run_one(n: str):
+        if n in GUI_GROUPS or n == "gpu-desktop":
+            with qmp_lock:
+                return run_group(n, kernel_elf, disk_img)
+        return run_group(n, kernel_elf, disk_img)
+
     with ThreadPoolExecutor(workers) as pool:
-        for passed, report in pool.map(lambda n: run_group(n, kernel_elf, disk_img), names):
+        for passed, report in pool.map(run_one, names):
             print(report)
             ok = ok and passed
     print("SMOKE TEST PASSED (INCLUDING REBOOT PERSISTENCE)" if ok else "SMOKE TEST FAILED")

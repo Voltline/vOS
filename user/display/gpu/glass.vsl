@@ -1,0 +1,125 @@
+// glass.vsl - the GPU compositor's glass material under translucent panels (menu bar, Dock,
+// menus, lenses). The same four looks as the CPU compositor's frost(): solid, frosted, liquid
+// lite and liquid, on a rounded plate whose corners are cubic superellipses.
+
+uniform Glass : 0 {
+    box: vec4;      // x0, y0, x1, y1 of the plate in pixels
+    screen: vec4;   // width, height, 1 / width, 1 / height
+    shape: vec4;    // corner radius, bevel width, scale, 1 for a card (rounded plate)
+    look: vec4;     // level (0..3), 1 for the menu bar, saturation, -1 if the display is upside down
+}
+
+texture sharp : 0;      // the scene
+texture blurred : 1;    // the scene, blurred at a lower resolution
+
+in 0 a_corner: vec2;
+
+varying 0 v_px: vec2;   // pixel position
+
+@vertex
+func vs_main() -> vec4 {
+    let p: vec2 = Glass.box.xy + (Glass.box.zw - Glass.box.xy) * a_corner;
+    v_px = p;
+    let cx: f32 = p.x * Glass.screen.z * 2.0 - 1.0;
+    let cy: f32 = (1.0 - p.y * Glass.screen.w * 2.0) * Glass.look.w;
+    return vec4(cx, cy, 0.0, 1.0);
+}
+
+@fragment
+func fs_main() -> vec4 {
+    let px: f32 = v_px.x;
+    let py: f32 = v_px.y;
+    let x0: f32 = Glass.box.x;
+    let y0: f32 = Glass.box.y;
+    let x1: f32 = Glass.box.z;
+    let y1: f32 = Glass.box.w;
+    let r: f32 = Glass.shape.x;
+    let k: f32 = Glass.shape.z;
+    let card: f32 = Glass.shape.w;
+
+    // Distance inside the plate and the outward normal
+    let dl: f32 = px - x0;
+    let dr: f32 = x1 - px;
+    let dt: f32 = py - y0;
+    let db: f32 = y1 - py;
+    let dist: f32 = min(min(dl, dr), min(dt, db));
+    let n: vec2 = vec2(0.0, 1.0);
+    if (dist == dl) { n = vec2(-1.0, 0.0); }
+    if (dist == dr) { n = vec2(1.0, 0.0); }
+    if (dist == dt) { n = vec2(0.0, -1.0); }
+    if (dist == db) { n = vec2(0.0, 1.0); }
+    let cdx: f32 = max(r - dl, r - dr);
+    let cdy: f32 = max(r - dt, r - db);
+    if (card > 0.5 && cdx > 0.0 && cdy > 0.0 && r > 0.0) {
+        let u: f32 = cdx / r;
+        let v: f32 = cdy / r;
+        let f: f32 = max(u * u * u + v * v * v, 0.000001);
+        let c: f32 = pow(f, 0.33333334);
+        let g: f32 = sqrt(u * u * u * u + v * v * v * v);
+        dist = r * (1.0 - c) * c * c / g;
+        let sx: f32 = 1.0;
+        if (dl < dr) { sx = -1.0; }
+        let sy: f32 = 1.0;
+        if (dt < db) { sy = -1.0; }
+        n = vec2(u * u / g * sx, v * v / g * sy);
+    }
+    if (card < 0.5) {
+        dist = db;
+        n = vec2(0.0, 1.0);
+    }
+    let cov: f32 = clamp(dist + 0.5, 0.0, 1.0);
+    if (cov <= 0.0) { discard; }
+    let di: f32 = max(dist, 0.0);
+
+    // Refraction: a liquid card bends the scene in along its bevel, red and blue apart;
+    // the liquid menu bar pulls its bottom edge down
+    let lvl: f32 = Glass.look.x;
+    let bend: f32 = 0.0;
+    if (lvl > 2.5 && card > 0.5) { bend = 1.0; }
+    let f: f32 = max(1.0 - di / max(Glass.shape.y, 1.0), 0.0) * bend;
+    let push: f32 = 20.0 * k * f * f;
+    let disp: f32 = 2.6 * k * f;
+    let gp: vec2 = v_px - n * push;
+    if (lvl > 2.5 && Glass.look.y > 0.5) {
+        let fb: f32 = max(1.0 - db / (6.0 * k), 0.0);
+        gp = vec2(px, py - fb * fb * 6.0 * k);
+    }
+    let inv: vec2 = Glass.screen.zw;
+    let sr: f32 = sample(sharp, (gp + n * disp) * inv).r;
+    let sg: f32 = sample(sharp, gp * inv).g;
+    let sb: f32 = sample(sharp, (gp - n * disp) * inv).b;
+    let s: vec3 = vec3(sr, sg, sb);
+    let bl: vec3 = sample(blurred, v_px * inv).rgb;
+
+    let col: vec3 = vec3(0.918, 0.925, 0.937);
+    if (lvl > 0.5) { col = min(bl + vec3(0.086, 0.086, 0.094), vec3(1.0, 1.0, 1.0)); }
+    if (lvl > 1.5) { col = (bl + s) * 0.5; }
+    if (lvl > 2.5) {
+        col = bl * 0.18 + s * 0.82;
+        if (card < 0.5) { col = bl * 0.234 + s * 0.766; }
+    }
+    if (lvl > 1.5) {
+        let luma: f32 = dot(col, vec3(0.3, 0.6, 0.1));
+        let span: f32 = max(y1 - y0, 1.0);
+        let men: f32 = (9.0 - (py - y0) * 14.0 / span) / 255.0;
+        col = vec3(luma, luma, luma) + (col - vec3(luma, luma, luma)) * Glass.look.z + vec3(men, men, men + 0.008);
+        // The rim: a bright line just inside the edge, brighter where light would catch it
+        let spec: f32 = 0.0;
+        if (card > 0.5) {
+            let side: f32 = 0.45;
+            let diag: f32 = n.x * n.y;
+            if (n.x < -0.5) { side = 0.65; }
+            if (n.y < -0.5) { side = 0.8; }
+            if (diag > 0.0) { side = 0.48 + diag * 0.85; }
+            let to: f32 = max(1.0 - max(di - 0.35 * k, 0.0) / (1.6 * k), 0.0);
+            let ti: f32 = max(1.0 - di / (4.5 * k), 0.0);
+            spec = (to * to * 72.0 + ti * ti * 22.0) * side / 255.0;
+        }
+        if (card < 0.5) {
+            let tb: f32 = max(1.0 - di / (2.0 * k), 0.0);
+            spec = tb * tb * 44.0 / 255.0;
+        }
+        col = clamp(col + vec3(spec, spec, spec * 1.125), vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0));
+    }
+    return vec4(col, cov);
+}

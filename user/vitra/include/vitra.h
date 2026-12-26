@@ -62,6 +62,8 @@ typedef struct {
 vitra_result vitra_device_create(const vitra_device_desc *d, vitra_device **out);
 void vitra_device_destroy(vitra_device *dev);
 void vitra_info(vitra_device *dev, vitra_info_out *out);
+// 1 if passes run on the GPU (VirtIO-GPU 3D), 0 for the software rasterizer
+int vitra_device_gpu(vitra_device *dev);
 const char *vitra_result_name(vitra_result r);
 
 // ---- buffers ----
@@ -96,6 +98,11 @@ typedef enum {
 #define VITRA_TEXTURE_SAMPLED 1u     // fragment shaders read it
 #define VITRA_TEXTURE_TARGET 2u      // a colour target of passes
 #define VITRA_TEXTURE_DEPTH 4u       // a depth (and stencil) target
+// On the GPU backend: the texture lives only on the GPU. Passes never read it back, so the CPU
+// copy goes stale and vitra_texture_read fails; for intermediate targets (blur buffers).
+#define VITRA_TEXTURE_GPU_ONLY 8u
+// On the GPU backend: the texture may be shown on the screen with vitra_texture_scanout
+#define VITRA_TEXTURE_SCANOUT 16u
 
 typedef struct {
     uint32_t struct_size;
@@ -116,6 +123,8 @@ vitra_result vitra_texture_write(vitra_texture *t, int level, int x, int y, int 
 // Copies texels out (level 0 of single-sampled textures), for tests and screenshots
 vitra_result vitra_texture_read(vitra_texture *t, int level, int x, int y, int w, int h, void *px, size_t stride);
 vitra_result vitra_texture_generate_mips(vitra_texture *t);   // from level 0, a box filter
+// The caller changed a rectangle of an external texture's memory: the GPU copy gets only that
+vitra_result vitra_texture_touch(vitra_texture *t, int x, int y, int w, int h);
 void vitra_texture_size(const vitra_texture *t, int *width, int *height);
 vitra_format vitra_texture_format(const vitra_texture *t);
 void vitra_texture_destroy(vitra_texture *t);
@@ -314,6 +323,15 @@ vitra_result vitra_fence_wait(vitra_fence *f, uint64_t timeout_ns);
 int vitra_fence_signalled(vitra_fence *f);
 void vitra_fence_reset(vitra_fence *f);
 void vitra_fence_destroy(vitra_fence *f);
+
+// ---- direct scanout (GPU backend only) ----
+
+// Shows a VITRA_TEXTURE_SCANOUT colour texture on the screen in place of /dev/fb0, until
+// vitra_texture_scanout(dev, NULL), the texture's destruction, or the device's. Software
+// devices return VITRA_ERROR_UNSUPPORTED.
+vitra_result vitra_texture_scanout(vitra_device *dev, vitra_texture *t);
+// Sends a rectangle of the texture on the screen to the display, after the passes drawing it
+vitra_result vitra_texture_flush(vitra_texture *t, int x, int y, int w, int h);
 
 // ---- swap chains ----
 

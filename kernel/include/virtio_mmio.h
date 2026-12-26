@@ -72,6 +72,12 @@ void virtio_gpu_tick(void); // From the timer interrupt: push the framebuffer to
 bool virtio_gpu_present(void);
 bool virtio_gpu_has_3d(void);
 void virtio_gpu_3d_init(void);
+// Shows 3D resource res_id (w x h) on scanout 0, or the framebuffer again with res_id 0;
+// 0 on success. virtio_gpu_flush_3d sends a rectangle of the shown 3D resource, and
+// virtio_gpu_scanout_resource says which resource scanout 0 shows.
+int virtio_gpu_scanout_3d(uint32_t res_id, uint32_t w, uint32_t h);
+int virtio_gpu_flush_3d(uint32_t res_id, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+uint32_t virtio_gpu_scanout_resource(void);
 uint32_t virtio_gpu_num_capsets(void);
 uint32_t virtio_gpu_3d_cmd(paddr_t req_pa, uint32_t req_len, paddr_t resp_pa, uint32_t resp_len);
 uint32_t virtio_gpu_3d_cmd2(paddr_t req1_pa, uint32_t req1_len, paddr_t req2_pa, uint32_t req2_len,

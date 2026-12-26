@@ -180,6 +180,7 @@ static size_t fb_pages;
 static uint32_t fb_w, fb_h;
 static paddr_t cursor_mem;
 
+static uint32_t scanout_res = 1;  // what scanout 0 shows: FB_RESOURCE, or a 3D resource of /dev/vosgpu
 static bool sync_done;
 static int flush_inflight;
 static uint32_t flush_seq;
@@ -361,6 +362,7 @@ static bool set_mode_locked(uint32_t w, uint32_t h, bool replace)
     if (command_locked(&s, sizeof(s), sizeof(struct gpu_hdr)) != RESP_OK_NODATA) {
         return false;
     }
+    scanout_res = FB_RESOURCE;
     fb_w = w;
     fb_h = h;
     return true;
@@ -474,6 +476,61 @@ uint32_t virtio_gpu_3d_cmd2(paddr_t req1_pa, uint32_t req1_len, paddr_t req2_pa,
     return type;
 }
 
+// A GPU compositor renders into a 3D resource and shows it directly, without copying it
+// through the framebuffer; the framebuffer comes back when it stops (res_id 0)
+int virtio_gpu_scanout_3d(uint32_t res_id, uint32_t w, uint32_t h)
+{
+    if (!gpu_ready || !gpu_has_virgl) {
+        return -ENODEV;
+    }
+    spin_lock(&gpu_lock);
+    wait_frames_locked();
+    struct cmd_set_scanout s;
+    hdr(&s, CMD_SET_SCANOUT);
+    s.scanout_id = 0;
+    if (res_id == 0) {
+        s.r = (struct gpu_rect){0, 0, fb_w, fb_h};
+        s.resource_id = FB_RESOURCE;
+    } else {
+        s.r = (struct gpu_rect){0, 0, w, h};
+        s.resource_id = res_id;
+    }
+    uint32_t r = command_locked(&s, sizeof(s), sizeof(struct gpu_hdr));
+    if (r == RESP_OK_NODATA) {
+        scanout_res = s.resource_id;
+        if (res_id == 0) {
+            push_frame_locked();    // what the framebuffer holds now
+        }
+    }
+    spin_unlock(&gpu_lock);
+    return r == RESP_OK_NODATA ? 0 : -EIO;
+}
+
+int virtio_gpu_flush_3d(uint32_t res_id, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+{
+    if (!gpu_ready || !gpu_has_virgl) {
+        return -ENODEV;
+    }
+    spin_lock(&gpu_lock);
+    if (scanout_res != res_id) {
+        spin_unlock(&gpu_lock);
+        return -EINVAL;
+    }
+    struct cmd_flush f;
+    hdr(&f, CMD_RESOURCE_FLUSH);
+    f.r = (struct gpu_rect){x, y, w, h};
+    f.resource_id = res_id;
+    f.padding = 0;
+    uint32_t r = command_locked(&f, sizeof(f), sizeof(struct gpu_hdr));
+    spin_unlock(&gpu_lock);
+    return r == RESP_OK_NODATA ? 0 : -EIO;
+}
+
+uint32_t virtio_gpu_scanout_resource(void)
+{
+    return __atomic_load_n(&scanout_res, __ATOMIC_RELAXED);
+}
+
 bool virtio_gpu_present(void)
 {
     return gpu_ready;
@@ -512,7 +569,8 @@ void virtio_gpu_tick(void)
     if (!in_use) {
         explicit_flush = false;
     }
-    if ((fb_dirty || (in_use && !explicit_flush)) && flush_inflight == 0) {
+    // A 3D resource on the screen (a GPU compositor) makes the framebuffer's frames pointless
+    if ((fb_dirty || (in_use && !explicit_flush)) && flush_inflight == 0 && scanout_res == FB_RESOURCE) {
         fb_dirty = false;
         push_frame_locked();
     }

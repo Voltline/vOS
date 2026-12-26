@@ -157,6 +157,7 @@ class Prefs {
     // Appearance & Pointer
     let cur_glass: string;
     let cur_reduce_motion: bool;
+    let cur_gpu: bool;              // compositor: auto (the GPU when there is one) or cpu
     let cur_scroll_natural: bool;
     let cur_dock_size: int;
 
@@ -199,6 +200,7 @@ class Prefs {
         this.cur_scale = conf["scale"];
         this.cur_glass = conf["glass_level"];
         this.cur_reduce_motion = settings.parse_bool(conf["reduce_motion"], false);
+        this.cur_gpu = conf["compositor"].trim() != "cpu";
         this.cur_scroll_natural = settings.parse_bool(conf["scroll_natural"], true);
         this.cur_dock_size = settings.parse_dock_size(conf["dock_size"]);
         this.cur_tz = settings.current_timezone(this.home);
@@ -477,6 +479,12 @@ class Prefs {
             let bx = x0 + 16 + i * 96;
             this.draw_button(c, bx, 224, 84, 28, opts[i], this.cur_scale == vals[i]);
         }
+
+        c.round_rect(x0, 284, w, 72, 10.0, COL_CARD, 255);
+        let _ = c.text(this.bold, x0 + 16, 300, COL_TEXT, 255, "GPU Compositing");
+        let _ = c.text(this.small, x0 + 16, 324, COL_MUTED, 255,
+                       "Draws windows and glass on the graphics card when it has 3D (VirtIO-GPU).");
+        this.draw_toggle(c, x0 + w - 60, 308, this.cur_gpu);
     }
 
     func draw_toggle(c: paint.Canvas, x: int, y: int, on: bool) {
@@ -796,6 +804,18 @@ class Prefs {
                     this.pending_scale = vals[i];
                     return true;
                 }
+            }
+            if (new Rect(x0 + cw - 68, 300, 60, 40).hit(px, py)) {
+                let nv = "cpu";
+                if (!this.cur_gpu) { nv = "auto"; }
+                if (run_cmd(["vsettings", "set", "compositor", nv])) {
+                    this.cur_gpu = !this.cur_gpu;
+                    let _ = this.conn.reload_settings();
+                    this.set_status(f"Compositor set to {nv}", false);
+                } else {
+                    this.set_status("Failed to save compositor", true);
+                }
+                return true;
             }
         }
         return false;

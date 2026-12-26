@@ -177,16 +177,42 @@ static vitra_result copy_rect(vitra_texture *t, int level, int x, int y, int w, 
 vitra_result vitra_texture_write(vitra_texture *t, int level, int x, int y, int w, int h, const void *px, size_t stride)
 {
     vitra_result r = copy_rect(t, level, x, y, w, h, (void *)px, stride, true);
-    if (r == VITRA_OK) vt_virgl_tex_dirty(t);
+    if (r == VITRA_OK) {
+        if (level == 0 && t->levels == 1) vt_virgl_tex_dirty_rect(t, x, y, w, h);
+        else vt_virgl_tex_dirty(t);
+    }
     if (r != VITRA_OK) vt_warn(t ? t->dev : NULL, "vitra_texture_write", "rectangle outside the level, or an MSAA texture");
     return r;
 }
 
 vitra_result vitra_texture_read(vitra_texture *t, int level, int x, int y, int w, int h, void *px, size_t stride)
 {
+    if (t && (t->usage & VITRA_TEXTURE_GPU_ONLY) && t->dev && t->dev->gpu) return VITRA_ERROR_UNSUPPORTED;
     vitra_result r = copy_rect(t, level, x, y, w, h, px, stride, false);
     if (r != VITRA_OK) vt_warn(t ? t->dev : NULL, "vitra_texture_read", "rectangle outside the level, or an MSAA texture");
     return r;
+}
+
+vitra_result vitra_texture_touch(vitra_texture *t, int x, int y, int w, int h)
+{
+    if (!t || x < 0 || y < 0 || w < 0 || h < 0 || x + w > t->width || y + h > t->height) return VITRA_ERROR_INVALID;
+    if (w == 0 || h == 0) return VITRA_OK;
+    if (t->levels == 1) vt_virgl_tex_dirty_rect(t, x, y, w, h);
+    else vt_virgl_tex_dirty(t);
+    return VITRA_OK;
+}
+
+vitra_result vitra_texture_scanout(vitra_device *dev, vitra_texture *t)
+{
+    if (!dev) return VITRA_ERROR_INVALID;
+    if (t && (!(t->usage & VITRA_TEXTURE_SCANOUT) || t->samples != 1 || t->dev != dev)) return VITRA_ERROR_INVALID;
+    return vt_virgl_scanout(dev, t);
+}
+
+vitra_result vitra_texture_flush(vitra_texture *t, int x, int y, int w, int h)
+{
+    if (!t) return VITRA_ERROR_INVALID;
+    return vt_virgl_flush(t, x, y, w, h);
 }
 
 // Each texel of level i+1 is the average of up to 2x2 texels of level i, channel by channel

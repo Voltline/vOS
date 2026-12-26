@@ -41,6 +41,7 @@ pub func load(home: string) -> map<string, string> {
     out["dock"] = DEFAULT_DOCK;
     out["dock_size"] = "52";
     out["glass_level"] = "liquid";
+    out["compositor"] = "auto";             // auto: the GPU when there is one; cpu: never
     out["reduce_motion"] = "false";
     out["scroll_natural"] = "true";
     out["scroll_natural_mouse"] = "";

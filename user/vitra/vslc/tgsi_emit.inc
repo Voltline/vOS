@@ -634,13 +634,17 @@ static void t_emit_stmt(TGen *g, const Stmt *st)
 {
     if (!g->ok || !st) return;
     switch (st->kind) {
+    // The temporaries of an expression are free again once its statement is done, and those of
+    // a block's variables once the block is; only variables declared outside keep theirs
     case ST_BLOCK: {
         int mark = g->nvars;
+        int tmark = g->next_temp;
         for (int i = 0; i < st->nbody; i++) {
             t_emit_stmt(g, st->body[i]);
             if (g->in_helper && g->helper_returned) break;
         }
         g->nvars = mark;
+        g->next_temp = tmark;
         break;
     }
     case ST_LET: {
@@ -650,24 +654,31 @@ static void t_emit_stmt(TGen *g, const Stmt *st)
         for (int k = 0; k < nregs; k++) {
             tsb_append(&g->body, "MOV TEMP[%d], TEMP[%d]\n", r + k, rhs + k);
         }
+        g->next_temp = r + nregs;
         t_push_var(g, st->name, st->type, r);
         break;
     }
     case ST_ASSIGN: {
+        int tmark = g->next_temp;
         int rhs = t_emit_expr(g, st->rhs);
         t_emit_assign_target(g, st->lhs, rhs, st->op);
+        g->next_temp = tmark;
         break;
     }
     case ST_IF: {
+        int tmark = g->next_temp;
         int c = t_emit_expr(g, st->cond);
         int z = t_imm_idx(g, 0.0f, 0.0f, 0.0f, 0.0f);
         int bt = t_alloc(g, 1);
         tsb_append(&g->body, "SNE TEMP[%d].x, TEMP[%d].xxxx, IMM[%d].xxxx\n", bt, c, z);
         tsb_append(&g->body, "IF TEMP[%d].xxxx\n", bt);
+        g->next_temp = tmark;
         t_emit_stmt(g, st->then_s);
+        g->next_temp = tmark;
         if (st->else_s) {
             tsb_append(&g->body, "ELSE\n");
             t_emit_stmt(g, st->else_s);
+            g->next_temp = tmark;
         }
         tsb_append(&g->body, "ENDIF\n");
         break;

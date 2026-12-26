@@ -21,6 +21,16 @@ extern "C" func sqrt(x: f64) -> f64;
 extern "C" func cbrt(x: f64) -> f64;
 extern "C" func vd_realtime(priority: i32) -> i32;
 extern "C" func vd_peer_uid(fd: i32) -> i32;
+// The GPU compositor (gpu/gpucomp.c, on Vitra's VirtIO-GPU 3D backend)
+extern "C" func gc_init(scene: rawptr<u32>, top: rawptr<u32>, w: i32, h: i32) -> i32;
+extern "C" func gc_shutdown() -> void;
+extern "C" func gc_touch_scene(x: i32, y: i32, w: i32, h: i32) -> void;
+extern "C" func gc_touch_top(x: i32, y: i32, w: i32, h: i32) -> void;
+extern "C" func gc_clear_glass() -> void;
+extern "C" func gc_add_glass(x0: i32, y0: i32, x1: i32, y1: i32, corner: f64, bevel: i32, scale: i32, card: i32,
+                             level: i32, menubar: i32) -> void;
+extern "C" func gc_blur_dirty() -> void;
+extern "C" func gc_frame(x: i32, y: i32, w: i32, h: i32, flip: i32) -> i32;
 extern "C" func sin(x: f64) -> f64;
 
 const FBIOGET_VSCREENINFO: u64 = 0x4600;
@@ -525,6 +535,14 @@ class Server {
     let old_wallpaper: vector<u32>;
     let wp_fade: f64;               // 1.0 when settled, 0..1 while crossfading wallpaper
     let glass_level: int;           // GLASS_SOLID..GLASS_LIQUID
+    // The GPU compositor: the back buffer holds the scene (wallpaper and windows), and top the
+    // panels' content and the overlays, premultiplied, drawn once on black and once on white
+    let gpu: bool;
+    let gpu_wanted: bool;           // compositor = auto (the default) or gpu in the settings
+    let gpu_flip: bool;             // the display shows the GPU's textures upside down
+    let top: vector<u32>;
+    let top_b: vector<u32>;
+    let top_w: vector<u32>;
     let dock_size: int;             // Dock icon size in points (settings.DEFAULT_DOCK_SIZE)
     let reduce_motion: bool;
     let scroll_natural_mouse: bool;
@@ -632,7 +650,44 @@ class Server {
         this.paint_wallpaper();
         this.damage.clear();
         this.add_damage(Rect(x: 0, y: 0, w: this.width, h: this.height));
+        this.start_gpu();
         return nil;
+    }
+
+    // Composite on the GPU when there is one and the settings allow it; the textures are the
+    // back buffer and the top layer, so this follows every new back buffer
+    func start_gpu() {
+        this.stop_gpu();
+        if (!this.gpu_wanted || this.width <= 0 || this.height <= 0) { return; }
+        let n = this.width * this.height;
+        this.top = vector<u32>(n, u32(0));
+        this.top_b = vector<u32>(n, u32(0));
+        this.top_w = vector<u32>(n, u32(0x00ffffff));
+        let ok = 0;
+        unsafe {
+            ok = int(gc_init(this.back.span(0, n).raw_ptr(), this.top.span(0, n).raw_ptr(),
+                             i32(this.width), i32(this.height)));
+        }
+        if (ok == 0) {
+            this.top = [];
+            this.top_b = [];
+            this.top_w = [];
+            return;
+        }
+        this.gpu = true;
+        this.gpu_flip = os.env("VDISPLAY_GPU_FLIP") == "1";
+        this.add_damage(Rect(x: 0, y: 0, w: this.width, h: this.height));
+        println(f"vdisplay: GPU compositor, {this.width}x{this.height}");
+    }
+
+    func stop_gpu() {
+        if (!this.gpu) { return; }
+        unsafe { gc_shutdown(); }
+        this.gpu = false;
+        this.top = [];
+        this.top_b = [];
+        this.top_w = [];
+        this.add_damage(Rect(x: 0, y: 0, w: this.width, h: this.height));
     }
 
     // The host window changed size: switch the framebuffer to it
@@ -2721,6 +2776,12 @@ class Server {
         this.step_ghosts(dt);
         this.step_switcher(dt);
         this.step_dnd(dt);
+        if (this.damage.len() > 0 && this.gpu) {
+            let t0 = this.last_frame;
+            for r in this.damage { this.compose(r); }
+            this.present_gpu(t0);
+            this.damage.clear();
+        }
         if (this.damage.len() > 0) {
             let w = this.width;
             let t0 = this.last_frame;
@@ -2805,6 +2866,107 @@ class Server {
                 }
                 win.frame_waiting.clear();
             }
+        }
+    }
+
+    // The frame on the GPU: send what changed of the scene, draw the panels' content and the
+    // overlays into the top layer, list the glass plates, and let gpucomp draw and show it
+    func present_gpu(t0: i64) {
+        let w = this.width;
+        let k = this.m.scale;
+        let screen_rect = Rect(x: 0, y: 0, w: this.width, h: this.height);
+        let all = Rect(x: 0, y: 0, w: 0, h: 0);
+        for r in this.damage {
+            all = all.join(r);
+            unsafe { gc_touch_scene(i32(r.x), i32(r.y), i32(r.w), i32(r.h)); }
+        }
+        unsafe { gc_clear_glass(); }
+        let blur_dirty = false;
+        for p in this.desk.panels {
+            if (!p.frosted()) { continue; }
+            let x0, y0, x1, y1, corner_r = this.glass_box(p);
+            if (x1 <= x0 || y1 <= y0) { continue; }
+            let card = 0;
+            if (p.role == proto.ROLE_DOCK || p.role == proto.ROLE_MENU || p.role == proto.ROLE_LENS) { card = 1; }
+            let menubar = 0;
+            if (p.role == proto.ROLE_MENU_BAR) { menubar = 1; }
+            let bevel = 20 * k;
+            if (p.role == proto.ROLE_MENU) { bevel = 12 * k; }
+            unsafe {
+                gc_add_glass(i32(x0), i32(y0), i32(x1), i32(y1), corner_r, i32(bevel), i32(k), i32(card),
+                             i32(this.glass_level), i32(menubar));
+            }
+            // The blur reaches this far into the scene around the plate
+            let pad = 24 * k;
+            let around = Rect(x: x0 - pad, y: y0 - pad, w: x1 - x0 + 2 * pad, h: y1 - y0 + 2 * pad);
+            for d in this.damage {
+                if (!d.intersect(around).empty()) { blur_dirty = true; }
+            }
+        }
+        if (blur_dirty) {
+            unsafe { gc_blur_dirty(); }
+            for p in this.desk.panels {
+                if (p.frosted()) { all = all.join(p.outer().intersect(screen_rect)); }
+            }
+        }
+        // The top layer over black, then over white: the difference is how much each pixel lets through
+        for r in this.damage {
+            for (let y = r.y; y < r.y + r.h; y += 1) {
+                this.top_b.span(y * w + r.x, r.w).fill(u32(0));
+                this.top_w.span(y * w + r.x, r.w).fill(u32(0x00ffffff));
+            }
+        }
+        let scene = this.back;
+        for (let pass = 0; pass < 2; pass += 1) {
+            if (pass == 0) { this.back = this.top_b; } else { this.back = this.top_w; }
+            for p in this.desk.panels {
+                if (!p.frosted()) { continue; }
+                let o = p.outer().intersect(screen_rect);
+                for r in this.damage {
+                    let q = o.intersect(r);
+                    if (!q.empty()) { this.compose_window(p, q); }
+                }
+            }
+            this.draw_ghosts();
+            this.draw_switcher();
+            this.draw_dnd();
+        }
+        this.back = scene;
+        for r in this.damage {
+            for (let y = r.y; y < r.y + r.h; y += 1) {
+                let row = y * w;
+                for (let x = r.x; x < r.x + r.w; x += 1) {
+                    let b = this.top_b[row + x];
+                    let wh = this.top_w[row + x];
+                    if (b == u32(0) && wh == u32(0x00ffffff)) { this.top[row + x] = u32(0); continue; }
+                    let a = 255 - (int((wh >> 8) & 0xff) - int((b >> 8) & 0xff));
+                    if (a < 0) { a = 0; }
+                    if (a > 255) { a = 255; }
+                    this.top[row + x] = (u32(a) << 24) | (b & u32(0xffffff));
+                }
+            }
+            unsafe { gc_touch_top(i32(r.x), i32(r.y), i32(r.w), i32(r.h)); }
+        }
+        let t1 = sys.monotonic_ns();
+        let flip = 0;
+        if (this.gpu_flip) { flip = 1; }
+        let ok = 0;
+        unsafe { ok = int(gc_frame(i32(all.x), i32(all.y), i32(all.w), i32(all.h), i32(flip))); }
+        if (ok == 0) {
+            eprintln("vdisplay: the GPU compositor failed; back to the CPU");
+            this.gpu_wanted = false;
+            this.stop_gpu();
+            return;
+        }
+        if (this.stats) {
+            let t2 = sys.monotonic_ns();
+            this.stat_frames += 1;
+            for r in this.damage { this.stat_pixels += r.w * r.h; }
+            this.stat_compose += t1 - t0;
+            this.stat_flush += t2 - t1;
+            if (t2 - t0 > this.stat_worst) { this.stat_worst = t2 - t0; }
+            if (t1 - t0 > this.stat_worst_compose) { this.stat_worst_compose = t1 - t0; }
+            if (t2 - t1 > this.stat_worst_flush) { this.stat_worst_flush = t2 - t1; }
         }
     }
 
@@ -2942,55 +3104,56 @@ class Server {
     //                     bilinear G2 SDF edge-bevel refraction + chromatic R/B dispersion)
     // All rim highlights are folded inside frost() BEFORE compose_window() so icons/text/buttons
     // are never touched and outer corners retain exact 256-level anti-aliased coverage.
-    func frost(p: Window, o_in: Rect) {
-        let lvl = this.glass_level;
+    // The glass plate of a translucent panel: left, top, right and bottom (exclusive) in pixels,
+    // and the corner radius (0 for the square menu bar)
+    func glass_box(p: Window) -> (int, int, int, int, f64) {
         let k = this.m.scale;
-        let w = this.width;
-        let h = this.height;
         let cr = p.content();
-        let o = o_in;
-
-        let is_card = (p.role == proto.ROLE_DOCK || p.role == proto.ROLE_MENU || p.role == proto.ROLE_LENS);
         let left_x = cr.x;
         let right_x_excl = cr.x + p.width;
         let top_y = cr.y;
         let bot_y_excl = cr.y + p.height;
-        let x0f = f64(left_x);
-        let x1f = f64(right_x_excl);
         let corner_r = 0.0;
+        let r_want = 0.0;
         if (p.role == proto.ROLE_DOCK) {
             let plate_h = settings.dock_plate_h(this.dock_size) * k;
             let lift = settings.dock_lift(this.dock_size) * k;
             top_y = cr.y + max(0, p.height - plate_h - lift);
             bot_y_excl = cr.y + p.height - lift;
-            let box_w = x1f - x0f;
+            r_want = f64(plate_h) * 0.30 * 1.8;
+        } else if (p.role == proto.ROLE_MENU) {
+            r_want = 8.0 * 1.8 * f64(k);
+        } else if (p.role == proto.ROLE_LENS) {
+            r_want = 36.0 * 1.8 * f64(k);
+        }
+        if (r_want > 0.0) {
+            let half = f64(right_x_excl - left_x);
             let box_h = f64(bot_y_excl - top_y);
-            let half = box_w;
             if (box_h < half) { half = box_h; }
             half = half * 0.5;
-            corner_r = f64(plate_h) * 0.30 * 1.8;
+            corner_r = r_want;
             if (corner_r > half) { corner_r = half; }
+        }
+        return left_x, top_y, right_x_excl, bot_y_excl, corner_r;
+    }
+
+    func frost(p: Window, o_in: Rect) {
+        let lvl = this.glass_level;
+        let k = this.m.scale;
+        let w = this.width;
+        let h = this.height;
+        let o = o_in;
+
+        let is_card = (p.role == proto.ROLE_DOCK || p.role == proto.ROLE_MENU || p.role == proto.ROLE_LENS);
+        let left_x, top_y, right_x_excl, bot_y_excl, corner_r = this.glass_box(p);
+        let x0f = f64(left_x);
+        let x1f = f64(right_x_excl);
+        if (p.role == proto.ROLE_DOCK) {
             // Skip transparent headroom above the visible Dock glass plate
             let ny0 = max(o.y, top_y);
             let ny1 = min(o.y + o.h, bot_y_excl);
             if (ny1 <= ny0) { return; }
             o = Rect(x: o.x, y: ny0, w: o.w, h: ny1 - ny0);
-        } else if (p.role == proto.ROLE_MENU) {
-            let box_w = x1f - x0f;
-            let box_h = f64(bot_y_excl - top_y);
-            let half = box_w;
-            if (box_h < half) { half = box_h; }
-            half = half * 0.5;
-            corner_r = 8.0 * 1.8 * f64(k);
-            if (corner_r > half) { corner_r = half; }
-        } else if (p.role == proto.ROLE_LENS) {
-            let box_w = x1f - x0f;
-            let box_h = f64(bot_y_excl - top_y);
-            let half = box_w;
-            if (box_h < half) { half = box_h; }
-            half = half * 0.5;
-            corner_r = 36.0 * 1.8 * f64(k);
-            if (corner_r > half) { corner_r = half; }
         }
         let y0f = f64(top_y);
         let y1f = f64(bot_y_excl);
@@ -3528,6 +3691,14 @@ class Server {
     // A dusk gradient, deep blue above and violet to rose below, with a soft band of light
     // sweeping across it
     func apply_conf_prefs(conf: map<string, string>) {
+        // compositor = cpu keeps the GPU out of it; auto and gpu use one when there is one
+        let want_gpu = conf["compositor"].trim() != "cpu";
+        if (want_gpu != this.gpu_wanted) {
+            this.gpu_wanted = want_gpu;
+            if (this.width > 0) {
+                if (want_gpu) { this.start_gpu(); } else { this.stop_gpu(); }
+            }
+        }
         let new_glass = settings.parse_glass_level(conf["glass_level"]);
         let glass_changed = (new_glass != this.glass_level);
         this.glass_level = new_glass;

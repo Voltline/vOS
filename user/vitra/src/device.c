@@ -67,6 +67,11 @@ vitra_result vitra_device_create(const vitra_device_desc *d, vitra_device **out)
     return VITRA_OK;
 }
 
+int vitra_device_gpu(vitra_device *dev)
+{
+    return dev && dev->gpu ? 1 : 0;
+}
+
 void vitra_device_destroy(vitra_device *dev)
 {
     if (!dev) return;

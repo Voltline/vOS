@@ -46,6 +46,7 @@
 #define PIPE_BIND_SAMPLER_VIEW  (1U << 3)
 #define PIPE_BIND_VERTEX_BUFFER (1U << 4)
 #define PIPE_BIND_INDEX_BUFFER  (1U << 5)
+#define VIRGL_BIND_SCANOUT      (1U << 18)  // may be shown on the screen (virglrenderer virgl_hw.h)
 
 // pipe_shader_type
 #define PIPE_SHADER_VERTEX   0U

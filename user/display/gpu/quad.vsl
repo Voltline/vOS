@@ -1,0 +1,33 @@
+// quad.vsl - the GPU compositor's textured rectangle: copies the scene and the top layer to the
+// screen, and downsamples and blurs the scene for glass (a dual-Kawase style four-tap filter).
+
+uniform Quad : 0 {
+    dst: vec4;      // x0, y0, x1, y1 of the rectangle in clip space
+    src: vec4;      // u0, v0, u1, v1 of the texture
+    off: vec4;      // x, y: offset of the four taps in texture units; z: 1 for the taps, 0 for one sample
+    pad: vec4;
+}
+
+texture src_tex : 0;
+
+in 0 a_corner: vec2;
+
+varying 0 v_uv: vec2;
+
+@vertex
+func vs_main() -> vec4 {
+    v_uv = Quad.src.xy + (Quad.src.zw - Quad.src.xy) * a_corner;
+    return vec4(Quad.dst.xy + (Quad.dst.zw - Quad.dst.xy) * a_corner, 0.0, 1.0);
+}
+
+@fragment
+func fs_main() -> vec4 {
+    let o: vec2 = Quad.off.xy;
+    let c: vec4 = sample(src_tex, v_uv);
+    let a: vec4 = sample(src_tex, v_uv + vec2(o.x, o.y));
+    let b: vec4 = sample(src_tex, v_uv + vec2(0.0 - o.x, o.y));
+    let d: vec4 = sample(src_tex, v_uv + vec2(o.x, 0.0 - o.y));
+    let e: vec4 = sample(src_tex, v_uv - o);
+    let taps: vec4 = (a + b + d + e) * 0.25;
+    return mix(c, taps, Quad.off.z);
+}

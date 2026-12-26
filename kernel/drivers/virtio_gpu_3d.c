@@ -18,6 +18,8 @@
 #define VOSGPU_TRANSFER_FROM_HOST 0x5624UL
 #define VOSGPU_SUBMIT_3D          0x5625UL
 #define VOSGPU_WAIT_FENCE         0x5626UL
+#define VOSGPU_SET_SCANOUT        0x5627UL
+#define VOSGPU_FLUSH              0x5628UL
 
 #define CMD_RESOURCE_UNREF          0x0102U
 #define CMD_RESOURCE_ATTACH_BACKING 0x0106U
@@ -40,11 +42,11 @@
 #define GPU3D_FLAG_FENCE     (1U << 0)
 #define GPU3D_CAPSET_VIRGL   1U
 #define GPU3D_MAX_RES        256U
-#define GPU3D_MAX_RES_PAGES  4096U         // 16 MiB per resource mmap window
+#define GPU3D_MAX_RES_PAGES  10240U        // 40 MiB per resource mmap window: a 3840x2400 window
 #define GPU3D_SLOT_STRIDE    (GPU3D_MAX_RES_PAGES * PAGE_SIZE)
 #define GPU3D_SUBMIT_PAGES   16UL          // 64 KiB command buffer
 #define GPU3D_SUBMIT_MAX     (GPU3D_SUBMIT_PAGES * PAGE_SIZE)
-#define GPU3D_ENTRY_PAGES    4UL           // 16 KiB -> up to 1024 mem entries
+#define GPU3D_ENTRY_PAGES    40UL          // 160 KiB -> up to 10240 mem entries, one a page
 #define GPU3D_MAX_ENTRIES    ((GPU3D_ENTRY_PAGES * PAGE_SIZE) / sizeof(struct gpu_mem_entry))
 
 struct gpu_hdr {
@@ -189,6 +191,11 @@ struct vosgpu_submit {
     uint64_t fence_out;
 };
 
+struct vosgpu_rect {
+    uint32_t res_id;
+    uint32_t x, y, w, h;
+};
+
 struct gpu3d_res {
     bool in_use;
     bool contiguous;
@@ -203,6 +210,7 @@ struct gpu3d_ctx {
     struct spinlock lock;
     uint32_t ctx_id;
     uint64_t last_fence;
+    uint32_t scanout;   // the resource of this context on the screen, or 0
     struct gpu3d_res res[GPU3D_MAX_RES];
 };
 
@@ -514,6 +522,52 @@ static int ioctl_res_create(struct gpu3d_ctx *ctx, struct process *p, vaddr_t ar
     return copy_to_user(p->root_pt, arg, &rc, sizeof(rc)) ? 0 : -EFAULT;
 }
 
+// Puts the framebuffer back on the screen if one of the context's resources is there
+static void scanout_release(struct gpu3d_ctx *ctx, uint32_t res_id)
+{
+    if (ctx->scanout != 0 && (res_id == 0 || ctx->scanout == res_id)) {
+        if (virtio_gpu_scanout_resource() == ctx->scanout) {
+            virtio_gpu_scanout_3d(0, 0, 0);
+        }
+        ctx->scanout = 0;
+    }
+}
+
+static int ioctl_set_scanout(struct gpu3d_ctx *ctx, struct process *p, vaddr_t arg)
+{
+    struct vosgpu_rect r;
+    if (!copy_from_user(p->root_pt, &r, arg, sizeof(r))) {
+        return -EFAULT;
+    }
+    if (r.res_id == 0) {
+        scanout_release(ctx, 0);
+        return 0;
+    }
+    spin_lock(&ctx->lock);
+    bool ok = find_res_slot_locked(ctx, r.res_id) >= 0;
+    spin_unlock(&ctx->lock);
+    if (!ok || r.w == 0 || r.h == 0) {
+        return ok ? -EINVAL : -ENOENT;
+    }
+    int err = virtio_gpu_scanout_3d(r.res_id, r.w, r.h);
+    if (err == 0) {
+        ctx->scanout = r.res_id;
+    }
+    return err;
+}
+
+static int ioctl_flush(struct gpu3d_ctx *ctx, struct process *p, vaddr_t arg)
+{
+    struct vosgpu_rect r;
+    if (!copy_from_user(p->root_pt, &r, arg, sizeof(r))) {
+        return -EFAULT;
+    }
+    if (r.res_id == 0 || r.res_id != ctx->scanout) {
+        return -EINVAL;
+    }
+    return virtio_gpu_flush_3d(r.res_id, r.x, r.y, r.w, r.h);
+}
+
 static int ioctl_res_destroy(struct gpu3d_ctx *ctx, struct process *p, vaddr_t arg)
 {
     uint32_t res_id = 0;
@@ -530,6 +584,7 @@ static int ioctl_res_destroy(struct gpu3d_ctx *ctx, struct process *p, vaddr_t a
     saved = ctx->res[slot];
     memset(&ctx->res[slot], 0, sizeof(saved));
     spin_unlock(&ctx->lock);
+    scanout_release(ctx, saved.res_id);
 
     res_destroy_host(ctx->ctx_id, saved.res_id);
     res_free_pages(&saved);
@@ -637,6 +692,10 @@ static int gpu3d_ioctl(struct vnode *vn, unsigned long req, vaddr_t arg)
     case VOSGPU_WAIT_FENCE:
         // Commands run synchronously on the control queue today, so every returned fence is done.
         return 0;
+    case VOSGPU_SET_SCANOUT:
+        return ioctl_set_scanout(ctx, p, arg);
+    case VOSGPU_FLUSH:
+        return ioctl_flush(ctx, p, arg);
     default:
         return -ENOTTY;
     }
@@ -670,6 +729,7 @@ static void gpu3d_release(struct vnode *vn)
 {
     struct gpu3d_ctx *ctx = (struct gpu3d_ctx *)vn->priv;
     if (ctx) {
+        scanout_release(ctx, 0);
         for (int i = 0; i < (int)GPU3D_MAX_RES; i++) {
             if (ctx->res[i].in_use) {
                 res_destroy_host(ctx->ctx_id, ctx->res[i].res_id);

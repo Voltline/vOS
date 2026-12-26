@@ -696,9 +696,21 @@ $(USER_SDL_DEMO_ELF): $(USER_DIR)/apps/sdl_demo.c $(SDL_STAMP)
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I$(SYSROOT)/usr/include/SDL2 $< \
 		-L$(SYSROOT)/usr/lib -lSDL2 -lm -o $@
 
-$(USER_VDISPLAY_ELF): $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
+# The window server's GPU compositor (Vitra on VirtIO-GPU 3D), in C under vdisplay
+GPUCOMP_DIR := $(BUILD_DIR)/display/gpu
+GPUCOMP_OBJ := $(GPUCOMP_DIR)/gpucomp.o
+
+$(GPUCOMP_DIR)/gc_%_vsl.h: $(USER_DIR)/display/gpu/%.vsl $(HOST_VSLC)
 	@mkdir -p $(dir $@)
-	$(VLANG_VOS) $(USER_DIR)/display/vdisplay.vl -o $@ -lvosdisplay -lfreetype
+	$(HOST_VSLC) $< -o $@ --prefix gc_$*_vsl
+
+$(GPUCOMP_OBJ): $(USER_DIR)/display/gpu/gpucomp.c $(GPUCOMP_DIR)/gc_quad_vsl.h $(GPUCOMP_DIR)/gc_glass_vsl.h $(VITRA_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) $(VITRA_CFLAGS) -Wno-parentheses-equality -I$(GPUCOMP_DIR) -c $< -o $@
+
+$(USER_VDISPLAY_ELF): $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC) $(GPUCOMP_OBJ) $(VITRA_LIB)
+	@mkdir -p $(dir $@)
+	$(VLANG_VOS) $(USER_DIR)/display/vdisplay.vl -o $@ $(GPUCOMP_OBJ) -lvitra -lvosdisplay -lfreetype -lm
 
 $(USER_WSDEMO_ELF): $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)

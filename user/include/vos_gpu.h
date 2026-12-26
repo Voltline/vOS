@@ -16,6 +16,11 @@ extern "C" {
 #define VOSGPU_TRANSFER_FROM_HOST 0x5624UL
 #define VOSGPU_SUBMIT_3D          0x5625UL
 #define VOSGPU_WAIT_FENCE         0x5626UL
+// Shows a 3D resource (bind SCANOUT) on the screen instead of /dev/fb0; res_id 0 gives it back.
+// The framebuffer also comes back when the resource or the descriptor goes away.
+#define VOSGPU_SET_SCANOUT        0x5627UL
+// Sends a rectangle of the resource on the screen to the display
+#define VOSGPU_FLUSH              0x5628UL
 
 struct vosgpu_caps {
     uint32_t has_virgl;
@@ -62,6 +67,12 @@ struct vosgpu_submit {
     uint32_t size_bytes;
     uint32_t flags;
     uint64_t fence_out;
+};
+
+// SET_SCANOUT: res_id and its size in w, h. FLUSH: res_id and the rectangle.
+struct vosgpu_rect {
+    uint32_t res_id;
+    uint32_t x, y, w, h;
 };
 
 #ifdef __cplusplus

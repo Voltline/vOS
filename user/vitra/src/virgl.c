@@ -93,6 +93,8 @@ struct vt_virgl_tex {
     uint8_t *mapped;
     size_t mapped_size;
     bool dirty;
+    bool part;                  // only the rectangle below of level 0 is dirty
+    int dx0, dy0, dx1, dy1;
 };
 
 struct vt_virgl_smp {
@@ -366,11 +368,60 @@ static bool sync_buffer(struct vt_virgl_dev *g, const vitra_buffer *bc)
 
 // ---- Texture sync ----
 
+static bool ensure_tex(struct vt_virgl_dev *g, const vitra_texture *tc, bool upload);
+
 void vt_virgl_tex_dirty(vitra_texture *t)
 {
     if (t && t->gpu) {
-        ((struct vt_virgl_tex *)t->gpu)->dirty = true;
+        struct vt_virgl_tex *gt = t->gpu;
+        gt->dirty = true;
+        gt->part = false;
     }
+}
+
+// Grows the dirty rectangle; a texture that is wholly dirty stays so
+void vt_virgl_tex_dirty_rect(vitra_texture *t, int x, int y, int w, int h)
+{
+    if (!t || !t->gpu || w <= 0 || h <= 0) return;
+    struct vt_virgl_tex *gt = t->gpu;
+    if (gt->dirty && !gt->part) return;
+    if (!gt->dirty) {
+        gt->dirty = true;
+        gt->part = true;
+        gt->dx0 = x; gt->dy0 = y; gt->dx1 = x + w; gt->dy1 = y + h;
+        return;
+    }
+    if (x < gt->dx0) gt->dx0 = x;
+    if (y < gt->dy0) gt->dy0 = y;
+    if (x + w > gt->dx1) gt->dx1 = x + w;
+    if (y + h > gt->dy1) gt->dy1 = y + h;
+}
+
+vitra_result vt_virgl_scanout(vitra_device *dev, vitra_texture *t)
+{
+    struct vt_virgl_dev *g = dev->gpu;
+    if (!g) return VITRA_ERROR_UNSUPPORTED;
+    struct vosgpu_rect r = {0};
+    if (t) {
+        if (!t->gpu && !ensure_tex(g, t, false)) return VITRA_ERROR_DEVICE_LOST;
+        r.res_id = ((struct vt_virgl_tex *)t->gpu)->res_id;
+        r.w = (uint32_t)t->width;
+        r.h = (uint32_t)t->height;
+    }
+    return ioctl(g->fd, VOSGPU_SET_SCANOUT, &r) == 0 ? VITRA_OK : VITRA_ERROR_DEVICE_LOST;
+}
+
+vitra_result vt_virgl_flush(vitra_texture *t, int x, int y, int w, int h)
+{
+    if (!t->dev || !t->dev->gpu || !t->gpu) return VITRA_ERROR_UNSUPPORTED;
+    struct vt_virgl_dev *g = t->dev->gpu;
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > t->width) w = t->width - x;
+    if (y + h > t->height) h = t->height - y;
+    if (w <= 0 || h <= 0) return VITRA_OK;
+    struct vosgpu_rect r = {((struct vt_virgl_tex *)t->gpu)->res_id, (uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h};
+    return ioctl(g->fd, VOSGPU_FLUSH, &r) == 0 ? VITRA_OK : VITRA_ERROR_DEVICE_LOST;
 }
 
 void vt_virgl_tex_destroy(vitra_texture *t)
@@ -401,6 +452,7 @@ static bool ensure_tex(struct vt_virgl_dev *g, const vitra_texture *tc, bool upl
         if (t->usage & VITRA_TEXTURE_TARGET)  bind |= PIPE_BIND_RENDER_TARGET;
         if (t->usage & VITRA_TEXTURE_DEPTH)   bind |= PIPE_BIND_DEPTH_STENCIL;
         if (!bind) bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET;
+        if (t->usage & VITRA_TEXTURE_SCANOUT) bind |= VIRGL_BIND_SCANOUT;
 
         struct vosgpu_res_create rc = {0};
         rc.target = PIPE_TEXTURE_2D;
@@ -412,7 +464,7 @@ static bool ensure_tex(struct vt_virgl_dev *g, const vitra_texture *tc, bool upl
         rc.array_size = 1;
         rc.last_level = (uint32_t)(t->levels > 0 ? t->levels - 1 : 0);
         rc.nr_samples = t->samples > 1 ? (uint32_t)t->samples : 0;
-        rc.backing_size = (t->samples > 1 || vt_format_is_depth(t->format))
+        rc.backing_size = (t->samples > 1 || vt_format_is_depth(t->format) || (t->usage & VITRA_TEXTURE_GPU_ONLY))
                         ? 4096u
                         : (size_t)t->width * (size_t)t->height * t->bpp;
         if (ioctl(g->fd, VOSGPU_RES_CREATE, &rc) != 0) {
@@ -434,6 +486,37 @@ static bool ensure_tex(struct vt_virgl_dev *g, const vitra_texture *tc, bool upl
     }
 
     struct vt_virgl_tex *gt = t->gpu;
+    if ((t->usage & VITRA_TEXTURE_GPU_ONLY) && !t->external) {
+        gt->dirty = false;  // what the CPU copy holds never goes up
+    }
+    if (upload && gt->dirty && gt->part && t->levels == 1 && t->samples == 1 && !vt_format_is_depth(t->format)) {
+        // Only the changed rectangle, at its place in the backing
+        int x0 = gt->dx0 < 0 ? 0 : gt->dx0, y0 = gt->dy0 < 0 ? 0 : gt->dy0;
+        int x1 = gt->dx1 > t->width ? t->width : gt->dx1, y1 = gt->dy1 > t->height ? t->height : gt->dy1;
+        size_t pitch = (size_t)t->width * t->bpp;
+        if (x1 > x0 && y1 > y0 && pitch * (size_t)t->height <= gt->mapped_size) {
+            size_t row = (size_t)(x1 - x0) * t->bpp;
+            for (int y = y0; y < y1; y++) {
+                size_t off = (size_t)y * pitch + (size_t)x0 * t->bpp;
+                memcpy(gt->mapped + off, t->data + off, row);
+            }
+            struct vosgpu_transfer tr = {0};
+            tr.res_id = gt->res_id;
+            tr.stride = (uint32_t)pitch;
+            tr.layer_stride = (uint32_t)(pitch * (size_t)t->height);
+            tr.x = (uint32_t)x0;
+            tr.y = (uint32_t)y0;
+            tr.w = (uint32_t)(x1 - x0);
+            tr.h = (uint32_t)(y1 - y0);
+            tr.d = 1;
+            tr.offset = (uint64_t)y0 * pitch + (uint64_t)x0 * t->bpp;
+            if (ioctl(g->fd, VOSGPU_TRANSFER_TO_HOST, &tr) != 0) {
+                return false;
+            }
+        }
+        gt->dirty = false;
+        gt->part = false;
+    }
     if (upload && gt->dirty && t->samples == 1 && !vt_format_is_depth(t->format)) {
         for (int lvl = 0; lvl < t->levels; lvl++) {
             uint32_t lw = (uint32_t)t->lw[lvl];
@@ -454,6 +537,7 @@ static bool ensure_tex(struct vt_virgl_dev *g, const vitra_texture *tc, bool upl
             }
         }
         gt->dirty = false;
+        gt->part = false;
     }
     return true;
 }
@@ -495,6 +579,7 @@ static uint32_t ensure_sampler_view(struct vt_virgl_dev *g, const vitra_texture 
 static bool readback_tex(struct vt_virgl_dev *g, vitra_texture *t)
 {
     if (!t || !t->gpu || t->samples != 1 || vt_format_is_depth(t->format)) return true;
+    if (t->usage & VITRA_TEXTURE_GPU_ONLY) return true;    // stays on the GPU
     struct vt_virgl_tex *gt = t->gpu;
     size_t bytes = (size_t)t->width * (size_t)t->height * t->bpp;
     if (bytes > gt->mapped_size) return false;
