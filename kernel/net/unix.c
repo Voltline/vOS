@@ -924,6 +924,10 @@ static short unix_poll(struct vnode *vn, int flags, short events)
     const struct unix_sock *s = (const struct unix_sock *)vn->priv;
     short revents = 0;
     spin_lock(&unix_lock);
+    poll_register(s);
+    if (s->peer) {
+        poll_register(s->peer); // Senders from s wait for room there
+    }
     if (s->head || s->pending || (s->shut & SHUT_RCV)) {
         revents |= POLLIN;
     }

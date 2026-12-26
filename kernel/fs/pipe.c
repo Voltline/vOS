@@ -205,6 +205,7 @@ short pipe_poll(struct vnode *vn, int flags, short events)
 {
     struct pipe_buf *pb = vn->pipe;
     short revents = 0;
+    poll_register(pb);
     spin_lock(&pb->lock);
     if (can_read(flags)) {
         if (pb->count > 0) {

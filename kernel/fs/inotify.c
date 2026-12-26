@@ -220,6 +220,7 @@ static ssize_t inotify_read(struct vnode *vn, size_t offset, void *buf, size_t l
 static short inotify_poll(struct vnode *vn, int flags, short events)
 {
     (void)flags;
+    poll_register(inotify_of(vn));
     return (short)(events & (__atomic_load_n(&inotify_of(vn)->queued, __ATOMIC_ACQUIRE) ? POLLIN : 0));
 }
 

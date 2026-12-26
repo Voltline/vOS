@@ -619,11 +619,21 @@ static bool input_ready(const struct tty *t)
     return t->in_count >= (t->termios.c_cc[VTIME] ? 1 : min_bytes(t));
 }
 
+// Every channel that a change of a tty's readiness wakes
+void tty_poll_register(struct tty *t)
+{
+    poll_register(&t->in_queue);
+    poll_register(&t->out_count);
+    poll_register(&t->in_count);
+    poll_register(&t->out);
+}
+
 static short tty_poll(struct vnode *vn, int flags, short events)
 {
     (void)flags;
     struct tty *t = tty_of(vn);
     short revents = 0;
+    tty_poll_register(t);
     spin_lock(&t->lock);
     if (t->hungup) {
         revents = (short)((events & (POLLIN | POLLOUT)) | POLLHUP | POLLERR);

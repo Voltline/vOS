@@ -2,9 +2,10 @@
 // epoll: interest lists of descriptors, checked whenever any pollable object changes.
 //
 // Items are linked both into their instance and into the open file they watch. When the last
-// reference to that file is dropped, its items go away, as on Linux. Waiting relies on the
-// global poll generation that proc_wakeup_io() advances: a scan polls every item, and a waiter
-// sleeps until the generation moves. An edge-triggered item reports readiness again only after
+// reference to that file is dropped, its items go away, as on Linux. A scan polls every item,
+// and a waiter sleeps on the poll table the items' poll operations filled (see proc.h): woken by
+// their channels, or, if one of them names none, by any change. An edge-triggered item reports
+// readiness again only after
 // the generation has moved since its last report, so it never misses an edge, though it may
 // report one that another object caused.
 
@@ -284,12 +285,14 @@ static int scan(struct eventpoll *ep, struct epoll_event *out, int max)
 
 int epoll_scan(struct file *epf, struct epoll_event *out, int max)
 {
+    poll_register(ep_of(epf->vnode)); // epoll_ctl() wakes waiters to check a new item
     return scan(ep_of(epf->vnode), out, max);
 }
 
 static short epoll_poll(struct vnode *vn, int flags, short events)
 {
     (void)flags;
+    poll_register(ep_of(vn)); // A new item; the scan registers those of the items
     return scan(ep_of(vn), NULL, 1) > 0 ? (short)(events & POLLIN) : 0;
 }
 

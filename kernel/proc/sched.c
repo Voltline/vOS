@@ -655,6 +655,7 @@ bool proc_run_one(void)
         arm_timer_locked(); // The hart that set the deadline may be busy in the kernel
     }
     spin_unlock(&proc_lock);
+    proc_free_released(); // What reaping released, freed without the lock
     return found;
 }
 
@@ -734,11 +735,105 @@ void proc_wakeup(const void *chan)
     spin_unlock(&proc_lock);
 }
 
+// Pollers subscribed to a channel, in the channel's hash bucket
+static struct poll_sub *pollq[WAITQ_BUCKETS];
+
 void sched_wakeup_io_locked(const void *chan)
 {
-    sched_wakeup_locked((uint64_t)(uintptr_t)chan);
+    uint64_t key = (uint64_t)(uintptr_t)chan;
+    sched_wakeup_locked(key);
     poll_generation++;
     sched_wakeup_locked((uint64_t)(uintptr_t)&poll_generation);
+    for (struct poll_sub *sub = pollq[waitq_hash(key)]; sub; sub = sub->next) {
+        if (sub->chan == key) {
+            sched_wakeup_locked((uint64_t)(uintptr_t)sub->pt); // It unsubscribes when it runs
+        }
+    }
+}
+
+void poll_register(const void *chan)
+{
+    struct poll_table *pt = proc_current()->poll_table;
+    if (!pt) {
+        return;
+    }
+    pt->calls++;
+    uint64_t key = (uint64_t)(uintptr_t)chan;
+    for (int i = 0; i < pt->n; i++) {
+        if (pt->subs[i].chan == key) {
+            return;
+        }
+    }
+    if (pt->n == POLL_TABLE_SUBS) {
+        pt->complete = false; // Too many: the global generation wakes it
+        return;
+    }
+    pt->subs[pt->n++].chan = key;
+}
+
+void poll_table_begin(struct poll_table *pt)
+{
+    pt->n = 0;
+    pt->calls = 0;
+    pt->complete = true;
+    proc_current()->poll_table = pt;
+}
+
+void poll_table_end(void)
+{
+    proc_current()->poll_table = NULL;
+}
+
+uint32_t poll_table_calls(void)
+{
+    struct poll_table *pt = proc_current()->poll_table;
+    return pt ? pt->calls : 0;
+}
+
+void poll_table_check(uint32_t calls)
+{
+    struct poll_table *pt = proc_current()->poll_table;
+    if (pt && pt->calls == calls) {
+        pt->complete = false; // A poll operation that does not say what wakes it
+    }
+}
+
+// Sleep until a channel of `pt` (or, if it is incomplete, any pollable object) changes.
+// `generation` was read before the scan, so a change during it is not missed.
+int proc_poll_sleep_table(struct poll_table *pt, uint64_t generation, uint64_t deadline)
+{
+    if (!pt->complete) {
+        return proc_poll_sleep(generation, deadline);
+    }
+    spin_lock(&proc_lock);
+    int ret = 0;
+    if (poll_generation == generation) {
+        for (int i = 0; i < pt->n; i++) {
+            struct poll_sub *sub = &pt->subs[i];
+            sub->pt = pt;
+            sub->bucket = waitq_hash(sub->chan);
+            sub->prev = NULL;
+            sub->next = pollq[sub->bucket];
+            if (sub->next) {
+                sub->next->prev = sub;
+            }
+            pollq[sub->bucket] = sub;
+        }
+        ret = sched_sleep_locked((uint64_t)(uintptr_t)pt, deadline, true);
+        for (int i = 0; i < pt->n; i++) {
+            struct poll_sub *sub = &pt->subs[i];
+            if (sub->prev) {
+                sub->prev->next = sub->next;
+            } else {
+                pollq[sub->bucket] = sub->next;
+            }
+            if (sub->next) {
+                sub->next->prev = sub->prev;
+            }
+        }
+    }
+    spin_unlock(&proc_lock);
+    return ret;
 }
 
 void proc_wakeup_io(const void *chan)

@@ -40,6 +40,7 @@ void proc_reap_locked(void);
 // Set (with proc_lock held) wherever a thread may become reapable, so that reaping, which
 // scans every thread, runs only when there is something to reap
 extern bool proc_reap_wanted;
+void proc_free_released(void); // Free what reaping released: call without proc_lock
 // Marks the stopped groups of the session that are not orphaned yet.
 void signal_mark_stopped_groups_locked(int sid);
 // Sends SIGHUP and SIGCONT to marked groups that are orphaned now, and clears the marks.

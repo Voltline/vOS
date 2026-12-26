@@ -53,6 +53,7 @@ void tty_handle_irq(void);
 struct vnode *tty_console_node(void);
 void tty_setup(struct tty *t, const struct vnode_ops *ops, uint32_t mode, uint64_t rdev);
 bool tty_has_room(const struct tty *t);
+void tty_poll_register(struct tty *t); // poll(): name the channels that wake a poller
 void tty_input(struct tty *t, uint8_t ch); // `t->lock` held
 int tty_do_ioctl(struct tty *t, bool master, unsigned long req, vaddr_t arg_va);
 void tty_hangup(struct tty *t);

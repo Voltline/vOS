@@ -447,6 +447,7 @@ static short mq_poll(struct vnode *vn, int flags, short events)
 {
     (void)flags;
     struct mqueue *q = mq_of(vn);
+    poll_register(q);
     size_t count = __atomic_load_n(&q->count, __ATOMIC_ACQUIRE);
     return (short)(events & ((count > 0 ? POLLIN : 0) | (count < q->maxmsg ? POLLOUT : 0)));
 }

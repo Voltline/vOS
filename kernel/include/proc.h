@@ -283,6 +283,7 @@ struct process {
     struct process *tm_next, *tm_prev;
     int wq_bucket; // 1 + the bucket, 0 if in none
     bool timed;    // In the list of sleepers with a deadline
+    struct poll_table *poll_table; // While poll(), select(), or epoll_wait() scans: what wakes it
 
     // Sleep state (protected by the scheduler lock)
     uint64_t wait_chan;
@@ -466,6 +467,32 @@ void proc_wakeup(const void *chan);
 void proc_wakeup_io(const void *chan);
 uint64_t proc_poll_generation(void);
 int proc_poll_sleep(uint64_t generation, uint64_t deadline);
+
+// Poll tables: while a poller scans its descriptors, each file's poll operation names the wait
+// channels whose proc_wakeup_io() may change its readiness, with poll_register(). The poller
+// then sleeps woken by those channels alone, not by every pollable change in the system. A
+// scan that polls a file which named none (or more than fit) falls back to the global poll
+// generation.
+#define POLL_TABLE_SUBS 24
+struct poll_table;
+struct poll_sub {
+    uint64_t chan;
+    struct poll_table *pt;
+    struct poll_sub *next, *prev;
+    unsigned bucket;
+};
+struct poll_table {
+    int n;
+    uint32_t calls;
+    bool complete;
+    struct poll_sub subs[POLL_TABLE_SUBS];
+};
+void poll_register(const void *chan); // From a poll operation: `chan` wakes this poller
+void poll_table_begin(struct poll_table *pt);
+void poll_table_end(void);
+uint32_t poll_table_calls(void);       // vfs_poll_events(): before a file's poll operation ...
+void poll_table_check(uint32_t calls); // ... and after: a file that named nothing
+int proc_poll_sleep_table(struct poll_table *pt, uint64_t generation, uint64_t deadline);
 
 // Sleeping lock for operations too long to spin on
 struct mutex {

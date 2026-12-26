@@ -1268,13 +1268,16 @@ static void set_temporary_mask(uint64_t mask)
 // Wait until scan() finds a ready descriptor, `deadline` passes, or a signal arrives.
 static long poll_wait(int (*scan)(void *), void *arg, uint64_t deadline)
 {
+    struct poll_table pt;
     for (;;) {
         uint64_t generation = proc_poll_generation();
+        poll_table_begin(&pt); // The files scanned say which channels wake this poller
         int ready = scan(arg);
+        poll_table_end();
         if (ready != 0) {
             return ready;
         }
-        int err = proc_poll_sleep(generation, deadline);
+        int err = proc_poll_sleep_table(&pt, generation, deadline);
         if (err == -ETIMEDOUT) {
             return 0;
         }

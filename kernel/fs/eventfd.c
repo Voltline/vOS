@@ -154,6 +154,7 @@ static short counter_poll(struct vnode *vn, int flags, short events)
 {
     (void)flags;
     struct event *e = event_of(vn);
+    poll_register(e);
     uint64_t count = __atomic_load_n(&e->count, __ATOMIC_ACQUIRE);
     int ready = (count > 0 || e->canceled ? POLLIN : 0) | (vn->ops->write && count < EFD_MAX ? POLLOUT : 0);
     return (short)(events & ready);

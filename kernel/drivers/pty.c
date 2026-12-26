@@ -97,6 +97,7 @@ static short ptm_poll(struct vnode *vn, int flags, short events)
     (void)flags;
     struct tty *t = pty_of(vn);
     short revents = 0;
+    tty_poll_register(t);
     spin_lock(&t->lock);
     if (t->out_count > 0) {
         revents |= (short)(events & POLLIN);

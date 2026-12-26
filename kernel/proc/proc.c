@@ -55,9 +55,11 @@ struct process *proc_find_thread_locked(const struct proc_group *g, int tid)
 }
 
 // Free the slot of a thread or fully exited process that no longer runs on any hart.
+// Released threads, linked by next_proc, waiting to be freed
+static struct process *released;
+
 static void release_slot_locked(struct process *p)
 {
-    paddr_t kstack = p->kstack;
     struct proc_group *g = p->group;
     signal_discard_locked(&p->pending, ~0UL);
     if (p->prev_proc) {
@@ -71,16 +73,34 @@ static void release_slot_locked(struct process *p)
         proc_list_tail = p->prev_proc;
     }
     proc_count--;
-    arch_vec_free(p->vec);
-    p->vec = NULL;
-    kfree(p);
-    free_pages(kstack, PROC_KSTACK_PAGES);
     if (--g->refcount == 0) {
         signal_discard_locked(&g->pending, ~0UL);
-        fd_table_free(g);
-        kfree(g->cmdline);
-        kfree(g->exe_path);
-        kfree(g);
+    } else {
+        p->group = NULL; // Others still use it
+    }
+    // Freed by proc_free_released(), without proc_lock: the heap lock is often busy
+    struct process *head = __atomic_load_n(&released, __ATOMIC_RELAXED);
+    do {
+        p->next_proc = head;
+    } while (!__atomic_compare_exchange_n(&released, &head, p, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+}
+
+void proc_free_released(void)
+{
+    struct process *p = __atomic_exchange_n(&released, NULL, __ATOMIC_ACQUIRE);
+    while (p) {
+        struct process *next = p->next_proc;
+        struct proc_group *g = p->group;
+        arch_vec_free(p->vec);
+        free_pages(p->kstack, PROC_KSTACK_PAGES);
+        kfree(p);
+        if (g) {
+            fd_table_free(g);
+            kfree(g->cmdline);
+            kfree(g->exe_path);
+            kfree(g);
+        }
+        p = next;
     }
 }
 
@@ -121,14 +141,13 @@ static void retire_mm_stats(struct proc_group *g, const struct mm *mm)
     g->maxrss_pages = peak > g->maxrss_pages ? peak : g->maxrss_pages;
 }
 
-static struct process *alloc_slot_locked(void)
+// Add `p`, zeroed and allocated before taking proc_lock (the heap lock is busy enough that
+// waiting for it here stalled every scheduler), to the process list. The caller frees it if
+// this fails.
+static struct process *alloc_slot_locked(struct process *p)
 {
     proc_reap_locked();
-    if (proc_count >= PROC_MAX) {
-        return NULL;
-    }
-    struct process *p = kzalloc(sizeof(*p));
-    if (!p) {
+    if (!p || proc_count >= PROC_MAX) {
         return NULL;
     }
     // Oldest first, as the slots of the former table were: signal delivery prefers earlier
@@ -860,11 +879,14 @@ int proc_spawn_path_env(const char *path, int argc, const char *const *argv,
     }
     proc_init_stdio(g);
 
+    proc_free_released();
     paddr_t kstack = alloc_pages_try(PROC_KSTACK_PAGES);
+    struct process *fresh = kzalloc(sizeof(*fresh));
     spin_lock(&proc_lock);
-    struct process *p = kstack ? alloc_slot_locked() : NULL;
+    struct process *p = kstack ? alloc_slot_locked(fresh) : NULL;
     if (!p) {
         spin_unlock(&proc_lock);
+        kfree(fresh);
         if (kstack) {
             free_pages(kstack, PROC_KSTACK_PAGES);
         }
@@ -959,10 +981,13 @@ static int proc_fork_impl(struct trap_frame *parent_tf, uint64_t flags, vaddr_t 
         mm_write(mm, ctid_va, &child_pid, sizeof(child_pid));
     }
 
+    proc_free_released();
+    struct process *fresh = kzalloc(sizeof(*fresh));
     spin_lock(&proc_lock);
-    struct process *child = alloc_slot_locked();
+    struct process *child = alloc_slot_locked(fresh);
     if (!child) {
         spin_unlock(&proc_lock);
+        kfree(fresh);
         free_pages(kstack, PROC_KSTACK_PAGES);
         discard_group(cg);
         return -EAGAIN;
@@ -1037,10 +1062,13 @@ int proc_clone(struct trap_frame *parent_tf, uint64_t flags, vaddr_t child_stack
         copy_to_user(parent->root_pt, ctid_va, &child_tid, sizeof(child_tid));
     }
 
+    proc_free_released();
+    struct process *fresh = kzalloc(sizeof(*fresh));
     spin_lock(&proc_lock);
-    struct process *child = alloc_slot_locked();
+    struct process *child = alloc_slot_locked(fresh);
     if (!child) {
         spin_unlock(&proc_lock);
+        kfree(fresh);
         free_pages(kstack, PROC_KSTACK_PAGES);
         return -EAGAIN;
     }
@@ -1366,6 +1394,7 @@ int proc_wait(int target_pid, int options, int *out_wstatus, struct ksiginfo *in
                 continue;
             }
             spin_unlock(&proc_lock);
+            proc_free_released();
             *out_wstatus = status;
             if (info) {
                 *info = (struct ksiginfo){

@@ -2353,13 +2353,17 @@ short vfs_poll_events(struct file *f, short events)
     if (f->flags & O_PATH) {
         return POLLNVAL;
     }
+    uint32_t calls = poll_table_calls(); // Each poll operation must name what wakes a poller
+    short revents;
     if (f->vnode->type == VNODE_PIPE) { // A named FIFO has the operations of its file system
-        return pipe_poll(f->vnode, f->flags, events);
+        revents = pipe_poll(f->vnode, f->flags, events);
+    } else if (ops && ops->poll) {
+        revents = ops->poll(f->vnode, f->flags, events);
+    } else {
+        return (short)(events & (POLLIN | POLLOUT)); // Files and directories never block
     }
-    if (ops && ops->poll) {
-        return ops->poll(f->vnode, f->flags, events);
-    }
-    return (short)(events & (POLLIN | POLLOUT)); // Files and directories never block
+    poll_table_check(calls);
+    return revents;
 }
 
 // ===== Loading executables =====
