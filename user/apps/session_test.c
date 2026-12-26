@@ -238,7 +238,16 @@ int main(void)
     }
     int status = 0;
     CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
-    CHECK(query_logged_in(fd, 1000) == 0);
+    // Child sends SESS_LOG_OUT and exits without waiting for a reply; poll briefly until vsession handles it.
+    int logged = -1;
+    for (int i = 0; i < 200; i++) {
+        logged = query_logged_in(fd, 1000);
+        if (logged == 0) {
+            break;
+        }
+        usleep(10000);
+    }
+    CHECK(logged == 0);
 
     // 8. ADD_USER: non-root rejected, root creates stest, authenticate works.
     pid_t nonroot = fork();
