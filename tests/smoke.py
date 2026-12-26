@@ -250,7 +250,9 @@ JOBS_COMMANDS = [
     # Wait for bg's report: a prompt seen earlier would send fg before bash read "bg %1", and
     # the ^C below flushes input that bash has not read yet
     ("kernel_test hold &", "fg %1\n"),
-    ("kernel_test hold", "\x03"),
+    # bash names the job before it hands the terminal over: a ^C sent then would reach bash,
+    # so wait for the job to see that it has it
+    ("foreground", "\x03"),
     ("bash-5.2#", "echo fg=$?\n"),
     ("fg=130", "kernel_test hold & sleep_pid=$!\n"),
     ("holding", "kill $sleep_pid; wait $sleep_pid; echo kill=$?\n"),
@@ -1149,7 +1151,7 @@ SCHED_COMMANDS = [
              "busybox grep -A12 'threads by time' /tmp/s.txt\n"),
     (PROMPT, "exit\n"),
 ]
-SCHED_REQUIRED = ["nice 0 vs nice 5 on one hart:", "[TEST] sched_test: PASS", "wait avg"]
+SCHED_REQUIRED = ["nice 0 vs nice 5 on one hart:", "epoll round trip:", "[TEST] sched_test: PASS", "wait avg"]
 
 # Kernel sanitizers (Phase 24, step 1): opt-in group run against build/kernel-san.{elf,img}.
 SANITIZE_COMMANDS = [

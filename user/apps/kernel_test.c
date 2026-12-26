@@ -1571,6 +1571,26 @@ static const struct { const char *name; int (*fn)(void); } tests[] = {
     {"rusage", t_rusage}, {"shm", t_shm}, {"msg", t_msg}, {"sem", t_sem}, {"mqueue", t_mqueue},
 };
 
+// For job-control checks: wait a minute, and say "foreground" once the process, continued
+// after a stop, owns the terminal. A test then sends ^C only after the shell has handed the
+// terminal over: bash names the job first, and `fg` sends no SIGCONT to a job `bg` resumed.
+static volatile sig_atomic_t continued;
+static void on_cont(int sig) { (void)sig; continued = 1; }
+
+static int hold(void)
+{
+    on_signal(SIGCONT, on_cont, 0);
+    puts("holding");
+    for (int i = 0; i < 1200; i++) {
+        nap(50);
+        if (continued && tcgetpgrp(STDIN_FILENO) == getpgrp()) {
+            continued = 0;
+            puts("foreground");
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -1580,7 +1600,7 @@ int main(int argc, char **argv)
                semget(0x1236, 3, IPC_CREAT | 0600) < 0;
     }
     if (argc > 1 && strcmp(argv[1], "spin") == 0) { puts("spinning"); for (;;) {} }
-    if (argc > 1 && strcmp(argv[1], "hold") == 0) { puts("holding"); nap(60000); return 0; }
+    if (argc > 1 && strcmp(argv[1], "hold") == 0) return hold();
     int failed = 0, ran = 0;
     for (size_t i = 0; i < sizeof(tests) / sizeof(*tests); i++) {
         if (argc > 1 && strcmp(argv[1], tests[i].name) != 0) continue;
