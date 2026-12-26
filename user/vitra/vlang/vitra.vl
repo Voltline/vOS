@@ -27,8 +27,9 @@ extern "C" func vitra_texture_generate_mips(t: rawptr<void>) -> i32;
 extern "C" func vitra_texture_destroy(t: rawptr<void>);
 extern "C" func vitra_vl_sampler(d: rawptr<void>, mag: i32, min: i32, mip: i32, address: i32, out: rawptr<rawptr<void>>) -> i32;
 extern "C" func vitra_sampler_destroy(s: rawptr<void>);
-extern "C" func vitra_vl_pipeline_new(vs: func(rawptr<void>, rawptr<rawptr<f32>>, u32, u32, rawptr<f32>, rawptr<f32>),
-                                      fs: func(rawptr<void>, rawptr<f32>, rawptr<f32>), nvaryings: u32, flags: u32) -> rawptr<void>;
+// The shaders go to C as closure objects (ABI v1, section 6), which vlang.c calls as code(f, ...);
+// the builder keeps them alive (PipelineBuilder.vs and .fs).
+extern "C" func vitra_vl_pipeline_new(vs: rawptr<void>, fs: rawptr<void>, nvaryings: u32, flags: u32) -> rawptr<void>;
 extern "C" func vitra_vl_pipeline_attribute(p: rawptr<void>, i: u32, format: i32, buffer: u32, offset: u32);
 extern "C" func vitra_vl_pipeline_buffer(p: rawptr<void>, slot: u32, stride: u32, per_instance: u32);
 extern "C" func vitra_vl_pipeline_raster(p: rawptr<void>, topology: i32, cull: i32, front_face: i32);
@@ -196,7 +197,7 @@ pub class Device {
         b.dev = this;
         b.vs = vs;
         b.fs = fs;
-        unsafe { b.h = vitra_vl_pipeline_new(vs, fs, u32(nvaryings), 0); }
+        unsafe { b.h = vitra_vl_pipeline_new(rawptr<void>(vs), rawptr<void>(fs), u32(nvaryings), 0); }
         return b;
     }
 
