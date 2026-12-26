@@ -2731,6 +2731,23 @@ class Server {
         for d in this.damage {
             if (d.covers(c)) { return; }
         }
+        // A rectangle that overlaps another so much that their union costs no more than both
+        // (a window dragged a few pixels between frames) becomes that union, so no pixel is
+        // composed several times in one frame; the union may then swallow others
+        let merged = true;
+        while (merged) {
+            merged = false;
+            for (let i = 0; i < this.damage.len(); i += 1) {
+                let d = this.damage[i];
+                let u = d.join(c);
+                if (u.w * u.h <= d.w * d.h + c.w * c.h) {
+                    this.damage.erase(i);
+                    c = u;
+                    merged = true;
+                    break;
+                }
+            }
+        }
         if (this.damage.len() >= 32) {
             let all = c;
             for d in this.damage { all = all.join(d); }
@@ -2756,6 +2773,8 @@ class Server {
                 this.wp_fade += dt / 0.32;
                 if (this.wp_fade >= 1.0) { this.wp_fade = 1.0; }
             }
+            // The old picture is only needed during the crossfade (a whole screen of it)
+            if (this.wp_fade >= 1.0) { this.old_wallpaper = []; }
             this.add_damage(Rect(x: 0, y: 0, w: this.width, h: this.height));
         }
         for win in this.desk.stack {

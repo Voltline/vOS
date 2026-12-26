@@ -54,6 +54,11 @@ class Greeter {
     let incoming: vector<User>;     // while LIST_USERS answers
     let selected: int;
     let locked: string;             // the user whose session is locked, or ""
+    // While a session is shown the greeter is hidden: it stops waking up and gives back its
+    // screen-sized buffer (release_at, in ms, once the login animation is over)
+    let hidden: bool;
+    let released: bool;
+    let release_at: i64;
     let password: vector<byte>;
     let message: string;            // under the password field
     let busy: bool;                 // waiting for AUTHENTICATE's answer
@@ -129,6 +134,8 @@ class Greeter {
             this.clear_password();
             this.message = "";
             this.locked = "";
+            this.hidden = true;
+            this.release_at = std.clock_ms() + 2000;
             return true;
         }
         if (r.opcode == EV_AUTH_FAILED || r.opcode == EV_SESSION_ERROR) {
@@ -141,6 +148,12 @@ class Greeter {
             return true;
         }
         if (r.opcode == EV_SHOW_LOGIN || r.opcode == EV_SHOW_LOCK) {
+            this.hidden = false;
+            if (this.released) {
+                this.released = false;
+                let err = this.win.resize(this.conn.width, this.conn.height);
+                if (err != nil) { eprintln("vgreeter:", err); }
+            }
             this.locked = "";
             if (r.opcode == EV_SHOW_LOCK) {
                 let _ = r.next_int();
@@ -373,7 +386,16 @@ class Greeter {
             let fds: vector<sys.PollFd> = [sys.PollFd(fd: this.conn.fd, events: sys.POLLIN, revents: 0)];
             if (this.sess >= 0) { fds.push(sys.PollFd(fd: this.sess, events: sys.POLLIN, revents: 0)); }
             let wait = 1000 - int(std.clock_ms()) % 1000;
+            if (this.hidden) {
+                wait = -1;
+                if (!this.released) { wait = max(0, int(this.release_at - std.clock_ms())); }
+            }
             let _ = try sys.poll(fds.span(), wait);
+            if (this.hidden && !this.released && std.clock_ms() >= this.release_at) {
+                this.released = true;
+                try this.win.resize(1, 1);
+                try this.win.present();
+            }
             let dirty = false;
             if (fds.len() > 1 && fds[1].revents != 0) {
                 if (this.session_message()) { dirty = true; }
@@ -389,7 +411,7 @@ class Greeter {
                     case PointerEnter(_, x, y) { if (this.motion(x / k, y / k)) { dirty = true; } }
                     case PointerMotion(_, x, y) { if (this.motion(x / k, y / k)) { dirty = true; } }
                     case Screen(width, height) {
-                        try this.win.resize(width, height);
+                        if (!this.released) { try this.win.resize(width, height); }
                         dirty = true;
                     }
                     case Close(_) { }      // the login screen stays
@@ -400,13 +422,14 @@ class Greeter {
                 this.minute = std.time() / 60;
                 dirty = true;
             }
-            if (dirty) { try this.draw(); }
+            if (dirty && !this.released) { try this.draw(); }
         }
         return nil;
     }
 }
 
 func min(a: int, b: int) -> int { if (a < b) { return a; } return b; }
+func max(a: int, b: int) -> int { if (a > b) { return a; } return b; }
 
 const CAPITALS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
