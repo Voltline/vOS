@@ -48,3 +48,8 @@ void trace_name(const struct process *p); // A NAME record for p (call with proc
 
 struct vnode_ops;
 const struct vnode_ops *trace_dev_ops(void);
+
+// Lock statistics: spin_lock() reports each acquisition that had to wait, by lock name (locks
+// of one name, such as every socket's, add up) and where the holder took it. Read with
+// VOSTRACE_LOCKS.
+void lock_contended(const char *name, uint64_t ticks, const void *holder);

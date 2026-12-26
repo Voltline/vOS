@@ -22,6 +22,85 @@
 #define VOSTRACE_STOP  0x5481UL
 #define VOSTRACE_INFO  0x5482UL
 #define VOSTRACE_READ  0x5483UL
+#define VOSTRACE_LOCKS 0x5484UL
+
+#define LOCK_STATS 256
+struct lock_stat {
+    const char *name; // Set once, by the first contended acquisition of a lock of this name
+    const void *holder; // ... that the holder had taken here
+    uint64_t count, ticks, max;
+};
+static struct lock_stat lock_stats[LOCK_STATS];
+
+void lock_contended(const char *name, uint64_t ticks, const void *holder)
+{
+    static const char unnamed[] = "?";
+    name = name ? name : unnamed;
+    // Entries are (name, holder) pairs: which code held the lock is what to fix. A slot is
+    // claimed by its name; its holder is written right after, so a reader may briefly see none.
+    for (int i = 0; i < LOCK_STATS; i++) {
+        struct lock_stat *st = &lock_stats[i];
+        const char *have = __atomic_load_n(&st->name, __ATOMIC_ACQUIRE);
+        if (!have) {
+            const char *none = NULL;
+            if (__atomic_compare_exchange_n(&st->name, &none, name, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                __atomic_store_n(&st->holder, holder, __ATOMIC_RELEASE);
+                have = name;
+            } else {
+                have = none;
+            }
+        } else if (have == name) {
+            const void *h = __atomic_load_n(&st->holder, __ATOMIC_ACQUIRE);
+            while (!h) { // Claimed a moment ago: wait for its holder
+                h = __atomic_load_n(&st->holder, __ATOMIC_ACQUIRE);
+            }
+            if (h != holder) {
+                continue;
+            }
+        }
+        if (have != name || __atomic_load_n(&st->holder, __ATOMIC_ACQUIRE) != holder) {
+            continue;
+        }
+        __atomic_fetch_add(&st->count, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&st->ticks, ticks, __ATOMIC_RELAXED);
+        uint64_t max = __atomic_load_n(&st->max, __ATOMIC_RELAXED);
+        while (ticks > max) {
+            if (__atomic_compare_exchange_n(&st->max, &max, ticks, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                break;
+            }
+        }
+        return;
+    }
+}
+
+// Copy the statistics out as struct vos_trace_lock entries; returns how many
+static long lock_stats_out(vaddr_t buf, uint64_t max)
+{
+    struct {
+        char name[24];
+        uint64_t count, wait_ns, max_ns, max_holder;
+    } out;
+    long n = 0;
+    for (int i = 0; i < LOCK_STATS && (uint64_t)n < max; i++) {
+        const char *name = __atomic_load_n(&lock_stats[i].name, __ATOMIC_ACQUIRE);
+        if (!name) {
+            break;
+        }
+        memset(&out, 0, sizeof(out));
+        for (int k = 0; k < 23 && name[k]; k++) {
+            out.name[k] = name[k];
+        }
+        out.count = __atomic_load_n(&lock_stats[i].count, __ATOMIC_RELAXED);
+        out.wait_ns = arch_ticks_to_ns(__atomic_load_n(&lock_stats[i].ticks, __ATOMIC_RELAXED));
+        out.max_ns = arch_ticks_to_ns(__atomic_load_n(&lock_stats[i].max, __ATOMIC_RELAXED));
+        out.max_holder = (uint64_t)(uintptr_t)__atomic_load_n(&lock_stats[i].holder, __ATOMIC_ACQUIRE);
+        if (!copy_to_user(proc_current()->root_pt, buf + (uint64_t)n * sizeof(out), &out, sizeof(out))) {
+            return -EFAULT;
+        }
+        n++;
+    }
+    return n;
+}
 
 struct trace_info {
     uint32_t version, harts, ring, on;
@@ -235,6 +314,13 @@ static int trace_ioctl(struct vnode *vn, unsigned long req, vaddr_t arg)
             return -EFAULT;
         }
         return (int)trace_copy_out((vaddr_t)rd.buf, rd.max);
+    }
+    case VOSTRACE_LOCKS: {
+        struct trace_read rd;
+        if (!copy_from_user(p->root_pt, &rd, arg, sizeof(rd))) {
+            return -EFAULT;
+        }
+        return (int)lock_stats_out((vaddr_t)rd.buf, rd.max);
     }
     default:
         return -ENOTTY;

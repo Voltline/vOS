@@ -56,3 +56,14 @@ struct vos_trace_read {
 #define VOSTRACE_STOP  0x5481UL
 #define VOSTRACE_INFO  0x5482UL // arg: struct vos_trace_info * (out)
 #define VOSTRACE_READ  0x5483UL // arg: struct vos_trace_read *; returns the records copied
+#define VOSTRACE_LOCKS 0x5484UL // arg: struct vos_trace_read * of vos_trace_lock; returns how many
+
+// Lock statistics since boot: spin locks that had to wait, added up by lock name and where the
+// holder had taken the lock
+struct vos_trace_lock {
+    char name[24];
+    uint64_t count;   // acquisitions that waited
+    uint64_t wait_ns; // time spent waiting, in all
+    uint64_t max_ns;  // the longest wait
+    uint64_t holder;  // kernel address where the holder had taken the lock
+};

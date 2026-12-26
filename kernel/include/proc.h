@@ -277,6 +277,12 @@ struct process {
     int last_hart; // 1 + the hart it last ran on; 0 if it never ran
     bool placed;   // Its vruntime belongs to a run queue (false: new, or back from real time)
     bool yielded;  // sched_yield(): go behind the others once
+    // Sleeping: links in the wait queue of wait_chan's hash bucket, and in the list of sleepers
+    // with a deadline (protected by proc_lock)
+    struct process *wq_next, *wq_prev;
+    struct process *tm_next, *tm_prev;
+    int wq_bucket; // 1 + the bucket, 0 if in none
+    bool timed;    // In the list of sleepers with a deadline
 
     // Sleep state (protected by the scheduler lock)
     uint64_t wait_chan;

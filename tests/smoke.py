@@ -247,7 +247,9 @@ JOBS_COMMANDS = [
     ("holding", "\x1a"),
     ("Stopped", "jobs; echo tstp=$?\n"),
     ("tstp=0", "bg %1\n"),
-    ("bash-5.2#", "fg %1\n"),
+    # Wait for bg's report: a prompt seen earlier would send fg before bash read "bg %1", and
+    # the ^C below flushes input that bash has not read yet
+    ("kernel_test hold &", "fg %1\n"),
     ("kernel_test hold", "\x03"),
     ("bash-5.2#", "echo fg=$?\n"),
     ("fg=130", "kernel_test hold & sleep_pid=$!\n"),

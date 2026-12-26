@@ -358,6 +358,94 @@ static bool steal_locked(uint64_t h, int want)
     return false;
 }
 
+// ===== Wait queues =====
+//
+// Sleepers wait in the queue of their channel's hash bucket, in the order they went to sleep,
+// so a wake-up looks only at the threads that may wait for it, and futex waiters wake first in,
+// first out. Sleepers with a deadline are also in one list, which the tick checks.
+
+#define WAITQ_BUCKETS 256
+
+static struct process *waitq_head[WAITQ_BUCKETS], *waitq_tail[WAITQ_BUCKETS];
+static struct process *timed_head;
+
+static unsigned waitq_hash(uint64_t chan)
+{
+    chan ^= chan >> 29;
+    chan *= 0x9E3779B97F4A7C15ULL;
+    return (unsigned)(chan >> 56);
+}
+
+static void waitq_add(struct process *p, uint64_t chan)
+{
+    unsigned b = waitq_hash(chan);
+    p->wait_chan = chan;
+    p->wq_bucket = (int)b + 1;
+    p->wq_next = NULL;
+    p->wq_prev = waitq_tail[b];
+    if (waitq_tail[b]) {
+        waitq_tail[b]->wq_next = p;
+    } else {
+        waitq_head[b] = p;
+    }
+    waitq_tail[b] = p;
+}
+
+static void waitq_remove(struct process *p)
+{
+    if (!p->wq_bucket) {
+        return;
+    }
+    unsigned b = (unsigned)p->wq_bucket - 1;
+    if (p->wq_prev) {
+        p->wq_prev->wq_next = p->wq_next;
+    } else {
+        waitq_head[b] = p->wq_next;
+    }
+    if (p->wq_next) {
+        p->wq_next->wq_prev = p->wq_prev;
+    } else {
+        waitq_tail[b] = p->wq_prev;
+    }
+    p->wq_next = p->wq_prev = NULL;
+    p->wq_bucket = 0;
+}
+
+static void timed_add(struct process *p)
+{
+    p->timed = true;
+    p->tm_prev = NULL;
+    p->tm_next = timed_head;
+    if (timed_head) {
+        timed_head->tm_prev = p;
+    }
+    timed_head = p;
+}
+
+static void timed_remove(struct process *p)
+{
+    if (!p->timed) {
+        return;
+    }
+    if (p->tm_prev) {
+        p->tm_prev->tm_next = p->tm_next;
+    } else {
+        timed_head = p->tm_next;
+    }
+    if (p->tm_next) {
+        p->tm_next->tm_prev = p->tm_prev;
+    }
+    p->tm_next = p->tm_prev = NULL;
+    p->timed = false;
+}
+
+// The sleepers on `chan`, oldest first: `q` must not be used after it is woken, so take `next`
+// first. Threads of other channels in the bucket are skipped.
+#define for_each_waiter(q, next, chan)                                                           \
+    for (struct process *q = waitq_head[waitq_hash(chan)], *next = q ? q->wq_next : NULL; q;     \
+         q = next, next = q ? q->wq_next : NULL)                                                  \
+        if (q->state == PROC_SLEEPING && q->wait_chan == (chan))
+
 // Whether `p` is still some hart's current thread (it has not switched away yet).
 static bool on_hart(const struct process *p)
 {
@@ -541,10 +629,24 @@ void sched_deadline_locked(uint64_t deadline)
 
 bool proc_run_one(void)
 {
-    spin_lock(&proc_lock);
-    proc_reap_locked();
     struct cpu *c = smp_cpu();
     uint64_t h = smp_hartid();
+    // A parked hart woken by an interrupt that brought no work goes back to waiting without
+    // the lock: a wake-up for it clears idle_waiting (and sends an IPI, which ends the wait).
+    bool work = !c->idle_waiting;
+    for (uint64_t v = 0; v < SMP_MAX_HARTS && !work; v++) {
+        work = __atomic_load_n(&runqs[v].nr, __ATOMIC_RELAXED) > 0;
+    }
+    if (!work) {
+        return false;
+    }
+    spin_lock(&proc_lock);
+    static uint64_t next_reap;
+    uint64_t now = monotonic_ns();
+    if (now >= next_reap) { // Reaping scans every thread: not on every idle wake-up
+        next_reap = now + 10000000ULL;
+        proc_reap_locked();
+    }
     bool found = runqs[h].nr > 0 || steal_locked(h, 1);
     c->idle_waiting = !found;
     if (found) {
@@ -560,6 +662,8 @@ bool proc_run_one(void)
 // it is parked or runs something that should wait.
 void sched_wake_locked(struct process *p, int reason)
 {
+    waitq_remove(p);
+    timed_remove(p);
     p->wait_chan = 0;
     p->wake_time = 0;
     p->wake_reason = reason;
@@ -580,10 +684,8 @@ void proc_sched_yield(void)
 
 void sched_wakeup_locked(uint64_t chan)
 {
-    for_each_proc(q) {
-        if (q->state == PROC_SLEEPING && q->wait_chan == chan) {
-            sched_wake_locked(q, 0);
-        }
+    for_each_waiter(q, next, chan) {
+        sched_wake_locked(q, 0);
     }
 }
 
@@ -599,9 +701,10 @@ int sched_sleep_locked(uint64_t chan, uint64_t deadline, bool intr)
     if (deadline != 0 && monotonic_ns() >= deadline) {
         return -ETIMEDOUT;
     }
-    p->wait_chan = chan;
+    waitq_add(p, chan);
     p->wake_time = deadline;
     if (deadline != 0) {
+        timed_add(p);
         sched_deadline_locked(deadline);
     }
     p->sleep_intr = intr;
@@ -708,7 +811,8 @@ void proc_tick(void)
     update_load_locked(timer_ticks());
     uint64_t next = timers_run_locked();
     uint64_t now = monotonic_ns();
-    for_each_proc(p) {
+    for (struct process *p = timed_head, *after; p; p = after) {
+        after = p->tm_next; // Waking `p` takes it out of the list
         if (p->state != PROC_SLEEPING || p->wake_time == 0) {
             continue;
         }
@@ -905,16 +1009,16 @@ long proc_futex_requeue(vaddr_t uaddr, vaddr_t uaddr2, int max_wake, int max_req
     long woken = 0;
     long moved = 0;
     spin_lock(&proc_lock);
-    for_each_proc(p) {
-        if (p->state != PROC_SLEEPING || p->wait_chan != key) {
-            continue;
-        }
+    for_each_waiter(p, next, key) {
         if (woken < max_wake) {
             sched_wake_locked(p, 0);
             woken++;
         } else if (moved < max_requeue) {
-            p->wait_chan = key2;
+            waitq_remove(p);
+            waitq_add(p, key2); // At the back of key2's queue
             moved++;
+        } else {
+            break;
         }
     }
     spin_unlock(&proc_lock);
@@ -928,10 +1032,9 @@ long proc_futex_wake(vaddr_t uaddr, int max_wake)
 
 static bool futex_has_waiters_locked(uint64_t key)
 {
-    for_each_proc(q) {
-        if (q->state == PROC_SLEEPING && q->wait_chan == key) {
-            return true;
-        }
+    for_each_waiter(q, next, key) {
+        (void)next;
+        return true;
     }
     return false;
 }
@@ -1009,11 +1112,10 @@ long proc_futex_unlock_pi(vaddr_t uaddr)
             spin_unlock(&proc_lock);
             continue;
         }
-        for_each_proc(q) {
-            if (q->state == PROC_SLEEPING && q->wait_chan == key) {
-                sched_wake_locked(q, 0);
-                break;
-            }
+        for_each_waiter(q, next, key) {
+            (void)next;
+            sched_wake_locked(q, 0);
+            break;
         }
         spin_unlock(&proc_lock);
         return 0;

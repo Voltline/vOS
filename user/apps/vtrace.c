@@ -454,9 +454,54 @@ static void print_summary(FILE *f, size_t n, const struct vos_trace_record *r, c
 static void usage(void)
 {
     fputs("usage: vtrace record [-o FILE] [-e EVENTS] [-s SECONDS] [-- COMMAND [ARGS...]]\n"
-          "       vtrace start [-e EVENTS] | stop | dump [-o FILE] | stat\n"
+          "       vtrace start [-e EVENTS] | stop | dump [-o FILE] | stat | locks\n"
           "EVENTS: switch,wake,syscall,fault,name,exit,blk,net or all\n", stderr);
     exit(2);
+}
+
+// ---- lock statistics ----
+
+#define MAX_LOCKS 256
+static struct vos_trace_lock locks_before[MAX_LOCKS];
+static int nlocks_before;
+
+static int read_locks(int fd, struct vos_trace_lock *l)
+{
+    struct vos_trace_read rd = {(uint64_t)(uintptr_t)l, MAX_LOCKS};
+    int n = ioctl(fd, VOSTRACE_LOCKS, &rd);
+    return n < 0 ? 0 : n;
+}
+
+static int by_wait(const void *a, const void *b)
+{
+    const struct vos_trace_lock *x = a, *y = b;
+    return x->wait_ns < y->wait_ns ? 1 : x->wait_ns > y->wait_ns ? -1 : 0;
+}
+
+// Spin locks that waited, since boot or (with `since`) since locks_before was read
+static void print_locks(FILE *f, int fd, bool since)
+{
+    struct vos_trace_lock now[MAX_LOCKS];
+    int n = read_locks(fd, now);
+    for (int i = 0; i < n && since; i++) {
+        for (int k = 0; k < nlocks_before; k++) {
+            if (strcmp(now[i].name, locks_before[k].name) == 0 && now[i].holder == locks_before[k].holder) {
+                now[i].count -= locks_before[k].count;
+                now[i].wait_ns -= locks_before[k].wait_ns;
+            }
+        }
+    }
+    qsort(now, (size_t)n, sizeof(now[0]), by_wait);
+    int shown = 0;
+    for (int i = 0; i < n && shown < 16; i++) {
+        if (now[i].count == 0) continue;
+        if (!shown) fprintf(f, "locks that waited%s:     waits   total ms  worst us (since boot), holder took it at\n", since ? " here" : "");
+        fprintf(f, "  %-22s %8llu %10.3f %9llu  0x%llx\n", now[i].name, (unsigned long long)now[i].count,
+                (double)now[i].wait_ns / 1e6, (unsigned long long)(now[i].max_ns / 1000),
+                (unsigned long long)now[i].holder);
+        shown++;
+    }
+    if (!shown) fprintf(f, "locks that waited%s: none\n", since ? " here" : "");
 }
 
 static void dump(int fd, const char *path, bool summary_only)
@@ -476,6 +521,7 @@ static void dump(int fd, const char *path, bool summary_only)
     write_json(recs, n, &info);
     if (out && out != stdout) fclose(out);
     print_summary(stderr, n, recs, &info);
+    print_locks(stderr, fd, nlocks_before > 0 || !summary_only);
     if (!summary_only && strcmp(path, "-") != 0) fprintf(stderr, "vtrace: wrote %s\n", path);
     free(recs);
 }
@@ -504,8 +550,10 @@ int main(int argc, char **argv)
     if (strcmp(cmd, "stop") == 0) return ioctl(fd, VOSTRACE_STOP, 0) < 0 ? 1 : 0;
     if (strcmp(cmd, "dump") == 0) { ioctl(fd, VOSTRACE_STOP, 0); dump(fd, path, false); return 0; }
     if (strcmp(cmd, "stat") == 0) { dump(fd, path, true); return 0; }
+    if (strcmp(cmd, "locks") == 0) { print_locks(stdout, fd, false); return 0; }
     if (strcmp(cmd, "record") != 0) usage();
 
+    nlocks_before = read_locks(fd, locks_before);
     if (ioctl(fd, VOSTRACE_START, (unsigned long)mask) < 0) { perror("vtrace: start"); return 1; }
     int status = 0;
     if (i < argc) {

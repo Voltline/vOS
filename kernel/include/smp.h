@@ -32,6 +32,7 @@ struct cpu {
 struct spinlock {
     volatile uint32_t locked;
     const char *name;
+    const void *holder; // Where the current holder took it (for the lock statistics)
 };
 
 #define SPINLOCK_INIT(n) { .locked = 0, .name = (n) }

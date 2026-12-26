@@ -261,6 +261,7 @@ void signal_notify_parent_locked(struct process *p, int code, int status)
     bool exited = (code == CLD_EXITED || code == CLD_KILLED);
     if (exited && (p->orphan || sa->handler == SIG_IGN || (sa->flags & SA_NOCLDWAIT))) {
         p->auto_reap = true;
+        proc_reap_wanted = true;
     }
     if (exited || !(sa->flags & SA_NOCLDSTOP)) {
         struct ksiginfo info = {.code = code, .pid = p->tgid, .uid = p->group->uid, .status = status};

@@ -7,6 +7,7 @@
 #include "proc.h"
 #include "syscall.h"
 #include "trap.h"
+#include "trace.h"
 
 static struct cpu cpus[SMP_MAX_HARTS];
 static uint64_t g_boot_hartid = 0;
@@ -159,15 +160,25 @@ void spin_init(struct spinlock *lk, const char *name)
 void spin_lock(struct spinlock *lk)
 {
     push_off();
+    if (__atomic_exchange_n(&lk->locked, 1U, __ATOMIC_ACQUIRE) == 0) {
+        lk->holder = __builtin_return_address(0);
+        return;
+    }
+    // Contended: how long it waits, and who held it, go to the lock statistics
+    uint64_t start = arch_time();
+    const void *held_by = lk->holder;
     while (__atomic_exchange_n(&lk->locked, 1U, __ATOMIC_ACQUIRE) != 0) {
         __asm__ __volatile__("" ::: "memory");
     }
+    lk->holder = __builtin_return_address(0);
+    lock_contended(lk->name, arch_time() - start, held_by);
 }
 
 bool spin_trylock(struct spinlock *lk)
 {
     push_off();
     if (__atomic_exchange_n(&lk->locked, 1U, __ATOMIC_ACQUIRE) == 0) {
+        lk->holder = __builtin_return_address(0);
         return true;
     }
     pop_off();

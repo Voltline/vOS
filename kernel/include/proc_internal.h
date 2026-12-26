@@ -37,6 +37,9 @@ void signal_notify_parent_locked(struct process *p, int code, int status);
 struct process *proc_find_locked(int tgid);
 struct process *proc_find_thread_locked(const struct proc_group *g, int tid); // Live thread
 void proc_reap_locked(void);
+// Set (with proc_lock held) wherever a thread may become reapable, so that reaping, which
+// scans every thread, runs only when there is something to reap
+extern bool proc_reap_wanted;
 // Marks the stopped groups of the session that are not orphaned yet.
 void signal_mark_stopped_groups_locked(int sid);
 // Sends SIGHUP and SIGCONT to marked groups that are orphaned now, and clears the marks.

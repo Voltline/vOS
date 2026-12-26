@@ -86,8 +86,14 @@ static void release_slot_locked(struct process *p)
 
 // Release exited threads, and exited processes nobody will wait for. A context that is still
 // current on some hart has not left its kernel stack yet and must be skipped.
+bool proc_reap_wanted;
+
 void proc_reap_locked(void)
 {
+    if (!proc_reap_wanted) {
+        return;
+    }
+    proc_reap_wanted = false;
     for (struct process *p = proc_list, *next; p; p = next) {
         next = p->next_proc;
         if (p->state != PROC_ZOMBIE_THREAD &&
@@ -100,6 +106,8 @@ void proc_reap_locked(void)
         }
         if (!current) {
             release_slot_locked(p);
+        } else {
+            proc_reap_wanted = true; // Still on its kernel stack: next time
         }
     }
 }
@@ -1343,6 +1351,7 @@ int proc_wait(int target_pid, int options, int *out_wstatus, struct ksiginfo *in
                     uint64_t peak = g->maxrss_pages > g->cmaxrss_pages ? g->maxrss_pages : g->cmaxrss_pages;
                     pg->cmaxrss_pages = peak > pg->cmaxrss_pages ? peak : pg->cmaxrss_pages;
                     p->auto_reap = true; // Released once it has left its kernel stack
+                    proc_reap_wanted = true;
                     proc_reap_locked();
                 }
             } else if (g->stop_report && (options & WUNTRACED)) {
@@ -1520,6 +1529,7 @@ static void reparent_children_locked(int tgid)
         if (!p->is_thread) {
             p->orphan = true;
             p->auto_reap = p->auto_reap || (p->state == PROC_EXITED && p->group->dead);
+            proc_reap_wanted = proc_reap_wanted || p->auto_reap;
         }
     }
 }
@@ -1637,6 +1647,7 @@ void proc_exit_thread(int wstatus)
 
     spin_lock(&proc_lock);
     p->state = p->is_thread ? PROC_ZOMBIE_THREAD : PROC_EXITED;
+    proc_reap_wanted = true;
     if (p->tracer) {
         ptrace_exit_locked(p, p->is_thread || !last ? wstatus : g->exit_status);
     }
