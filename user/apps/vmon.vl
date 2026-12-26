@@ -1,0 +1,925 @@
+// vmon - Activity Monitor / System Monitor for vOS, written in vLang.
+// Displays live CPU/hart activity, memory & page cache usage, VirtIO-blk & VFS I/O,
+// process table, and /proc/vos/* kernel telemetry.
+// Usage: vmon [--seconds N] [--tab overview|processes|kernel]
+
+import os;
+import std;
+import display;
+import proto;
+import text;
+import paint;
+
+const DEFAULT_W = 740;
+const DEFAULT_H = 500;
+const MIN_W = 560;
+const MIN_H = 380;
+const HEADER_H = 54;
+const HIST_LEN = 60;
+
+// Evdev key codes
+const KEY_ESC = 1;
+const KEY_1 = 2;
+const KEY_2 = 3;
+const KEY_3 = 4;
+const KEY_Q = 16;
+const KEY_R = 19;
+
+// Tabs
+const TAB_OVERVIEW = 0;
+const TAB_PROCS = 1;
+const TAB_KERNEL = 2;
+
+// Palette (light macOS Activity Monitor theme)
+const COL_BG: u32 = 0xf4f5f8;
+const COL_HEADER: u32 = 0xffffff;
+const COL_CARD: u32 = 0xffffff;
+const COL_BORDER: u32 = 0xdbe0e8;
+const COL_GRID: u32 = 0xebeff5;
+const COL_TEXT: u32 = 0x1d1d1f;
+const COL_MUTED: u32 = 0x6e737c;
+const COL_SEG_BG: u32 = 0xebedf2;
+const COL_BLUE: u32 = 0x0a6eff;
+const COL_TEAL: u32 = 0x19a79c;
+const COL_ORANGE: u32 = 0xf08c2b;
+const COL_GREEN: u32 = 0x22a355;
+const COL_RED: u32 = 0xd64541;
+const COL_PURPLE: u32 = 0x6d5bd0;
+const COL_BAR_BG: u32 = 0xe9ecf2;
+
+func imin(a: int, b: int) -> int { if (a < b) { return a; } return b; }
+func imax(a: int, b: int) -> int { if (a > b) { return a; } return b; }
+func i64max(a: i64, b: i64) -> i64 { if (a > b) { return a; } return b; }
+
+func clamp_pct(v: i64) -> int {
+    if (v < 0) { return 0; }
+    if (v > 100) { return 100; }
+    return int(v);
+}
+
+func is_digits(s: string) -> bool {
+    if (s.len() == 0) { return false; }
+    for (let i = 0; i < s.len(); i += 1) {
+        let ch = s.char_at(i);
+        if (ch < '0' || ch > '9') { return false; }
+    }
+    return true;
+}
+
+func first_int(s: string) -> i64 {
+    let t = s.trim();
+    let i = 0;
+    while (i < t.len() && (t.char_at(i) == ' ' || t.char_at(i) == '\t')) { i += 1; }
+    let start = i;
+    while (i < t.len() && t.char_at(i) >= '0' && t.char_at(i) <= '9') { i += 1; }
+    if (i == start) { return 0; }
+    let n, err = parse_int(t.substr(start, i - start));
+    if (err != nil) { return 0; }
+    return n;
+}
+
+func split_ws(s: string) -> vector<string> {
+    let out: vector<string> = [];
+    let n = s.len();
+    let i = 0;
+    while (i < n) {
+        while (i < n && (s.char_at(i) == ' ' || s.char_at(i) == '\t' || s.char_at(i) == '\r')) { i += 1; }
+        let start = i;
+        while (i < n && s.char_at(i) != ' ' && s.char_at(i) != '\t' && s.char_at(i) != '\r') { i += 1; }
+        if (i > start) { out.push(s.substr(start, i - start)); }
+    }
+    return out;
+}
+
+// Parses both "key=value" (/proc/vos/{asid,blk,fs}) and "key value" (/proc/vos/mm)
+func parse_kv(path: string) -> map<string, i64> {
+    let out = map<string, i64>();
+    let content, err = os.read_file(path);
+    if (err != nil) { return out; }
+    for line in content.split("\n") {
+        let l = line.trim();
+        if (l.len() == 0) { continue; }
+        let parts = l.split("=");
+        if (parts.len() >= 2) {
+            let k = parts[0].trim();
+            let v, perr = parse_int(parts[1].trim());
+            if (perr == nil) { out[k] = v; }
+        } else {
+            let tok = split_ws(l);
+            if (tok.len() >= 2) {
+                let v, perr = parse_int(tok[1]);
+                if (perr == nil) { out[tok[0]] = v; }
+            }
+        }
+    }
+    return out;
+}
+
+func kv_get(m: map<string, i64>, k: string) -> i64 {
+    if (m.contains(k)) { return m[k]; }
+    return 0;
+}
+
+func trunc_text(c: paint.Canvas, font: text.Font, s: string, max_w: int) -> string {
+    if (max_w <= 8) { return ""; }
+    if (c.text_width(font, s) <= max_w) { return s; }
+    let n = s.len();
+    while (n > 0) {
+        n -= 1;
+        let cand = s.substr(0, n) + "...";
+        if (c.text_width(font, cand) <= max_w) { return cand; }
+    }
+    return "...";
+}
+
+func fmt_mib(kb: i64) -> string {
+    let tenths = (kb * 10 + 512) / 1024;
+    return f"{tenths / 10}.{tenths % 10} MiB";
+}
+
+func fmt_rate(kbps: i64) -> string {
+    if (kbps >= 1024) {
+        let tenths = (kbps * 10 + 512) / 1024;
+        return f"{tenths / 10}.{tenths % 10} MB/s";
+    }
+    return f"{kbps} KB/s";
+}
+
+func fmt_uptime(sec: i64) -> string {
+    let h = sec / 3600;
+    let m = (sec % 3600) / 60;
+    let s = sec % 60;
+    let ms = f"{m}";
+    if (m < 10) { ms = f"0{m}"; }
+    let ss = f"{s}";
+    if (s < 10) { ss = f"0{s}"; }
+    return f"{h}:{ms}:{ss}";
+}
+
+func pct_ratio(num: i64, den: i64) -> int {
+    if (den <= 0) { return 0; }
+    return clamp_pct((num * 100 + den / 2) / den);
+}
+
+func push_hist(hist: vector<int>, v: int) {
+    hist.push(v);
+    if (hist.len() > HIST_LEN) {
+        hist.erase(0);
+    }
+}
+
+class ProcInfo {
+    let pid: int;
+    let name: string;
+    let state: string;
+    let threads: int;
+    let rss_kb: i64;
+}
+
+class CpuSample {
+    let busy: i64;
+    let total: i64;
+}
+
+class Monitor {
+    let conn: display.Connection;
+    let win: display.Window;
+    let title_font: text.Font;
+    let bold: text.Font;
+    let medium: text.Font;
+    let sans: text.Font;
+    let small: text.Font;
+    let mono: text.Font;
+
+    let tab: int;
+    let sort_by_pid: bool;
+    let proc_scroll: int;
+    let scale_k: int;
+
+    // Header info
+    let version: string;
+    let uptime_sec: i64;
+    let load_str: string;
+
+    // CPU
+    let cpu_pct: int;
+    let core_pcts: vector<int>;
+    let prev_cpu: CpuSample;
+    let prev_cores: vector<CpuSample>;
+    let cpu_hist: vector<int>;
+    let ctxt_total: i64;
+    let procs_created: i64;
+    let procs_running: i64;
+
+    // Memory (kB)
+    let mem_total_kb: i64;
+    let mem_free_kb: i64;
+    let mem_avail_kb: i64;
+    let mem_cache_kb: i64;
+    let mem_used_kb: i64;
+    let mem_hist: vector<int>;
+    let cache_hist: vector<int>;
+
+    // Disk & VFS I/O
+    let prev_io_ms: i64;
+    let prev_read_sec: i64;
+    let prev_write_sec: i64;
+    let read_kbps: i64;
+    let write_kbps: i64;
+    let io_hist: vector<int>;
+
+    // Kernel /proc/vos/* maps
+    let blk_kv: map<string, i64>;
+    let fs_kv: map<string, i64>;
+    let mm_kv: map<string, i64>;
+    let asid_kv: map<string, i64>;
+
+    // Processes
+    let procs: vector<ProcInfo>;
+
+    func win_w() -> int { return this.win.width / this.conn.scale; }
+    func win_h() -> int { return this.win.height / this.conn.scale; }
+
+    func reload_fonts(k: int) -> error {
+        this.title_font = try text.open(text.SANS_BOLD, 16 * k);
+        this.bold = try text.open(text.SANS_BOLD, 13 * k);
+        this.medium = try text.open(text.SANS_MEDIUM, 12 * k);
+        this.sans = try text.open(text.SANS, 12 * k);
+        this.small = try text.open(text.SANS, 11 * k);
+        this.mono = try text.open(text.MONO, 11 * k);
+        return nil;
+    }
+
+    func parse_cpu_line(tok: vector<string>) -> CpuSample {
+        let s = new CpuSample();
+        if (tok.len() >= 5) {
+            let u, _ = parse_int(tok[1]);
+            let ni, _ = parse_int(tok[2]);
+            let sy, _ = parse_int(tok[3]);
+            let id, _ = parse_int(tok[4]);
+            s.busy = u + ni + sy;
+            s.total = s.busy + id;
+        }
+        return s;
+    }
+
+    func sample_cpu() {
+        let content, err = os.read_file("/proc/stat");
+        if (err != nil) { return; }
+        let cur_cores: vector<CpuSample> = [];
+        for line in content.split("\n") {
+            let tok = split_ws(line);
+            if (tok.len() == 0) { continue; }
+            let head = tok[0];
+            if (head == "cpu") {
+                let cur = this.parse_cpu_line(tok);
+                if (this.prev_cpu != nil && cur.total > this.prev_cpu.total) {
+                    let db = cur.busy - this.prev_cpu.busy;
+                    let dt = cur.total - this.prev_cpu.total;
+                    this.cpu_pct = clamp_pct((db * 100 + dt / 2) / dt);
+                }
+                this.prev_cpu = cur;
+            } else if (head.len() >= 4 && head.substr(0, 3) == "cpu" && is_digits(head.substr(3, head.len() - 3))) {
+                cur_cores.push(this.parse_cpu_line(tok));
+            } else if (head == "ctxt" && tok.len() >= 2) {
+                let v, _ = parse_int(tok[1]);
+                this.ctxt_total = v;
+            } else if (head == "processes" && tok.len() >= 2) {
+                let v, _ = parse_int(tok[1]);
+                this.procs_created = v;
+            } else if (head == "procs_running" && tok.len() >= 2) {
+                let v, _ = parse_int(tok[1]);
+                this.procs_running = v;
+            }
+        }
+        let next_pcts: vector<int> = [];
+        for (let i = 0; i < cur_cores.len(); i += 1) {
+            let p = 0;
+            if (i < this.prev_cores.len()) {
+                let dt = cur_cores[i].total - this.prev_cores[i].total;
+                if (dt > 0) {
+                    p = clamp_pct(((cur_cores[i].busy - this.prev_cores[i].busy) * 100 + dt / 2) / dt);
+                }
+            }
+            next_pcts.push(p);
+        }
+        this.prev_cores = cur_cores;
+        this.core_pcts = next_pcts;
+        push_hist(this.cpu_hist, this.cpu_pct);
+    }
+
+    func sample_mem() {
+        let content, err = os.read_file("/proc/meminfo");
+        if (err != nil) { return; }
+        for line in content.split("\n") {
+            let parts = line.split(":");
+            if (parts.len() < 2) { continue; }
+            let k = parts[0].trim();
+            let v = first_int(parts[1]);
+            if (k == "MemTotal") { this.mem_total_kb = v; }
+            else if (k == "MemFree") { this.mem_free_kb = v; }
+            else if (k == "MemAvailable") { this.mem_avail_kb = v; }
+            else if (k == "Cached") { this.mem_cache_kb = v; }
+        }
+        this.mem_used_kb = i64max(0, this.mem_total_kb - this.mem_free_kb - this.mem_cache_kb);
+        push_hist(this.mem_hist, pct_ratio(this.mem_used_kb, this.mem_total_kb));
+        push_hist(this.cache_hist, pct_ratio(this.mem_used_kb + this.mem_cache_kb, this.mem_total_kb));
+    }
+
+    func sample_kernel() {
+        this.blk_kv = parse_kv("/proc/vos/blk");
+        this.fs_kv = parse_kv("/proc/vos/fs");
+        this.mm_kv = parse_kv("/proc/vos/mm");
+        this.asid_kv = parse_kv("/proc/vos/asid");
+
+        let now_ms = i64(std.clock_ms());
+        let rsec = kv_get(this.blk_kv, "read_sectors");
+        let wsec = kv_get(this.blk_kv, "write_sectors");
+        if (this.prev_io_ms > 0 && now_ms > this.prev_io_ms) {
+            let dt_ms = now_ms - this.prev_io_ms;
+            let dr = i64max(0, rsec - this.prev_read_sec);
+            let dw = i64max(0, wsec - this.prev_write_sec);
+            // sectors (512B) -> KB/s = dr * 500 / dt_ms
+            this.read_kbps = (dr * 500) / dt_ms;
+            this.write_kbps = (dw * 500) / dt_ms;
+        }
+        this.prev_io_ms = now_ms;
+        this.prev_read_sec = rsec;
+        this.prev_write_sec = wsec;
+        push_hist(this.io_hist, int(this.read_kbps + this.write_kbps));
+
+        let up, uerr = os.read_file("/proc/uptime");
+        if (uerr == nil) { this.uptime_sec = first_int(up); }
+        let ld, lerr = os.read_file("/proc/loadavg");
+        if (lerr == nil) {
+            let tok = split_ws(ld);
+            if (tok.len() >= 3) { this.load_str = f"{tok[0]} {tok[1]} {tok[2]}"; }
+        }
+        if (this.version.len() == 0) {
+            let ver, verr = os.read_file("/proc/version");
+            if (verr == nil) { this.version = ver.trim(); }
+        }
+    }
+
+    func sort_procs(list: vector<ProcInfo>) {
+        let n = list.len();
+        for (let i = 0; i < n; i += 1) {
+            for (let j = i + 1; j < n; j += 1) {
+                let swap = false;
+                if (this.sort_by_pid) {
+                    if (list[j].pid < list[i].pid) { swap = true; }
+                } else {
+                    if (list[j].rss_kb > list[i].rss_kb) { swap = true; }
+                    else if (list[j].rss_kb == list[i].rss_kb && list[j].pid < list[i].pid) { swap = true; }
+                }
+                if (swap) {
+                    let tmp = list[i];
+                    list[i] = list[j];
+                    list[j] = tmp;
+                }
+            }
+        }
+    }
+
+    func sample_procs() {
+        let names, err = os.list_dir("/proc");
+        if (err != nil) { return; }
+        let list: vector<ProcInfo> = [];
+        for nm in names {
+            if (!is_digits(nm)) { continue; }
+            let st, serr = os.read_file(f"/proc/{nm}/status");
+            if (serr != nil) { continue; }
+            let p = new ProcInfo();
+            let pid_v, _ = parse_int(nm);
+            p.pid = int(pid_v);
+            p.name = nm;
+            p.state = "S";
+            p.threads = 1;
+            p.rss_kb = 0;
+            for line in st.split("\n") {
+                let idx_parts = line.split(":");
+                if (idx_parts.len() < 2) { continue; }
+                let k = idx_parts[0].trim();
+                let rest = line.substr(idx_parts[0].len() + 1, line.len() - idx_parts[0].len() - 1).trim();
+                if (k == "Name") { p.name = rest; }
+                else if (k == "State" && rest.len() > 0) { p.state = rest.substr(0, 1); }
+                else if (k == "VmRSS") { p.rss_kb = first_int(rest); }
+                else if (k == "Threads") {
+                    let tv = first_int(rest);
+                    if (tv > 0) { p.threads = int(tv); }
+                }
+            }
+            list.push(p);
+        }
+        this.sort_procs(list);
+        this.procs = list;
+    }
+
+    func sample_all() {
+        this.sample_cpu();
+        this.sample_mem();
+        this.sample_kernel();
+        this.sample_procs();
+    }
+
+    // ---- drawing helpers ----
+
+    func draw_card(c: paint.Canvas, x: int, y: int, w: int, h: int) {
+        c.round_rect(x, y + 1, w, h, 10.0, u32(0x000000), 12);
+        c.round_rect(x, y, w, h, 10.0, COL_BORDER, 255);
+        c.round_rect(x + 1, y + 1, w - 2, h - 2, 9.0, COL_CARD, 255);
+    }
+
+    func draw_chart(c: paint.Canvas, x: int, y: int, w: int, h: int,
+                    data: vector<int>, max_v: int, color: u32,
+                    data2: vector<int>, color2: u32) {
+        if (w < 20 || h < 20) { return; }
+        c.round_rect(x, y, w, h, 6.0, u32(0xf8f9fc), 255);
+        for (let g = 1; g <= 3; g += 1) {
+            let gy = y + (h * g) / 4;
+            c.round_rect(x + 4, gy, w - 8, 1, 0.0, COL_GRID, 255);
+        }
+        let mv = max_v;
+        if (mv < 1) { mv = 1; }
+        let n = data.len();
+        if (n >= 2) {
+            let span = HIST_LEN - 1;
+            let offset = HIST_LEN - n;
+            for (let i = 0; i + 1 < n; i += 1) {
+                let x0 = f64(x + 4) + f64(offset + i) * f64(w - 8) / f64(span);
+                let x1 = f64(x + 4) + f64(offset + i + 1) * f64(w - 8) / f64(span);
+                let v0 = data[i];
+                let v1 = data[i + 1];
+                if (v0 > mv) { v0 = mv; } if (v0 < 0) { v0 = 0; }
+                if (v1 > mv) { v1 = mv; } if (v1 < 0) { v1 = 0; }
+                let y0 = f64(y + h - 4) - f64(v0) * f64(h - 8) / f64(mv);
+                let y1 = f64(y + h - 4) - f64(v1) * f64(h - 8) / f64(mv);
+                c.line(x0, y0, x1, y1, 1.8, color, 235);
+            }
+        }
+        let n2 = data2.len();
+        if (n2 >= 2) {
+            let span2 = HIST_LEN - 1;
+            let offset2 = HIST_LEN - n2;
+            for (let i = 0; i + 1 < n2; i += 1) {
+                let x0 = f64(x + 4) + f64(offset2 + i) * f64(w - 8) / f64(span2);
+                let x1 = f64(x + 4) + f64(offset2 + i + 1) * f64(w - 8) / f64(span2);
+                let v0 = data2[i];
+                let v1 = data2[i + 1];
+                if (v0 > mv) { v0 = mv; } if (v0 < 0) { v0 = 0; }
+                if (v1 > mv) { v1 = mv; } if (v1 < 0) { v1 = 0; }
+                let y0 = f64(y + h - 4) - f64(v0) * f64(h - 8) / f64(mv);
+                let y1 = f64(y + h - 4) - f64(v1) * f64(h - 8) / f64(mv);
+                c.line(x0, y0, x1, y1, 1.4, color2, 185);
+            }
+        }
+    }
+
+    func draw_bar(c: paint.Canvas, x: int, y: int, w: int, h: int, pct: int, color: u32) {
+        c.round_rect(x, y, w, h, f64(h) * 0.5, COL_BAR_BG, 255);
+        let fw = (w * pct) / 100;
+        if (fw > 0) {
+            if (fw < h) { fw = h; }
+            if (fw > w) { fw = w; }
+            c.round_rect(x, y, fw, h, f64(h) * 0.5, color, 255);
+        }
+    }
+
+    func draw_header(c: paint.Canvas, w: int) {
+        c.round_rect(0, 0, w, HEADER_H, 0.0, COL_HEADER, 255);
+        c.round_rect(0, HEADER_H - 1, w, 1, 0.0, COL_BORDER, 255);
+        let _ = c.text(this.title_font, 18, 10, COL_TEXT, 255, "Activity Monitor");
+        let sub = f"Up {fmt_uptime(this.uptime_sec)}  |  Load {this.load_str}  |  {this.procs.len()} procs";
+        let _ = c.text(this.small, 18, 32, COL_MUTED, 255, trunc_text(c, this.small, sub, w - 270));
+
+        // 3-tab segmented control
+        let sw = 234;
+        let sh = 28;
+        let sx = w - 18 - sw;
+        let sy = (HEADER_H - sh) / 2;
+        c.round_rect(sx, sy, sw, sh, 7.0, COL_SEG_BG, 255);
+        let labels = ["Overview", "Processes", "Kernel"];
+        let tw = sw / 3;
+        for (let i = 0; i < 3; i += 1) {
+            let tx = sx + i * tw;
+            let fg = COL_MUTED;
+            if (this.tab == i) {
+                c.round_rect(tx + 2, sy + 2, tw - 4, sh - 4, 5.5, COL_CARD, 255);
+                fg = COL_TEXT;
+            }
+            let lw = c.text_width(this.medium, labels[i]);
+            let _ = c.text(this.medium, tx + (tw - lw) / 2, sy + (sh - c.line_height(this.medium)) / 2, fg, 255, labels[i]);
+        }
+    }
+
+    func draw_overview(c: paint.Canvas, w: int, h: int) {
+        let pad = 16;
+        let gap = 14;
+        let cw = (w - 2 * pad - gap) / 2;
+        let ch = (h - HEADER_H - 2 * pad - gap) / 2;
+        let y0 = HEADER_H + pad;
+        let y1 = y0 + ch + gap;
+        let x0 = pad;
+        let x1 = pad + cw + gap;
+
+        // Card 1: CPU Activity
+        this.draw_card(c, x0, y0, cw, ch);
+        let _ = c.text(this.bold, x0 + 14, y0 + 12, COL_TEXT, 255, "CPU Activity");
+        let cpu_s = f"{this.cpu_pct}%";
+        let _ = c.text(this.title_font, x0 + cw - 14 - c.text_width(this.title_font, cpu_s), y0 + 10, COL_BLUE, 255, cpu_s);
+        let cores = imin(this.core_pcts.len(), 4);
+        let by = y0 + 34;
+        for (let i = 0; i < cores; i += 1) {
+            let lbl = f"CPU {i}";
+            let _ = c.text(this.small, x0 + 14, by, COL_MUTED, 255, lbl);
+            let bw = imax(40, cw - 110);
+            this.draw_bar(c, x0 + 52, by + 3, bw, 7, this.core_pcts[i], COL_BLUE);
+            let pv = f"{this.core_pcts[i]}%";
+            let _ = c.text(this.small, x0 + cw - 14 - c.text_width(this.small, pv), by, COL_TEXT, 255, pv);
+            by += 16;
+        }
+        let empty_v: vector<int> = [];
+        let chart_y = imax(by + 6, y0 + 68);
+        this.draw_chart(c, x0 + 12, chart_y, cw - 24, imax(40, y0 + ch - 12 - chart_y), this.cpu_hist, 100, COL_BLUE, empty_v, 0);
+
+        // Card 2: Memory & Page Cache
+        this.draw_card(c, x1, y0, cw, ch);
+        let _ = c.text(this.bold, x1 + 14, y0 + 12, COL_TEXT, 255, "Memory & Cache");
+        let mem_s = f"{fmt_mib(this.mem_used_kb)} / {fmt_mib(this.mem_total_kb)}";
+        let _ = c.text(this.small, x1 + cw - 14 - c.text_width(this.small, mem_s), y0 + 13, COL_TEXT, 255, mem_s);
+        // Stacked bar: Active (blue) + Page Cache (teal) + Free (gray)
+        let sbw = cw - 28;
+        c.round_rect(x1 + 14, y0 + 36, sbw, 12, 6.0, COL_BAR_BG, 255);
+        let used_w = 0;
+        let cache_w = 0;
+        if (this.mem_total_kb > 0) {
+            used_w = int((this.mem_used_kb * i64(sbw)) / this.mem_total_kb);
+            cache_w = int((this.mem_cache_kb * i64(sbw)) / this.mem_total_kb);
+        }
+        if (used_w + cache_w > 0) {
+            c.round_rect(x1 + 14, y0 + 36, imin(sbw, used_w + cache_w), 12, 6.0, COL_TEAL, 255);
+        }
+        if (used_w > 0) {
+            c.round_rect(x1 + 14, y0 + 36, imin(sbw, imax(6, used_w)), 12, 6.0, COL_BLUE, 255);
+        }
+        let leg = f"Active {fmt_mib(this.mem_used_kb)}   Cache {fmt_mib(this.mem_cache_kb)}   Free {fmt_mib(this.mem_free_kb)}";
+        let _ = c.text(this.small, x1 + 14, y0 + 54, COL_MUTED, 255, trunc_text(c, this.small, leg, cw - 28));
+        let mc_y = y0 + 74;
+        this.draw_chart(c, x1 + 12, mc_y, cw - 24, imax(40, y0 + ch - 12 - mc_y), this.mem_hist, 100, COL_BLUE, this.cache_hist, COL_TEAL);
+
+        // Card 3: Disk & VFS I/O
+        this.draw_card(c, x0, y1, cw, ch);
+        let _ = c.text(this.bold, x0 + 14, y1 + 12, COL_TEXT, 255, "Disk & VFS I/O");
+        let rate_s = f"R {fmt_rate(this.read_kbps)}  W {fmt_rate(this.write_kbps)}";
+        let _ = c.text(this.small, x0 + cw - 14 - c.text_width(this.small, rate_s), y1 + 13, COL_ORANGE, 255, rate_s);
+        let chits = kv_get(this.fs_kv, "cache_hits");
+        let cmiss = kv_get(this.fs_kv, "cache_misses");
+        let dhits = kv_get(this.fs_kv, "dcache_hits");
+        let dmiss = kv_get(this.fs_kv, "dcache_misses");
+        let io_sub = f"Blk cache {pct_ratio(chits, chits + cmiss)}%  |  dcache {pct_ratio(dhits, dhits + dmiss)}%  |  Reqs {kv_get(this.blk_kv, "requests")}";
+        let _ = c.text(this.small, x0 + 14, y1 + 36, COL_MUTED, 255, trunc_text(c, this.small, io_sub, cw - 28));
+        let io_max = 64;
+        for v in this.io_hist { if (v > io_max) { io_max = v; } }
+        let ic_y = y1 + 58;
+        this.draw_chart(c, x0 + 12, ic_y, cw - 24, imax(40, y1 + ch - 12 - ic_y), this.io_hist, io_max, COL_ORANGE, empty_v, 0);
+
+        // Card 4: Top Processes
+        this.draw_card(c, x1, y1, cw, ch);
+        let _ = c.text(this.bold, x1 + 14, y1 + 12, COL_TEXT, 255, "Top Processes");
+        let lnk = "All ->";
+        let _ = c.text(this.medium, x1 + cw - 14 - c.text_width(this.medium, lnk), y1 + 12, COL_BLUE, 255, lnk);
+        let max_rss: i64 = 1024;
+        if (this.procs.len() > 0 && this.procs[0].rss_kb > max_rss) { max_rss = this.procs[0].rss_kb; }
+        let rows = imin(this.procs.len(), 5);
+        let ry = y1 + 38;
+        let row_step = imax(20, (ch - 50) / 5);
+        for (let i = 0; i < rows; i += 1) {
+            let p = this.procs[i];
+            let label = trunc_text(c, this.sans, p.name, cw / 2 - 20);
+            let _ = c.text(this.sans, x1 + 14, ry, COL_TEXT, 255, label);
+            let rss_s = fmt_mib(p.rss_kb);
+            let _ = c.text(this.small, x1 + cw - 14 - c.text_width(this.small, rss_s), ry + 1, COL_MUTED, 255, rss_s);
+            let bar_x = x1 + cw / 2;
+            let bar_w = imax(24, cw / 2 - 86);
+            this.draw_bar(c, bar_x, ry + 5, bar_w, 6, pct_ratio(p.rss_kb, max_rss), COL_PURPLE);
+            ry += row_step;
+        }
+    }
+
+    func draw_processes(c: paint.Canvas, w: int, h: int) {
+        let pad = 16;
+        let cx = pad;
+        let cy = HEADER_H + pad;
+        let cw = w - 2 * pad;
+        let ch = h - HEADER_H - 2 * pad - 24;
+        this.draw_card(c, cx, cy, cw, ch);
+
+        // Column header
+        c.round_rect(cx + 1, cy + 1, cw - 2, 28, 9.0, u32(0xf8f9fc), 255);
+        c.round_rect(cx + 1, cy + 28, cw - 2, 1, 0.0, COL_BORDER, 255);
+        let pid_hdr = "PID";
+        let rss_hdr = "RSS";
+        if (this.sort_by_pid) { pid_hdr = "PID *"; }
+        else { rss_hdr = "RSS *"; }
+        let _ = c.text(this.bold, cx + 14, cy + 8, COL_TEXT, 255, pid_hdr);
+        let _ = c.text(this.bold, cx + 76, cy + 8, COL_TEXT, 255, "Name");
+        let _ = c.text(this.bold, cx + cw - 208, cy + 8, COL_TEXT, 255, "State");
+        let _ = c.text(this.bold, cx + cw - 142, cy + 8, COL_TEXT, 255, "Threads");
+        let _ = c.text(this.bold, cx + cw - 16 - c.text_width(this.bold, rss_hdr), cy + 8, COL_TEXT, 255, rss_hdr);
+
+        let row_h = 22;
+        let visible = imax(1, (ch - 34) / row_h);
+        let max_s = imax(0, this.procs.len() - visible);
+        if (this.proc_scroll > max_s) { this.proc_scroll = max_s; }
+        if (this.proc_scroll < 0) { this.proc_scroll = 0; }
+        for (let i = 0; i < visible && this.proc_scroll + i < this.procs.len(); i += 1) {
+            let p = this.procs[this.proc_scroll + i];
+            let ry = cy + 32 + i * row_h;
+            if (i % 2 == 1) {
+                c.round_rect(cx + 2, ry, cw - 4, row_h, 0.0, u32(0xf9fafd), 255);
+            }
+            let _ = c.text(this.mono, cx + 14, ry + 4, COL_MUTED, 255, f"{p.pid}");
+            let _ = c.text(this.sans, cx + 76, ry + 4, COL_TEXT, 255, trunc_text(c, this.sans, p.name, cw - 300));
+            let scol = COL_MUTED;
+            if (p.state == "R") { scol = COL_GREEN; }
+            else if (p.state == "Z") { scol = COL_RED; }
+            c.round_rect(cx + cw - 204, ry + 4, 22, 14, 4.0, scol, 36);
+            let _ = c.text(this.small, cx + cw - 197, ry + 4, scol, 255, p.state);
+            let _ = c.text(this.mono, cx + cw - 122, ry + 4, COL_MUTED, 255, f"{p.threads}");
+            let rs = fmt_mib(p.rss_kb);
+            let _ = c.text(this.mono, cx + cw - 16 - c.text_width(this.mono, rs), ry + 4, COL_TEXT, 255, rs);
+        }
+
+        let foot = f"{this.procs.len()} processes, {this.procs_running} running   |   Click PID or RSS header to sort   |   Scroll to browse";
+        let _ = c.text(this.small, cx + 2, h - 22, COL_MUTED, 255, trunc_text(c, this.small, foot, cw));
+    }
+
+    func draw_kv_row(c: paint.Canvas, x: int, y: int, w: int, k: string, v: string, accent: u32) {
+        let _ = c.text(this.sans, x, y, COL_MUTED, 255, k);
+        let _ = c.text(this.mono, x + w - c.text_width(this.mono, v), y, accent, 255, v);
+    }
+
+    func draw_kernel(c: paint.Canvas, w: int, h: int) {
+        let pad = 16;
+        let gap = 14;
+        let cw = (w - 2 * pad - gap) / 2;
+        let ch = (h - HEADER_H - 2 * pad - gap) / 2;
+        let y0 = HEADER_H + pad;
+        let y1 = y0 + ch + gap;
+        let x0 = pad;
+        let x1 = pad + cw + gap;
+        let rw = cw - 28;
+        let step = 22;
+
+        // MM & Huge Pages
+        this.draw_card(c, x0, y0, cw, ch);
+        let _ = c.text(this.bold, x0 + 14, y0 + 12, COL_TEXT, 255, "Memory & Huge Pages");
+        let ry = y0 + 38;
+        this.draw_kv_row(c, x0 + 14, ry, rw, "Kernel 2 MiB pages", f"{kv_get(this.mm_kv, "kernel_huge_pages")}", COL_BLUE); ry += step;
+        this.draw_kv_row(c, x0 + 14, ry, rw, "User huge active", f"{kv_get(this.mm_kv, "user_huge_active")}", COL_TEXT); ry += step;
+        this.draw_kv_row(c, x0 + 14, ry, rw, "User anon faults", f"{kv_get(this.mm_kv, "user_huge_anon_faults")}", COL_TEXT); ry += step;
+        this.draw_kv_row(c, x0 + 14, ry, rw, "User dev faults", f"{kv_get(this.mm_kv, "user_huge_dev_faults")}", COL_TEXT); ry += step;
+        this.draw_kv_row(c, x0 + 14, ry, rw, "Huge splits", f"{kv_get(this.mm_kv, "user_huge_splits")}", COL_TEXT); ry += step;
+        this.draw_kv_row(c, x0 + 14, ry, rw, "Reclaim unmapped", f"{kv_get(this.mm_kv, "reclaim_unmapped")}", COL_TEAL);
+
+        // Hardware ASIDs
+        this.draw_card(c, x1, y0, cw, ch);
+        let _ = c.text(this.bold, x1 + 14, y0 + 12, COL_TEXT, 255, "Hardware ASIDs & Scheduler");
+        ry = y0 + 38;
+        let asw = kv_get(this.asid_kv, "switches");
+        let av = kv_get(this.asid_kv, "flushes_avoided");
+        this.draw_kv_row(c, x1 + 14, ry, rw, "ASID enabled", f"{kv_get(this.asid_kv, "enabled")} ({kv_get(this.asid_kv, "asid_bits")}b)", COL_GREEN); ry += step;
+        this.draw_kv_row(c, x1 + 14, ry, rw, "Generation", f"{kv_get(this.asid_kv, "generation")}", COL_TEXT); ry += step;
+        this.draw_kv_row(c, x1 + 14, ry, rw, "TLB flushes avoided", f"{av} ({pct_ratio(av, asw)}%)", COL_BLUE); ry += step;
+        this.draw_kv_row(c, x1 + 14, ry, rw, "Rollovers / flushes", f"{kv_get(this.asid_kv, "rollovers")} / {kv_get(this.asid_kv, "asid_flushes")}", COL_TEXT); ry += step;
+        this.draw_kv_row(c, x1 + 14, ry, rw, "Context switches", f"{this.ctxt_total}", COL_TEXT); ry += step;
+        this.draw_kv_row(c, x1 + 14, ry, rw, "Total forks", f"{this.procs_created}", COL_TEXT);
+
+        // vFS v4 Journal & Cache
+        this.draw_card(c, x0, y1, cw, ch);
+        let _ = c.text(this.bold, x0 + 14, y1 + 12, COL_TEXT, 255, "vFS v4 Journal & Caches");
+        ry = y1 + 38;
+        let chits = kv_get(this.fs_kv, "cache_hits");
+        let cmiss = kv_get(this.fs_kv, "cache_misses");
+        let dhits = kv_get(this.fs_kv, "dcache_hits");
+        let dmiss = kv_get(this.fs_kv, "dcache_misses");
+        this.draw_kv_row(c, x0 + 14, ry, rw, "Journal version", f"v{kv_get(this.fs_kv, "version")} ({kv_get(this.fs_kv, "journal_blocks")} blk)", COL_TEXT); ry += step;
+        this.draw_kv_row(c, x0 + 14, ry, rw, "Transactions / blk", f"{kv_get(this.fs_kv, "tx_commits")} / {kv_get(this.fs_kv, "tx_blocks")}", COL_TEXT); ry += step;
+        this.draw_kv_row(c, x0 + 14, ry, rw, "Checkpoints", f"{kv_get(this.fs_kv, "checkpoints")}", COL_TEXT); ry += step;
+        this.draw_kv_row(c, x0 + 14, ry, rw, "Block cache hit", f"{pct_ratio(chits, chits + cmiss)}% ({chits})", COL_TEAL); ry += step;
+        this.draw_kv_row(c, x0 + 14, ry, rw, "Dentry cache hit", f"{pct_ratio(dhits, dhits + dmiss)}% ({dhits})", COL_TEAL); ry += step;
+        this.draw_kv_row(c, x0 + 14, ry, rw, "Dirty data / meta", f"{kv_get(this.fs_kv, "dirty_data")} / {kv_get(this.fs_kv, "dirty_meta")}", COL_TEXT);
+
+        // Async VirtIO-blk
+        this.draw_card(c, x1, y1, cw, ch);
+        let _ = c.text(this.bold, x1 + 14, y1 + 12, COL_TEXT, 255, "VirtIO-blk (Async)");
+        ry = y1 + 38;
+        let rah = kv_get(this.blk_kv, "ra_hits");
+        let ram = kv_get(this.blk_kv, "ra_misses");
+        this.draw_kv_row(c, x1 + 14, ry, rw, "IRQ mode / flush", f"{kv_get(this.blk_kv, "irq_mode")} / {kv_get(this.blk_kv, "has_flush")}", COL_GREEN); ry += step;
+        this.draw_kv_row(c, x1 + 14, ry, rw, "Queue / max inflight", f"{kv_get(this.blk_kv, "queue_size")} / {kv_get(this.blk_kv, "max_inflight")}", COL_TEXT); ry += step;
+        this.draw_kv_row(c, x1 + 14, ry, rw, "Total requests", f"{kv_get(this.blk_kv, "requests")}", COL_TEXT); ry += step;
+        this.draw_kv_row(c, x1 + 14, ry, rw, "Read / write sectors", f"{kv_get(this.blk_kv, "read_sectors")} / {kv_get(this.blk_kv, "write_sectors")}", COL_TEXT); ry += step;
+        this.draw_kv_row(c, x1 + 14, ry, rw, "Read-ahead hit", f"{pct_ratio(rah, rah + ram)}% ({rah})", COL_ORANGE); ry += step;
+        this.draw_kv_row(c, x1 + 14, ry, rw, "Merged bios", f"{kv_get(this.blk_kv, "merged_bios")}", COL_TEXT);
+    }
+
+    func draw() -> error {
+        let k = this.conn.scale;
+        let w = this.win_w();
+        let h = this.win_h();
+        let c = new paint.Canvas(this.win.width, this.win.height);
+        c.scale = k;
+        c.clear(paint.premul(COL_BG, 255));
+        this.draw_header(c, w);
+        if (this.tab == TAB_OVERVIEW) { this.draw_overview(c, w, h); }
+        else if (this.tab == TAB_PROCS) { this.draw_processes(c, w, h); }
+        else { this.draw_kernel(c, w, h); }
+        this.win.pixels().span().copy_from(c.px.span());
+        return this.win.present();
+    }
+
+    func handle_click(px: int, py: int) -> bool {
+        let w = this.win_w();
+        let h = this.win_h();
+        // Tab segmented control
+        let sw = 234;
+        let sh = 28;
+        let sx = w - 18 - sw;
+        let sy = (HEADER_H - sh) / 2;
+        if (px >= sx && px < sx + sw && py >= sy && py < sy + sh) {
+            let next = (px - sx) / (sw / 3);
+            if (next >= 0 && next <= 2 && next != this.tab) {
+                this.tab = next;
+                return true;
+            }
+            return false;
+        }
+        // Overview: "All ->" link in Top Processes card
+        if (this.tab == TAB_OVERVIEW) {
+            let pad = 16;
+            let gap = 14;
+            let cw = (w - 2 * pad - gap) / 2;
+            let ch = (h - HEADER_H - 2 * pad - gap) / 2;
+            let x1 = pad + cw + gap;
+            let y1 = HEADER_H + pad + ch + gap;
+            if (px >= x1 + cw - 70 && px < x1 + cw && py >= y1 && py < y1 + 32) {
+                this.tab = TAB_PROCS;
+                return true;
+            }
+        }
+        // Processes: click PID / RSS column header to toggle sort
+        if (this.tab == TAB_PROCS) {
+            let pad = 16;
+            let cy = HEADER_H + pad;
+            let cw = w - 2 * pad;
+            if (py >= cy && py < cy + 30) {
+                if (px >= pad && px < pad + 72) {
+                    this.sort_by_pid = true;
+                    this.sort_procs(this.procs);
+                    return true;
+                }
+                if (px >= pad + cw - 88 && px < pad + cw) {
+                    this.sort_by_pid = false;
+                    this.sort_procs(this.procs);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+}
+
+func start() -> error {
+    let limit: i64 = -1;
+    let init_tab = TAB_OVERVIEW;
+    let args = os.args();
+    for (let i = 1; i < args.len(); i += 1) {
+        if (args[i] == "--seconds" && i + 1 < args.len()) {
+            let n, _ = parse_int(args[i + 1]);
+            limit = n;
+            i += 1;
+        } else if (args[i] == "--tab" && i + 1 < args.len()) {
+            let t = args[i + 1];
+            if (t == "overview") { init_tab = TAB_OVERVIEW; }
+            else if (t == "processes" || t == "procs") { init_tab = TAB_PROCS; }
+            else if (t == "kernel") { init_tab = TAB_KERNEL; }
+            i += 1;
+        }
+    }
+
+    let conn = try display.connect();
+    let k = conn.scale;
+    let win_w = imin(DEFAULT_W * k, imax(MIN_W * k, conn.width - 80 * k));
+    let win_h = imin(DEFAULT_H * k, imax(MIN_H * k, conn.height - 120 * k));
+    let win = try conn.create_window(win_w, win_h, "Activity Monitor");
+    try win.set_scale(k);
+
+    let m = new Monitor();
+    m.conn = conn;
+    m.win = win;
+    m.scale_k = k;
+    m.tab = init_tab;
+    m.sort_by_pid = false;
+    m.proc_scroll = 0;
+    m.version = "";
+    m.load_str = "0.00 0.00 0.00";
+    m.core_pcts = [];
+    m.prev_cores = [];
+    m.cpu_hist = [];
+    m.mem_hist = [];
+    m.cache_hist = [];
+    m.io_hist = [];
+    m.procs = [];
+    m.blk_kv = map<string, i64>();
+    m.fs_kv = map<string, i64>();
+    m.mm_kv = map<string, i64>();
+    m.asid_kv = map<string, i64>();
+    try m.reload_fonts(k);
+
+    m.sample_all();
+    try m.draw();
+    println("vmon: ready");
+
+    let began = std.time();
+    let last_sample = i64(std.clock_ms());
+    while (limit < 0 || std.time() - began < limit) {
+        let now_ms = i64(std.clock_ms());
+        let wait = int(500 - (now_ms - last_sample));
+        if (wait < 20) { wait = 20; }
+        if (limit >= 0) {
+            let left = int((limit - (std.time() - began)) * 1000);
+            if (left <= 0) { break; }
+            if (left < wait) { wait = left; }
+        }
+        let events = try conn.events(wait);
+        let dirty = false;
+        for ev in events {
+            match ev {
+                case Close(_) { return nil; }
+                case Configure(_, nw, nh) {
+                    let ck = conn.scale;
+                    let rw = imax(MIN_W * ck, nw);
+                    let rh = imax(MIN_H * ck, nh);
+                    if (rw != win.width || rh != win.height) {
+                        try win.resize(rw, rh);
+                        dirty = true;
+                    }
+                }
+                case Screen(_, _) {
+                    if (conn.scale != m.scale_k) {
+                        let old_k = m.scale_k;
+                        let pw = win.width / old_k;
+                        let ph = win.height / old_k;
+                        let nk = conn.scale;
+                        m.scale_k = nk;
+                        try m.reload_fonts(nk);
+                        try win.set_scale(nk);
+                        let nw = imin(pw * nk, imax(MIN_W * nk, conn.width - 40 * nk));
+                        let nh = imin(ph * nk, imax(MIN_H * nk, conn.height - 80 * nk));
+                        try win.resize(nw, nh);
+                        dirty = true;
+                    }
+                }
+                case PointerButton(_, button, pressed, x, y) {
+                    if (button == proto.BTN_LEFT && pressed) {
+                        if (m.handle_click(x / conn.scale, y / conn.scale)) { dirty = true; }
+                    }
+                }
+                case Scroll(_, _, dy) {
+                    if (m.tab == TAB_PROCS && dy != 0) {
+                        m.proc_scroll -= dy * 2;
+                        dirty = true;
+                    }
+                }
+                case Key(_, code, pressed, _, _) {
+                    if (!pressed) { continue; }
+                    if (code == KEY_ESC || code == KEY_Q) { return nil; }
+                    if (code == KEY_1) { m.tab = TAB_OVERVIEW; dirty = true; }
+                    else if (code == KEY_2) { m.tab = TAB_PROCS; dirty = true; }
+                    else if (code == KEY_3) { m.tab = TAB_KERNEL; dirty = true; }
+                    else if (code == KEY_R) {
+                        m.sample_all();
+                        last_sample = i64(std.clock_ms());
+                        dirty = true;
+                    }
+                }
+                default { }
+            }
+        }
+        now_ms = i64(std.clock_ms());
+        if (now_ms - last_sample >= 500) {
+            m.sample_all();
+            last_sample = now_ms;
+            dirty = true;
+        }
+        if (dirty) { try m.draw(); }
+    }
+    return nil;
+}
+
+func main() -> int {
+    let err = start();
+    if (err != nil) { eprintln("vmon:", err); return 1; }
+    return 0;
+}

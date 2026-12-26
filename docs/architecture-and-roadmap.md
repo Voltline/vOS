@@ -1,48 +1,44 @@
 # vOS Technical Report: Current Architecture Assessment and Long-Term System Roadmap
 
-**Document Version:** 1.2  
-**Date:** 2026-12-22  
-**Target Architecture:** RISC-V 64-bit (`RV64`, `rv64imac` kernel / `lp64` ABI)  
-**Scope:** System Baseline Audit, Architecture Decision Records (ADRs), `musl` Integration, and LLVM / vLang Platform Roadmap
+**Document Version:** 2.0  
+**Date:** 2026-12-26  
+**Target Architectures:** RISC-V 64-bit (`RV64`, `Sv39`) and AArch64 (`ARMv8-A`, 4 KiB 4-level paging)  
+**Scope:** Current System Baseline, Architecture Decision Records (ADRs), `musl` / LLVM / vLang Platform, and Phase 1–25 Roadmap
 
 ---
 
 ## 1. Executive Summary
 
-`vOS` is an experimental operating system kernel targeting the 64-bit RISC-V (`RV64`) architecture. Following an initial RV32 prototype, the baseline kernel has been migrated to RV64 (`rv64imac`, `lp64`, `-mcmodel=medany`) under QEMU (`virt` machine) via OpenSBI, initializing its `.bss` segment and 16-byte-aligned kernel stack, outputting 64-bit formatted diagnostics through SBI console calls, and catching supervisor-mode traps.
+`vOS` is a dual-architecture monolithic operating system kernel targeting **RISC-V 64-bit (`RV64`)** and **AArch64 (`ARMv8-A`)** under QEMU. Starting from a minimal RV64 supervisor trap skeleton, it has evolved through Phases 1–25 into a self-hosting POSIX desktop operating system featuring SMP, `musl` + `libc++` + native `clang`/`lld`/`vlangc`, a journaled `vFS v4` filesystem with dentry and page caches, full VirtIO peripherals (async blk, net/TCP/UDP/DNS/SSH, sound, input, GPU 2D/3D Virgl), the **Vitra** 3D renderer and `.vsl` shader compiler, and the **`vdisplay`** Liquid Glass desktop with first-party **vLang** applications (`vshell`, `vterm`, `vfiles`, `vedit`, `vprefs`, `vclock`, `vview`, `vmon`, `vlens`).
 
-This document consolidates the current technical state of the project and establishes a structured engineering roadmap toward two primary long-term objectives:
-
-1. **Standard C Library Support (`musl`):** Evolving the kernel ABI, memory subsystem, process model, and virtual file system to support a clean, statically linked `musl` C runtime for user-space programs.
-2. **LLVM Toolchain and vLang First-Party Language Support:** Establishing `vOS` as a first-class LLVM compilation target and execution environment so that the **vLang** programming language can serve as the primary system and user-space development language, with a staged path toward native toolchain hosting.
+The historical ADRs and phase sections below are preserved for reference alongside current status updates.
 
 ---
 
-## 2. Current System Baseline
+## 2. Current System Baseline (2026-12-26)
 
 ### 2.1 Build and Execution Environment
 
-The build pipeline is orchestrated via `Makefile` (with `run.sh` as a convenience wrapper) using the following configuration:
-
-- **Compiler & Linker:** LLVM `clang` (`-std=c11 -O2 -g3 -Wall -Wextra -Werror --target=riscv64 -march=rv64imac -mabi=lp64 -mcmodel=medany -ffreestanding -nostdlib`) and `ld.lld`.
-- **Linker Script:** `kernel/kernel.ld`, placing the kernel image at physical address `0x80200000` (the standard OpenSBI payload entry point) with a 128 KiB statically allocated, 16-byte-aligned kernel stack (`__stack_top`).
-- **Runtime Platform:** `qemu-system-riscv64 -machine virt -bios default -nographic -serial mon:stdio --no-reboot`.
+- **Build Orchestration:** `Makefile` (wrapped by `toolchain/vmake` for locked parallel builds) supports `ARCH=riscv64` (default) and `ARCH=aarch64`, plus `GPU_3D=1` for VirtIO-GPU 3D (Virgl) on WSLg/GL-capable QEMU hosts and sanitizer kernel variants (`kernel-san`, `kernel-kasan`).
+- **Compiler & Linker:** LLVM `clang` (`-std=c11 -O2 -ffreestanding -nostdlib`) and `ld.lld`, portable across macOS (Homebrew LLVM) and Linux (distribution LLVM 18).
+- **Runtime Platform:** QEMU `virt` on both RV64 (OpenSBI, Sv39, RVV) and AArch64 (HVF on Apple Silicon, 4 KiB 4-level paging, NEON/ASIMD).
 
 ### 2.2 Implemented Subsystems
 
-| Module | Files | Current Capabilities |
+| Subsystem | Key Paths | Current Capabilities |
 | :--- | :--- | :--- |
-| **Bootstrap & Core** | `kernel/kernel.c`, `kernel/kernel.h`, `kernel/kernel.ld` | Naked `boot()` entry in `.text.boot` sets `sp` to `__stack_top` and jumps to `kernel_main()`. Clears `.bss`, installs `stvec`, prints startup diagnostics, and halts in a `wfi` loop. Provides `PANIC`, `READ_CSR`, and `WRITE_CSR` macros. |
-| **SBI Interface** | `kernel/syscall.c`, `kernel/syscall.h` | Implements `sbi_call()` wrapping RISC-V `ecall` register conventions (`a0`–`a7`) and returning `struct sbiret`. |
-| **Freestanding Utilities** | `kernel/common.c`, `kernel/common.h`, `kernel/format.h` | Fixed-width integer types (`uint8_t`–`uint64_t`, `paddr_t`, `vaddr_t`), alignment and variadic macros, basic memory/string routines (`memcpy`, `memset`, `strcpy`, `strcmp`), SBI console output (`putchar`, `puts`), and a minimal `printf` (`%s`, `%d`, `%x`, `%%`). |
-| **Trap Handling** | `kernel/trap.c`, `kernel/trap.h` | Defines a 31-register `struct trap_frame`. `kernel_entry()` saves registers onto the stack, delegates to `handle_trap()`, restores state, and executes `sret`. `handle_trap()` currently reads `scause`, `stval`, and `sepc`, then halts via `PANIC`. |
+| **Core Kernel & SMP** | `kernel/core/`, `kernel/proc/`, `kernel/arch/` | Dual-arch RV64 & AArch64 boot, SMP scheduling (2+ harts), signals, ptrace, futexes (normal/robust/PI), `io_uring`, Capsicum capability FDs, reduced `proc_lock` contention (tick & signal fast paths). |
+| **Memory & Virtualization** | `kernel/mm/` | Sv39 & ARMv8-A demand paging, CoW `fork`, `mmap`/`munmap`/`mprotect`/`mremap`, 2 MiB huge pages (direct map + transparent/chardev), generation-based hardware ASIDs, reverse-mapped page-cache reclaim. |
+| **Filesystem & Block** | `kernel/fs/`, `kernel/drivers/blk.c` | `vFS v4` ordered metadata journal, 4-level lock hierarchy (no global `fs_mutex`), 1024-entry LRU dentry cache, write-back block cache, async interrupt-driven `virtio-blk` with scatter-gather merging and read-ahead, `tmpfs`, `devfs`, `procfs` (incl. `/proc/vos/*`). |
+| **Networking & Services** | `kernel/net/`, `user/apps/` | VirtIO-net, ARP/IPv4/ICMP/UDP/TCP (dynamic backlog, waiting loopback connect, `SO_RCVBUF`-bounded UDP queue), DHCP DNS → `/etc/resolv.conf`, Dropbear SSH/SCP server & client, OpenDoas. |
+| **Observability & Sanitizers** | `kernel/core/trace.c`, `kernel/mm/` | Lock-free per-hart tracepoints (`/dev/trace`, `vtrace` Chrome JSON), QEMU record/replay (`tests/replay.py`), `kernel-san` (KFENCE + UBSAN + stack canary + `kcov`), `kernel-kasan` (1:8 shadow + quarantine). |
+| **Graphics, Audio & 3D** | `kernel/drivers/virtio_gpu*.c`, `user/vitra/` | VirtIO-GPU 2D (`VOSFB_FLUSH` damage rects) and 3D Virgl (`/dev/vosgpu`), VirtIO-sound (`/dev/dsp`, `vplay`, SDL2 `vosdsp`), Vitra software + Virgl backends, 4× MSAA, `.vsl` shader compiler (`vslc` C11 + TGSI), OBJ/glTF 2.0 viewer. |
+| **Desktop & First-Party Apps** | `user/display/`, `user/apps/` | `vdisplay` window server (HiDPI `1x`/`2x` live reload, G2 cubic superellipse corners, 4-tier crystal-clear Liquid Glass with bilinear bevel refraction, `WINDOW_SET_ANCHOR`, `ROLE_LENS`), `vshell` (menu bar, macOS-proportioned resizable Dock), `vterm`, `vfiles`, `vedit`, `vprefs`, `vclock`, `vview`, `vmon`, `vlens`, `vgreeter`/`vsession`, `anim.vl`. |
+| **Toolchains & Conformance** | `toolchain/`, `user/apps/` | Static `musl`, `libunwind`/`libc++abi`/`libc++`, native `-O2`/ThinLTO/mimalloc `clang`/`lld`/`llc` with PCH, self-hosting `vlangc`, `fish`, `bash`, `vim`, `htop`, `tmux`, `strace`, `gdb`, vLang coreutils replacements, musl `libc-test` (95.5%) and Open POSIX Test Suite (~89.5%). |
 
-### 2.3 Remaining Baseline Gaps
+### 2.3 Ongoing Work
 
-With Phase 0 cleanup and the RV64 migration complete, the primary remaining gaps are core OS subsystems:
-
-- **Missing Core OS Primitives:** No physical page allocator, virtual memory/paging (Sv39), process/thread abstraction, scheduler, timer interrupt handling, user-mode (`U-mode`) execution, ELF64 loader, device drivers, or file system exist yet.
-- **Automated Verification:** Headless QEMU smoke tests and CI checks are not yet wired up (pending `ld.lld` and `qemu-system-riscv64` availability in the build environment).
+- **Phase 25 (Milestone B & C, led by Claude):** remaining context menus (`vterm`, `vview`, Dock, desktop), close/minimize/zoom compositor animations, true Dock icon bitmap magnification & reorder, system Drag & Drop protocol (with Capsicum FD handoff), and optional Vitra Virgl-backed compositor with Dual-Kawase `.vsl` shaders for **Visor**.
 
 ---
 
@@ -837,3 +833,9 @@ The target is the mandatory part of **POSIX.1-2024** plus threads, `mmap`, and j
 In parallel, first-party vLang tools keep replacing BusyBox applets, next `cp`, `mv`, `rm`, `sort`, and `find`.
 
 Known simplifications that remain: telnet sends passwords in the clear (it is forwarded only from the host's loopback address), and the `*_ALARM` clocks do not wake a suspended system (vOS does not suspend).
+
+### Status Snapshot (2026-12-26)
+
+- **Phase 21 Step 4 (VirtIO-GPU 3D / Virgl):** Complete (`412a933`). Verified on WSLg (`tunnel.vsl` 640×480: **6.96×** faster on AArch64, **10.43×** on RISC-V 64) with seamless software fallback.
+- **Phase 24 (Kernel Under Load):** Steps 0, 1a/1b (`kernel-san`, `kernel-kasan`, `kcov`), 2 (`vtrace` + record/replay), 3 (async `virtio-blk`), 5 (hardware ASIDs), 6a/6b (`vFS v4` journal + lock split + `dcache`), 7 (`io_uring`), 8 (Capsicum), 9 (2 MiB huge pages), plus `G-a..G-e` stress/fuzz fixes and `C-b`/`C-e` (`proc_lock` trim + mapped page-cache reclaim) are complete.
+- **Phase 25 (Desktop Motion, Interaction & Liquid Glass):** Milestone A (`fea09ad`), AA/timezone/live scale reload fixes (`f76adce`), macOS-proportioned resizable Dock + `vlens` (`2494b73`), crystal-clear bilinear Liquid Glass (`482b736`), and `vmon` Activity Monitor are complete; Milestone B/C continues under Claude.

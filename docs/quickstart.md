@@ -92,8 +92,19 @@ See [vitra.md](vitra.md) for the API guide and [vsl.md](vsl.md) for the `.vsl` l
 
 ## 4. Desktop & Toolchain Highlights
 
-- **Desktop apps:** `vterm` (terminal), `vfiles` (file manager), `vedit` (editor with menus and clipboard), `vprefs` (wallpapers, timezone, users, display scale), `vclock`, `vview` (PPM/BMP viewer).
-- **Shells & tools:** `fish` (login shell), `bash`, `htop`, `tmux`, `vim`, `strace`, `gdb`.
+- **Desktop apps:**
+  - `vterm` — graphical terminal emulator (runs `fish`, `bash`, `vim`, `htop`, `tmux`).
+  - `vfiles` — Finder-style file manager with smooth scrolling, context menu, and Capsicum sandboxing.
+  - `vedit` — graphical text editor with menus, clipboard, smooth scrolling, and context menu.
+  - `vprefs` — System Settings: wallpapers, live **Timezone**, **Users**, live **Display Scale** (with reload confirmation dialog), **Appearance** (4-tier glass material, Reduce Motion, **Dock Size**), and **Pointer & Scroll**.
+  - `vmon` — Activity Monitor: live CPU/per-core charts, stacked memory & page cache bar, VirtIO-blk/VFS I/O graph, sortable process table, and `/proc/vos/*` kernel telemetry (`--tab overview|processes|kernel`, `--seconds N`).
+  - `vlens` — standalone draggable Liquid Glass lens (`220×220` pt, same glass pipeline as the Dock; drag to move, right-click to switch glass tier or close, `Esc`/`q` closes).
+  - `vclock` — analog clock synced to the active timezone.
+  - `vview` — PPM/BMP image viewer with Capsicum fd sandboxing.
+- **macOS-proportioned resizable Dock:** icons and capsule scale together (`36..76` pt, default `52` pt). Resize by dragging the Dock's top edge or separator vertically, scrolling over the Dock, or using **System Settings → Appearance → Dock Size**.
+- **Liquid Glass tiers (`vprefs` or `vlens` right-click):** `Liquid` (crystal-clear interior with 82% sharp + 18% micro-blur and smooth bilinear G2 SDF edge-bevel refraction/dispersion), `Liquid Lite` (50/50 translucent), `Frosted` (standard blurred glass), and `Solid`.
+- **VirtIO-GPU 3D (Virgl) on WSLg:** run with `GPU_3D=1` on a host with `qemu-system-modules-opengl` + `libvirglrenderer1` and WSLg (`-display sdl,gl=on -device virtio-gpu-gl-device`) to accelerate dual-target `.vsl` Vitra shaders (~7–10× faster than software rasterization).
+- **Shells & tools:** `fish` (login shell), `bash`, `htop`, `tmux`, `vim`, `strace`, `gdb`, `vtrace`.
 - **Native compiling:**
   - `clang++ -std=c++20 -O2 -include-pch /usr/include/c++/v1/vos_std.O2.hpp.pch app.cpp -o app`
   - `vlangc app.vl -o app` (native self-hosting via `/bin/llc` + `/bin/ld.lld`)
