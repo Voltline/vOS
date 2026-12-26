@@ -2,6 +2,7 @@
 // The Linux-compatible system call dispatcher
 
 #include "epoll.h"
+#include "io_uring.h"
 #include "syscall.h"
 #include "smp.h"
 #include "kernel.h"
@@ -2448,6 +2449,67 @@ static long sys_waitid(int idtype, int id, vaddr_t info_va, int options)
     return 0;
 }
 
+// ===== io_uring =====
+
+long io_uring_do_op(const struct io_uring_sqe *s)
+{
+    bool at_pos = s->off == (uint64_t)-1; // The file position (IORING_FEAT_RW_CUR_POS)
+    switch (s->opcode) {
+    case IORING_OP_NOP:
+        return 0;
+    case IORING_OP_READ:
+        return at_pos ? sys_read(s->fd, s->addr, s->len) : sys_pread64(s->fd, s->addr, s->len, (int64_t)s->off);
+    case IORING_OP_WRITE:
+        return at_pos ? sys_write(s->fd, s->addr, s->len) : sys_pwrite64(s->fd, s->addr, s->len, (int64_t)s->off);
+    case IORING_OP_READV:
+    case IORING_OP_WRITEV: {
+        bool rd = s->opcode == IORING_OP_READV;
+        if (at_pos) {
+            return rd ? sys_readv(s->fd, s->addr, (int)s->len) : sys_writev(s->fd, s->addr, (int)s->len);
+        }
+        if (s->len > 1024) {
+            return -EINVAL;
+        }
+        long total = 0;
+        for (uint32_t i = 0; i < s->len; i++) {
+            struct iovec iov;
+            if (!copy_from_user(proc_current()->root_pt, &iov, s->addr + i * sizeof(iov), sizeof(iov))) {
+                return total ? total : -EFAULT;
+            }
+            proc_release_held();
+            int64_t at = (int64_t)s->off + total;
+            long n = rd ? sys_pread64(s->fd, iov.iov_base, iov.iov_len, at)
+                        : sys_pwrite64(s->fd, iov.iov_base, iov.iov_len, at);
+            if (n < 0) {
+                return total ? total : n;
+            }
+            total += n;
+            if ((uint64_t)n < iov.iov_len) {
+                break;
+            }
+        }
+        return total;
+    }
+    case IORING_OP_FSYNC: {
+        int err = 0;
+        struct file *file = cap_fd_get(proc_current(), s->fd, CAP_FSYNC, &err);
+        return file ? vfs_fsync(file->vnode) : err;
+    }
+    case IORING_OP_OPENAT:
+        return sys_openat(s->fd, s->addr, (int)s->op_flags, s->len);
+    case IORING_OP_CLOSE:
+        return sys_close(s->fd);
+    case IORING_OP_ACCEPT:
+        return sys_accept(s->fd, s->addr, s->off, (int)s->op_flags);
+    case IORING_OP_RECV:
+        return sys_recvfrom(s->fd, s->addr, s->len, (int)s->op_flags, 0, 0);
+    case IORING_OP_SEND:
+        return sys_sendto(s->fd, s->addr, s->len, (int)s->op_flags, 0, 0);
+    default:
+        return -EINVAL;
+    }
+}
+
 void syscall_dispatch(struct trap_frame *f)
 {
     long sysno = arch_syscall_nr(f);
@@ -2555,6 +2617,28 @@ void syscall_dispatch(struct trap_frame *f)
         break;
     case SYS_openat:
         ret = sys_openat((int)a0, (vaddr_t)a1, (int)a2, (uint32_t)a3);
+        break;
+    case SYS_io_uring_setup:
+        ret = sys_io_uring_setup((uint32_t)a0, (vaddr_t)a1);
+        break;
+    case SYS_io_uring_enter:
+        ret = 0;
+        if (a4 != 0) { // A signal mask for the wait, as for ppoll()
+            uint64_t mask = 0;
+            if (a5 != sizeof(mask)) {
+                ret = -EINVAL;
+            } else if (!copy_from_user(proc_current()->root_pt, &mask, (vaddr_t)a4, sizeof(mask))) {
+                ret = -EFAULT;
+            } else {
+                set_temporary_mask(mask);
+            }
+        }
+        if (ret == 0) {
+            ret = sys_io_uring_enter((int)a0, (uint32_t)a1, (uint32_t)a2, (uint32_t)a3);
+        }
+        break;
+    case SYS_io_uring_register:
+        ret = -EINVAL; // No registered files or buffers
         break;
     case SYS_close:
         ret = sys_close((int)a0);

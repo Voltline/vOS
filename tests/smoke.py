@@ -221,8 +221,9 @@ PERSIST_REQUIRED = [
     "[TEST] kernel: PASS",
 ]
 
-KERNEL_COMMANDS = ["kernel_test", "simd_test", "cap_test", "exit"]
-KERNEL_REQUIRED = ["[TEST] kernel_test: PASS", "[TEST] simd_test: PASS", "[TEST] cap_test: PASS"]
+KERNEL_COMMANDS = ["kernel_test", "simd_test", "cap_test", "uring_test", "exit"]
+KERNEL_REQUIRED = ["[TEST] kernel_test: PASS", "[TEST] simd_test: PASS", "[TEST] cap_test: PASS",
+                   "[TEST] uring_test: PASS", "io_uring:"]
 
 # Vitra, the software 3D renderer (docs/vitra-plan.md): its unit tests with the default worker
 # count and with one worker, whose results must match

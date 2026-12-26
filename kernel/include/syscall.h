@@ -209,6 +209,9 @@ struct trap_frame;
 #define SYS_epoll_pwait2    441
 #define SYS_prctl           167
 #define SYS_faccessat2      439
+#define SYS_io_uring_setup    425
+#define SYS_io_uring_enter    426
+#define SYS_io_uring_register 427
 
 // vOS native spawn extension (ADR-04)
 #define SYS_vos_spawn       400
@@ -259,6 +262,7 @@ struct trap_frame;
 #define ENAMETOOLONG 36
 #define ELOOP     40
 #define EOVERFLOW 75
+#define ETIME     62
 #define ENODEV    19
 #define ETXTBSY   26
 #define ENFILE    23
