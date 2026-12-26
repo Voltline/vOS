@@ -35,8 +35,8 @@ func draw_lens(win: display.Window, k: int) -> error {
     let c = new paint.Canvas(SIZE * k, SIZE * k);
     c.scale = k;
     c.clear(0);
-    // Exact same clear base alpha as the Dock glass plate so vdisplay renders identical Liquid Glass
-    c.round_rect(0, 0, SIZE, SIZE, CORNER_R, u32(0xffffff), 38);
+    // Low-alpha clear crystal tint matching the Dock glass plate so vdisplay renders identical Liquid Glass
+    c.round_rect(0, 0, SIZE, SIZE, CORNER_R, u32(0xffffff), 20);
     win.pixels().span().copy_from(c.px.span());
     return win.present();
 }

@@ -2092,12 +2092,13 @@ class Server {
         return m, nx, ny;
     }
 
-    // 4-tier Liquid Glass backdrop material for translucent panels (menu bar, Dock, menus):
+    // 4-tier Liquid Glass backdrop material for translucent panels (menu bar, Dock, menus, lenses):
     //   0 (solid)       : opaque flat neutral fill with smooth AA corners
     //   1 (frosted)     : wide 3-pass Gaussian blur + soft milky lift
-    //   2 (liquid_lite) : crisp half-res blur + vibrance boost + subtle meniscus + smooth rim
-    //   3 (liquid)      : crisp blur + sharp-snapshot G2 SDF bevel refraction + chromatic R/B
-    //                     dispersion + vibrance boost + smooth diagonal Fresnel rim
+    //   2 (liquid_lite) : 50% sharp + 50% light blur + subtle vibrance + meniscus + smooth rim
+    //   3 (liquid)      : crystal-clear Liquid Glass (82% sharp + 18% micro-blur across the flat
+    //                     interior with zero distortion, seamlessly transitioning into smooth
+    //                     bilinear G2 SDF edge-bevel refraction + chromatic R/B dispersion)
     // All rim highlights are folded inside frost() BEFORE compose_window() so icons/text/buttons
     // are never touched and outer corners retain exact 256-level anti-aliased coverage.
     func frost(p: Window, o_in: Rect) {
@@ -2191,20 +2192,24 @@ class Server {
         let d = 4 * k;
         let reach = 18 * k;
         let passes = 3;
-        if (lvl >= GLASS_LIQUID_LITE) {
-            d = 4 * k;
-            reach = 8 * k;
-            passes = 2;
+        if (lvl == GLASS_LIQUID_LITE) {
+            d = 2 * k;
+            reach = 4 * k;
+            passes = 1;
+        } else if (lvl == GLASS_LIQUID) {
+            d = 2 * k;
+            reach = 2 * k;
+            passes = 1;
         }
         let pad_e = reach;
-        if (lvl == GLASS_LIQUID) { pad_e = reach + 20 * k; }
+        if (lvl == GLASS_LIQUID) { pad_e = reach + 24 * k; }
         let around = Rect(x: o.x - pad_e, y: o.y - pad_e,
                           w: o.w + 2 * pad_e, h: o.h + 2 * pad_e);
         let e = around.intersect(Rect(x: 0, y: 0, w: w, h: h));
 
-        // Keep sharp pre-blur pixels for optical bevel refraction in LIQUID mode
+        // Keep sharp pre-blur pixels for crystal-clear interior and optical bevel refraction
         let orig = vector<u32>(0, u32(0));
-        if (lvl == GLASS_LIQUID) {
+        if (lvl >= GLASS_LIQUID_LITE) {
             orig = vector<u32>(e.w * e.h, u32(0));
             for (let yy = 0; yy < e.h; yy += 1) {
                 orig.span(yy * e.w, e.w).copy_from(this.back.span((e.y + yy) * w + e.x, e.w));
@@ -2250,15 +2255,16 @@ class Server {
             box_blur(blue, sw, sh, sw, 1, radius, tmp);
         }
 
-        let bevel_i = 16 * k;
+        let bevel_i = 20 * k;
+        if (p.role == proto.ROLE_MENU) { bevel_i = 12 * k; }
         let bevel_f = f64(bevel_i);
         let inv_bezel = 1.0 / max(1.0, bevel_f);
         let rim_w = 1.6 * f64(k);
         let rim_soft = 4.5 * f64(k);
         let bar_rim = 2.0 * f64(k);
         let sat_pct = 100;
-        if (lvl == GLASS_LIQUID_LITE) { sat_pct = 120; }
-        else if (lvl == GLASS_LIQUID) { sat_pct = 128; }
+        if (lvl == GLASS_LIQUID_LITE) { sat_pct = 114; }
+        else if (lvl == GLASS_LIQUID) { sat_pct = 118; }
         let span_y = max(1, bot_y_excl - top_y);
 
         for (let y = o.y; y < o.y + o.h; y += 1) {
@@ -2269,7 +2275,7 @@ class Server {
             let in_y_corner = (dy_top < corner_r_i || dy_bot < corner_r_i);
             let meniscus = 0;
             if (lvl >= GLASS_LIQUID_LITE && y >= top_y && y < bot_y_excl) {
-                meniscus = 16 - ((y - top_y) * 20) / span_y;
+                meniscus = 9 - ((y - top_y) * 14) / span_y;
             }
             for (let x = o.x; x < o.x + o.w; x += 1) {
                 let cov = 256;
@@ -2324,35 +2330,63 @@ class Server {
                     rr = min(255, rr + 22);
                     gg = min(255, gg + 22);
                     bb = min(255, bb + 24);
-                } else if (lvl == GLASS_LIQUID && is_card && di < bevel_f) {
-                    let f = 1.0 - di * inv_bezel;
-                    let f2 = f * f;
-                    let push = 18.0 * f64(k) * f2;
-                    let disp = 3.0 * f64(k) * f;
-                    let sx_g = max(e.x, min(e.x + e.w - 1, x - int(nx * push)));
-                    let sy_g = max(e.y, min(e.y + e.h - 1, y - int(ny * push)));
-                    let sx_r = max(e.x, min(e.x + e.w - 1, sx_g + int(nx * disp)));
-                    let sy_r = max(e.y, min(e.y + e.h - 1, sy_g + int(ny * disp)));
-                    let sx_b = max(e.x, min(e.x + e.w - 1, sx_g - int(nx * disp)));
-                    let sy_b = max(e.y, min(e.y + e.h - 1, sy_g - int(ny * disp)));
-                    let pr = int((orig[(sy_r - e.y) * e.w + (sx_r - e.x)] >> 16) & 0xff);
-                    let pg = int((orig[(sy_g - e.y) * e.w + (sx_g - e.x)] >> 8) & 0xff);
-                    let pb = int(orig[(sy_b - e.y) * e.w + (sx_b - e.x)] & 0xff);
-                    let lw = int(f * 210.0);
-                    rr = (rr * (256 - lw) + pr * lw) >> 8;
-                    gg = (gg * (256 - lw) + pg * lw) >> 8;
-                    bb = (bb * (256 - lw) + pb * lw) >> 8;
-                } else if (lvl == GLASS_LIQUID && p.role == proto.ROLE_MENU_BAR && dy_bot >= 0 && dy_bot < 6 * k) {
-                    let f = 1.0 - f64(dy_bot) / f64(6 * k);
-                    let sy_g = max(e.y, min(e.y + e.h - 1, y - int(f * f * f64(6 * k))));
-                    let px_r = orig[(sy_g - e.y) * e.w + (x - e.x)];
-                    let pr = int((px_r >> 16) & 0xff);
-                    let pg = int((px_r >> 8) & 0xff);
-                    let pb = int(px_r & 0xff);
-                    let lw = int(f * 150.0);
-                    rr = (rr * (256 - lw) + pr * lw) >> 8;
-                    gg = (gg * (256 - lw) + pg * lw) >> 8;
-                    bb = (bb * (256 - lw) + pb * lw) >> 8;
+                } else if (lvl == GLASS_LIQUID_LITE) {
+                    let px_c = orig[(y - e.y) * e.w + (x - e.x)];
+                    let pr = int((px_c >> 16) & 0xff);
+                    let pg = int((px_c >> 8) & 0xff);
+                    let pb = int(px_c & 0xff);
+                    // 50% sharp + 50% light blur for translucent glass
+                    rr = (rr + pr) >> 1;
+                    gg = (gg + pg) >> 1;
+                    bb = (bb + pb) >> 1;
+                } else if (lvl == GLASS_LIQUID && is_card) {
+                    let pr = 0;
+                    let pg = 0;
+                    let pb = 0;
+                    if (di < bevel_f) {
+                        let f = 1.0 - di * inv_bezel;
+                        let f2 = f * f;
+                        let push = 20.0 * f64(k) * f2;
+                        let disp = 2.6 * f64(k) * f;
+                        let gx = f64(x - e.x) - nx * push;
+                        let gy = f64(y - e.y) - ny * push;
+                        let _g = 0;
+                        let _b = 0;
+                        let _r = 0;
+                        pr, _g, _b = sample_bilinear(orig, e.w, e.h, gx + nx * disp, gy + ny * disp);
+                        _r, pg, _b = sample_bilinear(orig, e.w, e.h, gx, gy);
+                        _r, _g, pb = sample_bilinear(orig, e.w, e.h, gx - nx * disp, gy - ny * disp);
+                    } else {
+                        let px_c = orig[(y - e.y) * e.w + (x - e.x)];
+                        pr = int((px_c >> 16) & 0xff);
+                        pg = int((px_c >> 8) & 0xff);
+                        pb = int(px_c & 0xff);
+                    }
+                    // Uniform 82% sharp + 18% micro-blur across center and curved bevel (no seam)
+                    rr = (rr * 46 + pr * 210) >> 8;
+                    gg = (gg * 46 + pg * 210) >> 8;
+                    bb = (bb * 46 + pb * 210) >> 8;
+                } else if (lvl == GLASS_LIQUID && p.role == proto.ROLE_MENU_BAR) {
+                    let pr = 0;
+                    let pg = 0;
+                    let pb = 0;
+                    if (dy_bot >= 0 && dy_bot < 6 * k) {
+                        let f = 1.0 - f64(dy_bot) / f64(6 * k);
+                        let _r = 0;
+                        let _g = 0;
+                        let _b = 0;
+                        let gy = f64(y - e.y) - f * f * f64(6 * k);
+                        pr, pg, pb = sample_bilinear(orig, e.w, e.h, f64(x - e.x), gy);
+                    } else {
+                        let px_c = orig[(y - e.y) * e.w + (x - e.x)];
+                        pr = int((px_c >> 16) & 0xff);
+                        pg = int((px_c >> 8) & 0xff);
+                        pb = int(px_c & 0xff);
+                    }
+                    // 76% sharp + 24% micro-blur across menu bar
+                    rr = (rr * 60 + pr * 196) >> 8;
+                    gg = (gg * 60 + pg * 196) >> 8;
+                    bb = (bb * 60 + pb * 196) >> 8;
                 }
 
                 if (lvl >= GLASS_LIQUID_LITE) {
@@ -2796,6 +2830,35 @@ func lerp2(a: int, b: int, c: int, d: int, fx: int, fy: int) -> int {
     let top = a * (256 - fx) + b * fx;
     let bottom = c * (256 - fx) + d * fx;
     return (top * (256 - fy) + bottom * fy) >> 16;
+}
+
+// Clamped bilinear RGB sample from a packed 0xRRGGBB buffer for smooth optical refraction
+func sample_bilinear(buf: vector<u32>, bw: int, bh: int, fx: f64, fy: f64) -> (int, int, int) {
+    let max_x = f64(max(0, bw - 1));
+    let max_y = f64(max(0, bh - 1));
+    let x = fx;
+    if (x < 0.0) { x = 0.0; }
+    if (x > max_x) { x = max_x; }
+    let y = fy;
+    if (y < 0.0) { y = 0.0; }
+    if (y > max_y) { y = max_y; }
+    let ix = int(x);
+    let iy = int(y);
+    let ix1 = min(ix + 1, max(0, bw - 1));
+    let iy1 = min(iy + 1, max(0, bh - 1));
+    let ux = int((x - f64(ix)) * 256.0);
+    let uy = int((y - f64(iy)) * 256.0);
+    let p00 = buf[iy * bw + ix];
+    let p01 = buf[iy * bw + ix1];
+    let p10 = buf[iy1 * bw + ix];
+    let p11 = buf[iy1 * bw + ix1];
+    let rr = lerp2(int((p00 >> 16) & 0xff), int((p01 >> 16) & 0xff),
+                   int((p10 >> 16) & 0xff), int((p11 >> 16) & 0xff), ux, uy);
+    let gg = lerp2(int((p00 >> 8) & 0xff), int((p01 >> 8) & 0xff),
+                   int((p10 >> 8) & 0xff), int((p11 >> 8) & 0xff), ux, uy);
+    let bb = lerp2(int(p00 & 0xff), int(p01 & 0xff),
+                   int(p10 & 0xff), int(p11 & 0xff), ux, uy);
+    return rr, gg, bb;
 }
 
 func mix(a: u32, b: u32, k: int) -> u32 {

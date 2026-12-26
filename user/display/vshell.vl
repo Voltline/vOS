@@ -678,7 +678,7 @@ class Shell {
         let c = this.canvas(w, dock_h);
         c.clear(0);
         // Plate sits below transparent headroom; macOS-proportioned generous padding around icons
-        c.round_rect(0, headroom, w, plate_h, f64(plate_h) * 0.30, u32(0xffffff), 38);
+        c.round_rect(0, headroom, w, plate_h, f64(plate_h) * 0.30, u32(0xffffff), 20);
         if (this.items.len() > this.pinned.len() && this.pinned.len() > 0) {
             let sx = this.icon_x(this.pinned.len()) - gap / 2 - sep / 2 - 1;
             c.round_rect(sx, headroom + pad_top + 4, 1, max(8, icon - 8), 0.0, u32(0x000000), 60);
