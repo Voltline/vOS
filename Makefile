@@ -64,6 +64,7 @@ VITRA_TUNNEL_VSL_H  := $(BUILD_DIR)/vitra/tunnel_vsl.h
 USER_VTERM_ELF      := $(BUILD_DIR)/user_vterm.elf
 USER_VSHELL_ELF     := $(BUILD_DIR)/user_vshell.elf
 USER_VCLOCK_ELF     := $(BUILD_DIR)/user_vclock.elf
+USER_VLENS_ELF      := $(BUILD_DIR)/user_vlens.elf
 USER_VGREETER_ELF   := $(BUILD_DIR)/user_vgreeter.elf
 USER_VVIEW_ELF      := $(BUILD_DIR)/user_vview.elf
 DISPLAY_LIB         := $(SYSROOT)/usr/lib/libvosdisplay.a
@@ -308,6 +309,7 @@ USER_ELFS := \
 	$(USER_VTERM_ELF) \
 	$(USER_VSHELL_ELF) \
 	$(USER_VCLOCK_ELF) \
+	$(USER_VLENS_ELF) \
 	$(USER_VGREETER_ELF) \
 	$(USER_VVIEW_ELF) \
 	$(FONTS_STAMP) \
@@ -707,7 +709,7 @@ $(USER_VTERM_ELF): $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	$(VLANG_VOS) $(USER_DIR)/display/vterm.vl -o $@ -lvosdisplay -lfreetype
 
 # The desktop: the menu bar and Dock, a clock, an image viewer, and the login screen
-$(BUILD_DIR)/user_vshell.elf $(BUILD_DIR)/user_vclock.elf $(BUILD_DIR)/user_vgreeter.elf: \
+$(BUILD_DIR)/user_vshell.elf $(BUILD_DIR)/user_vclock.elf $(BUILD_DIR)/user_vlens.elf $(BUILD_DIR)/user_vgreeter.elf: \
 		$(BUILD_DIR)/user_%.elf: $(USER_DIR)/display/%.vl $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
 	$(VLANG_VOS) $< -o $@ -lvosdisplay -lfreetype
@@ -934,6 +936,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /usr/bin/vterm=$(USER_VTERM_ELF) \
 		--file /usr/bin/vshell=$(USER_VSHELL_ELF) \
 		--file /usr/bin/vclock=$(USER_VCLOCK_ELF) \
+		--file /usr/bin/vlens=$(USER_VLENS_ELF) \
 		--file /usr/bin/vgreeter=$(USER_VGREETER_ELF) \
 		--file /usr/bin/vview=$(USER_VVIEW_ELF) \
 		--file /usr/bin/desktop=$(USER_DIR)/display/desktop \

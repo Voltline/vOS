@@ -12,6 +12,11 @@ pub const SYSTEM = "/etc/vos/desktop.conf";
 pub const DEFAULT_WALLPAPER = "/usr/share/vos/wallpapers/dusk.ppm";
 pub const DEFAULT_DOCK = "/etc/vos/dock.conf";
 
+// macOS-proportioned Dock sizing constants (points)
+pub const DEFAULT_DOCK_SIZE = 52;
+pub const MIN_DOCK_SIZE = 36;
+pub const MAX_DOCK_SIZE = 76;
+
 // Adds the keys of one file to `into`
 func read_file(path: string, into: map<string, string>) {
     let text, err = os.read_file(path);
@@ -34,6 +39,7 @@ pub func load(home: string) -> map<string, string> {
     out["scale"] = "auto";
     out["timezone"] = "";
     out["dock"] = DEFAULT_DOCK;
+    out["dock_size"] = "52";
     out["glass_level"] = "liquid";
     out["reduce_motion"] = "false";
     out["scroll_natural"] = "true";
@@ -59,6 +65,35 @@ pub func parse_glass_level(s: string) -> int {
     if (v == "liquid_lite" || v == "2") { return 2; }
     return 3;
 }
+
+// Dock icon size in points, clamped to [MIN_DOCK_SIZE, MAX_DOCK_SIZE]
+pub func parse_dock_size(s: string) -> int {
+    let n, err = parse_int(s.trim());
+    if (err != nil) { return DEFAULT_DOCK_SIZE; }
+    let v = int(n);
+    if (v < MIN_DOCK_SIZE) { return MIN_DOCK_SIZE; }
+    if (v > MAX_DOCK_SIZE) { return MAX_DOCK_SIZE; }
+    return v;
+}
+
+// Shared macOS-proportioned Dock geometry helpers (all in points)
+pub func dock_pad_top(icon: int) -> int { return (icon * 21 + 50) / 100; }
+pub func dock_pad_bot(icon: int) -> int { return (icon * 27 + 50) / 100; }
+pub func dock_pad_x(icon: int) -> int { return (icon * 31 + 50) / 100; }
+pub func dock_gap(icon: int) -> int { return (icon * 25 + 50) / 100; }
+pub func dock_sep(icon: int) -> int { return (icon * 29 + 50) / 100; }
+pub func dock_lift(icon: int) -> int {
+    let l = (icon * 13 + 50) / 100;
+    if (l < 6) { return 6; }
+    return l;
+}
+pub func dock_plate_h(icon: int) -> int { return dock_pad_top(icon) + icon + dock_pad_bot(icon); }
+pub func dock_headroom(icon: int) -> int {
+    let h = (icon * 78 + 50) / 100;
+    if (h < 36) { return 36; }
+    return h;
+}
+pub func dock_visible_h(icon: int) -> int { return dock_plate_h(icon) + dock_lift(icon); }
 
 // Effective timezone name for the user (desktop.conf -> /etc/timezone -> UTC)
 pub func current_timezone(home: string) -> string {

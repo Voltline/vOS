@@ -27,15 +27,18 @@ extern "C" func exp(x: f64) -> f64;
 extern "C" func fabs(x: f64) -> f64;
 
 const BAR_H = 26;
-const ICON = 48;
-const GAP = 10;
-const PAD = 8;
-const LIFT = 6;                 // the Dock floats this far above the bottom edge
-const HEADROOM = 38;            // transparent space above the Dock for magnified icons & tooltip
-const PLATE_H = ICON + 2 * PAD; // 64 pt visible Dock capsule
-const DOCK_H = HEADROOM + PLATE_H + LIFT;
-const SEPARATOR = 13;           // between the pinned programs and the others
 const MAG_MAX = 0.38;           // max +38% magnification on hover
+
+func si(v: int, icon: int) -> int { return (v * icon + 24) / 48; }
+func sf(v: f64, icon: int) -> f64 { return v * f64(icon) / 48.0; }
+func iabs(v: int) -> int { if (v < 0) { return -v; } return v; }
+
+func run_vsettings(args: vector<string>) {
+    let pid, err = os.start(args, nil, nil);
+    if (err != nil) { return; }
+    let st: i32 = 0;
+    unsafe { let _ = waitpid(i32(pid), addr_of(st), 0); }
+}
 
 const INK: u32 = 0x1d1d1f;
 const ACCENT: u32 = 0x2f6fe0;   // the highlighted menu item
@@ -150,6 +153,22 @@ class Shell {
     let reduce_motion: bool;
     let cur_scale: int;
     let timezone: string;
+    let dock_size: int;
+    let dock_resizing: bool;
+    let dock_resize_start_size: int;
+    let dock_resize_start_yfb: int;
+    let dock_last_saved: int;
+
+    func d_icon() -> int { return this.dock_size; }
+    func d_pad_top() -> int { return settings.dock_pad_top(this.dock_size); }
+    func d_pad_bot() -> int { return settings.dock_pad_bot(this.dock_size); }
+    func d_pad_x() -> int { return settings.dock_pad_x(this.dock_size); }
+    func d_gap() -> int { return settings.dock_gap(this.dock_size); }
+    func d_sep() -> int { return settings.dock_sep(this.dock_size); }
+    func d_lift() -> int { return settings.dock_lift(this.dock_size); }
+    func d_plate_h() -> int { return settings.dock_plate_h(this.dock_size); }
+    func d_headroom() -> int { return settings.dock_headroom(this.dock_size); }
+    func d_h() -> int { return this.d_headroom() + this.d_plate_h() + this.d_lift(); }
 
     func sync_timezone() -> bool {
         let tz = settings.current_timezone(os.env("HOME"));
@@ -161,13 +180,52 @@ class Shell {
         return false;
     }
 
+    func reload_icon_fonts() -> error {
+        let k = this.conn.scale;
+        let icon = this.dock_size;
+        let mono_pt = si(17, icon);
+        if (mono_pt < 10) { mono_pt = 10; }
+        let big_pt = si(24, icon);
+        if (big_pt < 14) { big_pt = 14; }
+        this.mono = try text.open(text.MONO_BOLD, mono_pt * k);
+        this.big = try text.open(text.SANS_BOLD, big_pt * k);
+        return nil;
+    }
+
     func reload_fonts() -> error {
         let k = this.conn.scale;
         this.sans = try text.open(text.SANS, 13 * k);
         this.bold = try text.open(text.SANS_BOLD, 13 * k);
-        this.mono = try text.open(text.MONO_BOLD, 17 * k);
-        this.big = try text.open(text.SANS_BOLD, 24 * k);
-        return nil;
+        return this.reload_icon_fonts();
+    }
+
+    func apply_dock_size(sz: int, save: bool) {
+        let clamped = sz;
+        if (clamped < settings.MIN_DOCK_SIZE) { clamped = settings.MIN_DOCK_SIZE; }
+        if (clamped > settings.MAX_DOCK_SIZE) { clamped = settings.MAX_DOCK_SIZE; }
+        if (clamped != this.dock_size) {
+            this.dock_size = clamped;
+            let _ = this.reload_icon_fonts();
+        }
+        if (save || iabs(this.dock_size - this.dock_last_saved) >= 2) {
+            this.dock_last_saved = this.dock_size;
+            run_vsettings(["vsettings", "set", "dock_size", f"{this.dock_size}"]);
+            let _ = this.conn.reload_settings();
+        }
+    }
+
+    func is_dock_resize_zone(px: int, py: int) -> bool {
+        let headroom = this.d_headroom();
+        let pad_top = this.d_pad_top();
+        let icon = this.d_icon();
+        if (py >= headroom && py < headroom + pad_top) { return true; }
+        if (this.items.len() > this.pinned.len() && this.pinned.len() > 0) {
+            let sx = this.icon_x(this.pinned.len()) - this.d_gap() / 2 - this.d_sep() / 2;
+            if (py >= headroom + pad_top && py < headroom + pad_top + icon && px >= sx - 6 && px <= sx + 6) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // ---- configuration ----
@@ -265,12 +323,13 @@ class Shell {
 
     func update_dock_targets() {
         this.sync_dock_springs();
-        let sigma = f64(ICON) * 1.45;
+        let icon = this.d_icon();
+        let sigma = f64(icon) * 1.45;
         let inv2 = 1.0 / (sigma * sigma);
         for (let i = 0; i < this.items.len(); i += 1) {
             let tgt = 1.0;
-            if (this.dock_hover_x >= 0.0 && !this.reduce_motion) {
-                let cx = f64(this.icon_x(i)) + f64(ICON) * 0.5;
+            if (this.dock_hover_x >= 0.0 && !this.reduce_motion && !this.dock_resizing) {
+                let cx = f64(this.icon_x(i)) + f64(icon) * 0.5;
                 let dx = this.dock_hover_x - cx;
                 tgt = 1.0 + MAG_MAX * exp(-(dx * dx) * inv2);
             }
@@ -301,22 +360,24 @@ class Shell {
 
     func dock_width() -> int {
         let n = this.items.len();
-        let w = 2 * PAD + n * ICON + max(0, n - 1) * GAP;
-        if (n > this.pinned.len() && this.pinned.len() > 0) { w += SEPARATOR; }
+        let w = 2 * this.d_pad_x() + n * this.d_icon() + max(0, n - 1) * this.d_gap();
+        if (n > this.pinned.len() && this.pinned.len() > 0) { w += this.d_sep(); }
         return w;
     }
 
     func icon_x(i: int) -> int {
-        let x = PAD + i * (ICON + GAP);
-        if (i >= this.pinned.len() && this.pinned.len() > 0) { x += SEPARATOR; }
+        let x = this.d_pad_x() + i * (this.d_icon() + this.d_gap());
+        if (i >= this.pinned.len() && this.pinned.len() > 0) { x += this.d_sep(); }
         return x;
     }
 
     func item_at(x: int, y: int) -> int {
-        if (y < HEADROOM + PAD || y >= HEADROOM + PAD + ICON) { return -1; }
+        let top = this.d_headroom() + this.d_pad_top();
+        let icon = this.d_icon();
+        if (y < top || y >= top + icon) { return -1; }
         for (let i = 0; i < this.items.len(); i += 1) {
             let ix = this.icon_x(i);
-            if (x >= ix && x < ix + ICON) { return i; }
+            if (x >= ix && x < ix + icon) { return i; }
         }
         return -1;
     }
@@ -448,7 +509,19 @@ class Shell {
         if (win == this.dock.id) {
             let px = x / k;
             let py = y / k;
-            if (py >= HEADROOM && py < HEADROOM + PLATE_H) {
+            if (this.dock_resizing) {
+                let yfb = this.d_h() - py;
+                this.apply_dock_size(this.dock_resize_start_size + (yfb - this.dock_resize_start_yfb), false);
+                return this.draw_dock();
+            }
+            if (this.is_dock_resize_zone(px, py)) {
+                let _ = this.dock.set_cursor(proto.CURSOR_HAND);
+            } else {
+                let _ = this.dock.set_cursor(proto.CURSOR_ARROW);
+            }
+            let headroom = this.d_headroom();
+            let plate_h = this.d_plate_h();
+            if (py >= headroom && py < headroom + plate_h) {
                 this.dock_hover_x = f64(px);
                 this.dock_hover_idx = this.item_at(px, py);
                 this.update_dock_targets();
@@ -590,46 +663,55 @@ class Shell {
     func draw_dock() -> error {
         let k = this.conn.scale;
         this.sync_dock_springs();
+        let icon = this.d_icon();
+        let headroom = this.d_headroom();
+        let pad_top = this.d_pad_top();
+        let pad_bot = this.d_pad_bot();
+        let plate_h = this.d_plate_h();
+        let dock_h = this.d_h();
+        let gap = this.d_gap();
+        let sep = this.d_sep();
         let w = this.dock_width();
-        if (w * k != this.dock.width || DOCK_H * k != this.dock.height) {
-            try this.dock.resize(w * k, DOCK_H * k);
+        if (w * k != this.dock.width || dock_h * k != this.dock.height) {
+            try this.dock.resize(w * k, dock_h * k);
         }
-        let c = this.canvas(w, DOCK_H);
+        let c = this.canvas(w, dock_h);
         c.clear(0);
-        // Plate sits below transparent headroom so idle icons stay at screen_y = H - 70 + PAD
-        // Low-alpha clear glass base so the compositor's Liquid Glass refraction & rim shine through
-        c.round_rect(0, HEADROOM, w, PLATE_H, 18.0, u32(0xffffff), 38);
+        // Plate sits below transparent headroom; macOS-proportioned generous padding around icons
+        c.round_rect(0, headroom, w, plate_h, f64(plate_h) * 0.30, u32(0xffffff), 38);
         if (this.items.len() > this.pinned.len() && this.pinned.len() > 0) {
-            let sx = this.icon_x(this.pinned.len()) - GAP / 2 - SEPARATOR / 2 - 1;
-            c.round_rect(sx, HEADROOM + PAD + 4, 1, ICON - 8, 0.0, u32(0x000000), 60);
+            let sx = this.icon_x(this.pinned.len()) - gap / 2 - sep / 2 - 1;
+            c.round_rect(sx, headroom + pad_top + 4, 1, max(8, icon - 8), 0.0, u32(0x000000), 60);
         }
         for (let i = 0; i < this.items.len(); i += 1) {
             let item = this.items[i];
             let x = this.icon_x(i);
             let sc = this.dock_scales[i].value;
-            let lift = int((sc - 1.0) * f64(ICON) * 0.72 + 0.5);
+            let lift = int((sc - 1.0) * f64(icon) * 0.65 + 0.5);
             if (item.app_id == this.dock_bounce_app) {
                 let p = this.dock_bounce_t;
                 let decay = exp(-p * 2.2);
-                lift += int(fabs(sin(p * 11.0)) * 18.0 * decay + 0.5);
+                lift += int(fabs(sin(p * 11.0)) * sf(18.0, icon) * decay + 0.5);
             }
-            let iy = HEADROOM + PAD - lift;
-            draw_icon(c, this, item.app_id, x, iy);
-            if (i == this.pressed) { c.round_rect(x, iy, ICON, ICON, 11.0, u32(0x000000), 70); }
+            let iy = headroom + pad_top - lift;
+            draw_icon(c, this, item.app_id, x, iy, icon);
+            if (i == this.pressed) { c.round_rect(x, iy, icon, icon, sf(11.0, icon), u32(0x000000), 70); }
             if (this.running(item.app_id)) {
-                // Centred in the padding below the icon
-                c.disc(f64(x) + f64(ICON) / 2.0, f64(HEADROOM + PAD + ICON) + f64(PAD) / 2.0, 1.8, u32(0x2a2a2e), 220);
+                // Centred in the bottom padding below the icon
+                let dr = sf(2.1, icon);
+                if (dr < 1.8) { dr = 1.8; }
+                c.disc(f64(x) + f64(icon) / 2.0, f64(headroom + pad_top + icon) + f64(pad_bot) * 0.5, dr, u32(0x222226), 220);
             }
         }
         // Floating glass tooltip pill above hovered Dock icon
-        if (this.dock_hover_idx >= 0 && this.dock_hover_idx < this.items.len()) {
+        if (!this.dock_resizing && this.dock_hover_idx >= 0 && this.dock_hover_idx < this.items.len()) {
             let item = this.items[this.dock_hover_idx];
             let tw = c.text_width(this.sans, item.label) + 18;
             let th = 22;
-            let tx = this.icon_x(this.dock_hover_idx) + ICON / 2 - tw / 2;
+            let tx = this.icon_x(this.dock_hover_idx) + icon / 2 - tw / 2;
             if (tx < 2) { tx = 2; }
             if (tx + tw > w - 2) { tx = w - 2 - tw; }
-            let ty = 6;
+            let ty = max(2, headroom - th - 14);
             c.round_rect(tx, ty, tw, th, 7.0, u32(0x1e2028), 195);
             let _ = c.text(this.sans, tx + 9, ty + (th - c.line_height(this.sans)) / 2, u32(0xffffff), 245, item.label);
         }
@@ -675,14 +757,21 @@ class Shell {
                         dock_dirty = true;
                     }
                     case Screen(width, _) {
-                        if (this.conn.scale != this.cur_scale) {
+                        let conf = settings.load(os.env("HOME"));
+                        let new_dock = settings.parse_dock_size(conf["dock_size"]);
+                        let scale_changed = (this.conn.scale != this.cur_scale);
+                        if (scale_changed) {
                             this.cur_scale = this.conn.scale;
                             this.close_popup();
                             try this.reload_fonts();
                             try this.bar.set_scale(this.cur_scale);
                             try this.dock.set_scale(this.cur_scale);
                         }
-                        let conf = settings.load(os.env("HOME"));
+                        if (new_dock != this.dock_size) {
+                            this.dock_size = new_dock;
+                            this.dock_last_saved = new_dock;
+                            if (!scale_changed) { let _ = this.reload_icon_fonts(); }
+                        }
                         this.reduce_motion = settings.parse_bool(conf["reduce_motion"], false);
                         for sp in this.dock_scales { sp.reduce_motion = this.reduce_motion; }
                         let _ = this.sync_timezone();
@@ -725,12 +814,34 @@ class Shell {
                             try this.choose(this.popup_item(x / k, y / k));
                         }
                         if (win == this.dock.id && button == proto.BTN_LEFT) {
-                            let i = this.item_at(x / this.conn.scale, y / this.conn.scale);
-                            if (pressed) { this.pressed = i; }
-                            else {
-                                if (i >= 0 && i == this.pressed) { this.open(this.items[i]); }
+                            let k = this.conn.scale;
+                            let px = x / k;
+                            let py = y / k;
+                            if (pressed && this.is_dock_resize_zone(px, py)) {
+                                this.dock_resizing = true;
+                                this.dock_resize_start_size = this.dock_size;
+                                this.dock_resize_start_yfb = this.d_h() - py;
+                                this.dock_hover_idx = -1;
                                 this.pressed = -1;
+                                dock_dirty = true;
+                            } else if (!pressed && this.dock_resizing) {
+                                this.dock_resizing = false;
+                                this.apply_dock_size(this.dock_size, true);
+                                dock_dirty = true;
+                            } else {
+                                let i = this.item_at(px, py);
+                                if (pressed) { this.pressed = i; }
+                                else {
+                                    if (i >= 0 && i == this.pressed) { this.open(this.items[i]); }
+                                    this.pressed = -1;
+                                }
+                                dock_dirty = true;
                             }
+                        }
+                    }
+                    case Scroll(win, _, dy) {
+                        if (win == this.dock.id && dy != 0) {
+                            this.apply_dock_size(this.dock_size + dy * 4, true);
                             dock_dirty = true;
                         }
                     }
@@ -755,90 +866,99 @@ class Shell {
     }
 }
 
-// ---- icons: original artwork, drawn at ICON pixels ----
+// ---- icons: original artwork, scaled proportionally to `icon` points ----
 
-func draw_icon(c: paint.Canvas, s: Shell, app: string, x: int, y: int) {
+func draw_icon(c: paint.Canvas, s: Shell, app: string, x: int, y: int, icon: int) {
     let fx = f64(x);
     let fy = f64(y);
-    let mid = f64(ICON) / 2.0;
+    let mid = f64(icon) / 2.0;
+    let r = sf(11.0, icon);
     // A soft shadow under every tile
-    c.round_rect(x + 1, y + 2, ICON - 2, ICON - 1, 11.0, u32(0x000000), 40);
+    c.round_rect(x + si(1, icon), y + si(2, icon), icon - si(2, icon), icon - si(1, icon), r, u32(0x000000), 40);
     if (app == "vterm") {
-        c.round_rect_shaded(x, y, ICON, ICON, 11.0, u32(0x3a3d44), u32(0x15171b), 255);
-        c.round_rect(x + 4, y + 4, ICON - 8, 7, 3.0, u32(0xffffff), 30);
-        let _ = c.text(s.mono, x + 9, y + 15, u32(0x7ee787), 255, ">_");
+        c.round_rect_shaded(x, y, icon, icon, r, u32(0x3a3d44), u32(0x15171b), 255);
+        c.round_rect(x + si(4, icon), y + si(4, icon), icon - si(8, icon), si(7, icon), sf(3.0, icon), u32(0xffffff), 30);
+        let _ = c.text(s.mono, x + si(9, icon), y + si(15, icon), u32(0x7ee787), 255, ">_");
     } else if (app == "vclock") {
-        c.round_rect_shaded(x, y, ICON, ICON, 11.0, u32(0xfafafa), u32(0xd9dbe0), 255);
-        c.disc(fx + mid, fy + mid, 19.0, u32(0x1f2023), 255);
-        c.disc(fx + mid, fy + mid, 17.5, u32(0xffffff), 255);
+        c.round_rect_shaded(x, y, icon, icon, r, u32(0xfafafa), u32(0xd9dbe0), 255);
+        c.disc(fx + mid, fy + mid, sf(19.0, icon), u32(0x1f2023), 255);
+        c.disc(fx + mid, fy + mid, sf(17.5, icon), u32(0xffffff), 255);
         for (let i = 0; i < 12; i += 1) {
             let a = f64(i) * 0.5236;
             let sx: f64 = 0.0;
             let sy: f64 = 0.0;
             unsafe { sx = sin(a); sy = cos(a); }
-            c.line(fx + mid + sx * 14.5, fy + mid - sy * 14.5, fx + mid + sx * 16.0, fy + mid - sy * 16.0, 1.2, u32(0x55575c), 255);
+            c.line(fx + mid + sx * sf(14.5, icon), fy + mid - sy * sf(14.5, icon),
+                   fx + mid + sx * sf(16.0, icon), fy + mid - sy * sf(16.0, icon), sf(1.2, icon), u32(0x55575c), 255);
         }
-        c.line(fx + mid, fy + mid, fx + mid - 7.0, fy + mid - 5.0, 2.6, u32(0x1f2023), 255);
-        c.line(fx + mid, fy + mid, fx + mid + 6.0, fy + mid - 12.0, 2.0, u32(0x1f2023), 255);
-        c.line(fx + mid, fy + mid + 3.0, fx + mid + 3.0, fy + mid - 14.0, 1.0, u32(0xf05138), 255);
-        c.disc(fx + mid, fy + mid, 2.2, u32(0xf05138), 255);
+        c.line(fx + mid, fy + mid, fx + mid - sf(7.0, icon), fy + mid - sf(5.0, icon), sf(2.6, icon), u32(0x1f2023), 255);
+        c.line(fx + mid, fy + mid, fx + mid + sf(6.0, icon), fy + mid - sf(12.0, icon), sf(2.0, icon), u32(0x1f2023), 255);
+        c.line(fx + mid, fy + mid + sf(3.0, icon), fx + mid + sf(3.0, icon), fy + mid - sf(14.0, icon), sf(1.0, icon), u32(0xf05138), 255);
+        c.disc(fx + mid, fy + mid, sf(2.2, icon), u32(0xf05138), 255);
     } else if (app == "vfiles") {
         // A folder on blue
-        c.round_rect_shaded(x, y, ICON, ICON, 11.0, u32(0x56b4ff), u32(0x1f6fd6), 255);
-        c.round_rect(x + 9, y + 12, 15, 8, 2.0, u32(0xb9dcff), 255);
-        c.round_rect(x + 9, y + 15, 30, 22, 3.0, u32(0xe9f4ff), 255);
-        c.round_rect(x + 9, y + 19, 30, 2, 1.0, u32(0xb9dcff), 255);
+        c.round_rect_shaded(x, y, icon, icon, r, u32(0x56b4ff), u32(0x1f6fd6), 255);
+        c.round_rect(x + si(9, icon), y + si(12, icon), si(15, icon), si(8, icon), sf(2.0, icon), u32(0xb9dcff), 255);
+        c.round_rect(x + si(9, icon), y + si(15, icon), si(30, icon), si(22, icon), sf(3.0, icon), u32(0xe9f4ff), 255);
+        c.round_rect(x + si(9, icon), y + si(19, icon), si(30, icon), max(1, si(2, icon)), sf(1.0, icon), u32(0xb9dcff), 255);
     } else if (app == "vview") {
-        c.round_rect_shaded(x, y, ICON, ICON, 11.0, u32(0x5fb4f5), u32(0xcfe9ff), 255);
-        c.disc(fx + 33.0, fy + 15.0, 6.0, u32(0xffd54a), 255);
-        c.round_rect(x, y + 27, ICON, ICON - 27, 11.0, u32(0x4caf50), 255);
-        c.round_rect(x, y + 35, ICON, ICON - 35, 11.0, u32(0x2f7d3a), 255);
+        c.round_rect_shaded(x, y, icon, icon, r, u32(0x5fb4f5), u32(0xcfe9ff), 255);
+        c.disc(fx + sf(33.0, icon), fy + sf(15.0, icon), sf(6.0, icon), u32(0xffd54a), 255);
+        c.round_rect(x, y + si(27, icon), icon, icon - si(27, icon), r, u32(0x4caf50), 255);
+        c.round_rect(x, y + si(35, icon), icon, icon - si(35, icon), r, u32(0x2f7d3a), 255);
     } else if (app == "vedit") {
         // A page with lines of text and a pencil, on amber
-        c.round_rect_shaded(x, y, ICON, ICON, 11.0, u32(0xffd36b), u32(0xf0a020), 255);
-        c.round_rect(x + 11, y + 8, 26, 32, 3.0, u32(0xfffdf6), 255);
+        c.round_rect_shaded(x, y, icon, icon, r, u32(0xffd36b), u32(0xf0a020), 255);
+        c.round_rect(x + si(11, icon), y + si(8, icon), si(26, icon), si(32, icon), sf(3.0, icon), u32(0xfffdf6), 255);
         for (let i = 0; i < 5; i += 1) {
-            let w = 18;
-            if (i == 4) { w = 11; }
-            c.round_rect(x + 15, y + 14 + i * 5, w, 2, 1.0, u32(0x9a8f7a), 255);
+            let w = si(18, icon);
+            if (i == 4) { w = si(11, icon); }
+            c.round_rect(x + si(15, icon), y + si(14 + i * 5, icon), w, max(1, si(2, icon)), sf(1.0, icon), u32(0x9a8f7a), 255);
         }
-        c.line(fx + 40.0, fy + 20.0, fx + 27.0, fy + 37.0, 4.0, u32(0x3b3f46), 255);
-        c.line(fx + 27.6, fy + 36.2, fx + 25.6, fy + 39.6, 2.0, u32(0xf3c58a), 255);
+        c.line(fx + sf(40.0, icon), fy + sf(20.0, icon), fx + sf(27.0, icon), fy + sf(37.0, icon), sf(4.0, icon), u32(0x3b3f46), 255);
+        c.line(fx + sf(27.6, icon), fy + sf(36.2, icon), fx + sf(25.6, icon), fy + sf(39.6, icon), sf(2.0, icon), u32(0xf3c58a), 255);
+    } else if (app == "vlens") {
+        // A translucent glass lens on deep indigo-slate
+        c.round_rect_shaded(x, y, icon, icon, r, u32(0x2b3b63), u32(0x182138), 255);
+        c.disc(fx + mid, fy + mid, sf(16.0, icon), u32(0x8ec5ff), 95);
+        c.ring(fx + mid, fy + mid, sf(16.0, icon), sf(2.0, icon), u32(0xdcecff), 220);
+        c.disc(fx + mid - sf(5.0, icon), fy + mid - sf(5.0, icon), sf(5.5, icon), u32(0xffffff), 120);
     } else if (app == "vprefs") {
         // A gear on graphite
-        c.round_rect_shaded(x, y, ICON, ICON, 11.0, u32(0x8e939c), u32(0x4b5059), 255);
+        c.round_rect_shaded(x, y, icon, icon, r, u32(0x8e939c), u32(0x4b5059), 255);
         for (let i = 0; i < 8; i += 1) {
             let a = f64(i) * 0.7854;
             let sx: f64 = 0.0;
             let sy: f64 = 0.0;
             unsafe { sx = sin(a); sy = cos(a); }
-            c.line(fx + mid + sx * 9.0, fy + mid - sy * 9.0, fx + mid + sx * 16.5, fy + mid - sy * 16.5, 6.0, u32(0xe8eaee), 255);
+            c.line(fx + mid + sx * sf(9.0, icon), fy + mid - sy * sf(9.0, icon),
+                   fx + mid + sx * sf(16.5, icon), fy + mid - sy * sf(16.5, icon), sf(6.0, icon), u32(0xe8eaee), 255);
         }
-        c.disc(fx + mid, fy + mid, 12.5, u32(0xe8eaee), 255);
-        c.disc(fx + mid, fy + mid, 5.0, u32(0x5d626b), 255);
+        c.disc(fx + mid, fy + mid, sf(12.5, icon), u32(0xe8eaee), 255);
+        c.disc(fx + mid, fy + mid, sf(5.0, icon), u32(0x5d626b), 255);
     } else if (app == "vitra_cube_vl") {
         // A lit cube on midnight blue: Vitra's demo
-        c.round_rect_shaded(x, y, ICON, ICON, 11.0, u32(0x2a3550), u32(0x10141f), 255);
+        c.round_rect_shaded(x, y, icon, icon, r, u32(0x2a3550), u32(0x10141f), 255);
         let cx = fx + mid;
-        let cy = fy + mid + 1.0;
-        fill_quad(c, cx, cy - 16.0, cx + 14.0, cy - 8.0, cx, cy, cx - 14.0, cy - 8.0, u32(0xf6e7d2));
-        fill_quad(c, cx - 14.0, cy - 8.0, cx, cy, cx, cy + 16.0, cx - 14.0, cy + 8.0, u32(0xe0782f));
-        fill_quad(c, cx, cy, cx + 14.0, cy - 8.0, cx + 14.0, cy + 8.0, cx, cy + 16.0, u32(0x9c4a1c));
+        let cy = fy + mid + sf(1.0, icon);
+        fill_quad(c, cx, cy - sf(16.0, icon), cx + sf(14.0, icon), cy - sf(8.0, icon), cx, cy, cx - sf(14.0, icon), cy - sf(8.0, icon), u32(0xf6e7d2));
+        fill_quad(c, cx - sf(14.0, icon), cy - sf(8.0, icon), cx, cy, cx, cy + sf(16.0, icon), cx - sf(14.0, icon), cy + sf(8.0, icon), u32(0xe0782f));
+        fill_quad(c, cx, cy, cx + sf(14.0, icon), cy - sf(8.0, icon), cx + sf(14.0, icon), cy + sf(8.0, icon), cx, cy + sf(16.0, icon), u32(0x9c4a1c));
     } else if (app == "sdl_demo") {
-        c.round_rect_shaded(x, y, ICON, ICON, 11.0, u32(0x2c5aa8), u32(0x173064), 255);
-        c.round_rect(x + 9, y + 10, 14, 14, 3.0, u32(0xffc800), 255);
-        c.round_rect(x + 25, y + 19, 14, 14, 3.0, u32(0x00dc78), 255);
-        c.round_rect(x + 13, y + 27, 14, 14, 3.0, u32(0xe63c3c), 255);
+        c.round_rect_shaded(x, y, icon, icon, r, u32(0x2c5aa8), u32(0x173064), 255);
+        c.round_rect(x + si(9, icon), y + si(10, icon), si(14, icon), si(14, icon), sf(3.0, icon), u32(0xffc800), 255);
+        c.round_rect(x + si(25, icon), y + si(19, icon), si(14, icon), si(14, icon), sf(3.0, icon), u32(0x00dc78), 255);
+        c.round_rect(x + si(13, icon), y + si(27, icon), si(14, icon), si(14, icon), sf(3.0, icon), u32(0xe63c3c), 255);
     } else if (app == "testsprite2") {
-        c.round_rect_shaded(x, y, ICON, ICON, 11.0, u32(0x9b5de5), u32(0x5a2a9c), 255);
-        c.disc(fx + 16.0, fy + 18.0, 7.0, u32(0xf15bb5), 255);
-        c.disc(fx + 32.0, fy + 22.0, 6.0, u32(0xfee440), 255);
-        c.disc(fx + 22.0, fy + 33.0, 8.0, u32(0x00f5d4), 255);
+        c.round_rect_shaded(x, y, icon, icon, r, u32(0x9b5de5), u32(0x5a2a9c), 255);
+        c.disc(fx + sf(16.0, icon), fy + sf(18.0, icon), sf(7.0, icon), u32(0xf15bb5), 255);
+        c.disc(fx + sf(32.0, icon), fy + sf(22.0, icon), sf(6.0, icon), u32(0xfee440), 255);
+        c.disc(fx + sf(22.0, icon), fy + sf(33.0, icon), sf(8.0, icon), u32(0x00f5d4), 255);
     } else {
-        c.round_rect_shaded(x, y, ICON, ICON, 11.0, u32(0x9aa0aa), u32(0x5d636e), 255);
+        c.round_rect_shaded(x, y, icon, icon, r, u32(0x9aa0aa), u32(0x5d636e), 255);
         let letter = "?";
         if (app.len() > 0) { letter = app.substr(0, 1).to_upper(); }
-        let _ = c.text(s.big, x + (ICON - c.text_width(s.big, letter)) / 2, y + (ICON - c.line_height(s.big)) / 2,
+        let _ = c.text(s.big, x + (icon - c.text_width(s.big, letter)) / 2, y + (icon - c.line_height(s.big)) / 2,
                        u32(0xffffff), 255, letter);
     }
 }
@@ -890,14 +1010,17 @@ func start() -> error {
     s.cur_scale = k;
     s.timezone = "";
     let _ = s.sync_timezone();
-    s.reduce_motion = settings.parse_bool(settings.load(os.env("HOME"))["reduce_motion"], false);
+    let conf = settings.load(os.env("HOME"));
+    s.reduce_motion = settings.parse_bool(conf["reduce_motion"], false);
+    s.dock_size = settings.parse_dock_size(conf["dock_size"]);
+    s.dock_last_saved = s.dock_size;
     try s.reload_fonts();
     s.bar = try s.conn.create_window(s.conn.width, BAR_H * k, "Menu Bar");
     try s.bar.set_scale(k);
     try s.bar.set_role(proto.ROLE_MENU_BAR);
     try s.bar.set_alpha(true);
     let _ = s.update_items();
-    s.dock = try s.conn.create_window(s.dock_width() * k, DOCK_H * k, "Dock");
+    s.dock = try s.conn.create_window(s.dock_width() * k, s.d_h() * k, "Dock");
     try s.dock.set_scale(k);
     try s.dock.set_role(proto.ROLE_DOCK);
     try s.dock.set_alpha(true);

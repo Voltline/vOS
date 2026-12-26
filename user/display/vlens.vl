@@ -1,0 +1,167 @@
+// vlens - A standalone draggable Liquid Glass lens using the exact Dock glass material (ROLE_LENS).
+// Left-drag anywhere on the lens to move it across the desktop.
+// Right-click to switch glass tier or close; Esc / q also closes.
+// Usage: vlens [--seconds N]
+
+import os;
+import std;
+import display;
+import proto;
+import text;
+import paint;
+import menu;
+
+extern "C" func waitpid(pid: i32, status: rawptr<i32>, options: i32) -> i32;
+
+const SIZE = 220;
+const CORNER_R = 36.0;
+const KEY_ESC = 1;
+const KEY_Q = 16;
+
+const MENU_LIQUID = 1;
+const MENU_LIQUID_LITE = 2;
+const MENU_FROSTED = 3;
+const MENU_SOLID = 4;
+const MENU_CLOSE = 5;
+
+func run_cmd(cmd: vector<string>) {
+    let pid, err = os.start(cmd, nil, nil);
+    if (err != nil) { return; }
+    let st: i32 = 0;
+    unsafe { let _ = waitpid(i32(pid), addr_of(st), 0); }
+}
+
+func draw_lens(win: display.Window, k: int) -> error {
+    let c = new paint.Canvas(SIZE * k, SIZE * k);
+    c.scale = k;
+    c.clear(0);
+    // Exact same clear base alpha as the Dock glass plate so vdisplay renders identical Liquid Glass
+    c.round_rect(0, 0, SIZE, SIZE, CORNER_R, u32(0xffffff), 38);
+    win.pixels().span().copy_from(c.px.span());
+    return win.present();
+}
+
+func start() -> error {
+    let limit: i64 = -1;
+    let args = os.args();
+    for (let i = 1; i < args.len(); i += 1) {
+        if (args[i] == "--seconds" && i + 1 < args.len()) {
+            let n, _ = parse_int(args[i + 1]);
+            limit = n;
+            i += 1;
+        }
+    }
+
+    let conn = try display.connect();
+    let k = conn.scale;
+    let win = try conn.create_window(SIZE * k, SIZE * k, "Glass Lens");
+    try win.set_scale(k);
+    try win.set_role(proto.ROLE_LENS);
+    try win.set_alpha(true);
+    try win.set_cursor(proto.CURSOR_HAND);
+
+    let mfont = try text.open(text.SANS, 13 * k);
+    let ctx = new menu.ContextMenu(conn, mfont);
+    try draw_lens(win, k);
+    println("vlens: ready");
+
+    let began = std.time();
+    while (limit < 0 || std.time() - began < limit) {
+        let wait = 250;
+        if (limit >= 0) {
+            let left = (limit - (std.time() - began)) * 1000;
+            if (left <= 0) { break; }
+            if (left < i64(wait)) { wait = int(left); }
+        }
+        let events = try conn.events(wait);
+        for ev in events {
+            match ev {
+                case Close(wid) {
+                    if (ctx.owns(wid)) { ctx.close(); }
+                    else if (wid == win.id) { ctx.close(); return nil; }
+                }
+                case Screen(_, _) {
+                    if (conn.scale != k) {
+                        k = conn.scale;
+                        ctx.close();
+                        mfont = try text.open(text.SANS, 13 * k);
+                        ctx.font = mfont;
+                        try win.set_scale(k);
+                        try win.resize(SIZE * k, SIZE * k);
+                        try draw_lens(win, k);
+                    }
+                }
+                case PointerMotion(wid, x, y) {
+                    if (ctx.owns(wid)) { ctx.on_motion(x, y); }
+                }
+                case PointerLeave(wid) {
+                    if (ctx.owns(wid)) { ctx.on_motion(-1, -1); }
+                }
+                case PointerButton(wid, button, pressed, x, y) {
+                    if (ctx.owns(wid)) {
+                        let choice = ctx.on_button(button, pressed, x, y);
+                        if (choice == MENU_LIQUID) {
+                            run_cmd(["vsettings", "set", "glass_level", "liquid"]);
+                            let _ = conn.reload_settings();
+                        } else if (choice == MENU_LIQUID_LITE) {
+                            run_cmd(["vsettings", "set", "glass_level", "liquid_lite"]);
+                            let _ = conn.reload_settings();
+                        } else if (choice == MENU_FROSTED) {
+                            run_cmd(["vsettings", "set", "glass_level", "frosted"]);
+                            let _ = conn.reload_settings();
+                        } else if (choice == MENU_SOLID) {
+                            run_cmd(["vsettings", "set", "glass_level", "solid"]);
+                            let _ = conn.reload_settings();
+                        } else if (choice == MENU_CLOSE) {
+                            ctx.close();
+                            return nil;
+                        }
+                    } else if (wid == win.id && button == proto.BTN_RIGHT && pressed) {
+                        let items: vector<menu.MenuItem> = [
+                            menu.item("Liquid Glass", MENU_LIQUID),
+                            menu.item("Liquid Lite", MENU_LIQUID_LITE),
+                            menu.item("Frosted", MENU_FROSTED),
+                            menu.item("Solid", MENU_SOLID),
+                            menu.separator(),
+                            menu.item("Close", MENU_CLOSE),
+                        ];
+                        ctx.open(win, x, y, items);
+                    }
+                }
+                case Key(_, code, pressed, _, _) {
+                    if (!pressed) { continue; }
+                    if (ctx.is_open()) {
+                        let choice = ctx.on_key(code, pressed);
+                        if (choice == MENU_LIQUID) {
+                            run_cmd(["vsettings", "set", "glass_level", "liquid"]);
+                            let _ = conn.reload_settings();
+                        } else if (choice == MENU_LIQUID_LITE) {
+                            run_cmd(["vsettings", "set", "glass_level", "liquid_lite"]);
+                            let _ = conn.reload_settings();
+                        } else if (choice == MENU_FROSTED) {
+                            run_cmd(["vsettings", "set", "glass_level", "frosted"]);
+                            let _ = conn.reload_settings();
+                        } else if (choice == MENU_SOLID) {
+                            run_cmd(["vsettings", "set", "glass_level", "solid"]);
+                            let _ = conn.reload_settings();
+                        } else if (choice == MENU_CLOSE) {
+                            ctx.close();
+                            return nil;
+                        }
+                    } else if (code == KEY_ESC || code == KEY_Q) {
+                        return nil;
+                    }
+                }
+                default { }
+            }
+        }
+    }
+    ctx.close();
+    return nil;
+}
+
+func main() -> int {
+    let err = start();
+    if (err != nil) { eprintln("vlens:", err); return 1; }
+    return 0;
+}

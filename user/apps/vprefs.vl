@@ -158,6 +158,7 @@ class Prefs {
     let cur_glass: string;
     let cur_reduce_motion: bool;
     let cur_scroll_natural: bool;
+    let cur_dock_size: int;
 
     // Date & Time
     let zones: vector<string>;
@@ -199,6 +200,7 @@ class Prefs {
         this.cur_glass = conf["glass_level"];
         this.cur_reduce_motion = settings.parse_bool(conf["reduce_motion"], false);
         this.cur_scroll_natural = settings.parse_bool(conf["scroll_natural"], true);
+        this.cur_dock_size = settings.parse_dock_size(conf["dock_size"]);
         this.cur_tz = settings.current_timezone(this.home);
         settings.apply_timezone(this.cur_tz);
     }
@@ -520,6 +522,37 @@ class Prefs {
         let _ = c.text(this.small, x0 + 16, 264, COL_MUTED, 255,
                        "Replaces springs and zooms with instant transitions.");
         this.draw_toggle(c, x0 + w - 60, 248, this.cur_reduce_motion);
+
+        // Dock Size slider (scales icons and Dock capsule proportionally)
+        c.round_rect(x0, 312, w, 88, 10.0, COL_CARD, 255);
+        let _ = c.text(this.bold, x0 + 16, 324, COL_TEXT, 255, "Dock Size");
+        let lbl = f"{this.cur_dock_size} pt";
+        let _ = c.text(this.medium, x0 + w - 16 - c.text_width(this.medium, lbl), 325, COL_ACCENT, 255, lbl);
+        let _ = c.text(this.small, x0 + 16, 342, COL_MUTED, 255,
+                       "Scales icons and Dock together (or drag Dock top edge / scroll).");
+        this.draw_button(c, x0 + 16, 364, 28, 24, "-", false);
+        this.draw_button(c, x0 + w - 44, 364, 28, 24, "+", false);
+        let tx = x0 + 54;
+        let tw = imax(40, w - 108);
+        let span = settings.MAX_DOCK_SIZE - settings.MIN_DOCK_SIZE;
+        let frac = (this.cur_dock_size - settings.MIN_DOCK_SIZE) * tw / span;
+        c.round_rect(tx, 373, tw, 6, 3.0, COL_BORDER, 255);
+        if (frac > 0) { c.round_rect(tx, 373, frac, 6, 3.0, COL_ACCENT, 255); }
+        c.disc(f64(tx + frac), 376.0, 8.0, COL_CARD, 255);
+        c.ring(f64(tx + frac), 376.0, 8.0, 1.5, COL_ACCENT, 255);
+    }
+
+    func set_dock_size(sz: int) {
+        let v = sz;
+        if (v < settings.MIN_DOCK_SIZE) { v = settings.MIN_DOCK_SIZE; }
+        if (v > settings.MAX_DOCK_SIZE) { v = settings.MAX_DOCK_SIZE; }
+        if (run_cmd(["vsettings", "set", "dock_size", f"{v}"])) {
+            this.cur_dock_size = v;
+            let _ = this.conn.reload_settings();
+            this.set_status(f"Dock size set to {v} pt", false);
+        } else {
+            this.set_status("Failed to save dock_size", true);
+        }
     }
 
     func draw_pointer_pane(c: paint.Canvas, x0: int, w: int) {
@@ -720,6 +753,23 @@ class Prefs {
                 } else {
                     this.set_status("Failed to save reduce_motion", true);
                 }
+                return true;
+            }
+            if (new Rect(x0 + 16, 360, 28, 32).hit(px, py)) {
+                this.set_dock_size(this.cur_dock_size - 4);
+                return true;
+            }
+            if (new Rect(x0 + cw - 44, 360, 28, 32).hit(px, py)) {
+                this.set_dock_size(this.cur_dock_size + 4);
+                return true;
+            }
+            let tx = x0 + 54;
+            let tw = imax(40, cw - 108);
+            if (new Rect(tx, 358, tw, 36).hit(px, py)) {
+                let span = settings.MAX_DOCK_SIZE - settings.MIN_DOCK_SIZE;
+                let raw = settings.MIN_DOCK_SIZE + ((px - tx) * span + tw / 2) / tw;
+                let snapped = ((raw + 1) / 2) * 2;
+                this.set_dock_size(snapped);
                 return true;
             }
             return false;

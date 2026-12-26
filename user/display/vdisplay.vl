@@ -53,7 +53,6 @@ const GLASS_SOLID = 0;
 const GLASS_FROSTED = 1;
 const GLASS_LIQUID_LITE = 2;
 const GLASS_LIQUID = 3;
-const DOCK_VISIBLE_H = 70; // bottom Dock plate + lift height (points), above transparent headroom
 // Sessions (vsession sends SET_ACTIVE_SESSION): until the first, every window is shown
 const ALL_SESSIONS = -2;
 const GREETER = -1;     // the login and lock screen's desk
@@ -435,6 +434,7 @@ class Server {
     let old_wallpaper: vector<u32>;
     let wp_fade: f64;               // 1.0 when settled, 0..1 while crossfading wallpaper
     let glass_level: int;           // GLASS_SOLID..GLASS_LIQUID
+    let dock_size: int;             // Dock icon size in points (settings.DEFAULT_DOCK_SIZE)
     let reduce_motion: bool;
     let scroll_natural_mouse: bool;
     let scroll_natural_trackpad: bool;
@@ -692,6 +692,7 @@ class Server {
         this.next_handle = 1;
         // The system's settings until a user's session is shown
         this.wp_fade = 1.0;
+        this.dock_size = settings.DEFAULT_DOCK_SIZE;
         let conf = settings.load("");
         this.apply_conf_prefs(conf);
         this.set_wallpaper(conf["wallpaper"]);
@@ -941,7 +942,7 @@ class Server {
             this.announce(win);
         } else if (r.opcode == proto.WINDOW_SET_ROLE) {
             let role = r.next_int();
-            if (r.bad || role < proto.ROLE_NORMAL || role > proto.ROLE_MENU) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad role"); return; }
+            if (r.bad || role < proto.ROLE_NORMAL || role > proto.ROLE_LENS) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad role"); return; }
             if (role == proto.ROLE_GREETER && c.uid != 0) { c.error(obj, proto.ERR_INVALID_REQUEST, "only root shows a greeter"); return; }
             if (win.mapped) { c.error(obj, proto.ERR_INVALID_REQUEST, "the role must be set before the window is shown"); return; }
             win.role = role;
@@ -960,7 +961,7 @@ class Server {
         } else if (r.opcode == proto.WINDOW_MOVE) {
             let x = r.next_int();
             let y = r.next_int();
-            if (r.bad || win.role != proto.ROLE_MENU) { c.error(obj, proto.ERR_INVALID_REQUEST, "only menus move themselves"); return; }
+            if (r.bad || (win.role != proto.ROLE_MENU && win.role != proto.ROLE_LENS)) { c.error(obj, proto.ERR_INVALID_REQUEST, "only menus and lenses move themselves"); return; }
             if (win.mapped) { this.add_damage(win.bounds()); }
             win.x = x;
             win.y = y;
@@ -1222,12 +1223,25 @@ class Server {
                 }
                 this.announce(win);
             } else {
-                d.panels.push(win);
+                if (win.role == proto.ROLE_LENS) {
+                    win.x = this.work.x + max(0, (this.work.w - win.width) / 2);
+                    win.y = this.work.y + max(0, (this.work.h - win.height) / 2);
+                    let pos = d.panels.len();
+                    for (let i = 0; i < d.panels.len(); i += 1) {
+                        if (d.panels[i].role == proto.ROLE_MENU || d.panels[i].role == proto.ROLE_GREETER) {
+                            pos = i;
+                            break;
+                        }
+                    }
+                    d.panels.insert(pos, win);
+                } else {
+                    d.panels.push(win);
+                }
                 this.place_panel(win);
                 if (d == this.desk) {
                     this.update_work();
                     this.add_damage(win.bounds());
-                    if (win.role == proto.ROLE_GREETER) { this.set_focus(win); }
+                    if (win.role == proto.ROLE_GREETER || win.role == proto.ROLE_LENS) { this.set_focus(win); }
                 } else if (win.role == proto.ROLE_GREETER) {
                     d.focus = win;
                 }
@@ -1245,6 +1259,9 @@ class Server {
             // Where the program put it, but on the screen
             win.x = max(0, min(win.x, this.width - win.width));
             win.y = max(0, min(win.y, this.height - win.height));
+        } else if (win.role == proto.ROLE_LENS) {
+            win.x = max(0, min(win.x, max(0, this.width - win.width)));
+            win.y = max(this.work.y, min(win.y, max(this.work.y, this.height - win.height)));
         } else if (win.role == proto.ROLE_MENU_BAR || win.role == proto.ROLE_GREETER) {
             win.x = 0;
             win.y = 0;
@@ -1258,9 +1275,10 @@ class Server {
     func update_work() {
         let top = 0;
         let bottom = this.height;
+        let dock_vis = settings.dock_visible_h(this.dock_size) * this.m.scale;
         for p in this.desk.panels {
             if (p.role == proto.ROLE_MENU_BAR) { top = max(top, p.y + p.height); }
-            else if (p.role == proto.ROLE_DOCK) { bottom = min(bottom, this.height - min(p.height, DOCK_VISIBLE_H * this.m.scale)); }
+            else if (p.role == proto.ROLE_DOCK) { bottom = min(bottom, this.height - min(p.height, dock_vis)); }
         }
         this.work = Rect(x: 0, y: top, w: this.width, h: max(this.m.title, bottom - top));
         for win in this.desk.stack {
@@ -1464,6 +1482,24 @@ class Server {
         this.add_damage(win.bounds());
     }
 
+    func raise_lens(win: Window) {
+        let idx = -1;
+        for (let i = 0; i < this.desk.panels.len(); i += 1) {
+            if (this.desk.panels[i] == win) { idx = i; break; }
+        }
+        if (idx < 0) { return; }
+        this.desk.panels.erase(idx);
+        let pos = this.desk.panels.len();
+        for (let i = 0; i < this.desk.panels.len(); i += 1) {
+            if (this.desk.panels[i].role == proto.ROLE_MENU || this.desk.panels[i].role == proto.ROLE_GREETER) {
+                pos = i;
+                break;
+            }
+        }
+        this.desk.panels.insert(pos, win);
+        this.add_damage(win.bounds());
+    }
+
     func damage_title(win: Window) {
         win.frame_dirty = true;
         if (win.mapped && !win.minimized && win.normal()) { this.add_damage(win.title_bar()); }
@@ -1479,9 +1515,17 @@ class Server {
                     let cr = p.content();
                     let lx = x - cr.x;
                     let ly = y - cr.y;
-                    let vis_top = p.height - DOCK_VISIBLE_H * this.m.scale;
+                    let vis_top = p.height - settings.dock_visible_h(this.dock_size) * this.m.scale;
                     if (ly < vis_top && lx >= 0 && lx < p.width && ly >= 0 && ly < p.height) {
                         if ((p.pixels[ly * p.width + lx] >> 24) < 16) { continue; }
+                    }
+                }
+                if (p.role == proto.ROLE_LENS && p.alpha) {
+                    let cr = p.content();
+                    let lx = x - cr.x;
+                    let ly = y - cr.y;
+                    if (lx >= 0 && lx < p.width && ly >= 0 && ly < p.height) {
+                        if ((p.pixels[ly * p.width + lx] >> 24) == 0) { continue; }
                     }
                 }
                 return p, AREA_CONTENT;
@@ -1572,9 +1616,14 @@ class Server {
         if (this.drag == DRAG_MOVE) {
             let win = this.drag_win;
             this.add_damage(win.bounds());
-            win.x = this.drag_start.x + this.px - this.drag_px;
-            win.y = max(this.work.y, this.drag_start.y + this.py - this.drag_py);
-            win.zoomed = false;
+            if (win.role == proto.ROLE_LENS) {
+                win.x = max(0, min(max(0, this.width - win.width), this.drag_start.x + this.px - this.drag_px));
+                win.y = max(this.work.y, min(max(this.work.y, this.height - win.height), this.drag_start.y + this.py - this.drag_py));
+            } else {
+                win.x = this.drag_start.x + this.px - this.drag_px;
+                win.y = max(this.work.y, this.drag_start.y + this.py - this.drag_py);
+                win.zoomed = false;
+            }
             this.add_damage(win.bounds());
             return;
         }
@@ -1635,8 +1684,16 @@ class Server {
             // A press outside the open menus closes them and goes no further
             if (this.close_menus(win)) { return; }
             if (win == nil) { return; }
-            // The menu bar and Dock take clicks but never the keyboard
-            if (win.normal()) {
+            // The menu bar and Dock take clicks but never the keyboard; lenses float & drag
+            if (win.role == proto.ROLE_LENS) {
+                this.raise_lens(win);
+                this.set_focus(win);
+                if (code == proto.BTN_LEFT) {
+                    this.start_drag(win, DRAG_MOVE);
+                    this.update_cursor();
+                    return;
+                }
+            } else if (win.normal()) {
                 this.raise(win);
                 this.set_focus(win);
             }
@@ -2051,7 +2108,7 @@ class Server {
         let cr = p.content();
         let o = o_in;
 
-        let is_card = (p.role == proto.ROLE_DOCK || p.role == proto.ROLE_MENU);
+        let is_card = (p.role == proto.ROLE_DOCK || p.role == proto.ROLE_MENU || p.role == proto.ROLE_LENS);
         let left_x = cr.x;
         let right_x_excl = cr.x + p.width;
         let top_y = cr.y;
@@ -2060,14 +2117,16 @@ class Server {
         let x1f = f64(right_x_excl);
         let corner_r = 0.0;
         if (p.role == proto.ROLE_DOCK) {
-            top_y = cr.y + max(0, p.height - DOCK_VISIBLE_H * k);
-            bot_y_excl = cr.y + p.height - 6 * k;
+            let plate_h = settings.dock_plate_h(this.dock_size) * k;
+            let lift = settings.dock_lift(this.dock_size) * k;
+            top_y = cr.y + max(0, p.height - plate_h - lift);
+            bot_y_excl = cr.y + p.height - lift;
             let box_w = x1f - x0f;
             let box_h = f64(bot_y_excl - top_y);
             let half = box_w;
             if (box_h < half) { half = box_h; }
             half = half * 0.5;
-            corner_r = 18.0 * 1.8 * f64(k);
+            corner_r = f64(plate_h) * 0.30 * 1.8;
             if (corner_r > half) { corner_r = half; }
             // Skip transparent headroom above the visible Dock glass plate
             let ny0 = max(o.y, top_y);
@@ -2081,6 +2140,14 @@ class Server {
             if (box_h < half) { half = box_h; }
             half = half * 0.5;
             corner_r = 8.0 * 1.8 * f64(k);
+            if (corner_r > half) { corner_r = half; }
+        } else if (p.role == proto.ROLE_LENS) {
+            let box_w = x1f - x0f;
+            let box_h = f64(bot_y_excl - top_y);
+            let half = box_w;
+            if (box_h < half) { half = box_h; }
+            half = half * 0.5;
+            corner_r = 36.0 * 1.8 * f64(k);
             if (corner_r > half) { corner_r = half; }
         }
         let y0f = f64(top_y);
@@ -2605,6 +2672,9 @@ class Server {
         let new_tz = conf["timezone"].trim();
         let tz_changed = (new_tz.len() > 0 && new_tz != this.timezone);
         if (tz_changed) { this.timezone = new_tz; }
+        let new_dock = settings.parse_dock_size(conf["dock_size"]);
+        let dock_changed = (new_dock != this.dock_size);
+        if (dock_changed) { this.dock_size = new_dock; }
         let broadcasted = false;
         if (this.desk != nil && this.width > 0) {
             let new_scale = this.compute_scale(conf["scale"]);
@@ -2612,7 +2682,13 @@ class Server {
                 this.apply_scale(new_scale);
                 broadcasted = true;
             }
-            if (tz_changed && !broadcasted) {
+            if (dock_changed) {
+                this.update_work();
+                for p in this.desk.panels {
+                    if (p.role == proto.ROLE_DOCK) { this.add_damage(p.bounds()); }
+                }
+            }
+            if ((tz_changed || dock_changed) && !broadcasted) {
                 for fd in this.clients.keys() {
                     this.clients[fd].send(new proto.Message(proto.DISPLAY, proto.SCREEN).arg(this.width).arg(this.height).arg(this.m.scale));
                 }

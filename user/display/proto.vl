@@ -71,6 +71,7 @@ pub const ROLE_DOCK = 2;        // centred on the bottom edge
 pub const ROLE_GREETER = 3;     // the login and lock screen: the whole screen, with the keyboard (root only)
 pub const ROLE_MENU = 4;        // a menu over everything, placed with WINDOW_MOVE; CLOSE when the
                                 // user clicks elsewhere or presses Escape
+pub const ROLE_LENS = 5;        // a draggable borderless Liquid Glass floating window
 
 // Cursor shapes
 pub const CURSOR_ARROW = 0;

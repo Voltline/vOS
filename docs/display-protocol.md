@@ -188,6 +188,8 @@ Watchers (`WATCH_WINDOWS`) get `TOPLEVEL_MENUS` (event 6: handle, menus) after `
 
 The menu bar, the Dock, and menus with translucent buffers are frosted: the server blurs what is behind them before laying them over it. It works out the blur at a quarter of the resolution (an eighth at scale 2) with three box blurs each way, and enlarges it bilinearly. A frosted window is drawn again whole whenever anything behind it changes.
 
+`ROLE_LENS = 5` is a draggable, borderless floating panel that uses the same Liquid Glass material pipeline as the Dock. Left-button drags move it smoothly across the desktop, right-button presses are delivered to the client (for context menus), transparent corner pixels pass clicks through, and it takes keyboard focus when clicked so `Esc` or `q` can close it.
+
 ## HiDPI
 
 The server draws its decorations, shadows, and the cursor at a scale: screen pixels per point. It is 2 on screens of at least 2560x1600 pixels (`make run-gui` on a Mac starts at 2880x1800), 1 otherwise, or what `vdisplay --scale N` says. Clients learn it from `WELCOME` and `SCREEN`.

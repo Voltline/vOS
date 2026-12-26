@@ -945,8 +945,9 @@ def dock_check(_port: int) -> str:
 
     def count(at):
         return sum(at(x, y) == face for x in range(0, 1280, 4) for y in range(26, 720, 4))
-    # Six icons of 48 with gaps of 10 and padding of 8, centred: the Clock is the third
-    icon = (640 - 264 + 8 + 2 * 58 + 24, 800 - 70 + 8 + 24)   # The Dock is 70 high
+    # Ten pinned icons of 52 pt with gaps of 13 and side padding of 16, centred in 1280x800:
+    # dock_w = 2*16 + 10*52 + 9*13 = 669, dock_x = 305, visible_h = 84, pad_top = 11; Clock is #3
+    icon = (305 + 16 + 2 * 65 + 26, 800 - 84 + 11 + 26)
     time.sleep(1)           # The Dock's first frame reaches the screen
     qmp(_pointer(*icon))
     time.sleep(0.2)
