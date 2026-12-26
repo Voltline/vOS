@@ -1139,6 +1139,16 @@ TRACE_COMMANDS = [
 TRACE_REQUIRED = ["vtrace: ", "system calls by time:", "getdents64", "threads by time on a hart:",
                   "TRACE_JSON_OK", "TRACE_BLK_OK", "TRACE_ROOT_ONLY"]
 
+# The scheduler (Phase 24, step 4): nice weights share a hart in proportion (EEVDF), and a
+# thread that sleeps 4 ms at a time among CPU hogs wakes on time; vtrace measures the wait.
+SCHED_COMMANDS = [
+    (PROMPT, "/usr/vos/bin/sched_test\n"),
+    (PROMPT, "vtrace record -e switch,wake,name -o /tmp/s.json -- /usr/vos/bin/sched_test latency > /dev/null 2> /tmp/s.txt; "
+             "busybox grep -A12 'threads by time' /tmp/s.txt\n"),
+    (PROMPT, "exit\n"),
+]
+SCHED_REQUIRED = ["nice 0 vs nice 5 on one hart:", "[TEST] sched_test: PASS", "wait avg"]
+
 # Kernel sanitizers (Phase 24, step 1): opt-in group run against build/kernel-san.{elf,img}.
 SANITIZE_COMMANDS = [
     (PROMPT, "busybox cat /proc/vos/sanitizers\n"),
@@ -1232,6 +1242,7 @@ GROUPS = {
     "gui": [(GUI_COMMANDS, GUI_REQUIRED)],
     "sound": [(SOUND_COMMANDS, SOUND_REQUIRED)],
     "trace": [(TRACE_COMMANDS, TRACE_REQUIRED)],
+    "sched": [(SCHED_COMMANDS, SCHED_REQUIRED)],
 }
 
 FORBIDDEN_MARKERS = ["PANIC:", "FAIL"]

@@ -264,6 +264,19 @@ struct process {
     uint64_t cpu_mask;
     int policy;
     int rt_priority;
+    // EEVDF (Phase 24): virtual runtime and virtual deadline, in nanoseconds weighted by nice
+    // (a nice-0 thread's advance at the rate of real time); the lag kept while the thread is
+    // in no run queue; links in a hart's run queue. All protected by proc_lock.
+    uint64_t vruntime, vdeadline;
+    int64_t lag;
+    uint64_t exec_start; // When it last started running or was last charged (monotonic ns)
+    uint64_t rr_used;    // Time used of the current SCHED_RR quantum
+    uint64_t picked_ns;  // When a hart last switched to it (monotonic ns)
+    struct process *rq_next, *rq_prev;
+    int rq_hart;   // 1 + the hart whose run queue holds it; 0 while running or not runnable
+    int last_hart; // 1 + the hart it last ran on; 0 if it never ran
+    bool placed;   // Its vruntime belongs to a run queue (false: new, or back from real time)
+    bool yielded;  // sched_yield(): go behind the others once
 
     // Sleep state (protected by the scheduler lock)
     uint64_t wait_chan;
@@ -423,6 +436,7 @@ long proc_process_vm(int pid, vaddr_t local_va, size_t local_count, vaddr_t remo
 
 // Scheduler (kernel/proc/sched.c)
 void proc_yield(void);
+void proc_sched_yield(void); // sched_yield(): let the others of the hart go first
 bool proc_run_one(void);  // Run one process from the idle context; false if none is runnable
 void proc_tick(void);
 enum cpu_time { TIME_USER, TIME_SYS, TIME_IDLE };

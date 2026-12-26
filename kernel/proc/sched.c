@@ -16,48 +16,352 @@ static uint64_t next_deadline = NO_DEADLINE; // Earliest deadline of all sleeper
 
 
 #define SCHED_FIFO 1
+#define SCHED_RR   2
+
+// ===== Run queues: EEVDF for ordinary threads, priorities for real-time ones =====
+//
+// Each hart has a queue of the runnable threads waiting for it; the running thread is in none.
+// Among real-time threads the highest priority goes first. Ordinary threads share what is left
+// by Earliest Eligible Virtual Deadline First: a thread's vruntime advances by its run time
+// scaled by NICE0_WEIGHT / weight, and its deadline is one slice beyond it. A thread is
+// eligible when its vruntime is at most the queue's weighted average V (it has been owed time),
+// and the eligible thread with the earliest deadline runs. A thread that leaves a queue keeps
+// its lag (V - vruntime), so sleeping neither earns nor loses time, and a thread woken with
+// time owed gets an early deadline and preempts the running one.
+
+#define NICE0_WEIGHT  1024
+#define SLICE_NS      3000000ULL  // One slice of virtual time for a nice-0 thread
+#define LAG_LIMIT_NS  10000000ULL // Lag is kept within one scheduler tick either way
+#define RR_QUANTUM_NS 10000000ULL // sched_rr_get_interval() reports the same
+#define MIN_RUN_NS    1000000ULL  // A woken thread preempts an ordinary one only after this
+
+// Linux's table: each nice level is about 10% of CPU time from the next
+static const uint32_t nice_weight[40] = {
+    88761, 71755, 56483, 46273, 36291, 29154, 23254, 18705, 14949, 11916,
+    9548,  7620,  6100,  4904,  3906,  3121,  2501,  1991,  1586,  1277,
+    1024,  820,   655,   526,   423,   335,   272,   215,   172,   137,
+    110,   87,    70,    56,    45,    36,    29,    23,    18,    15,
+};
+
+struct runq {
+    struct process *head, *tail; // In arrival order (which real-time threads go by)
+    int nr;
+    uint64_t min_vruntime; // Rises with the queue's least vruntime: the base of its averages
+};
+
+static struct runq runqs[SMP_MAX_HARTS];
+// When a hart must look again at a preemption it put off (timebase ticks, 0: none)
+static uint64_t protect_until[SMP_MAX_HARTS];
+static void arm_timer_locked(void);
+
+static bool may_run_on(const struct process *p, uint64_t h)
+{
+    return p->cpu_mask == 0 || (p->cpu_mask & (1UL << h));
+}
 
 static bool may_run_here(const struct process *p)
 {
-    return p->cpu_mask == 0 || (p->cpu_mask & (1UL << smp_hartid()));
+    return may_run_on(p, smp_hartid());
 }
 
-static bool candidate(const struct process *p, int prio)
+static uint64_t weight_of(const struct process *p)
 {
-    return p->state == PROC_RUNNABLE && p->rt_priority == prio && may_run_here(p);
+    int nice = p->group ? p->group->nice : 0;
+    nice = nice < -20 ? -20 : nice > 19 ? 19 : nice;
+    return nice_weight[nice + 20];
 }
 
-// The next thread for this hart, or NULL to keep `cur` (if it is still running) or idle.
-// Real-time threads go first, highest priority first; SCHED_FIFO ones keep the hart until they
-// block or something more important arrives, and SCHED_RR ones and everything else take turns
-// in list order after `cur`. Idle contexts are not in the list, so they start from the head.
-static struct process *pick_next_locked(struct process *cur)
+static uint64_t scaled(uint64_t ns, const struct process *p)
 {
-    bool listed = cur->kstack != 0;
-    bool cur_runs = listed && cur->state == PROC_RUNNING && may_run_here(cur);
-    int prio = cur_runs ? cur->rt_priority : 0;
-    for (struct process *p = proc_list; p; p = p->next_proc) {
-        if (p->state == PROC_RUNNABLE && p->rt_priority > prio && may_run_here(p)) {
-            prio = p->rt_priority;
+    return ns * NICE0_WEIGHT / weight_of(p);
+}
+
+static bool fair(const struct process *p)
+{
+    return p->rt_priority == 0;
+}
+
+static int64_t vdiff(uint64_t a, uint64_t b) // a - b, for virtual times that may wrap
+{
+    return (int64_t)(a - b);
+}
+
+// Hart `h`'s current thread when it is an ordinary one outside the queue. During a switch
+// that is the thread leaving, so that its lag is measured with it in the average.
+static struct process *fair_current(uint64_t h)
+{
+    struct cpu *c = smp_cpu_by_id(h);
+    struct process *cur = c->current;
+    return cur && cur != c->idle && cur->rq_hart == 0 && fair(cur) ? cur : NULL;
+}
+
+// The weighted average vruntime V of hart `h`'s ordinary threads, the running one included
+static uint64_t avg_vruntime(uint64_t h)
+{
+    struct runq *rq = &runqs[h];
+    uint64_t base = rq->min_vruntime;
+    int64_t sum = 0;
+    uint64_t total = 0;
+    bool any = false;
+    uint64_t least = 0;
+    struct process *cur = fair_current(h);
+    for (struct process *q = rq->head;; q = q->rq_next) {
+        struct process *e = q ? q : cur;
+        if (!e) {
+            break;
         }
-    }
-    if (cur_runs && prio > 0 && cur->rt_priority == prio && cur->policy == SCHED_FIFO) {
-        return NULL;
-    }
-    for (struct process *p = listed ? cur->next_proc : proc_list; p; p = p->next_proc) {
-        if (candidate(p, prio)) {
-            return p;
+        if (fair(e)) {
+            uint64_t w = weight_of(e);
+            sum += vdiff(e->vruntime, base) * (int64_t)w;
+            total += w;
+            if (!any || vdiff(e->vruntime, least) < 0) {
+                least = e->vruntime;
+            }
+            any = true;
         }
-    }
-    for (struct process *p = proc_list; p && listed; p = p->next_proc) {
-        if (candidate(p, prio)) {
-            return p; // Possibly `cur` itself, woken again before it switched away
-        }
-        if (p == cur) {
+        if (!q) {
             break;
         }
     }
-    return NULL;
+    if (!any) {
+        return base;
+    }
+    if (vdiff(least, rq->min_vruntime) > 0) {
+        rq->min_vruntime = least;
+    }
+    return base + (uint64_t)(sum / (int64_t)total);
+}
+
+static void rq_add(struct process *p, uint64_t h, bool front)
+{
+    struct runq *rq = &runqs[h];
+    p->rq_hart = (int)h + 1;
+    if (front) {
+        p->rq_prev = NULL;
+        p->rq_next = rq->head;
+        if (rq->head) {
+            rq->head->rq_prev = p;
+        } else {
+            rq->tail = p;
+        }
+        rq->head = p;
+    } else {
+        p->rq_next = NULL;
+        p->rq_prev = rq->tail;
+        if (rq->tail) {
+            rq->tail->rq_next = p;
+        } else {
+            rq->head = p;
+        }
+        rq->tail = p;
+    }
+    rq->nr++;
+}
+
+static void rq_remove(struct process *p)
+{
+    struct runq *rq = &runqs[p->rq_hart - 1];
+    if (p->rq_prev) {
+        p->rq_prev->rq_next = p->rq_next;
+    } else {
+        rq->head = p->rq_next;
+    }
+    if (p->rq_next) {
+        p->rq_next->rq_prev = p->rq_prev;
+    } else {
+        rq->tail = p->rq_prev;
+    }
+    p->rq_next = p->rq_prev = NULL;
+    p->rq_hart = 0;
+    rq->nr--;
+}
+
+// Remember how far `p` is from hart `h`'s average as it leaves (to sleep or for another hart).
+static void save_lag(struct process *p, uint64_t h)
+{
+    if (!fair(p)) {
+        return;
+    }
+    int64_t lag = vdiff(avg_vruntime(h), p->vruntime);
+    int64_t limit = (int64_t)scaled(LAG_LIMIT_NS, p);
+    p->lag = lag > limit ? limit : lag < -limit ? -limit : lag;
+}
+
+// Give `p` a vruntime in hart `h`'s queue: its kept lag behind the average (none if new).
+static void place(struct process *p, uint64_t h)
+{
+    if (!fair(p)) {
+        return;
+    }
+    int64_t lag = p->placed ? p->lag : 0;
+    p->vruntime = avg_vruntime(h) - (uint64_t)lag;
+    p->vdeadline = p->vruntime + scaled(SLICE_NS, p);
+    p->placed = true;
+}
+
+// Charge the running thread `p` for the time since it was last charged.
+static void update_curr(struct process *p)
+{
+    uint64_t now = monotonic_ns();
+    uint64_t ran = now - p->exec_start;
+    p->exec_start = now;
+    if (!fair(p)) {
+        p->rr_used += ran;
+        return;
+    }
+    p->vruntime += scaled(ran, p);
+    if (vdiff(p->vruntime, p->vdeadline) >= 0) {
+        p->vdeadline = p->vruntime + scaled(SLICE_NS, p); // A new slice
+    }
+}
+
+// Hart `h`'s next thread, still in its queue, or NULL if the queue is empty.
+static struct process *pick_locked(uint64_t h)
+{
+    struct runq *rq = &runqs[h];
+    struct process *best = NULL;
+    for (struct process *q = rq->head; q; q = q->rq_next) {
+        if (q->rt_priority > (best ? best->rt_priority : 0)) {
+            best = q; // The first of the highest priority
+        }
+    }
+    if (best || !rq->head) {
+        return best;
+    }
+    uint64_t v = avg_vruntime(h);
+    struct process *least = NULL;
+    for (struct process *q = rq->head; q; q = q->rq_next) {
+        if (vdiff(q->vruntime, v) <= 0 && (!best || vdiff(q->vdeadline, best->vdeadline) < 0)) {
+            best = q;
+        }
+        if (!least || vdiff(q->vruntime, least->vruntime) < 0) {
+            least = q;
+        }
+    }
+    return best ? best : least; // Someone is always eligible, but for rounding
+}
+
+static bool hart_idle(uint64_t h)
+{
+    struct cpu *c = smp_cpu_by_id(h);
+    return c->current == c->idle && runqs[h].nr == 0;
+}
+
+// The hart `p` should wait for: the one it last ran on if that is idle (its cache is warm),
+// else any idle hart, else (for a real-time thread) the hart running the least important
+// thread below it, else the hart it last ran on, else the allowed hart with the shortest queue.
+static uint64_t select_hart(const struct process *p)
+{
+    uint64_t me = smp_hartid();
+    uint64_t prev = p->last_hart ? (uint64_t)p->last_hart - 1 : me;
+    bool prev_ok = smp_cpu_by_id(prev)->online && may_run_on(p, prev);
+    if (prev_ok && hart_idle(prev)) {
+        return prev;
+    }
+    int found = -1;
+    for (uint64_t h = 0; h < SMP_MAX_HARTS && found < 0; h++) {
+        if (smp_cpu_by_id(h)->online && may_run_on(p, h) && hart_idle(h)) {
+            found = (int)h;
+        }
+    }
+    if (found < 0 && !fair(p)) {
+        // Take the hart of the least important thread below it, the one it ran on if it ties
+        int lowest = p->rt_priority;
+        for (uint64_t h = 0; h < SMP_MAX_HARTS; h++) {
+            struct cpu *c = smp_cpu_by_id(h);
+            if (c->online && may_run_on(p, h) && c->current &&
+                (c->current->rt_priority < lowest || (h == prev && found >= 0 && c->current->rt_priority == lowest))) {
+                lowest = c->current->rt_priority;
+                found = (int)h;
+            }
+        }
+    }
+    if (found < 0) {
+        // Every allowed hart is busy: the one it ran on, unless another's queue is much shorter
+        for (uint64_t h = 0; h < SMP_MAX_HARTS; h++) {
+            if (smp_cpu_by_id(h)->online && may_run_on(p, h) &&
+                (found < 0 || runqs[h].nr + 1 < runqs[found].nr)) {
+                found = (int)h;
+            }
+        }
+        if (prev_ok && (found < 0 || runqs[prev].nr <= runqs[found].nr + 1)) {
+            found = (int)prev;
+        }
+    }
+    return found >= 0 ? (uint64_t)found : me;
+}
+
+// `p` waits in hart `h`'s queue now: wake the hart if it is parked, or have it switch if `p`
+// should run before its current thread (a higher real-time priority, or an earlier deadline).
+static void kick_locked(struct process *p, uint64_t h)
+{
+    struct cpu *c = smp_cpu_by_id(h);
+    bool remote = h != smp_hartid();
+    if (c->idle_waiting) {
+        c->idle_waiting = false;
+        if (remote) {
+            smp_send_ipi(1UL << h);
+        }
+        return;
+    }
+    struct process *cur = c->current;
+    if (!cur || cur == c->idle) {
+        return; // Its idle loop is about to look at the queue
+    }
+    bool preempt = p->rt_priority > cur->rt_priority ||
+                   (fair(p) && fair(cur) && vdiff(p->vdeadline, cur->vdeadline) < 0);
+    if (preempt) {
+        c->resched = true;
+        if (remote) {
+            smp_send_ipi(1UL << h);
+        }
+    }
+}
+
+// Put the runnable `p`, which is in no queue and running nowhere, in the right hart's queue.
+static void enqueue_locked(struct process *p)
+{
+    uint64_t h = select_hart(p);
+    place(p, h);
+    rq_add(p, h, false);
+    kick_locked(p, h);
+}
+
+// Move a waiting thread from the longest queue that has one allowed on hart `h` (which has
+// `want` fewer than that queue) to `h`'s queue. Returns whether one moved.
+static bool steal_locked(uint64_t h, int want)
+{
+    int victim = -1;
+    for (uint64_t v = 0; v < SMP_MAX_HARTS; v++) {
+        if (v != h && runqs[v].nr >= runqs[h].nr + want &&
+            (victim < 0 || runqs[v].nr > runqs[victim].nr)) {
+            for (struct process *q = runqs[v].head; q; q = q->rq_next) {
+                if (may_run_on(q, h)) {
+                    victim = (int)v;
+                    break;
+                }
+            }
+        }
+    }
+    if (victim < 0) {
+        return false;
+    }
+    for (struct process *q = runqs[victim].tail; q; q = q->rq_prev) { // The coldest cache
+        if (may_run_on(q, h)) {
+            save_lag(q, (uint64_t)victim);
+            rq_remove(q);
+            place(q, h);
+            rq_add(q, h, false);
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether `p` is still some hart's current thread (it has not switched away yet).
+static bool on_hart(const struct process *p)
+{
+    return p->last_hart && smp_cpu_by_id((uint64_t)p->last_hart - 1)->current == p;
 }
 
 static void proc_account_as(struct process *p, enum cpu_time kind)
@@ -89,12 +393,63 @@ void proc_account(enum cpu_time kind)
 void sched_switch_locked(void)
 {
     struct cpu *c = smp_cpu();
+    uint64_t h = smp_hartid();
     struct process *prev = c->current;
-    struct process *next = pick_next_locked(prev);
-    if (!next) {
-        if (prev->state == PROC_RUNNING && (prev == c->idle || may_run_here(prev))) {
-            return;
+    bool preempted = prev->state == PROC_RUNNING;
+    bool yielding = prev->yielded;
+    if (prev != c->idle) {
+        update_curr(prev);
+        if (prev->state == PROC_RUNNING || prev->state == PROC_RUNNABLE) {
+            // Still runnable (or woken again before it switched away): back in a queue
+            prev->state = PROC_RUNNABLE;
+            bool front = false;
+            if (!fair(prev)) {
+                bool expired = prev->policy == SCHED_RR && prev->rr_used >= RR_QUANTUM_NS;
+                if (expired || prev->yielded || !preempted) {
+                    prev->rr_used = 0;
+                } else {
+                    front = true; // A preempted real-time thread keeps its place
+                }
+            } else if (prev->yielded) {
+                prev->vdeadline = prev->vruntime + scaled(SLICE_NS, prev);
+                if (vdiff(prev->vruntime, avg_vruntime(h)) < 0) {
+                    prev->vruntime = avg_vruntime(h); // Give up what it is owed
+                    prev->vdeadline = prev->vruntime + scaled(SLICE_NS, prev);
+                }
+            }
+            prev->yielded = false;
+            if (!may_run_here(prev)) {
+                save_lag(prev, h);
+                enqueue_locked(prev); // Its affinity changed: wait for an allowed hart
+            } else {
+                if (!prev->placed) {
+                    place(prev, h);
+                }
+                rq_add(prev, h, front);
+            }
+        } else {
+            save_lag(prev, h); // Going to sleep, stop, or exit
+            prev->yielded = false;
         }
+    }
+    struct process *next = pick_locked(h);
+    if (!next && steal_locked(h, 1)) {
+        next = pick_locked(h);
+    }
+    if (next && next != prev && preempted && prev != c->idle && fair(prev) && fair(next) &&
+        !yielding) {
+        // Run to parity: an ordinary thread keeps the hart for MIN_RUN_NS after it got it, so
+        // that a stream of wake-ups (every poller, on every change) cannot make it thrash.
+        uint64_t ran = monotonic_ns() - prev->picked_ns;
+        if (ran < MIN_RUN_NS) {
+            next = prev;
+            protect_until[h] = arch_time() + arch_ns_to_ticks(MIN_RUN_NS - ran) + 1;
+            arm_timer_locked();
+        }
+    }
+    if (next) {
+        rq_remove(next);
+    } else {
         next = c->idle;
     }
     if (c->noff != 1) {
@@ -102,7 +457,7 @@ void sched_switch_locked(void)
     }
 
     if (prev != c->idle && prev != next) {
-        if (prev->state == PROC_RUNNING) {
+        if (preempted) {
             prev->nivcsw++;
             prev->group->nivcsw++;
         } else {
@@ -110,16 +465,22 @@ void sched_switch_locked(void)
             prev->group->nvcsw++;
         }
     }
-    if (prev->state == PROC_RUNNING) {
-        prev->state = PROC_RUNNABLE;
-    }
     if (next != prev) {
+        protect_until[h] = 0;
         bool to_idle = next == c->idle;
         TRACE(TRACE_SWITCH, to_idle ? 0 : next->pid, to_idle ? 0 : next->tgid,
               prev->state == PROC_RUNNABLE ? 0 : prev->state);
     }
     next->state = PROC_RUNNING;
     c->current = next;
+    c->resched = false;
+    if (next != c->idle) {
+        next->exec_start = monotonic_ns();
+        if (next != prev) {
+            next->picked_ns = next->exec_start;
+        }
+        next->last_hart = (int)h + 1;
+    }
     if (next == prev) {
         return;
     }
@@ -162,6 +523,8 @@ static void arm_timer_locked(void)
     struct cpu *c = smp_cpu();
     uint64_t at = arch_ns_to_ticks(next_deadline) + 1;
     at = at < c->next_tick ? at : c->next_tick;
+    uint64_t protect = protect_until[smp_hartid()];
+    at = protect && protect < at ? protect : at;
     if (at < c->timer_at) {
         c->timer_at = at;
         arch_timer_set(at);
@@ -181,7 +544,8 @@ bool proc_run_one(void)
     spin_lock(&proc_lock);
     proc_reap_locked();
     struct cpu *c = smp_cpu();
-    bool found = pick_next_locked(c->idle) != NULL;
+    uint64_t h = smp_hartid();
+    bool found = runqs[h].nr > 0 || steal_locked(h, 1);
     c->idle_waiting = !found;
     if (found) {
         sched_switch_locked();
@@ -192,7 +556,8 @@ bool proc_run_one(void)
     return found;
 }
 
-// Make a process runnable and wake a parked hart to run it.
+// Make a process runnable and put it in a hart's queue; that hart switches to it at once if
+// it is parked or runs something that should wait.
 void sched_wake_locked(struct process *p, int reason)
 {
     p->wait_chan = 0;
@@ -200,35 +565,17 @@ void sched_wake_locked(struct process *p, int reason)
     p->wake_reason = reason;
     p->state = PROC_RUNNABLE;
     TRACE(TRACE_WAKE, p->pid, p->tgid, reason);
-    for (uint64_t h = 0; h < SMP_MAX_HARTS; h++) {
-        struct cpu *c = smp_cpu_by_id(h);
-        if (c->idle_waiting && (p->cpu_mask == 0 || (p->cpu_mask & (1UL << h)))) {
-            c->idle_waiting = false;
-            if (h != smp_hartid()) {
-                smp_send_ipi(1UL << h);
-            }
-            return;
-        }
+    if (p->rq_hart == 0 && !on_hart(p)) {
+        enqueue_locked(p); // A thread still on its hart goes back in a queue as it switches
     }
-    // No hart is idle. A real-time thread takes a hart from a less important one at once,
-    // instead of waiting for that hart's next tick: the window server keeps its frame rate
-    // while programs keep every hart busy.
-    if (p->rt_priority == 0) {
-        return;
-    }
-    for (uint64_t h = 0; h < SMP_MAX_HARTS; h++) {
-        struct cpu *c = smp_cpu_by_id(h);
-        struct process *cur = c->current;
-        if (!c->online || (p->cpu_mask != 0 && !(p->cpu_mask & (1UL << h))) || !cur ||
-            cur->rt_priority >= p->rt_priority) {
-            continue;
-        }
-        c->resched = true;
-        if (h != smp_hartid()) {
-            smp_send_ipi(1UL << h);
-        }
-        return;
-    }
+}
+
+void proc_sched_yield(void)
+{
+    spin_lock(&proc_lock);
+    proc_current()->yielded = true;
+    sched_switch_locked();
+    spin_unlock(&proc_lock);
 }
 
 void sched_wakeup_locked(uint64_t chan)
@@ -373,6 +720,15 @@ void proc_tick(void)
     }
     next_deadline = next;
     struct cpu *c = smp_cpu();
+    uint64_t h = smp_hartid();
+    if (protect_until[h] && arch_time() >= protect_until[h]) {
+        protect_until[h] = 0;
+        c->resched = true; // Look at the preemption put off when returning to user mode
+    }
+    if (c->current != c->idle) {
+        update_curr(c->current);
+        steal_locked(h, 2); // Even out the queues: take one from a queue two longer than ours
+    }
     if (arch_time() >= c->next_tick) {
         c->next_tick = arch_time() + ARCH_TICK_INTERVAL;
     }
@@ -384,7 +740,6 @@ void proc_tick(void)
 // ===== Scheduling policy and affinity =====
 
 #define SCHED_OTHER 0
-#define SCHED_RR    2
 #define SCHED_BATCH 3
 #define SCHED_IDLE  5
 
@@ -420,8 +775,17 @@ long proc_sched_setaffinity(int tid, uint64_t mask)
     struct process *p = sched_target_locked(tid, true, &err);
     if (p) {
         p->cpu_mask = mask == online_mask() ? 0 : mask;
+        if (p->rq_hart && !may_run_on(p, (uint64_t)p->rq_hart - 1)) {
+            save_lag(p, (uint64_t)p->rq_hart - 1);
+            rq_remove(p);
+            enqueue_locked(p);
+        } else if (p != proc_current() && on_hart(p) && !may_run_on(p, (uint64_t)p->last_hart - 1)) {
+            struct cpu *c = smp_cpu_by_id((uint64_t)p->last_hart - 1);
+            c->resched = true; // It moves when that hart switches
+            smp_send_ipi(1UL << (p->last_hart - 1));
+        }
     }
-    bool move = p == proc_current() && !may_run_here(p);
+    bool move = p && p == proc_current() && !may_run_here(p);
     if (move) {
         sched_switch_locked(); // Continue on an allowed hart
     }
@@ -457,8 +821,17 @@ long proc_sched_set(int tid, int policy, int priority)
         } else if (proc_current()->group->euid != 0 && (rt || p->rt_priority > 0)) {
             err = -EPERM; // Real-time scheduling, or leaving it, is for root
         } else {
+            if (fair(p) != !rt) {
+                p->placed = false; // Its vruntime is stale: place it afresh as an ordinary thread
+            }
             p->policy = rt ? pol : SCHED_OTHER;
             p->rt_priority = rt ? priority : 0;
+            if (p->rq_hart && !p->placed) {
+                uint64_t qh = (uint64_t)p->rq_hart - 1;
+                rq_remove(p);
+                place(p, qh);
+                rq_add(p, qh, false);
+            }
         }
     }
     spin_unlock(&proc_lock);

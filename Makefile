@@ -86,6 +86,7 @@ USER_ASID_TEST_ELF  := $(BUILD_DIR)/user_asid_test.elf
 USER_BLK_TEST_ELF   := $(BUILD_DIR)/user_blk_test.elf
 USER_JOURNAL_TEST_ELF := $(BUILD_DIR)/user_journal_test.elf
 USER_VTRACE_ELF     := $(BUILD_DIR)/user_vtrace.elf
+USER_SCHED_TEST_ELF := $(BUILD_DIR)/user_sched_test.elf
 USER_VPLAY_ELF      := $(BUILD_DIR)/user_vplay.elf
 USER_SDL_AUDIO_TEST_ELF := $(BUILD_DIR)/user_sdl_audio_test.elf
 USER_SIMD_TEST_ELF  := $(BUILD_DIR)/user_simd_test.elf
@@ -309,6 +310,7 @@ USER_ELFS := \
 	$(USER_BLK_TEST_ELF) \
 	$(USER_JOURNAL_TEST_ELF) \
 	$(USER_VTRACE_ELF) \
+	$(USER_SCHED_TEST_ELF) \
 	$(USER_VPLAY_ELF) \
 	$(USER_SDL_AUDIO_TEST_ELF) \
 	$(USER_SIMD_TEST_ELF) \
@@ -556,6 +558,10 @@ $(USER_BLK_TEST_ELF): $(USER_DIR)/apps/blk_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 $(USER_JOURNAL_TEST_ELF): $(USER_DIR)/apps/journal_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -pthread $< -o $@
+
+$(USER_SCHED_TEST_ELF): $(USER_DIR)/apps/sched_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -o $@
 
 $(USER_VTRACE_ELF): $(USER_DIR)/apps/vtrace.c $(USER_DIR)/include/vos_trace.h $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
@@ -919,6 +925,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /usr/vos/bin/blk_test=$(USER_BLK_TEST_ELF) \
 		--file /usr/vos/bin/journal_test=$(USER_JOURNAL_TEST_ELF) \
 		--file /usr/bin/vtrace=$(USER_VTRACE_ELF) \
+		--file /usr/vos/bin/sched_test=$(USER_SCHED_TEST_ELF) \
 		--file /usr/bin/vplay=$(USER_VPLAY_ELF) \
 		--file /usr/vos/bin/sdl_audio_test=$(USER_SDL_AUDIO_TEST_ELF) \
 		--file /usr/vos/bin/simd_test=$(USER_SIMD_TEST_ELF) \

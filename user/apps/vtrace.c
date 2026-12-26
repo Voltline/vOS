@@ -227,6 +227,9 @@ static struct sys_stat sys_stats[512];
 static uint64_t event_counts[VOSTRACE_EVENTS];
 static uint64_t run_ns[MAX_TIDS];
 static uint64_t faults_of[MAX_TIDS];
+// Wake-up latency: from a thread's wake to its next start on a hart
+static uint64_t woken_at[MAX_TIDS];
+static uint64_t wake_n[MAX_TIDS], wake_sum[MAX_TIDS], wake_max[MAX_TIDS];
 
 struct pending_call { uint64_t nr, arg, start; bool open; };
 static struct pending_call pending[MAX_TIDS];
@@ -282,6 +285,13 @@ static void write_json(const struct vos_trace_record *r, size_t n, const struct 
             }
             running[h] = (uint32_t)e->a;
             since[h] = e->ts;
+            if (e->a < MAX_TIDS && woken_at[e->a]) {
+                uint64_t lat = e->ts - woken_at[e->a];
+                wake_n[e->a]++;
+                wake_sum[e->a] += lat;
+                wake_max[e->a] = lat > wake_max[e->a] ? lat : wake_max[e->a];
+                woken_at[e->a] = 0;
+            }
             break;
         }
         case VOSTRACE_SYSCALL:
@@ -306,6 +316,7 @@ static void write_json(const struct vos_trace_record *r, size_t n, const struct 
             break;
         }
         case VOSTRACE_WAKE:
+            if (e->a < MAX_TIDS && !woken_at[e->a]) woken_at[e->a] = e->ts;
             if (out) {
                 snprintf(args, sizeof(args), "\"woken\":%llu,\"woken_name\":\"%s\",\"reason\":%llu",
                          (unsigned long long)e->a, name_of((uint32_t)e->a), (unsigned long long)e->c);
@@ -430,11 +441,13 @@ static void print_summary(FILE *f, size_t n, const struct vos_trace_record *r, c
     int t = 0;
     for (int i = 1; i < MAX_TIDS; i++) if (run_ns[i]) tids[t++] = i;
     qsort(tids, (size_t)t, sizeof(int), by_run);
-    if (t) fputs("threads by time on a hart: tid      ms  faults\n", f);
+    if (t) fputs("threads by time on a hart: tid      ms  faults  wakes  wait avg  max (us)\n", f);
     for (int k = 0; k < t && k < 10; k++) {
         int i = tids[k];
-        fprintf(f, "  %-22s %5d %9.3f %7llu\n", name_of((uint32_t)i), i, (double)run_ns[i] / 1e6,
-                (unsigned long long)faults_of[i]);
+        fprintf(f, "  %-22s %5d %9.3f %7llu %6llu %9llu %9llu\n", name_of((uint32_t)i), i, (double)run_ns[i] / 1e6,
+                (unsigned long long)faults_of[i], (unsigned long long)wake_n[i],
+                (unsigned long long)(wake_n[i] ? wake_sum[i] / wake_n[i] / 1000 : 0),
+                (unsigned long long)(wake_max[i] / 1000));
     }
 }
 
