@@ -1,15 +1,17 @@
 // wsdemo - a window server client: an animated window that reports its events
 //
-//     wsdemo [--size WxH] [--color RRGGBB] [--title TEXT] [--frames N] [--seconds S]
+//     wsdemo [--size WxH] [--color RRGGBB] [--title TEXT] [--frames N] [--seconds S] [--dnd source|target]
 //
 // It draws a square moving across a solid background at the display's frame rate, with the frame
 // number at the bottom in DejaVu Sans (the built-in font if that is missing), and prints
 // "WS ..." lines for the events it gets. --frames and --seconds end it after that many frames
-// or seconds; otherwise the close button (or Alt+F4) does.
+// or seconds; otherwise the close button (or Alt+F4) does. With --dnd source, pressing in the
+// window and moving drags the text "wsdemo-dnd"; with --dnd target, the window takes text drops.
 
 import os;
 import sys;
 import display;
+import proto;
 import text;
 
 class Demo {
@@ -59,6 +61,7 @@ func run() -> error {
     let title = "wsdemo";
     let frames = -1;
     let seconds = -1;
+    let dnd = "";
     let args = os.args();
     for (let i = 1; i + 1 < args.len(); i += 2) {
         let v = args[i + 1];
@@ -73,6 +76,7 @@ func run() -> error {
         else if (args[i] == "--title") { title = v; }
         else if (args[i] == "--frames") { let n, _ = parse_int(v); frames = int(n); }
         else if (args[i] == "--seconds") { let n, _ = parse_int(v); seconds = int(n); }
+        else if (args[i] == "--dnd") { dnd = v; }
         else { return error(f"unknown option {args[i]}"); }
     }
     let demo = new Demo();
@@ -87,6 +91,8 @@ func run() -> error {
     try demo.win.present();
     let deadline: i64 = -1;
     if (seconds >= 0) { deadline = sys.monotonic_ns() + i64(seconds) * 1000000000; }
+    let press_x = -1;
+    let press_y = -1;
     while (true) {
         let timeout = 1000;
         if (deadline >= 0) {
@@ -118,8 +124,36 @@ func run() -> error {
                 case Focus(_, focused) { println(f"WS FOCUS {focused}"); }
                 case PointerEnter(_, x, y) { println(f"WS ENTER {x} {y}"); }
                 case PointerLeave(_) { println("WS LEAVE"); }
-                case PointerMotion(_, _, _) { }
-                case PointerButton(_, button, pressed, x, y) { println(f"WS BUTTON {button} {pressed} {x} {y}"); }
+                case PointerMotion(_, x, y) {
+                    if (dnd == "source" && press_x >= 0 && (x - press_x) * (x - press_x) + (y - press_y) * (y - press_y) >= 25) {
+                        press_x = -1;
+                        let drag = new display.Drag(proto.DND_COPY | proto.DND_MOVE).offer("text/plain;charset=utf-8", "wsdemo-dnd");
+                        let err = demo.conn.start_drag(demo.win, drag);
+                        println(f"WS DRAGSTART {err == nil}");
+                    }
+                }
+                case PointerButton(_, button, pressed, x, y) {
+                    println(f"WS BUTTON {button} {pressed} {x} {y}");
+                    if (button == proto.BTN_LEFT && pressed) { press_x = x; press_y = y; } else { press_x = -1; }
+                }
+                case DragEnter(w, _, _, _, action, _, mimes) {
+                    let a = 0;
+                    if (dnd == "target" && mimes.contains("text/plain")) { a = action; }
+                    println(f"WS DRAGENTER {a}");
+                    let _ = demo.conn.drag_accept(w, "text/plain;charset=utf-8", a);
+                }
+                case DragMotion(w, _, _, action) {
+                    let a = 0;
+                    if (dnd == "target") { a = action; }
+                    let _ = demo.conn.drag_accept(w, "text/plain;charset=utf-8", a);
+                }
+                case DragLeave(_) { println("WS DRAGLEAVE"); }
+                case DragDrop(w, _, _, action, mime, data, file_fd) {
+                    if (file_fd >= 0) { let _ = sys.close(file_fd); }
+                    println(f"WS DROP {mime} {data} {action}");
+                    let _ = demo.conn.drag_finish(w, dnd == "target");
+                }
+                case DragEnded(_, accepted, action) { println(f"WS DRAGENDED {accepted} {action}"); }
                 case Scroll(_, dx, dy) { println(f"WS SCROLL {dx} {dy}"); }
                 case Key(_, code, pressed, ch, mods) { println(f"WS KEY {code} {pressed} {ch} {mods}"); }
                 case Clipboard(_) { }

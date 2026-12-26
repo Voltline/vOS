@@ -26,6 +26,15 @@ pub const SET_ACTIVE_SESSION = 8;  // uid, or -1 for the login screen: whose win
 pub const END_SESSION = 9;      // uid: that user's session ended; their clients are disconnected (root only)
 pub const MENU_ACTION = 10;     // toplevel handle, item id: the user chose an item of its menus
 pub const RELOAD_SETTINGS = 11;  // desktop.conf changed: the shown user's wallpaper is read again
+// Drag and drop (docs/display-protocol.md, "Drag and drop")
+pub const START_DRAG = 12;      // window, actions (DND_*), item count, hot x, hot y, icon width, icon height,
+                                // mimes (one per line); fd (when the icon has a size): sealed memfd of
+                                // premultiplied ARGB icon pixels, in the window's buffer pixels
+pub const DRAG_SET_DATA = 13;   // mime, length; fds: sealed memfd with the data (length > 0), then
+                                // optionally a read-only descriptor of the first dropped file
+pub const DRAG_ACCEPT = 14;     // window, action (0 refuses), mime: the target's answer to DRAG_ENTER/MOTION
+pub const DRAG_FINISH = 15;     // window, accepted: the target is done with a DRAG_DROP
+pub const CLOSE_TOPLEVEL = 16;  // toplevel handle: asks that window to close (it gets CLOSE), as its close button
 
 // Display events
 pub const WELCOME = 0;          // version, screen width, screen height, scale (screen pixels per point)
@@ -35,6 +44,8 @@ pub const TOPLEVEL = 3;         // handle, state (TOPLEVEL_*), app id, title: a 
 pub const TOPLEVEL_GONE = 4;    // handle
 pub const SCREEN = 5;           // width, height, scale: the screen changed
 pub const TOPLEVEL_MENUS = 6;   // handle, menus (as WINDOW_SET_MENUS)
+pub const DESKTOP_BUTTON = 7;   // button, pressed, x, y (screen pixels): a press on the bare desktop, to the
+                                // clients that show a menu bar (for the desktop's context menu)
 
 // State bits of TOPLEVEL
 pub const TOPLEVEL_FOCUSED = 1;
@@ -90,6 +101,18 @@ pub const POINTER_BUTTON = 6;   // button (evdev code), pressed, x, y
 pub const SCROLL = 7;           // dx, dy in wheel steps
 pub const KEY = 8;              // evdev code, pressed (0, 1, or 2 for a repeat while held), character (Unicode, 0 if none), modifiers
 pub const MENU = 9;             // item id, from WINDOW_SET_MENUS, that the user chose
+pub const DRAG_ENTER = 10;      // x, y, actions offered, preferred action, item count, mimes (one per line)
+pub const DRAG_MOTION = 11;     // x, y, preferred action (copy while Alt is held)
+pub const DRAG_LEAVE = 12;
+pub const DRAG_DROP = 13;       // x, y, action, mime, length; fds: sealed memfd with the data (length > 0),
+                                // then the first file's descriptor when the source gave one
+pub const DRAG_ENDED = 14;      // to the source: accepted, action
+
+// Drag actions
+pub const DND_COPY = 1;
+pub const DND_MOVE = 2;
+pub const MAX_DRAG_DATA = 1048576;
+pub const MAX_DRAG_ICON = 256;  // largest icon side, in buffer pixels
 
 // Callback events
 pub const DONE = 0;             // time in milliseconds

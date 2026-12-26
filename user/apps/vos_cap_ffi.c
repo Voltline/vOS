@@ -205,7 +205,9 @@ int32_t vos_cap_spawn_vview_fd(const char *path, const char *title)
     if (pid == 0) {
         char fd_str[24];
         snprintf(fd_str, sizeof(fd_str), "%d", fd);
-        char *argv[] = {"vview", "--fd", fd_str, "--title", (char *)(title ? title : "Image"), NULL};
+        // --path only names the file (for Set as Wallpaper); vview reads the descriptor
+        char *argv[] = {"vview", "--fd", fd_str, "--title", (char *)(title ? title : "Image"),
+                        "--path", (char *)path, NULL};
         execvp("vview", argv);
         _exit(127);
     }

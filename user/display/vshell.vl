@@ -4,9 +4,15 @@
 // The menu bar shows the vOS mark, the name of the program that has the keyboard, that program's
 // menus (WINDOW_SET_MENUS), and the date and time. The vOS mark opens the system menu: About vOS,
 // and locking, switching users, logging out, restarting, and shutting down through vsession.
-// Menus open on a press and follow the pointer along the bar. The Dock holds the programs in the file desktop.conf names (/etc/vos/dock.conf), then any other program with a
-// window open. A dot marks a running program. A click starts a program, or shows its window
-// (restoring it if minimized).
+// Menus open on a press and follow the pointer along the bar. A right press on the bare desktop
+// opens the desktop's context menu (New Folder, wallpaper and display settings, a terminal).
+//
+// The Dock holds the programs in the file desktop.conf names (/etc/vos/dock.conf, or the user's
+// own ~/.config/vos/dock.conf once they change it), then any other program with a window open.
+// A dot marks a running program. A click starts a program, or shows its window (restoring it if
+// minimized). Icons magnify under the pointer, can be dragged to reorder (or up and out to
+// remove), have a context menu (New Window, Show, Keep in / Remove from Dock, Quit), and take
+// dropped files (text/uri-list), which open in that program.
 //
 // dock.conf has one program per line, "app-id|Label|command and arguments"; # starts a comment.
 
@@ -19,20 +25,37 @@ import text;
 import paint;
 import settings;
 import anim;
+import menu;
 
 extern "C" func waitpid(pid: i32, status: rawptr<i32>, options: i32) -> i32;
 extern "C" func sin(x: f64) -> f64;
 extern "C" func cos(x: f64) -> f64;
 extern "C" func exp(x: f64) -> f64;
 extern "C" func fabs(x: f64) -> f64;
+extern "C" func floor(x: f64) -> f64;
+extern "C" func ceil(x: f64) -> f64;
 
 const BAR_H = 26;
-const MAG_MAX = 0.38;           // max +38% magnification on hover
+const MAG_SCALE = 1.55;         // an icon right under the pointer grows to 1.55x
+const DRAG_START = 5;           // points the pointer moves with an icon pressed before it drags
+const REMOVE_DIST = 60;         // points above the Dock an icon is dropped to leave it
+const WIDTH_STEP = 4;           // the Dock window's width moves in steps of this many points
+
+// Context menu items
+const CTX_NEW_WINDOW = 101;
+const CTX_SHOW = 102;
+const CTX_KEEP = 103;
+const CTX_REMOVE = 104;
+const CTX_QUIT = 105;
+const CTX_NEW_FOLDER = 201;
+const CTX_WALLPAPER = 202;
+const CTX_DISPLAY = 203;
+const CTX_TERMINAL = 204;
 
 func si(v: int, icon: int) -> int { return (v * icon + 24) / 48; }
 func sf(v: f64, icon: int) -> f64 { return v * f64(icon) / 48.0; }
 func iabs(v: int) -> int { if (v < 0) { return -v; } return v; }
-
+func fclamp(v: f64, lo: f64, hi: f64) -> f64 { if (v < lo) { return lo; } if (v > hi) { return hi; } return v; }
 func run_vsettings(args: vector<string>) {
     let pid, err = os.start(args, nil, nil);
     if (err != nil) { return; }
@@ -107,11 +130,38 @@ func parse_menus(spec: string) -> vector<Menu> {
     return out;
 }
 
+func new_spring(v: f64, spec: anim.SpringSpec, eps: f64, eps_v: f64, rm: bool) -> anim.Spring {
+    let sp = new anim.Spring(v, spec);
+    sp.set_eps(eps, eps_v);
+    sp.reduce_motion = rm;
+    return sp;
+}
+
+// Moves a spring's value by `delta` and lets it slide back to its target: a FLIP, so an icon that
+// changed place in the layout starts from where it was drawn and glides to where it now belongs
+func kick(sp: anim.Spring, delta: f64) {
+    sp.value = sp.value + delta;
+    if (sp.reduce_motion) { sp.snap(sp.target); return; }
+    sp.settled = false;
+}
+
 class Item {
     let app_id: string;
     let label: string;
     let command: vector<string>;
     let pinned: bool;
+    let removing: bool;         // leaving the Dock: fading out, then dropped from pinned
+    // Animation, each its own retargetable spring
+    let scale: anim.Spring;     // magnification, 1.0 .. MAG_SCALE
+    let slide: anim.Spring;     // horizontal offset from its slot, in points (reorder, snap back)
+    let slide_y: anim.Spring;   // vertical offset, in points (snap back after a drag)
+    let presence: anim.Spring;  // how much of its slot it takes, 0 .. 1 (appear, leave)
+    let fade: anim.Spring;      // its opacity, 0 .. 1
+    // Where the last layout put it, in the Dock window's points
+    let slot_x: f64;
+    let slot_w: f64;
+    let lx: f64;                // left edge of the icon as drawn
+    let ls: f64;                // its drawn size
 }
 
 class Toplevel {
@@ -121,14 +171,22 @@ class Toplevel {
     let title: string;
 }
 
+// An icon drawn once into premultiplied ARGB pixels, square, `w` pixels a side
+class IconBitmap {
+    let w: int;
+    let px: vector<u32>;
+}
+
 class Shell {
     let conn: display.Connection;
     let bar: display.Window;
     let dock: display.Window;
     let sans: text.Font;
     let bold: text.Font;
-    let mono: text.Font;
+    let mono: text.Font;            // icon lettering at the Dock's size
     let big: text.Font;
+    let mono_mag: text.Font;        // and at the magnified size
+    let big_mag: text.Font;
     let pinned: vector<Item>;
     let items: vector<Item>;        // what the Dock shows now
     let windows: map<int, Toplevel>;
@@ -143,13 +201,18 @@ class Shell {
     let popup_w: int;               // its size in points
     let popup_h: int;
     let about: display.Window;
-    // Dock animation state (Phase 25 Step U5)
-    let dock_hover_x: f64;          // -1 when pointer is outside the Dock plate
-    let dock_hover_idx: int;        // hovered Dock item index for tooltip, -1 for none
-    let dock_scales: vector<anim.Spring>;
+    // Context menus: one at a time, of a Dock icon or of the desktop
+    let ctx: menu.ContextMenu;
+    let ctx_item: Item;             // the Dock item it is about, nil for the desktop's
+    // Dock animation and interaction state
+    let started: bool;              // past start-up: new icons grow in instead of popping in
+    let dock_hovering: bool;        // the pointer (or a drag and drop) is over the Dock plate
+    let dock_hover_c: f64;          // where, in points from the Dock window's centre
+    let dock_hover_y: f64;          // and in points from its top
     let dock_bounce_app: string;
     let dock_bounce_t: f64;
     let dock_last_t: f64;
+    let dock_dirty: bool;           // pointer handling changed what the Dock shows
     let reduce_motion: bool;
     let cur_scale: int;
     let timezone: string;
@@ -158,6 +221,29 @@ class Shell {
     let dock_resize_start_size: int;
     let dock_resize_start_yfb: int;
     let dock_last_saved: int;
+    // The last layout, in points
+    let win_w: int;                 // the Dock window's width
+    let has_sep: bool;              // a divider between the pinned and the other programs
+    let sep_x: f64;
+    // Dragging an icon to reorder it, or out of the Dock to remove it
+    let press_c: f64;               // the press, in points from the window's centre / its top
+    let press_y: f64;
+    let dragging: bool;
+    let drag_item: Item;
+    let drag_c: f64;                // the pointer now, as press_c / press_y
+    let drag_y: f64;
+    let grab_dx: f64;               // from the icon's left edge to the pointer
+    let drag_out: bool;             // far enough above the Dock that a release removes it
+    let drag_order: string;         // the pinned order when the drag began
+    let ghost: Item;                // an icon dropped outside the Dock, fading where it was let go
+    let ghost_x: f64;
+    let ghost_y: f64;
+    // A drag and drop over the Dock
+    let drop_ok: bool;              // it offers text/uri-list
+    let drop_idx: int;              // the icon it would open in, -1 for none
+    // Icons drawn once at the Dock's size and at the magnified size, by app id
+    let icon_base: map<string, IconBitmap>;
+    let icon_mag: map<string, IconBitmap>;
 
     func d_icon() -> int { return this.dock_size; }
     func d_pad_top() -> int { return settings.dock_pad_top(this.dock_size); }
@@ -167,8 +253,16 @@ class Shell {
     func d_sep() -> int { return settings.dock_sep(this.dock_size); }
     func d_lift() -> int { return settings.dock_lift(this.dock_size); }
     func d_plate_h() -> int { return settings.dock_plate_h(this.dock_size); }
-    func d_headroom() -> int { return settings.dock_headroom(this.dock_size); }
+    // The transparent space above the plate must hold a fully magnified icon (it grows up from
+    // the plate's baseline) with the tooltip pill above it
+    func d_headroom() -> int {
+        let grow = int(ceil(f64(this.dock_size) * (MAG_SCALE - 1.0))) - this.d_pad_top();
+        return max(settings.dock_headroom(this.dock_size), grow + 22 + 10);
+    }
     func d_h() -> int { return this.d_headroom() + this.d_plate_h() + this.d_lift(); }
+    func mag_size() -> int { return int(ceil(f64(this.dock_size) * MAG_SCALE)); }
+    // The y of the icons' bottom edge, in points
+    func d_base() -> f64 { return f64(this.d_headroom() + this.d_pad_top() + this.d_icon()); }
 
     func sync_timezone() -> bool {
         let tz = settings.current_timezone(os.env("HOME"));
@@ -183,12 +277,14 @@ class Shell {
     func reload_icon_fonts() -> error {
         let k = this.conn.scale;
         let icon = this.dock_size;
-        let mono_pt = si(17, icon);
-        if (mono_pt < 10) { mono_pt = 10; }
-        let big_pt = si(24, icon);
-        if (big_pt < 14) { big_pt = 14; }
-        this.mono = try text.open(text.MONO_BOLD, mono_pt * k);
-        this.big = try text.open(text.SANS_BOLD, big_pt * k);
+        let mag = this.mag_size();
+        this.mono = try text.open(text.MONO_BOLD, max(10, si(17, icon)) * k);
+        this.big = try text.open(text.SANS_BOLD, max(14, si(24, icon)) * k);
+        this.mono_mag = try text.open(text.MONO_BOLD, max(10, si(17, mag)) * k);
+        this.big_mag = try text.open(text.SANS_BOLD, max(14, si(24, mag)) * k);
+        // The icons are drawn again at the new size when next needed
+        this.icon_base = map<string, IconBitmap>();
+        this.icon_mag = map<string, IconBitmap>();
         return nil;
     }
 
@@ -196,6 +292,10 @@ class Shell {
         let k = this.conn.scale;
         this.sans = try text.open(text.SANS, 13 * k);
         this.bold = try text.open(text.SANS_BOLD, 13 * k);
+        if (this.ctx != nil) {
+            this.ctx.close();
+            this.ctx.font = this.sans;
+        }
         return this.reload_icon_fonts();
     }
 
@@ -219,8 +319,8 @@ class Shell {
         let pad_top = this.d_pad_top();
         let icon = this.d_icon();
         if (py >= headroom && py < headroom + pad_top) { return true; }
-        if (this.items.len() > this.pinned.len() && this.pinned.len() > 0) {
-            let sx = this.icon_x(this.pinned.len()) - this.d_gap() / 2 - this.d_sep() / 2;
+        if (this.has_sep) {
+            let sx = int(this.sep_x);
             if (py >= headroom + pad_top && py < headroom + pad_top + icon && px >= sx - 6 && px <= sx + 6) {
                 return true;
             }
@@ -229,6 +329,36 @@ class Shell {
     }
 
     // ---- configuration ----
+
+    func new_item(app: string, label: string, command: vector<string>, pinned: bool) -> Item {
+        let rm = this.reduce_motion;
+        let item = new Item();
+        item.app_id = app;
+        item.label = label;
+        item.command = command;
+        item.pinned = pinned;
+        item.removing = false;
+        item.scale = new_spring(1.0, anim.spring_dock(), 0.005, 0.02, rm);
+        item.slide = new_spring(0.0, anim.spring_smooth(), 0.25, 1.0, rm);
+        item.slide_y = new_spring(0.0, anim.spring_smooth(), 0.25, 1.0, rm);
+        // At start-up icons are simply there; later ones grow into the Dock
+        let start = 1.0;
+        if (this.started && !rm) { start = 0.0; }
+        item.presence = new_spring(start, anim.spring_smooth(), 0.01, 0.05, rm);
+        item.fade = new_spring(start, anim.spring_smooth(), 0.01, 0.05, rm);
+        item.presence.set_target(1.0);
+        item.fade.set_target(1.0);
+        return item;
+    }
+
+    func set_item_motion(item: Item) {
+        let rm = this.reduce_motion;
+        item.scale.reduce_motion = rm;
+        item.slide.reduce_motion = rm;
+        item.slide_y.reduce_motion = rm;
+        item.presence.reduce_motion = rm;
+        item.fade.reduce_motion = rm;
+    }
 
     func load_dock() {
         // desktop.conf's dock key names the file; the user's settings win over the system's
@@ -243,16 +373,38 @@ class Shell {
             if (l.len() == 0 || l.char_at(0) == '#') { continue; }
             let parts = l.split("|");
             if (parts.len() < 3) { continue; }
-            let item = new Item();
-            item.app_id = parts[0].trim();
-            item.label = parts[1].trim();
-            item.command = [];
+            let command: vector<string> = [];
             for word in parts[2].trim().split(" ") {
-                if (word.len() > 0) { item.command.push(word); }
+                if (word.len() > 0) { command.push(word); }
             }
-            item.pinned = true;
-            if (item.command.len() > 0) { this.pinned.push(item); }
+            if (command.len() > 0) { this.pinned.push(this.new_item(parts[0].trim(), parts[1].trim(), command, true)); }
         }
+    }
+
+    // Writes the pinned programs to the user's own dock.conf and points desktop.conf at it, so the
+    // order and membership the user chose survive a restart; /etc/vos/dock.conf stays the default
+    func save_dock() {
+        let home = os.env("HOME");
+        if (home.len() == 0) { return; }
+        let dir = home + "/.config";
+        if (!os.is_dir(dir)) { let _ = os.mkdir(dir); }
+        dir += "/vos";
+        if (!os.is_dir(dir)) { let _ = os.mkdir(dir); }
+        let path = dir + "/dock.conf";
+        let out = "# The programs in the Dock, left to right: app-id|Label|command and arguments.\n" +
+                  "# vshell writes this file when the Dock is rearranged.\n";
+        for item in this.pinned {
+            if (item.removing) { continue; }
+            let cmd = "";
+            for (let i = 0; i < item.command.len(); i += 1) {
+                if (i > 0) { cmd += " "; }
+                cmd += item.command[i];
+            }
+            out += item.app_id + "|" + item.label + "|" + cmd + "\n";
+        }
+        let err = os.write_file(path, out);
+        if (err != nil) { eprintln("vshell:", err); return; }
+        if (settings.load(home)["dock"] != path) { run_vsettings(["vsettings", "set", "dock", path]); }
     }
 
     func label_of(app: string) -> string {
@@ -266,7 +418,8 @@ class Shell {
 
     // ---- the Dock's contents ----
 
-    // The pinned programs, then one item for every other program with a window
+    // The pinned programs, then one item for every other program with a window. Items are kept
+    // across calls (their springs carry the animation), so an existing one is reused by app id.
     func update_items() -> bool {
         let next: vector<Item> = [];
         for item in this.pinned { next.push(item); }
@@ -277,11 +430,12 @@ class Shell {
                 if (item.app_id == app) { known = true; }
             }
             if (!known) {
-                let item = new Item();
-                item.app_id = app;
-                item.label = this.label_of(app);
-                item.command = [];
-                next.push(item);
+                let found: Item = nil;
+                for item in this.items {
+                    if (!item.pinned && item.app_id == app) { found = item; }
+                }
+                if (found == nil) { found = this.new_item(app, this.label_of(app), [app], false); }
+                next.push(found);
             }
         }
         let same = next.len() == this.items.len();
@@ -301,50 +455,64 @@ class Shell {
         return false;
     }
 
-    func sync_dock_springs() {
-        while (this.dock_scales.len() < this.items.len()) {
-            let sp = new anim.Spring(1.0, anim.spring_dock());
-            sp.set_eps(0.005, 0.02);
-            sp.reduce_motion = this.reduce_motion;
-            this.dock_scales.push(sp);
-        }
-        while (this.dock_scales.len() > this.items.len()) {
-            this.dock_scales.pop();
-        }
-    }
-
     func dock_anim_active() -> bool {
         if (this.dock_bounce_app.len() > 0) { return true; }
-        for sp in this.dock_scales {
-            if (!sp.settled) { return true; }
+        for it in this.items {
+            if (!it.scale.settled || !it.slide.settled || !it.slide_y.settled || !it.presence.settled || !it.fade.settled) {
+                return true;
+            }
         }
         return false;
     }
 
+    // Magnification targets: a Gaussian over the icons' resting centres, one slot wide (about two
+    // neighbours on each side noticeably grow). Off while resizing or dragging an icon.
     func update_dock_targets() {
-        this.sync_dock_springs();
-        let icon = this.d_icon();
-        let sigma = f64(icon) * 1.45;
-        let inv2 = 1.0 / (sigma * sigma);
-        for (let i = 0; i < this.items.len(); i += 1) {
+        let icon = f64(this.d_icon());
+        let gap = f64(this.d_gap());
+        let sep = f64(this.d_sep());
+        let n = this.items.len();
+        let np = this.pinned.len();
+        let centres: vector<f64> = [];
+        let x = f64(this.d_pad_x());
+        for (let i = 0; i < n; i += 1) {
+            if (i == np && n > np && np > 0) { x += sep; }
+            let pres = this.items[i].presence.target;
+            centres.push(x + icon * pres * 0.5);
+            x += icon * pres;
+            if (i < n - 1) { x += gap * pres; }
+        }
+        let half = (x + f64(this.d_pad_x())) * 0.5;
+        let sigma = icon + gap;
+        let inv = 1.0 / (2.0 * sigma * sigma);
+        let on = this.dock_hovering && !this.reduce_motion && !this.dock_resizing && !this.dragging;
+        for (let i = 0; i < n; i += 1) {
             let tgt = 1.0;
-            if (this.dock_hover_x >= 0.0 && !this.reduce_motion && !this.dock_resizing) {
-                let cx = f64(this.icon_x(i)) + f64(icon) * 0.5;
-                let dx = this.dock_hover_x - cx;
-                tgt = 1.0 + MAG_MAX * exp(-(dx * dx) * inv2);
+            if (on) {
+                let dx = this.dock_hover_c - (centres[i] - half);
+                let g = exp(-(dx * dx) * inv);
+                if (g > 0.004) { tgt = 1.0 + (MAG_SCALE - 1.0) * g; }
             }
-            this.dock_scales[i].set_target(tgt);
+            this.items[i].scale.set_target(tgt);
         }
     }
 
     func step_dock_anims(dt: f64) -> bool {
-        this.sync_dock_springs();
         let changed = false;
-        for sp in this.dock_scales {
-            if (!sp.settled) {
-                let prev = sp.value;
-                let next = sp.step(dt);
-                if (fabs(next - prev) > 0.001 || sp.settled) { changed = true; }
+        for it in this.items {
+            if (!it.scale.settled) { it.scale.step(dt); changed = true; }
+            if (!it.slide.settled) { it.slide.step(dt); changed = true; }
+            if (!it.slide_y.settled) { it.slide_y.step(dt); changed = true; }
+            if (!it.presence.settled) { it.presence.step(dt); changed = true; }
+            if (!it.fade.settled) { it.fade.step(dt); changed = true; }
+        }
+        // Icons that finished leaving
+        for (let i = this.pinned.len() - 1; i >= 0; i -= 1) {
+            let it = this.pinned[i];
+            if (it.removing && it.fade.settled && it.presence.settled) {
+                this.pinned.erase(i);
+                if (this.ghost == it) { this.ghost = nil; }
+                changed = true;
             }
         }
         if (this.dock_bounce_app.len() > 0) {
@@ -358,44 +526,63 @@ class Shell {
         return changed;
     }
 
-    func dock_width() -> int {
+    // Places every icon from the springs' current values, centred in a window whose width moves
+    // in WIDTH_STEP steps. The capsule (and the window server's glass, which fills the Dock
+    // window) thus follows the magnified icons; the steps keep buffer reallocation rare.
+    func layout() {
+        let icon = f64(this.d_icon());
+        let gap = f64(this.d_gap());
+        let sep = f64(this.d_sep());
         let n = this.items.len();
-        let w = 2 * this.d_pad_x() + n * this.d_icon() + max(0, n - 1) * this.d_gap();
-        if (n > this.pinned.len() && this.pinned.len() > 0) { w += this.d_sep(); }
-        return w;
+        let np = this.pinned.len();
+        this.has_sep = n > np && np > 0;
+        let x = f64(this.d_pad_x());
+        for (let i = 0; i < n; i += 1) {
+            let it = this.items[i];
+            if (i == np && this.has_sep) {
+                this.sep_x = x - gap * 0.5 + sep * 0.5;
+                x += sep;
+            }
+            let pres = fclamp(it.presence.value, 0.0, 1.0);
+            it.ls = icon * it.scale.value;
+            it.slot_w = it.ls * pres;
+            it.slot_x = x;
+            x += it.slot_w;
+            if (i < n - 1) { x += gap * pres; }
+        }
+        let lw = x + f64(this.d_pad_x());
+        this.win_w = ((int(ceil(lw)) + WIDTH_STEP - 1) / WIDTH_STEP) * WIDTH_STEP;
+        let off = (f64(this.win_w) - lw) * 0.5;
+        this.sep_x += off;
+        for it in this.items {
+            it.lx = off + it.slot_x + (it.slot_w - it.ls) * 0.5 + it.slide.value;
+        }
     }
 
-    func icon_x(i: int) -> int {
-        let x = this.d_pad_x() + i * (this.d_icon() + this.d_gap());
-        if (i >= this.pinned.len() && this.pinned.len() > 0) { x += this.d_sep(); }
-        return x;
+    // Points from the Dock window's centre, for a pointer x in its buffer pixels. The server keeps
+    // the window centred while its width changes, so this stays put for a still pointer.
+    func centre_x(x: int) -> f64 {
+        let k = f64(this.conn.scale);
+        return f64(x) / k - f64(this.dock.width) / k * 0.5;
     }
 
-    func item_at(x: int, y: int) -> int {
-        let top = this.d_headroom() + this.d_pad_top();
-        let icon = this.d_icon();
-        if (y < top || y >= top + icon) { return -1; }
+    // The item drawn at (x, y), in the Dock window's points, or -1
+    func item_at(x: f64, y: f64) -> int {
+        let base = this.d_base();
+        let bottom = f64(this.d_headroom() + this.d_plate_h());
         for (let i = 0; i < this.items.len(); i += 1) {
-            let ix = this.icon_x(i);
-            if (x >= ix && x < ix + icon) { return i; }
+            let it = this.items[i];
+            if (it.removing || (this.dragging && it == this.drag_item)) { continue; }
+            if (x >= it.lx && x < it.lx + it.ls && y >= base - it.ls && y < bottom) { return i; }
         }
         return -1;
     }
 
     // Shows the program's window, cycling through them if it has several, or starts it
     func open(item: Item) {
-        let mine: vector<Toplevel> = [];
-        for h in this.windows.keys() {
-            if (this.windows[h].app_id == item.app_id) { mine.push(this.windows[h]); }
-        }
+        let mine = this.windows_of(item.app_id);
         if (mine.len() == 0) {
-            if (item.command.len() == 0) { return; }
-            if (!this.reduce_motion) {
-                this.dock_bounce_app = item.app_id;
-                this.dock_bounce_t = 0.0;
-            }
-            let _, err = os.start(item.command, nil, nil);
-            if (err != nil) { eprintln("vshell:", err); }
+            this.launch(item, item.command);
             return;
         }
         let pick = mine[0];
@@ -407,11 +594,233 @@ class Shell {
         let _ = this.conn.activate(pick.handle);
     }
 
+    // Starts `command` for an item, bouncing its icon until a window shows
+    func launch(item: Item, command: vector<string>) {
+        if (command.len() == 0) { return; }
+        if (!this.reduce_motion && !this.running(item.app_id)) {
+            this.dock_bounce_app = item.app_id;
+            this.dock_bounce_t = 0.0;
+        }
+        let _, err = os.start(command, nil, nil);
+        if (err != nil) { eprintln("vshell:", err); }
+    }
+
     func focused_handle() -> int {
         for h in this.windows.keys() {
             if ((this.windows[h].state & proto.TOPLEVEL_FOCUSED) != 0) { return h; }
         }
         return -1;
+    }
+
+    func windows_of(app: string) -> vector<Toplevel> {
+        let out: vector<Toplevel> = [];
+        for h in this.windows.keys() {
+            if (this.windows[h].app_id == app) { out.push(this.windows[h]); }
+        }
+        return out;
+    }
+
+    // ---- dragging icons ----
+
+    func pinned_order() -> string {
+        let s = "";
+        for it in this.pinned { s += it.app_id + "\n"; }
+        return s;
+    }
+
+    func pinned_index(item: Item) -> int {
+        for (let i = 0; i < this.pinned.len(); i += 1) {
+            if (this.pinned[i] == item) { return i; }
+        }
+        return -1;
+    }
+
+    // The dragged icon's left edge and top, in the window's points
+    func drag_left() -> f64 { return this.drag_c + f64(this.win_w) * 0.5 - this.grab_dx; }
+    func drag_top() -> f64 {
+        let dy = this.drag_y - this.press_y;
+        if (dy > 0.0) { dy = 0.0; }
+        let top = this.d_base() - this.drag_item.ls + dy;
+        if (top < 0.0) { top = 0.0; }
+        return top;
+    }
+
+    func begin_drag(item: Item) {
+        this.dragging = true;
+        this.drag_item = item;
+        this.drag_out = false;
+        this.drag_order = this.pinned_order();
+        // The grip, as a share of the (possibly magnified) icon, kept on the icon as it settles
+        // back to its resting size for the drag
+        let grip = fclamp((this.press_c + f64(this.win_w) * 0.5 - item.lx) / item.ls, 0.0, 1.0);
+        this.grab_dx = grip * f64(this.d_icon());
+        this.dock_hovering = false;
+        this.update_dock_targets();
+    }
+
+    // Swaps the dragged icon with a pinned neighbour whose resting centre it passed. The
+    // neighbour moves by one slot and slides there from where it was drawn.
+    func drag_reorder() {
+        let gap = f64(this.d_gap());
+        for (let guard = 0; guard < this.pinned.len(); guard += 1) {
+            let d = this.pinned_index(this.drag_item);
+            if (d < 0) { return; }
+            let centre = this.drag_left() + this.drag_item.ls * 0.5;
+            let other = -1;
+            if (d > 0) {
+                let p = this.pinned[d - 1];
+                if (!p.removing && centre < p.lx - p.slide.value + p.ls * 0.5) { other = d - 1; }
+            }
+            if (other < 0 && d + 1 < this.pinned.len()) {
+                let p = this.pinned[d + 1];
+                if (!p.removing && centre > p.lx - p.slide.value + p.ls * 0.5) { other = d + 1; }
+            }
+            if (other < 0) { return; }
+            let p = this.pinned[other];
+            let step = this.drag_item.slot_w + gap;
+            this.pinned[other] = this.drag_item;
+            this.pinned[d] = p;
+            // p moves right when the dragged icon passes it going left, and the other way round
+            if (other < d) { kick(p.slide, -step); } else { kick(p.slide, step); }
+            let _ = this.update_items();
+            this.layout();
+        }
+    }
+
+    func drag_motion(c: f64, y: f64) {
+        this.drag_c = c;
+        this.drag_y = y;
+        this.drag_reorder();
+        // Far enough above the plate, a release takes the icon out of the Dock; its slot closes
+        // as a preview (only a program that is not running leaves; a running one stays unpinned)
+        let out = f64(this.d_headroom()) - y > f64(REMOVE_DIST);
+        if (out != this.drag_out) {
+            this.drag_out = out;
+            if (!this.running(this.drag_item.app_id)) {
+                let t = 1.0;
+                if (out) { t = 0.0; }
+                this.drag_item.presence.set_target(t);
+            }
+        }
+        this.dock_dirty = true;
+    }
+
+    func end_drag() {
+        let item = this.drag_item;
+        let left = this.drag_left();
+        let top = this.drag_top();
+        this.dragging = false;
+        this.drag_item = nil;
+        if (this.drag_out) {
+            if (!this.running(item.app_id)) {
+                // Fades out where it was let go; step_dock_anims drops it from pinned after
+                item.removing = true;
+                item.presence.set_target(0.0);
+                item.fade.set_target(0.0);
+                this.ghost = item;
+                this.ghost_x = left;
+                this.ghost_y = top;
+            } else {
+                this.unpin(item);
+            }
+            this.save_dock();
+        } else {
+            // Glides from where it was let go into its slot
+            this.layout();
+            kick(item.slide, left - item.lx);
+            kick(item.slide_y, top - (this.d_base() - item.ls));
+            item.presence.set_target(1.0);
+            if (this.pinned_order() != this.drag_order) { this.save_dock(); }
+        }
+        this.update_dock_targets();
+        this.dock_dirty = true;
+    }
+
+    func unpin(item: Item) {
+        let i = this.pinned_index(item);
+        if (i >= 0) { this.pinned.erase(i); }
+        item.pinned = false;
+    }
+
+    // ---- context menus ----
+
+    func open_dock_menu(i: int, x: int, y: int) {
+        this.close_popup();
+        let item = this.items[i];
+        let mine = this.windows_of(item.app_id);
+        let items: vector<menu.MenuItem> = [];
+        if (item.command.len() > 0) { items.push(menu.item("New Window", CTX_NEW_WINDOW)); }
+        if (mine.len() > 0) {
+            let all_min = true;
+            for t in mine {
+                if ((t.state & proto.TOPLEVEL_MINIMIZED) == 0) { all_min = false; }
+            }
+            if (all_min) { items.push(menu.item("Restore", CTX_SHOW)); }
+            else { items.push(menu.item("Show", CTX_SHOW)); }
+        }
+        items.push(menu.separator());
+        if (item.pinned) { items.push(menu.item("Remove from Dock", CTX_REMOVE)); }
+        else { items.push(menu.item("Keep in Dock", CTX_KEEP)); }
+        if (mine.len() > 0) {
+            items.push(menu.separator());
+            items.push(menu.item("Quit", CTX_QUIT));
+        }
+        this.ctx_item = item;
+        this.ctx.open(this.dock, x, y, items);
+    }
+
+    // x, y: screen pixels, which are the menu bar's own (it sits at the screen's origin)
+    func open_desktop_menu(x: int, y: int) {
+        this.close_popup();
+        this.ctx_item = nil;
+        let items: vector<menu.MenuItem> = [
+            menu.item("New Folder", CTX_NEW_FOLDER),
+            menu.separator(),
+            menu.item("Change Wallpaper\xe2\x80\xa6", CTX_WALLPAPER),
+            menu.item("Display Settings\xe2\x80\xa6", CTX_DISPLAY),
+            menu.separator(),
+            menu.item("Open Terminal", CTX_TERMINAL)];
+        this.ctx.open(this.bar, x, y, items);
+    }
+
+    func ctx_choose(id: int) {
+        let item = this.ctx_item;
+        if (id < 0) { return; }
+        this.ctx_item = nil;
+        if (id == CTX_NEW_FOLDER) { new_folder(); }
+        else if (id == CTX_WALLPAPER) { start_program(["vprefs", "--pane", "wallpaper"]); }
+        else if (id == CTX_DISPLAY) { start_program(["vprefs", "--pane", "display"]); }
+        else if (id == CTX_TERMINAL) { start_program(["vterm"]); }
+        if (item == nil) { return; }
+        if (id == CTX_NEW_WINDOW) {
+            this.launch(item, item.command);
+        } else if (id == CTX_SHOW) {
+            let mine = this.windows_of(item.app_id);
+            if (mine.len() > 0) { let _ = this.conn.activate(mine[0].handle); }
+        } else if (id == CTX_KEEP) {
+            if (!item.pinned) {
+                item.pinned = true;
+                if (item.command.len() == 0) { item.command = [item.app_id]; }
+                this.pinned.push(item);
+                this.save_dock();
+            }
+        } else if (id == CTX_REMOVE) {
+            if (this.running(item.app_id)) {
+                this.unpin(item);
+            } else {
+                item.removing = true;
+                item.presence.set_target(0.0);
+                item.fade.set_target(0.0);
+            }
+            this.save_dock();
+        } else if (id == CTX_QUIT) {
+            // Every window of the program gets CLOSE, as if its close button were pressed
+            for t in this.windows_of(item.app_id) {
+                let _ = this.conn.close_toplevel(t.handle);
+            }
+        }
+        this.update_dock_targets();
+        this.dock_dirty = true;
     }
 
     // ---- menus ----
@@ -426,6 +835,7 @@ class Shell {
 
     func open_popup(i: int) -> error {
         this.close_popup();
+        if (this.ctx.is_open()) { this.ctx.close(); this.ctx_item = nil; }
         let k = this.conn.scale;
         let m = this.menus[i];
         let w = 120;
@@ -506,13 +916,35 @@ class Shell {
     // The pointer moved over one of the shell's windows, to (x, y) in its pixels
     func pointer(win: int, x: int, y: int) -> error {
         let k = this.conn.scale;
+        if (this.ctx.owns(win)) {
+            this.ctx.on_motion(x, y);
+            return nil;
+        }
         if (win == this.dock.id) {
             let px = x / k;
             let py = y / k;
+            let c = this.centre_x(x);
+            let fy = f64(y) / f64(k);
             if (this.dock_resizing) {
                 let yfb = this.d_h() - py;
                 this.apply_dock_size(this.dock_resize_start_size + (yfb - this.dock_resize_start_yfb), false);
+                this.update_dock_targets();
                 return this.draw_dock();
+            }
+            if (this.dragging) {
+                this.drag_motion(c, fy);
+                return nil;
+            }
+            if (this.pressed >= 0 && this.pressed < this.items.len()) {
+                let dx = c - this.press_c;
+                let dy = fy - this.press_y;
+                let item = this.items[this.pressed];
+                if (dx * dx + dy * dy >= f64(DRAG_START * DRAG_START) && item.pinned && !item.removing) {
+                    this.pressed = -1;
+                    this.begin_drag(item);
+                    this.drag_motion(c, fy);
+                    return nil;
+                }
             }
             if (this.is_dock_resize_zone(px, py)) {
                 let _ = this.dock.set_cursor(proto.CURSOR_HAND);
@@ -522,13 +954,15 @@ class Shell {
             let headroom = this.d_headroom();
             let plate_h = this.d_plate_h();
             if (py >= headroom && py < headroom + plate_h) {
-                this.dock_hover_x = f64(px);
-                this.dock_hover_idx = this.item_at(px, py);
+                this.dock_hovering = true;
+                this.dock_hover_c = c;
+                this.dock_hover_y = fy;
                 this.update_dock_targets();
-            } else if (this.dock_hover_x >= 0.0) {
-                this.dock_hover_x = -1.0;
-                this.dock_hover_idx = -1;
+                this.dock_dirty = true;     // the tooltip follows the pointer
+            } else if (this.dock_hovering) {
+                this.dock_hovering = false;
                 this.update_dock_targets();
+                this.dock_dirty = true;
             }
             return nil;
         }
@@ -543,14 +977,101 @@ class Shell {
         return nil;
     }
 
+    // A press or release on the Dock, at (x, y) in its pixels
+    func dock_button(button: int, pressed: bool, x: int, y: int) {
+        let k = this.conn.scale;
+        let px = x / k;
+        let py = y / k;
+        let c = this.centre_x(x);
+        let fy = f64(y) / f64(k);
+        let fx = c + f64(this.win_w) * 0.5;
+        if (button == proto.BTN_RIGHT) {
+            if (pressed && !this.dragging && !this.dock_resizing) {
+                let i = this.item_at(fx, fy);
+                if (i >= 0) {
+                    this.pressed = -1;
+                    this.dock_hovering = false;
+                    this.update_dock_targets();
+                    this.open_dock_menu(i, x, y);
+                }
+                this.dock_dirty = true;
+            }
+            return;
+        }
+        if (button != proto.BTN_LEFT) { return; }
+        if (pressed && this.ctx.is_open()) { this.ctx.close(); this.ctx_item = nil; }
+        if (pressed && this.is_dock_resize_zone(px, py)) {
+            this.dock_resizing = true;
+            this.dock_resize_start_size = this.dock_size;
+            this.dock_resize_start_yfb = this.d_h() - py;
+            this.pressed = -1;
+            this.update_dock_targets();
+        } else if (!pressed && this.dock_resizing) {
+            this.dock_resizing = false;
+            this.apply_dock_size(this.dock_size, true);
+            this.update_dock_targets();
+        } else if (!pressed && this.dragging) {
+            this.end_drag();
+        } else if (pressed) {
+            this.pressed = this.item_at(fx, fy);
+            this.press_c = c;
+            this.press_y = fy;
+        } else {
+            let i = this.item_at(fx, fy);
+            if (i >= 0 && i == this.pressed) { this.open(this.items[i]); }
+            this.pressed = -1;
+        }
+        this.dock_dirty = true;
+    }
+
+    // A drag and drop over the Dock: the icon under it, if the drag carries files, opens them.
+    // Returns the action to accept with.
+    func drop_over(x: int, y: int) -> int {
+        let k = this.conn.scale;
+        let c = this.centre_x(x);
+        let fy = f64(y) / f64(k);
+        // The Dock magnifies under a drag just as under the pointer
+        this.dock_hovering = true;
+        this.dock_hover_c = c;
+        this.dock_hover_y = fy;
+        this.update_dock_targets();
+        let i = -1;
+        if (this.drop_ok) { i = this.item_at(c + f64(this.win_w) * 0.5, fy); }
+        if (i != this.drop_idx) { this.drop_idx = i; this.dock_dirty = true; }
+        if (i >= 0) { return proto.DND_COPY; }
+        return 0;
+    }
+
+    func drop_leave() {
+        this.drop_idx = -1;
+        this.dock_hovering = false;
+        this.update_dock_targets();
+        this.dock_dirty = true;
+    }
+
+    func drop(x: int, y: int, mime: string, data: string) -> bool {
+        let a = this.drop_over(x, y);
+        let i = this.drop_idx;
+        this.drop_leave();
+        if (a == 0 || i < 0 || mime != "text/uri-list") { return false; }
+        let paths = display.uri_list_paths(data);
+        if (paths.len() == 0) { return false; }
+        let item = this.items[i];
+        let cmd: vector<string> = [item.app_id];
+        if (item.command.len() > 0) { cmd = [item.command[0]]; }
+        for p in paths { cmd.push(p); }
+        this.launch(item, cmd);
+        return true;
+    }
+
     func choose(i: int) -> error {
-        let menu = this.open_menu;
-        if (menu < 0 || i < 0) { return nil; }
-        let id = this.menus[menu].items[i].id;
+        let mi = this.open_menu;
+        if (mi < 0 || i < 0) { return nil; }
+        let id = this.menus[mi].items[i].id;
         let owner = this.menu_owner;
         this.close_popup();
         try this.draw_bar();
-        if (menu > 0) {
+        if (mi > 0) {
             if (owner >= 0) { try this.conn.menu_action(owner, id); }
             return nil;
         }
@@ -660,18 +1181,44 @@ class Shell {
         return this.bar.present();
     }
 
+    // The icon of `app`, drawn once at the Dock's size (mag false) or the magnified size
+    func icon_bitmap(app: string, mag: bool) -> IconBitmap {
+        if (!mag && this.icon_base.contains(app)) { return this.icon_base[app]; }
+        if (mag && this.icon_mag.contains(app)) { return this.icon_mag[app]; }
+        let sz = this.dock_size;
+        let mono = this.mono;
+        let big = this.big;
+        if (mag) { sz = this.mag_size(); mono = this.mono_mag; big = this.big_mag; }
+        let c = this.canvas(sz, sz);
+        c.clear(0);
+        draw_icon(c, mono, big, app, 0, 0, sz);
+        let b = new IconBitmap();
+        b.w = c.w;
+        b.px = c.px;
+        if (mag) { this.icon_mag[app] = b; } else { this.icon_base[app] = b; }
+        return b;
+    }
+
+    // Draws an item's icon with its top-left at (x, y) and `size` points a side. At rest the
+    // bitmap drawn at the Dock's size is copied 1:1 (crisp); magnified, the larger bitmap is
+    // resampled down to the exact size, so the artwork itself grows rather than being moved.
+    func paint_icon(c: paint.Canvas, app: string, x: f64, y: f64, size: f64, alpha: int, dim: int) {
+        let k = f64(this.conn.scale);
+        let mag = size > f64(this.dock_size) + 0.25;
+        blit_icon(c, this.icon_bitmap(app, mag), x * k, y * k, size * k, alpha, dim);
+    }
+
     func draw_dock() -> error {
         let k = this.conn.scale;
-        this.sync_dock_springs();
+        this.layout();
         let icon = this.d_icon();
         let headroom = this.d_headroom();
         let pad_top = this.d_pad_top();
         let pad_bot = this.d_pad_bot();
         let plate_h = this.d_plate_h();
         let dock_h = this.d_h();
-        let gap = this.d_gap();
-        let sep = this.d_sep();
-        let w = this.dock_width();
+        let base = this.d_base();
+        let w = this.win_w;
         if (w * k != this.dock.width || dock_h * k != this.dock.height) {
             try this.dock.resize(w * k, dock_h * k);
         }
@@ -679,39 +1226,57 @@ class Shell {
         c.clear(0);
         // Plate sits below transparent headroom; macOS-proportioned generous padding around icons
         c.round_rect(0, headroom, w, plate_h, f64(plate_h) * 0.30, u32(0xffffff), 20);
-        if (this.items.len() > this.pinned.len() && this.pinned.len() > 0) {
-            let sx = this.icon_x(this.pinned.len()) - gap / 2 - sep / 2 - 1;
-            c.round_rect(sx, headroom + pad_top + 4, 1, max(8, icon - 8), 0.0, u32(0x000000), 60);
+        if (this.has_sep) {
+            c.round_rect(int(this.sep_x), headroom + pad_top + 4, 1, max(8, icon - 8), 0.0, u32(0x000000), 60);
         }
         for (let i = 0; i < this.items.len(); i += 1) {
             let item = this.items[i];
-            let x = this.icon_x(i);
-            let sc = this.dock_scales[i].value;
-            let lift = int((sc - 1.0) * f64(icon) * 0.65 + 0.5);
+            if (item == this.ghost || (this.dragging && item == this.drag_item)) { continue; }
+            let alpha = int(fclamp(item.fade.value, 0.0, 1.0) * 255.0 + 0.5);
+            if (alpha <= 2) { continue; }
+            let lift = 0.0;
             if (item.app_id == this.dock_bounce_app) {
                 let p = this.dock_bounce_t;
-                let decay = exp(-p * 2.2);
-                lift += int(fabs(sin(p * 11.0)) * sf(18.0, icon) * decay + 0.5);
+                lift = fabs(sin(p * 11.0)) * sf(18.0, icon) * exp(-p * 2.2);
             }
-            let iy = headroom + pad_top - lift;
-            draw_icon(c, this, item.app_id, x, iy, icon);
-            if (i == this.pressed) { c.round_rect(x, iy, icon, icon, sf(11.0, icon), u32(0x000000), 70); }
+            let top = base - item.ls - lift + item.slide_y.value;
+            let dim = 256;
+            if (i == this.pressed) { dim = 180; }
+            if (i == this.drop_idx) { dim = 170; }
+            this.paint_icon(c, item.app_id, item.lx, top, item.ls, alpha, dim);
             if (this.running(item.app_id)) {
                 // Centred in the bottom padding below the icon
                 let dr = sf(2.1, icon);
                 if (dr < 1.8) { dr = 1.8; }
-                c.disc(f64(x) + f64(icon) / 2.0, f64(headroom + pad_top + icon) + f64(pad_bot) * 0.5, dr, u32(0x222226), 220);
+                c.disc(item.lx + item.ls / 2.0, base + f64(pad_bot) * 0.5, dr, u32(0x222226), alpha * 220 / 255);
             }
         }
-        // Floating glass tooltip pill above hovered Dock icon
-        if (!this.dock_resizing && this.dock_hover_idx >= 0 && this.dock_hover_idx < this.items.len()) {
-            let item = this.items[this.dock_hover_idx];
+        // An icon dropped outside the Dock fades out where it was let go
+        if (this.ghost != nil) {
+            let a = int(fclamp(this.ghost.fade.value, 0.0, 1.0) * 128.0);
+            if (a > 2) { this.paint_icon(c, this.ghost.app_id, this.ghost_x, this.ghost_y, this.ghost.ls, a, 256); }
+        }
+        // The dragged icon follows the pointer, over everything; translucent while a release
+        // would take it out of the Dock
+        if (this.dragging && this.drag_item != nil) {
+            let a = 255;
+            if (this.drag_out && !this.running(this.drag_item.app_id)) { a = 128; }
+            this.paint_icon(c, this.drag_item.app_id, this.drag_left(), this.drag_top(), this.drag_item.ls, a, 256);
+        }
+        // Floating glass tooltip pill above the hovered (or drop target) icon
+        let tip = -1;
+        if (this.drop_idx >= 0) { tip = this.drop_idx; }
+        else if (this.dock_hovering && !this.dock_resizing && !this.dragging && !this.ctx.is_open()) {
+            tip = this.item_at(this.dock_hover_c + f64(w) * 0.5, this.dock_hover_y);
+        }
+        if (tip >= 0 && tip < this.items.len()) {
+            let item = this.items[tip];
             let tw = c.text_width(this.sans, item.label) + 18;
             let th = 22;
-            let tx = this.icon_x(this.dock_hover_idx) + icon / 2 - tw / 2;
+            let tx = int(item.lx + item.ls * 0.5) - tw / 2;
             if (tx < 2) { tx = 2; }
             if (tx + tw > w - 2) { tx = w - 2 - tw; }
-            let ty = max(2, headroom - th - 14);
+            let ty = max(2, int(base - item.ls) - th - 6);
             c.round_rect(tx, ty, tw, th, 7.0, u32(0x1e2028), 195);
             let _ = c.text(this.sans, tx + 9, ty + (th - c.line_height(this.sans)) / 2, u32(0xffffff), 245, item.label);
         }
@@ -722,9 +1287,8 @@ class Shell {
     // ---- the main loop ----
 
     func run() -> error {
-        this.dock_hover_x = -1.0;
-        this.dock_hover_idx = -1;
         this.dock_last_t = anim.now_sec();
+        this.started = true;
         while (true) {
             let wait = int((60 - std.time() % 60) * 1000);
             if (this.dock_anim_active()) { wait = 16; }
@@ -773,17 +1337,20 @@ class Shell {
                             if (!scale_changed) { let _ = this.reload_icon_fonts(); }
                         }
                         this.reduce_motion = settings.parse_bool(conf["reduce_motion"], false);
-                        for sp in this.dock_scales { sp.reduce_motion = this.reduce_motion; }
+                        for it in this.items { this.set_item_motion(it); }
+                        for it in this.pinned { this.set_item_motion(it); }
                         let _ = this.sync_timezone();
                         let bh = BAR_H * this.cur_scale;
                         if (width != this.bar.width || bh != this.bar.height) {
                             try this.bar.resize(width, bh);
                         }
+                        this.update_dock_targets();
                         bar_dirty = true;
                         dock_dirty = true;
                     }
                     case Close(win) {
                         // The window server closes menus on a click elsewhere or Escape
+                        if (this.ctx.owns(win)) { this.ctx.close(); this.ctx_item = nil; dock_dirty = true; }
                         if (this.popup != nil && win == this.popup.id) { this.close_popup(); bar_dirty = true; }
                         if (this.about != nil && win == this.about.id) {
                             let _ = this.about.destroy();
@@ -793,11 +1360,14 @@ class Shell {
                     case PointerEnter(win, x, y) { try this.pointer(win, x, y); }
                     case PointerMotion(win, x, y) { try this.pointer(win, x, y); }
                     case PointerLeave(win) {
-                        if (win == this.dock.id && (this.dock_hover_x >= 0.0 || this.dock_hover_idx >= 0)) {
-                            this.dock_hover_x = -1.0;
-                            this.dock_hover_idx = -1;
+                        if (win == this.dock.id && this.dock_hovering && !this.dragging) {
+                            this.dock_hovering = false;
                             this.update_dock_targets();
                             dock_dirty = true;
+                        }
+                        if (this.ctx.owns(win) && this.ctx.hover >= 0) {
+                            this.ctx.hover = -1;
+                            this.ctx.draw();
                         }
                         if (this.popup != nil && win == this.popup.id && this.hover >= 0) {
                             this.hover = -1;
@@ -806,6 +1376,10 @@ class Shell {
                     }
                     case PointerButton(win, button, pressed, x, y) {
                         let k = this.conn.scale;
+                        if (this.ctx.owns(win)) {
+                            if (button == proto.BTN_LEFT && pressed) { this.ctx_choose(this.ctx.on_button(button, pressed, x, y)); }
+                            continue;
+                        }
                         if (win == this.bar.id && button == proto.BTN_LEFT && pressed) {
                             let i = this.menu_at(x / k);
                             if (i >= 0) { try this.open_popup(i); }
@@ -813,46 +1387,60 @@ class Shell {
                         if (this.popup != nil && win == this.popup.id && button == proto.BTN_LEFT && !pressed) {
                             try this.choose(this.popup_item(x / k, y / k));
                         }
-                        if (win == this.dock.id && button == proto.BTN_LEFT) {
-                            let k = this.conn.scale;
-                            let px = x / k;
-                            let py = y / k;
-                            if (pressed && this.is_dock_resize_zone(px, py)) {
-                                this.dock_resizing = true;
-                                this.dock_resize_start_size = this.dock_size;
-                                this.dock_resize_start_yfb = this.d_h() - py;
-                                this.dock_hover_idx = -1;
-                                this.pressed = -1;
-                                dock_dirty = true;
-                            } else if (!pressed && this.dock_resizing) {
-                                this.dock_resizing = false;
-                                this.apply_dock_size(this.dock_size, true);
-                                dock_dirty = true;
-                            } else {
-                                let i = this.item_at(px, py);
-                                if (pressed) { this.pressed = i; }
-                                else {
-                                    if (i >= 0 && i == this.pressed) { this.open(this.items[i]); }
-                                    this.pressed = -1;
-                                }
-                                dock_dirty = true;
-                            }
+                        if (win == this.dock.id) { this.dock_button(button, pressed, x, y); }
+                    }
+                    case DesktopButton(button, x, y) {
+                        if (button == proto.BTN_RIGHT) {
+                            this.open_desktop_menu(x, y);
+                            bar_dirty = true;
+                        } else if (this.ctx.is_open()) {
+                            this.ctx.close();
+                            this.ctx_item = nil;
                         }
                     }
+                    case Key(win, code, pressed, _, _) {
+                        if (this.ctx.owns(win)) { this.ctx_choose(this.ctx.on_key(code, pressed)); }
+                    }
                     case Scroll(win, _, dy) {
-                        if (win == this.dock.id && dy != 0) {
+                        if (win == this.dock.id && dy != 0 && !this.dragging) {
                             this.apply_dock_size(this.dock_size + dy * 4, true);
+                            this.update_dock_targets();
                             dock_dirty = true;
                         }
+                    }
+                    case DragEnter(w, x, y, _, _, _, mimes) {
+                        if (w != this.dock.id) { continue; }
+                        this.drop_ok = false;
+                        for m in mimes.split("\n") {
+                            if (m.trim() == "text/uri-list") { this.drop_ok = true; }
+                        }
+                        let _ = this.conn.drag_accept(w, "text/uri-list", this.drop_over(x, y));
+                    }
+                    case DragMotion(w, x, y, _) {
+                        if (w != this.dock.id) { continue; }
+                        let _ = this.conn.drag_accept(w, "text/uri-list", this.drop_over(x, y));
+                    }
+                    case DragLeave(w) {
+                        if (w == this.dock.id) { this.drop_leave(); }
+                    }
+                    case DragDrop(w, x, y, _, mime, data, file_fd) {
+                        // The programs get paths, not the descriptor
+                        if (file_fd >= 0) { let _ = sys.close(file_fd); }
+                        if (w != this.dock.id) { continue; }
+                        let _ = this.conn.drag_finish(w, this.drop(x, y, mime, data));
                     }
                     default { }
                 }
             }
+            if (this.dock_dirty) { dock_dirty = true; this.dock_dirty = false; }
             if (std.time() / 60 != this.minute) {
                 let _ = this.sync_timezone();
                 bar_dirty = true;
             }
-            if (this.update_items()) { dock_dirty = true; }
+            if (this.update_items()) {
+                this.update_dock_targets();
+                dock_dirty = true;
+            }
             if (this.step_dock_anims(dt)) { dock_dirty = true; }
             if (bar_dirty) { try this.draw_bar(); }
             if (dock_dirty) { try this.draw_dock(); }
@@ -866,9 +1454,117 @@ class Shell {
     }
 }
 
+// Starts a program without waiting for it (the main loop reaps it)
+func start_program(args: vector<string>) {
+    let _, err = os.start(args, nil, nil);
+    if (err != nil) { eprintln("vshell:", err); }
+}
+
+// Makes "untitled folder" (or "untitled folder 2", 3, ...) on the Desktop, or in the home
+// directory when there is no Desktop folder
+func new_folder() {
+    let home = os.env("HOME");
+    if (home.len() == 0) { home = "/"; }
+    let dir = home + "/Desktop";
+    if (!os.is_dir(dir)) { dir = home; }
+    for (let n = 1; n < 1000; n += 1) {
+        let name = "untitled folder";
+        if (n > 1) { name = f"untitled folder {n}"; }
+        let path = dir + "/" + name;
+        if (os.exists(path)) { continue; }
+        let err = os.mkdir(path);
+        if (err != nil) { eprintln("vshell:", err); }
+        return;
+    }
+}
+
+// ---- compositing icon bitmaps ----
+
+func min(a: int, b: int) -> int { if (a < b) { return a; } return b; }
+
+func texel(b: IconBitmap, x: int, y: int) -> u32 {
+    if (x < 0 || y < 0 || x >= b.w || y >= b.w) { return u32(0); }
+    return b.px[y * b.w + x];
+}
+
+// A premultiplied pixel at opacity alpha (0..255), its colour scaled by dim (256 = as is)
+func tint(p: u32, alpha: int, dim: int) -> u32 {
+    if (alpha >= 255 && dim >= 256) { return p; }
+    let a = int((p >> 24) & u32(0xff));
+    let r = int((p >> 16) & u32(0xff));
+    let g = int((p >> 8) & u32(0xff));
+    let b = int(p & u32(0xff));
+    if (dim < 256) { r = r * dim >> 8; g = g * dim >> 8; b = b * dim >> 8; }
+    if (alpha < 255) { a = a * alpha / 255; r = r * alpha / 255; g = g * alpha / 255; b = b * alpha / 255; }
+    return (u32(a) << 24) | (u32(r) << 16) | (u32(g) << 8) | u32(b);
+}
+
+// Composites bitmap b over c with its top-left at (x, y) and `size` pixels a side: copied when
+// the sizes match, else bilinear-resampled (premultiplied, so edges blend without fringes)
+func blit_icon(c: paint.Canvas, b: IconBitmap, x: f64, y: f64, size: f64, alpha: int, dim: int) {
+    if (size < 1.0 || alpha <= 0 || b.w <= 0) { return; }
+    if (fabs(size - f64(b.w)) < 0.5) {
+        let ox = int(floor(x + 0.5));
+        let oy = int(floor(y + 0.5));
+        for (let j = max(0, -oy); j < b.w && oy + j < c.h; j += 1) {
+            let row = (oy + j) * c.w;
+            for (let i = max(0, -ox); i < b.w && ox + i < c.w; i += 1) {
+                let s = b.px[j * b.w + i];
+                if (s == u32(0)) { continue; }
+                c.px[row + ox + i] = paint.over(tint(s, alpha, dim), c.px[row + ox + i]);
+            }
+        }
+        return;
+    }
+    let inv = f64(b.w) / size;
+    let x0 = max(0, int(floor(x)));
+    let x1 = min(c.w, int(ceil(x + size)));
+    let y0 = max(0, int(floor(y)));
+    let y1 = min(c.h, int(ceil(y + size)));
+    if (x1 <= x0 || y1 <= y0) { return; }
+    // Source column and its fraction (of 256) for every destination column
+    let cu = vector<int>(x1 - x0, 0);
+    let cf = vector<int>(x1 - x0, 0);
+    for (let dx = x0; dx < x1; dx += 1) {
+        let u = (f64(dx) + 0.5 - x) * inv - 0.5;
+        let fl = floor(u);
+        cu[dx - x0] = int(fl);
+        cf[dx - x0] = int((u - fl) * 256.0);
+    }
+    for (let dy = y0; dy < y1; dy += 1) {
+        let v = (f64(dy) + 0.5 - y) * inv - 0.5;
+        let fl = floor(v);
+        let iv = int(fl);
+        let fv = int((v - fl) * 256.0);
+        if (iv < -1 || iv >= b.w) { continue; }
+        let row = dy * c.w;
+        for (let dx = x0; dx < x1; dx += 1) {
+            let iu = cu[dx - x0];
+            let fu = cf[dx - x0];
+            let p00 = texel(b, iu, iv);
+            let p10 = texel(b, iu + 1, iv);
+            let p01 = texel(b, iu, iv + 1);
+            let p11 = texel(b, iu + 1, iv + 1);
+            if ((p00 | p10 | p01 | p11) == u32(0)) { continue; }
+            let w00 = (256 - fu) * (256 - fv);
+            let w10 = fu * (256 - fv);
+            let w01 = (256 - fu) * fv;
+            let w11 = fu * fv;
+            let out = u32(0);
+            for (let sh = 0; sh < 32; sh += 8) {
+                let ch = int((p00 >> u32(sh)) & u32(0xff)) * w00 + int((p10 >> u32(sh)) & u32(0xff)) * w10
+                       + int((p01 >> u32(sh)) & u32(0xff)) * w01 + int((p11 >> u32(sh)) & u32(0xff)) * w11;
+                out = out | (u32((ch + 32768) >> 16) << u32(sh));
+            }
+            c.px[row + dx] = paint.over(tint(out, alpha, dim), c.px[row + dx]);
+        }
+    }
+}
+
+// ---- icons: original artwork, scaled proportionally to `icon` points ----
 // ---- icons: original artwork, scaled proportionally to `icon` points ----
 
-func draw_icon(c: paint.Canvas, s: Shell, app: string, x: int, y: int, icon: int) {
+func draw_icon(c: paint.Canvas, mono: text.Font, big: text.Font, app: string, x: int, y: int, icon: int) {
     let fx = f64(x);
     let fy = f64(y);
     let mid = f64(icon) / 2.0;
@@ -878,7 +1574,7 @@ func draw_icon(c: paint.Canvas, s: Shell, app: string, x: int, y: int, icon: int
     if (app == "vterm") {
         c.round_rect_shaded(x, y, icon, icon, r, u32(0x3a3d44), u32(0x15171b), 255);
         c.round_rect(x + si(4, icon), y + si(4, icon), icon - si(8, icon), si(7, icon), sf(3.0, icon), u32(0xffffff), 30);
-        let _ = c.text(s.mono, x + si(9, icon), y + si(15, icon), u32(0x7ee787), 255, ">_");
+        let _ = c.text(mono, x + si(9, icon), y + si(15, icon), u32(0x7ee787), 255, ">_");
     } else if (app == "vclock") {
         c.round_rect_shaded(x, y, icon, icon, r, u32(0xfafafa), u32(0xd9dbe0), 255);
         c.disc(fx + mid, fy + mid, sf(19.0, icon), u32(0x1f2023), 255);
@@ -958,7 +1654,7 @@ func draw_icon(c: paint.Canvas, s: Shell, app: string, x: int, y: int, icon: int
         c.round_rect_shaded(x, y, icon, icon, r, u32(0x9aa0aa), u32(0x5d636e), 255);
         let letter = "?";
         if (app.len() > 0) { letter = app.substr(0, 1).to_upper(); }
-        let _ = c.text(s.big, x + (icon - c.text_width(s.big, letter)) / 2, y + (icon - c.line_height(s.big)) / 2,
+        let _ = c.text(big, x + (icon - c.text_width(big, letter)) / 2, y + (icon - c.line_height(big)) / 2,
                        u32(0xffffff), 255, letter);
     }
 }
@@ -996,7 +1692,8 @@ func start() -> error {
     s.open_menu = -1;
     s.hover = -1;
     s.menu_owner = -1;
-    s.load_dock();
+    s.drop_idx = -1;
+    s.dock_bounce_app = "";
     // At boot the window server may still be starting: try for a few seconds
     let conn, cerr = display.connect();
     for (let i = 0; i < 50 && cerr != nil; i += 1) {
@@ -1014,13 +1711,16 @@ func start() -> error {
     s.reduce_motion = settings.parse_bool(conf["reduce_motion"], false);
     s.dock_size = settings.parse_dock_size(conf["dock_size"]);
     s.dock_last_saved = s.dock_size;
+    s.load_dock();
     try s.reload_fonts();
+    s.ctx = new menu.ContextMenu(conn, s.sans);
     s.bar = try s.conn.create_window(s.conn.width, BAR_H * k, "Menu Bar");
     try s.bar.set_scale(k);
     try s.bar.set_role(proto.ROLE_MENU_BAR);
     try s.bar.set_alpha(true);
     let _ = s.update_items();
-    s.dock = try s.conn.create_window(s.dock_width() * k, s.d_h() * k, "Dock");
+    s.layout();
+    s.dock = try s.conn.create_window(s.win_w * k, s.d_h() * k, "Dock");
     try s.dock.set_scale(k);
     try s.dock.set_role(proto.ROLE_DOCK);
     try s.dock.set_alpha(true);

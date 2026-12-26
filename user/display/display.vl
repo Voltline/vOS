@@ -41,6 +41,126 @@ pub enum Event {
     Screen(width: int, height: int),                    // the screen changed size
     ToplevelMenus(handle: int, menus: string),          // a window's menus, as set_menus() gives them
     Menu(window: int, item: int),                       // the user chose item `item` of set_menus()
+    // Drag and drop. A target answers DragEnter and each DragMotion with drag_accept(), and a
+    // DragDrop with drag_finish(). mimes has one type per line.
+    DragEnter(window: int, x: int, y: int, actions: int, action: int, count: int, mimes: string),
+    DragMotion(window: int, x: int, y: int, action: int),   // action: proto.DND_COPY while Alt is held
+    DragLeave(window: int),
+    DragDrop(window: int, x: int, y: int, action: int, mime: string, data: string, file_fd: int),  // file_fd: the
+                                                        // first file, opened by the source, or -1; the program closes it
+    DragEnded(window: int, accepted: bool, action: int),    // to the source: how its drag ended
+    DesktopButton(button: int, x: int, y: int),         // a press on the bare desktop (screen pixels), to
+                                                        // programs with a menu bar window
+}
+
+// What a drag carries: start one with Connection.start_drag()
+pub class Drag {
+    let mimes: vector<string>;
+    let data: vector<string>;
+    let actions: int;       // proto.DND_COPY | proto.DND_MOVE
+    let count: int;         // items, for the badge on the icon
+    let icon: vector<u32>;  // premultiplied ARGB, icon_w * icon_h, in the window's buffer pixels
+    let icon_w: int;
+    let icon_h: int;
+    let hot_x: int;         // where the pointer holds the icon
+    let hot_y: int;
+    let file_fd: int;       // read-only descriptor of the first file of text/uri-list, or -1
+
+    Drag(actions: int) {
+        this.mimes = [];
+        this.data = [];
+        this.actions = actions;
+        this.count = 1;
+        this.icon = [];
+        this.file_fd = -1;
+    }
+
+    // Offers the data as one type, such as "text/uri-list" or "text/plain;charset=utf-8"
+    func offer(mime: string, data: string) -> Drag {
+        this.mimes.push(mime);
+        this.data.push(data);
+        return this;
+    }
+
+    func with_icon(pixels: vector<u32>, w: int, h: int, hot_x: int, hot_y: int) -> Drag {
+        this.icon = pixels;
+        this.icon_w = w;
+        this.icon_h = h;
+        this.hot_x = hot_x;
+        this.hot_y = hot_y;
+        return this;
+    }
+}
+
+// A memfd holding bytes, sealed so the reader can trust its size
+func sealed_memfd(name: string, bytes: span<readonly byte>) -> (int, error) {
+    let fd = try sys.memfd_create(name, sys.MFD_ALLOW_SEALING);
+    let off = 0;
+    let n = bytes.len();
+    while (off < n) {
+        let w, err = sys.write(fd, bytes.span(off, n - off));
+        if (err != nil || w <= 0) { let _ = sys.close(fd); return -1, error("display: cannot write a memfd"); }
+        off += w;
+    }
+    let _ = sys.add_seals(fd, sys.F_SEAL_SHRINK | sys.F_SEAL_GROW | sys.F_SEAL_WRITE);
+    return fd, nil;
+}
+
+// The paths of a text/uri-list: file:// URIs, percent-decoded; comments and other schemes skipped
+pub func uri_list_paths(list: string) -> vector<string> {
+    let out: vector<string> = [];
+    for line in list.split("\n") {
+        let l = line.trim();
+        if (l.len() < 8 || l.substr(0, 7) != "file://") { continue; }
+        let rest = l.substr(7, l.len() - 7);
+        if (rest.substr(0, 1) != "/") {
+            let slash = rest.find("/");
+            if (slash < 0) { continue; }
+            rest = rest.substr(slash, rest.len() - slash);    // file://host/path
+        }
+        out.push(percent_decode(rest));
+    }
+    return out;
+}
+
+// A text/uri-list for paths: one file:// URI per line, unsafe bytes percent-encoded
+pub func uri_list(paths: vector<string>) -> string {
+    let out: vector<byte> = [];
+    let hex = "0123456789ABCDEF".bytes();
+    for p in paths {
+        for b in "file://".bytes() { out.push(b); }
+        for b in p.bytes() {
+            let c = int(b);
+            let plain = (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a)
+                        || c == 0x2f || c == 0x2d || c == 0x2e || c == 0x5f || c == 0x7e;
+            if (plain) { out.push(b); }
+            else { out.push(byte(0x25)); out.push(hex[c >> 4]); out.push(hex[c & 15]); }
+        }
+        out.push(byte(13));
+        out.push(byte(10));
+    }
+    return string(out.span());
+}
+
+func hex_value(c: int) -> int {
+    if (c >= 0x30 && c <= 0x39) { return c - 0x30; }
+    if (c >= 0x41 && c <= 0x46) { return c - 0x41 + 10; }
+    if (c >= 0x61 && c <= 0x66) { return c - 0x61 + 10; }
+    return -1;
+}
+
+func percent_decode(s: string) -> string {
+    let b = s.bytes();
+    let out: vector<byte> = [];
+    for (let i = 0; i < b.len(); i += 1) {
+        if (b[i] == byte(0x25) && i + 2 < b.len()) {
+            let hi = hex_value(int(b[i + 1]));
+            let lo = hex_value(int(b[i + 2]));
+            if (hi >= 0 && lo >= 0) { out.push(byte(hi * 16 + lo)); i += 2; continue; }
+        }
+        out.push(b[i]);
+    }
+    return string(out.span());
 }
 
 pub class Connection {
@@ -130,6 +250,67 @@ pub class Connection {
         return this.send(new proto.Message(proto.DISPLAY, proto.ACTIVATE).arg(handle));
     }
 
+    // Asks another program's window to close, as its close button would (for docks)
+    func close_toplevel(handle: int) -> error {
+        return this.send(new proto.Message(proto.DISPLAY, proto.CLOSE_TOPLEVEL).arg(handle));
+    }
+
+    // Starts dragging from win. Call it while the left button pressed on win is still held, once
+    // the pointer has moved a few pixels; the window then gets no pointer events until DragEnded.
+    // drag.file_fd stays the caller's to close.
+    func start_drag(win: Window, drag: Drag) -> error {
+        let n = drag.icon_w * drag.icon_h;
+        let m = new proto.Message(proto.DISPLAY, proto.START_DRAG).arg(win.id).arg(drag.actions).arg(drag.count)
+                    .arg(drag.hot_x).arg(drag.hot_y);
+        let icon_fd = -1;
+        if (n > 0 && drag.icon.len() >= n && drag.icon_w <= proto.MAX_DRAG_ICON && drag.icon_h <= proto.MAX_DRAG_ICON) {
+            let bytes = vector<byte>(n * 4, 0);
+            let s = bytes.span();
+            for (let i = 0; i < n; i += 1) { s.write_u32(i * 4, drag.icon[i]); }
+            icon_fd = try sealed_memfd("drag-icon", bytes.span());
+            m.arg(drag.icon_w).arg(drag.icon_h);
+        } else {
+            m.arg(0).arg(0);
+        }
+        let mimes = "";
+        for (let i = 0; i < drag.mimes.len(); i += 1) {
+            if (i > 0) { mimes += "\n"; }
+            mimes += drag.mimes[i];
+        }
+        m.text(mimes);
+        if (icon_fd >= 0) { m.fd(icon_fd); }
+        let err = this.send(m);
+        if (icon_fd >= 0) { let _ = sys.close(icon_fd); }
+        if (err != nil) { return err; }
+        for (let i = 0; i < drag.mimes.len() && i < drag.data.len(); i += 1) {
+            let bytes = drag.data[i].bytes();
+            let d = new proto.Message(proto.DISPLAY, proto.DRAG_SET_DATA).text(drag.mimes[i]).arg(bytes.len());
+            let fd = -1;
+            if (bytes.len() > 0) {
+                fd = try sealed_memfd("drag-data", bytes.span());
+                d.fd(fd);
+            }
+            if (drag.mimes[i] == "text/uri-list" && drag.file_fd >= 0) { d.fd(drag.file_fd); }
+            let serr = this.send(d);
+            if (fd >= 0) { let _ = sys.close(fd); }
+            if (serr != nil) { return serr; }
+        }
+        return nil;
+    }
+
+    // A drop target's answer to DragEnter and DragMotion: the type and action it would take
+    // (action 0: it would refuse a drop here)
+    func drag_accept(window: int, mime: string, action: int) -> error {
+        return this.send(new proto.Message(proto.DISPLAY, proto.DRAG_ACCEPT).arg(window).arg(action).text(mime));
+    }
+
+    // A drop target is done with a DragDrop; the source learns it from DragEnded
+    func drag_finish(window: int, accepted: bool) -> error {
+        let ok = 0;
+        if (accepted) { ok = 1; }
+        return this.send(new proto.Message(proto.DISPLAY, proto.DRAG_FINISH).arg(window).arg(ok));
+    }
+
     // Waits up to timeout_ms (-1: forever, 0: not at all) for events and returns them
     func events(timeout_ms: int) -> (vector<Event>, error) {
         let deadline: i64 = -1;
@@ -177,7 +358,9 @@ pub class Connection {
             if (r.bad) { err = error("display: malformed message from the server"); }
             else { err = this.handle(r, fds, count); }
         }
-        for (let i = 0; i < count; i += 1) { let _ = sys.close(fds[i]); }
+        for (let i = 0; i < count; i += 1) {
+            if (fds[i] >= 0) { let _ = sys.close(fds[i]); }
+        }
         return err;
     }
 
@@ -219,6 +402,11 @@ pub class Connection {
             } else if (r.opcode == proto.TOPLEVEL_MENUS) {
                 let handle = r.next_int();
                 this.pending.push(Event.ToplevelMenus(handle: handle, menus: r.next_text()));
+            } else if (r.opcode == proto.DESKTOP_BUTTON) {
+                let button = r.next_int();
+                let _ = r.next_int();
+                let x = r.next_int();
+                this.pending.push(Event.DesktopButton(button: button, x: x, y: r.next_int()));
             } else if (r.opcode == proto.SCREEN) {
                 this.width = r.next_int();
                 this.height = r.next_int();
@@ -274,6 +462,44 @@ pub class Connection {
             this.pending.push(Event.Scroll(window: id, dx: dx, dy: r.next_int()));
         } else if (op == proto.MENU) {
             this.pending.push(Event.Menu(window: id, item: r.next_int()));
+        } else if (op == proto.DRAG_ENTER) {
+            let x = r.next_int();
+            let y = r.next_int();
+            let actions = r.next_int();
+            let action = r.next_int();
+            let n = r.next_int();
+            this.pending.push(Event.DragEnter(window: id, x: x, y: y, actions: actions, action: action, count: n, mimes: r.next_text()));
+        } else if (op == proto.DRAG_MOTION) {
+            let x = r.next_int();
+            let y = r.next_int();
+            this.pending.push(Event.DragMotion(window: id, x: x, y: y, action: r.next_int()));
+        } else if (op == proto.DRAG_LEAVE) {
+            this.pending.push(Event.DragLeave(window: id));
+        } else if (op == proto.DRAG_DROP) {
+            let x = r.next_int();
+            let y = r.next_int();
+            let action = r.next_int();
+            let mime = r.next_text();
+            let n = r.next_int();
+            let data = "";
+            let at = 0;
+            if (n > 0 && n <= proto.MAX_DRAG_DATA && count > 0) {
+                let m, merr = sys.mmap(fds[0], i64(n), sys.PROT_READ, sys.MAP_SHARED, 0);
+                if (merr == nil) {
+                    data = string(m.bytes().span(0, n));
+                    m.unmap();
+                }
+                at = 1;
+            }
+            let file_fd = -1;
+            if (count > at) {
+                file_fd = fds[at];
+                fds[at] = -1;      // the program's now
+            }
+            this.pending.push(Event.DragDrop(window: id, x: x, y: y, action: action, mime: mime, data: data, file_fd: file_fd));
+        } else if (op == proto.DRAG_ENDED) {
+            let ok = r.next_int() != 0;
+            this.pending.push(Event.DragEnded(window: id, accepted: ok, action: r.next_int()));
         } else if (op == proto.KEY) {
             let code = r.next_int();
             let pressed = r.next_int() != 0;

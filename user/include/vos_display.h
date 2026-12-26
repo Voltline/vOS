@@ -32,7 +32,17 @@ enum vd_event_type {
     VD_SCROLL,          // dx, dy in wheel steps, positive is right and down
     VD_KEY,             // code (evdev KEY_*), pressed (2: a repeat), ch (Unicode, 0 if none), mods (VD_MOD_*)
     VD_FRAME,           // time: the last vd_present() is on screen; a good moment to draw the next
+    // Drag and drop: answer VD_DRAG_ENTER and each VD_DRAG_MOTION with vd_drag_accept(), and
+    // VD_DRAG_DROP with vd_drag_finish(). Strings stay valid until the next vd_next_event().
+    VD_DRAG_ENTER,      // x, y, actions offered, action preferred, count (items), text (mimes, one per line)
+    VD_DRAG_MOTION,     // x, y, action
+    VD_DRAG_LEAVE,
+    VD_DRAG_DROP,       // x, y, action, mime, text (the data), length, file_fd (the first file or -1; yours to close)
+    VD_DRAG_ENDED,      // to the source: accepted, action
 };
+
+#define VD_DND_COPY 1
+#define VD_DND_MOVE 2
 
 #define VD_BTN_LEFT   0x110
 #define VD_BTN_RIGHT  0x111
@@ -53,6 +63,11 @@ typedef struct vd_event {
     int dx, dy;
     int focused;
     uint32_t time;
+    int action, actions, count, accepted;   // drag and drop
+    const char *mime;
+    const char *text;
+    int length;
+    int file_fd;
 } vd_event;
 
 // Connects to $VOS_DISPLAY, else /run/vos-display for root, else /tmp/vos-display-<uid>.
@@ -93,6 +108,17 @@ int vd_present(vd_window *w);
 // True while the server still holds the last presented frame (a later vd_present() then waits
 // for it). Programs that draw as fast as they can wait for it to clear, through vd_next_event().
 int vd_busy(vd_window *w);
+
+// Drag and drop. vd_start_drag() is called while the left button pressed on w is held, once the
+// pointer moved a few pixels: it offers n types (mimes[i] with data[i] of lengths[i] bytes) and
+// the actions (VD_DND_*). file_fd: a read-only descriptor of the first file of text/uri-list, or
+// -1; it stays the caller's. A VD_DRAG_ENDED event tells how the drag went.
+int vd_start_drag(vd_window *w, int actions, int count, int n, const char *const *mimes,
+                  const char *const *data, const int *lengths, int file_fd);
+// A target's answer to VD_DRAG_ENTER and VD_DRAG_MOTION (action 0: it would refuse a drop)
+int vd_drag_accept(vd_window *w, const char *mime, int action);
+// A target is done with VD_DRAG_DROP
+int vd_drag_finish(vd_window *w, int accepted);
 
 // Waits up to timeout_ms (-1: forever) for an event: 1 with *ev filled in, 0 on timeout,
 // -1 with errno set when the connection failed.

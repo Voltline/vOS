@@ -803,6 +803,43 @@ def ws_gone(_port: int) -> str:
 _QCODES = {" ": "spc", "\n": "ret", "-": "minus", "/": "slash", ".": "dot"}
 
 
+def dnd_check(_port: int) -> str:
+    """Drag and drop between two windows, then Alt+Tab back to the one below."""
+    src, dst = "cc5500", "00aa55"
+    at = _screen_until(lambda at: at(5, 5) and any(at(x, y) == dst for x in range(0, 1280, 8) for y in range(30, 700, 8)))
+    sp = [(x, y) for y in range(30, 700, 2) for x in range(0, 1280, 2) if at(x, y) == src]
+    dp = [(x, y) for y in range(30, 700, 2) for x in range(0, 1280, 2) if at(x, y) == dst]
+    if not sp or not dp:
+        return f"echo DND=nowindows:{len(sp)},{len(dp)}; echo DNDDONE\n"
+    sx, sy = sp[0][0] + 6, sp[0][1] + 6
+    # The press raises the source, so aim at the target's bottom right, which the source leaves bare
+    tx, ty = max(dp, key=lambda p: p[0] + p[1])
+    tx, ty = tx - 12, ty - 12
+    # Slowly, so the press is still held when the program asks for the drag
+    qmp(_pointer(sx, sy))
+    time.sleep(0.3)
+    qmp(_button(True))
+    time.sleep(0.3)
+    for i in range(1, 4):
+        qmp(_pointer(sx + 4 * i, sy + 4 * i))
+        time.sleep(0.3)
+    for i in range(1, 9):
+        qmp(_pointer(sx + 12 + (tx - sx - 12) * i // 8, sy + 12 + (ty - sy - 12) * i // 8))
+        time.sleep(0.15)
+    time.sleep(0.5)
+    qmp(_button(False))
+    time.sleep(1.5)
+    # Alt+Tab, and letting go: the source window comes up over the target
+    # A point of the source's content that the target covers
+    hidden = (sp[0][0] + 200, sp[0][1] + 180)
+    if at(*hidden) != dst:
+        return f"echo ALTTAB=notcovered:{at(*hidden)}; busybox killall wsdemo; sleep 1; echo DNDDONE\n"
+    _chord("alt", "tab")
+    at = _screen_until(lambda at: at(*hidden) == src)
+    switched = "raised" if at(*hidden) == src else f"stayed:{at(*hidden)}"
+    return f"echo ALTTAB={switched}; busybox killall wsdemo; sleep 1; echo DNDDONE\n"
+
+
 def _type(text: str) -> None:
     """Types text (lower case letters, digits, and _QCODES) on the virtio keyboard."""
     for c in text:
@@ -1039,7 +1076,10 @@ GUI_COMMANDS = [
     ("WSMOVED", ws_resize),
     ("WS CONFIGURE 420x250", ws_close),
     ("WS CLOSE", ws_gone),
-    ("WSGONE", "vitra_obj /usr/share/vitra/models/knot.glb --seconds 1; vitra_showcase --seconds 1; vitra_tunnel --seconds 1; vitra_cube_vl --msaa --seconds 5 & sleep 2; echo CUBEREADY\n"),
+    ("WSGONE", "wsdemo --dnd source --color cc5500 --size 300x220 --seconds 60 & sleep 1; "
+               "wsdemo --dnd target --color 00aa55 --size 300x220 --seconds 60 & sleep 3; echo DNDREADY\n"),
+    ("DNDREADY\r\n", dnd_check),
+    ("DNDDONE\r\n", "vitra_obj /usr/share/vitra/models/knot.glb --seconds 1; vitra_showcase --seconds 1; vitra_tunnel --seconds 1; vitra_cube_vl --msaa --seconds 5 & sleep 2; echo CUBEREADY\n"),
     ("CUBEREADY\r\n", cube_check),
     ("WSC DONE", "; ".join(f"echo '{line}' >> /tmp/vd.c" for line in WS_HELLO) +
                  "; cc /tmp/vd.c -lvosdisplay -lfreetype -o /tmp/vd && /tmp/vd\n"),
@@ -1065,7 +1105,9 @@ GUI_REQUIRED = ["[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[TEST] fbtest draw: 
                 "vdisplay: listening on /run/vos-display, display 1280x800, 2 input devices", "srw-rw-rw-",
                 "WS CONNECTED 1280x800", "WSSHOT content=336699", "label=text", "WS ENTER", "WS BUTTON 272 true",
                 "WS KEY 30 true 97 0", "WSMOVED old=wallpaper new=336699", "WS CONFIGURE 420x250",
-                "WSRESIZED inside=336699 outside=wallpaper", "WS CLOSE", "WSGONE=42", "knot.glb: 4320 vertices, 8640 triangles", "vitra_showcase: ready", "vitra_tunnel: ready", "cube: ready", "CUBESHOT=orange", "VITRA WINDOW READY", "WSC CONNECTED 1280x800",
+                "WSRESIZED inside=336699 outside=wallpaper", "WS CLOSE", "WSGONE=42",
+                "WS DRAGSTART true", "WS DRAGENTER 2", "WS DROP text/plain;charset=utf-8 wsdemo-dnd 2", "WS DRAGENDED true 2",
+                "ALTTAB=raised", "knot.glb: 4320 vertices, 8640 triangles", "vitra_showcase: ready", "vitra_tunnel: ready", "cube: ready", "CUBESHOT=orange", "VITRA WINDOW READY", "WSC CONNECTED 1280x800",
                 "WSC DONE 100 frames", "VDHELLO=1280x800 text=48 sans=36/21",
                 "VTSHOT=red", "VTIN=vterm-in", "HTOP=colour", "VTPASTE=history",
                 "SDL driver=vosdisplay window=400x300 display=1280x800", "SDLWIN=42",

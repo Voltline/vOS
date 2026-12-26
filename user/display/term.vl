@@ -233,6 +233,19 @@ pub class Terminal {
         this.touch_all();
     }
 
+    // vterm's Clear: forgets the scrollback and, on the main screen, every row but the cursor's,
+    // which moves to the top so a shell prompt stays there to type at
+    func clear_all() {
+        this.history_count = 0;
+        this.history_start = 0;
+        if (this.g == this.main) {
+            if (this.cy > 0) { this.g.copy_row(0, this.cy); }
+            this.g.clear(this.cols, (this.rows - 1) * this.cols, DEFAULT);
+            this.cy = 0;
+        }
+        this.touch_all();
+    }
+
     func touch_all() { this.dirty.span().fill(true); }
     func touch(y: int) { if (y >= 0 && y < this.rows) { this.dirty[y] = true; } }
 

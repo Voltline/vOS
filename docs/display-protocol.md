@@ -77,6 +77,11 @@ The arguments follow:
 | 9 | `END_SESSION` | uid: disconnect remaining clients belonging to that user. Root only (`SO_PEERCRED`). |
 | 10 | `MENU_ACTION` | toplevel handle, item id: tells that window the user chose an item of its menus (it gets `MENU`) |
 | 11 | `RELOAD_SETTINGS` | The client's user changed `desktop.conf`: if their session is shown, the server reads its wallpaper again |
+| 12 | `START_DRAG` | window, actions, item count, hot x, hot y, icon width, icon height, mimes (one per line), plus the icon's memfd when it has a size. See Drag and drop below. |
+| 13 | `DRAG_SET_DATA` | mime, length, plus a sealed memfd with the data when length > 0, and optionally a read-only descriptor of the first file |
+| 14 | `DRAG_ACCEPT` | window, action (0 refuses), mime: a target's answer to `DRAG_ENTER` and `DRAG_MOTION` |
+| 15 | `DRAG_FINISH` | window, accepted: the target is done with a `DRAG_DROP` |
+| 16 | `CLOSE_TOPLEVEL` | toplevel handle: the window gets `CLOSE`, as from its close button (for docks) |
 
 The formats are `XRGB8888` (1) and `ARGB8888` (2, premultiplied alpha, blended over what is behind). The descriptor of `CREATE_BUFFER` must be a memfd sealed with `F_SEAL_SHRINK` and at least `stride * height` bytes long. The seal keeps the server's mapping from losing pages while it reads them.
 
@@ -96,6 +101,7 @@ The formats are `XRGB8888` (1) and `ARGB8888` (2, premultiplied alpha, blended o
 | 4 | `TOPLEVEL_GONE` | handle |
 | 5 | `SCREEN` | width, height, scale: the screen changed size |
 | 6 | `TOPLEVEL_MENUS` | handle, menus (as `SET_MENUS`), to watchers |
+| 7 | `DESKTOP_BUTTON` | button, pressed, x, y (screen pixels): a press on the bare desktop, to the clients with a menu bar window, for the desktop's context menu |
 
 The error codes are:
 
@@ -151,6 +157,11 @@ Attach, damage, and frame requests take effect together at the next `COMMIT`.
 | 7 | `SCROLL` | dx, dy |
 | 8 | `KEY` | code, pressed, character, modifiers |
 | 9 | `MENU` | item id: the user chose this item of `SET_MENUS` |
+| 10 | `DRAG_ENTER` | x, y, actions offered, preferred action, item count, mimes (one per line) |
+| 11 | `DRAG_MOTION` | x, y, preferred action |
+| 12 | `DRAG_LEAVE` | |
+| 13 | `DRAG_DROP` | x, y, action, mime, length, plus a sealed memfd with the data when length > 0 and a read-only file descriptor or nothing |
+| 14 | `DRAG_ENDED` | accepted, action: to the source window, when its drag is over |
 
 - `CONFIGURE` is the size the user dragged the window to. The client answers by committing a buffer of that size.
 - `CLOSE` asks the client to close the window. The client decides what to do.
@@ -168,6 +179,48 @@ Attach, damage, and frame requests take effect together at the next `COMMIT`.
 |---|---|---|
 | Event | 0 | `DONE`, with the time in milliseconds, followed by `DELETE_ID` |
 | Event | 0 | `CLIPBOARD_DATA`, for a `GET_CLIPBOARD` callback: length, plus one descriptor (a sealed memfd holding the text) when length > 0, followed by `DELETE_ID` |
+
+## Drag and drop
+
+A drag carries data in one or more MIME types from a source window to a target window. The server
+draws the drag icon and decides where the pointer is; the two programs never talk to each other.
+
+**Actions.** Copy is 1 and move is 2. The source offers a mask of them. While the drag moves, the
+preferred action is copy if Alt is held and move otherwise (copy when only copy is offered).
+
+**The source.**
+- It sends `START_DRAG` while the left button that was pressed in the window is still held,
+  usually once the pointer has moved 4 to 6 points from the press. Otherwise the server ignores it.
+- The icon is a premultiplied ARGB image at most 256 pixels on a side, in a sealed memfd. The hot
+  spot is the point of the icon under the pointer. Without an icon the server draws a page.
+- `DRAG_SET_DATA` follows, once per MIME type, in the order of `START_DRAG`'s list. Each message
+  carries up to 1 MiB of data in a sealed memfd. For `text/uri-list` it may also carry a read-only
+  descriptor of the first file, so that sandboxed targets can read it without opening paths.
+- From `START_DRAG` until `DRAG_ENDED` the window gets no pointer events.
+- `DRAG_ENDED` tells whether the target accepted the drop and with which action. After an accepted
+  move the source removes the original, or, for files, shows that they are gone.
+
+**The target.**
+- `DRAG_ENTER` comes when the pointer enters a window during a drag. `DRAG_MOTION` follows as it
+  moves, and `DRAG_LEAVE` when it leaves. Coordinates are in buffer pixels of the content, like
+  pointer events.
+- The target answers `DRAG_ENTER` and every `DRAG_MOTION` with `DRAG_ACCEPT`: the action it would
+  take there and the MIME type it wants, or action 0 where it would refuse. The server shows a
+  green plus on the icon when the target accepts a copy.
+- On release over a target that accepts, the target gets `DRAG_DROP` with the data in the MIME type
+  it chose. It answers with `DRAG_FINISH` once it has used the data. Without that answer the drag
+  ends as refused after 5 seconds.
+- On release elsewhere, on a target that refuses, or on Escape, the icon flies back to where the
+  drag started and fades, and the source gets `DRAG_ENDED` with accepted 0.
+
+**Types the desktop uses.**
+- `text/uri-list`: `file://` URIs, one per line, percent-encoded. vfiles offers these for files.
+- `text/plain;charset=utf-8`: text, and file paths for programs that take text only.
+
+In vLang, `display.Drag(actions).offer(mime, data).with_icon(pixels, w, h, hot_x, hot_y)` builds a
+drag and `Connection.start_drag(win, drag)` starts it. `uri_list(paths)` and `uri_list_paths(list)`
+convert between paths and `text/uri-list`. In C, use `vd_start_drag`, `vd_drag_accept` and
+`vd_drag_finish`, and the `VD_DRAG_*` events.
 
 ## How a frame works
 

@@ -3,6 +3,7 @@
 // Usage: vfiles [--seconds N] [--view icon|list] [DIR]
 
 import os;
+import sys;
 import std;
 import display;
 import proto;
@@ -147,6 +148,63 @@ func trunc_text(c: paint.Canvas, font: text.Font, s: string, max_w: int) -> stri
     return ell;
 }
 
+// Copies a file, or a folder with everything in it, to dest
+func copy_tree(src: string, dest: string) -> error {
+    let st = try os.stat(src);
+    if (st.is_dir()) {
+        try os.mkdir(dest);
+        let names = try os.list_dir(src);
+        for n in names {
+            if (n == "." || n == "..") { continue; }
+            try copy_tree(join_path(src, n), join_path(dest, n));
+        }
+        return nil;
+    }
+    let data = try os.read_file(src);
+    return os.write_file(dest, data);
+}
+
+func remove_tree(path: string) -> error {
+    let st = try os.lstat(path);
+    if (st.type == 'd') {
+        let names = try os.list_dir(path);
+        for n in names {
+            if (n == "." || n == "..") { continue; }
+            try remove_tree(join_path(path, n));
+        }
+    }
+    return os.remove(path);
+}
+
+// rename() when it can, else copy and remove (another filesystem)
+func move_tree(src: string, dest: string) -> error {
+    if (os.rename(src, dest) == nil) { return nil; }
+    try copy_tree(src, dest);
+    return remove_tree(src);
+}
+
+// dir/name, or "name copy", "name copy 2", ... when that exists
+func free_name(dir: string, name: string) -> string {
+    let dest = join_path(dir, name);
+    if (!os.exists(dest)) { return dest; }
+    let stem = name;
+    let ext = "";
+    let dot = -1;
+    for (let i = name.len() - 1; i > 0; i -= 1) {
+        if (name.substr(i, 1) == ".") { dot = i; break; }
+    }
+    if (dot > 0) { stem = name.substr(0, dot); ext = name.substr(dot, name.len() - dot); }
+    let n = 1;
+    while (true) {
+        let cand = f"{stem} copy{ext}";
+        if (n > 1) { cand = f"{stem} copy {n}{ext}"; }
+        dest = join_path(dir, cand);
+        if (!os.exists(dest)) { return dest; }
+        n += 1;
+    }
+    return dest;
+}
+
 class Favorite {
     let label: string;
     let path: string;
@@ -244,6 +302,15 @@ class FileManager {
     let btn_up: Rect;
     let btn_view: Rect;
     let btn_hidden: Rect;
+    // Drag and drop
+    let pressing: bool;         // the left button is down on an item, which a drag may start from
+    let press_idx: int;
+    let press_x: int;
+    let press_y: int;
+    let dragging_path: string;  // what this window is dragging, "" when nothing
+    let drop_idx: int;          // the folder a drop would go into: an item, -1 for the open folder, -2 none
+    let drop_fav: int;          // or a favorite in the sidebar, -1 none
+    let drop_mimes: string;
 
     func win_w() -> int { return this.win.width / this.conn.scale; }
     func win_h() -> int { return this.win.height / this.conn.scale; }
@@ -472,6 +539,106 @@ class FileManager {
 
     // ---- drawing helpers ----
 
+    // ---- drag and drop ----
+
+    // The left button went down on an item and the pointer moved away: drag it
+    func start_drag() {
+        if (this.press_idx < 0 || this.press_idx >= this.entries.len() || this.cap_mode) { return; }
+        let e = this.entries[this.press_idx];
+        let k = this.conn.scale;
+        let w = 96;
+        let h = 76;
+        let c = new paint.Canvas(w * k, h * k);
+        c.scale = k;
+        this.draw_entry_icon(c, e, (w - 44) / 2, 4, 44, 38, 6.0);
+        let lbl = trunc_text(c, this.small, e.name, w - 14);
+        let tw = c.text_width(this.small, lbl);
+        let tx = (w - tw) / 2;
+        c.round_rect(tx - 5, 50, tw + 10, 18, 5.0, COL_ACCENT, 255);
+        let _ = c.text(this.small, tx, 50 + (18 - c.line_height(this.small)) / 2, u32(0xffffff), 255, lbl);
+        let drag = new display.Drag(proto.DND_COPY | proto.DND_MOVE)
+            .offer("text/uri-list", display.uri_list([e.path]))
+            .offer("text/plain;charset=utf-8", e.path)
+            .with_icon(c.px, w * k, h * k, w * k / 2, 24 * k);
+        // Sandboxed targets cannot open paths: the first file goes along as a descriptor
+        let file: os.File = nil;
+        if (!e.is_dir) {
+            let fh, ferr = os.open(e.path, "r");
+            if (ferr == nil) { file = fh; drag.file_fd = fh.fd(); }
+        }
+        let err = this.conn.start_drag(this.win, drag);
+        if (file != nil) { file.close(); }
+        if (err == nil) { this.dragging_path = e.path; }
+    }
+
+    // Where a drop at (px, py) would go: (folder, item, favorite); "" where nothing can be dropped
+    func drop_place(px: int, py: int) -> (string, int, int) {
+        if (this.cap_mode) { return "", -2, -1; }
+        if (px < SIDEBAR_W) {
+            let y = 38;
+            for (let i = 0; i < this.favorites.len(); i += 1) {
+                if (py >= y && py < y + 26) { return this.favorites[i].path, -2, i; }
+                y += 30;
+            }
+            return "", -2, -1;
+        }
+        if (py < TOOLBAR_H || py >= this.win_h() - STATUS_H) { return "", -2, -1; }
+        let idx = this.hit_item(px, py);
+        if (idx >= 0 && this.entries[idx].is_dir && this.entries[idx].path != this.dragging_path) {
+            return this.entries[idx].path, idx, -1;
+        }
+        return this.cwd, -1, -1;
+    }
+
+    // A drag is over the window: highlight where it would go; returns the action to accept (0: none)
+    func drag_over(px: int, py: int, action: int) -> int {
+        let files = false;
+        for m in this.drop_mimes.split("\n") {
+            if (m == "text/uri-list") { files = true; }
+        }
+        let dir, idx, fav = this.drop_place(px, py);
+        if (!files || dir == "") { this.drop_idx = -2; this.drop_fav = -1; return 0; }
+        this.drop_idx = idx;
+        this.drop_fav = fav;
+        return action;
+    }
+
+    // Moves or copies the dropped files into the folder under (px, py); true if any arrived
+    func drop(px: int, py: int, action: int, data: string) -> bool {
+        let dir, _, _ = this.drop_place(px, py);
+        this.drop_idx = -2;
+        this.drop_fav = -1;
+        if (dir == "") { return false; }
+        let done = 0;
+        let failed = "";
+        for src in display.uri_list_paths(data) {
+            if (parent_path(src) == dir && action == proto.DND_MOVE) { continue; }   // already there
+            if (starts_with(dir + "/", src + "/")) { failed = "cannot put a folder into itself"; continue; }
+            let dest = free_name(dir, base_name(src));
+            let err: error = nil;
+            if (action == proto.DND_MOVE) { err = move_tree(src, dest); }
+            else { err = copy_tree(src, dest); }
+            if (err != nil) { failed = f"{err}"; } else { done += 1; }
+        }
+        let verb = "Copied";
+        if (action == proto.DND_MOVE) { verb = "Moved"; }
+        if (failed != "") { this.status_note = f"{verb} {done}; {failed}"; }
+        else if (done == 1) { this.status_note = f"{verb} 1 item to {base_name(dir)}"; }
+        else { this.status_note = f"{verb} {done} items to {base_name(dir)}"; }
+        if (done > 0 && dir == this.cwd) { this.reload(); }
+        return done > 0;
+    }
+
+    // Reads the open folder again, keeping the scroll position
+    func reload() {
+        let keep = this.scroll;
+        let note = this.status_note;
+        this.load_dir(this.cwd, false);
+        this.status_note = note;
+        this.scroll = keep;
+        this.clamp_scroll();
+    }
+
     func draw_folder_icon(c: paint.Canvas, x: int, y: int, w: int, h: int, r: f64) {
         let tab_w = imax(6, w * 2 / 5);
         let tab_h = imax(3, h / 5);
@@ -535,7 +702,10 @@ class FileManager {
         for (let i = 0; i < this.favorites.len(); i += 1) {
             let fav = this.favorites[i];
             let active = this.cwd == fav.path;
-            if (active) {
+            if (i == this.drop_fav) {
+                c.round_rect(6, y - 2, SIDEBAR_W - 12, 30, 7.0, COL_ACCENT, 255);
+            }
+            if (active || i == this.drop_fav) {
                 c.round_rect(8, y, SIDEBAR_W - 16, 26, 6.0, COL_ACCENT_SOFT, 255);
             }
             let fg = COL_TEXT;
@@ -588,6 +758,10 @@ class FileManager {
                 } else if (i % 2 == 1) {
                     c.round_rect(cx, row_y, cw, ROW_H, 0.0, COL_ALT_ROW, 255);
                 }
+                if (i == this.drop_idx) {
+                    c.round_rect(cx + 4, row_y, cw - 8, ROW_H, 6.0, COL_ACCENT, 255);
+                    c.round_rect(cx + 6, row_y + 2, cw - 12, ROW_H - 4, 5.0, COL_ACCENT_SOFT, 255);
+                }
                 let fg = COL_TEXT;
                 let mg = COL_MUTED;
                 if (sel) { fg = u32(0xffffff); mg = u32(0xdce8ff); }
@@ -632,6 +806,10 @@ class FileManager {
             if (sel) {
                 c.round_rect(cell_x + 4, cell_y + 2, ICON_CELL_W - 8, ICON_CELL_H - 6, 8.0, COL_ACCENT_SOFT, 255);
             }
+            if (i == this.drop_idx) {
+                c.round_rect(cell_x + 2, cell_y, ICON_CELL_W - 4, ICON_CELL_H - 2, 9.0, COL_ACCENT, 255);
+                c.round_rect(cell_x + 4, cell_y + 2, ICON_CELL_W - 8, ICON_CELL_H - 6, 8.0, COL_ACCENT_SOFT, 255);
+            }
             this.draw_entry_icon(c, e, cell_x + (ICON_CELL_W - 44) / 2, cell_y + 10, 44, 38, 6.0);
             let lbl = trunc_text(c, this.small, e.name, ICON_CELL_W - 12);
             let tw = c.text_width(this.small, lbl);
@@ -674,6 +852,17 @@ class FileManager {
         c.clear(paint.premul(COL_CONTENT, 255));
         if (this.icon_view) { this.draw_icon_view(c); }
         else { this.draw_list_view(c); }
+        if (this.drop_idx == -1) {
+            // A drop into the open folder: a ring around the content
+            let cx = this.content_x();
+            let cy = this.content_y();
+            let cw = this.content_w();
+            let ch = this.content_h();
+            c.round_rect(cx + 2, cy + 2, cw - 4, 3, 1.5, COL_ACCENT, 255);
+            c.round_rect(cx + 2, cy + ch - 5, cw - 4, 3, 1.5, COL_ACCENT, 255);
+            c.round_rect(cx + 2, cy + 2, 3, ch - 4, 1.5, COL_ACCENT, 255);
+            c.round_rect(cx + cw - 5, cy + 2, 3, ch - 4, 1.5, COL_ACCENT, 255);
+        }
         this.draw_toolbar(c, w);
         this.draw_status(c, w, h);
         this.draw_sidebar(c, h);
@@ -867,6 +1056,9 @@ func start() -> error {
     fm.status_note = "";
     fm.last_click_idx = -1;
     fm.last_click_ms = 0;
+    fm.press_idx = -1;
+    fm.drop_idx = -2;
+    fm.drop_fav = -1;
     fm.layout_buttons();
 
     if (sandbox) {
@@ -939,6 +1131,42 @@ func start() -> error {
                 }
                 case PointerMotion(w, x, y) {
                     if (ctx.owns(w)) { ctx.on_motion(x, y); }
+                    else if (fm.pressing) {
+                        // Past 5 points from the press, the item is being dragged
+                        let dx = x / k - fm.press_x;
+                        let dy = y / k - fm.press_y;
+                        if (dx * dx + dy * dy >= 25) { fm.pressing = false; fm.start_drag(); }
+                    }
+                }
+                case DragEnter(w, x, y, _, action, _, mimes) {
+                    if (w != win.id) { continue; }
+                    fm.drop_mimes = mimes;
+                    let a = fm.drag_over(x / k, y / k, action);
+                    let _ = conn.drag_accept(w, "text/uri-list", a);
+                    dirty = true;
+                }
+                case DragMotion(w, x, y, action) {
+                    if (w != win.id) { continue; }
+                    let old_i = fm.drop_idx;
+                    let old_f = fm.drop_fav;
+                    let a = fm.drag_over(x / k, y / k, action);
+                    let _ = conn.drag_accept(w, "text/uri-list", a);
+                    if (old_i != fm.drop_idx || old_f != fm.drop_fav) { dirty = true; }
+                }
+                case DragLeave(w) {
+                    if (w == win.id) { fm.drop_idx = -2; fm.drop_fav = -1; dirty = true; }
+                }
+                case DragDrop(w, x, y, action, mime, data, file_fd) {
+                    if (file_fd >= 0) { let _ = sys.close(file_fd); }
+                    if (w != win.id) { continue; }
+                    let ok = mime == "text/uri-list" && fm.drop(x / k, y / k, action, data);
+                    let _ = conn.drag_finish(w, ok);
+                    dirty = true;
+                }
+                case DragEnded(w, accepted, action) {
+                    if (w != win.id) { continue; }
+                    if (accepted && action == proto.DND_MOVE) { fm.reload(); dirty = true; }
+                    fm.dragging_path = "";
                 }
                 case PointerButton(w, button, pressed, x, y) {
                     if (ctx.owns(w)) {
@@ -988,6 +1216,12 @@ func start() -> error {
                             scroll_anim.snap(f64(fm.scroll));
                             dirty = true;
                         }
+                        fm.press_idx = fm.hit_item(x / k, y / k);
+                        fm.pressing = fm.press_idx >= 0 && x / k >= SIDEBAR_W;
+                        fm.press_x = x / k;
+                        fm.press_y = y / k;
+                    } else if (button == proto.BTN_LEFT) {
+                        fm.pressing = false;
                     }
                 }
                 case Scroll(_, _, dy) {

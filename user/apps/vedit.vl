@@ -10,6 +10,7 @@ import text;
 import paint;
 import anim;
 import menu;
+import sys;
 
 const DEFAULT_W = 740;
 const DEFAULT_H = 520;
@@ -70,6 +71,15 @@ func base_name(path: string) -> string {
     return last;
 }
 
+// s with tabs, newlines and other control bytes as spaces, for a one-line label
+func one_line(s: string) -> string {
+    let out: vector<byte> = [];
+    for b in s {
+        if (int(b) < 32) { out.push(byte(32)); } else { out.push(b); }
+    }
+    return string(out.span());
+}
+
 class Editor {
     let conn: display.Connection;
     let win: display.Window;
@@ -94,6 +104,24 @@ class Editor {
     // Inline prompt bar (0=none, 1=open, 2=save-as)
     let prompt_mode: int;
     let prompt_text: string;
+
+    // Drag source: a press inside the selection may become a text drag instead of a new selection
+    let press_in_sel: bool;
+    let press_x: int;           // points, where the press was
+    let press_y: int;
+    let drag_src: bool;         // this window is dragging its selection
+    let drag_l0: int;           // the dragged range, deleted on a move
+    let drag_c0: int;
+    let drag_l1: int;
+    let drag_c1: int;
+    let drag_moved: bool;       // a move into this same window already removed the original
+    // Drop target
+    let drop_on: bool;          // a drag this window accepts is over it
+    let drop_mime: string;      // the type it takes: text/uri-list or a text/plain type, "" none
+    let drop_actions: int;      // what the source offers
+    let drop_l: int;            // where dropped text would go
+    let drop_c: int;
+    let drop_fade: anim.Spring; // 0..1, the overlay's opacity
 
     func win_w() -> int { return this.win.width / this.conn.scale; }
     func win_h() -> int { return this.win.height / this.conn.scale; }
@@ -285,6 +313,156 @@ class Editor {
         return l, c;
     }
 
+    // Whether (l, c) lies inside the selection (its end excluded)
+    func in_selection(l: int, c: int) -> bool {
+        if (!this.sel_on) { return false; }
+        let l0, c0, l1, c1 = this.sel_bounds();
+        if (l0 == l1 && c0 == c1) { return false; }
+        let after_start = l > l0 || (l == l0 && c >= c0);
+        let before_end = l < l1 || (l == l1 && c < c1);
+        return after_start && before_end;
+    }
+
+    // Inserts s at (l, c) and selects it, so a drop shows what arrived
+    func insert_at(l: int, c: int, s: string) {
+        this.sel_on = false;
+        this.cur_l = l;
+        this.cur_c = c;
+        this.insert_text(s);
+        this.anc_l = l;
+        this.anc_c = c;
+        this.sel_on = this.anc_l != this.cur_l || this.anc_c != this.cur_c;
+    }
+
+    // ---- drag and drop ----
+
+    // The press inside the selection moved away: drag the selected text
+    func start_text_drag() {
+        let s = this.selected_text();
+        if (s.len() == 0) { return; }
+        let k = this.conn.scale;
+        // The icon: an accent pill with the start of the text, at most MAX_DRAG_ICON pixels wide
+        let label = one_line(s.substr(0, 64)).trim();
+        if (label.len() > 24) { label = label.substr(0, 24) + "..."; }
+        let max_w = proto.MAX_DRAG_ICON / k;
+        let h = 24;
+        let probe = new paint.Canvas(1, 1);
+        probe.scale = k;
+        while (label.len() > 4 && probe.text_width(this.small, label) + 24 > max_w) {
+            label = label.substr(0, label.len() - 4) + "...";
+        }
+        let w = imin(max_w, imax(40, probe.text_width(this.small, label) + 24));
+        let c = new paint.Canvas(w * k, h * k);
+        c.scale = k;
+        c.round_rect(0, 0, w, h, 12.0, COL_ACCENT, 235);
+        let _ = c.text(this.small, 12, (h - c.line_height(this.small)) / 2, u32(0xffffff), 255, label);
+        let drag = new display.Drag(proto.DND_COPY | proto.DND_MOVE)
+            .offer("text/plain;charset=utf-8", s)
+            .with_icon(c.px, w * k, h * k, w * k / 2, h * k / 2);
+        if (this.conn.start_drag(this.win, drag) != nil) { return; }
+        let l0, c0, l1, c1 = this.sel_bounds();
+        this.drag_l0 = l0;
+        this.drag_c0 = c0;
+        this.drag_l1 = l1;
+        this.drag_c1 = c1;
+        this.drag_src = true;
+        this.drag_moved = false;
+    }
+
+    // Our drag is over: a move into another window takes the text away from here
+    func drag_ended(accepted: bool, action: int) {
+        if (!this.drag_src) { return; }
+        this.drag_src = false;
+        if (!accepted || action != proto.DND_MOVE || this.drag_moved) { return; }
+        if (this.drag_l1 >= this.lines.len() || this.drag_c1 > this.lines[this.drag_l1].len()) { return; }
+        this.anc_l = this.drag_l0;
+        this.anc_c = this.drag_c0;
+        this.cur_l = this.drag_l1;
+        this.cur_c = this.drag_c1;
+        this.sel_on = true;
+        let _ = this.delete_selection();
+        this.ensure_cursor_visible();
+    }
+
+    // A drag came in: pick the type to take (files over text) and remember what is offered
+    func drag_enter(mimes: string, actions: int) {
+        this.drop_mime = "";
+        this.drop_actions = actions;
+        for m in mimes.split("\n") {
+            if (m == "text/uri-list") { this.drop_mime = m; }
+            else if (this.drop_mime == "" && m.len() >= 10 && m.substr(0, 10) == "text/plain") { this.drop_mime = m; }
+        }
+        this.drop_on = this.drop_mime != "";
+        if (this.drop_on) { this.drop_fade.set_target(1.0); }
+    }
+
+    // The drag is at (px, py) points: where text would go; returns the action to accept (0: none)
+    func drag_over(px: int, py: int, action: int) -> int {
+        if (!this.drop_on) { return 0; }
+        if (this.drop_mime == "text/uri-list") {
+            // Opening a file leaves it where it is: copy when the source allows it
+            if ((this.drop_actions & proto.DND_COPY) != 0) { return proto.DND_COPY; }
+            return action;
+        }
+        let l, c = this.pos_from_point(px, py);
+        this.drop_l = l;
+        this.drop_c = c;
+        return action;
+    }
+
+    func drag_leave() {
+        this.drop_on = false;
+        this.drop_fade.set_target(0.0);
+    }
+
+    // The drop itself; true if the editor took it
+    func drop(px: int, py: int, action: int, mime: string, data: string) -> bool {
+        this.drag_leave();
+        if (mime == "text/uri-list") {
+            let paths = display.uri_list_paths(data);
+            if (paths.len() == 0) { return false; }
+            let was_dirty = this.dirty;
+            let old = this.path;
+            this.load_file(paths[0]);
+            if (this.path != paths[0]) { return false; }    // load_file failed and kept the old text
+            if (was_dirty) { this.status = f"Opened {paths[0]}; unsaved changes to {base_name(old)} were dropped"; }
+            this.prompt_mode = 0;
+            return true;
+        }
+        if (data.len() == 0) { return false; }
+        let l, c = this.pos_from_point(px, py);
+        if (this.drag_src && action == proto.DND_MOVE) {
+            // Moving within this window: dropping into the dragged text changes nothing; otherwise
+            // take the original out first and shift the target past the removed range
+            let l0 = this.drag_l0;
+            let c0 = this.drag_c0;
+            let l1 = this.drag_l1;
+            let c1 = this.drag_c1;
+            this.drag_moved = true;
+            let after_start = l > l0 || (l == l0 && c >= c0);
+            let before_end = l < l1 || (l == l1 && c <= c1);
+            if (after_start && before_end) {
+                this.anc_l = l0;
+                this.anc_c = c0;
+                this.cur_l = l1;
+                this.cur_c = c1;
+                this.sel_on = true;
+                return true;
+            }
+            this.anc_l = l0;
+            this.anc_c = c0;
+            this.cur_l = l1;
+            this.cur_c = c1;
+            this.sel_on = true;
+            let _ = this.delete_selection();
+            if (l == l1) { l = l0; c = c0 + (c - c1); }
+            else if (l > l1) { l -= l1 - l0; }
+        }
+        this.insert_at(l, c, data);
+        this.status = f"Dropped {data.len()} chars";
+        return true;
+    }
+
     // ---- menu & commands ----
 
     func run_menu(item: int) -> bool {
@@ -357,9 +535,29 @@ class Editor {
             }
 
             // Caret
-            if (i == this.cur_l && this.prompt_mode == 0) {
+            if (i == this.cur_l && this.prompt_mode == 0 && !(this.drop_on && this.drop_mime != "text/uri-list")) {
                 let cx = GUTTER_W + PAD_X + this.cur_c * this.char_w;
                 c.round_rect(cx, y + 1, 2, this.line_h - 2, 0.0, COL_ACCENT, 255);
+            }
+        }
+
+        // Drop feedback: an accent wash and ring on the text area, and for text the insertion point
+        let fade = anim.clamp(this.drop_fade.value, 0.0, 1.0);
+        if (fade > 0.01) {
+            let ah = h - TOOLBAR_H - STATUS_H;
+            c.round_rect(0, TOOLBAR_H, w, ah, 0.0, COL_ACCENT, int(fade * 22.0));
+            let ra = int(fade * 210.0);
+            c.round_rect(2, TOOLBAR_H + 2, w - 4, 3, 1.5, COL_ACCENT, ra);
+            c.round_rect(2, TOOLBAR_H + ah - 5, w - 4, 3, 1.5, COL_ACCENT, ra);
+            c.round_rect(2, TOOLBAR_H + 5, 3, ah - 10, 0.0, COL_ACCENT, ra);
+            c.round_rect(w - 5, TOOLBAR_H + 5, 3, ah - 10, 0.0, COL_ACCENT, ra);
+            if (this.drop_on && this.drop_mime != "text/uri-list" && this.drop_l < this.lines.len()) {
+                let dy = TOOLBAR_H + PAD_Y + this.drop_l * this.line_h - this.scroll_y;
+                let dx = GUTTER_W + PAD_X + this.drop_c * this.char_w;
+                if (dy + this.line_h > TOOLBAR_H && dy < h - STATUS_H) {
+                    c.round_rect(dx - 1, dy, 3, this.line_h, 1.0, COL_ACCENT, ra);
+                    c.disc(f64(dx) + 0.5, f64(dy), 3.0, COL_ACCENT, ra);
+                }
             }
         }
 
@@ -595,6 +793,9 @@ func start() -> error {
     ed.prompt_mode = 0;
     ed.prompt_text = "";
     ed.dragging = false;
+    ed.drop_mime = "";
+    ed.drop_fade = new anim.Spring(0.0, anim.spring_smooth());
+    ed.drop_fade.set_eps(0.01, 0.05);
     ed.new_doc();
     if (open_path.len() > 0) { ed.load_file(open_path); }
 
@@ -609,7 +810,7 @@ func start() -> error {
 
     while (limit < 0 || std.time() - began < limit) {
         let wait = 250;
-        if (!scroll_anim.settled) { wait = 16; }
+        if (!scroll_anim.settled || !ed.drop_fade.settled) { wait = 16; }
         if (limit >= 0) {
             let left = (limit - (std.time() - began)) * 1000;
             if (left <= 0) { break; }
@@ -651,7 +852,12 @@ func start() -> error {
                 }
                 case PointerMotion(w, x, y) {
                     if (ctx.owns(w)) { ctx.on_motion(x, y); continue; }
-                    if (ed.dragging) {
+                    if (ed.press_in_sel) {
+                        // Past 5 points from the press, the selection is being dragged
+                        let dx = x / k - ed.press_x;
+                        let dy = y / k - ed.press_y;
+                        if (dx * dx + dy * dy >= 25) { ed.press_in_sel = false; ed.start_text_drag(); }
+                    } else if (ed.dragging) {
                         let l, c = ed.pos_from_point(x / k, y / k);
                         ed.cur_l = l;
                         ed.cur_c = c;
@@ -686,6 +892,13 @@ func start() -> error {
                             } else if (py >= TOOLBAR_H && py < ed.win_h() - STATUS_H) {
                                 ed.prompt_mode = 0;
                                 let l, c = ed.pos_from_point(px, py);
+                                if (ed.in_selection(l, c)) {
+                                    // Maybe a drag of the selection; a plain click places the caret on release
+                                    ed.press_in_sel = true;
+                                    ed.press_x = px;
+                                    ed.press_y = py;
+                                    continue;
+                                }
                                 ed.cur_l = l;
                                 ed.cur_c = c;
                                 ed.anc_l = l;
@@ -695,9 +908,48 @@ func start() -> error {
                                 dirty = true;
                             }
                         } else {
+                            if (ed.press_in_sel) {
+                                ed.press_in_sel = false;
+                                let l, c = ed.pos_from_point(ed.press_x, ed.press_y);
+                                ed.move_cursor(l, c, false);
+                                dirty = true;
+                            }
                             ed.dragging = false;
                         }
                     }
+                }
+                case DragEnter(w, x, y, actions, action, _, mimes) {
+                    if (w != win.id) { continue; }
+                    ed.drag_enter(mimes, actions);
+                    let a = ed.drag_over(x / k, y / k, action);
+                    let _ = conn.drag_accept(w, ed.drop_mime, a);
+                    dirty = true;
+                }
+                case DragMotion(w, x, y, action) {
+                    if (w != win.id) { continue; }
+                    let ol = ed.drop_l;
+                    let oc = ed.drop_c;
+                    let a = ed.drag_over(x / k, y / k, action);
+                    let _ = conn.drag_accept(w, ed.drop_mime, a);
+                    if (ol != ed.drop_l || oc != ed.drop_c) { dirty = true; }
+                }
+                case DragLeave(w) {
+                    if (w == win.id) { ed.drag_leave(); dirty = true; }
+                }
+                case DragDrop(w, x, y, action, mime, data, file_fd) {
+                    // The file is opened by path: vedit is not sandboxed, and load_file keeps the path
+                    if (file_fd >= 0) { let _ = sys.close(file_fd); }
+                    if (w != win.id) { continue; }
+                    let ok = ed.drop(x / k, y / k, action, mime, data);
+                    let _ = conn.drag_finish(w, ok);
+                    scroll_anim.snap(f64(ed.scroll_y));
+                    dirty = true;
+                }
+                case DragEnded(w, accepted, action) {
+                    if (w != win.id) { continue; }
+                    ed.drag_ended(accepted, action);
+                    scroll_anim.snap(f64(ed.scroll_y));
+                    dirty = true;
                 }
                 case Scroll(_, _, dy) {
                     let target = scroll_anim.target - f64(dy * ed.line_h * 3);
@@ -731,6 +983,10 @@ func start() -> error {
                 ed.clamp_scroll();
                 dirty = true;
             }
+        }
+        if (!ed.drop_fade.settled) {
+            let _ = ed.drop_fade.step(dt);
+            dirty = true;
         }
         if (dirty) { try ed.draw(); }
     }

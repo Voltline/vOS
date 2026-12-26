@@ -30,6 +30,9 @@ enum {
     WINDOW_SET_TITLE = 5, WINDOW_SET_APP_ID = 7, WINDOW_SET_CURSOR = 8, WINDOW_MINIMIZE = 9,
     CONFIGURE = 0, CLOSE = 1, FOCUS = 2, POINTER_ENTER = 3, POINTER_LEAVE = 4, POINTER_MOTION = 5,
     POINTER_BUTTON = 6, SCROLL = 7, KEY = 8,
+    START_DRAG = 12, DRAG_SET_DATA = 13, DRAG_ACCEPT = 14, DRAG_FINISH = 15,
+    DRAG_ENTER = 10, DRAG_MOTION = 11, DRAG_LEAVE = 12, DRAG_DROP = 13, DRAG_ENDED = 14,
+    MAX_DRAG_DATA = 1048576,
     XRGB8888 = 1,
     MAX_DAMAGE = 32,
 };
@@ -55,6 +58,7 @@ struct vd_connection {
     vd_event *queue;
     int head, count, cap;
     int failed;
+    char *owned[2];     // strings of the event vd_next_event() last returned
 };
 
 struct message {
@@ -90,24 +94,38 @@ static void put_text(struct message *m, const char *s)
     m->size += padded;
 }
 
+static int send_message2(vd_connection *c, struct message *m, int fd, int fd2);
+
 static int send_message(vd_connection *c, struct message *m, int fd)
 {
+    return send_message2(c, m, fd, -1);
+}
+
+// Sends m with up to two descriptors
+static int send_message2(vd_connection *c, struct message *m, int fd, int fd2)
+{
+    if (fd < 0 && fd2 >= 0) {
+        fd = fd2;
+        fd2 = -1;
+    }
     uint16_t size = (uint16_t)m->size;
     memcpy(m->data + 6, &size, 2);
     struct iovec iov = {m->data, m->size};
     union {
-        char buf[CMSG_SPACE(sizeof(int))];
+        char buf[CMSG_SPACE(sizeof(int) * 2)];
         struct cmsghdr align;
     } control;
     struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1};
     if (fd >= 0) {
+        int fds[2] = {fd, fd2};
+        int nfd = fd2 >= 0 ? 2 : 1;
         msg.msg_control = control.buf;
-        msg.msg_controllen = sizeof(control.buf);
+        msg.msg_controllen = CMSG_SPACE(sizeof(int) * (size_t)nfd);
         struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
         cm->cmsg_level = SOL_SOCKET;
         cm->cmsg_type = SCM_RIGHTS;
-        cm->cmsg_len = CMSG_LEN(sizeof(int));
-        memcpy(CMSG_DATA(cm), &fd, sizeof(int));
+        cm->cmsg_len = CMSG_LEN(sizeof(int) * (size_t)nfd);
+        memcpy(CMSG_DATA(cm), fds, sizeof(int) * (size_t)nfd);
     }
     if (sendmsg(c->fd, &msg, MSG_NOSIGNAL) < 0) {
         c->failed = 1;
@@ -166,6 +184,8 @@ static int32_t arg(const uint8_t *data, size_t size, size_t *pos)
     return v;
 }
 
+static int handle_message(vd_connection *c, const uint8_t *data, size_t n, int *fds, int nfds);
+
 // Reads and handles one message; returns -1 on failure
 static int read_message(vd_connection *c)
 {
@@ -185,18 +205,43 @@ static int read_message(vd_connection *c)
         c->failed = 1;
         return -1;
     }
-    // The server sends no descriptors; close any that arrive (one control message at most)
+    // Only DRAG_DROP carries descriptors that are kept; the rest are closed below
+    int fds[4] = {-1, -1, -1, -1}, nfds = 0;
     struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
-    if (cm) {
-        if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
-            int count = (int)((cm->cmsg_len - CMSG_LEN(0)) / sizeof(int));
-            for (int i = 0; i < count; i++) {
-                int fd;
-                memcpy(&fd, CMSG_DATA(cm) + i * sizeof(int), sizeof(int));
-                close(fd);
-            }
+    if (cm && cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
+        nfds = (int)((cm->cmsg_len - CMSG_LEN(0)) / sizeof(int));
+        if (nfds > 4) {
+            nfds = 4;
+        }
+        memcpy(fds, CMSG_DATA(cm), sizeof(int) * (size_t)nfds);
+    }
+    int r = handle_message(c, data, (size_t)n, fds, nfds);
+    for (int i = 0; i < nfds; i++) {
+        if (fds[i] >= 0) {
+            close(fds[i]);
         }
     }
+    return r;
+}
+
+// A string argument as a new NUL-terminated copy (NULL if malformed)
+static char *text_arg(const uint8_t *data, size_t size, size_t *pos)
+{
+    int32_t len = arg(data, size, pos);
+    if (len < 0 || *pos + (size_t)len > size) {
+        return NULL;
+    }
+    char *s = malloc((size_t)len + 1);
+    if (s) {
+        memcpy(s, data + *pos, (size_t)len);
+        s[len] = 0;
+    }
+    *pos += ((size_t)len + 3) & ~(size_t)3;
+    return s;
+}
+
+static int handle_message(vd_connection *c, const uint8_t *data, size_t n, int *fds, int nfds)
+{
     if (n < HEADER) {
         return 0;
     }
@@ -228,7 +273,7 @@ static int read_message(vd_connection *c)
     if (!w) {
         return 0;
     }
-    vd_event ev = {.window = w};
+    vd_event ev = {.window = w, .file_fd = -1};
     if (object == w->frame_id) {
         w->frame_id = 0;
         ev.type = VD_FRAME;
@@ -283,6 +328,60 @@ static int read_message(vd_connection *c)
         ev.pressed = arg(data, size, &pos);
         ev.ch = arg(data, size, &pos);
         ev.mods = arg(data, size, &pos);
+        break;
+    case DRAG_ENTER:
+        ev.type = VD_DRAG_ENTER;
+        ev.x = arg(data, size, &pos);
+        ev.y = arg(data, size, &pos);
+        ev.actions = arg(data, size, &pos);
+        ev.action = arg(data, size, &pos);
+        ev.count = arg(data, size, &pos);
+        ev.text = text_arg(data, size, &pos);
+        break;
+    case DRAG_MOTION:
+        ev.type = VD_DRAG_MOTION;
+        ev.x = arg(data, size, &pos);
+        ev.y = arg(data, size, &pos);
+        ev.action = arg(data, size, &pos);
+        break;
+    case DRAG_LEAVE:
+        ev.type = VD_DRAG_LEAVE;
+        break;
+    case DRAG_DROP: {
+        ev.type = VD_DRAG_DROP;
+        ev.x = arg(data, size, &pos);
+        ev.y = arg(data, size, &pos);
+        ev.action = arg(data, size, &pos);
+        ev.mime = text_arg(data, size, &pos);
+        int32_t len = arg(data, size, &pos);
+        int at = 0;
+        ev.file_fd = -1;
+        char *text = calloc(1, 1);
+        if (len > 0 && len <= MAX_DRAG_DATA && nfds > 0) {
+            void *m = mmap(NULL, (size_t)len, PROT_READ, MAP_SHARED, fds[0], 0);
+            if (m != MAP_FAILED) {
+                free(text);
+                text = malloc((size_t)len + 1);
+                if (text) {
+                    memcpy(text, m, (size_t)len);
+                    text[len] = 0;
+                    ev.length = len;
+                }
+                munmap(m, (size_t)len);
+            }
+            at = 1;
+        }
+        ev.text = text;
+        if (nfds > at) {
+            ev.file_fd = fds[at];
+            fds[at] = -1;   // the program's now
+        }
+        break;
+    }
+    case DRAG_ENDED:
+        ev.type = VD_DRAG_ENDED;
+        ev.accepted = arg(data, size, &pos);
+        ev.action = arg(data, size, &pos);
         break;
     default:
         return 0;
@@ -342,6 +441,15 @@ void vd_disconnect(vd_connection *c)
         vd_destroy_window(c->windows);
     }
     close(c->fd);
+    while (c->count > 0) {
+        vd_event *ev = &c->queue[c->head];
+        free((char *)ev->mime);
+        free((char *)ev->text);
+        c->head = (c->head + 1) % c->cap;
+        c->count--;
+    }
+    free(c->owned[0]);
+    free(c->owned[1]);
     free(c->queue);
     free(c);
 }
@@ -579,13 +687,23 @@ static int64_t now_ms(void)
 int vd_next_event(vd_connection *c, vd_event *ev, int timeout_ms)
 {
     int64_t deadline = timeout_ms >= 0 ? now_ms() + timeout_ms : -1;
+    free(c->owned[0]);
+    free(c->owned[1]);
+    c->owned[0] = c->owned[1] = NULL;
     for (;;) {
         while (c->count > 0) {
             *ev = c->queue[c->head];
             c->head = (c->head + 1) % c->cap;
             c->count--;
             if (ev->type != 0) {
+                c->owned[0] = (char *)ev->mime;
+                c->owned[1] = (char *)ev->text;
                 return 1;
+            }
+            free((char *)ev->mime);
+            free((char *)ev->text);
+            if (ev->file_fd > 0) {
+                close(ev->file_fd);
             }
         }
         if (c->failed) {
@@ -615,6 +733,88 @@ int vd_next_event(vd_connection *c, vd_event *ev, int timeout_ms)
             p.revents = 0;
         } while (poll(&p, 1, 0) > 0);
     }
+}
+
+// A memfd holding n bytes, sealed so the server can trust its size; -1 on failure
+static int sealed_memfd(const char *name, const char *bytes, size_t n)
+{
+    int fd = (int)syscall(SYS_memfd_create, name, MFD_ALLOW_SEALING | MFD_CLOEXEC);
+    if (fd < 0) {
+        return -1;
+    }
+    for (size_t off = 0; off < n;) {
+        ssize_t w = write(fd, bytes + off, n - off);
+        if (w <= 0) {
+            close(fd);
+            return -1;
+        }
+        off += (size_t)w;
+    }
+    fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE);
+    return fd;
+}
+
+int vd_start_drag(vd_window *w, int actions, int count, int n, const char *const *mimes,
+                  const char *const *data, const int *lengths, int file_fd)
+{
+    vd_connection *c = w->conn;
+    struct message m;
+    begin(&m, DISPLAY, START_DRAG);
+    int32_t head[7] = {(int32_t)w->id, actions, count, 0, 0, 0, 0};
+    for (int i = 0; i < 7; i++) {
+        put(&m, head[i]);
+    }
+    char list[1024] = "";
+    for (int i = 0; i < n; i++) {
+        if (strlen(list) + strlen(mimes[i]) + 2 >= sizeof(list)) {
+            break;
+        }
+        if (i > 0) {
+            strcat(list, "\n");
+        }
+        strcat(list, mimes[i]);
+    }
+    put_text(&m, list);
+    if (send_message(c, &m, -1) < 0) {
+        return -1;
+    }
+    for (int i = 0; i < n; i++) {
+        if (lengths[i] < 0 || lengths[i] > MAX_DRAG_DATA) {
+            continue;
+        }
+        begin(&m, DISPLAY, DRAG_SET_DATA);
+        put_text(&m, mimes[i]);
+        put(&m, lengths[i]);
+        int fd = lengths[i] > 0 ? sealed_memfd("drag-data", data[i], (size_t)lengths[i]) : -1;
+        if (lengths[i] > 0 && fd < 0) {
+            return -1;
+        }
+        int extra = strcmp(mimes[i], "text/uri-list") == 0 ? file_fd : -1;
+        int r = send_message2(c, &m, fd, extra);
+        if (fd >= 0) {
+            close(fd);
+        }
+        if (r < 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+int vd_drag_accept(vd_window *w, const char *mime, int action)
+{
+    struct message m;
+    begin(&m, DISPLAY, DRAG_ACCEPT);
+    put(&m, (int32_t)w->id);
+    put(&m, action);
+    put_text(&m, mime ? mime : "");
+    return send_message(w->conn, &m, -1);
+}
+
+int vd_drag_finish(vd_window *w, int accepted)
+{
+    int32_t args[2] = {(int32_t)w->id, accepted ? 1 : 0};
+    return simple(w->conn, DISPLAY, DRAG_FINISH, 2, args);
 }
 
 int vd_realtime(int priority)

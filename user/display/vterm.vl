@@ -12,6 +12,7 @@ import display;
 import proto;
 import text;
 import term;
+import menu;
 
 extern "C" func vd_pty_spawn(program: string, rows: i32, cols: i32, pid: rawptr<i32>) -> i32;
 extern "C" func vd_pty_resize(master: i32, rows: i32, cols: i32) -> i32;
@@ -23,12 +24,15 @@ const PAD = 4;
 const MENU_NEW_WINDOW = 1;
 const MENU_COPY = 2;
 const MENU_PASTE = 3;
+const MENU_CLEAR = 4;           // the context menu's own items
+const MENU_RESET = 5;
 const MENUS = "Shell\tNew Window\t1\nEdit\tCopy\t2\nEdit\tPaste\t3";
 const FG = 0xd8d8d8;
 const BG = 0x1c1f24;
 const CURSOR = 0xd8d8d8;
 const SELECTION = 0x3a5f8f;
 const SCROLLBAR = 0x7a8290;
+const DROP_RING = 0x3b8eea;     // around the window while a drop would land here
 const CLICK_NS = 400000000;     // Clicks closer than this make a double or triple click
 const WHEEL_LINES = 3;
 
@@ -94,6 +98,11 @@ class Vterm {
     let last_report_row: int;
     let pointer_x: int;
     let pointer_y: int;
+    let ctx: menu.ContextMenu;
+    // Drop target
+    let drop_on: bool;        // a drag this window takes is over it
+    let drop_mime: string;    // text/uri-list, preferred, or a text/plain type
+    let drop_action: int;
 
     func color(c: int, fg: bool, at: int) -> u32 {
         if (c == term.DEFAULT) {
@@ -129,6 +138,21 @@ class Vterm {
         }
         this.cursor_row = t.cy;
         if (this.view > 0) { this.draw_scrollbar(px, w, h); }
+        if (this.drop_on) { this.draw_drop_ring(px, w, h); }
+    }
+
+    // A ring in the margin around the cells, which rows never draw over
+    func draw_drop_ring(px: vector<u32>, w: int, h: int) {
+        let r = max(1, min(this.pad, 2 * this.conn.scale));
+        let ring = u32(DROP_RING);
+        for (let y = 0; y < h; y += 1) {
+            if (y < r || y >= h - r) { px.span(y * w, w).fill(ring); }
+            else { px.span(y * w, r).fill(ring); px.span(y * w + w - r, r).fill(ring); }
+        }
+        this.win.damage_rect(0, 0, w, r);
+        this.win.damage_rect(0, h - r, w, r);
+        this.win.damage_rect(0, 0, r, h);
+        this.win.damage_rect(w - r, 0, r, h);
     }
 
     // A thin bar in the right margin while the view is scrolled back
@@ -396,7 +420,73 @@ class Vterm {
             this.copy_selection();
         } else if (item == MENU_PASTE) {
             let _ = this.conn.request_clipboard();
+        } else if (item == MENU_CLEAR) {
+            this.t.clear_all();
+            this.view = 0;
+            this.sel_on = false;
+            this.selecting = false;
+            this.full_redraw = true;
+        } else if (item == MENU_RESET) {
+            this.t.reset();
+            this.view = 0;
+            this.sel_on = false;
+            this.selecting = false;
+            this.full_redraw = true;
         }
+    }
+
+    func open_context_menu(x: int, y: int) {
+        let copy = menu.item_key("Copy", "Ctrl+Shift+C", MENU_COPY);
+        if (!this.sel_on) { copy = menu.item_disabled("Copy", MENU_COPY); }
+        this.ctx.open(this.win, x, y, [
+            copy,
+            menu.item_key("Paste", "Ctrl+Shift+V", MENU_PASTE),
+            menu.separator(),
+            menu.item("Clear", MENU_CLEAR),
+            menu.item("Reset", MENU_RESET),
+        ]);
+    }
+
+    // ===== Drag and drop =====
+
+    // A drag came in: take files as their paths, else text
+    func drag_enter(actions: int, action: int, mimes: string) -> int {
+        this.drop_mime = "";
+        for m in mimes.split("\n") {
+            if (m == "text/uri-list") { this.drop_mime = m; }
+            else if (this.drop_mime == "" && m.len() >= 10 && m.substr(0, 10) == "text/plain") { this.drop_mime = m; }
+        }
+        this.drop_action = 0;
+        if (this.drop_mime != "") {
+            // Typing a name or text leaves the original alone: copy when the source allows it
+            this.drop_action = action;
+            if ((actions & proto.DND_COPY) != 0) { this.drop_action = proto.DND_COPY; }
+        }
+        this.drop_on = this.drop_action != 0;
+        this.full_redraw = true;
+        return this.drop_action;
+    }
+
+    func drag_leave() {
+        if (!this.drop_on) { return; }
+        this.drop_on = false;
+        this.full_redraw = true;
+    }
+
+    // Types the dropped paths, each quoted for the shell, or the dropped text
+    func drop(mime: string, data: string) -> bool {
+        this.drag_leave();
+        if (mime == "text/uri-list") {
+            let paths = display.uri_list_paths(data);
+            if (paths.len() == 0) { return false; }
+            let out = "";
+            for p in paths { out = out + shell_quote(p) + " "; }
+            this.paste(out);
+            return true;
+        }
+        if (data == "") { return false; }
+        this.paste(data);
+        return true;
     }
 
     func copy_selection() {
@@ -626,30 +716,73 @@ class Vterm {
             }
             if (fds[0].revents != 0) {
                 let events = try this.conn.events(0);
+                let ctx = this.ctx;
                 for e in events {
                     match e {
-                        case Configure(_, width, height) { this.resize(width, height); }
+                        case Configure(w, width, height) { if (!ctx.owns(w)) { this.resize(width, height); } }
                         case Menu(_, item) { this.menu(item); }
-                        case Close(_) { return nil; }
-                        case Focus(_, focused) {
+                        case Close(w) {
+                            if (ctx.owns(w)) { ctx.close(); }
+                            else { return nil; }
+                        }
+                        case Focus(w, focused) {
+                            if (ctx.owns(w)) { continue; }
                             this.focused = focused;
                             this.t.touch(this.t.cy);
                             if (this.t.focus_events) {
                                 if (focused) { this.write("\x1b[I".bytes()); } else { this.write("\x1b[O".bytes()); }
                             }
                         }
-                        case Key(_, code, pressed, ch, mods) { this.key(code, pressed, ch, mods); }
-                        case Frame(_, _) { this.frame_pending = false; }
-                        case PointerEnter(_, x, y) { this.pointer_x = x; this.pointer_y = y; }
+                        case Key(w, code, pressed, ch, mods) {
+                            if (ctx.owns(w)) {
+                                let id = ctx.on_key(code, pressed);
+                                if (id >= 0) { this.menu(id); }
+                            } else {
+                                this.key(code, pressed, ch, mods);
+                            }
+                        }
+                        case Frame(w, _) { if (!ctx.owns(w)) { this.frame_pending = false; } }
+                        case PointerEnter(w, x, y) { if (!ctx.owns(w)) { this.pointer_x = x; this.pointer_y = y; } }
                         case PointerLeave(_) { }
-                        case PointerMotion(_, x, y) {
+                        case PointerMotion(w, x, y) {
+                            if (ctx.owns(w)) { ctx.on_motion(x, y); continue; }
                             this.pointer_x = x;
                             this.pointer_y = y;
                             this.pointer_motion(x, y);
                         }
-                        case PointerButton(_, button, pressed, x, y) { this.pointer_button(button, pressed, x, y); }
+                        case PointerButton(w, button, pressed, x, y) {
+                            if (ctx.owns(w)) {
+                                let id = ctx.on_button(button, pressed, x, y);
+                                if (id >= 0) { this.menu(id); }
+                                continue;
+                            }
+                            if (pressed && ctx.is_open()) { ctx.close(); }
+                            // The right button is the program's while it reports the mouse
+                            if (button == proto.BTN_RIGHT && pressed && !this.reporting()) { this.open_context_menu(x, y); }
+                            else { this.pointer_button(button, pressed, x, y); }
+                        }
                         case Scroll(_, _, dy) { this.wheel(dy, this.pointer_x, this.pointer_y); }
                         case Clipboard(text) { if (text != "") { this.paste(text); } }
+                        case DragEnter(w, _, _, actions, action, _, mimes) {
+                            if (w != this.win.id) { continue; }
+                            let a = this.drag_enter(actions, action, mimes);
+                            let _ = this.conn.drag_accept(w, this.drop_mime, a);
+                        }
+                        case DragMotion(w, _, _, action) {
+                            if (w != this.win.id) { continue; }
+                            // The whole window takes the drop; only a source without copy follows Alt
+                            let a = this.drop_action;
+                            if (a != 0 && a != proto.DND_COPY) { a = action; }
+                            let _ = this.conn.drag_accept(w, this.drop_mime, a);
+                        }
+                        case DragLeave(w) { if (w == this.win.id) { this.drag_leave(); } }
+                        case DragDrop(w, _, _, _, mime, data, file_fd) {
+                            // Only the names are typed: the descriptor is not needed
+                            if (file_fd >= 0) { let _ = sys.close(file_fd); }
+                            if (w != this.win.id) { continue; }
+                            let ok = this.drop(mime, data);
+                            let _ = this.conn.drag_finish(w, ok);
+                        }
                         default { }
                     }
                 }
@@ -658,6 +791,17 @@ class Vterm {
         }
         return nil;
     }
+}
+
+// s as one shell word: in single quotes, each ' written as '\''
+func shell_quote(s: string) -> string {
+    let out: vector<byte> = [byte(39)];
+    for b in s.bytes() {
+        if (b == byte(39)) { for q in "'\\''".bytes() { out.push(q); } }
+        else { out.push(b); }
+    }
+    out.push(byte(39));
+    return string(out.span());
 }
 
 func append(out: vector<byte>, s: string) {
@@ -751,6 +895,8 @@ func start() -> error {
     v.cw = max(1, v.font.width("M"));
     v.chh = max(1, v.font.line_height());
     v.colors = palette();
+    v.ctx = new menu.ContextMenu(v.conn, try text.open(text.SANS, 12 * k));
+    v.drop_mime = "";
     v.t = new term.Terminal(cols, rows);
     v.win = try v.conn.create_window(cols * v.cw + 2 * v.pad, rows * v.chh + 2 * v.pad, "vterm");
     try v.win.set_scale(k);

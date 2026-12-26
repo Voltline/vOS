@@ -1,6 +1,9 @@
 // vview - shows an image in a window: binary PPM (P6) or uncompressed 24- and 32-bit BMP.
 // Large images are scaled down to fit the screen; the window can be resized. Without a file it
-// shows a sample picture. Usage: vview [FILE]
+// shows a sample picture. Images can be dropped on the window; a right click offers Actual Size,
+// Fit Window and Set as Wallpaper.
+// Usage: vview [--fd N [--path P]] [--title T] [--seconds N] [FILE]
+//   --path names the file behind --fd, for Set as Wallpaper only; vview never opens it
 
 import os;
 import std;
@@ -10,6 +13,7 @@ import proto;
 import text;
 import paint;
 import image;
+import menu;
 
 extern "C" func sin(x: f64) -> f64;
 extern "C" func vos_cap_enter_ffi() -> i32;
@@ -18,6 +22,18 @@ extern "C" func vos_cap_limit_socket_rw(fd: i32) -> i32;
 extern "C" func vos_cap_open_file_ro(path: string) -> i32;
 extern "C" func vos_cap_fd_size(fd: i32) -> i64;
 extern "C" func vos_cap_fd_close(fd: i32) -> i32;
+extern "C" func fork() -> i32;
+extern "C" func waitpid(pid: i32, status: rawptr<i32>, options: i32) -> i32;
+
+const MODE_FIT = 0;         // scaled down to fit the window, never up
+const MODE_ACTUAL = 1;      // one image pixel per screen pixel, panned with the scroll wheel
+
+const MENU_ACTUAL = 1;
+const MENU_FIT = 2;
+const MENU_WALLPAPER = 3;
+
+const COL_BG: u32 = 0x1e1f22;
+const COL_ACCENT: u32 = 0x0a6eff;
 
 func read_cap_fd(fd: int) -> (vector<byte>, error) {
     let empty: vector<byte> = [];
@@ -58,25 +74,185 @@ func sample() -> image.Image {
     return img;
 }
 
-// Fits the image into the window, keeping its shape, on a dark background
-func draw(win: display.Window, img: image.Image) -> error {
-    let w = win.width;
-    let h = win.height;
-    let out = win.pixels();
-    out.span().fill(u32(0x1e1f22));
-    let scale = min(w * 4096 / img.w, h * 4096 / img.h);
-    if (scale > 4096) { scale = 4096; }
-    let dw = max(1, img.w * scale / 4096);
-    let dh = max(1, img.h * scale / 4096);
-    let ox = (w - dw) / 2;
-    let oy = (h - dh) / 2;
-    for (let y = 0; y < dh; y += 1) {
-        let sy = y * img.h / dh;
-        for (let x = 0; x < dw; x += 1) {
-            out[(oy + y) * w + ox + x] = img.px[sy * img.w + x * img.w / dw];
+func base_name(path: string) -> string {
+    let parts = path.split("/");
+    return parts[parts.len() - 1];
+}
+
+// Runs a command and waits; true if it exited with 0
+func run_cmd(cmd: vector<string>) -> bool {
+    let pid, err = os.start(cmd, nil, nil);
+    if (err != nil) { return false; }
+    let st: i32 = 0;
+    unsafe { let _ = waitpid(i32(pid), addr_of(st), 0); }
+    return ((st >> 8) & 0xff) == 0 && (st & 0x7f) == 0;
+}
+
+// The wallpaper helper, forked before the sandbox closes: vview in capability mode can neither
+// write desktop.conf nor start vsettings, so it sends the image's path down a pipe and this
+// process, which kept its rights but holds no display connection, runs vsettings and answers
+// "ok" or "fail". It ends when vview does (end of file on the pipe).
+func wallpaper_helper(req: os.File, ack: os.File) {
+    while (true) {
+        let line, ok = req.readln();
+        if (!ok) { break; }
+        let path = line.trim();
+        if (path.len() > 0 && path.substr(0, 1) == "/" && run_cmd(["vsettings", "set", "wallpaper", path])) {
+            let _ = ack.write("ok\n");
+        } else {
+            let _ = ack.write("fail\n");
+        }
+        let _ = ack.flush();
+    }
+    os.exit(0);
+}
+
+class Viewer {
+    let conn: display.Connection;
+    let win: display.Window;
+    let img: image.Image;
+    let path: string;           // the file shown, "" when unknown (a bare --fd or the sample)
+    let cap_ok: bool;           // in capability mode: files arrive only as descriptors
+    let mode: int;
+    let pan_x: int;             // MODE_ACTUAL: the image pixel at the window's top left
+    let pan_y: int;
+    let drop_on: bool;          // a file drag is over the window
+    let drop_action: int;       // the action it was accepted with
+    let helper_req: os.File;    // to the wallpaper helper, nil without one
+    let helper_ack: os.File;
+
+    // Keeps the pan inside the image, centering an axis the window is larger in
+    func clamp_pan() {
+        let w = this.win.width;
+        let h = this.win.height;
+        if (this.img.w <= w) { this.pan_x = -(w - this.img.w) / 2; }
+        else { this.pan_x = max(0, min(this.pan_x, this.img.w - w)); }
+        if (this.img.h <= h) { this.pan_y = -(h - this.img.h) / 2; }
+        else { this.pan_y = max(0, min(this.pan_y, this.img.h - h)); }
+    }
+
+    func set_mode(m: int) {
+        if (m == MODE_ACTUAL && this.mode != MODE_ACTUAL) {
+            // Start centered on the middle of the image
+            this.pan_x = (this.img.w - this.win.width) / 2;
+            this.pan_y = (this.img.h - this.win.height) / 2;
+        }
+        this.mode = m;
+        this.clamp_pan();
+    }
+
+    func pan(dx: int, dy: int) -> bool {
+        if (this.mode != MODE_ACTUAL) { return false; }
+        let ox = this.pan_x;
+        let oy = this.pan_y;
+        this.pan_x += dx;
+        this.pan_y += dy;
+        this.clamp_pan();
+        return ox != this.pan_x || oy != this.pan_y;
+    }
+
+    func draw() -> error {
+        let w = this.win.width;
+        let h = this.win.height;
+        let img = this.img;
+        let c = new paint.Canvas(w, h);
+        c.clear(COL_BG);
+        let out = c.px;
+        if (this.mode == MODE_ACTUAL) {
+            for (let y = 0; y < h; y += 1) {
+                let sy = y + this.pan_y;
+                if (sy < 0 || sy >= img.h) { continue; }
+                for (let x = 0; x < w; x += 1) {
+                    let sx = x + this.pan_x;
+                    if (sx >= 0 && sx < img.w) { out[y * w + x] = img.px[sy * img.w + sx]; }
+                }
+            }
+        } else {
+            // Fits the image into the window, keeping its shape
+            let scale = min(w * 4096 / img.w, h * 4096 / img.h);
+            if (scale > 4096) { scale = 4096; }
+            let dw = max(1, img.w * scale / 4096);
+            let dh = max(1, img.h * scale / 4096);
+            let ox = (w - dw) / 2;
+            let oy = (h - dh) / 2;
+            for (let y = 0; y < dh; y += 1) {
+                let sy = y * img.h / dh;
+                for (let x = 0; x < dw; x += 1) {
+                    out[(oy + y) * w + ox + x] = img.px[sy * img.w + x * img.w / dw];
+                }
+            }
+        }
+        if (this.drop_on) {
+            // An accent wash and ring: the dropped image would replace this one
+            let k = this.conn.scale;
+            let t = 3 * k;
+            c.round_rect(0, 0, w, h, 0.0, COL_ACCENT, 40);
+            c.round_rect(t, t, w - 2 * t, t, 0.0, COL_ACCENT, 220);
+            c.round_rect(t, h - 2 * t, w - 2 * t, t, 0.0, COL_ACCENT, 220);
+            c.round_rect(t, 2 * t, t, h - 4 * t, 0.0, COL_ACCENT, 220);
+            c.round_rect(w - 2 * t, 2 * t, t, h - 4 * t, 0.0, COL_ACCENT, 220);
+        }
+        for (let i = 0; i < w * h; i += 1) { out[i] = out[i] | u32(0xff000000); }
+        this.win.pixels().span().copy_from(out.span());
+        return this.win.present();
+    }
+
+    // Shows a dropped image: from the descriptor the source opened if there is one (the sandbox
+    // cannot open paths), else by path; true if it could be read and decoded
+    func open_drop(path: string, file_fd: int) -> bool {
+        let fd = file_fd;
+        if (fd < 0) {
+            if (this.cap_ok || path.len() == 0) {
+                eprintln(f"vview: cannot open {path} in the sandbox without a descriptor");
+                return false;
+            }
+            unsafe { fd = int(vos_cap_open_file_ro(path)); }
+            if (fd < 0) { eprintln(f"vview: cannot open {path}"); return false; }
+        }
+        let bytes, err = read_cap_fd(fd);
+        if (fd != file_fd) { unsafe { let _ = vos_cap_fd_close(i32(fd)); } }
+        if (err != nil) { eprintln(f"vview: {path}: {err}"); return false; }
+        let img, ierr = image.load_bytes(bytes);
+        if (ierr != nil) { eprintln(f"vview: {path}: {ierr}"); return false; }
+        this.img = img;
+        this.path = path;
+        this.mode = MODE_FIT;
+        let _ = this.win.set_title(base_name(path));
+        println(f"vview: {base_name(path)} {img.w}x{img.h} (dropped)");
+        return true;
+    }
+
+    // Saves the shown file as the user's wallpaper through the helper and tells the window server
+    func set_wallpaper() {
+        if (this.path.len() == 0 || this.helper_req == nil) { return; }
+        let werr = this.helper_req.write(this.path + "\n");
+        if (werr == nil) { werr = this.helper_req.flush(); }
+        if (werr != nil) { eprintln(f"vview: wallpaper helper: {werr}"); return; }
+        let answer, ok = this.helper_ack.readln();
+        if (ok && answer.trim() == "ok") {
+            let _ = this.conn.reload_settings();
+            println(f"vview: wallpaper set to {this.path}");
+        } else {
+            eprintln(f"vview: cannot set {this.path} as the wallpaper");
         }
     }
-    return win.present();
+
+    func context_items() -> vector<menu.MenuItem> {
+        let actual = menu.item("Actual Size", MENU_ACTUAL);
+        let fit = menu.item("Fit Window", MENU_FIT);
+        if (this.mode == MODE_ACTUAL) { actual = menu.item_disabled("Actual Size", MENU_ACTUAL); }
+        else { fit = menu.item_disabled("Fit Window", MENU_FIT); }
+        let wall = menu.item("Set as Wallpaper", MENU_WALLPAPER);
+        if (this.path.len() == 0 || this.helper_req == nil) { wall = menu.item_disabled("Set as Wallpaper", MENU_WALLPAPER); }
+        return [actual, fit, menu.separator(), wall];
+    }
+
+    func run_menu(id: int) -> bool {
+        if (id == MENU_ACTUAL) { this.set_mode(MODE_ACTUAL); return true; }
+        if (id == MENU_FIT) { this.set_mode(MODE_FIT); return true; }
+        if (id == MENU_WALLPAPER) { this.set_wallpaper(); }
+        return false;
+    }
 }
 
 func min(a: int, b: int) -> int { if (a < b) { return a; } return b; }
@@ -87,11 +263,15 @@ func start() -> error {
     let img_fd = -1;
     let img_path = "";
     let title = "Sample";
+    let fd_path = "";
     let limit: i64 = -1;
     for (let i = 1; i < args.len(); i += 1) {
         if (args[i] == "--fd" && i + 1 < args.len()) {
             let n, _ = parse_int(args[i + 1]);
             img_fd = int(n);
+            i += 1;
+        } else if (args[i] == "--path" && i + 1 < args.len()) {
+            fd_path = args[i + 1];
             i += 1;
         } else if (args[i] == "--title" && i + 1 < args.len()) {
             title = args[i + 1];
@@ -109,6 +289,7 @@ func start() -> error {
         let rc: i32 = 0;
         unsafe { rc = vos_cap_limit_file_ro(i32(img_fd)); }
         if (rc != 0) { return error("cannot limit image fd"); }
+        img_path = fd_path;
     } else if (img_path.len() > 0) {
         let parts = img_path.split("/");
         title = parts[parts.len() - 1];
@@ -116,7 +297,30 @@ func start() -> error {
         if (img_fd < 0) { return error(f"cannot open {img_path}"); }
     }
 
+    // The wallpaper helper keeps the rights the sandbox drops; fork it before connecting so it
+    // holds no display connection
+    let helper_req: os.File = nil;
+    let helper_ack: os.File = nil;
+    let rq_r, rq_w, perr = os.pipe();
+    let ak_r, ak_w, aerr = os.pipe();
+    if (perr == nil && aerr == nil) {
+        let pid: i32 = -1;
+        unsafe { pid = fork(); }
+        if (pid == 0) {
+            rq_w.close();
+            ak_r.close();
+            if (img_fd >= 0) { unsafe { let _ = vos_cap_fd_close(i32(img_fd)); } }
+            wallpaper_helper(rq_r, ak_w);
+        }
+        rq_r.close();
+        ak_w.close();
+        if (pid > 0) { helper_req = rq_w; helper_ack = ak_r; }
+        else { rq_w.close(); ak_r.close(); }
+    }
+
     let conn = try display.connect();
+    // Fonts are files: open the context menu's before the sandbox closes
+    let menu_font = try text.open(text.SANS, 12 * conn.scale);
     let cap_ok = false;
     let s_rc: i32 = 0;
     unsafe { s_rc = vos_cap_limit_socket_rw(i32(conn.fd)); }
@@ -146,7 +350,17 @@ func start() -> error {
         h = max(1, h * scale / 4096);
     }
     let win = try conn.create_window(w, h, title);
-    try draw(win, img);
+    let v = new Viewer();
+    v.conn = conn;
+    v.win = win;
+    v.img = img;
+    v.path = img_path;
+    v.cap_ok = cap_ok;
+    v.mode = MODE_FIT;
+    v.helper_req = helper_req;
+    v.helper_ack = helper_ack;
+    try v.draw();
+    let ctx = new menu.ContextMenu(conn, menu_font);
     if (cap_ok) {
         println(f"vview: {title} {img.w}x{img.h} (cap)");
     } else {
@@ -161,16 +375,88 @@ func start() -> error {
             wait = int(left);
         }
         let events = try conn.events(wait);
+        let dirty = false;
         for ev in events {
             match ev {
-                case Close(_) { return nil; }
-                case Configure(_, cw, ch) {
+                case Close(w) {
+                    if (ctx.owns(w)) { ctx.close(); }
+                    else { return nil; }
+                }
+                case Configure(w, cw, ch) {
+                    if (ctx.owns(w)) { continue; }
                     try win.resize(max(64, cw), max(48, ch));
-                    try draw(win, img);
+                    v.clamp_pan();
+                    dirty = true;
+                }
+                case PointerMotion(w, x, y) {
+                    if (ctx.owns(w)) { ctx.on_motion(x, y); }
+                }
+                case PointerButton(w, button, pressed, x, y) {
+                    if (ctx.owns(w)) {
+                        let id = ctx.on_button(button, pressed, x, y);
+                        if (id >= 0 && v.run_menu(id)) { dirty = true; }
+                        continue;
+                    }
+                    if (button == proto.BTN_RIGHT && pressed) { ctx.open(win, x, y, v.context_items()); }
+                    else if (pressed && ctx.is_open()) { ctx.close(); }
+                }
+                case Key(w, code, pressed, _, _) {
+                    if (ctx.owns(w)) {
+                        let id = ctx.on_key(code, pressed);
+                        if (id >= 0 && v.run_menu(id)) { dirty = true; }
+                    }
+                }
+                case Scroll(w, dx, dy) {
+                    if (w == win.id && v.pan(-dx * 40 * conn.scale, -dy * 40 * conn.scale)) { dirty = true; }
+                }
+                case DragEnter(w, _, _, actions, action, _, mimes) {
+                    if (w != win.id) { continue; }
+                    let files = false;
+                    for m in mimes.split("\n") {
+                        if (m == "text/uri-list") { files = true; }
+                    }
+                    // Showing a file leaves it where it is: copy when the source allows it
+                    let a = 0;
+                    if (files) {
+                        a = action;
+                        if ((actions & proto.DND_COPY) != 0) { a = proto.DND_COPY; }
+                    }
+                    v.drop_on = files;
+                    v.drop_action = a;
+                    let _ = conn.drag_accept(w, "text/uri-list", a);
+                    dirty = true;
+                }
+                case DragMotion(w, _, _, action) {
+                    if (w != win.id) { continue; }
+                    // The whole window takes the drop; only a source without copy follows Alt
+                    let a = v.drop_action;
+                    if (a != 0 && a != proto.DND_COPY) { a = action; }
+                    let _ = conn.drag_accept(w, "text/uri-list", a);
+                }
+                case DragLeave(w) {
+                    if (w == win.id) { v.drop_on = false; dirty = true; }
+                }
+                case DragDrop(w, _, _, _, mime, data, file_fd) {
+                    if (w != win.id) {
+                        if (file_fd >= 0) { let _ = sys.close(file_fd); }
+                        continue;
+                    }
+                    v.drop_on = false;
+                    let ok = false;
+                    if (mime == "text/uri-list") {
+                        let paths = display.uri_list_paths(data);
+                        let first = "";
+                        if (paths.len() > 0) { first = paths[0]; }
+                        ok = v.open_drop(first, file_fd);
+                    }
+                    if (file_fd >= 0) { let _ = sys.close(file_fd); }
+                    let _ = conn.drag_finish(w, ok);
+                    dirty = true;
                 }
                 default { }
             }
         }
+        if (dirty) { try v.draw(); }
     }
     return nil;
 }
