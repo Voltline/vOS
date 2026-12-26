@@ -2,6 +2,8 @@
 // /proc/vos/sanitizers status formatter and root-only self-test triggers.
 // Compiled WITH -fstack-protector-strong and -fsanitize=undefined in kernel-san.
 
+#include "kasan.h"
+#include "kcov.h"
 #include "kernel.h"
 #include "kfence.h"
 #include "mm.h"
@@ -56,14 +58,18 @@ size_t sanitizer_proc_status(char *buf, size_t cap)
     pos = append_str(buf, pos, cap, ubsan_is_enabled() ? "on\n" : "off\n");
     pos = append_str(buf, pos, cap, "ssp=");
     pos = append_str(buf, pos, cap, ssp_is_enabled() ? "on\n" : "off\n");
-    pos = append_str(buf, pos, cap, "kasan=off\n");
-    pos = append_str(buf, pos, cap, "kcov=off\n");
+    pos = append_str(buf, pos, cap, "kasan=");
+    pos = append_str(buf, pos, cap, kasan_is_enabled() ? "on\n" : "off\n");
+    pos = append_str(buf, pos, cap, "kcov=");
+    pos = append_str(buf, pos, cap, kcov_is_enabled() ? "on\n" : "off\n");
     pos = append_kv(buf, pos, cap, "ssp_canary_random", ssp_canary_randomized() ? 1 : 0);
     pos = append_kv(buf, pos, cap, "kfence_allocs", ks.allocs);
     pos = append_kv(buf, pos, cap, "kfence_frees", ks.frees);
     pos = append_kv(buf, pos, cap, "kfence_active", ks.active);
     pos = append_kv(buf, pos, cap, "kfence_reports", ks.reports);
     pos = append_kv(buf, pos, cap, "ubsan_reports", ubsan_report_count());
+    pos = append_kv(buf, pos, cap, "kasan_reports", kasan_report_count());
+    pos = append_kv(buf, pos, cap, "kasan_quarantine", kheap_quarantine_count());
     return pos;
 }
 
@@ -219,6 +225,104 @@ static int run_ubsan_oob(void)
 }
 #endif
 
+#ifdef CONFIG_KASAN
+static int run_kasan_oob_write(void)
+{
+    uint8_t *p = (uint8_t *)kmalloc(19);
+    if (!p) {
+        return -ENOMEM;
+    }
+    int8_t sh = 0;
+    kasan_test_begin();
+    *(volatile uint8_t *)(p + 19) = 0x55;
+    uint64_t hits = kasan_test_end(&sh);
+    kfree(p);
+    if (hits < 1) {
+        return -EIO;
+    }
+    printf("[TEST] kasan_oob_write: PASS\n");
+    return 0;
+}
+
+static int run_kasan_oob_read(void)
+{
+    uint8_t *p = (uint8_t *)kmalloc(32);
+    if (!p) {
+        return -ENOMEM;
+    }
+    int8_t sh = 0;
+    kasan_test_begin();
+    volatile uint8_t v = *(volatile uint8_t *)(p + 32);
+    (void)v;
+    uint64_t hits = kasan_test_end(&sh);
+    kfree(p);
+    if (hits < 1 || sh != KASAN_POISON_RIGHT) {
+        return -EIO;
+    }
+    printf("[TEST] kasan_oob_read: PASS\n");
+    return 0;
+}
+
+static int run_kasan_underflow(void)
+{
+    uint8_t *p = (uint8_t *)kmalloc(32);
+    if (!p) {
+        return -ENOMEM;
+    }
+    int8_t sh = 0;
+    kasan_test_begin();
+    volatile uint8_t v = *(volatile uint8_t *)(p - 1);
+    (void)v;
+    uint64_t hits = kasan_test_end(&sh);
+    kfree(p);
+    if (hits < 1 || sh != KASAN_POISON_LEFT) {
+        return -EIO;
+    }
+    printf("[TEST] kasan_underflow: PASS\n");
+    return 0;
+}
+
+static int run_kasan_uaf(void)
+{
+    uint8_t *p = (uint8_t *)kmalloc(64);
+    if (!p) {
+        return -ENOMEM;
+    }
+    p[0] = 7;
+    kfree(p);
+    int8_t sh = 0;
+    kasan_test_begin();
+    volatile uint8_t v = *(volatile uint8_t *)p;
+    (void)v;
+    uint64_t hits = kasan_test_end(&sh);
+    if (hits < 1 || sh != KASAN_POISON_FREE) {
+        return -EIO;
+    }
+    printf("[TEST] kasan_uaf: PASS\n");
+    return 0;
+}
+
+static int run_kasan_memcpy_oob(void)
+{
+    uint8_t *p = (uint8_t *)kmalloc(16);
+    if (!p) {
+        return -ENOMEM;
+    }
+    uint8_t src[24];
+    memset(src, 1, sizeof(src));
+    int8_t sh = 0;
+    kasan_test_begin();
+    memcpy(p, src, 20);
+    uint64_t hits = kasan_test_end(&sh);
+    kfree(p);
+    if (hits < 1) {
+        return -EIO;
+    }
+    printf("[TEST] kasan_memcpy_oob: PASS\n");
+    return 0;
+}
+#endif
+
 #ifdef CONFIG_SSP
 __attribute__((noinline))
 static uint8_t trigger_ssp_overflow(size_t count)
@@ -297,6 +401,46 @@ ssize_t sanitizer_proc_command(const char *cmd, size_t len)
     if (cmd_eq(cmd, len, "ubsan_oob")) {
 #ifdef CONFIG_UBSAN
         int err = run_ubsan_oob();
+        return err < 0 ? err : (ssize_t)len;
+#else
+        return -ENOSYS;
+#endif
+    }
+    if (cmd_eq(cmd, len, "kasan_oob_write")) {
+#ifdef CONFIG_KASAN
+        int err = run_kasan_oob_write();
+        return err < 0 ? err : (ssize_t)len;
+#else
+        return -ENOSYS;
+#endif
+    }
+    if (cmd_eq(cmd, len, "kasan_oob_read")) {
+#ifdef CONFIG_KASAN
+        int err = run_kasan_oob_read();
+        return err < 0 ? err : (ssize_t)len;
+#else
+        return -ENOSYS;
+#endif
+    }
+    if (cmd_eq(cmd, len, "kasan_underflow")) {
+#ifdef CONFIG_KASAN
+        int err = run_kasan_underflow();
+        return err < 0 ? err : (ssize_t)len;
+#else
+        return -ENOSYS;
+#endif
+    }
+    if (cmd_eq(cmd, len, "kasan_uaf")) {
+#ifdef CONFIG_KASAN
+        int err = run_kasan_uaf();
+        return err < 0 ? err : (ssize_t)len;
+#else
+        return -ENOSYS;
+#endif
+    }
+    if (cmd_eq(cmd, len, "kasan_memcpy_oob")) {
+#ifdef CONFIG_KASAN
+        int err = run_kasan_memcpy_oob();
         return err < 0 ? err : (ssize_t)len;
 #else
         return -ENOSYS;

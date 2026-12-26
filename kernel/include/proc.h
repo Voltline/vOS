@@ -293,7 +293,8 @@ struct process {
     uint64_t restart_deadline;
 
     uint64_t fp[ARCH_FP_WORDS] __attribute__((aligned(16))); // Saved user FP registers
-    void *vec; // Lazily allocated architecture vector state (RVV), or NULL
+    void *vec;  // Lazily allocated architecture vector state (RVV), or NULL
+    void *kcov; // Active /dev/kcov coverage buffer, or NULL
     // ptrace (protected by proc_lock)
     int tracer;              // Process ID of the tracer, 0 if not traced
     uint32_t ptrace_opts;    // PTRACE_O_*

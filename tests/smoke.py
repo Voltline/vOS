@@ -1118,7 +1118,7 @@ SOUND_COMMANDS = [
 ]
 SOUND_REQUIRED = ["[INIT] VirtIO-snd ready:", "DSP_DEV=ok", "VPLAY_OK=1", "[TEST] sdl_audio: PASS (driver=vosdsp)"]
 
-# Kernel sanitizers (Phase 24, step 1a): opt-in group run against build/kernel-san.{elf,img}.
+# Kernel sanitizers (Phase 24, step 1): opt-in group run against build/kernel-san.{elf,img}.
 SANITIZE_COMMANDS = [
     (PROMPT, "busybox cat /proc/vos/sanitizers\n"),
     (PROMPT, "su vos -c 'echo kfence_oob_write > /proc/vos/sanitizers' 2>&1 || busybox printf 'SAN_%s\\n' EPERM_OK\n"),
@@ -1130,13 +1130,15 @@ SANITIZE_COMMANDS = [
     (PROMPT, "echo ubsan_overflow > /proc/vos/sanitizers\n"),
     (PROMPT, "echo ubsan_shift > /proc/vos/sanitizers\n"),
     (PROMPT, "echo ubsan_oob > /proc/vos/sanitizers\n"),
+    (PROMPT, "/usr/vos/bin/kcov_test\n"),
     (PROMPT, "exit\n"),
 ]
 SANITIZE_REQUIRED = [
-    "[INIT] Sanitizers: kfence=on ubsan=on ssp=on (canary_random=1)",
+    "[INIT] Sanitizers: kfence=on ubsan=on ssp=on kasan=off kcov=on (canary_random=1)",
     "kfence=on",
     "ubsan=on",
     "ssp=on",
+    "kcov=on",
     "ssp_canary_random=1",
     "SAN_EPERM_OK",
     "[TEST] kfence_oob_write: PASS",
@@ -1147,6 +1149,7 @@ SANITIZE_REQUIRED = [
     "[TEST] ubsan_overflow: PASS",
     "[TEST] ubsan_shift: PASS",
     "[TEST] ubsan_oob: PASS",
+    "[TEST] kcov_test: PASS",
 ]
 SANITIZE_SSP_COMMANDS = [
     (PROMPT, "echo ssp_overflow > /proc/vos/sanitizers\n"),
@@ -1156,8 +1159,31 @@ SANITIZE_SSP_REQUIRED = [
     "stack-protector: kernel stack corrupted",
 ]
 
+# KASAN (Phase 24, step 1b): opt-in group run against build/kernel-kasan.{elf,img}.
+KASAN_COMMANDS = [
+    (PROMPT, "busybox cat /proc/vos/sanitizers\n"),
+    (PROMPT, "echo kasan_oob_write > /proc/vos/sanitizers\n"),
+    (PROMPT, "echo kasan_oob_read > /proc/vos/sanitizers\n"),
+    (PROMPT, "echo kasan_underflow > /proc/vos/sanitizers\n"),
+    (PROMPT, "echo kasan_uaf > /proc/vos/sanitizers\n"),
+    (PROMPT, "echo kasan_memcpy_oob > /proc/vos/sanitizers\n"),
+    (PROMPT, "busybox cat /proc/vos/sanitizers\n"),
+    (PROMPT, "exit\n"),
+]
+KASAN_REQUIRED = [
+    "[INIT] Sanitizers: kfence=off ubsan=on ssp=on kasan=on kcov=off (canary_random=1)",
+    "kasan=on",
+    "[TEST] kasan_oob_write: PASS",
+    "[TEST] kasan_oob_read: PASS",
+    "[TEST] kasan_underflow: PASS",
+    "[TEST] kasan_uaf: PASS",
+    "[TEST] kasan_memcpy_oob: PASS",
+    "kasan_quarantine=",
+]
+
 OPT_GROUPS = {
     "sanitize": [(SANITIZE_COMMANDS, SANITIZE_REQUIRED), (SANITIZE_SSP_COMMANDS, SANITIZE_SSP_REQUIRED)],
+    "kasan": [(KASAN_COMMANDS, KASAN_REQUIRED)],
 }
 PANIC_BOOTS = {("sanitize", 2)}
 

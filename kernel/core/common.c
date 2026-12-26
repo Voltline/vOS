@@ -3,10 +3,13 @@
 
 #include "common.h"
 #include "format.h"
+#include "kasan.h"
 #include "syscall.h"
 
 void *memcpy(void *dst, const void *src, size_t n)
 {
+    kasan_check_range(dst, n, true, (uintptr_t)__builtin_return_address(0));
+    kasan_check_range(src, n, false, (uintptr_t)__builtin_return_address(0));
     uint8_t *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;
     while (n--) {
@@ -17,6 +20,7 @@ void *memcpy(void *dst, const void *src, size_t n)
 
 void *memset(void *buf, int c, size_t n)
 {
+    kasan_check_range(buf, n, true, (uintptr_t)__builtin_return_address(0));
     uint8_t *p = (uint8_t *)buf;
     while (n--) {
         *p++ = (uint8_t)c;

@@ -1,6 +1,7 @@
 // FILE: kernel/fs/devfs.c
 // Device nodes, /dev/fd, and the kernel random number source
 
+#include "kcov.h"
 #include "kernel.h"
 #include "mm.h"
 #include "proc.h"
@@ -204,6 +205,7 @@ struct vnode *devfs_create_root(void)
     add_device(root, "full", MKDEV(1, 7), 0666, &full_ops);
     add_device(root, "random", MKDEV(1, 8), 0666, &random_ops);
     add_device(root, "urandom", MKDEV(1, 9), 0666, &random_ops);
+    add_device(root, "kcov", MKDEV(10, 241), 0666, kcov_dev_ops());
     add_device(root, "tty", MKDEV(5, 0), 0666, &ctty_ops);
     add_device(root, "ptmx", MKDEV(5, 2), 0666, &ptmx_ops);
 

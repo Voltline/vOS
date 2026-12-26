@@ -4,6 +4,7 @@
 #include "proc_internal.h"
 #include "elf.h"
 #include "kernel.h"
+#include "kcov.h"
 #include "mm.h"
 #include "random.h"
 #include "smp.h"
@@ -1581,6 +1582,7 @@ void proc_exit_thread(int wstatus)
     proc_release_held();
 
     exit_robust_list(p);
+    kcov_task_exit(p);
 
     if (p->clear_child_tid != 0) {
         int zero = 0;

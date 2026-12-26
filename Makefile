@@ -81,6 +81,7 @@ LIBC_TEST_STAMP     := $(BUILD_DIR)/libc-test/run-libc-test.sh
 POSIX_TEST_STAMP    := $(BUILD_DIR)/posix-test/run-posix-test.sh
 USER_DNS_TEST_ELF   := $(BUILD_DIR)/user_dns_test.elf
 USER_VPROF_ELF      := $(BUILD_DIR)/user_vprof.elf
+USER_KCOV_TEST_ELF  := $(BUILD_DIR)/user_kcov_test.elf
 USER_VPLAY_ELF      := $(BUILD_DIR)/user_vplay.elf
 USER_SDL_AUDIO_TEST_ELF := $(BUILD_DIR)/user_sdl_audio_test.elf
 USER_SIMD_TEST_ELF  := $(BUILD_DIR)/user_simd_test.elf
@@ -213,6 +214,8 @@ KERNEL_C_SRCS := \
 	$(KERNEL_DIR)/mm/kfence.c \
 	$(KERNEL_DIR)/mm/ubsan.c \
 	$(KERNEL_DIR)/mm/ssp.c \
+	$(KERNEL_DIR)/mm/kasan.c \
+	$(KERNEL_DIR)/mm/kcov.c \
 	$(KERNEL_DIR)/mm/sanitizer_test.c \
 	$(KERNEL_DIR)/proc/proc.c \
 	$(KERNEL_DIR)/proc/sched.c \
@@ -294,6 +297,7 @@ USER_ELFS := \
 	$(CONFORM_STAMPS) \
 	$(USER_DNS_TEST_ELF) \
 	$(USER_VPROF_ELF) \
+	$(USER_KCOV_TEST_ELF) \
 	$(USER_VPLAY_ELF) \
 	$(USER_SDL_AUDIO_TEST_ELF) \
 	$(USER_SIMD_TEST_ELF) \
@@ -349,30 +353,59 @@ QEMU_FLAGS := -machine virt -cpu rv64,v=true -smp $(SMP) -m $(MEM) -bios default
 QEMU_KERNEL := $(KERNEL_ELF)
 endif
 
-.PHONY: all kernel kernel-san disk bringup musl libcxx llvm vlangrt objs run run-gui test clean distclean
+.PHONY: all kernel kernel-san kernel-kasan disk bringup musl libcxx llvm vlangrt objs run run-gui test clean distclean
 
 all: kernel disk
 
 kernel: $(QEMU_KERNEL)
 
-# Sanitizer kernel variant (Phase 24 step 1a): KFENCE + UBSAN + stack protector.
+# Sanitizer kernel variant (Phase 24 step 1): KFENCE + UBSAN + stack protector + kcov.
 KERNEL_SAN_ELF := $(BUILD_DIR)/kernel-san.elf
 KERNEL_SAN_IMG := $(BUILD_DIR)/kernel-san.img
 KERNEL_SAN_MAP := $(BUILD_DIR)/kernel-san.map
 QEMU_KERNEL_SAN := $(if $(filter aarch64,$(ARCH)),$(KERNEL_SAN_IMG),$(KERNEL_SAN_ELF))
 KERNEL_SAN_OBJS := $(patsubst $(KERNEL_DIR)/%.c,$(BUILD_DIR)/kernel-san/%.o,$(KERNEL_C_SRCS))
-KERNEL_SAN_DEFS := -DCONFIG_KFENCE=1 -DCONFIG_UBSAN=1 -DCONFIG_SSP=1
+KERNEL_SAN_DEFS := -DCONFIG_KFENCE=1 -DCONFIG_UBSAN=1 -DCONFIG_SSP=1 -DCONFIG_KCOV=1
 KERNEL_SAN_NOINSTR := \
 	$(KERNEL_DIR)/mm/kfence.c \
 	$(KERNEL_DIR)/mm/ubsan.c \
 	$(KERNEL_DIR)/mm/ssp.c \
+	$(KERNEL_DIR)/mm/kasan.c \
+	$(KERNEL_DIR)/mm/kcov.c \
 	$(ARCH_DIR)/cpu.c \
 	$(ARCH_DIR)/entry.c \
-	$(KERNEL_DIR)/core/common.c
-KERNEL_SAN_INSTR_FLAGS := -fstack-protector-strong -fsanitize=undefined -fno-sanitize=function -fno-sanitize=vptr -fsanitize-recover=undefined
-KERNEL_SAN_NOINSTR_FLAGS := -fno-stack-protector -fno-sanitize=undefined
+	$(KERNEL_DIR)/core/common.c \
+	$(KERNEL_DIR)/core/smp.c
+KERNEL_SAN_INSTR_FLAGS := -fstack-protector-strong -fsanitize=undefined -fno-sanitize=function -fno-sanitize=vptr -fsanitize-recover=undefined -fsanitize-coverage=trace-pc
+KERNEL_SAN_NOINSTR_FLAGS := -fno-stack-protector -fno-sanitize=undefined -fno-sanitize-coverage=trace-pc
 
 kernel-san: $(QEMU_KERNEL_SAN)
+
+# KASAN kernel variant (Phase 24 step 1b): shadow memory + heap red zones + quarantine + UBSAN + SSP.
+KERNEL_KASAN_ELF := $(BUILD_DIR)/kernel-kasan.elf
+KERNEL_KASAN_IMG := $(BUILD_DIR)/kernel-kasan.img
+KERNEL_KASAN_MAP := $(BUILD_DIR)/kernel-kasan.map
+QEMU_KERNEL_KASAN := $(if $(filter aarch64,$(ARCH)),$(KERNEL_KASAN_IMG),$(KERNEL_KASAN_ELF))
+KERNEL_KASAN_OBJS := $(patsubst $(KERNEL_DIR)/%.c,$(BUILD_DIR)/kernel-kasan/%.o,$(KERNEL_C_SRCS))
+KERNEL_KASAN_DEFS := -DCONFIG_KASAN=1 -DCONFIG_UBSAN=1 -DCONFIG_SSP=1
+KERNEL_KASAN_NOINSTR := \
+	$(KERNEL_DIR)/mm/kfence.c \
+	$(KERNEL_DIR)/mm/ubsan.c \
+	$(KERNEL_DIR)/mm/ssp.c \
+	$(KERNEL_DIR)/mm/kasan.c \
+	$(KERNEL_DIR)/mm/kcov.c \
+	$(KERNEL_DIR)/mm/kheap.c \
+	$(KERNEL_DIR)/mm/pmm.c \
+	$(KERNEL_DIR)/mm/vmm.c \
+	$(ARCH_DIR)/cpu.c \
+	$(ARCH_DIR)/entry.c \
+	$(KERNEL_DIR)/core/common.c \
+	$(KERNEL_DIR)/core/smp.c \
+	$(KERNEL_DIR)/core/kernel.c
+KERNEL_KASAN_INSTR_FLAGS := -fstack-protector-strong -fsanitize=undefined -fno-sanitize=function -fno-sanitize=vptr -fsanitize-recover=undefined -fsanitize=kernel-address -mllvm -asan-instrumentation-with-call-threshold=0 -mllvm -asan-stack=0 -mllvm -asan-globals=0
+KERNEL_KASAN_NOINSTR_FLAGS := -fno-stack-protector -fno-sanitize=undefined -fno-sanitize=kernel-address
+
+kernel-kasan: $(QEMU_KERNEL_KASAN)
 
 disk: $(DISK_IMG)
 
@@ -492,6 +525,10 @@ $(USER_DNS_TEST_ELF): $(USER_DIR)/apps/dns_test.c $(USER_BASH_ELF) $(MUSL_LIBC) 
 	$(VOS_CC) -std=c11 -O2 -Wall -Wextra -Werror -I$(SYSROOT)/usr/include/ncurses $< -lncurses -o $@
 
 $(USER_VPROF_ELF): $(USER_DIR)/apps/vprof.c $(USER_DIR)/include/vos_fb.h $(MUSL_LIBC) $(BUILTINS_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -o $@
+
+$(USER_KCOV_TEST_ELF): $(USER_DIR)/apps/kcov_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -o $@
 
@@ -848,6 +885,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		$(CONFORM_VFS_ARGS) \
 		--file /usr/vos/bin/dns_test=$(USER_DNS_TEST_ELF) \
 		--file /usr/vos/bin/vprof=$(USER_VPROF_ELF) \
+		--file /usr/vos/bin/kcov_test=$(USER_KCOV_TEST_ELF) \
 		--file /usr/bin/vplay=$(USER_VPLAY_ELF) \
 		--file /usr/vos/bin/sdl_audio_test=$(USER_SDL_AUDIO_TEST_ELF) \
 		--file /usr/vos/bin/simd_test=$(USER_SIMD_TEST_ELF) \
@@ -927,6 +965,10 @@ $(BUILD_DIR)/kernel-san/%.o: $(KERNEL_DIR)/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(KERNEL_CFLAGS) $(KERNEL_SAN_DEFS) $(if $(filter $<,$(KERNEL_SAN_NOINSTR)),$(KERNEL_SAN_NOINSTR_FLAGS),$(KERNEL_SAN_INSTR_FLAGS)) -c $< -o $@
 
+$(BUILD_DIR)/kernel-kasan/%.o: $(KERNEL_DIR)/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(KERNEL_CFLAGS) $(KERNEL_KASAN_DEFS) $(if $(filter $<,$(KERNEL_KASAN_NOINSTR)),$(KERNEL_KASAN_NOINSTR_FLAGS),$(KERNEL_KASAN_INSTR_FLAGS)) -c $< -o $@
+
 $(KERNEL_ELF): $(KERNEL_OBJS) $(LINKER_LD)
 	@mkdir -p $(dir $@)
 	$(LD_LLD) $(LDFLAGS) -o $@ $(KERNEL_OBJS)
@@ -941,8 +983,16 @@ $(KERNEL_SAN_ELF): $(KERNEL_SAN_OBJS) $(LINKER_LD)
 $(KERNEL_SAN_IMG): $(KERNEL_SAN_ELF)
 	$(OBJCOPY) -O binary $< $@
 
+$(KERNEL_KASAN_ELF): $(KERNEL_KASAN_OBJS) $(LINKER_LD)
+	@mkdir -p $(dir $@)
+	$(LD_LLD) -T $(LINKER_LD) -Map=$(KERNEL_KASAN_MAP) -o $@ $(KERNEL_KASAN_OBJS)
+
+$(KERNEL_KASAN_IMG): $(KERNEL_KASAN_ELF)
+	$(OBJCOPY) -O binary $< $@
+
 -include $(KERNEL_OBJS:.o=.d)
 -include $(KERNEL_SAN_OBJS:.o=.d)
+-include $(KERNEL_KASAN_OBJS:.o=.d)
 
 run: $(QEMU_KERNEL) $(DISK_IMG)
 	$(QEMU) -serial mon:stdio $(QEMU_FLAGS)

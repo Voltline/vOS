@@ -3,6 +3,8 @@
 
 #include "common.h"
 #include "format.h"
+#include "kasan.h"
+#include "kcov.h"
 #include "kernel.h"
 #include "kfence.h"
 #include "mm.h"
@@ -114,10 +116,12 @@ void kernel_main(uint64_t boot_hartid, const uint8_t *dtb)
     printf("[INIT] VMM enabled: root_pt=%lx, mmu=%lx\n",
            vmm_kernel_root(), arch_mmu_root_reg());
 
+    kasan_init();
     kheap_init();
     kfence_init();
-#if defined(CONFIG_KFENCE) || defined(CONFIG_UBSAN) || defined(CONFIG_SSP)
-    printf("[INIT] Sanitizers: kfence=%s ubsan=%s ssp=%s (canary_random=%d)\n",
+    kcov_init();
+#if defined(CONFIG_KFENCE) || defined(CONFIG_UBSAN) || defined(CONFIG_SSP) || defined(CONFIG_KASAN) || defined(CONFIG_KCOV)
+    printf("[INIT] Sanitizers: kfence=%s ubsan=%s ssp=%s kasan=%s kcov=%s (canary_random=%d)\n",
 #ifdef CONFIG_KFENCE
            "on",
 #else
@@ -129,6 +133,16 @@ void kernel_main(uint64_t boot_hartid, const uint8_t *dtb)
            "off",
 #endif
 #ifdef CONFIG_SSP
+           "on",
+#else
+           "off",
+#endif
+#ifdef CONFIG_KASAN
+           "on",
+#else
+           "off",
+#endif
+#ifdef CONFIG_KCOV
            "on",
 #else
            "off",
