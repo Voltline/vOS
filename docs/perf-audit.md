@@ -203,3 +203,94 @@
    - Cache last-bound pipeline/state, track dirty buffer `[offset, size)` sub-ranges, and cache `pl->gpu` (including unsupported marker) to avoid repeated `ir_lock` scans.
 4. **CPU rasterizer & thread pool (`user/vitra/src/raster.c:21, 29-37, 101-106, 130-168`, `pool.c:30-42, 91-114`, `queue.c:210-217, 270`, `present.c:106-114`)**
    - Skip `1.0f / wv` on uncovered slow-path lanes; guard `soff` on `msaa`; step `z0`/`w0`/`v0` across rows; run tiny vertex batches inline instead of waking the thread pool; reuse `bins` across passes; pass damage rects from `present.c` and use `VOSFB_FLUSH_ASYNC` on framebuffer surface.
+
+---
+
+## 6. Wave 3 — Kernel Subsystems (`io_uring`, `tmpfs`, `devfs`, `vfs` paths, `proc`, `trace`) & Latent Bugs
+
+### High Priority
+
+1. **`io_uring` `sys_io_uring_setup` error-path memory leak (`kernel/fs/io_uring.c:496-499`)**
+   - When `vfs_file_from_vnode(&u->vn, O_RDWR)` returns `NULL`, it returns `-ENOMEM` without freeing `u`, `u->ring_pa` (`u->ring_pages` pages), or `u->sqe_pa` (`u->sqe_pages` pages).
+   - **Fix:** Free both page allocations and `u` (or reuse `uring_release`).
+
+2. **`io_uring` `sq_array` non-atomic double-fetch TOCTOU OOB (`kernel/fs/io_uring.c:283-290`)**
+   - `u->sq_array` resides in user-writable shared memory and is read with a plain load before `if (idx >= u->sq_entries)`. The compiler may reload it after the check and read `u->sqes[idx]` out of bounds.
+   - **Fix:** Load once via `__atomic_load_n(&u->sq_array[...], __ATOMIC_ACQUIRE)`.
+
+3. **`io_uring` `attempt()` holds `u->lock` across `io_uring_do_op()` with duplicate fd lookups (`kernel/fs/io_uring.c:167-206, 252-270, 309-340`)**
+   - Executes `io_uring_do_op(s)` while holding `u->lock`; performs `proc_fd_ref` + `vfs_poll_events` + `vfs_close` before `io_uring_do_op` looks up the fd again; `run_pending` retries all parked requests in O(P) on every wakeup.
+   - **Fix:** Avoid double fd lookups on fast paths; move slow/blocking ops out of `u->lock` and retry only requests tied to the woken channel.
+
+4. **`tmpfs` O(N) directory list and full scan on append (`kernel/fs/tmpfs.c:200-232`)**
+   - Singly linked list without a tail pointer; `find_entry` runs `strcmp` without checking `e->name_len` first; `tmpfs_add` traverses the whole directory just to append.
+   - **Fix:** Add a `tail` pointer for O(1) append, compare `name_len` before `memcmp`, and consider hash buckets for large directories.
+
+5. **Per-lookup `kmalloc(VFS_PATH_MAX)` in path resolution (`kernel/fs/vfs.c:1033, 1143`, `kernel/core/syscall.c:91`)**
+   - `walk_path`, `expand_symlink`, and `get_path` each allocate and free a full `VFS_PATH_MAX` buffer per call.
+   - **Fix:** Use a small stack buffer (e.g. 128–256 B) for common short paths, falling back to `kmalloc` only when longer.
+
+### Medium / Low Priority
+
+6. **`tmpfs` flat `pages` array and 4 KiB page per tiny file/symlink (`kernel/fs/tmpfs.c:110-141, 181-196`, `kernel/fs/devfs.c:195-202`)**
+   - `reserve_slots` doubles and `memcpy`s the flat pointer array and `tmpfs_truncate` never shrinks it; every tiny file or symlink (e.g. `/dev/stdin` → 9 bytes) consumes a full 4 KiB page.
+7. **`tmpfs` missing `kzalloc` NULL checks & unchecked `index` (`kernel/fs/tmpfs.c:46-55, 120-152`)**
+   - `tmpfs_alloc`, `reserve_slots`, and `tmpfs_get_page` do not check `kzalloc` return values or validate `index` upper bound.
+8. **`setup_user_stack` per-string `mm_write` & unchecked `kmalloc`s (`kernel/proc/proc.c:570-683`)**
+   - Writes each argv/envp string individually with `mm_write`; `envp_vas`, `argv_vas`, and `frame` allocations lack NULL checks.
+9. **`trace.c` linear 256-slot scan in `lock_contended()` (`kernel/core/trace.c:30-73`)**
+   - Tracing-off fast path is clean; `lock_contended()` linearly probes up to 256 slots on contention.
+10. **Verified clean:** `kernel/proc/elf.c` (demand-paged via `mm_map_program`, bounded `elf64_inspect`) and Capsicum (`in_cap_mode`/`cap_fd_get`, `walk_buffer` confinement).
+
+### Latent Bugs
+
+- **`kernel/fs/io_uring.c:229-234`**: `IORING_OP_TIMEOUT` computes `ts[0] * 1e9 + ts[1]` and `monotonic_ns() + ns` without overflow checks (wraps to immediate timeout on large `tv_sec`).
+- **`kernel/proc/signal.c:53-56`**: `queue_signal_locked()` dereferences `kzalloc(sizeof(struct sigqueued))` without a NULL check while holding `proc_lock`.
+- **`kernel/core/syscall.c:91-92`**: `get_path()` writes `path[VFS_PATH_MAX - 1] = '\0'` without checking `kmalloc` return value.
+- **`kernel/fs/devfs.c:156-181`**: `register_device()` / `devfs_find()` access global `registry` without a lock (races if `devtmpfs` is mounted at runtime).
+- **`kernel/fs/io_uring.c:72-75, 376-390`**: `cq_ready()` and `uring_poll()` read `CQ_TAIL` / `SQ_HEAD` non-atomically without `u->lock`.
+- **`kernel/fs/tmpfs.c:110-152`**: `tmpfs_get_page`/`write`/`truncate` mutate `tn->pages` without internal locking (rely strictly on caller holding `vn->lock`).
+
+---
+
+## 7. Wave 3 — vLang Runtime, Codegen, Compile-Time & Latent Bugs (`vLang`)
+
+### High Priority
+
+1. **O(L²) line reading in `vlang_os_file_readln__c` (`vLang/runtime/vlang_os.c:368-399`)**
+   - Calls `realloc(line, len + size + 1)` without exponential doubling, then copies again into `vlang_string_new` and frees `line`.
+2. **Double allocation / 2× peak RSS across `vlang_os.c` & `vlang_net.c` (`vlang_os.c:68-78, 115-128, 152-203, 300-366, 613-628`, `vlang_net.c:89-115, 160-192`)**
+   - Allocates a temporary C buffer, copies into `vlang_string_new`, and frees the temp buffer across `read_all`, `read`, `strerror`, `getenv`, `user_name`, `group_name`, `getcwd`, `readlink`, `tcp_recv`, and `udp_recvfrom`.
+3. **2–3 heap allocations per `f"..."` and `println(...)` (`vLang/runtime/vlang_fmt.c:30-35, 139-169`, `vLang/src/ast_string.cpp:139-184`)**
+   - `vlang_fmt_new` heap-allocates an 8-byte `VlangFmt` wrapper plus a 16-byte string; `vlang_fmt_end` allocates a 3rd buffer to trim slack; single-literal `println("...")` still uses the full builder path.
+4. **`ForInStmt::codeGen` re-calls `*_len` and retains/releases every element (`vLang/src/ast_stmt.cpp:558-592`)**
+   - Re-evaluates `vlang_vector_len`/`vlang_deque_len` on every iteration and emits a retain/release pair per element even for read-only loops.
+5. **Unconditional heap allocation for every lambda (`vLang/src/codegen_utils.cpp:2806-2872`)**
+   - `emitClosure` calls `emitNewObject` even for zero-capture or non-escaping lambdas.
+6. **Global `pool->mutex` locked twice per blocking syscall (`vLang/runtime/vlang_thread.c:116-128, 135-162, 186-210`)**
+   - `VLANG_BLOCK_BEGIN()`/`END()` lock and unlock the single global `pool->mutex` around `open`, `read`, `write`, `waitpid`, `poll`, `accept`, `recv`, `mutex_lock`, `cond_wait`, etc.
+7. **Cycle collector stalled whenever any task or timer is pending (`vLang/runtime/vlang_cycles.c:70-73, 103-105`)**
+   - `may_collect()` requires `vlang__active_tasks == 0 && main_thread`, so any background task or `after(ms)` timer blocks collection indefinitely.
+8. **Compile-time hotspot: uncached recursive `evaluateExprType` (`vLang/src/codegen_utils.cpp:581-896`)**
+   - Repeatedly re-evaluates sub-expression types via `dynamic_cast` chains with no memoization; directly slows native self-hosting `vlangc` on vOS.
+
+### Medium / Low Priority
+
+9. **By-value aggregates / missing `sret` (`vLang/src/codegen_utils.cpp:328-375, 1003-1008`)** — large structs, enums, fixed arrays, and tuples returned/passed as LLVM aggregates.
+10. **Per-wait `pthread_cond_init`/`destroy` & global `spinners` counter (`vLang/runtime/vlang_channel.c:72-86, 179-200, 281-285`)**.
+11. **Linear string `match` chain (`vLang/src/ast_stmt.cpp:670-687`)** — no length/prefix switch.
+12. **O(N) `ctx.ownedTemps` vector (`vLang/src/codegen_utils.cpp:1691-1706, 2556`)** — replace with map.
+13. **Unbuffered writes for non-stdout files (`vLang/runtime/vlang_os.c:403-417`)**.
+14. **Redundant atomics inside single-threaded `collect()` (`vLang/runtime/vlang_cycles.c:40-44, 180-226`)**.
+15. **Minor string inefficiencies (`vLang/runtime/vlang_string.c:115-124, 155-167, 197-210`)** — naive `find_from`, always-copying `map_bytes`, unreserved `split` (note: `vlang_string_append` properly doubles capacity).
+16. **Separate `value_block()` heap alloc per `mutex<T>`/`rwlock<T>` (`vLang/runtime/vlang_sync.c:85-98, 176-191`)**; dead duplicate `Enum` branch (`codegen_utils.cpp:343, 353`).
+
+### Latent Bugs
+
+- **`vLang/runtime/vlang_sync.c:26-32, 466-470`, `vlang_channel.c:274`**: `CLOCK_MONOTONIC` wait deltas fed into `gettimeofday()` (`CLOCK_REALTIME`) `pthread_cond_timedwait` deadlines — NTP/wall-clock jumps cause hangs or premature wakeups.
+- **`vLang/runtime/vlang_os.c:735-770`**: `vlang_os_notify` permanently retains channels and appends to `g_listeners` with no unregister/cleanup path.
+- **`vLang/runtime/vlang_string.c:140, 193`, `vlang_os.c:421, 452`**: `int32_t` truncation of indices/lengths in `find`, `trim`, and `file_write` (>2 GiB wraps negative and silently returns 0).
+- **`vLang/runtime/vlang_string.c:120`**: potential `uint64_t` wraparound in `from + m <= n`.
+- **`vLang/runtime/vlang_cycles.c:31-32, 60, 105, 240`**: non-atomic cross-thread reads/writes on `threshold`, `paused`, `collecting`.
+- **`vLang/runtime/vlang_net.c:91, 162`**: unchecked `max_len < 0` wraps `malloc((size_t)max_len + 1)`.
+- **`vLang/runtime/vlang_os.c:650-677`**: unchecked `count == 0` in `vlang_os_start` passes `argv[0] == NULL` to `posix_spawnp`.
