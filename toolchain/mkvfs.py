@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Pack host files into a vFS v3 disk image (4 KiB blocks) for vOS VirtIO-blk."""
+"""Pack host files into a vFS v4 disk image (4 KiB blocks, ordered metadata journal)."""
 
 import argparse
 import os
 import struct
 import sys
 import time
+import zlib
 
-MAGIC = 0x33534656  # "VFS3"
-VERSION = 3
+MAGIC = 0x34534656  # "VFS4"
+VERSION = 4
+J_MAGIC = 0x4C4E524A  # "JRNL"
+J_VERSION = 1
 BLOCK_SIZE = 4096
 INODE_SIZE = 128
 DIRECT_BLOCKS = 12
@@ -38,7 +41,9 @@ class VfsImageBuilder:
         self.total_blocks = total_blocks
         self.inode_count = inode_count
         self.data = bytearray(total_blocks * BLOCK_SIZE)
-        self.bitmap_start = 1
+        self.journal_start = 1
+        self.journal_blocks = min(256, max(16, total_blocks // 32))
+        self.bitmap_start = self.journal_start + self.journal_blocks
         self.bitmap_blocks = -(-total_blocks // (BLOCK_SIZE * 8))
         self.inode_start = self.bitmap_start + self.bitmap_blocks
         self.inode_blocks = -(-inode_count * INODE_SIZE // BLOCK_SIZE)
@@ -139,10 +144,17 @@ class VfsImageBuilder:
                 self._write_data(node, self._pack_dir(node.entries))
 
         superblock = struct.pack(
-            "<10I", MAGIC, VERSION, BLOCK_SIZE, self.total_blocks, self.inode_count,
-            self.bitmap_start, self.bitmap_blocks, self.inode_start, self.inode_blocks, self.data_start,
+            "<12I", MAGIC, VERSION, BLOCK_SIZE, self.total_blocks, self.inode_count,
+            self.bitmap_start, self.bitmap_blocks, self.inode_start, self.inode_blocks,
+            self.data_start, self.journal_start, self.journal_blocks,
         )
         self.data[: len(superblock)] = superblock
+
+        j_hdr = struct.pack("<4IQ", J_MAGIC, J_VERSION, self.journal_blocks - 1, 0, 1)
+        j_crc = zlib.crc32(j_hdr) & 0xFFFFFFFF
+        j_sb = j_hdr + struct.pack("<I", j_crc)
+        j_off = self.journal_start * BLOCK_SIZE
+        self.data[j_off : j_off + len(j_sb)] = j_sb
 
         used = bytearray(self.bitmap_blocks * BLOCK_SIZE)
         for b in range(self.next_block):
@@ -167,7 +179,7 @@ class VfsImageBuilder:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Build a vFS v3 disk image for vOS.")
+    parser = argparse.ArgumentParser(description="Build a vFS v4 disk image for vOS.")
     parser.add_argument("-o", "--output", required=True, help="output disk image path")
     parser.add_argument("--size-mb", type=int, default=16, help="disk size in MiB")
     parser.add_argument("--inodes", type=int, default=8192, help="maximum number of files")
@@ -227,8 +239,8 @@ def main() -> int:
 
     builder.finalize(args.output)
     used_mb = builder.next_block * BLOCK_SIZE / (1024 * 1024)
-    print(f"Built vFS v3 image: {args.output} ({used_mb:.0f} of {args.size_mb} MiB used, "
-          f"{len(builder.inodes) - 1} inodes)")
+    print(f"Built vFS v4 image: {args.output} ({used_mb:.0f} of {args.size_mb} MiB used, "
+          f"{len(builder.inodes) - 1} inodes, journal={builder.journal_blocks} blocks)")
     return 0
 
 

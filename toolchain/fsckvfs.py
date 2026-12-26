@@ -1,19 +1,108 @@
 #!/usr/bin/env python3
-"""Check a vFS v3 disk image for consistency (read-only). Exits non-zero on problems."""
+"""Check a vFS v4 (or legacy v3) disk image for consistency (read-only). Exits non-zero on problems."""
 
+import argparse
 import struct
 import sys
+import zlib
 
 BLOCK = 4096
 PTRS = BLOCK // 4
 
+MAGIC_V3 = 0x33534656
+MAGIC_V4 = 0x34534656
+J_MAGIC = 0x4C4E524A
+J_VERSION = 1
+J_HDR_MAGIC = 0x44484A56
+J_CMT_MAGIC = 0x4D434A56
+J_MAX_BLOCKS = 256
 
-def check(path: str) -> list[str]:
+
+def replay_v4_journal(img: bytearray, j_start: int, j_blocks: int) -> tuple[list[str], int, int]:
+    errors = []
+    js_off = j_start * BLOCK
+    j_magic, j_ver, ring_blocks, head, start_seq, j_crc = struct.unpack_from("<4IQI", img, js_off)
+    calc_crc = zlib.crc32(img[js_off : js_off + 24]) & 0xFFFFFFFF
+    if j_magic != J_MAGIC or j_ver != J_VERSION:
+        return [f"bad journal superblock magic={j_magic:#x} version={j_ver}"], 0, 0
+    if ring_blocks != j_blocks - 1 or head >= ring_blocks:
+        return [f"bad journal geometry ring={ring_blocks} head={head}"], 0, 0
+    if j_crc != calc_crc:
+        return [f"bad journal superblock crc={j_crc:#x} expected={calc_crc:#x}"], 0, 0
+
+    ring_base = j_start + 1
+    slot = head
+    seq = start_seq
+    replayed_tx = 0
+    replayed_blocks = 0
+
+    while replayed_tx < ring_blocks:
+        d_blk = ring_base + (slot % ring_blocks)
+        d_off = d_blk * BLOCK
+        d_magic, count, d_seq, d_crc, _ = struct.unpack_from("<IIQII", img, d_off)
+        if d_magic != J_HDR_MAGIC or d_seq != seq or count == 0 or count > J_MAX_BLOCKS:
+            break
+        if count + 2 > ring_blocks:
+            break
+
+        c_blk = ring_base + ((slot + 1 + count) % ring_blocks)
+        c_off = c_blk * BLOCK
+        c_magic, c_count, c_seq, c_data_crc, c_crc = struct.unpack_from("<IIQII", img, c_off)
+        c_calc = zlib.crc32(img[c_off : c_off + 20]) & 0xFFFFFFFF
+        if (c_magic != J_CMT_MAGIC or c_count != count or c_seq != seq or
+                c_data_crc != d_crc or c_crc != c_calc):
+            break
+
+        # Verify CRC32 over descriptor (with crc32=0) + all payload blocks.
+        d_copy = bytearray(img[d_off : d_off + BLOCK])
+        struct.pack_into("<I", d_copy, 16, 0)
+        crc = zlib.crc32(d_copy)
+        for i in range(count):
+            p_blk = ring_base + ((slot + 1 + i) % ring_blocks)
+            p_off = p_blk * BLOCK
+            crc = zlib.crc32(img[p_off : p_off + BLOCK], crc)
+        crc &= 0xFFFFFFFF
+        if crc != d_crc:
+            break
+
+        targets = struct.unpack_from(f"<{count}I", img, d_off + 24)
+        total_blocks = len(img) // BLOCK
+        if any(t >= total_blocks for t in targets):
+            errors.append(f"journal tx {seq}: target block out of range")
+            break
+        for i, tgt in enumerate(targets):
+            p_blk = ring_base + ((slot + 1 + i) % ring_blocks)
+            p_off = p_blk * BLOCK
+            t_off = tgt * BLOCK
+            img[t_off : t_off + BLOCK] = img[p_off : p_off + BLOCK]
+
+        slot = (slot + count + 2) % ring_blocks
+        seq += 1
+        replayed_tx += 1
+        replayed_blocks += count
+
+    return errors, replayed_tx, replayed_blocks
+
+
+def check(path: str, replay_journal: bool = False) -> list[str]:
     errors = []
     with open(path, "rb") as f:
-        img = f.read()
+        img = bytearray(f.read())
     magic, version, bs, total, inode_count, bm_start, _, ino_start, _, data_start = struct.unpack_from("<10I", img)
-    if (magic, version, bs) != (0x33534656, 3, BLOCK):
+    if (magic, version, bs) == (MAGIC_V4, 4, BLOCK):
+        j_start, j_blocks = struct.unpack_from("<2I", img, 40)
+        if j_start != 1 or j_blocks < 8 or j_start + j_blocks > bm_start:
+            return [f"bad v4 journal layout start={j_start} blocks={j_blocks} bm_start={bm_start}"]
+        js_off = j_start * BLOCK
+        j_magic, j_ver, ring_blocks, head, _, j_crc = struct.unpack_from("<4IQI", img, js_off)
+        calc_crc = zlib.crc32(img[js_off : js_off + 24]) & 0xFFFFFFFF
+        if j_magic != J_MAGIC or j_ver != J_VERSION or ring_blocks != j_blocks - 1 or head >= ring_blocks or j_crc != calc_crc:
+            return [f"bad journal superblock magic={j_magic:#x} ver={j_ver} ring={ring_blocks} head={head}"]
+        if replay_journal:
+            j_errs, _, _ = replay_v4_journal(img, j_start, j_blocks)
+            if j_errs:
+                return j_errs
+    elif (magic, version, bs) != (MAGIC_V3, 3, BLOCK):
         return ["bad superblock"]
 
     inodes = {}
@@ -71,7 +160,7 @@ def check(path: str) -> list[str]:
                     errors.append(f"directory {ino}: corrupt record at block {lbn} offset {off}")
                     break
                 if child:
-                    name = img[base + off + 8 : base + off + 8 + nlen]
+                    name = bytes(img[base + off + 8 : base + off + 8 + nlen])
                     if name in names:
                         errors.append(f"directory {ino}: duplicate name {name!r}")
                     names.add(name)
@@ -95,10 +184,12 @@ def check(path: str) -> list[str]:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        sys.exit(f"usage: {sys.argv[0]} IMAGE")
-    problems = check(sys.argv[1])
+    parser = argparse.ArgumentParser(description="Check a vFS v4/v3 disk image.")
+    parser.add_argument("--replay", action="store_true", help="replay valid v4 journal transactions in memory before checking")
+    parser.add_argument("image", help="disk image path")
+    args = parser.parse_args()
+    problems = check(args.image, replay_journal=args.replay)
     for p in problems[:50]:
         print(p)
-    print(f"{sys.argv[1]}: " + (f"{len(problems)} problem(s)" if problems else "clean"))
+    print(f"{args.image}: " + (f"{len(problems)} problem(s)" if problems else "clean"))
     sys.exit(1 if problems else 0)

@@ -1,80 +1,554 @@
 // FILE: kernel/fs/vfs_disk.c
-// Persistent vFS v3 file system over VirtIO-blk, with a write-through block cache
+// Persistent vFS v4 file system over VirtIO-blk with an ordered metadata journal
+// and write-back block cache (falls back to legacy vFS v3 write-through on mount).
 
 #include "blk.h"
-#include "vfs_disk.h"
 #include "kernel.h"
 #include "mm.h"
+#include "proc.h"
 #include "syscall.h"
 #include "vfs.h"
+#include "vfs_disk.h"
 #include "virtio.h"
 
-#define BLOCK_SIZE     VFS_DISK_BLOCK_SIZE
-#define PTRS_PER_BLOCK (BLOCK_SIZE / sizeof(uint32_t))
-#define DIND_BASE      (VFS_DISK_DIRECT_BLOCKS + PTRS_PER_BLOCK)
-#define MAX_FILE_SIZE  ((DIND_BASE + (uint64_t)PTRS_PER_BLOCK * PTRS_PER_BLOCK) * BLOCK_SIZE)
+#define BLOCK_SIZE       VFS_DISK_BLOCK_SIZE
+#define PTRS_PER_BLOCK   (BLOCK_SIZE / sizeof(uint32_t))
+#define DIND_BASE        (VFS_DISK_DIRECT_BLOCKS + PTRS_PER_BLOCK)
+#define MAX_FILE_SIZE    ((DIND_BASE + (uint64_t)PTRS_PER_BLOCK * PTRS_PER_BLOCK) * BLOCK_SIZE)
 #define INODES_PER_BLOCK (BLOCK_SIZE / sizeof(struct vfs_disk_inode))
 
+#define VFS_J_COMMIT_META_THRESH  32U
+#define VFS_J_COMMIT_DATA_THRESH  128U
+#define VFS_J_COMMIT_TICKS        50UL
+
 _Static_assert(sizeof(struct vfs_disk_inode) == 128, "on-disk inode size");
+_Static_assert(sizeof(struct vfs_j_super) <= BLOCK_SIZE, "journal superblock fits in one block");
+_Static_assert(sizeof(struct vfs_j_desc) <= BLOCK_SIZE, "journal descriptor fits in one block");
+_Static_assert(sizeof(struct vfs_j_commit) <= BLOCK_SIZE, "journal commit fits in one block");
 
 static struct vfs_superblock sb;
-static uint8_t *bitmap;                     // Whole allocation bitmap
+static uint32_t mounted_version = 0;
+static bool journal_enabled = false;
+
+static uint8_t *bitmap;                     // Active allocation bitmap
+static uint8_t *checkpoint_bitmap;          // Bitmap as of last checkpoint (prevents reuse before checkpoint)
+static bool *bitmap_dirty;                  // Dirty in current uncommitted tx
+static bool *checkpoint_bitmap_dirty;       // Committed to journal, pending checkpoint home write
+
 static struct vfs_disk_inode *inode_table;  // Whole inode table
+static bool *inode_dirty;                   // Dirty in current uncommitted tx
+static bool *checkpoint_inode_dirty;        // Committed to journal, pending checkpoint home write
+
 static struct vnode **vnode_table;          // In-memory vnode per inode
 static uint32_t free_blocks;
 static uint32_t alloc_hint;
+
+// Journal ring state
+static uint32_t j_ring_base = 0;
+static uint32_t j_ring_blocks = 0;
+static uint32_t j_tail = 0;
+static uint32_t j_ring_used = 0;
+static uint64_t j_seq = 1;
+static int tx_depth = 0;
+static uint64_t first_dirty_tick = 0;
+
+// Journal scratch buffers in .bss (never put 4 KiB blocks on kernel stacks)
+static uint8_t j_sb_buf[BLOCK_SIZE] __attribute__((aligned(4096)));
+static uint8_t j_desc_buf[BLOCK_SIZE] __attribute__((aligned(4096)));
+static uint8_t j_commit_buf[BLOCK_SIZE] __attribute__((aligned(4096)));
+static uint8_t j_replay_buf[BLOCK_SIZE] __attribute__((aligned(4096)));
+
+// Telemetry for /proc/vos/fs
+static uint64_t stat_tx_commits = 0;
+static uint64_t stat_tx_blocks = 0;
+static uint64_t stat_checkpoints = 0;
+static uint64_t stat_replayed_tx = 0;
+static uint64_t stat_replayed_blocks = 0;
+static uint64_t stat_cache_hits = 0;
+static uint64_t stat_cache_misses = 0;
+static uint64_t stat_data_flushes = 0;
 
 static const struct vnode_ops disk_file_ops;
 static const struct vnode_ops disk_dir_ops;
 static const struct vnode_ops disk_symlink_ops;
 
+// ===== IEEE 802.3 CRC32 (matches Python zlib.crc32) =====
+
+static uint32_t crc32_update(uint32_t crc, const void *buf, size_t len)
+{
+    const uint8_t *p = (const uint8_t *)buf;
+    crc = ~crc;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= p[i];
+        for (int b = 0; b < 8; b++) {
+            uint32_t mask = (uint32_t)-(int32_t)(crc & 1U);
+            crc = (crc >> 1) ^ (0xedb88320U & mask);
+        }
+    }
+    return ~crc;
+}
+
 // ===== Block cache =====
 
 #define CACHE_SETS 256U
-#define CACHE_WAYS 4U
+#define CACHE_WAYS 8U
 
 struct cache_entry {
     uint32_t block; // 0 = empty (block 0 is never cached)
     uint32_t last_used;
     uint8_t *data;
+    bool dirty_data;       // Regular/symlink data: safe to flush anytime, MUST flush before commit
+    bool dirty_meta;       // Metadata in current uncommitted tx: MUST NOT write home before commit
+    bool checkpoint_dirty; // Committed to journal, pending home write on checkpoint
 };
+
 static struct cache_entry cache[CACHE_SETS][CACHE_WAYS];
 static uint32_t cache_clock;
 
-// Return the cached contents of `block`, valid until the next cache_get(). If `load` is false
+static int journal_checkpoint(void);
+
+static void mark_dirty_tick(void)
+{
+    if (first_dirty_tick == 0) {
+        first_dirty_tick = timer_ticks();
+    }
+}
+
+static uint32_t count_dirty_data(void)
+{
+    uint32_t n = 0;
+    for (uint32_t s = 0; s < CACHE_SETS; s++) {
+        for (uint32_t w = 0; w < CACHE_WAYS; w++) {
+            if (cache[s][w].block != 0 && cache[s][w].dirty_data) {
+                n++;
+            }
+        }
+    }
+    return n;
+}
+
+static uint32_t count_dirty_meta(void)
+{
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < sb.bitmap_blocks; i++) {
+        if (bitmap_dirty && bitmap_dirty[i]) {
+            n++;
+        }
+    }
+    for (uint32_t i = 0; i < sb.inode_blocks; i++) {
+        if (inode_dirty && inode_dirty[i]) {
+            n++;
+        }
+    }
+    for (uint32_t s = 0; s < CACHE_SETS; s++) {
+        for (uint32_t w = 0; w < CACHE_WAYS; w++) {
+            if (cache[s][w].block != 0 && cache[s][w].dirty_meta) {
+                n++;
+            }
+        }
+    }
+    return n;
+}
+
+static struct cache_entry *pick_victim(struct cache_entry *set)
+{
+    for (int pass = 0; pass < 4; pass++) {
+        struct cache_entry *clean = NULL;
+        struct cache_entry *ddata = NULL;
+        for (uint32_t i = 0; i < CACHE_WAYS; i++) {
+            struct cache_entry *e = &set[i];
+            if (e->block == 0) {
+                return e;
+            }
+            if (!e->dirty_data && !e->dirty_meta && !e->checkpoint_dirty) {
+                if (!clean || e->last_used < clean->last_used) {
+                    clean = e;
+                }
+            } else if (e->dirty_data && !e->dirty_meta && !e->checkpoint_dirty) {
+                if (!ddata || e->last_used < ddata->last_used) {
+                    ddata = e;
+                }
+            }
+        }
+        if (clean) {
+            return clean;
+        }
+        if (ddata) {
+            if (blk_write_block(ddata->block, ddata->data) != 0) {
+                return NULL;
+            }
+            ddata->dirty_data = false;
+            stat_data_flushes++;
+            return ddata;
+        }
+        if (journal_enabled) {
+            if (pass == 0 || pass == 1) {
+                journal_checkpoint();
+                continue;
+            }
+            if (pass == 2 && tx_depth == 0) {
+                vfs_disk_sync_all();
+                continue;
+            }
+        }
+        break;
+    }
+    return NULL;
+}
+
+// Return the cached entry for `block`, valid until the next cache_get(). If `load` is false
 // the caller will overwrite the whole block. Returns NULL on an I/O error.
-static uint8_t *cache_get(uint32_t block, bool load)
+static struct cache_entry *cache_get_entry(uint32_t block, bool load)
 {
     struct cache_entry *set = cache[block % CACHE_SETS];
-    struct cache_entry *victim = &set[0];
     for (uint32_t i = 0; i < CACHE_WAYS; i++) {
         if (set[i].block == block) {
             set[i].last_used = ++cache_clock;
-            return set[i].data;
+            stat_cache_hits++;
+            return &set[i];
         }
-        if (set[i].last_used < victim->last_used) {
-            victim = &set[i];
-        }
+    }
+    stat_cache_misses++;
+    struct cache_entry *victim = pick_victim(set);
+    if (!victim) {
+        return NULL;
     }
     if (!victim->data) {
         victim->data = (uint8_t *)(uintptr_t)alloc_page();
     }
     victim->block = 0;
+    victim->dirty_data = false;
+    victim->dirty_meta = false;
+    victim->checkpoint_dirty = false;
     if (load && blk_read_block(block, victim->data) != 0) {
         return NULL;
     }
     victim->block = block;
     victim->last_used = ++cache_clock;
-    return victim->data;
+    return victim;
 }
 
-static bool write_block(uint32_t block, const void *data)
+static uint8_t *cache_get(uint32_t block, bool load)
 {
-    uint8_t *cached = cache_get(block, false);
-    if (cached != data) {
-        memcpy(cached, data, BLOCK_SIZE);
+    struct cache_entry *e = cache_get_entry(block, load);
+    return e ? e->data : NULL;
+}
+
+static bool write_data_block(uint32_t block, const void *data)
+{
+    struct cache_entry *e = cache_get_entry(block, false);
+    if (!e) {
+        return false;
     }
-    return blk_write_block(block, cached) == 0;
+    if (e->data != data) {
+        memcpy(e->data, data, BLOCK_SIZE);
+    }
+    if (!journal_enabled) {
+        return blk_write_block(block, e->data) == 0;
+    }
+    e->dirty_data = true;
+    mark_dirty_tick();
+    return true;
+}
+
+static bool write_meta_block(uint32_t block, const void *data)
+{
+    struct cache_entry *e = cache_get_entry(block, false);
+    if (!e) {
+        return false;
+    }
+    if (e->data != data) {
+        memcpy(e->data, data, BLOCK_SIZE);
+    }
+    if (!journal_enabled) {
+        return blk_write_block(block, e->data) == 0;
+    }
+    e->dirty_meta = true;
+    mark_dirty_tick();
+    return true;
+}
+
+// ===== Ordered metadata journal =====
+
+static int write_journal_super(uint32_t head, uint64_t start_seq)
+{
+    memset(j_sb_buf, 0, BLOCK_SIZE);
+    struct vfs_j_super *js = (struct vfs_j_super *)(void *)j_sb_buf;
+    js->magic = VFS_J_MAGIC;
+    js->version = VFS_J_VERSION;
+    js->ring_blocks = j_ring_blocks;
+    js->head = head;
+    js->start_seq = start_seq;
+    js->crc32 = crc32_update(0, j_sb_buf, 24);
+    return blk_write_block(sb.journal_start, j_sb_buf);
+}
+
+static int flush_all_dirty_data(void)
+{
+    for (uint32_t s = 0; s < CACHE_SETS; s++) {
+        for (uint32_t w = 0; w < CACHE_WAYS; w++) {
+            struct cache_entry *e = &cache[s][w];
+            if (e->block != 0 && e->dirty_data) {
+                if (blk_write_block(e->block, e->data) != 0) {
+                    return -EIO;
+                }
+                e->dirty_data = false;
+                stat_data_flushes++;
+            }
+        }
+    }
+    return 0;
+}
+
+static int journal_checkpoint(void)
+{
+    if (!journal_enabled) {
+        return blk_flush();
+    }
+
+    int err = 0;
+    for (uint32_t i = 0; i < sb.bitmap_blocks; i++) {
+        if (checkpoint_bitmap_dirty[i]) {
+            if (blk_write_block(sb.bitmap_start + i, bitmap + (size_t)i * BLOCK_SIZE) != 0) {
+                err = -EIO;
+            }
+        }
+    }
+    for (uint32_t i = 0; i < sb.inode_blocks; i++) {
+        if (checkpoint_inode_dirty[i]) {
+            if (blk_write_block(sb.inode_start + i,
+                                (const uint8_t *)inode_table + (size_t)i * BLOCK_SIZE) != 0) {
+                err = -EIO;
+            }
+        }
+    }
+    for (uint32_t s = 0; s < CACHE_SETS; s++) {
+        for (uint32_t w = 0; w < CACHE_WAYS; w++) {
+            struct cache_entry *e = &cache[s][w];
+            if (e->block != 0 && e->checkpoint_dirty) {
+                if (blk_write_block(e->block, e->data) != 0) {
+                    err = -EIO;
+                }
+            }
+        }
+    }
+    if (err != 0) {
+        return err;
+    }
+
+    // Ensure all home metadata writes reach disk before advancing the journal head.
+    err = blk_flush();
+    if (err != 0) {
+        return err;
+    }
+
+    // Do not advance past uncommitted blocks; advance to the start of committed tail.
+    if (write_journal_super(j_tail, j_seq) != 0) {
+        return -EIO;
+    }
+    err = blk_flush();
+    if (err != 0) {
+        return err;
+    }
+
+    for (uint32_t i = 0; i < sb.bitmap_blocks; i++) {
+        checkpoint_bitmap_dirty[i] = false;
+    }
+    for (uint32_t i = 0; i < sb.inode_blocks; i++) {
+        checkpoint_inode_dirty[i] = false;
+    }
+    for (uint32_t s = 0; s < CACHE_SETS; s++) {
+        for (uint32_t w = 0; w < CACHE_WAYS; w++) {
+            cache[s][w].checkpoint_dirty = false;
+        }
+    }
+    memcpy(checkpoint_bitmap, bitmap, (size_t)sb.bitmap_blocks * BLOCK_SIZE);
+    j_ring_used = 0;
+    stat_checkpoints++;
+    return 0;
+}
+
+static uint32_t meta_targets[VFS_J_MAX_BLOCKS];
+static uint8_t *meta_ptrs[VFS_J_MAX_BLOCKS];
+
+int vfs_disk_commit(void)
+{
+    if (!journal_enabled) {
+        return blk_flush();
+    }
+
+    // Ordered mode: flush dirty data blocks to their home locations before committing metadata.
+    int err = flush_all_dirty_data();
+    if (err != 0) {
+        return err;
+    }
+    err = blk_flush();
+    if (err != 0) {
+        return err;
+    }
+
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < sb.bitmap_blocks && count < VFS_J_MAX_BLOCKS; i++) {
+        if (bitmap_dirty[i]) {
+            meta_targets[count] = sb.bitmap_start + i;
+            meta_ptrs[count] = bitmap + (size_t)i * BLOCK_SIZE;
+            count++;
+        }
+    }
+    for (uint32_t i = 0; i < sb.inode_blocks && count < VFS_J_MAX_BLOCKS; i++) {
+        if (inode_dirty[i]) {
+            meta_targets[count] = sb.inode_start + i;
+            meta_ptrs[count] = (uint8_t *)inode_table + (size_t)i * BLOCK_SIZE;
+            count++;
+        }
+    }
+    for (uint32_t s = 0; s < CACHE_SETS && count < VFS_J_MAX_BLOCKS; s++) {
+        for (uint32_t w = 0; w < CACHE_WAYS && count < VFS_J_MAX_BLOCKS; w++) {
+            struct cache_entry *e = &cache[s][w];
+            if (e->block != 0 && e->dirty_meta) {
+                meta_targets[count] = e->block;
+                meta_ptrs[count] = e->data;
+                count++;
+            }
+        }
+    }
+
+    if (count == 0) {
+        first_dirty_tick = 0;
+        return 0;
+    }
+
+    // Make room in the journal ring if needed.
+    if (j_ring_used + count + 2 > j_ring_blocks) {
+        err = journal_checkpoint();
+        if (err != 0) {
+            return err;
+        }
+    }
+    if (count + 2 > j_ring_blocks) {
+        return -EIO;
+    }
+
+    memset(j_desc_buf, 0, BLOCK_SIZE);
+    struct vfs_j_desc *jd = (struct vfs_j_desc *)(void *)j_desc_buf;
+    jd->magic = VFS_J_HDR_MAGIC;
+    jd->count = count;
+    jd->seq = j_seq;
+    jd->crc32 = 0;
+    jd->reserved = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        jd->target_blocks[i] = meta_targets[i];
+    }
+
+    uint32_t crc = crc32_update(0, j_desc_buf, BLOCK_SIZE);
+    for (uint32_t i = 0; i < count; i++) {
+        crc = crc32_update(crc, meta_ptrs[i], BLOCK_SIZE);
+    }
+    jd->crc32 = crc;
+
+    // 1. Write descriptor + payload blocks to the journal ring.
+    if (blk_write_block(j_ring_base + (j_tail % j_ring_blocks), j_desc_buf) != 0) {
+        return -EIO;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t slot = (j_tail + 1 + i) % j_ring_blocks;
+        if (blk_write_block(j_ring_base + slot, meta_ptrs[i]) != 0) {
+            return -EIO;
+        }
+    }
+    err = blk_flush();
+    if (err != 0) {
+        return err;
+    }
+
+    // 2. Write commit block only after descriptor + payloads are durable.
+    memset(j_commit_buf, 0, BLOCK_SIZE);
+    struct vfs_j_commit *jc = (struct vfs_j_commit *)(void *)j_commit_buf;
+    jc->magic = VFS_J_CMT_MAGIC;
+    jc->count = count;
+    jc->seq = j_seq;
+    jc->data_crc32 = crc;
+    jc->crc32 = crc32_update(0, j_commit_buf, 20);
+    uint32_t c_slot = (j_tail + 1 + count) % j_ring_blocks;
+    if (blk_write_block(j_ring_base + c_slot, j_commit_buf) != 0) {
+        return -EIO;
+    }
+    err = blk_flush();
+    if (err != 0) {
+        return err;
+    }
+
+    // 3. Move dirty metadata state to checkpoint-pending.
+    for (uint32_t i = 0; i < sb.bitmap_blocks; i++) {
+        if (bitmap_dirty[i]) {
+            bitmap_dirty[i] = false;
+            checkpoint_bitmap_dirty[i] = true;
+        }
+    }
+    for (uint32_t i = 0; i < sb.inode_blocks; i++) {
+        if (inode_dirty[i]) {
+            inode_dirty[i] = false;
+            checkpoint_inode_dirty[i] = true;
+        }
+    }
+    for (uint32_t s = 0; s < CACHE_SETS; s++) {
+        for (uint32_t w = 0; w < CACHE_WAYS; w++) {
+            struct cache_entry *e = &cache[s][w];
+            if (e->block != 0 && e->dirty_meta) {
+                e->dirty_meta = false;
+                e->checkpoint_dirty = true;
+            }
+        }
+    }
+
+    j_tail = (j_tail + count + 2) % j_ring_blocks;
+    j_ring_used += count + 2;
+    j_seq++;
+    first_dirty_tick = 0;
+    stat_tx_commits++;
+    stat_tx_blocks += count;
+
+    // Eagerly checkpoint when the ring is at least half full.
+    if (j_ring_used >= j_ring_blocks / 2) {
+        return journal_checkpoint();
+    }
+    return 0;
+}
+
+int vfs_disk_sync_all(void)
+{
+    int err = vfs_disk_commit();
+    if (err != 0) {
+        return err;
+    }
+    return journal_checkpoint();
+}
+
+void vfs_disk_tx_begin(void)
+{
+    tx_depth++;
+}
+
+void vfs_disk_tx_end(void)
+{
+    if (tx_depth > 0) {
+        tx_depth--;
+    }
+    if (tx_depth != 0 || !journal_enabled) {
+        return;
+    }
+    uint32_t dm = count_dirty_meta();
+    uint32_t dd = count_dirty_data();
+    uint64_t age = first_dirty_tick ? timer_ticks() - first_dirty_tick : 0;
+    if (dm >= VFS_J_COMMIT_META_THRESH || dd >= VFS_J_COMMIT_DATA_THRESH ||
+        ((dm > 0 || dd > 0) && age >= VFS_J_COMMIT_TICKS)) {
+        vfs_disk_commit();
+    }
+}
+
+uint32_t vfs_disk_version(void)
+{
+    return mounted_version;
 }
 
 // ===== Allocation =====
@@ -82,28 +556,58 @@ static bool write_block(uint32_t block, const void *data)
 static void flush_bitmap(uint32_t block)
 {
     uint32_t idx = block / (BLOCK_SIZE * 8);
-    blk_write_block(sb.bitmap_start + idx, bitmap + (size_t)idx * BLOCK_SIZE);
+    if (idx >= sb.bitmap_blocks) {
+        return;
+    }
+    if (!journal_enabled) {
+        blk_write_block(sb.bitmap_start + idx, bitmap + (size_t)idx * BLOCK_SIZE);
+        return;
+    }
+    bitmap_dirty[idx] = true;
+    mark_dirty_tick();
 }
 
 static void flush_inode(uint32_t ino)
 {
     uint32_t idx = ino / INODES_PER_BLOCK;
-    blk_write_block(sb.inode_start + idx, &inode_table[idx * INODES_PER_BLOCK]);
+    if (idx >= sb.inode_blocks) {
+        return;
+    }
+    if (!journal_enabled) {
+        blk_write_block(sb.inode_start + idx, &inode_table[idx * INODES_PER_BLOCK]);
+        return;
+    }
+    inode_dirty[idx] = true;
+    mark_dirty_tick();
 }
 
 // Allocate a block for `di` without initializing it on disk. Returns 0 if the disk is full.
 static uint32_t alloc_block(struct vfs_disk_inode *di)
 {
     uint32_t span = sb.total_blocks - sb.data_start;
-    for (uint32_t i = 0; i < span; i++) {
-        uint32_t b = sb.data_start + (alloc_hint + i) % span;
-        if (!(bitmap[b / 8] & (1U << (b % 8)))) {
-            bitmap[b / 8] |= (uint8_t)(1U << (b % 8));
-            alloc_hint = b - sb.data_start + 1;
-            free_blocks--;
-            di->blocks++;
-            flush_bitmap(b);
-            return b;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        for (uint32_t i = 0; i < span; i++) {
+            uint32_t b = sb.data_start + (alloc_hint + i) % span;
+            uint32_t byte = b / 8;
+            uint8_t mask = (uint8_t)(1U << (b % 8));
+            bool used = (bitmap[byte] & mask) != 0;
+            bool cp_used = checkpoint_bitmap && ((checkpoint_bitmap[byte] & mask) != 0);
+            if (!used && !cp_used) {
+                bitmap[byte] |= mask;
+                alloc_hint = b - sb.data_start + 1;
+                free_blocks--;
+                di->blocks++;
+                flush_bitmap(b);
+                return b;
+            }
+        }
+        if (!journal_enabled || attempt > 0) {
+            break;
+        }
+        if (tx_depth == 0) {
+            vfs_disk_sync_all();
+        } else {
+            journal_checkpoint();
         }
     }
     return 0;
@@ -115,6 +619,7 @@ static void free_block(struct vfs_disk_inode *di, uint32_t b)
         bitmap[b / 8] &= (uint8_t)~(1U << (b % 8));
         free_blocks++;
         di->blocks--;
+        flush_bitmap(b);
     }
 }
 
@@ -128,8 +633,11 @@ static uint32_t table_entry(struct vfs_disk_inode *di, uint32_t *table, uint32_t
             return 0;
         }
         uint8_t *t = cache_get(*table, false);
+        if (!t) {
+            return 0;
+        }
         memset(t, 0, BLOCK_SIZE);
-        write_block(*table, t);
+        write_meta_block(*table, t);
     }
     uint32_t *ptrs = (uint32_t *)(void *)cache_get(*table, true);
     if (!ptrs) {
@@ -138,7 +646,7 @@ static uint32_t table_entry(struct vfs_disk_inode *di, uint32_t *table, uint32_t
     uint32_t block = ptrs[idx];
     if (block == 0 && create && (block = alloc_block(di)) != 0) {
         ptrs[idx] = block;
-        write_block(*table, ptrs);
+        write_meta_block(*table, ptrs);
         *fresh = true;
     }
     return block;
@@ -169,8 +677,11 @@ static uint32_t map_block(struct vfs_disk_inode *di, uint64_t lbn, bool create, 
     }
     if (new_inner) {
         uint8_t *t = cache_get(inner, false);
+        if (!t) {
+            return 0;
+        }
         memset(t, 0, BLOCK_SIZE);
-        write_block(inner, t);
+        write_meta_block(inner, t);
     }
     return table_entry(di, &inner, (uint32_t)(lbn % PTRS_PER_BLOCK), create, fresh);
 }
@@ -207,7 +718,7 @@ static uint32_t free_table(struct vfs_disk_inode *di, uint32_t table, uint64_t f
         free_block(di, table);
         table = 0;
     } else {
-        write_block(table, copy);
+        write_meta_block(table, copy);
     }
     kfree(copy);
     return table;
@@ -224,9 +735,6 @@ static void free_blocks_from(struct vfs_disk_inode *di, uint64_t keep)
     di->indirect = free_table(di, di->indirect,
                               keep > VFS_DISK_DIRECT_BLOCKS ? keep - VFS_DISK_DIRECT_BLOCKS : 0, 1);
     di->double_indirect = free_table(di, di->double_indirect, keep > DIND_BASE ? keep - DIND_BASE : 0, 2);
-    for (uint32_t i = 0; i < sb.bitmap_blocks; i++) {
-        flush_bitmap(i * BLOCK_SIZE * 8);
-    }
 }
 
 // ===== Inodes =====
@@ -249,7 +757,6 @@ static void disk_sync(struct vnode *vn)
     di->ctime = vn->ctime;
     di->reserved[0] = (uint32_t)vn->rdev; // Device nodes: the device number
     flush_inode((uint32_t)vn->ino);
-    blk_flush();
 }
 
 static struct vnode *get_vnode(uint32_t ino)
@@ -291,6 +798,7 @@ static struct vnode *disk_alloc(struct vnode *dir, uint32_t mode)
         if (inode_table[ino].mode == 0) {
             memset(&inode_table[ino], 0, sizeof(struct vfs_disk_inode));
             inode_table[ino].mode = (uint16_t)mode;
+            flush_inode(ino);
             struct vnode *vn = get_vnode(ino);
             vn->atime = vn->mtime = vn->ctime = realtime_ns();
             return vn;
@@ -302,12 +810,14 @@ static struct vnode *disk_alloc(struct vnode *dir, uint32_t mode)
 // The last reference to a deleted inode is gone: reclaim its storage.
 static void disk_release(struct vnode *vn)
 {
+    vfs_disk_tx_begin();
     uint32_t ino = (uint32_t)vn->ino;
     free_blocks_from(&inode_table[ino], 0);
     memset(&inode_table[ino], 0, sizeof(struct vfs_disk_inode));
     flush_inode(ino);
     vnode_table[ino] = NULL;
     kfree(vn);
+    vfs_disk_tx_end();
 }
 
 static void disk_statfs(struct vnode *vn, struct linux_statfs *st)
@@ -360,6 +870,7 @@ static ssize_t disk_write(struct vnode *vn, size_t offset, const void *buf, size
         return -EFBIG;
     }
     const uint8_t *src = (const uint8_t *)buf;
+    bool is_dir = (vn->type == VNODE_DIR);
     size_t done = 0;
     ssize_t err = 0;
     while (done < len) {
@@ -380,7 +891,8 @@ static ssize_t disk_write(struct vnode *vn, size_t offset, const void *buf, size
             memset(data, 0, BLOCK_SIZE);
         }
         memcpy(data + off, src + done, chunk);
-        if (!write_block(block, data)) {
+        bool ok = is_dir ? write_meta_block(block, data) : write_data_block(block, data);
+        if (!ok) {
             err = -EIO;
             break;
         }
@@ -389,6 +901,9 @@ static ssize_t disk_write(struct vnode *vn, size_t offset, const void *buf, size
     if (offset + done > vn->size) {
         vn->size = offset + done;
     }
+    struct vfs_disk_inode *di = inode_of(vn);
+    di->size = vn->size;
+    flush_inode((uint32_t)vn->ino);
     return done > 0 ? (ssize_t)done : err;
 }
 
@@ -404,11 +919,17 @@ static int disk_truncate(struct vnode *vn, size_t new_size)
         uint8_t *data = block ? cache_get(block, true) : NULL;
         if (data) {
             memset(data + off, 0, BLOCK_SIZE - off);
-            write_block(block, data);
+            if (vn->type == VNODE_DIR) {
+                write_meta_block(block, data);
+            } else {
+                write_data_block(block, data);
+            }
         }
         free_blocks_from(inode_of(vn), (new_size + BLOCK_SIZE - 1) / BLOCK_SIZE);
     }
     vn->size = new_size;
+    inode_of(vn)->size = new_size;
+    flush_inode((uint32_t)vn->ino);
     return 0;
 }
 
@@ -506,7 +1027,7 @@ static int disk_add(struct vnode *dir, const char *name, struct vnode *vn)
                 de = tail;
             }
             fill_entry(de, (uint32_t)vn->ino, name, len);
-            return write_block(block, data) ? 0 : -EIO;
+            return write_meta_block(block, data) ? 0 : -EIO;
         }
     }
 
@@ -533,7 +1054,7 @@ static int disk_remove(struct vnode *dir, const char *name)
     } else {
         de->ino = 0;
     }
-    return write_block(block, data) ? 0 : -EIO;
+    return write_meta_block(block, data) ? 0 : -EIO;
 }
 
 static int disk_replace(struct vnode *dir, const char *name, struct vnode *vn)
@@ -546,7 +1067,7 @@ static int disk_replace(struct vnode *dir, const char *name, struct vnode *vn)
         return -ENOENT;
     }
     de->ino = (uint32_t)vn->ino;
-    return write_block(block, data) ? 0 : -EIO;
+    return write_meta_block(block, data) ? 0 : -EIO;
 }
 
 // Call `visit` for each entry at or after byte position `start` until it returns true.
@@ -659,7 +1180,110 @@ static const struct vnode_ops disk_dir_ops = {
     .release = disk_release,
 };
 
-// ===== Mounting =====
+// ===== Mounting & Replay =====
+
+static bool journal_replay_on_mount(void)
+{
+    if (blk_read_block(sb.journal_start, j_sb_buf) != 0) {
+        return false;
+    }
+    const struct vfs_j_super *js = (const struct vfs_j_super *)(const void *)j_sb_buf;
+    uint32_t calc = crc32_update(0, j_sb_buf, 24);
+    if (js->magic != VFS_J_MAGIC || js->version != VFS_J_VERSION ||
+        js->ring_blocks != sb.journal_blocks - 1 || js->head >= js->ring_blocks ||
+        js->crc32 != calc) {
+        printf("[DISK] bad journal superblock (magic=%x ver=%u ring=%u head=%u crc=%x/%x)\n",
+               js->magic, js->version, js->ring_blocks, js->head, js->crc32, calc);
+        return false;
+    }
+
+    j_ring_base = sb.journal_start + 1;
+    j_ring_blocks = js->ring_blocks;
+    uint32_t slot = js->head;
+    uint64_t seq = js->start_seq;
+
+    uint64_t replayed_tx = 0;
+    uint64_t replayed_blocks = 0;
+
+    while (replayed_tx < j_ring_blocks) {
+        if (blk_read_block(j_ring_base + (slot % j_ring_blocks), j_desc_buf) != 0) {
+            break;
+        }
+        const struct vfs_j_desc *jd = (const struct vfs_j_desc *)(const void *)j_desc_buf;
+        if (jd->magic != VFS_J_HDR_MAGIC || jd->seq != seq ||
+            jd->count == 0 || jd->count > VFS_J_MAX_BLOCKS || jd->count + 2 > j_ring_blocks) {
+            break;
+        }
+        uint32_t count = jd->count;
+        uint32_t expected_crc = jd->crc32;
+
+        uint32_t c_slot = (slot + 1 + count) % j_ring_blocks;
+        if (blk_read_block(j_ring_base + c_slot, j_commit_buf) != 0) {
+            break;
+        }
+        const struct vfs_j_commit *jc = (const struct vfs_j_commit *)(const void *)j_commit_buf;
+        uint32_t c_calc = crc32_update(0, j_commit_buf, 20);
+        if (jc->magic != VFS_J_CMT_MAGIC || jc->count != count || jc->seq != seq ||
+            jc->data_crc32 != expected_crc || jc->crc32 != c_calc) {
+            break;
+        }
+
+        // Verify full CRC32 over descriptor (with crc32=0) + payload blocks.
+        struct vfs_j_desc *jd_mut = (struct vfs_j_desc *)(void *)j_desc_buf;
+        jd_mut->crc32 = 0;
+        uint32_t crc = crc32_update(0, j_desc_buf, BLOCK_SIZE);
+        bool io_ok = true;
+        for (uint32_t i = 0; i < count; i++) {
+            uint32_t p_slot = (slot + 1 + i) % j_ring_blocks;
+            if (blk_read_block(j_ring_base + p_slot, j_replay_buf) != 0) {
+                io_ok = false;
+                break;
+            }
+            crc = crc32_update(crc, j_replay_buf, BLOCK_SIZE);
+        }
+        if (!io_ok || crc != expected_crc) {
+            break;
+        }
+
+        // Validate targets and replay payload blocks to home locations.
+        bool targets_ok = true;
+        for (uint32_t i = 0; i < count; i++) {
+            if (jd->target_blocks[i] >= sb.total_blocks) {
+                targets_ok = false;
+                break;
+            }
+        }
+        if (!targets_ok) {
+            break;
+        }
+        for (uint32_t i = 0; i < count; i++) {
+            uint32_t p_slot = (slot + 1 + i) % j_ring_blocks;
+            if (blk_read_block(j_ring_base + p_slot, j_replay_buf) != 0 ||
+                blk_write_block(jd->target_blocks[i], j_replay_buf) != 0) {
+                return false;
+            }
+        }
+
+        slot = (slot + count + 2) % j_ring_blocks;
+        seq++;
+        replayed_tx++;
+        replayed_blocks += count;
+    }
+
+    if (replayed_tx > 0) {
+        if (blk_flush() != 0 || write_journal_super(slot, seq) != 0 || blk_flush() != 0) {
+            return false;
+        }
+        printf("[DISK] journal replay: %lu tx (%lu blocks)\n", replayed_tx, replayed_blocks);
+    }
+
+    j_tail = slot;
+    j_ring_used = 0;
+    j_seq = seq;
+    stat_replayed_tx = replayed_tx;
+    stat_replayed_blocks = replayed_blocks;
+    return true;
+}
 
 static uint8_t *read_blocks(uint32_t start, uint32_t count)
 {
@@ -679,14 +1303,34 @@ struct vnode *vfs_disk_mount(void)
     kfree(blk0);
 
     uint64_t disk_blocks = virtio_blk_capacity_sectors() / (BLOCK_SIZE / VIRTIO_BLK_SECTOR_SIZE);
-    if (!ok || sb.magic != VFS_DISK_MAGIC || sb.version != VFS_DISK_VERSION ||
-        sb.block_size != BLOCK_SIZE || sb.total_blocks > disk_blocks ||
+    bool is_v4 = ok && sb.magic == VFS_DISK_MAGIC && sb.version == VFS_DISK_VERSION;
+    bool is_v3 = ok && sb.magic == VFS_DISK_MAGIC_V3 && sb.version == VFS_DISK_VERSION_V3;
+
+    if ((!is_v4 && !is_v3) || sb.block_size != BLOCK_SIZE || sb.total_blocks > disk_blocks ||
         sb.inode_count <= VFS_DISK_ROOT_INO || sb.data_start >= sb.total_blocks ||
         (uint64_t)sb.bitmap_blocks * BLOCK_SIZE * 8 < sb.total_blocks ||
         (uint64_t)sb.inode_blocks * INODES_PER_BLOCK < sb.inode_count) {
-        printf("[DISK] not a vFS v3 image (err=%d magic=%x version=%u); rebuild it with `make disk`\n",
+        printf("[DISK] not a vFS v4/v3 image (err=%d magic=%x version=%u); rebuild it with `make disk`\n",
                rerr, sb.magic, sb.version);
         return NULL;
+    }
+
+    if (is_v4) {
+        if (sb.journal_start != 1 || sb.journal_blocks < 8 ||
+            sb.journal_start + sb.journal_blocks > sb.bitmap_start) {
+            printf("[DISK] invalid vFS v4 journal layout\n");
+            return NULL;
+        }
+        if (!journal_replay_on_mount()) {
+            return NULL;
+        }
+        mounted_version = 4;
+        journal_enabled = true;
+    } else {
+        sb.journal_start = 0;
+        sb.journal_blocks = 0;
+        mounted_version = 3;
+        journal_enabled = false;
     }
 
     bitmap = read_blocks(sb.bitmap_start, sb.bitmap_blocks);
@@ -694,19 +1338,84 @@ struct vnode *vfs_disk_mount(void)
     if (!bitmap || !inode_table) {
         return NULL;
     }
+
+    if (journal_enabled) {
+        checkpoint_bitmap = (uint8_t *)(uintptr_t)alloc_pages(sb.bitmap_blocks);
+        memcpy(checkpoint_bitmap, bitmap, (size_t)sb.bitmap_blocks * BLOCK_SIZE);
+        bitmap_dirty = (bool *)kzalloc(sb.bitmap_blocks * sizeof(bool));
+        checkpoint_bitmap_dirty = (bool *)kzalloc(sb.bitmap_blocks * sizeof(bool));
+        inode_dirty = (bool *)kzalloc(sb.inode_blocks * sizeof(bool));
+        checkpoint_inode_dirty = (bool *)kzalloc(sb.inode_blocks * sizeof(bool));
+    }
+
     size_t table_bytes = align_up(sb.inode_count * sizeof(struct vnode *), PAGE_SIZE);
     vnode_table = (struct vnode **)(uintptr_t)alloc_pages(table_bytes / PAGE_SIZE);
 
     for (uint32_t b = sb.data_start; b < sb.total_blocks; b++) {
         free_blocks += !(bitmap[b / 8] & (1U << (b % 8)));
     }
+
     // Reclaim files that were deleted while still open when the system last stopped.
+    bool reclaimed = false;
+    vfs_disk_tx_begin();
     for (uint32_t ino = VFS_DISK_ROOT_INO + 1; ino < sb.inode_count; ino++) {
         if (inode_table[ino].mode != 0 && inode_table[ino].nlink == 0) {
             free_blocks_from(&inode_table[ino], 0);
             memset(&inode_table[ino], 0, sizeof(struct vfs_disk_inode));
             flush_inode(ino);
+            reclaimed = true;
         }
     }
+    vfs_disk_tx_end();
+    if (reclaimed && journal_enabled) {
+        vfs_disk_sync_all();
+    }
     return get_vnode(VFS_DISK_ROOT_INO);
+}
+
+// ===== /proc/vos/fs =====
+
+static size_t append_kv(char *buf, size_t max, size_t pos, const char *key, uint64_t val)
+{
+    while (*key && pos + 1 < max) {
+        buf[pos++] = *key++;
+    }
+    if (pos + 1 < max) {
+        buf[pos++] = '=';
+    }
+    char digits[24];
+    int n = 0;
+    do {
+        digits[n++] = (char)('0' + val % 10);
+        val /= 10;
+    } while (val && n < 24);
+    while (n > 0 && pos + 1 < max) {
+        buf[pos++] = digits[--n];
+    }
+    if (pos + 1 < max) {
+        buf[pos++] = '\n';
+    }
+    buf[pos] = '\0';
+    return pos;
+}
+
+size_t vfs_disk_proc_status(char *buf, size_t max)
+{
+    if (!buf || max == 0) {
+        return 0;
+    }
+    size_t pos = 0;
+    pos = append_kv(buf, max, pos, "version", mounted_version);
+    pos = append_kv(buf, max, pos, "journal_blocks", sb.journal_blocks);
+    pos = append_kv(buf, max, pos, "tx_commits", stat_tx_commits);
+    pos = append_kv(buf, max, pos, "tx_blocks", stat_tx_blocks);
+    pos = append_kv(buf, max, pos, "checkpoints", stat_checkpoints);
+    pos = append_kv(buf, max, pos, "replayed_tx", stat_replayed_tx);
+    pos = append_kv(buf, max, pos, "replayed_blocks", stat_replayed_blocks);
+    pos = append_kv(buf, max, pos, "cache_hits", stat_cache_hits);
+    pos = append_kv(buf, max, pos, "cache_misses", stat_cache_misses);
+    pos = append_kv(buf, max, pos, "dirty_data", count_dirty_data());
+    pos = append_kv(buf, max, pos, "dirty_meta", count_dirty_meta());
+    pos = append_kv(buf, max, pos, "data_flushes", stat_data_flushes);
+    return pos;
 }

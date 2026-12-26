@@ -163,14 +163,15 @@ void kernel_main(uint64_t boot_hartid, const uint8_t *dtb)
 
     struct vnode *disk_root = vfs_disk_mount();
     if (!disk_root) {
-        PANIC("kernel_main: failed to mount vFS v3 on VirtIO-blk");
+        PANIC("kernel_main: failed to mount vFS v4/v3 on VirtIO-blk");
     }
     vfs_mount(NULL, disk_root);
     virtio_gpu_init();   // Before devfs, which makes /dev/fb0 and /dev/input/* for them
     virtio_input_init();
     virtio_snd_init();
     vfs_init();
-    printf("[INIT] VFS ready (vFS v3 root, tmpfs on /tmp, devfs on /dev, procfs on /proc)\n");
+    printf("[INIT] VFS ready (vFS v%u root, tmpfs on /tmp, devfs on /dev, procfs on /proc)\n",
+           vfs_disk_version());
 
     tty_init();
     net_init();
@@ -202,5 +203,6 @@ void kernel_main(uint64_t boot_hartid, const uint8_t *dtb)
     printf("[TEST] kernel: PASS (timer_ticks=%lu, free_pages=%lu/%lu)\n",
            timer_ticks(), pmm_free_pages(), pages_before_init);
 
+    vfs_sync_all();
     arch_system_reset(false);
 }

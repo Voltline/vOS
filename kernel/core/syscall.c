@@ -2007,9 +2007,11 @@ static long sys_reboot(uint32_t magic, uint32_t cmd)
     }
     switch (cmd) {
     case 0x01234567U: // LINUX_REBOOT_CMD_RESTART
+        vfs_sync_all();
         arch_system_reset(true);
     case 0xcdef0123U: // LINUX_REBOOT_CMD_HALT
     case 0x4321fedcU: // LINUX_REBOOT_CMD_POWER_OFF
+        vfs_sync_all();
         arch_system_reset(false);
     case 0x89abcdefU: // Ctrl-Alt-Del configuration
     case 0:
@@ -2297,16 +2299,13 @@ void syscall_dispatch(struct trap_frame *f)
         break;
     case SYS_fsync:
     case SYS_fdatasync:
-        // write() goes straight to disk; only changes made through mappings are pending.
     {
         struct file *file = proc_fd_get(proc_current(), (int)a0);
-        ret = file ? 0 : -EBADF;
-        if (file) {
-            vfs_sync_pages(file->vnode);
-        }
+        ret = file ? vfs_fsync(file->vnode) : -EBADF;
     }
         break;
     case SYS_sync:
+        vfs_sync_all();
         ret = 0;
         break;
     case SYS_openat:
@@ -2568,7 +2567,7 @@ void syscall_dispatch(struct trap_frame *f)
         ret = sys_sched_rr_get_interval((int)a0, (vaddr_t)a1);
         break;
     case SYS_sched_yield:
-        proc_yield();
+        proc_sched_yield();
         ret = 0;
         break;
     case SYS_kill:

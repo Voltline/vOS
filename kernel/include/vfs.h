@@ -336,6 +336,8 @@ int vfs_truncate(struct vnode *vn, size_t new_size);
 int vfs_get_pages(struct vnode *vn, size_t index, size_t count, paddr_t *out);
 void vfs_mark_page_dirty(struct vnode *vn, size_t index);
 void vfs_sync_pages(struct vnode *vn);
+int vfs_fsync(struct vnode *vn);
+void vfs_sync_all(void);
 void vfs_shrink_page_cache(size_t target); // Free up to `target` unused pages
 size_t vfs_page_cache_size(void);
 

@@ -41,7 +41,7 @@ BOOT_REQUIRED = [
     "[INIT] VMM enabled:",
     "[TEST] mm: PASS",
     "[INIT] VirtIO-blk ready:",
-    "[INIT] VFS ready (vFS v3 root, tmpfs on /tmp, devfs on /dev, procfs on /proc)",
+    "[INIT] VFS ready (vFS v4 root, tmpfs on /tmp, devfs on /dev, procfs on /proc)",
     f"[INIT] SMP ready: {os.environ.get('VOS_SMP', '2')} hart(s) online",
     "[INIT] VirtIO-net ready:",
     "[TEST] net-icmp: PASS (ping 10.0.2.2 reply ok)",
@@ -276,6 +276,7 @@ JOBS_REQUIRED = []
 FS_COMMANDS = [
     "fs_test",
     "blk_test",
+    "journal_test check",
     "fs_test persist-write",
     "bash --norc",
     "read x < <(echo procsub); echo \"PS=$x\"",
@@ -283,7 +284,7 @@ FS_COMMANDS = [
     "exit",
     "exit",
 ]
-FS_REQUIRED = ["[TEST] fs_test: PASS", "[TEST] blk_test: PASS", "[TEST] fs persist-write: PASS", "PS=procsub", "CF:b"]
+FS_REQUIRED = ["[TEST] fs_test: PASS", "[TEST] blk_test: PASS", "[TEST] journal_test: PASS", "[TEST] fs persist-write: PASS", "PS=procsub", "CF:b"]
 FS_REBOOT = (in_vsh(["fs_test persist-check", "exit"]), ["[TEST] fs persist-check: PASS"])
 
 # The login environment: Bash with BusyBox tools. Each line prints a tag that must match.
@@ -1129,7 +1130,7 @@ TRACE_COMMANDS = [
     (PROMPT, "busybox grep -q '\"cat\":\"syscall\"' /tmp/t.json && busybox grep -q '\"name\":\"getdents64\"' /tmp/t.json && "
              "busybox grep -q '\"cat\":\"running\"' /tmp/t.json && busybox grep -q 'busybox' /tmp/t.json && "
              "busybox tail -c 4 /tmp/t.json | busybox grep -q ']}' && busybox printf 'TRACE_%s\\n' JSON_OK\n"),
-    (PROMPT, "vtrace record -e blk,syscall -o /tmp/b.json -- busybox dd if=/dev/urandom of=/root/trace.bin bs=4096 count=32 2> /dev/null; "
+    (PROMPT, "vtrace record -e blk,syscall -o /tmp/b.json -- busybox dd if=/dev/urandom of=/root/trace.bin bs=4096 count=32 conv=fsync 2> /dev/null; "
              "busybox rm /root/trace.bin; busybox grep -q '\"cat\":\"blk\"' /tmp/b.json && busybox printf 'TRACE_%s\\n' BLK_OK\n"),
     (PROMPT, "su vos -c 'vtrace stat' 2>&1 | busybox grep -q 'run as root' && busybox printf 'TRACE_%s\\n' ROOT_ONLY\n"),
     (PROMPT, "exit\n"),
@@ -1210,6 +1211,7 @@ GROUPS = {
     "core": [(in_vsh(CORE_COMMANDS), CORE_REQUIRED), (in_vsh(PERSIST_COMMANDS), PERSIST_REQUIRED)],
     "posix": [(in_vsh(POSIX_COMMANDS), POSIX_REQUIRED)],
     "fs": [(in_vsh(FS_COMMANDS), FS_REQUIRED), FS_REBOOT],
+    "journal": [],
     "mm": [(in_vsh(MM_COMMANDS), MM_REQUIRED)],
     "pty": [(in_vsh(PTY_COMMANDS), PTY_REQUIRED)],
     "timers": [(in_vsh(TIMER_COMMANDS), TIMER_REQUIRED)],
@@ -1374,7 +1376,102 @@ def check_wav_output(path: str) -> str:
     return ""
 
 
+def run_boot_and_kill(kernel_elf: str, disk_img: str, commands: list, marker: str,
+                      kill_delay: float, timeout: float = BOOT_TIMEOUT) -> str:
+    """Boot QEMU, run commands, wait for `marker`, sleep `kill_delay`, then SIGKILL QEMU."""
+    commands = BOOT_PREFIX + list(commands)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        telnet_port = probe.getsockname()[1]
+    with socket.socket() as probe2:
+        probe2.bind(("127.0.0.1", 0))
+        ssh_port = probe2.getsockname()[1]
+    argv = qemu_machine(False) + [
+        "-smp", os.environ.get("VOS_SMP", "2"),
+        "-m", os.environ.get("VOS_MEM", "512M"),
+        "-nographic",
+        "--no-reboot",
+        "-drive", f"file={disk_img},format=raw,if=none,id=hd0",
+        "-device", "virtio-blk-device,drive=hd0",
+        "-netdev", f"user,id=net0,guestfwd=tcp:10.0.2.100:7-cmd:cat,hostfwd=tcp:127.0.0.1:{telnet_port}-:23,hostfwd=tcp:127.0.0.1:{ssh_port}-:22",
+        "-device", "virtio-net-device,netdev=net0",
+        "-kernel", os.path.abspath(kernel_elf),
+    ]
+    proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    output = ""
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    steps = [c if isinstance(c, tuple) else ("", c + "\n") for c in commands]
+    seen = 0
+    deadline = time.monotonic() + timeout
+    fd = proc.stdout.fileno()
+    try:
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([fd], [], [], 0.05)
+            if ready:
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    break
+                output += decoder.decode(chunk)
+            if steps and (not steps[0][0] or steps[0][0] in output[seen:]):
+                prompt, text = steps.pop(0)
+                if prompt:
+                    seen = output.index(prompt, seen) + len(prompt)
+                if proc.stdin:
+                    proc.stdin.write(text.encode())
+                    proc.stdin.flush()
+            if not steps and marker in output[seen:]:
+                time.sleep(kill_delay)
+                proc.kill()
+                break
+        else:
+            proc.kill()
+    finally:
+        proc.wait()
+        if proc.stdin:
+            proc.stdin.close()
+        if proc.stdout:
+            proc.stdout.close()
+    return output
+
+
+def run_journal_crash_group(kernel_elf: str, disk_img: str) -> tuple[bool, str]:
+    start = time.monotonic()
+    replayed_any = False
+    delays = [0.15, 0.45, 0.85]
+    with tempfile.TemporaryDirectory(prefix="vos_journal_") as tmp:
+        disk = os.path.join(tmp, "disk.img")
+        copy_image(disk_img, disk)
+        for i, delay in enumerate(delays, 1):
+            crash_out = run_boot_and_kill(
+                kernel_elf, disk, in_vsh(["journal_test churn"]), "JCHURN 2", delay
+            )
+            if "JCHURN 2" not in crash_out:
+                return False, f"{crash_out}\njournal (cycle {i} churn) FAILED: did not reach JCHURN 2"
+            problems = fsckvfs.check(disk, replay_journal=True)
+            if problems:
+                return False, f"journal (cycle {i} pre-recovery fsck --replay) FAILED:\n" + "\n".join(problems[:20])
+            verify_out = run_boot(
+                kernel_elf, disk, in_vsh(["journal_test verify", "exit"]),
+                (BOOT_TIMEOUT, IDLE_TIMEOUT)
+            )
+            bad = [m for m in FORBIDDEN_MARKERS if m in verify_out]
+            missing = [m for m in BOOT_REQUIRED + ["[TEST] journal_verify: PASS"] if m not in verify_out]
+            if bad or missing:
+                return False, (f"{verify_out}\njournal (cycle {i} verify) FAILED: "
+                               f"forbidden={bad} missing={missing}")
+            if "[DISK] journal replay:" in verify_out:
+                replayed_any = True
+            problems = fsckvfs.check(disk)
+            if problems:
+                return False, f"journal (cycle {i} post-recovery fsck) FAILED:\n" + "\n".join(problems[:20])
+    if not replayed_any:
+        return False, "journal FAILED: mount-time journal replay did not trigger across 3 crash cycles"
+    return True, f"journal: PASS ({time.monotonic() - start:.1f}s)"
+
+
 def run_group(name: str, kernel_elf: str, disk_img: str) -> tuple[bool, str]:
+    if name == "journal":
+        return run_journal_crash_group(kernel_elf, disk_img)
     start = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="vos_smoke_") as tmp:
         disk = os.path.join(tmp, "disk.img")

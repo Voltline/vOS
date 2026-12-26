@@ -3,6 +3,7 @@
 
 #include "epoll.h"
 #include "vfs.h"
+#include "vfs_disk.h"
 #include "kernel.h"
 #include "mm.h"
 #include "net.h"
@@ -206,11 +207,11 @@ void vfs_mark_page_dirty(struct vnode *vn, size_t index)
 }
 
 // Write modified pages back to the file.
-void vfs_sync_pages(struct vnode *vn)
+static void sync_pages_locked(struct vnode *vn)
 {
-    mutex_lock(&fs_mutex);
     struct page_cache *c = vn->cache;
     bool wrote = false;
+    vfs_disk_tx_begin();
     for (size_t i = 0; c && i < c->slots && i * PAGE_SIZE < vn->size; i++) {
         if (!c->dirty[i]) {
             continue;
@@ -227,6 +228,31 @@ void vfs_sync_pages(struct vnode *vn)
             vn->ops->sync(vn);
         }
     }
+    vfs_disk_tx_end();
+}
+
+void vfs_sync_pages(struct vnode *vn)
+{
+    mutex_lock(&fs_mutex);
+    sync_pages_locked(vn);
+    mutex_unlock(&fs_mutex);
+}
+
+int vfs_fsync(struct vnode *vn)
+{
+    mutex_lock(&fs_mutex);
+    if (vn) {
+        sync_pages_locked(vn);
+    }
+    int err = vfs_disk_commit();
+    mutex_unlock(&fs_mutex);
+    return err;
+}
+
+void vfs_sync_all(void)
+{
+    mutex_lock(&fs_mutex);
+    vfs_disk_sync_all();
     mutex_unlock(&fs_mutex);
 }
 
@@ -825,7 +851,9 @@ static int rename_locked(struct walk *from, struct walk *to, bool no_replace)
 int vfs_mkdirat(struct vnode *at, const char *path, uint32_t mode)
 {
     mutex_lock(&fs_mutex);
+    vfs_disk_tx_begin();
     int ret = mknod_locked(at, path, S_IFDIR | (mode & (0777 | S_ISVTX)), NULL);
+    vfs_disk_tx_end();
     mutex_unlock(&fs_mutex);
     return ret;
 }
@@ -844,6 +872,7 @@ int vfs_mknodat(struct vnode *at, const char *path, uint32_t mode, uint64_t dev)
         return -EINVAL;
     }
     mutex_lock(&fs_mutex);
+    vfs_disk_tx_begin();
     struct walk w;
     struct vnode *vn = NULL;
     int ret = walk_path(at, path, false, &w);
@@ -854,6 +883,7 @@ int vfs_mknodat(struct vnode *at, const char *path, uint32_t mode, uint64_t dev)
         vn->rdev = dev;
         sync_vnode(vn);
     }
+    vfs_disk_tx_end();
     mutex_unlock(&fs_mutex);
     return ret;
 }
@@ -863,6 +893,7 @@ int vfs_mksock(const char *path, struct vnode **out)
     struct walk w;
     struct vnode *vn = NULL;
     mutex_lock(&fs_mutex);
+    vfs_disk_tx_begin();
     int ret = walk_path(NULL, path, false, &w);
     if (ret == 0) {
         ret = create_node(&w, S_IFSOCK | 0777, NULL, &vn);
@@ -870,6 +901,7 @@ int vfs_mksock(const char *path, struct vnode **out)
     if (ret == 0) {
         *out = vnode_get(vn);
     }
+    vfs_disk_tx_end();
     mutex_unlock(&fs_mutex);
     return ret;
 }
@@ -880,7 +912,9 @@ int vfs_symlinkat(const char *target, struct vnode *at, const char *path)
         return -ENOENT;
     }
     mutex_lock(&fs_mutex);
+    vfs_disk_tx_begin();
     int ret = mknod_locked(at, path, S_IFLNK | 0777, target);
+    vfs_disk_tx_end();
     mutex_unlock(&fs_mutex);
     return ret;
 }
@@ -889,7 +923,9 @@ int vfs_linkat(struct vnode *old_at, const char *old_path, struct vnode *new_at,
                const char *new_path, bool follow)
 {
     mutex_lock(&fs_mutex);
+    vfs_disk_tx_begin();
     int ret = link_locked(old_at, old_path, new_at, new_path, follow);
+    vfs_disk_tx_end();
     mutex_unlock(&fs_mutex);
     return ret;
 }
@@ -897,7 +933,9 @@ int vfs_linkat(struct vnode *old_at, const char *old_path, struct vnode *new_at,
 int vfs_unlinkat(struct vnode *at, const char *path, bool is_dir)
 {
     mutex_lock(&fs_mutex);
+    vfs_disk_tx_begin();
     int ret = unlink_locked(at, path, is_dir);
+    vfs_disk_tx_end();
     mutex_unlock(&fs_mutex);
     return ret;
 }
@@ -908,6 +946,7 @@ int vfs_renameat(struct vnode *old_at, const char *old_path, struct vnode *new_a
     struct walk from;
     struct walk to;
     mutex_lock(&fs_mutex);
+    vfs_disk_tx_begin();
     int ret = walk_path(old_at, old_path, false, &from);
     if (ret == 0) {
         ret = walk_path(new_at, new_path, false, &to);
@@ -915,6 +954,7 @@ int vfs_renameat(struct vnode *old_at, const char *old_path, struct vnode *new_a
     if (ret == 0) {
         ret = rename_locked(&from, &to, no_replace);
     }
+    vfs_disk_tx_end();
     mutex_unlock(&fs_mutex);
     return ret;
 }
@@ -1355,6 +1395,7 @@ int vfs_setattr(struct vnode *vn, const struct vattr *attr, bool times_now)
         return -EPERM;
     }
     mutex_lock(&fs_mutex);
+    vfs_disk_tx_begin();
     if (attr->set_mode) {
         vn->mode = (vn->mode & S_IFMT) | (attr->mode & 07777);
         if (g->euid != 0 && !in_group(g, vn->gid, true)) {
@@ -1377,6 +1418,7 @@ int vfs_setattr(struct vnode *vn, const struct vattr *attr, bool times_now)
         vn->mtime = attr->mtime;
     }
     touch(vn, false);
+    vfs_disk_tx_end();
     mutex_unlock(&fs_mutex);
     inotify_event(vn, IN_ATTRIB, 0, NULL);
     return 0;
@@ -1396,10 +1438,12 @@ int vfs_truncate(struct vnode *vn, size_t new_size)
         return -EINVAL;
     }
     mutex_lock(&fs_mutex);
+    vfs_disk_tx_begin();
     int ret = vn->running ? -ETXTBSY : truncate_file(vn, new_size);
     if (ret == 0) {
         touch(vn, true);
     }
+    vfs_disk_tx_end();
     mutex_unlock(&fs_mutex);
     if (ret == 0) {
         inotify_event(vn, IN_MODIFY, 0, NULL);
@@ -1564,10 +1608,12 @@ int vfs_openat(struct vnode *at, const char *path, int flags, uint32_t mode, str
 {
     struct vnode *vn = NULL;
     mutex_lock(&fs_mutex);
+    vfs_disk_tx_begin();
     int err = open_locked(at, path, flags, mode, &vn);
     if (err == 0) {
         note_path_locked(vn, at, path);
     }
+    vfs_disk_tx_end();
     mutex_unlock(&fs_mutex);
     if (err != 0) {
         return err;
@@ -1717,6 +1763,7 @@ static ssize_t write_at(struct file *f, const void *buf, size_t len, size_t *off
         return n;
     }
     mutex_lock(&fs_mutex);
+    vfs_disk_tx_begin();
     if (append) {
         *offset = vn->size;
     }
@@ -1729,6 +1776,7 @@ static ssize_t write_at(struct file *f, const void *buf, size_t len, size_t *off
         }
         touch(vn, true);
     }
+    vfs_disk_tx_end();
     mutex_unlock(&fs_mutex);
     if (n > 0) {
         inotify_event(vn, IN_MODIFY, 0, NULL);
