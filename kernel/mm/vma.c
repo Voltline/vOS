@@ -50,11 +50,19 @@ struct mm {
     uint64_t rlim_data_cur, rlim_data_max;
     uint64_t rlim_as_cur, rlim_as_max;
     int users;   // References: the process, and tracers or /proc readers meanwhile
+    struct mm *list_next, *list_prev; // all_mms, for reclaiming mapped file pages
 };
 
 static uint64_t committed_pages;
 static uint32_t next_mm_id;
 static paddr_t sigtramp_page;
+static uint64_t stat_reclaim_unmapped; // File pages unmapped so that reclaim could free them
+
+// Every address space, for mm_unmap_file_pages(). An address space is on the list from the end
+// of mm_create() until its last reference goes; mm_destroy() then waits for its lock, so a
+// reclaimer that took the lock while it was listed finishes first.
+static struct spinlock all_mms_lock = SPINLOCK_INIT("all_mms");
+static struct mm *all_mms;
 
 // Huge-page accounting (/proc/vos/mm)
 static uint64_t stat_huge_active;
@@ -585,6 +593,8 @@ static void set_pte(struct mm *mm, uint64_t *pte, uint64_t value)
 }
 
 // Map file pages around `va`. Pages go in read-only unless a shared one is being written.
+// mm_unmap_file_pages() relies on that: an entry of a file page without PTE_W can be dropped
+// and faulted in again from the file.
 static int fault_file(struct mm *mm, struct vma *v, vaddr_t va, bool write, int *code)
 {
     // Pages that contain the end of a program's data are private copies with a zeroed tail.
@@ -794,6 +804,13 @@ static int fault_locked(struct mm *mm, vaddr_t va, int access, int *code)
 
 int mm_fault(struct mm *mm, vaddr_t va, int access, int *code)
 {
+    // Reclaim before taking the lock: under it, this address space's own file mappings could
+    // not be taken down, and a process that maps a large file would be killed for lack of room.
+    for (int i = 0; i < 4 && pmm_free_pages() < 2 * USER_RESERVE_PAGES + 256; i++) {
+        if (vfs_shrink_page_cache(256) == 0) {
+            break;
+        }
+    }
     mutex_lock(&mm->lock);
     int sig = fault_locked(mm, va, access, code);
     mutex_unlock(&mm->lock);
@@ -1000,6 +1017,13 @@ struct mm *mm_create(void)
     }
     page_get(sigtramp_page);
     set_pte(mm, pte, make_pte(sigtramp_page, v->prot, false));
+    spin_lock(&all_mms_lock);
+    mm->list_next = all_mms;
+    if (all_mms) {
+        all_mms->list_prev = mm;
+    }
+    all_mms = mm;
+    spin_unlock(&all_mms_lock);
     return mm;
 }
 
@@ -1033,6 +1057,18 @@ void mm_destroy(struct mm *mm)
     if (__atomic_sub_fetch(&mm->users, 1, __ATOMIC_ACQ_REL) > 0) {
         return;
     }
+    spin_lock(&all_mms_lock);
+    if (mm->list_prev) {
+        mm->list_prev->list_next = mm->list_next;
+    } else if (all_mms == mm) {
+        all_mms = mm->list_next;
+    }
+    if (mm->list_next) {
+        mm->list_next->list_prev = mm->list_prev;
+    }
+    spin_unlock(&all_mms_lock);
+    mutex_lock(&mm->lock); // A reclaimer that found it on the list is done once this returns
+    mutex_unlock(&mm->lock);
     uint64_t *l2 = (uint64_t *)(uintptr_t)mm->root_pt;
     for (size_t i = 0; i < 512; i++) {
         if (l2[i] != 0 && !vmm_is_kernel_slot(i)) {
@@ -1059,6 +1095,7 @@ struct mm *mm_fork(struct mm *parent)
         return NULL;
     }
     bool ok = true;
+    mutex_lock(&child->lock); // Listed already: reclaim must not look at it half copied
     mutex_lock(&parent->lock);
     child->brk_base = parent->brk_base;
     child->mmap_base = parent->mmap_base;
@@ -1133,11 +1170,99 @@ struct mm *mm_fork(struct mm *parent)
     }
     flush_tlb(parent);
     mutex_unlock(&parent->lock);
+    mutex_unlock(&child->lock);
     if (!ok) {
         mm_destroy(child);
         return NULL;
     }
     return child;
+}
+
+// ===== Reclaiming mapped file pages =====
+
+// Next address space after id `after` (in id order) whose lock could be taken, locked; NULL when
+// none is left. Address spaces whose lock is busy are passed over: the caller may hold its own,
+// or locks a holder waits for.
+static struct mm *next_unlocked_mm(uint32_t *after)
+{
+    for (;;) {
+        struct mm *best = NULL;
+        spin_lock(&all_mms_lock);
+        for (struct mm *m = all_mms; m; m = m->list_next) {
+            if (m->id > *after && (!best || m->id < best->id)) {
+                best = m;
+            }
+        }
+        if (!best) {
+            spin_unlock(&all_mms_lock);
+            return NULL;
+        }
+        *after = best->id;
+        bool locked = __atomic_load_n(&best->users, __ATOMIC_ACQUIRE) > 0 && mutex_trylock(&best->lock);
+        spin_unlock(&all_mms_lock);
+        if (locked) {
+            return best;
+        }
+    }
+}
+
+static void drop_unmapped(struct mm *mm, paddr_t *batch, size_t *n, size_t *done)
+{
+    if (*n == 0) {
+        return;
+    }
+    flush_tlb(mm); // No hart may still reach a page whose reference goes
+    for (size_t i = 0; i < *n; i++) {
+        free_page(batch[i]);
+    }
+    *done += *n;
+    *n = 0;
+}
+
+size_t mm_unmap_file_pages(struct vnode *vn, size_t max)
+{
+    size_t done = 0;
+    uint32_t after = 0;
+    struct mm *mm;
+    while (done < max && (mm = next_unlocked_mm(&after)) != NULL) {
+        paddr_t batch[64];
+        size_t n = 0;
+        for (struct vma *v = mm->vmas; v && done + n < max; v = v->next) {
+            if (v->vn != vn) {
+                continue;
+            }
+            vaddr_t va = v->start;
+            vaddr_t end = v->file_end < v->end ? v->file_end & ~(PAGE_SIZE - 1) : v->end;
+            while (va < end && done + n < max) {
+                vaddr_t hend = (va & ~(HUGE_PAGE_SIZE - 1)) + HUGE_PAGE_SIZE;
+                uint64_t *l1e = pte_l1_walk(mm->root_pt, va, false);
+                if (!l1e || *l1e == 0 || l1_is_huge(*l1e)) {
+                    va = hend;
+                    continue;
+                }
+                uint64_t *l0 = (uint64_t *)(uintptr_t)pte_pa(*l1e);
+                vaddr_t chunk_end = hend < end ? hend : end;
+                for (; va < chunk_end && done + n < max; va += PAGE_SIZE) {
+                    uint64_t e = l0[vpn(va, 0)];
+                    // A private copy (written, or a program's last data page) is not the file's.
+                    if (!pte_valid(e) || (pte_flags(e) & PTE_W) ||
+                        !vfs_cache_page_clean_locked(vn, (v->offset + (va - v->start)) / PAGE_SIZE, pte_pa(e))) {
+                        continue;
+                    }
+                    l0[vpn(va, 0)] = 0;
+                    mm->resident_pages--;
+                    batch[n++] = pte_pa(e);
+                    if (n == sizeof(batch) / sizeof(batch[0])) {
+                        drop_unmapped(mm, batch, &n, &done);
+                    }
+                }
+            }
+        }
+        drop_unmapped(mm, batch, &n, &done);
+        mutex_unlock(&mm->lock);
+    }
+    __atomic_add_fetch(&stat_reclaim_unmapped, done, __ATOMIC_RELAXED);
+    return done;
 }
 
 paddr_t mm_root(const struct mm *mm)
@@ -1233,14 +1358,17 @@ static int map_locked(struct mm *mm, const struct vma *tmpl)
 int mm_map_program(struct mm *mm, vaddr_t start, vaddr_t end, int prot, struct vnode *vn,
                    uint64_t offset, vaddr_t file_end)
 {
-    if (!user_range_ok(start, end - start) || !is_free(mm, start, end)) {
+    if (!user_range_ok(start, end - start)) {
         return -ENOEXEC;
     }
     struct vma v = {
         .start = start, .end = end, .prot = prot, .may_write = true, .program = vn != NULL,
         .vn = vn, .offset = offset, .file_end = file_end,
     };
-    return map_locked(mm, &v);
+    mutex_lock(&mm->lock); // Reclaim may be looking at the regions
+    int ret = is_free(mm, start, end) ? map_locked(mm, &v) : -ENOEXEC;
+    mutex_unlock(&mm->lock);
+    return ret;
 }
 
 long mm_mmap(struct mm *mm, vaddr_t addr, size_t len, int prot, int flags, struct file *f, int64_t offset)
@@ -1617,6 +1745,8 @@ size_t mm_proc_status(char *buf, size_t cap)
     put_u(buf, cap, &len, __atomic_load_n(&stat_huge_dev_faults, __ATOMIC_RELAXED), 10, 1);
     put_s(buf, cap, &len, "\nuser_huge_splits ");
     put_u(buf, cap, &len, __atomic_load_n(&stat_huge_splits, __ATOMIC_RELAXED), 10, 1);
+    put_s(buf, cap, &len, "\nreclaim_unmapped ");
+    put_u(buf, cap, &len, __atomic_load_n(&stat_reclaim_unmapped, __ATOMIC_RELAXED), 10, 1);
     put_c(buf, cap, &len, '\n');
     return len;
 }

@@ -36,6 +36,7 @@ void free_pages(paddr_t paddr, size_t count);
 // Pages start with one reference. free_page() drops one and releases the page with the last.
 void page_get(paddr_t paddr);
 uint32_t page_refs(paddr_t paddr);
+uint32_t page_refs_racy(paddr_t paddr); // 0 for an address that is not an allocated page
 size_t pmm_total_pages(void);
 size_t pmm_free_pages(void);
 
@@ -89,6 +90,9 @@ struct file;
 struct mm *mm_create(void);          // NULL when out of memory
 struct mm *mm_fork(struct mm *mm);   // Copy-on-write duplicate; NULL when out of memory
 void mm_destroy(struct mm *mm);     // Drops a reference
+// Take down the read-only mappings of `vn`'s clean cached pages in every address space whose
+// lock is free, up to `max` pages, so that reclaim can free them; caller holds vn->lock.
+size_t mm_unmap_file_pages(struct vnode *vn, size_t max);
 void mm_get(struct mm *mm);
 long mm_access(struct mm *mm, vaddr_t va, void *buf, size_t len, bool write);
 size_t mm_maps(struct mm *mm, char *buf, size_t size, const char *exe);

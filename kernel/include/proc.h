@@ -511,6 +511,7 @@ struct mutex {
 };
 #define MUTEX_INIT(n) { .lk = SPINLOCK_INIT(n), .held = false }
 void mutex_lock(struct mutex *m);
+bool mutex_trylock(struct mutex *m);
 void mutex_unlock(struct mutex *m);
 
 // Signals (kernel/proc/signal.c)

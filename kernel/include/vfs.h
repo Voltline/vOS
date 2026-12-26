@@ -356,6 +356,7 @@ void vfs_sync_all(void);
 size_t vfs_shrink_page_cache(size_t target); // Free up to `target` unused pages; returns how many
 size_t vfs_page_cache_reclaimable(void);      // Cached pages that are clean and not mapped
 size_t vfs_page_cache_size(void);
+bool vfs_cache_page_clean_locked(const struct vnode *vn, size_t index, paddr_t pa); // vn->lock held
 
 // Open files
 struct file *vfs_file_from_vnode(struct vnode *vn, int flags); // Consumes the vnode reference

@@ -242,6 +242,17 @@ uint32_t page_refs(paddr_t paddr)
     return __atomic_load_n(&page_ref[page_index(paddr)], __ATOMIC_ACQUIRE);
 }
 
+// For a page that may be freed meanwhile (a scan without the lock that keeps it): 0 for an
+// address that is not an allocated page, instead of a panic.
+uint32_t page_refs_racy(paddr_t paddr)
+{
+    size_t idx = (paddr - ram_base) / PAGE_SIZE;
+    if (paddr < ram_base || idx >= total_pages || !is_aligned(paddr, PAGE_SIZE)) {
+        return 0;
+    }
+    return __atomic_load_n(&page_ref[idx], __ATOMIC_ACQUIRE);
+}
+
 void free_page(paddr_t paddr)
 {
     size_t idx = page_index(paddr);

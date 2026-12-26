@@ -408,6 +408,7 @@ static void test_reclaim_under_reader(void)
         unlink(path);
         return;
     }
+    printf("regress: reclaim: %ld MiB cached, taking %ld MiB\n", size >> 20, want >> 20); // Slow kernels stay talkative
     pid_t reader = fork();
     if (reader == 0) {
         for (;;) {
@@ -442,6 +443,151 @@ static void test_reclaim_under_reader(void)
     unlink(path);
 }
 
+// Map `size` bytes of `path` read-only and read every page; returns the mapping.
+static const unsigned char *map_and_touch(const char *path, long size)
+{
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        return NULL;
+    }
+    const unsigned char *m = mmap(NULL, (size_t)size, PROT_READ, MAP_SHARED, fd, 0);
+    close(fd);
+    if (m == MAP_FAILED) {
+        return NULL;
+    }
+    volatile unsigned sum = 0;
+    for (long off = 0; off < size; off += 4096) {
+        sum += m[off];
+    }
+    return m;
+}
+
+static bool mapping_intact(const unsigned char *m, long size)
+{
+    for (long off = 0; off < size; off += 4096) {
+        if (m[off] != 0x5a || m[off + 4095] != 0x5a) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool eat_anonymous(long want)
+{
+    char *m = mmap(NULL, (size_t)want, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) {
+        return false;
+    }
+    for (long off = 0; off < want; off += 4096) {
+        m[off] = 1;
+    }
+    munmap(m, (size_t)want);
+    return true;
+}
+
+static long reclaimed_mapped(void)
+{
+    FILE *f = fopen("/proc/vos/mm", "r");
+    char line[128];
+    long v = -1;
+    while (f && fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "reclaim_unmapped ", 17) == 0) {
+            v = atol(line + 17);
+        }
+    }
+    if (f) {
+        fclose(f);
+    }
+    return v;
+}
+
+// C-e: page-cache pages that are mapped must be reclaimable too, both when another process maps
+// them and when the process that needs the memory maps them itself; the mappings then read the
+// file again.
+static void test_reclaim_mapped(void)
+{
+    const char *path = "/root/regress.mapped";
+    struct statvfs vfs;
+    long total = meminfo_kb("MemTotal:") * 1024L;
+    CHECK(statvfs("/root", &vfs) == 0 && total > 0);
+    long room = (long)(vfs.f_bavail * vfs.f_frsize) - (64L << 20);
+    long size = total * 6 / 10 < room ? total * 6 / 10 : room;
+    size &= ~((1L << 20) - 1);
+    if (size < (32L << 20)) {
+        printf("regress: reclaim_mapped: skipped, %ld MiB free on /root\n", room >> 20);
+        return;
+    }
+    static char chunk[1 << 16];
+    memset(chunk, 0x5a, sizeof(chunk));
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    CHECK(fd >= 0);
+    for (long off = 0; off < size; off += sizeof(chunk)) {
+        CHECK(write(fd, chunk, sizeof(chunk)) == (ssize_t)sizeof(chunk));
+    }
+    fsync(fd);
+    close(fd);
+    long before = reclaimed_mapped();
+    CHECK(before >= 0);
+    printf("regress: reclaim_mapped: %ld MiB file written, mapping it in another process\n", size >> 20);
+
+    // Another process holds the mapping while this one needs the memory.
+    int ready[2];
+    CHECK(pipe(ready) == 0);
+    pid_t holder = fork();
+    if (holder == 0) {
+        const unsigned char *m = map_and_touch(path, size);
+        char c = m ? 'y' : 'n';
+        write(ready[1], &c, 1);
+        pause();
+        _exit(0);
+    }
+    char c = 0;
+    CHECK(read(ready[0], &c, 1) == 1 && c == 'y');
+    long want = meminfo_kb("MemFree:") * 1024L + size / 2;
+    if (want > total * 85 / 100) {
+        want = total * 85 / 100;
+    }
+    pid_t eater = fork();
+    if (eater == 0) {
+        _exit(eat_anonymous(want) ? 0 : 2);
+    }
+    int st = 0;
+    CHECK(waitpid(eater, &st, 0) == eater);
+    bool ok1 = WIFEXITED(st) && WEXITSTATUS(st) == 0;
+    CHECK(ok1);
+    kill(holder, SIGKILL);
+    waitpid(holder, NULL, 0);
+    close(ready[0]);
+    close(ready[1]);
+
+    // The process maps the file itself, then needs the memory, then reads the file again.
+    printf("regress: reclaim_mapped: other process %s, now the mapping process itself\n", ok1 ? "ok" : "failed");
+    pid_t self = fork();
+    if (self == 0) {
+        const unsigned char *m = map_and_touch(path, size);
+        if (!m) {
+            _exit(3);
+        }
+        long more = meminfo_kb("MemFree:") * 1024L + size / 2;
+        if (more > total * 85 / 100 - size / 4) {
+            more = total * 85 / 100 - size / 4;
+        }
+        if (!eat_anonymous(more)) {
+            _exit(2);
+        }
+        _exit(mapping_intact(m, size) ? 0 : 4);
+    }
+    st = 0;
+    CHECK(waitpid(self, &st, 0) == self);
+    bool ok2 = WIFEXITED(st) && WEXITSTATUS(st) == 0;
+    CHECK(ok2);
+    long unmapped = reclaimed_mapped() - before;
+    CHECK(unmapped > 0);
+    printf("regress: reclaim_mapped: %ld MiB mapped file, %ld pages unmapped: %s, %s\n", size >> 20, unmapped,
+           ok1 ? "ok" : "failed", ok2 ? "ok" : WIFSIGNALED(st) ? "killed" : "failed");
+    unlink(path);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -454,6 +600,7 @@ int main(int argc, char **argv)
         {"devfd", test_devfd_node, false},       {"pi_readonly", test_pi_readonly, false},
         {"pi", test_pi_contention, false},       {"reclaim", test_reclaim_under_reader, false},
         {"reap", test_reap_killed_threads, false},
+        {"reclaim_mapped", test_reclaim_mapped, false},
         {"inversion", test_inversion, true},     {"rt_throttle", test_rt_throttle, true},
     };
     for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {

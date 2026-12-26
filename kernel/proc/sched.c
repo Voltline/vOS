@@ -47,6 +47,7 @@ static const uint32_t nice_weight[40] = {
 struct runq {
     struct process *head, *tail; // In arrival order (which real-time threads go by)
     int nr;
+    int nr_rt; // Of them real-time, for the tick's look without proc_lock
     uint64_t min_vruntime; // Rises with the queue's least vruntime: the base of its averages
 };
 
@@ -174,7 +175,10 @@ static void rq_add(struct process *p, uint64_t h, bool front)
         }
         rq->tail = p;
     }
-    rq->nr++;
+    __atomic_store_n(&rq->nr, rq->nr + 1, __ATOMIC_RELAXED);
+    if (!fair(p)) {
+        __atomic_store_n(&rq->nr_rt, rq->nr_rt + 1, __ATOMIC_RELAXED);
+    }
 }
 
 static void rq_remove(struct process *p)
@@ -192,7 +196,10 @@ static void rq_remove(struct process *p)
     }
     p->rq_next = p->rq_prev = NULL;
     p->rq_hart = 0;
-    rq->nr--;
+    __atomic_store_n(&rq->nr, rq->nr - 1, __ATOMIC_RELAXED);
+    if (!fair(p)) {
+        __atomic_store_n(&rq->nr_rt, rq->nr_rt - 1, __ATOMIC_RELAXED);
+    }
 }
 
 // Remember how far `p` is from hart `h`'s average as it leaves (to sleep or for another hart).
@@ -697,7 +704,7 @@ static void arm_timer_locked(void)
 void sched_deadline_locked(uint64_t deadline)
 {
     if (deadline < next_deadline) {
-        next_deadline = deadline;
+        __atomic_store_n(&next_deadline, deadline, __ATOMIC_RELAXED);
         arm_timer_locked();
     }
 }
@@ -976,7 +983,7 @@ static void update_load_locked(uint64_t now)
     if (now < next_load_tick) {
         return;
     }
-    next_load_tick = now + 500;
+    __atomic_store_n(&next_load_tick, now + 500, __ATOMIC_RELAXED);
     int total;
     uint64_t running = (uint64_t)count_running_locked(&total) * LOAD_SCALE;
     for (int i = 0; i < 3; i++) {
@@ -984,9 +991,63 @@ static void update_load_locked(uint64_t now)
     }
 }
 
+// Whether `cur`, running on hart `h`, should give way to a waiting thread of the other class
+// under real-time throttling: a real-time thread over its share to a waiting ordinary thread,
+// and an ordinary thread to a waiting real-time one when a new second starts.
+static bool throttle_switch(const struct process *cur, uint64_t h)
+{
+    int all = __atomic_load_n(&runqs[h].nr, __ATOMIC_RELAXED);
+    int rt = __atomic_load_n(&runqs[h].nr_rt, __ATOMIC_RELAXED);
+    bool throttled = rt_throttled(h);
+    return (!fair(cur) && throttled && all > rt) || (fair(cur) && rt > 0 && !throttled);
+}
+
+static void tick_rearm(struct cpu *c)
+{
+    if (arch_time() >= c->next_tick) {
+        c->next_tick = arch_time() + ARCH_TICK_INTERVAL;
+    }
+    c->timer_at = NO_DEADLINE;
+    arm_timer_locked();
+}
+
+// Most ticks only charge the running thread and look whether it should give way. They do it
+// without proc_lock when no sleeper or timer is due, no load sample is, and no queue is two
+// longer than this hart's (which the tick evens out under the lock). What they touch is this
+// hart's own: its current thread's run time (charged only here and in its switches), its
+// throttling window, its timer. Returns false when the tick needs the lock.
+static bool tick_without_lock(struct cpu *c, uint64_t h)
+{
+    if (monotonic_ns() >= __atomic_load_n(&next_deadline, __ATOMIC_RELAXED) ||
+        timer_ticks() >= __atomic_load_n(&next_load_tick, __ATOMIC_RELAXED)) {
+        return false;
+    }
+    int mine = __atomic_load_n(&runqs[h].nr, __ATOMIC_RELAXED);
+    for (uint64_t v = 0; v < SMP_MAX_HARTS; v++) {
+        if (v != h && __atomic_load_n(&runqs[v].nr, __ATOMIC_RELAXED) >= mine + 2) {
+            return false;
+        }
+    }
+    if (protect_until[h] && arch_time() >= protect_until[h]) {
+        protect_until[h] = 0;
+        c->resched = true; // Look at the preemption put off when returning to user mode
+    }
+    if (c->current != c->idle) {
+        update_curr(c->current);
+        if (throttle_switch(c->current, h)) {
+            c->resched = true;
+        }
+    }
+    tick_rearm(c);
+    return true;
+}
+
 // Handle a timer interrupt: a scheduler tick, a deadline, or both.
 void proc_tick(void)
 {
+    if (tick_without_lock(smp_cpu(), smp_hartid())) {
+        return;
+    }
     spin_lock(&proc_lock);
     update_load_locked(timer_ticks());
     uint64_t next = timers_run_locked();
@@ -1002,7 +1063,7 @@ void proc_tick(void)
             next = p->wake_time;
         }
     }
-    next_deadline = next;
+    __atomic_store_n(&next_deadline, next, __ATOMIC_RELAXED);
     struct cpu *c = smp_cpu();
     uint64_t h = smp_hartid();
     if (protect_until[h] && arch_time() >= protect_until[h]) {
@@ -1012,23 +1073,11 @@ void proc_tick(void)
     if (c->current != c->idle) {
         update_curr(c->current);
         steal_locked(h, 2); // Even out the queues: take one from a queue two longer than ours
-        // Throttling: a real-time thread over its share yields to a waiting ordinary thread,
-        // and when a new second starts, a waiting real-time thread takes the hart back.
-        bool rt_waiting = false, fair_waiting = false;
-        for (struct process *q = runqs[h].head; q; q = q->rq_next) {
-            rt_waiting |= !fair(q);
-            fair_waiting |= fair(q);
-        }
-        bool throttled = rt_throttled(h);
-        if ((!fair(c->current) && throttled && fair_waiting) || (fair(c->current) && rt_waiting && !throttled)) {
+        if (throttle_switch(c->current, h)) {
             c->resched = true;
         }
     }
-    if (arch_time() >= c->next_tick) {
-        c->next_tick = arch_time() + ARCH_TICK_INTERVAL;
-    }
-    c->timer_at = NO_DEADLINE;
-    arm_timer_locked();
+    tick_rearm(c);
     spin_unlock(&proc_lock);
 }
 
@@ -1153,6 +1202,15 @@ void mutex_lock(struct mutex *m)
     spin_unlock(&m->lk);
 }
 
+bool mutex_trylock(struct mutex *m)
+{
+    spin_lock(&m->lk);
+    bool ok = !m->held;
+    m->held = true;
+    spin_unlock(&m->lk);
+    return ok;
+}
+
 void mutex_unlock(struct mutex *m)
 {
     spin_lock(&m->lk);
@@ -1232,14 +1290,20 @@ static void set_rt_priority_locked(struct process *p, int prio)
         return;
     }
     bool was_fair = fair(p);
+    int qh1 = p->rq_hart; // Hart + 1 of its queue, 0 if in none
+    if (qh1 && was_fair != (prio == 0)) {
+        rq_remove(p); // The queue counts its threads by class (nr_rt)
+    }
     p->rt_priority = prio;
     if (was_fair != fair(p)) {
         p->placed = false; // Its vruntime is stale: place it afresh as an ordinary thread
     }
-    if (p->rq_hart) {
-        uint64_t qh = (uint64_t)p->rq_hart - 1;
+    if (qh1) {
+        uint64_t qh = (uint64_t)qh1 - 1;
         if (!p->placed) {
-            rq_remove(p);
+            if (p->rq_hart) {
+                rq_remove(p);
+            }
             place(p, qh);
             rq_add(p, qh, false);
         }

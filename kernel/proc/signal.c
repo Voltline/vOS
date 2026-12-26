@@ -591,6 +591,19 @@ void signal_deliver(struct trap_frame *f)
     long result = p->in_syscall ? (long)arch_syscall_ret(f) : 0;
     bool interrupted = result == -ERESTARTSYS || result == -ERESTARTNOHAND;
 
+    // Nearly every return to user mode has nothing to do: look without proc_lock first. A
+    // signal sent just after this look is no later than one sent just after the locked look
+    // below unlocks: it is acted on at the next trap either way.
+    if (!interrupted && !p->restore_mask && !__atomic_load_n(&g->exiting, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&g->exec_tid, __ATOMIC_RELAXED) == 0 && !__atomic_load_n(&p->ptrace_interrupt, __ATOMIC_RELAXED) &&
+        !__atomic_load_n(&p->ptrace_listen, __ATOMIC_RELAXED) &&
+        !__atomic_load_n(&g->stopped, __ATOMIC_RELAXED) &&
+        ((__atomic_load_n(&p->pending.set, __ATOMIC_RELAXED) | __atomic_load_n(&g->pending.set, __ATOMIC_RELAXED)) &
+         ~(p->sig_mask & ~SIG_UNMASKABLE)) == 0) {
+        p->in_syscall = false;
+        return;
+    }
+
     spin_lock(&proc_lock);
     for (;;) {
         if (g->exiting || (g->exec_tid != 0 && g->exec_tid != p->pid)) {

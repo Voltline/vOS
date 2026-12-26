@@ -469,9 +469,64 @@ static void cache_drop_from(struct vnode *vn, size_t index)
     }
 }
 
+// Page `i`'s references, 0 if it is not cached. The scans of every file's cache hold only
+// page_cache_lock, while the file's lock holder may remove the page meanwhile: read the slot
+// once, and do not trust it to be allocated still. Removal looks again under the file's lock.
+static uint32_t cached_refs(const struct page_cache *c, size_t i)
+{
+    uint8_t *page = __atomic_load_n(&c->pages[i], __ATOMIC_ACQUIRE);
+    return page && !c->dirty[i] ? page_refs_racy((paddr_t)(uintptr_t)page) : 0;
+}
+
 static bool reclaimable(const struct page_cache *c, size_t i)
 {
-    return c->pages[i] && !c->dirty[i] && page_refs((paddr_t)(uintptr_t)c->pages[i]) == 1;
+    return cached_refs(c, i) == 1;
+}
+
+// Clean, but mapped somewhere: freeable once mm_unmap_file_pages() has taken the mappings down.
+static bool unmappable(const struct page_cache *c, size_t i)
+{
+    return cached_refs(c, i) > 1;
+}
+
+bool vfs_cache_page_clean_locked(const struct vnode *vn, size_t index, paddr_t pa)
+{
+    const struct page_cache *c = vn->cache;
+    return c && index < c->slots && c->pages[index] && (paddr_t)(uintptr_t)c->pages[index] == pa &&
+           !c->dirty[index];
+}
+
+// Least recently used file, other than those in `skip`, with a page that `want` accepts; it is
+// returned referenced.
+static struct vnode *reclaim_candidate(bool (*want)(const struct page_cache *, size_t), const struct vnode *self,
+                                       const struct vnode *const *skip, int nskip)
+{
+    struct vnode *cand = NULL;
+    uint64_t best_lru = 0xffffffffffffffffULL;
+    spin_lock(&page_cache_lock);
+    for (struct page_cache *c = caches; c; c = c->next) {
+        if (!c->vn || c->vn == self || c->used == 0 || c->last_used >= best_lru ||
+            __atomic_load_n(&c->vn->refcount, __ATOMIC_RELAXED) <= 0) {
+            continue;
+        }
+        bool skipped = false;
+        for (int k = 0; k < nskip && !skipped; k++) {
+            skipped = skip[k] == c->vn;
+        }
+        bool has = false;
+        for (size_t i = 0; !skipped && i < c->slots && !has; i++) {
+            has = want(c, i);
+        }
+        if (has) {
+            best_lru = c->last_used;
+            cand = c->vn;
+        }
+    }
+    if (cand) {
+        vnode_get(cand);
+    }
+    spin_unlock(&page_cache_lock);
+    return cand;
 }
 
 // Pages a file being read keeps around where it reads: reclaiming its own cache, the caller
@@ -508,31 +563,7 @@ static size_t shrink_reclaim(size_t target, struct vnode *self, size_t self_inde
     int nskip = 0;
     size_t total = 0;
     while (total < target) {
-        struct vnode *cand = NULL;
-        uint64_t best_lru = 0xffffffffffffffffULL;
-        spin_lock(&page_cache_lock);
-        for (struct page_cache *c = caches; c; c = c->next) {
-            if (!c->vn || c->vn == self || c->used == 0 || c->last_used >= best_lru ||
-                __atomic_load_n(&c->vn->refcount, __ATOMIC_RELAXED) <= 0) {
-                continue;
-            }
-            bool skipped = false;
-            for (int k = 0; k < nskip && !skipped; k++) {
-                skipped = skip[k] == c->vn;
-            }
-            bool has_reclaimable = false;
-            for (size_t i = 0; !skipped && i < c->slots && !has_reclaimable; i++) {
-                has_reclaimable = reclaimable(c, i);
-            }
-            if (has_reclaimable) {
-                best_lru = c->last_used;
-                cand = c->vn;
-            }
-        }
-        if (cand) {
-            vnode_get(cand);
-        }
-        spin_unlock(&page_cache_lock);
+        struct vnode *cand = reclaim_candidate(reclaimable, self, skip, nskip);
         if (!cand) {
             break;
         }
@@ -571,6 +602,35 @@ static size_t shrink_reclaim(size_t target, struct vnode *self, size_t self_inde
     }
     if (total < target && self) {
         total += reclaim_from_locked(self, target - total, self_index); // Its cache stays
+    }
+
+    // Then clean pages that are mapped: their mappings go first, and they are faulted in again
+    // when used. That needs a TLB shootdown, so not while this hart holds a spinlock. Files whose
+    // lock is busy are passed over.
+    nskip = 0;
+    while (total < target && smp_cpu()->noff == 0 && nskip < RECLAIM_SKIP) {
+        struct vnode *cand = reclaim_candidate(unmappable, self, skip, nskip);
+        if (!cand) {
+            break;
+        }
+        size_t freed = 0;
+        if (vfs_mutex_trylock(&cand->lock)) {
+            mm_unmap_file_pages(cand, target - total);
+            freed = reclaim_from_locked(cand, target - total, RECLAIM_ANYWHERE);
+            if (cand->cache && cand->cache->used == 0) {
+                cache_drop_from(cand, 0);
+            }
+            vfs_mutex_unlock(&cand->lock);
+        }
+        if (freed == 0) {
+            skip[nskip++] = cand; // Compared only, never used
+        }
+        vnode_put(cand);
+        total += freed;
+    }
+    if (total < target && self && smp_cpu()->noff == 0) {
+        mm_unmap_file_pages(self, target - total);
+        total += reclaim_from_locked(self, target - total, self_index);
     }
     return total;
 }
