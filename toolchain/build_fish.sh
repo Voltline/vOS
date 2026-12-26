@@ -14,7 +14,7 @@ TOOLCHAIN_FILE="${VOS_CMAKE_TOOLCHAIN}"
 OUT_BIN="${VOS_OUT}/fish-bin"
 OUT_ROOT="${VOS_OUT}/fish-root"
 JOBS="${JOBS:-8}"
-STRIP="$(command -v /opt/homebrew/opt/llvm/bin/llvm-strip || command -v llvm-strip || command -v strip)"
+STRIP="${VOS_STRIP}"
 
 PCRE2_VER="10.44"
 PCRE2_SHA256="d34f02e113cf7193a1ebf2770d3ac527088d485d4e047ed10e5d217c6ef5de96"
@@ -28,7 +28,7 @@ fetch() {
         curl -fL "$1" -o "$2.part"
         mv "$2.part" "$2"
     fi
-    echo "$3  $2" | shasum -a 256 -c - > /dev/null
+    vos_sha256_check "$3" "$2"
 }
 
 mkdir -p "${THIRD_PARTY}"

@@ -145,8 +145,19 @@ ifeq ($(origin CC),default)
 CC := $(shell if [ -x /opt/homebrew/opt/llvm/bin/clang ]; then echo /opt/homebrew/opt/llvm/bin/clang; else echo clang; fi)
 endif
 
+# Set SKIP_CONFORMANCE=1 to omit external musl libc-test and Open POSIX Test Suite downloads.
+SKIP_CONFORMANCE ?= 0
+LLVM_BIN_DIR := $(if $(findstring /,$(CC)),$(dir $(CC)),)
 LD_LLD ?= $(shell if [ -x /opt/homebrew/opt/lld/bin/ld.lld ]; then echo /opt/homebrew/opt/lld/bin/ld.lld; elif [ -x /opt/homebrew/opt/llvm/bin/ld.lld ]; then echo /opt/homebrew/opt/llvm/bin/ld.lld; else echo ld.lld; fi)
-OBJCOPY ?= $(dir $(CC))llvm-objcopy
+OBJCOPY ?= $(shell if [ -n "$(LLVM_BIN_DIR)" ] && [ -x "$(LLVM_BIN_DIR)llvm-objcopy" ]; then echo "$(LLVM_BIN_DIR)llvm-objcopy"; else echo llvm-objcopy; fi)
+LLVM_AR ?= $(shell if [ -n "$(LLVM_BIN_DIR)" ] && [ -x "$(LLVM_BIN_DIR)llvm-ar" ]; then echo "$(LLVM_BIN_DIR)llvm-ar"; else echo llvm-ar; fi)
+ifneq ($(SKIP_CONFORMANCE),1)
+CONFORM_STAMPS := $(LIBC_TEST_STAMP) $(POSIX_TEST_STAMP)
+CONFORM_VFS_ARGS := --tree /usr/vos/libc-test=$(BUILD_DIR)/libc-test --tree /usr/vos/posix-test=$(BUILD_DIR)/posix-test
+else
+CONFORM_STAMPS :=
+CONFORM_VFS_ARGS :=
+endif
 
 ifeq ($(ARCH),aarch64)
 QEMU ?= qemu-system-aarch64
@@ -276,8 +287,7 @@ USER_ELFS := \
 	$(FONTS_STAMP) \
 	$(USER_PTY_TEST_ELF) \
 	$(USER_UNIX_TEST_ELF) \
-	$(LIBC_TEST_STAMP) \
-	$(POSIX_TEST_STAMP) \
+	$(CONFORM_STAMPS) \
 	$(USER_DNS_TEST_ELF) \
 	$(USER_VPROF_ELF) \
 	$(USER_VPLAY_ELF) \
@@ -575,7 +585,7 @@ $(DISPLAY_LIB): $(DISPLAY_LIB_SRC) $(USER_DIR)/lib/vd_font8x8.h $(USER_DIR)/lib/
 	@mkdir -p $(BUILD_DIR)/display-lib
 	$(foreach src,$(DISPLAY_LIB_SRC),$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I$(SYSROOT)/usr/include/freetype2 -c $(src) -o $(patsubst $(USER_DIR)/lib/%.c,$(BUILD_DIR)/display-lib/%.o,$(src)) &&) true
 	rm -f $@
-	$(dir $(CC))llvm-ar rcs $@ $(DISPLAY_LIB_OBJ)
+	$(LLVM_AR) rcs $@ $(DISPLAY_LIB_OBJ)
 
 # Vitra (docs/vitra-plan.md): libvitra.a and its headers go into the sysroot like libvosdisplay
 VITRA_SRC := $(wildcard $(USER_DIR)/vitra/src/*.c)
@@ -613,7 +623,7 @@ $(BUILD_DIR)/vitra/%.o: $(USER_DIR)/vitra/src/%.c $(USER_DIR)/vitra/src/internal
 
 $(VITRA_LIB): $(VITRA_OBJ)
 	rm -f $@
-	$(dir $(CC))llvm-ar rcs $@ $(VITRA_OBJ)
+	$(LLVM_AR) rcs $@ $(VITRA_OBJ)
 
 $(USER_VITRA_TEST_ELF): $(USER_DIR)/vitra/tests/vitra_test.c $(VITRA_PHONG_VSL_H) $(VITRA_LIB) $(DISPLAY_LIB)
 	@mkdir -p $(dir $@)
@@ -812,8 +822,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /usr/lib/libSDL2.a=$(SYSROOT)/usr/lib/libSDL2.a \
 		--file /usr/lib/libSDL2main.a=$(SYSROOT)/usr/lib/libSDL2main.a \
 		--file /usr/vos/bin/unix_test=$(USER_UNIX_TEST_ELF) \
-		--tree /usr/vos/libc-test=$(BUILD_DIR)/libc-test \
-		--tree /usr/vos/posix-test=$(BUILD_DIR)/posix-test \
+		$(CONFORM_VFS_ARGS) \
 		--file /usr/vos/bin/dns_test=$(USER_DNS_TEST_ELF) \
 		--file /usr/vos/bin/vprof=$(USER_VPROF_ELF) \
 		--file /usr/bin/vplay=$(USER_VPLAY_ELF) \

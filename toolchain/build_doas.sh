@@ -25,11 +25,7 @@ if [ -x /opt/homebrew/opt/bison/bin/bison ]; then
 else
     YACC_BIN="$(command -v yacc || command -v bison) -y"
 fi
-if [ -x /opt/homebrew/opt/llvm/bin/llvm-strip ]; then
-    STRIP_BIN="/opt/homebrew/opt/llvm/bin/llvm-strip"
-else
-    STRIP_BIN="$(command -v llvm-strip || command -v strip)"
-fi
+STRIP_BIN="${VOS_STRIP}"
 
 mkdir -p "${THIRD_PARTY}" "$(dirname "${OUT_ELF}")"
 
@@ -39,7 +35,7 @@ if [ ! -f "${THIRD_PARTY}/${DOAS_TARBALL}" ]; then
     mv "${THIRD_PARTY}/${DOAS_TARBALL}.tmp" "${THIRD_PARTY}/${DOAS_TARBALL}"
 fi
 
-actual_sha="$(shasum -a 256 "${THIRD_PARTY}/${DOAS_TARBALL}" | awk '{print $1}')"
+actual_sha="$(vos_sha256_of "${THIRD_PARTY}/${DOAS_TARBALL}")"
 if [ "${actual_sha}" != "${DOAS_SHA256}" ]; then
     echo "Error: SHA-256 mismatch for ${DOAS_TARBALL}: got ${actual_sha}, expected ${DOAS_SHA256}" >&2
     exit 1

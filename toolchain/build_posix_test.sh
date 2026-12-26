@@ -19,16 +19,8 @@ OUT_DIR="${VOS_OUT}/posix-test"
 SHARED_LIBS="${VOS_OUT}/shared-libs"
 LDSO="/lib/ld-musl-${VOS_ARCH}.so.1"
 
-if [ -x /opt/homebrew/opt/llvm/bin/clang ]; then
-    LLVM_BIN="/opt/homebrew/opt/llvm/bin"
-else
-    LLVM_BIN="$(dirname "$(command -v clang)")"
-fi
-if [ -x /opt/homebrew/opt/lld/bin/ld.lld ]; then
-    LLD_BIN="/opt/homebrew/opt/lld/bin/ld.lld"
-else
-    LLD_BIN="${LLVM_BIN}/ld.lld"
-fi
+LLVM_BIN="${VOS_LLVM_BIN}"
+LLD_BIN="${VOS_LLD}"
 CLANG="${LLVM_BIN}/clang"
 
 mkdir -p "${WORK_DIR}" "${OUT_DIR}"
@@ -39,7 +31,7 @@ if [ ! -f "${WORK_DIR}/${OPTS_TARBALL}" ]; then
     mv "${WORK_DIR}/${OPTS_TARBALL}.tmp" "${WORK_DIR}/${OPTS_TARBALL}"
 fi
 
-actual_sha="$(shasum -a 256 "${WORK_DIR}/${OPTS_TARBALL}" | awk '{print $1}')"
+actual_sha="$(vos_sha256_of "${WORK_DIR}/${OPTS_TARBALL}")"
 if [ "${actual_sha}" != "${OPTS_SHA256}" ]; then
     echo "Error: SHA-256 mismatch for ${OPTS_TARBALL}: got ${actual_sha}, expected ${OPTS_SHA256}" >&2
     exit 1

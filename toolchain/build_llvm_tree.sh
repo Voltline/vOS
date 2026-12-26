@@ -37,16 +37,11 @@ if [ -x /Library/Developer/CommandLineTools/usr/bin/git ]; then
 else
     GIT_BIN="git"
 fi
-if [ -x /opt/homebrew/opt/llvm/bin/clang ]; then
-    HOST_CC="/opt/homebrew/opt/llvm/bin/clang"
-    HOST_CXX="/opt/homebrew/opt/llvm/bin/clang++"
-else
-    HOST_CC="$(command -v clang)"
-    HOST_CXX="$(command -v clang++)"
-fi
+HOST_CC="${VOS_LLVM_BIN}/clang"
+HOST_CXX="${VOS_LLVM_BIN}/clang++"
 CMAKE_BIN="$(command -v cmake || echo /opt/homebrew/bin/cmake)"
 NINJA_BIN="$(command -v ninja || echo /opt/homebrew/bin/ninja)"
-STRIP_BIN="/opt/homebrew/opt/llvm/bin/llvm-strip"
+STRIP_BIN="${VOS_STRIP}"
 JOBS="${JOBS:-8}"
 
 mkdir -p "${WORK_DIR}"

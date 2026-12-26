@@ -26,11 +26,7 @@ if [ "${VOS_ARCH}" != riscv64 ]; then
     SRC="${UNPACK}/busybox-${VER}"
 fi
 
-if [ -x /opt/homebrew/opt/llvm/bin/llvm-ar ]; then
-    LLVM_BIN="/opt/homebrew/opt/llvm/bin/"
-else
-    LLVM_BIN=""
-fi
+# Tool paths (VOS_AR, VOS_NM, VOS_STRIP, VOS_OBJCOPY) come from toolchain/arch.sh.
 
 mkdir -p "${THIRD_PARTY}" "$(dirname "${OUT_ELF}")"
 OUT_ELF="$(cd "$(dirname "${OUT_ELF}")" && pwd)/$(basename "${OUT_ELF}")"
@@ -38,7 +34,7 @@ if [ ! -f "${TAR}" ]; then
     echo "==> Downloading BusyBox ${VER}"
     curl -fL "https://busybox.net/downloads/busybox-${VER}.tar.bz2" -o "${TAR}"
 fi
-if ! echo "${SHA256}  ${TAR}" | shasum -a 256 -c - >/dev/null; then
+if ! vos_sha256_check "${SHA256}" "${TAR}"; then
     echo "Error: checksum mismatch for ${TAR}" >&2
     exit 1
 fi
@@ -53,10 +49,10 @@ MAKE_ARGS=(
     HOSTCC=cc
     HOSTCFLAGS="-w -O1"
     CC="${ROOT_DIR}/toolchain/vos-cc"
-    AR="${LLVM_BIN}llvm-ar"
-    NM="${LLVM_BIN}llvm-nm"
-    STRIP="${LLVM_BIN}llvm-strip"
-    OBJCOPY="${LLVM_BIN}llvm-objcopy"
+    AR="${VOS_AR}"
+    NM="${VOS_NM}"
+    STRIP="${VOS_STRIP}"
+    OBJCOPY="${VOS_OBJCOPY}"
     SKIP_STRIP=y
     # BB_GLOBAL_CONST: BusyBox writes to pointers it declares const, which Clang miscompiles.
     EXTRA_CFLAGS="-DBB_GLOBAL_CONST= -Wno-ignored-optimization-argument -Wno-string-plus-int -Wno-unused-command-line-argument"
@@ -144,7 +140,7 @@ yes "" 2>/dev/null | make "${MAKE_ARGS[@]}" oldconfig >/dev/null || true
 echo "==> Building BusyBox ${VER}"
 make "${MAKE_ARGS[@]}" -j"${JOBS}" busybox busybox.links
 
-"${LLVM_BIN}llvm-strip" busybox_unstripped -o "${OUT_ELF}"
+"${VOS_STRIP}" busybox_unstripped -o "${OUT_ELF}"
 sed 's,.*/,,' busybox.links | sort -u > "${OUT_ELF%.elf}.links"
 echo "==> Built BusyBox ${VER}: $(wc -l < "${OUT_ELF%.elf}.links" | tr -d ' ') applets"
 ls -lh "${OUT_ELF}"

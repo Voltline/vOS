@@ -17,9 +17,9 @@ OUT_BIN="${VOS_OUT}/debug-bin"
 LINUX_HEADERS="${VOS_OUT}/linux-headers/include"
 JOBS="${JOBS:-8}"
 GNU_MIRROR="${GNU_MIRROR:-https://ftp.gnu.org/gnu}"
-AR="/opt/homebrew/opt/llvm/bin/llvm-ar"
-RANLIB="/opt/homebrew/opt/llvm/bin/llvm-ranlib"
-STRIP="/opt/homebrew/opt/llvm/bin/llvm-strip"
+AR="${VOS_AR}"
+RANLIB="${VOS_RANLIB}"
+STRIP="${VOS_STRIP}"
 HOST="${VOS_TRIPLE}"
 
 LINUX_VER=6.12
@@ -44,7 +44,7 @@ fetch() {
         curl -fL "$1" -o "$2.part"
         mv "$2.part" "$2"
     fi
-    echo "$3  $2" | shasum -a 256 -c - > /dev/null
+    vos_sha256_check "$3" "$2"
 }
 
 # unpack ARCHIVE: extract next to the archive unless done already.
@@ -53,7 +53,7 @@ unpack() {
     [ -d "${dir}" ] || tar -xf "$1" -C "${THIRD_PARTY}"
 }
 
-BUILD_TRIPLE="$(uname -m | sed s/arm64/aarch64/)-apple-darwin"
+BUILD_TRIPLE="$(vos_build_triple)"
 CROSS=(--host="${HOST}" --build="${BUILD_TRIPLE}" CC="${VOS_CC}" AR="${AR}" RANLIB="${RANLIB}")
 mkdir -p "${THIRD_PARTY}" "${OUT_BIN}"
 

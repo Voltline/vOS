@@ -6,6 +6,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+source "${ROOT_DIR}/toolchain/arch.sh"
 THIRD_PARTY="${ROOT_DIR}/build/third_party"
 
 INTER_VER=4.1
@@ -28,7 +29,7 @@ fetch() { # url file sha256
         curl -fL "$1" -o "$2.part"
         mv "$2.part" "$2"
     fi
-    echo "$3  $2" | shasum -a 256 -c - > /dev/null
+    vos_sha256_check "$3" "$2"
 }
 
 fetch "${INTER_URL}" "${INTER_ZIP}" "${INTER_SHA256}"

@@ -22,12 +22,7 @@ SRC_DIR="${WORK_DIR}/libc-test-${LIBC_TEST_SHORT}"
 OBJ_DIR="${WORK_DIR}/libc-test-obj-${VOS_TAG}"
 OUT_DIR="${VOS_OUT}/libc-test"
 
-if [ -x /opt/homebrew/opt/llvm/bin/clang ]; then
-    LLVM_BIN="/opt/homebrew/opt/llvm/bin"
-else
-    LLVM_BIN="$(dirname "$(command -v clang)")"
-fi
-AR_BIN="${LLVM_BIN}/llvm-ar"
+AR_BIN="${VOS_AR}"
 VOS_CC="${ROOT_DIR}/toolchain/vos-cc"
 
 mkdir -p "${WORK_DIR}" "${OBJ_DIR}" "${OUT_DIR}/functional" "${OUT_DIR}/regression"
@@ -49,7 +44,7 @@ if [ ! -f "${WORK_DIR}/${LIBC_TEST_TARBALL}" ]; then
     fi
 fi
 
-actual_sha="$(shasum -a 256 "${WORK_DIR}/${LIBC_TEST_TARBALL}" | awk '{print $1}')"
+actual_sha="$(vos_sha256_of "${WORK_DIR}/${LIBC_TEST_TARBALL}")"
 if [ "${actual_sha}" != "${LIBC_TEST_SHA256}" ]; then
     echo "Error: SHA-256 mismatch for ${LIBC_TEST_TARBALL}: got ${actual_sha}, expected ${LIBC_TEST_SHA256}" >&2
     exit 1

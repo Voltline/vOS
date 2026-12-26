@@ -16,7 +16,7 @@ OUT_BIN="${VOS_OUT}/vim-bin"
 OUT_ROOT="${VOS_OUT}/vim-root"
 VLANG_DIR="${VLANG_DIR:-${ROOT_DIR}/../vLang}"
 JOBS="${JOBS:-8}"
-STRIP="$(command -v /opt/homebrew/opt/llvm/bin/llvm-strip || command -v llvm-strip || command -v strip)"
+STRIP="${VOS_STRIP}"
 
 VIM_VER="9.1.2148"
 VIM_SHA256="f9ec31df8f1a78e130dd06c395e6626c2a8a8ec2705d8e7b7667bd3ecd499c6b"
@@ -28,7 +28,7 @@ fetch() {
         curl -fL "$1" -o "$2.part"
         mv "$2.part" "$2"
     fi
-    echo "$3  $2" | shasum -a 256 -c - > /dev/null
+    vos_sha256_check "$3" "$2"
 }
 
 mkdir -p "${THIRD_PARTY}"
@@ -50,7 +50,7 @@ unset CPPFLAGS LDFLAGS CFLAGS
 if [ ! -f auto/config.status ] || [ "${VIM_RECONFIGURE:-0}" = 1 ]; then
     ./configure \
         --host="${VOS_TRIPLE}" \
-        --build="$(uname -m)-apple-darwin" \
+        --build="$(vos_build_triple)" \
         --prefix=/usr \
         --with-features=huge \
         --with-tlib=ncurses \

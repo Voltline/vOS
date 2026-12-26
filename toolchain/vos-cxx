@@ -9,24 +9,12 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 source "${ROOT_DIR}/toolchain/arch.sh"
 SYSROOT="${VOS_SYSROOT}"
 
-if [ -x /opt/homebrew/opt/llvm/bin/clang++ ]; then
-    LLVM_BIN="/opt/homebrew/opt/llvm/bin"
-else
-    LLVM_BIN="$(dirname "$(command -v clang++)")"
-fi
-
-if [ -x /opt/homebrew/opt/lld/bin/ld.lld ]; then
-    LLD_BIN="/opt/homebrew/opt/lld/bin/ld.lld"
-elif [ -x "${LLVM_BIN}/ld.lld" ]; then
-    LLD_BIN="${LLVM_BIN}/ld.lld"
-else
-    LLD_BIN="$(command -v ld.lld)"
-fi
-
+LLVM_BIN="${VOS_LLVM_BIN}"
+LLD_BIN="${VOS_LLD}"
 CLANGXX="${LLVM_BIN}/clang++"
 
 # -nostdinc also drops the compiler's own headers (arm_neon.h, ...); they come after musl's.
-RESOURCE_INC=("${LLVM_BIN}"/../lib/clang/*/include)
+RESOURCE_INC="$("${CLANGXX}" -print-resource-dir)/include"
 
 TARGET_FLAGS=(
     "${VOS_TARGET_FLAGS[@]}"
@@ -36,7 +24,7 @@ TARGET_FLAGS=(
     -nostdinc++
     -isystem "${SYSROOT}/usr/include/c++/v1"
     -isystem "${SYSROOT}/usr/include"
-    -idirafter "${RESOURCE_INC[0]}"
+    -idirafter "${RESOURCE_INC}"
 )
 
 COMPILE_ONLY=0

@@ -11,9 +11,9 @@ source "${ROOT_DIR}/toolchain/arch.sh"
 WORK_DIR="${ROOT_DIR}/build/third_party"
 OUT="${VOS_OUT}/shared-libs"
 SYSROOT_USR="${VOS_SYSROOT}/usr"
-LLVM_BIN="/opt/homebrew/opt/llvm/bin"
-LLD_BIN="/opt/homebrew/opt/lld/bin/ld.lld"
-[ -x "${LLD_BIN}" ] || LLD_BIN="${LLVM_BIN}/ld.lld"
+LLVM_BIN="${VOS_LLVM_BIN}"
+LLD_BIN="${VOS_LLD}"
+RESOURCE_INC="$("${LLVM_BIN}/clang" -print-resource-dir)/include"
 BUILTINS="${SYSROOT_USR}/lib/libclang_rt.builtins.a"
 TARGET=("${VOS_TARGET_FLAGS[@]}")
 MUSL_SRC="${WORK_DIR}/musl-1.2.5"
@@ -29,10 +29,12 @@ EXTRA="${WORK_DIR}/shared-extra"
 RT_SRC="${WORK_DIR}/llvm-compiler-rt/compiler-rt/lib/builtins"
 mkdir -p "${EXTRA}"
 for f in mulsc3 muldc3 multc3 divsc3 divdc3 divtc3; do
-    [ -f "${EXTRA}/${f}.o" ] || "${LLVM_BIN}/clang" "${TARGET[@]}" -O2 -fPIC -ffreestanding -fno-stack-protector \
+    [ -f "${EXTRA}/${f}.o" ] || "${LLVM_BIN}/clang" "${TARGET[@]}" --sysroot="${VOS_SYSROOT}" \
+        -O2 -fPIC -ffreestanding -fno-stack-protector -nostdinc \
+        -isystem "${SYSROOT_USR}/include" -idirafter "${RESOURCE_INC}" \
         -I"${RT_SRC}" -c "${RT_SRC}/${f}.c" -o "${EXTRA}/${f}.o"
 done
-"${LLVM_BIN}/llvm-ar" rcs "${EXTRA}/libcomplex.a" "${EXTRA}"/*.o
+"${VOS_AR}" rcs "${EXTRA}/libcomplex.a" "${EXTRA}"/*.o
 
 # ===== musl libc.so =====
 if [ ! -f "${OUT}/libc.so" ]; then
@@ -40,8 +42,8 @@ if [ ! -f "${OUT}/libc.so" ]; then
         cd "${MUSL_BUILD}"
         [ -f config.mak ] || "${MUSL_SRC}/configure" --target="${VOS_ARCH}-linux-musl" --prefix=/usr \
             --enable-shared --disable-static \
-            CC="${LLVM_BIN}/clang ${TARGET[*]} -fuse-ld=${LLD_BIN}" AR="${LLVM_BIN}/llvm-ar" \
-            RANLIB="${LLVM_BIN}/llvm-ranlib" CFLAGS="-O2 -fno-stack-protector" LIBCC="${EXTRA}/libcomplex.a ${BUILTINS}"
+            CC="${LLVM_BIN}/clang ${TARGET[*]} -fuse-ld=${LLD_BIN}" AR="${VOS_AR}" \
+            RANLIB="${VOS_RANLIB}" CFLAGS="-O2 -fno-stack-protector" LIBCC="${EXTRA}/libcomplex.a ${BUILTINS}"
         make -j8 lib/libc.so
         cp lib/libc.so "${OUT}/libc.so"
     )
@@ -57,5 +59,5 @@ if [ ! -f "${OUT}/libc++.so.1" ]; then
         -L"${OUT}" -lc "${BUILTINS}" -o "${OUT}/libc++.so.1"
 fi
 
-"${LLVM_BIN}/llvm-strip" --strip-unneeded "${OUT}/libc.so" "${OUT}/libc++.so.1"
+"${VOS_STRIP}" --strip-unneeded "${OUT}/libc.so" "${OUT}/libc++.so.1"
 ls -lh "${OUT}"

@@ -28,8 +28,12 @@ if [ ! -f "${VLANG_DIR}/parser.tab.cpp" ] || [ ! -f "${VLANG_DIR}/lexer.cpp" ] |
    [ "${VLANG_DIR}/src/parser.y" -nt "${VLANG_DIR}/parser.tab.cpp" ] || \
    [ "${VLANG_DIR}/src/lexer.l" -nt "${VLANG_DIR}/lexer.cpp" ]; then
     echo "==> Generating lexer.cpp and parser.tab.cpp in ${VLANG_DIR}"
-    DEVELOPER_DIR=/Library/Developer/CommandLineTools \
-        /Library/Developer/CommandLineTools/usr/bin/make -C "${VLANG_DIR}" parser.tab.hpp lexer.cpp
+    if [ -x /Library/Developer/CommandLineTools/usr/bin/make ]; then
+        DEVELOPER_DIR=/Library/Developer/CommandLineTools \
+            /Library/Developer/CommandLineTools/usr/bin/make -C "${VLANG_DIR}" parser.tab.hpp lexer.cpp
+    else
+        make -C "${VLANG_DIR}" parser.tab.hpp lexer.cpp
+    fi
 fi
 
 mkdir -p "${OBJ_DIR}" "$(dirname "${OUT_ELF}")"
@@ -92,8 +96,8 @@ echo "==> Linking native ${VOS_ARCH} vlangc -> ${OUT_ELF}"
     -Wl,--end-group \
     -o "${OUT_ELF}"
 
-if [ -x /opt/homebrew/opt/llvm/bin/llvm-strip ]; then
-    /opt/homebrew/opt/llvm/bin/llvm-strip --strip-debug "${OUT_ELF}"
+if [ -n "${VOS_STRIP}" ] && [ -x "${VOS_STRIP}" ]; then
+    "${VOS_STRIP}" --strip-debug "${OUT_ELF}"
 fi
 
 echo "==> Built native ${VOS_ARCH} vlangc:"

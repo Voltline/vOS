@@ -24,7 +24,7 @@ if [ ! -f "${TARBALL}" ]; then
     mv "${TARBALL}.tmp" "${TARBALL}"
 fi
 
-ACTUAL_SHA="$(shasum -a 256 "${TARBALL}" | awk '{print $1}')"
+ACTUAL_SHA="$(vos_sha256_of "${TARBALL}")"
 if [ "${ACTUAL_SHA}" != "${MI_SHA256}" ]; then
     echo "mimalloc SHA-256 mismatch: expected ${MI_SHA256}, got ${ACTUAL_SHA}" >&2
     exit 1

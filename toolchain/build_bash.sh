@@ -18,15 +18,9 @@ OUT_ELF="${1:-${VOS_OUT}/user_bash.elf}"
 GNU_MIRROR="${GNU_MIRROR:-https://ftp.gnu.org/gnu}"
 JOBS="${JOBS:-8}"
 
-if [ -x /opt/homebrew/opt/llvm/bin/llvm-ar ]; then
-    AR="/opt/homebrew/opt/llvm/bin/llvm-ar"
-    RANLIB="/opt/homebrew/opt/llvm/bin/llvm-ranlib"
-    STRIP="/opt/homebrew/opt/llvm/bin/llvm-strip"
-else
-    AR="$(command -v llvm-ar || command -v ar)"
-    RANLIB="$(command -v llvm-ranlib || command -v ranlib)"
-    STRIP="$(command -v llvm-strip || command -v strip)"
-fi
+AR="${VOS_AR}"
+RANLIB="${VOS_RANLIB}"
+STRIP="${VOS_STRIP}"
 
 mkdir -p "${THIRD_PARTY}" "$(dirname "${OUT_ELF}")"
 
@@ -129,7 +123,7 @@ echo "==> Configuring & building full static ${VOS_ARCH} GNU Bash ${BASH_VER}"
         --with-curses \
         --disable-nls \
         CC="${VOS_CC}" \
-        CC_FOR_BUILD="cc -isysroot /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk" \
+        CC_FOR_BUILD="$(vos_cc_for_build)" \
         AR="${AR}" \
         RANLIB="${RANLIB}" \
         CFLAGS="-O2 -Wno-deprecated-non-prototype -Wno-parentheses -I${SYSROOT_USR}/include/ncurses -I${SYSROOT_USR}/include" \

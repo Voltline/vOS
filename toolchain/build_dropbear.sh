@@ -22,15 +22,9 @@ OUT_ELF="${1:-${VOS_OUT}/user_dropbear.elf}"
 VOS_CC="${ROOT_DIR}/toolchain/vos-cc"
 JOBS="${JOBS:-8}"
 
-if [ -x /opt/homebrew/opt/llvm/bin/llvm-ar ]; then
-    AR_BIN="/opt/homebrew/opt/llvm/bin/llvm-ar"
-    RANLIB_BIN="/opt/homebrew/opt/llvm/bin/llvm-ranlib"
-    STRIP_BIN="/opt/homebrew/opt/llvm/bin/llvm-strip"
-else
-    AR_BIN="$(command -v llvm-ar || command -v ar)"
-    RANLIB_BIN="$(command -v llvm-ranlib || command -v ranlib)"
-    STRIP_BIN="$(command -v llvm-strip || command -v strip)"
-fi
+AR_BIN="${VOS_AR}"
+RANLIB_BIN="${VOS_RANLIB}"
+STRIP_BIN="${VOS_STRIP}"
 
 mkdir -p "${THIRD_PARTY}" "$(dirname "${OUT_ELF}")"
 
@@ -40,7 +34,7 @@ if [ ! -f "${THIRD_PARTY}/${DROPBEAR_TARBALL}" ]; then
     mv "${THIRD_PARTY}/${DROPBEAR_TARBALL}.tmp" "${THIRD_PARTY}/${DROPBEAR_TARBALL}"
 fi
 
-actual_sha="$(shasum -a 256 "${THIRD_PARTY}/${DROPBEAR_TARBALL}" | awk '{print $1}')"
+actual_sha="$(vos_sha256_of "${THIRD_PARTY}/${DROPBEAR_TARBALL}")"
 if [ "${actual_sha}" != "${DROPBEAR_SHA256}" ]; then
     echo "Error: SHA-256 mismatch for ${DROPBEAR_TARBALL}: got ${actual_sha}, expected ${DROPBEAR_SHA256}" >&2
     exit 1

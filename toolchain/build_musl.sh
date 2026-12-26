@@ -13,28 +13,18 @@ MUSL_URLS=(
 )
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+source "${ROOT_DIR}/toolchain/arch.sh"
 WORK_DIR="${ROOT_DIR}/build/third_party"
 SRC_DIR="${WORK_DIR}/musl-${MUSL_VERSION}"
-VOS_ARCH="${VOS_ARCH:-riscv64}"
 if [ "${VOS_ARCH}" = "riscv64" ]; then
     BUILD_DIR="${WORK_DIR}/musl-build"
-    SYSROOT_DIR="${ROOT_DIR}/sysroot"
 else
     BUILD_DIR="${WORK_DIR}/musl-build-${VOS_ARCH}"
-    SYSROOT_DIR="${ROOT_DIR}/build/${VOS_ARCH}/sysroot"
 fi
+SYSROOT_DIR="${VOS_SYSROOT}"
 
-if [ -x /opt/homebrew/opt/llvm/bin/clang ]; then
-    LLVM_BIN="/opt/homebrew/opt/llvm/bin"
-else
-    LLVM_BIN="$(dirname "$(command -v clang)")"
-fi
-
-if [ -x /opt/homebrew/opt/lld/bin/ld.lld ]; then
-    LLD_BIN="/opt/homebrew/opt/lld/bin/ld.lld"
-else
-    LLD_BIN="$(command -v ld.lld)"
-fi
+LLVM_BIN="${VOS_LLVM_BIN}"
+LLD_BIN="${VOS_LLD}"
 
 case "${VOS_ARCH}" in
     riscv64) CC_CMD="${LLVM_BIN}/clang --target=riscv64-unknown-linux-musl -march=rv64gc -mabi=lp64d -mcmodel=medany -fuse-ld=${LLD_BIN}" ;;
@@ -74,8 +64,8 @@ cd "${BUILD_DIR}"
     --disable-shared \
     --enable-static \
     CC="${CC_CMD}" \
-    AR="${LLVM_BIN}/llvm-ar" \
-    RANLIB="${LLVM_BIN}/llvm-ranlib" \
+    AR="${VOS_AR}" \
+    RANLIB="${VOS_RANLIB}" \
     CFLAGS="-O2 -fno-stack-protector" \
     LIBCC=""
 

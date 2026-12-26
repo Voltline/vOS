@@ -6,33 +6,27 @@ set -euo pipefail
 
 LLVM_TAG="llvmorg-19.1.7"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+source "${ROOT_DIR}/toolchain/arch.sh"
 WORK_DIR="${ROOT_DIR}/build/third_party"
 CRT_REPO="${WORK_DIR}/llvm-compiler-rt"
-VOS_ARCH="${VOS_ARCH:-riscv64}"
+SYSROOT="${VOS_SYSROOT}"
 if [ "${VOS_ARCH}" = "riscv64" ]; then
     OBJ_DIR="${WORK_DIR}/builtins-obj"
-    SYSROOT="${ROOT_DIR}/sysroot"
 else
     OBJ_DIR="${WORK_DIR}/builtins-obj-${VOS_ARCH}"
-    SYSROOT="${ROOT_DIR}/build/${VOS_ARCH}/sysroot"
 fi
 SYSROOT_LIB="${SYSROOT}/usr/lib"
 
-if [ -x /opt/homebrew/opt/llvm/bin/clang ]; then
-    LLVM_BIN="/opt/homebrew/opt/llvm/bin"
-else
-    LLVM_BIN="$(dirname "$(command -v clang)")"
-fi
-
-CC="${LLVM_BIN}/clang"
-AR="${LLVM_BIN}/llvm-ar"
+CC="${VOS_LLVM_BIN}/clang"
+AR="${VOS_AR}"
+RESOURCE_INC="$("${CC}" -print-resource-dir)/include"
 
 case "${VOS_ARCH}" in
     riscv64) CFLAGS=(--target=riscv64-unknown-linux-musl -march=rv64gc -mabi=lp64d -mcmodel=medany -D__riscv_xlen=64) ;;
     aarch64) CFLAGS=(--target=aarch64-unknown-linux-musl -mno-outline-atomics) ;;
     *) echo "unknown VOS_ARCH ${VOS_ARCH}" >&2; exit 1 ;;
 esac
-CFLAGS+=(-O2 -fno-stack-protector -ffreestanding -nostdinc -isystem "${SYSROOT}/usr/include")
+CFLAGS+=(--sysroot="${SYSROOT}" -O2 -fno-stack-protector -ffreestanding -nostdinc -isystem "${SYSROOT}/usr/include" -idirafter "${RESOURCE_INC}")
 
 mkdir -p "${WORK_DIR}" "${OBJ_DIR}" "${SYSROOT_LIB}"
 
