@@ -143,6 +143,72 @@ paddr_t alloc_pages_try(size_t count)
     return paddr;
 }
 
+paddr_t alloc_pages_aligned_try(size_t count, size_t align_bytes)
+{
+    if (count == 0) {
+        return 0;
+    }
+    if (align_bytes <= PAGE_SIZE) {
+        return alloc_pages_try(count);
+    }
+    if (!is_aligned(align_bytes, PAGE_SIZE) || (align_bytes & (align_bytes - 1)) != 0) {
+        PANIC("alloc_pages_aligned_try: invalid alignment %lx", align_bytes);
+    }
+
+    size_t align_pages = align_bytes / PAGE_SIZE;
+    paddr_t first_pa = align_up(ram_base, align_bytes);
+    if (first_pa < ram_base) {
+        return 0;
+    }
+    size_t first_idx = (size_t)((first_pa - ram_base) / PAGE_SIZE);
+    size_t start = 0;
+    bool found = false;
+
+    spin_lock(&pmm_lock);
+    if (count <= free_pages_count && first_idx + count <= total_pages) {
+        for (size_t i = first_idx; i + count <= total_pages; i += align_pages) {
+            bool ok = true;
+            for (size_t j = i; j < i + count; ) {
+                if (j % 8 == 0 && j + 8 <= i + count) {
+                    if (page_bitmap[j / 8] != 0) {
+                        ok = false;
+                        break;
+                    }
+                    j += 8;
+                } else {
+                    if (bitmap_test(j)) {
+                        ok = false;
+                        break;
+                    }
+                    j++;
+                }
+            }
+            if (ok) {
+                start = i;
+                found = true;
+                for (size_t j = start; j < start + count; j++) {
+                    bitmap_set(j);
+                    page_ref[j] = 1;
+                }
+                free_pages_count -= count;
+                break;
+            }
+        }
+    }
+    spin_unlock(&pmm_lock);
+    if (!found) {
+        return 0;
+    }
+    paddr_t paddr = ram_base + start * PAGE_SIZE;
+    memset((void *)(uintptr_t)paddr, 0, count * PAGE_SIZE);
+    return paddr;
+}
+
+paddr_t alloc_huge_page_try(void)
+{
+    return alloc_pages_aligned_try(HUGE_PAGE_PAGES, HUGE_PAGE_SIZE);
+}
+
 paddr_t alloc_pages(size_t count)
 {
     paddr_t paddr = alloc_pages_try(count);

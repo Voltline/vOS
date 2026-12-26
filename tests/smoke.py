@@ -343,8 +343,8 @@ BASH_COMMANDS = [(PROMPT, "stty -echo; bind 'set enable-bracketed-paste off'; se
 ] + ["exit"]
 BASH_REQUIRED = [f"<{i}:{want}:{i}>" for i, (_, want) in enumerate(BASH_CHECKS)]
 
-MM_COMMANDS = ["mm_test", "asid_test", "exit"]
-MM_REQUIRED = ["[TEST] mm_test: PASS", "[TEST] asid_test: PASS"]
+MM_COMMANDS = ["mm_test", "asid_test", "huge_test", "exit"]
+MM_REQUIRED = ["[TEST] mm_test: PASS", "[TEST] asid_test: PASS", "[TEST] huge_test: PASS"]
 
 PTY_COMMANDS = ["pty_test", "exit"]
 PTY_REQUIRED = ["[TEST] pty_test: PASS"]

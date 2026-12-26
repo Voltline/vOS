@@ -83,6 +83,7 @@ USER_DNS_TEST_ELF   := $(BUILD_DIR)/user_dns_test.elf
 USER_VPROF_ELF      := $(BUILD_DIR)/user_vprof.elf
 USER_KCOV_TEST_ELF  := $(BUILD_DIR)/user_kcov_test.elf
 USER_ASID_TEST_ELF  := $(BUILD_DIR)/user_asid_test.elf
+USER_HUGE_TEST_ELF  := $(BUILD_DIR)/user_huge_test.elf
 USER_BLK_TEST_ELF   := $(BUILD_DIR)/user_blk_test.elf
 USER_JOURNAL_TEST_ELF := $(BUILD_DIR)/user_journal_test.elf
 USER_VTRACE_ELF     := $(BUILD_DIR)/user_vtrace.elf
@@ -307,6 +308,7 @@ USER_ELFS := \
 	$(USER_VPROF_ELF) \
 	$(USER_KCOV_TEST_ELF) \
 	$(USER_ASID_TEST_ELF) \
+	$(USER_HUGE_TEST_ELF) \
 	$(USER_BLK_TEST_ELF) \
 	$(USER_JOURNAL_TEST_ELF) \
 	$(USER_VTRACE_ELF) \
@@ -548,6 +550,10 @@ $(USER_KCOV_TEST_ELF): $(USER_DIR)/apps/kcov_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -o $@
 
 $(USER_ASID_TEST_ELF): $(USER_DIR)/apps/asid_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -o $@
+
+$(USER_HUGE_TEST_ELF): $(USER_DIR)/apps/huge_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -o $@
 
@@ -922,6 +928,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /usr/vos/bin/vprof=$(USER_VPROF_ELF) \
 		--file /usr/vos/bin/kcov_test=$(USER_KCOV_TEST_ELF) \
 		--file /usr/vos/bin/asid_test=$(USER_ASID_TEST_ELF) \
+		--file /usr/vos/bin/huge_test=$(USER_HUGE_TEST_ELF) \
 		--file /usr/vos/bin/blk_test=$(USER_BLK_TEST_ELF) \
 		--file /usr/vos/bin/journal_test=$(USER_JOURNAL_TEST_ELF) \
 		--file /usr/bin/vtrace=$(USER_VTRACE_ELF) \

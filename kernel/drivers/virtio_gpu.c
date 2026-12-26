@@ -403,7 +403,10 @@ void virtio_gpu_init(void)
     w = w > FB_MAX_W ? FB_MAX_W : w;
     h = h > FB_MAX_H ? FB_MAX_H : h;
     fb_pages = align_up((size_t)FB_MAX_W * FB_MAX_H * 4, PAGE_SIZE) / PAGE_SIZE;
-    fb_mem = alloc_pages_try(fb_pages);
+    fb_mem = alloc_pages_aligned_try(fb_pages, HUGE_PAGE_SIZE);
+    if (!fb_mem) {
+        fb_mem = alloc_pages_try(fb_pages);
+    }
     bool ok = fb_mem && set_mode_locked(w, h, false) && cursor_init_locked();
     if (ok) {
         push_frame_locked(); // Show a black screen instead of QEMU's "not initialized" text

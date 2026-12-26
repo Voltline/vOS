@@ -5,8 +5,11 @@
 
 #include "arch.h"
 
-#define PAGE_SIZE  4096UL
-#define PAGE_SHIFT 12
+#define PAGE_SIZE       4096UL
+#define PAGE_SHIFT      12
+#define HUGE_PAGE_SIZE  (2UL * 1024 * 1024)
+#define HUGE_PAGE_SHIFT 21
+#define HUGE_PAGE_PAGES (HUGE_PAGE_SIZE / PAGE_SIZE)
 
 // High 39-bit kernel virtual address slots (L2 indices 256 and 288, unused by user space).
 // RISC-V Sv39 sign-extends bit 38 across bits 63..39; AArch64 TTBR0 (T0SZ=25) is zero-extended.
@@ -26,6 +29,8 @@ void pmm_range(paddr_t *start, paddr_t *end);
 paddr_t alloc_page(void);
 paddr_t alloc_pages(size_t count);     // Panics when out of memory
 paddr_t alloc_pages_try(size_t count); // Returns 0 when out of memory
+paddr_t alloc_pages_aligned_try(size_t count, size_t align_bytes);
+paddr_t alloc_huge_page_try(void);
 void free_page(paddr_t paddr);
 void free_pages(paddr_t paddr, size_t count);
 // Pages start with one reference. free_page() drops one and releases the page with the last.
@@ -41,7 +46,9 @@ paddr_t vmm_create_table(void);
 paddr_t vmm_create_user_table(void); // Returns 0 when out of memory
 bool vmm_is_kernel_slot(size_t index); // Top-level entries shared by all address spaces
 void vmm_map_page(paddr_t root_pt, vaddr_t va, paddr_t pa, uint64_t flags);
+void vmm_map_huge_page(paddr_t root_pt, vaddr_t va, paddr_t pa, uint64_t flags);
 void vmm_map_range(paddr_t root_pt, vaddr_t va, paddr_t pa, size_t size, uint64_t flags);
+size_t vmm_kernel_huge_pages(void);
 void vmm_unmap_page(paddr_t root_pt, vaddr_t va);
 bool vmm_translate(paddr_t root_pt, vaddr_t va, paddr_t *out_pa, uint64_t *out_flags);
 void vmm_switch(paddr_t root_pt);
@@ -81,6 +88,7 @@ long mm_access(struct mm *mm, vaddr_t va, void *buf, size_t len, bool write);
 size_t mm_maps(struct mm *mm, char *buf, size_t size, const char *exe);
 paddr_t mm_root(const struct mm *mm);
 void mm_usage(const struct mm *mm, size_t *mapped, size_t *resident); // In pages
+size_t mm_proc_status(char *buf, size_t cap);
 void mm_set_brk(struct mm *mm, vaddr_t base);
 void mm_fault_stats(const struct mm *mm, uint64_t *minflt, uint64_t *peak_pages);
 void mm_set_mmap_base(struct mm *mm, vaddr_t base);

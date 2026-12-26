@@ -189,6 +189,11 @@ static inline uint64_t pte_make(paddr_t pa, uint64_t flags)
     return d;
 }
 
+static inline uint64_t pte_make_huge(paddr_t pa, uint64_t flags)
+{
+    return pte_make(pa, flags) & ~DESC_PAGE;
+}
+
 static inline uint64_t pte_flags(uint64_t d)
 {
     uint64_t f = 0;

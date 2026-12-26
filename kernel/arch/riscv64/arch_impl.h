@@ -210,6 +210,7 @@ static inline uint64_t arch_ns_to_ticks(uint64_t ns) { return ns / (1000000000UL
 
 // A leaf (with PTE_V) or populated-but-inaccessible (without) entry
 static inline uint64_t pte_make(paddr_t pa, uint64_t flags) { return ((pa >> 12) << 10) | flags; }
+static inline uint64_t pte_make_huge(paddr_t pa, uint64_t flags) { return ((pa >> 12) << 10) | flags; }
 // An entry pointing at the next-level table
 static inline uint64_t pte_table(paddr_t pa) { return ((pa >> 12) << 10) | PTE_V; }
 static inline paddr_t pte_pa(uint64_t pte) { return ((pte >> 10) & 0x00000fffffffffffUL) << 12; }

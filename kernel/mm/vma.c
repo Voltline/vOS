@@ -29,6 +29,7 @@ struct vma {
     bool may_write;  // mprotect() may grant write access
     bool committed;  // Counted in committed_pages
     bool program;    // Part of an executable, which must not be written to meanwhile
+    int8_t hugepage; // 0 = auto promote, 1 = MADV_HUGEPAGE, -1 = MADV_NOHUGEPAGE
     struct vnode *vn; // Referenced; NULL for private anonymous memory
     uint64_t offset;  // File position of `start`
     vaddr_t file_end; // Bytes from here on read as zero, not as file contents
@@ -55,6 +56,12 @@ static uint64_t committed_pages;
 static uint32_t next_mm_id;
 static paddr_t sigtramp_page;
 
+// Huge-page accounting (/proc/vos/mm)
+static uint64_t stat_huge_active;
+static uint64_t stat_huge_anon_faults;
+static uint64_t stat_huge_dev_faults;
+static uint64_t stat_huge_splits;
+
 // ===== Pages =====
 
 static paddr_t alloc_user_page(void)
@@ -66,6 +73,17 @@ static paddr_t alloc_user_page(void)
         }
     }
     return alloc_pages_try(1);
+}
+
+static paddr_t alloc_user_huge_page(void)
+{
+    if (pmm_free_pages() < USER_RESERVE_PAGES + HUGE_PAGE_PAGES) {
+        vfs_shrink_page_cache(512);
+        if (pmm_free_pages() < USER_RESERVE_PAGES + HUGE_PAGE_PAGES) {
+            return 0;
+        }
+    }
+    return alloc_huge_page_try();
 }
 
 static bool commit(size_t pages)
@@ -93,6 +111,36 @@ static size_t vpn(vaddr_t va, int level)
     return (va >> (PAGE_SHIFT + level * 9)) & 0x1ff;
 }
 
+static inline bool l1_is_huge(uint64_t e)
+{
+    return e != 0 && (!pte_valid(e) || pte_is_leaf(e));
+}
+
+static bool all_subpages_exclusive(paddr_t base_pa)
+{
+    for (size_t i = 0; i < HUGE_PAGE_PAGES; i++) {
+        if (page_refs(base_pa + i * PAGE_SIZE) != 1) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static uint64_t *pte_l1_walk(paddr_t root, vaddr_t va, bool create)
+{
+    uint64_t *l2 = (uint64_t *)(uintptr_t)root;
+    uint64_t *e2 = &l2[vpn(va, 2)];
+    if (*e2 == 0) {
+        paddr_t table = create ? alloc_user_page() : 0;
+        if (table == 0) {
+            return NULL;
+        }
+        *e2 = pte_table(table);
+    }
+    uint64_t *l1 = (uint64_t *)(uintptr_t)pte_pa(*e2);
+    return &l1[vpn(va, 1)];
+}
+
 static uint64_t *pte_walk(paddr_t root, vaddr_t va, bool create)
 {
     uint64_t *pt = (uint64_t *)(uintptr_t)root;
@@ -104,6 +152,8 @@ static uint64_t *pte_walk(paddr_t root, vaddr_t va, bool create)
                 return NULL;
             }
             *e = pte_table(table);
+        } else if (level == 1 && l1_is_huge(*e)) {
+            PANIC("pte_walk: encountered hugepage at level 1 for va=%lx", va);
         }
         pt = (uint64_t *)(uintptr_t)pte_pa(*e);
     }
@@ -137,7 +187,7 @@ static vaddr_t skip_unpopulated(paddr_t root, vaddr_t va, vaddr_t end)
                                              : skip_unpopulated((mm)->root_pt, va + PAGE_SIZE, (to))) \
         for (uint64_t *pte = pte_walk((mm)->root_pt, va, false); pte && *pte; pte = NULL)
 
-static uint64_t make_pte(paddr_t pa, int prot, bool writable)
+static uint64_t make_pte_flags(int prot, bool writable)
 {
     uint64_t flags = PTE_U | PTE_A;
     if (prot != PROT_NONE) {
@@ -149,7 +199,17 @@ static uint64_t make_pte(paddr_t pa, int prot, bool writable)
             flags |= PTE_W | PTE_D;
         }
     }
-    return pte_make(pa, flags);
+    return flags;
+}
+
+static uint64_t make_pte(paddr_t pa, int prot, bool writable)
+{
+    return pte_make(pa, make_pte_flags(prot, writable));
+}
+
+static uint64_t make_huge_pte(paddr_t pa, int prot, bool writable)
+{
+    return pte_make_huge(pa, make_pte_flags(prot, writable));
 }
 
 static bool is_current(const struct mm *mm)
@@ -164,19 +224,125 @@ static void flush_tlb(const struct mm *mm)
     vmm_asid_flush(mm->root_pt);
 }
 
+static bool split_huge_pte(struct mm *mm, uint64_t *l1e, bool can_fail)
+{
+    uint64_t entry = *l1e;
+    paddr_t base_pa = pte_pa(entry);
+    uint64_t flags = pte_flags(entry);
+    paddr_t l0_pa = can_fail ? alloc_pages_try(1) : alloc_page();
+    if (l0_pa == 0) {
+        return false;
+    }
+    uint64_t *l0 = (uint64_t *)(uintptr_t)l0_pa;
+    for (size_t i = 0; i < HUGE_PAGE_PAGES; i++) {
+        l0[i] = pte_make(base_pa + i * PAGE_SIZE, flags);
+    }
+    arch_mb();
+    *l1e = pte_table(l0_pa);
+    flush_tlb(mm);
+    __atomic_sub_fetch(&stat_huge_active, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&stat_huge_splits, 1, __ATOMIC_RELAXED);
+    return true;
+}
+
+// Promote a populated L0 table covering a full 2 MiB private anonymous VMA range into a huge page.
+static bool promote_huge_pte(struct mm *mm, struct vma *v, uint64_t *l1e)
+{
+    if (!l1e || *l1e == 0 || l1_is_huge(*l1e)) {
+        return false;
+    }
+    paddr_t l0_pa = pte_pa(*l1e);
+    uint64_t *l0 = (uint64_t *)(uintptr_t)l0_pa;
+    size_t populated = 0;
+    for (size_t i = 0; i < HUGE_PAGE_PAGES; i++) {
+        if (l0[i] == 0) {
+            continue;
+        }
+        if (!pte_valid(l0[i]) || page_refs(pte_pa(l0[i])) != 1) {
+            return false;
+        }
+        populated++;
+    }
+    if (populated < 64) {
+        return false;
+    }
+    paddr_t hpa = alloc_user_huge_page();
+    if (hpa == 0) {
+        return false;
+    }
+    for (size_t i = 0; i < HUGE_PAGE_PAGES; i++) {
+        if (l0[i] != 0) {
+            memcpy((void *)(uintptr_t)(hpa + i * PAGE_SIZE),
+                   (const void *)(uintptr_t)pte_pa(l0[i]), PAGE_SIZE);
+        }
+    }
+    arch_mb();
+    if (v->prot & PROT_EXEC) {
+        arch_code_written(hpa, HUGE_PAGE_SIZE);
+    }
+    *l1e = make_huge_pte(hpa, v->prot, (v->prot & PROT_WRITE) != 0);
+    flush_tlb(mm);
+    if (is_current(mm) && (v->prot & PROT_EXEC)) {
+        smp_sync_instructions();
+    }
+    for (size_t i = 0; i < HUGE_PAGE_PAGES; i++) {
+        if (l0[i] != 0) {
+            free_page(pte_pa(l0[i]));
+        }
+    }
+    free_page(l0_pa);
+    mm->resident_pages += HUGE_PAGE_PAGES - populated;
+    mm->peak_resident = mm->resident_pages > mm->peak_resident ? mm->resident_pages : mm->peak_resident;
+    __atomic_add_fetch(&stat_huge_active, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&stat_huge_anon_faults, 1, __ATOMIC_RELAXED);
+    return true;
+}
+
 // Drop the pages of a range. Pages are released only once no hart can reach them.
 static void zap_range(struct mm *mm, vaddr_t from, vaddr_t to)
 {
     paddr_t batch[64];
     size_t n = 0;
-    FOR_EACH_PTE(mm, va, pte, from, to) {
-        batch[n++] = pte_pa(*pte);
-        *pte = 0;
-        mm->resident_pages--;
-        if (n == 64) {
-            flush_tlb(mm);
-            while (n > 0) {
-                free_page(batch[--n]);
+    vaddr_t va = from;
+    while (va < to) {
+        vaddr_t hbase = va & ~(HUGE_PAGE_SIZE - 1);
+        vaddr_t hend = hbase + HUGE_PAGE_SIZE;
+        uint64_t *l1e = pte_l1_walk(mm->root_pt, va, false);
+        if (!l1e || *l1e == 0) {
+            va = hend;
+            continue;
+        }
+        if (l1_is_huge(*l1e)) {
+            if (va == hbase && hend <= to) {
+                paddr_t hpa = pte_pa(*l1e);
+                *l1e = 0;
+                mm->resident_pages -= HUGE_PAGE_PAGES;
+                __atomic_sub_fetch(&stat_huge_active, 1, __ATOMIC_RELAXED);
+                flush_tlb(mm);
+                while (n > 0) {
+                    free_page(batch[--n]);
+                }
+                free_pages(hpa, HUGE_PAGE_PAGES);
+                va = hend;
+                continue;
+            }
+            split_huge_pte(mm, l1e, false);
+        }
+        uint64_t *l0 = (uint64_t *)(uintptr_t)pte_pa(*l1e);
+        vaddr_t chunk_end = hend < to ? hend : to;
+        for (; va < chunk_end; va += PAGE_SIZE) {
+            uint64_t *pte = &l0[vpn(va, 0)];
+            if (*pte == 0) {
+                continue;
+            }
+            batch[n++] = pte_pa(*pte);
+            *pte = 0;
+            mm->resident_pages--;
+            if (n == 64) {
+                flush_tlb(mm);
+                while (n > 0) {
+                    free_page(batch[--n]);
+                }
             }
         }
     }
@@ -310,6 +476,26 @@ static bool user_range_ok(vaddr_t start, size_t len)
 
 static vaddr_t find_gap_in(struct mm *mm, vaddr_t lo, vaddr_t hi, size_t len)
 {
+    if (len >= HUGE_PAGE_SIZE) {
+        vaddr_t at = align_up(lo, HUGE_PAGE_SIZE);
+        for (struct vma *v = mm->vmas; v && at + len <= hi; v = v->next) {
+            if (v->end <= at) {
+                continue;
+            }
+            if (v->start >= at && v->start - at >= len) {
+                if (user_range_ok(at, len)) {
+                    return at;
+                }
+                break;
+            }
+            if (v->end > at) {
+                at = align_up(v->end, HUGE_PAGE_SIZE);
+            }
+        }
+        if (at + len > at && at + len <= hi && user_range_ok(at, len)) {
+            return at;
+        }
+    }
     vaddr_t at = lo;
     for (struct vma *v = mm->vmas; v; v = v->next) {
         if (v->end <= at) {
@@ -468,6 +654,111 @@ static int fault_locked(struct mm *mm, vaddr_t va, int access, int *code)
         return fail(code, SIGSEGV, SEGV_ACCERR);
     }
     bool write = (access & PROT_WRITE) != 0;
+    uint64_t *l1e = pte_l1_walk(mm->root_pt, va, true);
+    if (!l1e) {
+        return fail(code, SIGKILL, SI_KERNEL);
+    }
+
+    vaddr_t hbase = va & ~(HUGE_PAGE_SIZE - 1);
+    if (*l1e == 0 && hbase >= v->start && hbase + HUGE_PAGE_SIZE <= v->end) {
+        if (!v->vn && !v->shared && v->end != USER_STACK_TOP && v->hugepage > 0) {
+            paddr_t hpa = alloc_user_huge_page();
+            if (hpa != 0) {
+                uint64_t val = make_huge_pte(hpa, v->prot, true);
+                *l1e = val;
+                mm->resident_pages += HUGE_PAGE_PAGES;
+                mm->minflt++;
+                mm->peak_resident = mm->resident_pages > mm->peak_resident ? mm->resident_pages : mm->peak_resident;
+                __atomic_add_fetch(&stat_huge_active, 1, __ATOMIC_RELAXED);
+                __atomic_add_fetch(&stat_huge_anon_faults, 1, __ATOMIC_RELAXED);
+                if (pte_flags(val) & PTE_X) {
+                    arch_code_written(hpa, HUGE_PAGE_SIZE);
+                }
+                if (is_current(mm)) {
+                    vmm_asid_flush(mm->root_pt);
+                    if (pte_flags(val) & PTE_X) {
+                        smp_sync_instructions();
+                    }
+                }
+                return 0;
+            }
+        } else if (v->vn && v->vn->type == VNODE_CHARDEV && v->vn->ops->get_page && v->hugepage >= 0) {
+            size_t base_pg = (v->offset + (hbase - v->start)) / PAGE_SIZE;
+            paddr_t first_pa = 0;
+            if (vfs_get_pages(v->vn, base_pg, 1, &first_pa) == 0 &&
+                first_pa != 0 && is_aligned(first_pa, HUGE_PAGE_SIZE)) {
+                size_t got = 1;
+                bool contig = true;
+                paddr_t batch[FAULT_AROUND];
+                while (got < HUGE_PAGE_PAGES && contig) {
+                    size_t want = HUGE_PAGE_PAGES - got;
+                    if (want > FAULT_AROUND) {
+                        want = FAULT_AROUND;
+                    }
+                    memset(batch, 0, sizeof(batch));
+                    if (vfs_get_pages(v->vn, base_pg + got, want, batch) != 0) {
+                        contig = false;
+                        for (size_t i = 0; i < want; i++) {
+                            if (batch[i] != 0) {
+                                free_page(batch[i]);
+                            }
+                        }
+                        break;
+                    }
+                    for (size_t i = 0; i < want; i++) {
+                        if (batch[i] != first_pa + (got + i) * PAGE_SIZE) {
+                            contig = false;
+                        }
+                    }
+                    if (!contig) {
+                        for (size_t i = 0; i < want; i++) {
+                            if (batch[i] != 0) {
+                                free_page(batch[i]);
+                            }
+                        }
+                        break;
+                    }
+                    got += want;
+                }
+                if (contig && got == HUGE_PAGE_PAGES) {
+                    bool writable = v->shared && (v->prot & PROT_WRITE);
+                    *l1e = make_huge_pte(first_pa, v->prot, writable);
+                    mm->resident_pages += HUGE_PAGE_PAGES;
+                    mm->minflt++;
+                    mm->peak_resident = mm->resident_pages > mm->peak_resident ? mm->resident_pages : mm->peak_resident;
+                    __atomic_add_fetch(&stat_huge_active, 1, __ATOMIC_RELAXED);
+                    __atomic_add_fetch(&stat_huge_dev_faults, 1, __ATOMIC_RELAXED);
+                    if (is_current(mm)) {
+                        vmm_asid_flush(mm->root_pt);
+                    }
+                    return 0;
+                }
+                free_pages(first_pa, got);
+            } else if (first_pa != 0) {
+                free_page(first_pa);
+            }
+        }
+    }
+
+    if (l1_is_huge(*l1e)) {
+        if (write && !(pte_flags(*l1e) & PTE_W)) {
+            paddr_t hpa = pte_pa(*l1e);
+            if (v->shared || all_subpages_exclusive(hpa)) {
+                *l1e = make_huge_pte(hpa, v->prot, true);
+                flush_tlb(mm);
+                return 0;
+            }
+            if (!split_huge_pte(mm, l1e, true)) {
+                return fail(code, SIGKILL, SI_KERNEL);
+            }
+        } else {
+            if (is_current(mm)) {
+                vmm_asid_flush(mm->root_pt);
+            }
+            return 0;
+        }
+    }
+
     uint64_t *pte = pte_walk(mm->root_pt, va, true);
     if (!pte) {
         return fail(code, SIGKILL, SI_KERNEL);
@@ -484,6 +775,13 @@ static int fault_locked(struct mm *mm, vaddr_t va, int access, int *code)
                 return fail(code, SIGKILL, SI_KERNEL);
             }
             set_pte(mm, pte, make_pte(pa, v->prot, true));
+            if (!v->vn && !v->shared && v->end != USER_STACK_TOP && v->hugepage == 0 &&
+                hbase >= v->start && hbase + HUGE_PAGE_SIZE <= v->end &&
+                (vpn(va, 0) & 63) == 63) {
+                if (promote_huge_pte(mm, v, l1e)) {
+                    return 0;
+                }
+            }
         }
     }
     if (write && !(pte_flags(*pte) & PTE_W)) {
@@ -514,8 +812,9 @@ bool mm_write(struct mm *mm, vaddr_t va, const void *buf, size_t len)
         if (ok) {
             size_t off = va % PAGE_SIZE;
             size_t n = PAGE_SIZE - off < len ? PAGE_SIZE - off : len;
-            paddr_t pa = pte_pa(*pte_walk(mm->root_pt, va, false));
-            memcpy((uint8_t *)(uintptr_t)pa + off, src, n);
+            paddr_t pa = 0;
+            vmm_translate(mm->root_pt, va, &pa, NULL);
+            memcpy((uint8_t *)(uintptr_t)pa, src, n);
             va += n;
             src += n;
             len -= n;
@@ -543,9 +842,16 @@ long mm_access(struct mm *mm, vaddr_t va, void *buf, size_t len, bool write)
         if (fault_locked(mm, va, write && !force ? PROT_WRITE : PROT_READ, &code) != 0) {
             break;
         }
-        uint64_t *pte = pte_walk(mm->root_pt, va & ~(PAGE_SIZE - 1), false);
-        paddr_t pa = pte_pa(*pte);
+        if (force) {
+            uint64_t *l1e = pte_l1_walk(mm->root_pt, va, false);
+            if (l1e && l1_is_huge(*l1e) && !split_huge_pte(mm, l1e, true)) {
+                break;
+            }
+        }
+        paddr_t pa = 0;
+        vmm_translate(mm->root_pt, va & ~(PAGE_SIZE - 1), &pa, NULL);
         if (force && page_refs(pa) > 1) {
+            uint64_t *pte = pte_walk(mm->root_pt, va & ~(PAGE_SIZE - 1), false);
             paddr_t copy = alloc_user_page();
             if (copy == 0) {
                 break;
@@ -653,7 +959,9 @@ bool mm_futex_key(struct mm *mm, vaddr_t va, uint64_t *key)
     bool ok = (va & 3) == 0 && fault_locked(mm, va, PROT_READ, &code) == 0;
     if (ok) {
         const struct vma *v = find_vma(mm, va);
-        *key = v->shared ? pte_pa(*pte_walk(mm->root_pt, va, false)) | va % PAGE_SIZE
+        paddr_t pa = 0;
+        vmm_translate(mm->root_pt, va, &pa, NULL);
+        *key = v->shared ? pa
                          : 1UL << 63 | (uint64_t)(mm->id & 0x1ffffffU) << 38 | va;
     }
     mutex_unlock(&mm->lock);
@@ -703,7 +1011,10 @@ static void free_tables(paddr_t table, int level)
         if (pt[i] == 0) {
             continue;
         }
-        if (level > 0) {
+        if (level == 1 && l1_is_huge(pt[i])) {
+            __atomic_sub_fetch(&stat_huge_active, 1, __ATOMIC_RELAXED);
+            free_pages(pte_pa(pt[i]), HUGE_PAGE_PAGES);
+        } else if (level > 0) {
             free_tables(pte_pa(pt[i]), level - 1);
         } else {
             free_page(pte_pa(pt[i]));
@@ -766,18 +1077,59 @@ struct mm *mm_fork(struct mm *parent)
             break;
         }
         insert_vma(child, copy_vma(v));
-        FOR_EACH_PTE(parent, va, pte, v->start, v->end) {
-            uint64_t *to = ok ? pte_walk(child->root_pt, va, true) : NULL;
-            if (!to) {
-                ok = false;
-                break;
+        vaddr_t va = v->start;
+        while (va < v->end && ok) {
+            vaddr_t hbase = va & ~(HUGE_PAGE_SIZE - 1);
+            vaddr_t hend = hbase + HUGE_PAGE_SIZE;
+            uint64_t *src_l1e = pte_l1_walk(parent->root_pt, va, false);
+            if (!src_l1e || *src_l1e == 0) {
+                va = hend;
+                continue;
             }
-            if (!v->shared) {
-                *pte = pte_make(pte_pa(*pte), pte_flags(*pte) & ~(PTE_W | PTE_D));
+            if (l1_is_huge(*src_l1e)) {
+                if (va == hbase && hend <= v->end) {
+                    uint64_t *dst_l1e = pte_l1_walk(child->root_pt, hbase, true);
+                    if (!dst_l1e) {
+                        ok = false;
+                        break;
+                    }
+                    paddr_t hpa = pte_pa(*src_l1e);
+                    if (!v->shared) {
+                        *src_l1e = pte_make_huge(hpa, pte_flags(*src_l1e) & ~(PTE_W | PTE_D));
+                    }
+                    for (size_t i = 0; i < HUGE_PAGE_PAGES; i++) {
+                        page_get(hpa + i * PAGE_SIZE);
+                    }
+                    *dst_l1e = *src_l1e;
+                    child->resident_pages += HUGE_PAGE_PAGES;
+                    __atomic_add_fetch(&stat_huge_active, 1, __ATOMIC_RELAXED);
+                    va = hend;
+                    continue;
+                }
+                if (!split_huge_pte(parent, src_l1e, true)) {
+                    ok = false;
+                    break;
+                }
             }
-            page_get(pte_pa(*pte));
-            *to = *pte;
-            child->resident_pages++;
+            uint64_t *src_l0 = (uint64_t *)(uintptr_t)pte_pa(*src_l1e);
+            vaddr_t chunk_end = hend < v->end ? hend : v->end;
+            for (; va < chunk_end; va += PAGE_SIZE) {
+                uint64_t *pte = &src_l0[vpn(va, 0)];
+                if (*pte == 0) {
+                    continue;
+                }
+                uint64_t *to = pte_walk(child->root_pt, va, true);
+                if (!to) {
+                    ok = false;
+                    break;
+                }
+                if (!v->shared) {
+                    *pte = pte_make(pte_pa(*pte), pte_flags(*pte) & ~(PTE_W | PTE_D));
+                }
+                page_get(pte_pa(*pte));
+                *to = *pte;
+                child->resident_pages++;
+            }
         }
     }
     flush_tlb(parent);
@@ -1039,12 +1391,41 @@ long mm_mprotect(struct mm *mm, vaddr_t addr, size_t len, int prot)
             v->committed = true;
         }
         v->prot = prot;
-        FOR_EACH_PTE(mm, va, pte, v->start, v->end) {
-            paddr_t pa = pte_pa(*pte);
-            // Keep write access only where no copy or dirty marking is needed; other pages
-            // regain it through a fault.
-            bool writable = v->shared ? (pte_flags(*pte) & PTE_W) != 0 : page_refs(pa) == 1;
-            *pte = make_pte(pa, prot, writable);
+        vaddr_t va = v->start;
+        while (va < v->end && ret == 0) {
+            vaddr_t hbase = va & ~(HUGE_PAGE_SIZE - 1);
+            vaddr_t hend = hbase + HUGE_PAGE_SIZE;
+            uint64_t *l1e = pte_l1_walk(mm->root_pt, va, false);
+            if (!l1e || *l1e == 0) {
+                va = hend;
+                continue;
+            }
+            if (l1_is_huge(*l1e)) {
+                if (va == hbase && hend <= v->end) {
+                    paddr_t hpa = pte_pa(*l1e);
+                    bool writable = v->shared ? (pte_flags(*l1e) & PTE_W) != 0 : all_subpages_exclusive(hpa);
+                    *l1e = make_huge_pte(hpa, prot, writable);
+                    va = hend;
+                    continue;
+                }
+                if (!split_huge_pte(mm, l1e, true)) {
+                    ret = -ENOMEM;
+                    break;
+                }
+            }
+            uint64_t *l0 = (uint64_t *)(uintptr_t)pte_pa(*l1e);
+            vaddr_t chunk_end = hend < v->end ? hend : v->end;
+            for (; va < chunk_end; va += PAGE_SIZE) {
+                uint64_t *pte = &l0[vpn(va, 0)];
+                if (*pte == 0) {
+                    continue;
+                }
+                paddr_t pa = pte_pa(*pte);
+                // Keep write access only where no copy or dirty marking is needed; other pages
+                // regain it through a fault.
+                bool writable = v->shared ? (pte_flags(*pte) & PTE_W) != 0 : page_refs(pa) == 1;
+                *pte = make_pte(pa, prot, writable);
+            }
         }
     }
     flush_tlb(mm);
@@ -1114,6 +1495,15 @@ long mm_mremap(struct mm *mm, vaddr_t addr, size_t old_len, size_t new_len, int 
         } else {
             bool whole_file = v->file_end == v->end;
             if (!in_place) {
+                for (vaddr_t va = v->start & ~(HUGE_PAGE_SIZE - 1); va < v->end; va += HUGE_PAGE_SIZE) {
+                    uint64_t *l1e = pte_l1_walk(mm->root_pt, va, false);
+                    if (l1e && l1_is_huge(*l1e) && !split_huge_pte(mm, l1e, true)) {
+                        ret = -ENOMEM;
+                        break;
+                    }
+                }
+            }
+            if (!in_place && ret > 0) {
                 FOR_EACH_PTE(mm, va, pte, v->start, v->end) {
                     uint64_t *dst = pte_walk(mm->root_pt, to + (va - addr), true);
                     if (!dst) {
@@ -1181,22 +1571,53 @@ long mm_msync(struct mm *mm, vaddr_t addr, size_t len)
 
 long mm_madvise(struct mm *mm, vaddr_t addr, size_t len, int advice)
 {
-    enum { MADV_DONTNEED = 4, MADV_FREE = 8 };
+    enum { MADV_DONTNEED = 4, MADV_FREE = 8, MADV_HUGEPAGE = 14, MADV_NOHUGEPAGE = 15 };
     if (!page_range(addr, &len)) {
         return -EINVAL;
     }
-    if (advice != MADV_DONTNEED && advice != MADV_FREE) {
+    if (advice != MADV_DONTNEED && advice != MADV_FREE &&
+        advice != MADV_HUGEPAGE && advice != MADV_NOHUGEPAGE) {
         return 0; // Hints that need no action
     }
     mutex_lock(&mm->lock);
     long ret = covered(mm, addr, addr + len) ? 0 : -ENOMEM;
-    for (struct vma *v = mm->vmas; v && ret == 0; v = v->next) {
-        vaddr_t from = v->start > addr ? v->start : addr;
-        vaddr_t to = v->end < addr + len ? v->end : addr + len;
-        if (from < to) {
-            zap_range(mm, from, to);
+    if (ret == 0 && (advice == MADV_HUGEPAGE || advice == MADV_NOHUGEPAGE)) {
+        if (len > 0) {
+            split_at(mm, addr);
+            split_at(mm, addr + len);
+            int8_t mode = advice == MADV_HUGEPAGE ? 1 : -1;
+            for (struct vma *v = mm->vmas; v; v = v->next) {
+                if (v->start >= addr && v->end <= addr + len) {
+                    v->hugepage = mode;
+                }
+            }
+        }
+    } else {
+        for (struct vma *v = mm->vmas; v && ret == 0; v = v->next) {
+            vaddr_t from = v->start > addr ? v->start : addr;
+            vaddr_t to = v->end < addr + len ? v->end : addr + len;
+            if (from < to) {
+                zap_range(mm, from, to);
+            }
         }
     }
     mutex_unlock(&mm->lock);
     return ret;
+}
+
+size_t mm_proc_status(char *buf, size_t cap)
+{
+    size_t len = 0;
+    put_s(buf, cap, &len, "kernel_huge_pages ");
+    put_u(buf, cap, &len, vmm_kernel_huge_pages(), 10, 1);
+    put_s(buf, cap, &len, "\nuser_huge_active ");
+    put_u(buf, cap, &len, __atomic_load_n(&stat_huge_active, __ATOMIC_RELAXED), 10, 1);
+    put_s(buf, cap, &len, "\nuser_huge_anon_faults ");
+    put_u(buf, cap, &len, __atomic_load_n(&stat_huge_anon_faults, __ATOMIC_RELAXED), 10, 1);
+    put_s(buf, cap, &len, "\nuser_huge_dev_faults ");
+    put_u(buf, cap, &len, __atomic_load_n(&stat_huge_dev_faults, __ATOMIC_RELAXED), 10, 1);
+    put_s(buf, cap, &len, "\nuser_huge_splits ");
+    put_u(buf, cap, &len, __atomic_load_n(&stat_huge_splits, __ATOMIC_RELAXED), 10, 1);
+    put_c(buf, cap, &len, '\n');
+    return len;
 }

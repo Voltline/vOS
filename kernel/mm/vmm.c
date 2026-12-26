@@ -11,6 +11,12 @@ extern char __rodata_start[], __rodata_end[];
 extern char __data_start[], __data_end[];
 
 static paddr_t kernel_root_pt = 0;
+static size_t kernel_huge_pages = 0;
+
+size_t vmm_kernel_huge_pages(void)
+{
+    return kernel_huge_pages;
+}
 
 static inline size_t va_vpn(vaddr_t va, int level)
 {
@@ -81,13 +87,56 @@ void vmm_map_page(paddr_t root_pt, vaddr_t va, paddr_t pa, uint64_t flags)
     arch_tlb_flush_page(va);
 }
 
+void vmm_map_huge_page(paddr_t root_pt, vaddr_t va, paddr_t pa, uint64_t flags)
+{
+    if (!is_aligned(va, HUGE_PAGE_SIZE) || !is_aligned(pa, HUGE_PAGE_SIZE)) {
+        PANIC("vmm_map_huge_page: unaligned va=%lx or pa=%lx", va, pa);
+    }
+    if ((flags & (PTE_R | PTE_W | PTE_X)) == 0) {
+        PANIC("vmm_map_huge_page: leaf mapping must set at least one of R/W/X");
+    }
+
+    uint64_t *pt = (uint64_t *)(uintptr_t)root_pt;
+    size_t idx2 = va_vpn(va, 2);
+    uint64_t e2 = pt[idx2];
+    if (!pte_valid(e2)) {
+        paddr_t next_pt = alloc_page();
+        pt[idx2] = pte_table(next_pt);
+        pt = (uint64_t *)(uintptr_t)next_pt;
+    } else {
+        if (pte_is_leaf(e2)) {
+            PANIC("vmm_map_huge_page: encountered superpage leaf at level 2 for va=%lx", va);
+        }
+        pt = (uint64_t *)(uintptr_t)pte_pa(e2);
+    }
+
+    size_t idx1 = va_vpn(va, 1);
+    if (pte_valid(pt[idx1]) && !pte_is_leaf(pt[idx1])) {
+        PANIC("vmm_map_huge_page: level 1 entry already points to table for va=%lx", va);
+    }
+    uint64_t leaf_flags = flags | PTE_V | PTE_A | ((flags & PTE_W) ? PTE_D : 0);
+    pt[idx1] = pte_make_huge(pa, leaf_flags);
+    if (root_pt == kernel_root_pt) {
+        kernel_huge_pages++;
+    }
+    arch_tlb_flush_page(va);
+}
+
 void vmm_map_range(paddr_t root_pt, vaddr_t va, paddr_t pa, size_t size, uint64_t flags)
 {
     if (!is_aligned(va, PAGE_SIZE) || !is_aligned(pa, PAGE_SIZE) || !is_aligned(size, PAGE_SIZE)) {
         PANIC("vmm_map_range: unaligned va=%lx pa=%lx size=%lx", va, pa, size);
     }
-    for (size_t offset = 0; offset < size; offset += PAGE_SIZE) {
-        vmm_map_page(root_pt, va + offset, pa + offset, flags);
+    for (size_t offset = 0; offset < size; ) {
+        if (is_aligned(va + offset, HUGE_PAGE_SIZE) &&
+            is_aligned(pa + offset, HUGE_PAGE_SIZE) &&
+            size - offset >= HUGE_PAGE_SIZE) {
+            vmm_map_huge_page(root_pt, va + offset, pa + offset, flags);
+            offset += HUGE_PAGE_SIZE;
+        } else {
+            vmm_map_page(root_pt, va + offset, pa + offset, flags);
+            offset += PAGE_SIZE;
+        }
     }
 }
 
