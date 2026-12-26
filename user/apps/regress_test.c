@@ -295,6 +295,66 @@ static void test_rt_throttle(void)
     CHECK(share > 0.01 && share < 0.3);
 }
 
+// Fuzz U1: a multithreaded process killed while its threads exit, exec, or sleep must always be
+// reaped. Variants: the leader leaves alone with SYS_exit (another thread exits last), the leader
+// execs, the threads sleep or spin.
+static void *u1_thread(void *arg)
+{
+    long mode = (long)arg;
+    if (mode == 1) {
+        usleep(1000);
+        syscall(SYS_exit, 0);
+    }
+    for (;;) {
+        if (mode == 2) {
+            usleep(100);
+        }
+    }
+    return NULL;
+}
+
+static void test_reap_killed_threads(void)
+{
+    int stuck = 0;
+    for (int i = 0; i < 300 && !stuck; i++) {
+        int variant = i % 4;
+        pid_t pid = fork();
+        if (pid == 0) {
+            pthread_t t;
+            pthread_create(&t, NULL, u1_thread, (void *)(long)(variant == 0 ? 1 : 2));
+            pthread_create(&t, NULL, u1_thread, (void *)3L);
+            if (variant == 0) {
+                syscall(SYS_exit, 0); // The leader alone
+            } else if (variant == 1) {
+                char *argv[] = {"/bin/true", NULL};
+                execv(argv[0], argv);
+            } else if (variant == 2) {
+                usleep(2000);
+                syscall(SYS_exit_group, 3);
+            }
+            for (;;) {
+                usleep(100);
+            }
+        }
+        usleep((unsigned)(i * 37 % 3000));
+        kill(pid, SIGKILL);
+        double end = now() + 3.0;
+        int st = 0;
+        pid_t r = 0;
+        while ((r = waitpid(pid, &st, WNOHANG)) == 0 && now() < end) {
+            usleep(1000);
+        }
+        if (r != pid) {
+            printf("regress: reap: child %d (variant %d) not reaped after 3 s\n", pid, variant);
+            stuck = 1;
+        }
+    }
+    CHECK(!stuck);
+    if (!stuck) {
+        printf("regress: reap: 300 killed multithreaded children all reaped\n");
+    }
+}
+
 static long meminfo_kb(const char *key)
 {
     FILE *f = fopen("/proc/meminfo", "r");
@@ -393,6 +453,7 @@ int main(int argc, char **argv)
         {"opath", test_opath_setfl, false},      {"procfs", test_procfs_links, false},
         {"devfd", test_devfd_node, false},       {"pi_readonly", test_pi_readonly, false},
         {"pi", test_pi_contention, false},       {"reclaim", test_reclaim_under_reader, false},
+        {"reap", test_reap_killed_threads, false},
         {"inversion", test_inversion, true},     {"rt_throttle", test_rt_throttle, true},
     };
     for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
