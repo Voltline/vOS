@@ -210,6 +210,10 @@ KERNEL_C_SRCS := \
 	$(KERNEL_DIR)/mm/vmm.c \
 	$(KERNEL_DIR)/mm/vma.c \
 	$(KERNEL_DIR)/mm/kheap.c \
+	$(KERNEL_DIR)/mm/kfence.c \
+	$(KERNEL_DIR)/mm/ubsan.c \
+	$(KERNEL_DIR)/mm/ssp.c \
+	$(KERNEL_DIR)/mm/sanitizer_test.c \
 	$(KERNEL_DIR)/proc/proc.c \
 	$(KERNEL_DIR)/proc/sched.c \
 	$(KERNEL_DIR)/proc/signal.c \
@@ -345,11 +349,30 @@ QEMU_FLAGS := -machine virt -cpu rv64,v=true -smp $(SMP) -m $(MEM) -bios default
 QEMU_KERNEL := $(KERNEL_ELF)
 endif
 
-.PHONY: all kernel disk bringup musl libcxx llvm vlangrt objs run run-gui test clean distclean
+.PHONY: all kernel kernel-san disk bringup musl libcxx llvm vlangrt objs run run-gui test clean distclean
 
 all: kernel disk
 
 kernel: $(QEMU_KERNEL)
+
+# Sanitizer kernel variant (Phase 24 step 1a): KFENCE + UBSAN + stack protector.
+KERNEL_SAN_ELF := $(BUILD_DIR)/kernel-san.elf
+KERNEL_SAN_IMG := $(BUILD_DIR)/kernel-san.img
+KERNEL_SAN_MAP := $(BUILD_DIR)/kernel-san.map
+QEMU_KERNEL_SAN := $(if $(filter aarch64,$(ARCH)),$(KERNEL_SAN_IMG),$(KERNEL_SAN_ELF))
+KERNEL_SAN_OBJS := $(patsubst $(KERNEL_DIR)/%.c,$(BUILD_DIR)/kernel-san/%.o,$(KERNEL_C_SRCS))
+KERNEL_SAN_DEFS := -DCONFIG_KFENCE=1 -DCONFIG_UBSAN=1 -DCONFIG_SSP=1
+KERNEL_SAN_NOINSTR := \
+	$(KERNEL_DIR)/mm/kfence.c \
+	$(KERNEL_DIR)/mm/ubsan.c \
+	$(KERNEL_DIR)/mm/ssp.c \
+	$(ARCH_DIR)/cpu.c \
+	$(ARCH_DIR)/entry.c \
+	$(KERNEL_DIR)/core/common.c
+KERNEL_SAN_INSTR_FLAGS := -fstack-protector-strong -fsanitize=undefined -fno-sanitize=function -fno-sanitize=vptr -fsanitize-recover=undefined
+KERNEL_SAN_NOINSTR_FLAGS := -fno-stack-protector -fno-sanitize=undefined
+
+kernel-san: $(QEMU_KERNEL_SAN)
 
 disk: $(DISK_IMG)
 
@@ -900,6 +923,10 @@ $(BUILD_DIR)/kernel/%.o: $(KERNEL_DIR)/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(KERNEL_CFLAGS) -c $< -o $@
 
+$(BUILD_DIR)/kernel-san/%.o: $(KERNEL_DIR)/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(KERNEL_CFLAGS) $(KERNEL_SAN_DEFS) $(if $(filter $<,$(KERNEL_SAN_NOINSTR)),$(KERNEL_SAN_NOINSTR_FLAGS),$(KERNEL_SAN_INSTR_FLAGS)) -c $< -o $@
+
 $(KERNEL_ELF): $(KERNEL_OBJS) $(LINKER_LD)
 	@mkdir -p $(dir $@)
 	$(LD_LLD) $(LDFLAGS) -o $@ $(KERNEL_OBJS)
@@ -907,7 +934,15 @@ $(KERNEL_ELF): $(KERNEL_OBJS) $(LINKER_LD)
 $(KERNEL_IMG): $(KERNEL_ELF)
 	$(OBJCOPY) -O binary $< $@
 
+$(KERNEL_SAN_ELF): $(KERNEL_SAN_OBJS) $(LINKER_LD)
+	@mkdir -p $(dir $@)
+	$(LD_LLD) -T $(LINKER_LD) -Map=$(KERNEL_SAN_MAP) -o $@ $(KERNEL_SAN_OBJS)
+
+$(KERNEL_SAN_IMG): $(KERNEL_SAN_ELF)
+	$(OBJCOPY) -O binary $< $@
+
 -include $(KERNEL_OBJS:.o=.d)
+-include $(KERNEL_SAN_OBJS:.o=.d)
 
 run: $(QEMU_KERNEL) $(DISK_IMG)
 	$(QEMU) -serial mon:stdio $(QEMU_FLAGS)

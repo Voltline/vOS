@@ -24,8 +24,11 @@ paddr_t vmm_create_table(void)
 
 bool vmm_is_kernel_slot(size_t index)
 {
-    // 1 GiB slots of RAM from RAM_BASE, and the MMIO window.
-    return (index >= RAM_BASE >> 30 && index < RAM_MAX_END >> 30) || index == MMIO_WINDOW >> 30;
+    // 1 GiB slots of RAM from RAM_BASE, the MMIO window, and sanitizer pools.
+    return (index >= RAM_BASE >> 30 && index < RAM_MAX_END >> 30) ||
+           index == MMIO_WINDOW >> 30 ||
+           index == ((KFENCE_POOL_BASE >> 30) & 0x1ffUL) ||
+           index == ((KASAN_SHADOW_BASE >> 30) & 0x1ffUL);
 }
 
 // Create a root page table for a user address space. The kernel stays mapped, inaccessible to

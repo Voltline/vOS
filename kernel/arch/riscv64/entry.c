@@ -3,6 +3,7 @@
 
 #include "trap.h"
 #include "kernel.h"
+#include "kfence.h"
 #include "plic.h"
 #include "proc.h"
 #include "smp.h"
@@ -206,6 +207,11 @@ void handle_trap(struct trap_frame *f)
             PANIC("unexpected interrupt scause=%lx, sepc=%lx", scause, f->sepc);
         }
     } else if (!from_user) {
+        if ((scause == 12 || scause == 13 || scause == 15) &&
+            kfence_handle_fault(stval, scause == 15, f->sepc)) {
+            trap_exit(f, from_user);
+            return;
+        }
         PANIC("kernel fault scause=%lx, stval=%lx, sepc=%lx, sstatus=%lx (hart=%lu)",
               scause, stval, f->sepc, f->sstatus, smp_hartid());
     } else if (scause == SCAUSE_EXC_ECALL_U) {

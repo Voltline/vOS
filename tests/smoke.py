@@ -1118,6 +1118,49 @@ SOUND_COMMANDS = [
 ]
 SOUND_REQUIRED = ["[INIT] VirtIO-snd ready:", "DSP_DEV=ok", "VPLAY_OK=1", "[TEST] sdl_audio: PASS (driver=vosdsp)"]
 
+# Kernel sanitizers (Phase 24, step 1a): opt-in group run against build/kernel-san.{elf,img}.
+SANITIZE_COMMANDS = [
+    (PROMPT, "busybox cat /proc/vos/sanitizers\n"),
+    (PROMPT, "su vos -c 'echo kfence_oob_write > /proc/vos/sanitizers' 2>&1 || busybox printf 'SAN_%s\\n' EPERM_OK\n"),
+    (PROMPT, "echo kfence_oob_write > /proc/vos/sanitizers\n"),
+    (PROMPT, "echo kfence_oob_read > /proc/vos/sanitizers\n"),
+    (PROMPT, "echo kfence_uaf > /proc/vos/sanitizers\n"),
+    (PROMPT, "echo kfence_double_free > /proc/vos/sanitizers\n"),
+    (PROMPT, "echo kfence_canary > /proc/vos/sanitizers\n"),
+    (PROMPT, "echo ubsan_overflow > /proc/vos/sanitizers\n"),
+    (PROMPT, "echo ubsan_shift > /proc/vos/sanitizers\n"),
+    (PROMPT, "echo ubsan_oob > /proc/vos/sanitizers\n"),
+    (PROMPT, "exit\n"),
+]
+SANITIZE_REQUIRED = [
+    "[INIT] Sanitizers: kfence=on ubsan=on ssp=on (canary_random=1)",
+    "kfence=on",
+    "ubsan=on",
+    "ssp=on",
+    "ssp_canary_random=1",
+    "SAN_EPERM_OK",
+    "[TEST] kfence_oob_write: PASS",
+    "[TEST] kfence_oob_read: PASS",
+    "[TEST] kfence_uaf: PASS",
+    "[TEST] kfence_double_free: PASS",
+    "[TEST] kfence_canary: PASS",
+    "[TEST] ubsan_overflow: PASS",
+    "[TEST] ubsan_shift: PASS",
+    "[TEST] ubsan_oob: PASS",
+]
+SANITIZE_SSP_COMMANDS = [
+    (PROMPT, "echo ssp_overflow > /proc/vos/sanitizers\n"),
+]
+SANITIZE_SSP_REQUIRED = [
+    "[SSP] stack smashing detected",
+    "stack-protector: kernel stack corrupted",
+]
+
+OPT_GROUPS = {
+    "sanitize": [(SANITIZE_COMMANDS, SANITIZE_REQUIRED), (SANITIZE_SSP_COMMANDS, SANITIZE_SSP_REQUIRED)],
+}
+PANIC_BOOTS = {("sanitize", 2)}
+
 GROUPS = {
     "core": [(in_vsh(CORE_COMMANDS), CORE_REQUIRED), (in_vsh(PERSIST_COMMANDS), PERSIST_REQUIRED)],
     "posix": [(in_vsh(POSIX_COMMANDS), POSIX_REQUIRED)],
@@ -1259,11 +1302,17 @@ def run_group(name: str, kernel_elf: str, disk_img: str) -> tuple[bool, str]:
         disk = os.path.join(tmp, "disk.img")
         copy_image(disk_img, disk)
         wav_path = os.path.join(tmp, "out.wav") if name == "sound" else ""
-        for boot, (commands, required) in enumerate(GROUPS[name], 1):
-            output = run_boot(kernel_elf, disk, commands, SLOW_GROUPS.get(name, (BOOT_TIMEOUT, IDLE_TIMEOUT)),
+        boots = OPT_GROUPS[name] if name in OPT_GROUPS else GROUPS[name]
+        for boot, (commands, required) in enumerate(boots, 1):
+            expect_panic = (name, boot) in PANIC_BOOTS
+            timeouts = SLOW_GROUPS.get(name, (BOOT_TIMEOUT, IDLE_TIMEOUT))
+            if expect_panic:
+                timeouts = (BOOT_TIMEOUT, 5.0)
+            output = run_boot(kernel_elf, disk, commands, timeouts,
                               gui=name in GUI_GROUPS, sound_wav=wav_path)
-            bad = [m for m in FORBIDDEN_MARKERS if m in output]
-            missing = [m for m in BOOT_REQUIRED + required if m not in output]
+            bad = [] if expect_panic else [m for m in FORBIDDEN_MARKERS if m in output]
+            base_req = [] if expect_panic else BOOT_REQUIRED
+            missing = [m for m in base_req + required if m not in output]
             if name == "jobs":  # Ends by powering off instead of leaving the shell
                 missing = [m for m in missing if m != "[TEST] kernel: PASS"]
             if bad or missing:

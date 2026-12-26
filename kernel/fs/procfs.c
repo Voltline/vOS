@@ -4,6 +4,7 @@
 #include "kernel.h"
 #include "mm.h"
 #include "proc_internal.h"
+#include "sanitizer.h"
 #include "smp.h"
 #include "syscall.h"
 #include "tty.h"
@@ -359,13 +360,19 @@ static const struct {
     {"vos_loss", S_IFREG | 0644},
 };
 
+static const struct proc_file vos_files[] = {
+    {"sanitizers", S_IFREG | 0644, NULL, NULL},
+};
+
 // A node is identified by its process (0 for system files) and file. Nodes come from a pool and
 // are recycled once nobody has them open, so an open file never changes identity.
 #define FILE_DIR  0xffffU // The directory of a process
 #define FILE_SELF 0xfffeU // The "self" symlink
 #define FILE_NET  0xfffdU // The "net" directory
-#define FILE_NET0 0x80U   // Its first file
-#define FILE_FD0  0x100U // Link of descriptor 0 in the "fd" directory; others follow
+#define FILE_VOS  0xfffcU // The "vos" directory
+#define FILE_VOS0 0x40U   // Its first file
+#define FILE_NET0 0x80U   // First file in "net"
+#define FILE_FD0  0x100U  // Link of descriptor 0 in the "fd" directory; others follow
 #define NODE_MAX  1024
 
 struct proc_node {
@@ -384,6 +391,7 @@ static const struct vnode_ops proc_root_ops;
 static const struct vnode_ops proc_fd_ops;
 static const struct vnode_ops proc_pid_ops;
 static const struct vnode_ops proc_net_ops;
+static const struct vnode_ops proc_vos_ops;
 static const struct vnode_ops proc_task_ops;
 
 // A process, or one of its threads
@@ -426,6 +434,7 @@ static struct vnode *get_node(int pid, uint32_t file, uint32_t mode)
             c->vn.ops = c->vn.type != VNODE_DIR ? &proc_file_ops
                         : file == FILE_DIR  ? &proc_pid_ops
                         : file == FILE_NET  ? &proc_net_ops
+                        : file == FILE_VOS  ? &proc_vos_ops
                         : file == PID_TASK  ? &proc_task_ops
                                             : &proc_fd_ops;
             n = c;
@@ -509,6 +518,8 @@ static ssize_t proc_read(struct vnode *vn, size_t offset, void *buf, size_t len,
     ssize_t err = 0;
     if (n->file == FILE_SELF) {
         put_num(&t, (uint64_t)proc_current()->tgid);
+    } else if (n->pid == 0 && n->file == FILE_VOS0) {
+        t.len = sanitizer_proc_status(t.buf, TEXT_MAX);
     } else if (n->pid == 0 && n->file >= FILE_NET0 && n->file < FILE_FD0) {
         ssize_t got = net_proc_show(net_files[n->file - FILE_NET0].name, t.buf, TEXT_MAX);
         if (got < 0) {
@@ -713,6 +724,12 @@ static ssize_t proc_write(struct vnode *vn, size_t offset, const void *buf, size
     if (n->pid != 0 && n->file == PID_MEM) {
         return proc_mem_access(n->pid, offset, (void *)(uintptr_t)buf, len, true);
     }
+    if (n->pid == 0 && n->file == FILE_VOS0) {
+        if (proc_current()->group->euid != 0) {
+            return -EPERM;
+        }
+        return sanitizer_proc_command((const char *)buf, len);
+    }
     if (n->pid != 0 || n->file != FILE_NET0 + 4) { // Only vos_loss
         return -EACCES;
     }
@@ -761,6 +778,35 @@ static ssize_t net_getdents64(struct vnode *dir, size_t *offset, void *buf, size
     return (ssize_t)used;
 }
 
+static struct vnode *vos_lookup(struct vnode *dir, const char *name)
+{
+    (void)dir;
+    for (uint32_t i = 0; i < COUNT(vos_files); i++) {
+        if (strcmp(vos_files[i].name, name) == 0) {
+            return get_node(0, FILE_VOS0 + i, vos_files[i].mode);
+        }
+    }
+    return NULL;
+}
+
+static ssize_t vos_getdents64(struct vnode *dir, size_t *offset, void *buf, size_t len)
+{
+    (void)dir;
+    size_t used = 0;
+    for (; *offset < COUNT(vos_files); (*offset)++) {
+        const char *name = vos_files[*offset].name;
+        size_t n = 0;
+        while (name[n]) {
+            n++;
+        }
+        if (!vfs_emit_dirent(buf, len, &used, node_ino(0, FILE_VOS0 + (uint32_t)*offset), (int64_t)*offset + 1,
+                             vos_files[*offset].mode, name, n)) {
+            break;
+        }
+    }
+    return (ssize_t)used;
+}
+
 static struct vnode *root_lookup(struct vnode *dir, const char *name)
 {
     (void)dir;
@@ -769,6 +815,9 @@ static struct vnode *root_lookup(struct vnode *dir, const char *name)
     }
     if (strcmp(name, "net") == 0) {
         return get_node(0, FILE_NET, S_IFDIR | 0555);
+    }
+    if (strcmp(name, "vos") == 0) {
+        return get_node(0, FILE_VOS, S_IFDIR | 0555);
     }
     for (uint32_t i = 0; i < COUNT(system_files); i++) {
         if (strcmp(system_files[i].name, name) == 0) {
@@ -813,6 +862,12 @@ static ssize_t root_getdents64(struct vnode *dir, size_t *offset, void *buf, siz
         }
         (*offset)++;
     }
+    if (*offset == COUNT(system_files) + 2) {
+        if (!vfs_emit_dirent(buf, len, &used, node_ino(0, FILE_VOS), (int64_t)*offset + 1, S_IFDIR, "vos", 3)) {
+            return (ssize_t)used;
+        }
+        (*offset)++;
+    }
     if (*offset < ROOT_PIDS) {
         *offset = ROOT_PIDS;
     }
@@ -852,6 +907,10 @@ static bool root_name_of(struct vnode *dir, const struct vnode *child, char name
         strcpy(name, "net");
         return true;
     }
+    if (n->file == FILE_VOS) {
+        strcpy(name, "vos");
+        return true;
+    }
     struct text t = {.buf = name};
     put_num(&t, (uint64_t)n->pid);
     name[t.len] = '\0';
@@ -860,6 +919,7 @@ static bool root_name_of(struct vnode *dir, const struct vnode *child, char name
 
 static const struct vnode_ops proc_file_ops = {.read = proc_read, .write = proc_write};
 static const struct vnode_ops proc_net_ops = {.lookup = net_lookup, .getdents64 = net_getdents64};
+static const struct vnode_ops proc_vos_ops = {.lookup = vos_lookup, .getdents64 = vos_getdents64};
 static const struct vnode_ops proc_pid_ops = {.lookup = pid_lookup, .getdents64 = pid_getdents64};
 static const struct vnode_ops proc_fd_ops = {.lookup = fd_lookup, .getdents64 = fd_getdents64};
 static const struct vnode_ops proc_task_ops = {.lookup = task_lookup, .getdents64 = task_getdents64};

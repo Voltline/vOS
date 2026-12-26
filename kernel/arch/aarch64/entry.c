@@ -3,6 +3,7 @@
 
 #include "trap.h"
 #include "kernel.h"
+#include "kfence.h"
 #include "proc.h"
 #include "smp.h"
 
@@ -210,6 +211,14 @@ void handle_exception(struct trap_frame *f, uint64_t kind)
     if (kind == 5 || kind == 9) {
         gic_handle_irq(from_user);
     } else if (!from_user) {
+        uint64_t ec = (esr >> 26) & 0x3fUL;
+        if (ec == 0x25 || ec == 0x21) {
+            bool is_write = (ec == 0x25) && ((esr & (1UL << 6)) != 0);
+            if (kfence_handle_fault(far, is_write, f->pc)) {
+                trap_exit(f, from_user);
+                return;
+            }
+        }
         PANIC("kernel fault esr=%lx far=%lx elr=%lx spsr=%lx (cpu=%lu)",
               esr, far, f->pc, f->pstate, smp_hartid());
     } else {

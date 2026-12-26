@@ -2,6 +2,7 @@
 // Free-list kernel heap allocator backed by PMM pages
 
 #include "kernel.h"
+#include "kfence.h"
 #include "mm.h"
 #include "smp.h"
 
@@ -15,7 +16,9 @@ struct heap_block {
     bool free;
     struct heap_block *next;
     struct heap_block *prev;
+    uint64_t pad; // Keep header a multiple of 16 bytes so returned pointers are 16-byte aligned
 };
+_Static_assert(sizeof(struct heap_block) % 16 == 0, "heap_block must stay 16-byte aligned");
 
 static struct heap_block *heap_head = NULL;
 static struct spinlock kheap_lock = SPINLOCK_INIT("kheap");
@@ -59,6 +62,10 @@ void *kmalloc(size_t size)
 {
     if (size == 0) {
         return NULL;
+    }
+    void *kf = kfence_alloc(size, (uintptr_t)__builtin_return_address(0));
+    if (kf) {
+        return kf;
     }
     size = align_up(size, 16);
 
@@ -116,6 +123,10 @@ static bool blocks_adjacent(struct heap_block *a, struct heap_block *b)
 void kfree(void *ptr)
 {
     if (!ptr) {
+        return;
+    }
+    if (kfence_is_addr(ptr)) {
+        kfence_free(ptr, (uintptr_t)__builtin_return_address(0));
         return;
     }
 

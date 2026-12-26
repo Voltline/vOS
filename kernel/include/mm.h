@@ -8,6 +8,16 @@
 #define PAGE_SIZE  4096UL
 #define PAGE_SHIFT 12
 
+// High 39-bit kernel virtual address slots (L2 indices 256 and 288, unused by user space).
+// RISC-V Sv39 sign-extends bit 38 across bits 63..39; AArch64 TTBR0 (T0SZ=25) is zero-extended.
+#if defined(__riscv)
+#define KFENCE_POOL_BASE   0xffffffc000000000UL // L2 slot 256 (1 GiB window; uses ~2 MiB)
+#define KASAN_SHADOW_BASE  0xffffffc800000000UL // L2 slot 288 (1 GiB window; 1:8 shadow for up to 4 GiB RAM)
+#else
+#define KFENCE_POOL_BASE   0x0000004000000000UL // L2 slot 256 (1 GiB window; uses ~2 MiB)
+#define KASAN_SHADOW_BASE  0x0000004800000000UL // L2 slot 288 (1 GiB window; 1:8 shadow for up to 4 GiB RAM)
+#endif
+
 // Physical Memory Manager (4 KiB page frames)
 // Takes RAM from the device tree; the bitmap and reference counts go at its start.
 void pmm_init(const uint8_t *dtb);

@@ -4,10 +4,12 @@
 #include "common.h"
 #include "format.h"
 #include "kernel.h"
+#include "kfence.h"
 #include "mm.h"
 #include "net.h"
 #include "proc.h"
 #include "random.h"
+#include "sanitizer.h"
 #include "smp.h"
 #include "syscall.h"
 #include "trap.h"
@@ -87,6 +89,7 @@ static void mm_self_test(void)
            pmm_free_pages(), pmm_total_pages(), arch_mmu_root_reg());
 }
 
+__attribute__((no_stack_protector))
 void kernel_main(uint64_t boot_hartid, const uint8_t *dtb)
 {
     memset(__bss, 0, (size_t)(__bss_end - __bss));
@@ -101,6 +104,7 @@ void kernel_main(uint64_t boot_hartid, const uint8_t *dtb)
         size_t dtb_size = ((size_t)dtb[4] << 24) | ((size_t)dtb[5] << 16) | ((size_t)dtb[6] << 8) | dtb[7];
         random_mix(dtb, dtb_size < 0x100000 ? dtb_size : 0x100000);
     }
+    ssp_init();
 
     pmm_init(dtb);
     printf("[INIT] PMM ready: %lu pages (%lu MiB)\n",
@@ -111,6 +115,26 @@ void kernel_main(uint64_t boot_hartid, const uint8_t *dtb)
            vmm_kernel_root(), arch_mmu_root_reg());
 
     kheap_init();
+    kfence_init();
+#if defined(CONFIG_KFENCE) || defined(CONFIG_UBSAN) || defined(CONFIG_SSP)
+    printf("[INIT] Sanitizers: kfence=%s ubsan=%s ssp=%s (canary_random=%d)\n",
+#ifdef CONFIG_KFENCE
+           "on",
+#else
+           "off",
+#endif
+#ifdef CONFIG_UBSAN
+           "on",
+#else
+           "off",
+#endif
+#ifdef CONFIG_SSP
+           "on",
+#else
+           "off",
+#endif
+           ssp_canary_randomized() ? 1 : 0);
+#endif
     mm_self_test();
     proc_init();
 
