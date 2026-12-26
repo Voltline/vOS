@@ -494,6 +494,8 @@ void poll_table_end(void);
 uint32_t poll_table_calls(void);       // vfs_poll_events(): before a file's poll operation ...
 void poll_table_check(uint32_t calls); // ... and after: a file that named nothing
 int proc_poll_sleep_table(struct poll_table *pt, uint64_t generation, uint64_t deadline);
+// Make `pt` the table that poll operations fill (NULL: none); returns the one it replaces
+struct poll_table *poll_table_swap(struct poll_table *pt);
 
 // Sleeping lock for operations too long to spin on
 struct mutex {

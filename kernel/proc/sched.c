@@ -6,6 +6,7 @@
 #include "mm.h"
 #include "syscall.h"
 #include "trace.h"
+#include "epoll.h"
 
 struct spinlock proc_lock = SPINLOCK_INIT("proc");
 static uint64_t poll_generation = 0;
@@ -742,7 +743,9 @@ void sched_wakeup_io_locked(const void *chan)
 {
     uint64_t key = (uint64_t)(uintptr_t)chan;
     sched_wakeup_locked(key);
-    poll_generation++;
+    // Before the epoll items: a scan that subscribes an item too late sees the generation move
+    __atomic_store_n(&poll_generation, poll_generation + 1, __ATOMIC_RELEASE);
+    epoll_wakeup_locked(key); // epoll items watching it become ready
     sched_wakeup_locked((uint64_t)(uintptr_t)&poll_generation);
     for (struct poll_sub *sub = pollq[waitq_hash(key)]; sub; sub = sub->next) {
         if (sub->chan == key) {
@@ -782,6 +785,14 @@ void poll_table_begin(struct poll_table *pt)
 void poll_table_end(void)
 {
     proc_current()->poll_table = NULL;
+}
+
+struct poll_table *poll_table_swap(struct poll_table *pt)
+{
+    struct process *p = proc_current();
+    struct poll_table *old = p->poll_table;
+    p->poll_table = pt;
+    return old;
 }
 
 uint32_t poll_table_calls(void)

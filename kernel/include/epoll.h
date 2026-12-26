@@ -34,5 +34,7 @@ bool epoll_is_instance(const struct vnode *vn);
 int epoll_ctl(struct file *epf, int op, int fd, struct file *target, const struct epoll_event *ev);
 // Fills `out` with up to `max` ready items. Returns their number or a negative error.
 int epoll_scan(struct file *epf, struct epoll_event *out, int max);
+// proc_wakeup_io(chan) with proc_lock held: the items whose file named `chan` become ready
+void epoll_wakeup_locked(uint64_t chan);
 // The last reference to `f` is gone: remove the items watching it.
 void epoll_file_closed(struct file *f);
