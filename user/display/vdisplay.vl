@@ -1858,6 +1858,7 @@ class Server {
                 if (o.empty() || !hit) { continue; }
                 this.frost(p, o);
                 this.compose_window(p, o);
+                if (this.glass_level >= GLASS_LIQUID_LITE) { this.glass_finish(p, o); }
             }
             let t1 = sys.monotonic_ns();
             unsafe {
@@ -2003,18 +2004,67 @@ class Server {
         }
     }
 
+    // Signed distance (< 0 inside) and unit outward normal for a rounded rectangle.
+    func rrect_sdf(x: f64, y: f64, x0: f64, y0: f64, x1: f64, y1: f64, r: f64) -> (f64, f64, f64) {
+        let cx = (x0 + x1) * 0.5;
+        let cy = (y0 + y1) * 0.5;
+        let hw = (x1 - x0) * 0.5 - r;
+        let hh = (y1 - y0) * 0.5 - r;
+        if (hw < 0.0) { hw = 0.0; }
+        if (hh < 0.0) { hh = 0.0; }
+        let dx = x - cx;
+        let dy = y - cy;
+        let sx = 1.0; if (dx < 0.0) { sx = -1.0; dx = -dx; }
+        let sy = 1.0; if (dy < 0.0) { sy = -1.0; dy = -dy; }
+        let qx = dx - hw;
+        let qy = dy - hh;
+        let mx = qx; if (mx < 0.0) { mx = 0.0; }
+        let my = qy; if (my < 0.0) { my = 0.0; }
+        let out_d = sqrt(mx * mx + my * my);
+        let in_d = qx; if (qy > in_d) { in_d = qy; }
+        if (in_d > 0.0) { in_d = 0.0; }
+        let sd = out_d + in_d - r;
+        let nx = 0.0;
+        let ny = 0.0;
+        if (out_d > 0.0001) {
+            nx = (mx / out_d) * sx;
+            ny = (my / out_d) * sy;
+        } else if (qx > qy) {
+            nx = sx;
+        } else {
+            ny = sy;
+        }
+        return sd, nx, ny;
+    }
+
     // 4-tier Liquid Glass backdrop material for translucent panels (menu bar, Dock, menus):
-    //   0 (solid)       : no blur, crisp neutral fill
-    //   1 (frosted)     : downsampled 3-pass separable blur
-    //   2 (liquid_lite) : blur + adaptive luma tint + G2 top-left specular rim highlight
-    //   3 (liquid)      : blur + SDF edge-normal refraction + chromatic R/B dispersion +
-    //                     Fresnel rim specular + pointer-reactive sheen
-    func frost(p: Window, o: Rect) {
+    //   0 (solid)       : opaque flat neutral fill (no blur, no refraction)
+    //   1 (frosted)     : wide 3-pass Gaussian blur + soft milky lift
+    //   2 (liquid_lite) : crisp half-res blur + vibrance boost + subtle meniscus gradient
+    //   3 (liquid)      : crisp blur + sharp-snapshot SDF bevel refraction + chromatic R/B
+    //                     dispersion + vibrance boost (paired with glass_finish() specular rim)
+    func frost(p: Window, o_in: Rect) {
         let lvl = this.glass_level;
         let k = this.m.scale;
         let w = this.width;
         let h = this.height;
         let cr = p.content();
+        let o = o_in;
+
+        let is_card = (p.role == proto.ROLE_DOCK || p.role == proto.ROLE_MENU);
+        let top_y = cr.y;
+        let bot_y = cr.y + p.height - 1;
+        let corner_r_i = 8 * k;
+        if (p.role == proto.ROLE_DOCK) {
+            top_y = cr.y + max(0, p.height - DOCK_VISIBLE_H * k);
+            bot_y = cr.y + p.height - 6 * k - 1;
+            corner_r_i = 18 * k;
+            // Skip transparent headroom above the visible Dock glass plate
+            let ny0 = max(o.y, top_y);
+            let ny1 = min(o.y + o.h, bot_y + 1);
+            if (ny1 <= ny0) { return; }
+            o = Rect(x: o.x, y: ny0, w: o.w, h: ny1 - ny0);
+        }
 
         if (lvl == GLASS_SOLID) {
             let fill = u32(0xeaecef);
@@ -2023,17 +2073,35 @@ class Server {
                 for (let x = o.x; x < o.x + o.w; x += 1) {
                     let a = int(p.pixels[prow + x] >> 24);
                     if (a == 0) { continue; }
-                    this.back[y * w + x] = mix(fill, this.back[y * w + x], min(256, a * 4));
+                    this.back[y * w + x] = fill;
                 }
             }
             return;
         }
 
         let d = 4 * k;
-        let reach = 16 * k;
-        if (lvl == GLASS_LIQUID) { reach = 18 * k; }
-        let around = Rect(x: o.x - reach, y: o.y - reach, w: o.w + 2 * reach, h: o.h + 2 * reach);
+        let reach = 18 * k;
+        let passes = 3;
+        if (lvl >= GLASS_LIQUID_LITE) {
+            d = 4 * k;
+            reach = 8 * k;
+            passes = 2;
+        }
+        let pad_e = reach;
+        if (lvl == GLASS_LIQUID) { pad_e = reach + 20 * k; }
+        let around = Rect(x: o.x - pad_e, y: o.y - pad_e,
+                          w: o.w + 2 * pad_e, h: o.h + 2 * pad_e);
         let e = around.intersect(Rect(x: 0, y: 0, w: w, h: h));
+
+        // Keep sharp pre-blur pixels for optical bevel refraction in LIQUID mode
+        let orig = vector<u32>(0, u32(0));
+        if (lvl == GLASS_LIQUID) {
+            orig = vector<u32>(e.w * e.h, u32(0));
+            for (let yy = 0; yy < e.h; yy += 1) {
+                orig.span(yy * e.w, e.w).copy_from(this.back.span((e.y + yy) * w + e.x, e.w));
+            }
+        }
+
         let sw = (e.w + d - 1) / d;
         let sh = (e.h + d - 1) / d;
         let red = vector<int>(sw * sh, 0);
@@ -2062,10 +2130,9 @@ class Server {
                 blue[sy * sw + sx] = b / n;
             }
         }
-        // Three box blurs each way come close to a Gaussian
-        let radius = reach / d;
+        let radius = max(1, reach / d);
         let tmp = vector<int>(max(sw, sh), 0);
-        for (let pass = 0; pass < 3; pass += 1) {
+        for (let pass = 0; pass < passes; pass += 1) {
             box_blur(red, sh, sw, 1, sw, radius, tmp);
             box_blur(green, sh, sw, 1, sw, radius, tmp);
             box_blur(blue, sh, sw, 1, sw, radius, tmp);
@@ -2074,99 +2141,41 @@ class Server {
             box_blur(blue, sw, sh, sw, 1, radius, tmp);
         }
 
-        let is_card = (p.role == proto.ROLE_DOCK || p.role == proto.ROLE_MENU);
-        let bezel = 12 * k;
-        let top_y = cr.y;
-        let bot_y = cr.y + p.height - 1;
-        if (p.role == proto.ROLE_DOCK) {
-            // Align SDF bevel & Fresnel rim with the visible Dock glass capsule (below headroom)
-            top_y = cr.y + max(0, p.height - DOCK_VISIBLE_H * k);
-            bot_y = cr.y + p.height - 6 * k - 1;
-        }
+        let corner_r = f64(corner_r_i);
         let left_x = cr.x;
         let right_x = cr.x + p.width - 1;
-        let sheens = (lvl == GLASS_LIQUID && is_card);
-        let sheen_r = 96 * k;
-        let sheen_r2 = sheen_r * sheen_r;
-        let inv_bezel = 1.0 / f64(max(1, bezel));
+        let bevel_i = 16 * k;
+        let bevel_f = f64(bevel_i);
+        let inv_bezel = 1.0 / max(1.0, bevel_f);
+        let sat_pct = 100;
+        if (lvl == GLASS_LIQUID_LITE) { sat_pct = 120; }
+        else if (lvl == GLASS_LIQUID) { sat_pct = 128; }
 
-        // Average luminance for adaptive glass tint (tiers 2 & 3)
-        let avg_luma = 128;
-        if (lvl >= GLASS_LIQUID_LITE && sw * sh > 0) {
-            let lsum = 0;
-            let lcnt = 0;
-            for (let i = 0; i < sw * sh; i += max(1, (sw * sh) / 64)) {
-                lsum += (red[i] * 3 + green[i] * 6 + blue[i]) / 10;
-                lcnt += 1;
-            }
-            if (lcnt > 0) { avg_luma = lsum / lcnt; }
-        }
-        let tint_boost = 0;
-        if (lvl >= GLASS_LIQUID_LITE) {
-            if (avg_luma < 110) { tint_boost = 14; }
-            else if (avg_luma > 190) { tint_boost = -6; }
-        }
+        let x0f = f64(left_x);
+        let y0f = f64(top_y);
+        let x1f = f64(right_x);
+        let y1f = f64(bot_y);
+        let span_y = max(1, bot_y - top_y);
 
-        // Back to full resolution with optional SDF edge-normal refraction + chromatic dispersion
         for (let y = o.y; y < o.y + o.h; y += 1) {
             let prow = (y - cr.y) * p.width - cr.x;
             let dy_top = y - top_y;
             let dy_bot = bot_y - y;
+            let in_y_bevel = (dy_top < bevel_i || dy_bot < bevel_i);
+            let in_y_corner = (dy_top < corner_r_i || dy_bot < corner_r_i);
+            let meniscus = 0;
+            if (lvl >= GLASS_LIQUID_LITE && y >= top_y && y <= bot_y) {
+                meniscus = 16 - ((y - top_y) * 20) / span_y;
+            }
             for (let x = o.x; x < o.x + o.w; x += 1) {
                 let a = int(p.pixels[prow + x] >> 24);
                 if (a == 0) { continue; }
-                let sx_off = 0;
-                let sy_off = 0;
-                let spec = 0;
-                let disp_r = 0;
 
-                if (lvl >= GLASS_LIQUID_LITE && is_card) {
-                    let dx_l = x - left_x;
-                    let dx_r = right_x - x;
-                    let ed = min(min(dx_l, dx_r), min(dy_top, dy_bot));
-                    if (ed >= 0 && ed < bezel) {
-                        let f = 1.0 - f64(ed) * inv_bezel;
-                        let f2 = f * f;
-                        if (lvl == GLASS_LIQUID) {
-                            let nx = 0;
-                            let ny = 0;
-                            if (dx_l < bezel) { nx = bezel - dx_l; }
-                            else if (dx_r < bezel) { nx = -(bezel - dx_r); }
-                            if (dy_top < bezel) { ny = bezel - dy_top; }
-                            else if (dy_bot < bezel) { ny = -(bezel - dy_bot); }
-                            let push = int(f2 * f64(7 * k));
-                            if (nx > 0) { sx_off = push; } else if (nx < 0) { sx_off = -push; }
-                            if (ny > 0) { sy_off = push; } else if (ny < 0) { sy_off = -push; }
-                            disp_r = int(f * f64(2 * k));
-                        }
-                        // Directional Fresnel rim specular highlight (bright top-left, soft bottom)
-                        let dir = 0.35;
-                        if (dy_top < bezel) { dir = 1.0; }
-                        else if (dx_l < bezel) { dir = 0.8; }
-                        else if (dy_bot < bezel) { dir = 0.45; }
-                        spec = int(f2 * dir * 48.0);
-                    }
-                } else if (lvl >= GLASS_LIQUID_LITE && p.role == proto.ROLE_MENU_BAR) {
-                    if (dy_bot <= 2 * k) { spec = 26; }
-                }
-
-                if (sheens) {
-                    let pdx = x - this.px;
-                    let pdy = y - this.py;
-                    let pd2 = pdx * pdx + pdy * pdy;
-                    if (pd2 < sheen_r2) {
-                        let sf = 1.0 - f64(pd2) / f64(sheen_r2);
-                        spec += int(sf * sf * 26.0);
-                    }
-                }
-
-                let bx = max(e.x, min(e.x + e.w - 1, x + sx_off));
-                let by = max(e.y, min(e.y + e.h - 1, y + sy_off));
-                let v = max(0, ((by - e.y) * 256 + 128) / d - 128);
+                let v = max(0, ((y - e.y) * 256 + 128) / d - 128);
                 let iy = min(v >> 8, sh - 1);
                 let iy1 = min(iy + 1, sh - 1);
                 let fy = v & 255;
-                let u = max(0, ((bx - e.x) * 256 + 128) / d - 128);
+                let u = max(0, ((x - e.x) * 256 + 128) / d - 128);
                 let ix = min(u >> 8, sw - 1);
                 let ix1 = min(ix + 1, sw - 1);
                 let fx = u & 255;
@@ -2179,23 +2188,182 @@ class Server {
                 let gg = lerp2(green[i00], green[i01], green[i10], green[i11], fx, fy);
                 let bb = lerp2(blue[i00], blue[i01], blue[i10], blue[i11], fx, fy);
 
-                if (disp_r > 0) {
-                    let rx = max(e.x, min(e.x + e.w - 1, bx + disp_r));
-                    let bx2 = max(e.x, min(e.x + e.w - 1, bx - disp_r));
-                    let ur = max(0, ((rx - e.x) * 256 + 128) / d - 128);
-                    let ub = max(0, ((bx2 - e.x) * 256 + 128) / d - 128);
-                    let ir = min(ur >> 8, sw - 1);
-                    let ib = min(ub >> 8, sw - 1);
-                    rr = (rr + red[iy * sw + ir]) / 2;
-                    bb = (bb + blue[iy * sw + ib]) / 2;
+                if (lvl == GLASS_FROSTED) {
+                    rr = min(255, rr + 22);
+                    gg = min(255, gg + 22);
+                    bb = min(255, bb + 24);
+                } else if (lvl == GLASS_LIQUID && is_card) {
+                    let dx_l = x - left_x;
+                    let dx_r = right_x - x;
+                    if (in_y_bevel || dx_l < bevel_i || dx_r < bevel_i) {
+                        let dist_in = -1.0;
+                        let nx = 0.0;
+                        let ny = 0.0;
+                        if (in_y_corner && (dx_l < corner_r_i || dx_r < corner_r_i)) {
+                            let sd = 0.0;
+                            sd, nx, ny = this.rrect_sdf(f64(x), f64(y), x0f, y0f, x1f, y1f, corner_r);
+                            dist_in = -sd;
+                        } else {
+                            let m = min(min(dx_l, dx_r), min(dy_top, dy_bot));
+                            dist_in = f64(m);
+                            if (m == dy_top) { ny = -1.0; }
+                            else if (m == dy_bot) { ny = 1.0; }
+                            else if (m == dx_l) { nx = -1.0; }
+                            else { nx = 1.0; }
+                        }
+                        if (dist_in >= 0.0 && dist_in < bevel_f) {
+                            let f = 1.0 - dist_in * inv_bezel;
+                            let f2 = f * f;
+                            let push = 18.0 * f64(k) * f2;
+                            let disp = 3.0 * f64(k) * f;
+                            let sx_g = max(e.x, min(e.x + e.w - 1, x - int(nx * push)));
+                            let sy_g = max(e.y, min(e.y + e.h - 1, y - int(ny * push)));
+                            let sx_r = max(e.x, min(e.x + e.w - 1, sx_g + int(nx * disp)));
+                            let sy_r = max(e.y, min(e.y + e.h - 1, sy_g + int(ny * disp)));
+                            let sx_b = max(e.x, min(e.x + e.w - 1, sx_g - int(nx * disp)));
+                            let sy_b = max(e.y, min(e.y + e.h - 1, sy_g - int(ny * disp)));
+                            let pr = int((orig[(sy_r - e.y) * e.w + (sx_r - e.x)] >> 16) & 0xff);
+                            let pg = int((orig[(sy_g - e.y) * e.w + (sx_g - e.x)] >> 8) & 0xff);
+                            let pb = int(orig[(sy_b - e.y) * e.w + (sx_b - e.x)] & 0xff);
+                            let lw = int(f * 210.0);
+                            rr = (rr * (256 - lw) + pr * lw) >> 8;
+                            gg = (gg * (256 - lw) + pg * lw) >> 8;
+                            bb = (bb * (256 - lw) + pb * lw) >> 8;
+                        }
+                    }
+                } else if (lvl == GLASS_LIQUID && p.role == proto.ROLE_MENU_BAR && dy_bot >= 0 && dy_bot < 6 * k) {
+                    let f = 1.0 - f64(dy_bot) / f64(6 * k);
+                    let sy_g = max(e.y, min(e.y + e.h - 1, y - int(f * f * f64(6 * k))));
+                    let px_r = orig[(sy_g - e.y) * e.w + (x - e.x)];
+                    let pr = int((px_r >> 16) & 0xff);
+                    let pg = int((px_r >> 8) & 0xff);
+                    let pb = int(px_r & 0xff);
+                    let lw = int(f * 150.0);
+                    rr = (rr * (256 - lw) + pr * lw) >> 8;
+                    gg = (gg * (256 - lw) + pg * lw) >> 8;
+                    bb = (bb * (256 - lw) + pb * lw) >> 8;
                 }
 
-                rr = max(0, min(255, rr + tint_boost + spec));
-                gg = max(0, min(255, gg + tint_boost + spec));
-                bb = max(0, min(255, bb + tint_boost + spec + (spec / 6)));
+                if (lvl >= GLASS_LIQUID_LITE) {
+                    let luma = (rr * 3 + gg * 6 + bb) / 10;
+                    rr = luma + ((rr - luma) * sat_pct) / 100 + meniscus;
+                    gg = luma + ((gg - luma) * sat_pct) / 100 + meniscus;
+                    bb = luma + ((bb - luma) * sat_pct) / 100 + meniscus + 2;
+                    rr = max(0, min(255, rr));
+                    gg = max(0, min(255, gg));
+                    bb = max(0, min(255, bb));
+                }
+
                 let blurred = u32((rr << 16) | (gg << 8) | bb);
-                // Soft edges of the panel let the sharp picture through in proportion
                 this.back[y * w + x] = mix(blurred, this.back[y * w + x], min(256, a * 4));
+            }
+        }
+    }
+
+    // Overlays the crisp diagonal Fresnel specular ring and pointer-reactive sheen
+    // on top of the glass body AFTER compose_window(), never touching opaque icons/text/accents.
+    func glass_finish(p: Window, o_in: Rect) {
+        let lvl = this.glass_level;
+        let k = this.m.scale;
+        let w = this.width;
+        let cr = p.content();
+        let o = o_in;
+        let is_card = (p.role == proto.ROLE_DOCK || p.role == proto.ROLE_MENU);
+        let top_y = cr.y;
+        let bot_y = cr.y + p.height - 1;
+        let corner_r_i = 8 * k;
+        if (p.role == proto.ROLE_DOCK) {
+            top_y = cr.y + max(0, p.height - DOCK_VISIBLE_H * k);
+            bot_y = cr.y + p.height - 6 * k - 1;
+            corner_r_i = 18 * k;
+            let ny0 = max(o.y, top_y);
+            let ny1 = min(o.y + o.h, bot_y + 1);
+            if (ny1 <= ny0) { return; }
+            o = Rect(x: o.x, y: ny0, w: o.w, h: ny1 - ny0);
+        }
+        let corner_r = f64(corner_r_i);
+        let left_x = cr.x;
+        let right_x = cr.x + p.width - 1;
+        let x0f = f64(left_x);
+        let y0f = f64(top_y);
+        let x1f = f64(right_x);
+        let y1f = f64(bot_y);
+        let sheen_r = 110 * k;
+        let sheen_r2 = sheen_r * sheen_r;
+        let do_sheen = (lvl == GLASS_LIQUID);
+        let rim_outer = 1.4 * f64(k);
+        let rim_inner_i = 5 * k;
+        let rim_inner = f64(rim_inner_i);
+
+        for (let y = o.y; y < o.y + o.h; y += 1) {
+            let row = y * w;
+            let prow = (y - cr.y) * p.width - cr.x;
+            let dy_top = y - top_y;
+            let dy_bot = bot_y - y;
+            let in_y_rim = (dy_top < rim_inner_i || dy_bot < rim_inner_i);
+            let in_y_corner = (dy_top < corner_r_i || dy_bot < corner_r_i);
+            let pdy = y - this.py;
+            let pdy2 = pdy * pdy;
+            let sheen_y = do_sheen && (pdy2 < sheen_r2);
+            for (let x = o.x; x < o.x + o.w; x += 1) {
+                let a = int(p.pixels[prow + x] >> 24);
+                // Strictly touch only translucent glass pixels, never opaque icons, text, or 0x2f6fe0 menu rows
+                if (a == 0 || a >= 215) { continue; }
+                let spec = 0;
+
+                if (is_card) {
+                    let dx_l = x - left_x;
+                    let dx_r = right_x - x;
+                    if (in_y_rim || dx_l < rim_inner_i || dx_r < rim_inner_i) {
+                        let dist_in = -1.0;
+                        let nx = 0.0;
+                        let ny = 0.0;
+                        if (in_y_corner && (dx_l < corner_r_i || dx_r < corner_r_i)) {
+                            let sd = 0.0;
+                            sd, nx, ny = this.rrect_sdf(f64(x), f64(y), x0f, y0f, x1f, y1f, corner_r);
+                            dist_in = -sd;
+                        } else {
+                            let m = min(min(dx_l, dx_r), min(dy_top, dy_bot));
+                            dist_in = f64(m);
+                            if (m == dy_top) { ny = -1.0; }
+                            else if (m == dy_bot) { ny = 1.0; }
+                            else if (m == dx_l) { nx = -1.0; }
+                            else { nx = 1.0; }
+                        }
+                        if (dist_in >= 0.0 && dist_in < rim_inner) {
+                            let diag = nx * ny;
+                            let side = 0.42;
+                            if (diag > 0.0) { side = 0.45 + diag * 0.95; }
+                            else if (ny < -0.5) { side = 0.85; }
+                            else if (nx < -0.5) { side = 0.72; }
+                            if (dist_in < rim_outer) {
+                                spec += int(side * 125.0);
+                            } else {
+                                let fi = 1.0 - (dist_in - rim_outer) / (rim_inner - rim_outer);
+                                spec += int(fi * fi * side * 42.0);
+                            }
+                        }
+                    }
+                } else if (p.role == proto.ROLE_MENU_BAR && dy_bot >= 0 && dy_bot <= 1 * k) {
+                    spec += 62;
+                }
+
+                if (sheen_y) {
+                    let pdx = x - this.px;
+                    let pd2 = pdx * pdx + pdy2;
+                    if (pd2 < sheen_r2) {
+                        let sf = 1.0 - f64(pd2) / f64(sheen_r2);
+                        spec += int(sf * sf * 50.0);
+                    }
+                }
+
+                if (spec > 0) {
+                    let cur = this.back[row + x];
+                    let rr = min(255, int((cur >> 16) & 0xff) + spec);
+                    let gg = min(255, int((cur >> 8) & 0xff) + spec);
+                    let bb = min(255, int(cur & 0xff) + spec + (spec / 8));
+                    this.back[row + x] = u32((rr << 16) | (gg << 8) | bb);
+                }
             }
         }
     }

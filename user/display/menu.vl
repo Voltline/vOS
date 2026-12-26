@@ -145,8 +145,8 @@ pub class ContextMenu {
         let c = new paint.Canvas(this.width * k, this.height * k);
         c.scale = k;
         c.clear(0);
-        c.round_rect(0, 0, this.width, this.height, 8.0, u32(0x000000), 32);
-        c.round_rect(1, 1, this.width - 2, this.height - 2, 7.0, u32(0xf6f6f9), 148);
+        c.round_rect(0, 0, this.width, this.height, 8.0, u32(0x000000), 26);
+        c.round_rect(1, 1, this.width - 2, this.height - 2, 7.0, u32(0xf4f6fa), 96);
         let y = PAD;
         let lh = c.line_height(this.font);
         for (let i = 0; i < this.items.len(); i += 1) {

@@ -398,8 +398,8 @@ class Shell {
         let w = this.popup_w;
         let h = this.popup_h;
         let c = this.canvas(w, h);
-        c.round_rect(0, 0, w, h, 6.0, u32(0x000000), 46);
-        c.round_rect(1, 1, w - 2, h - 2, 5.5, u32(0xf4f4f6), 178);
+        c.round_rect(0, 0, w, h, 6.0, u32(0x000000), 28);
+        c.round_rect(1, 1, w - 2, h - 2, 5.5, u32(0xf4f6fa), 96);
         let y = MENU_PAD;
         let items = this.menus[this.open_menu].items;
         for (let i = 0; i < items.len(); i += 1) {
@@ -520,9 +520,9 @@ class Shell {
     func draw_bar() -> error {
         let w = this.bar.width / this.conn.scale;
         let c = this.canvas(w, BAR_H);
-        // Translucent over the window server's blur of what is behind
-        c.round_rect(0, 0, w, BAR_H, 0.0, u32(0xf2f2f4), 150);
-        c.round_rect(0, BAR_H - 1, w, 1, 0.0, u32(0x000000), 40);
+        // Translucent crystal glass over the window server's blur/refraction
+        c.round_rect(0, 0, w, BAR_H, 0.0, u32(0xf4f6fa), 82);
+        c.round_rect(0, BAR_H - 1, w, 1, 0.0, u32(0xffffff), 90);
         // The vOS mark: a rounded square with a "v" cut from it
         c.round_rect(14, 6, 14, 14, 4.0, INK, 230);
         c.line(17.5, 10.0, 21.0, 16.5, 2.0, u32(0xf2f2f4), 255);
@@ -576,8 +576,8 @@ class Shell {
         let c = this.canvas(w, DOCK_H);
         c.clear(0);
         // Plate sits below transparent headroom so idle icons stay at screen_y = H - 70 + PAD
-        c.round_rect(0, HEADROOM, w, PLATE_H, 18.0, u32(0xffffff), 70);
-        c.round_rect(1, HEADROOM + 1, w - 2, PLATE_H - 2, 17.0, u32(0xeef0f4), 120);
+        // Low-alpha clear glass base so the compositor's Liquid Glass refraction & rim shine through
+        c.round_rect(0, HEADROOM, w, PLATE_H, 18.0, u32(0xffffff), 38);
         if (this.items.len() > this.pinned.len() && this.pinned.len() > 0) {
             let sx = this.icon_x(this.pinned.len()) - GAP / 2 - SEPARATOR / 2 - 1;
             c.round_rect(sx, HEADROOM + PAD + 4, 1, ICON - 8, 0.0, u32(0x000000), 60);
