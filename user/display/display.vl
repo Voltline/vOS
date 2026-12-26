@@ -412,6 +412,13 @@ pub class Window {
         return this.conn.send(new proto.Message(this.id, proto.WINDOW_MOVE).arg(x).arg(y));
     }
 
+    // Anchors a menu (ROLE_MENU) at (rel_x, rel_y) pixels relative to parent's content origin;
+    // the server converts to screen coordinates, flips away from edges, and avoids bars.
+    func set_anchor(parent: Window, rel_x: int, rel_y: int) -> error {
+        return this.conn.send(new proto.Message(this.id, proto.WINDOW_SET_ANCHOR)
+            .arg(parent.id).arg(rel_x).arg(rel_y));
+    }
+
     // The menus the menu bar shows while the window is focused: one item per line, as
     // "menu title\titem label\tid" ("-" as the label for a separator). A choice comes as Event.Menu.
     func set_menus(menus: string) -> error {

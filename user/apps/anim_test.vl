@@ -1,0 +1,75 @@
+// anim_test.vl - Unit tests for user/display/anim.vl (Phase 25 Step U1).
+import anim;
+
+extern "C" func fabs(x: f64) -> f64;
+extern "C" func exit(code: i32) -> void;
+
+func fail(msg: string) {
+    println("[TEST] anim_test: FAIL (" + msg + ")");
+    exit(1);
+}
+
+func check_spring(name: string, spec: anim.SpringSpec, max_steps: int) -> f64 {
+    let s = new anim.Spring(0.0, spec);
+    s.set_target(100.0);
+    let peak = 0.0;
+    for (let i = 0; i < max_steps; i += 1) {
+        let v = s.step(1.0 / 60.0);
+        if (v > peak) { peak = v; }
+        if (s.settled) { break; }
+    }
+    if (!s.settled || fabs(s.value - 100.0) > 0.01) {
+        fail(name + " did not converge");
+    }
+    return peak;
+}
+
+func main() {
+    // 1. Analytical springs: underdamped overshoots, critically/overdamped do not
+    let p_under = check_spring("underdamped", anim.spring_response(0.30, 0.55), 180);
+    if (p_under <= 101.0) { fail("underdamped spring did not overshoot"); }
+
+    let p_crit = check_spring("critical", anim.spring_response(0.25, 1.00), 180);
+    if (p_crit > 100.05) { fail("critically damped spring overshot"); }
+
+    let p_over = check_spring("overdamped", anim.spring_response(0.25, 1.60), 240);
+    if (p_over > 100.05) { fail("overdamped spring overshot"); }
+
+    // 2. Interruptible retargeting preserves instantaneous velocity & position
+    let s = new anim.Spring(0.0, anim.spring_smooth());
+    s.set_target(100.0);
+    for (let i = 0; i < 6; i += 1) { let _ = s.step(1.0 / 60.0); }
+    let pos_before = s.value;
+    let vel_before = s.velocity;
+    if (vel_before <= 10.0) { fail("expected positive mid-flight velocity"); }
+    s.set_target(20.0);
+    if (fabs(s.value - pos_before) > 1e-9 || fabs(s.velocity - vel_before) > 1e-9) {
+        fail("retarget did not preserve position and velocity");
+    }
+    for (let i = 0; i < 180; i += 1) { let _ = s.step(1.0 / 60.0); if (s.settled) { break; } }
+    if (!s.settled || fabs(s.value - 20.0) > 0.01) { fail("retargeted spring did not settle at 20"); }
+
+    // 3. CubicBezier endpoints and monotonicity
+    let cb = anim.decelerate();
+    if (fabs(anim.bezier_eval(cb, 0.0) - 0.0) > 1e-6) { fail("bezier(0) != 0"); }
+    if (fabs(anim.bezier_eval(cb, 1.0) - 1.0) > 1e-6) { fail("bezier(1) != 1"); }
+    let prev = 0.0;
+    for (let i = 1; i <= 20; i += 1) {
+        let cur = anim.bezier_eval(cb, f64(i) / 20.0);
+        if (cur < prev - 1e-6) { fail("bezier not monotonic"); }
+        prev = cur;
+    }
+
+    // 4. Linear-light midpoint of black (0x000000) and white (0xffffff) is brighter than 0x808080
+    let mid = anim.mix_color_linear(0x000000, 0xffffff, 0.5);
+    let r = (mid >> 16) & 0xff;
+    if (r < 180 || r > 195) { fail("mix_color_linear midpoint out of range"); }
+
+    // 5. Reduce motion snaps immediately
+    let rm = new anim.Spring(0.0, anim.spring_bouncy());
+    rm.reduce_motion = true;
+    rm.set_target(42.0);
+    if (!rm.settled || fabs(rm.value - 42.0) > 1e-9) { fail("reduce_motion did not snap"); }
+
+    println("[TEST] anim_test: PASS");
+}

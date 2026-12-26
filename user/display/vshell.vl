@@ -18,18 +18,24 @@ import proto;
 import text;
 import paint;
 import settings;
+import anim;
 
 extern "C" func waitpid(pid: i32, status: rawptr<i32>, options: i32) -> i32;
 extern "C" func sin(x: f64) -> f64;
 extern "C" func cos(x: f64) -> f64;
+extern "C" func exp(x: f64) -> f64;
+extern "C" func fabs(x: f64) -> f64;
 
 const BAR_H = 26;
 const ICON = 48;
 const GAP = 10;
 const PAD = 8;
 const LIFT = 6;                 // the Dock floats this far above the bottom edge
-const DOCK_H = ICON + 2 * PAD + LIFT;   // the same padding on every side of the icons
+const HEADROOM = 38;            // transparent space above the Dock for magnified icons & tooltip
+const PLATE_H = ICON + 2 * PAD; // 64 pt visible Dock capsule
+const DOCK_H = HEADROOM + PLATE_H + LIFT;
 const SEPARATOR = 13;           // between the pinned programs and the others
+const MAG_MAX = 0.38;           // max +38% magnification on hover
 
 const INK: u32 = 0x1d1d1f;
 const ACCENT: u32 = 0x2f6fe0;   // the highlighted menu item
@@ -134,6 +140,14 @@ class Shell {
     let popup_w: int;               // its size in points
     let popup_h: int;
     let about: display.Window;
+    // Dock animation state (Phase 25 Step U5)
+    let dock_hover_x: f64;          // -1 when pointer is outside the Dock plate
+    let dock_hover_idx: int;        // hovered Dock item index for tooltip, -1 for none
+    let dock_scales: vector<anim.Spring>;
+    let dock_bounce_app: string;
+    let dock_bounce_t: f64;
+    let dock_last_t: f64;
+    let reduce_motion: bool;
 
     // ---- configuration ----
 
@@ -208,6 +222,62 @@ class Shell {
         return false;
     }
 
+    func sync_dock_springs() {
+        while (this.dock_scales.len() < this.items.len()) {
+            let sp = new anim.Spring(1.0, anim.spring_dock());
+            sp.set_eps(0.005, 0.02);
+            sp.reduce_motion = this.reduce_motion;
+            this.dock_scales.push(sp);
+        }
+        while (this.dock_scales.len() > this.items.len()) {
+            this.dock_scales.pop();
+        }
+    }
+
+    func dock_anim_active() -> bool {
+        if (this.dock_bounce_app.len() > 0) { return true; }
+        for sp in this.dock_scales {
+            if (!sp.settled) { return true; }
+        }
+        return false;
+    }
+
+    func update_dock_targets() {
+        this.sync_dock_springs();
+        let sigma = f64(ICON) * 1.45;
+        let inv2 = 1.0 / (sigma * sigma);
+        for (let i = 0; i < this.items.len(); i += 1) {
+            let tgt = 1.0;
+            if (this.dock_hover_x >= 0.0 && !this.reduce_motion) {
+                let cx = f64(this.icon_x(i)) + f64(ICON) * 0.5;
+                let dx = this.dock_hover_x - cx;
+                tgt = 1.0 + MAG_MAX * exp(-(dx * dx) * inv2);
+            }
+            this.dock_scales[i].set_target(tgt);
+        }
+    }
+
+    func step_dock_anims(dt: f64) -> bool {
+        this.sync_dock_springs();
+        let changed = false;
+        for sp in this.dock_scales {
+            if (!sp.settled) {
+                let prev = sp.value;
+                let next = sp.step(dt);
+                if (fabs(next - prev) > 0.001 || sp.settled) { changed = true; }
+            }
+        }
+        if (this.dock_bounce_app.len() > 0) {
+            this.dock_bounce_t += dt;
+            if (this.running(this.dock_bounce_app) || this.dock_bounce_t >= 1.1 || this.reduce_motion) {
+                this.dock_bounce_app = "";
+                this.dock_bounce_t = 0.0;
+            }
+            changed = true;
+        }
+        return changed;
+    }
+
     func dock_width() -> int {
         let n = this.items.len();
         let w = 2 * PAD + n * ICON + max(0, n - 1) * GAP;
@@ -222,7 +292,7 @@ class Shell {
     }
 
     func item_at(x: int, y: int) -> int {
-        if (y < PAD || y >= PAD + ICON) { return -1; }
+        if (y < HEADROOM + PAD || y >= HEADROOM + PAD + ICON) { return -1; }
         for (let i = 0; i < this.items.len(); i += 1) {
             let ix = this.icon_x(i);
             if (x >= ix && x < ix + ICON) { return i; }
@@ -238,6 +308,10 @@ class Shell {
         }
         if (mine.len() == 0) {
             if (item.command.len() == 0) { return; }
+            if (!this.reduce_motion) {
+                this.dock_bounce_app = item.app_id;
+                this.dock_bounce_t = 0.0;
+            }
             let _, err = os.start(item.command, nil, nil);
             if (err != nil) { eprintln("vshell:", err); }
             return;
@@ -350,6 +424,20 @@ class Shell {
     // The pointer moved over one of the shell's windows, to (x, y) in its pixels
     func pointer(win: int, x: int, y: int) -> error {
         let k = this.conn.scale;
+        if (win == this.dock.id) {
+            let px = x / k;
+            let py = y / k;
+            if (py >= HEADROOM && py < HEADROOM + PLATE_H) {
+                this.dock_hover_x = f64(px);
+                this.dock_hover_idx = this.item_at(px, py);
+                this.update_dock_targets();
+            } else if (this.dock_hover_x >= 0.0) {
+                this.dock_hover_x = -1.0;
+                this.dock_hover_idx = -1;
+                this.update_dock_targets();
+            }
+            return nil;
+        }
         if (this.popup != nil && win == this.popup.id) {
             let i = this.popup_item(x / k, y / k);
             if (i != this.hover) { this.hover = i; try this.draw_popup(); }
@@ -480,25 +568,49 @@ class Shell {
 
     func draw_dock() -> error {
         let k = this.conn.scale;
+        this.sync_dock_springs();
         let w = this.dock_width();
-        if (w * k != this.dock.width) { try this.dock.resize(w * k, DOCK_H * k); }
+        if (w * k != this.dock.width || DOCK_H * k != this.dock.height) {
+            try this.dock.resize(w * k, DOCK_H * k);
+        }
         let c = this.canvas(w, DOCK_H);
-        let plate = DOCK_H - LIFT;
-        c.round_rect(0, 0, w, plate, 18.0, u32(0xffffff), 70);
-        c.round_rect(1, 1, w - 2, plate - 2, 17.0, u32(0xeef0f4), 120);
+        c.clear(0);
+        // Plate sits below transparent headroom so idle icons stay at screen_y = H - 70 + PAD
+        c.round_rect(0, HEADROOM, w, PLATE_H, 18.0, u32(0xffffff), 70);
+        c.round_rect(1, HEADROOM + 1, w - 2, PLATE_H - 2, 17.0, u32(0xeef0f4), 120);
         if (this.items.len() > this.pinned.len() && this.pinned.len() > 0) {
             let sx = this.icon_x(this.pinned.len()) - GAP / 2 - SEPARATOR / 2 - 1;
-            c.round_rect(sx, PAD + 4, 1, ICON - 8, 0.0, u32(0x000000), 60);
+            c.round_rect(sx, HEADROOM + PAD + 4, 1, ICON - 8, 0.0, u32(0x000000), 60);
         }
         for (let i = 0; i < this.items.len(); i += 1) {
             let item = this.items[i];
             let x = this.icon_x(i);
-            draw_icon(c, this, item.app_id, x, PAD);
-            if (i == this.pressed) { c.round_rect(x, PAD, ICON, ICON, 11.0, u32(0x000000), 70); }
+            let sc = this.dock_scales[i].value;
+            let lift = int((sc - 1.0) * f64(ICON) * 0.72 + 0.5);
+            if (item.app_id == this.dock_bounce_app) {
+                let p = this.dock_bounce_t;
+                let decay = exp(-p * 2.2);
+                lift += int(fabs(sin(p * 11.0)) * 18.0 * decay + 0.5);
+            }
+            let iy = HEADROOM + PAD - lift;
+            draw_icon(c, this, item.app_id, x, iy);
+            if (i == this.pressed) { c.round_rect(x, iy, ICON, ICON, 11.0, u32(0x000000), 70); }
             if (this.running(item.app_id)) {
                 // Centred in the padding below the icon
-                c.disc(f64(x) + f64(ICON) / 2.0, f64(PAD + ICON) + f64(PAD) / 2.0, 1.8, u32(0x2a2a2e), 220);
+                c.disc(f64(x) + f64(ICON) / 2.0, f64(HEADROOM + PAD + ICON) + f64(PAD) / 2.0, 1.8, u32(0x2a2a2e), 220);
             }
+        }
+        // Floating glass tooltip pill above hovered Dock icon
+        if (this.dock_hover_idx >= 0 && this.dock_hover_idx < this.items.len()) {
+            let item = this.items[this.dock_hover_idx];
+            let tw = c.text_width(this.sans, item.label) + 18;
+            let th = 22;
+            let tx = this.icon_x(this.dock_hover_idx) + ICON / 2 - tw / 2;
+            if (tx < 2) { tx = 2; }
+            if (tx + tw > w - 2) { tx = w - 2 - tw; }
+            let ty = 6;
+            c.round_rect(tx, ty, tw, th, 7.0, u32(0x1e2028), 195);
+            let _ = c.text(this.sans, tx + 9, ty + (th - c.line_height(this.sans)) / 2, u32(0xffffff), 245, item.label);
         }
         this.dock.pixels().span().copy_from(c.px.span());
         return this.dock.present();
@@ -507,9 +619,16 @@ class Shell {
     // ---- the main loop ----
 
     func run() -> error {
+        this.dock_hover_x = -1.0;
+        this.dock_hover_idx = -1;
+        this.dock_last_t = anim.now_sec();
         while (true) {
             let wait = int((60 - std.time() % 60) * 1000);
+            if (this.dock_anim_active()) { wait = 16; }
             let events = try this.conn.events(wait);
+            let now_t = anim.now_sec();
+            let dt = now_t - this.dock_last_t;
+            this.dock_last_t = now_t;
             let bar_dirty = false;
             let dock_dirty = false;
             for ev in events {
@@ -550,6 +669,12 @@ class Shell {
                     case PointerEnter(win, x, y) { try this.pointer(win, x, y); }
                     case PointerMotion(win, x, y) { try this.pointer(win, x, y); }
                     case PointerLeave(win) {
+                        if (win == this.dock.id && (this.dock_hover_x >= 0.0 || this.dock_hover_idx >= 0)) {
+                            this.dock_hover_x = -1.0;
+                            this.dock_hover_idx = -1;
+                            this.update_dock_targets();
+                            dock_dirty = true;
+                        }
                         if (this.popup != nil && win == this.popup.id && this.hover >= 0) {
                             this.hover = -1;
                             try this.draw_popup();
@@ -579,6 +704,7 @@ class Shell {
             }
             if (std.time() / 60 != this.minute) { bar_dirty = true; }
             if (this.update_items()) { dock_dirty = true; }
+            if (this.step_dock_anims(dt)) { dock_dirty = true; }
             if (bar_dirty) { try this.draw_bar(); }
             if (dock_dirty) { try this.draw_dock(); }
             // Programs the Dock started

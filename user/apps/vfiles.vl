@@ -8,6 +8,16 @@ import display;
 import proto;
 import text;
 import paint;
+import anim;
+import menu;
+
+const CTX_OPEN      = 1;
+const CTX_OPEN_EDIT = 2;
+const CTX_OPEN_VIEW = 3;
+const CTX_COPY_PATH = 4;
+const CTX_TOGGLE_VIEW   = 10;
+const CTX_TOGGLE_HIDDEN = 11;
+const CTX_OPEN_TERM     = 12;
 
 extern "C" func waitpid(pid: i32, status: rawptr<i32>, options: i32) -> i32;
 extern "C" func malloc(n: u64) -> rawptr<byte>;
@@ -890,8 +900,14 @@ func start() -> error {
         println("vfiles: ready");
     }
 
+    let scroll_anim = new anim.Spring(0.0, anim.spring_snappy());
+    scroll_anim.set_eps(0.5, 1.0);
+    let last_t = anim.now_sec();
+    let ctx = new menu.ContextMenu(conn, fm.sans);
+
     while (limit < 0 || std.time() - began < limit) {
         let wait = 250;
+        if (!scroll_anim.settled) { wait = 16; }
         if (limit >= 0) {
             let left = (limit - (std.time() - began)) * 1000;
             if (left <= 0) { break; }
@@ -901,35 +917,111 @@ func start() -> error {
         let st: i32 = 0;
         unsafe { while (waitpid(-1, addr_of(st), 1) > 0) { } }
         let dirty = false;
+        let now_t = anim.now_sec();
+        let dt = now_t - last_t;
+        last_t = now_t;
         for ev in events {
             match ev {
-                case Close(_) { return nil; }
-                case Configure(_, w, h) {
-                    let nw = imax(MIN_W * k, w);
-                    let nh = imax(MIN_H * k, h);
+                case Close(w) {
+                    if (ctx.owns(w)) { ctx.close(); }
+                    else { return nil; }
+                }
+                case Configure(w, cw, ch) {
+                    if (ctx.owns(w)) { continue; }
+                    let nw = imax(MIN_W * k, cw);
+                    let nh = imax(MIN_H * k, ch);
                     if (nw != win.width || nh != win.height) {
                         try win.resize(nw, nh);
                         fm.clamp_scroll();
+                        scroll_anim.snap(f64(fm.scroll));
                         dirty = true;
                     }
                 }
-                case PointerButton(_, button, pressed, x, y) {
-                    if (button == proto.BTN_LEFT && pressed) {
-                        if (fm.handle_click(x / k, y / k)) { dirty = true; }
+                case PointerMotion(w, x, y) {
+                    if (ctx.owns(w)) { ctx.on_motion(x, y); }
+                }
+                case PointerButton(w, button, pressed, x, y) {
+                    if (ctx.owns(w)) {
+                        let cid = ctx.on_button(button, pressed, x, y);
+                        if (cid == CTX_OPEN && fm.selected >= 0) { fm.open_entry(fm.selected); dirty = true; }
+                        else if (cid == CTX_OPEN_EDIT && fm.selected >= 0 && !fm.cap_mode) {
+                            let _, _ = os.start(["vedit", fm.entries[fm.selected].path], nil, nil);
+                        } else if (cid == CTX_OPEN_VIEW && fm.selected >= 0 && !fm.cap_mode) {
+                            let e = fm.entries[fm.selected];
+                            unsafe { let _ = vos_cap_spawn_vview_fd(e.path, e.name); }
+                        } else if (cid == CTX_COPY_PATH && fm.selected >= 0) {
+                            let _ = conn.set_clipboard(fm.entries[fm.selected].path);
+                            fm.status_note = "Path copied";
+                            dirty = true;
+                        } else if (cid == CTX_TOGGLE_VIEW) {
+                            fm.icon_view = !fm.icon_view; fm.clamp_scroll(); scroll_anim.snap(f64(fm.scroll)); dirty = true;
+                        } else if (cid == CTX_TOGGLE_HIDDEN) {
+                            fm.show_hidden = !fm.show_hidden; fm.load_dir(fm.cwd, false); dirty = true;
+                        } else if (cid == CTX_OPEN_TERM && !fm.cap_mode) {
+                            let _, _ = os.start(["vterm"], nil, nil);
+                        }
+                        continue;
+                    }
+                    if (button == proto.BTN_RIGHT && pressed && !fm.cap_mode) {
+                        let idx = fm.hit_item(x / k, y / k);
+                        let items = vector<menu.MenuItem>();
+                        if (idx >= 0) {
+                            fm.selected = idx;
+                            dirty = true;
+                            items.push(menu.item("Open", CTX_OPEN));
+                            if (!fm.entries[idx].is_dir) {
+                                items.push(menu.item("Open in vedit", CTX_OPEN_EDIT));
+                                if (fm.entries[idx].is_img) { items.push(menu.item("Open in vview", CTX_OPEN_VIEW)); }
+                            }
+                            items.push(menu.separator());
+                            items.push(menu.item("Copy Path", CTX_COPY_PATH));
+                        } else {
+                            items.push(menu.item("Toggle Icon / List View", CTX_TOGGLE_VIEW));
+                            items.push(menu.item("Show / Hide Hidden Files", CTX_TOGGLE_HIDDEN));
+                            items.push(menu.separator());
+                            items.push(menu.item("Open Terminal", CTX_OPEN_TERM));
+                        }
+                        ctx.open(win, x, y, items);
+                    } else if (button == proto.BTN_LEFT && pressed) {
+                        if (ctx.is_open()) { ctx.close(); }
+                        if (fm.handle_click(x / k, y / k)) {
+                            scroll_anim.snap(f64(fm.scroll));
+                            dirty = true;
+                        }
                     }
                 }
                 case Scroll(_, _, dy) {
-                    let before = fm.scroll;
-                    fm.scroll -= dy * 28;
-                    fm.clamp_scroll();
-                    if (fm.scroll != before) { dirty = true; }
+                    let target = scroll_anim.target - f64(dy * 56);
+                    let ms = f64(fm.max_scroll());
+                    if (target < 0.0) { target = 0.0; }
+                    if (target > ms) { target = ms; }
+                    scroll_anim.set_target(target);
                 }
-                case Key(_, code, pressed, _, _) {
+                case Key(w, code, pressed, _, _) {
+                    if (ctx.owns(w)) {
+                        let cid = ctx.on_key(code, pressed);
+                        if (cid == CTX_OPEN && fm.selected >= 0) { fm.open_entry(fm.selected); dirty = true; }
+                        else if (cid == CTX_COPY_PATH && fm.selected >= 0) {
+                            let _ = conn.set_clipboard(fm.entries[fm.selected].path);
+                        }
+                        continue;
+                    }
                     if (pressed) {
-                        if (fm.handle_key(code)) { dirty = true; }
+                        if (fm.handle_key(code)) {
+                            scroll_anim.snap(f64(fm.scroll));
+                            dirty = true;
+                        }
                     }
                 }
                 default { }
+            }
+        }
+        if (!scroll_anim.settled) {
+            let next_s = int(scroll_anim.step(dt) + 0.5);
+            if (next_s != fm.scroll) {
+                fm.scroll = next_s;
+                fm.clamp_scroll();
+                dirty = true;
             }
         }
         if (dirty) { try fm.draw(); }

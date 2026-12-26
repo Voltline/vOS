@@ -8,6 +8,8 @@ import display;
 import proto;
 import text;
 import paint;
+import anim;
+import menu;
 
 const DEFAULT_W = 740;
 const DEFAULT_H = 520;
@@ -600,8 +602,14 @@ func start() -> error {
     try ed.draw();
     println("vedit: ready");
 
+    let scroll_anim = new anim.Spring(0.0, anim.spring_snappy());
+    scroll_anim.set_eps(0.5, 1.0);
+    let last_t = anim.now_sec();
+    let ctx = new menu.ContextMenu(conn, ed.sans);
+
     while (limit < 0 || std.time() - began < limit) {
         let wait = 250;
+        if (!scroll_anim.settled) { wait = 16; }
         if (limit >= 0) {
             let left = (limit - (std.time() - began)) * 1000;
             if (left <= 0) { break; }
@@ -609,15 +617,23 @@ func start() -> error {
         }
         let events = try conn.events(wait);
         let dirty = false;
+        let now_t = anim.now_sec();
+        let dt = now_t - last_t;
+        last_t = now_t;
         for ev in events {
             match ev {
-                case Close(_) { return nil; }
-                case Configure(_, w, h) {
-                    let nw = imax(MIN_W * k, w);
-                    let nh = imax(MIN_H * k, h);
+                case Close(w) {
+                    if (ctx.owns(w)) { ctx.close(); }
+                    else { return nil; }
+                }
+                case Configure(w, cw, ch) {
+                    if (ctx.owns(w)) { continue; }
+                    let nw = imax(MIN_W * k, cw);
+                    let nh = imax(MIN_H * k, ch);
                     if (nw != win.width || nh != win.height) {
                         try win.resize(nw, nh);
                         ed.clamp_scroll();
+                        scroll_anim.snap(f64(ed.scroll_y));
                         dirty = true;
                     }
                 }
@@ -629,11 +645,39 @@ func start() -> error {
                     if (txt.len() > 0) {
                         ed.insert_text(txt);
                         ed.status = f"Pasted {txt.len()} chars";
+                        scroll_anim.snap(f64(ed.scroll_y));
                         dirty = true;
                     }
                 }
-                case PointerButton(_, button, pressed, x, y) {
-                    if (button == proto.BTN_LEFT) {
+                case PointerMotion(w, x, y) {
+                    if (ctx.owns(w)) { ctx.on_motion(x, y); continue; }
+                    if (ed.dragging) {
+                        let l, c = ed.pos_from_point(x / k, y / k);
+                        ed.cur_l = l;
+                        ed.cur_c = c;
+                        ed.sel_on = (ed.anc_l != l || ed.anc_c != c);
+                        dirty = true;
+                    }
+                }
+                case PointerButton(w, button, pressed, x, y) {
+                    if (ctx.owns(w)) {
+                        let cid = ctx.on_button(button, pressed, x, y);
+                        if (cid >= 0 && ed.run_menu(cid)) { dirty = true; }
+                        continue;
+                    }
+                    if (button == proto.BTN_RIGHT && pressed) {
+                        let items = [
+                            menu.item_key("Cut", "Ctrl+X", MENU_CUT),
+                            menu.item_key("Copy", "Ctrl+C", MENU_COPY),
+                            menu.item_key("Paste", "Ctrl+V", MENU_PASTE),
+                            menu.separator(),
+                            menu.item_key("Select All", "Ctrl+A", MENU_SELECT_ALL),
+                            menu.separator(),
+                            menu.item_key("Save", "Ctrl+S", MENU_SAVE),
+                        ];
+                        ctx.open(win, x, y, items);
+                    } else if (button == proto.BTN_LEFT) {
+                        if (pressed && ctx.is_open()) { ctx.close(); }
                         let px = x / k;
                         let py = y / k;
                         if (pressed) {
@@ -655,29 +699,37 @@ func start() -> error {
                         }
                     }
                 }
-                case PointerMotion(_, x, y) {
-                    if (ed.dragging) {
-                        let l, c = ed.pos_from_point(x / k, y / k);
-                        ed.cur_l = l;
-                        ed.cur_c = c;
-                        ed.sel_on = (ed.anc_l != l || ed.anc_c != c);
-                        dirty = true;
-                    }
-                }
                 case Scroll(_, _, dy) {
-                    let before = ed.scroll_y;
-                    ed.scroll_y -= dy * ed.line_h * 3;
-                    ed.clamp_scroll();
-                    if (ed.scroll_y != before) { dirty = true; }
+                    let target = scroll_anim.target - f64(dy * ed.line_h * 3);
+                    let max_y = f64(imax(0, ed.lines.len() * ed.line_h - imax(1, ed.win_h() - TOOLBAR_H - STATUS_H)));
+                    if (target < 0.0) { target = 0.0; }
+                    if (target > max_y) { target = max_y; }
+                    scroll_anim.set_target(target);
                 }
-                case Key(_, code, pressed, ch, mods) {
+                case Key(w, code, pressed, ch, mods) {
+                    if (ctx.owns(w)) {
+                        let cid = ctx.on_key(code, pressed);
+                        if (cid >= 0 && ed.run_menu(cid)) { dirty = true; }
+                        continue;
+                    }
                     if (pressed) {
                         let changed, quit = ed.handle_key(code, ch, mods);
                         if (quit) { return nil; }
-                        if (changed) { dirty = true; }
+                        if (changed) {
+                            scroll_anim.snap(f64(ed.scroll_y));
+                            dirty = true;
+                        }
                     }
                 }
                 default { }
+            }
+        }
+        if (!scroll_anim.settled) {
+            let next_y = int(scroll_anim.step(dt) + 0.5);
+            if (next_y != ed.scroll_y) {
+                ed.scroll_y = next_y;
+                ed.clamp_scroll();
+                dirty = true;
             }
         }
         if (dirty) { try ed.draw(); }

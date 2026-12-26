@@ -1,0 +1,242 @@
+// menu.vl - Shared system context menu component (ROLE_MENU + WINDOW_SET_ANCHOR).
+// Renders a frosted rounded popup with separators, disabled items, right-aligned
+// shortcut hints, keyboard navigation, and opaque 0x2f6fe0 hover selection capsule.
+
+import display;
+import proto;
+import paint;
+import text;
+
+pub const ITEM_H = 22;
+pub const SEP_H = 9;
+pub const PAD = 5;
+pub const INK = 0x1d1d1f;
+pub const MUTED = 0x76767a;
+pub const ACCENT = 0x2f6fe0;
+
+pub const KEY_ESC = 1;
+pub const KEY_ENTER = 28;
+pub const KEY_UP = 103;
+pub const KEY_DOWN = 108;
+
+pub class MenuItem {
+    let label: string;
+    let shortcut: string;
+    let id: int;
+    let enabled: bool;
+    let separator: bool;
+
+    MenuItem(label: string, shortcut: string, id: int, enabled: bool, separator: bool) {
+        this.label = label;
+        this.shortcut = shortcut;
+        this.id = id;
+        this.enabled = enabled;
+        this.separator = separator;
+    }
+}
+
+pub func item(label: string, id: int) -> MenuItem {
+    return new MenuItem(label, "", id, true, false);
+}
+
+pub func item_key(label: string, shortcut: string, id: int) -> MenuItem {
+    return new MenuItem(label, shortcut, id, true, false);
+}
+
+pub func item_disabled(label: string, id: int) -> MenuItem {
+    return new MenuItem(label, "", id, false, false);
+}
+
+pub func separator() -> MenuItem {
+    return new MenuItem("-", "", -1, false, true);
+}
+
+pub class ContextMenu {
+    let conn: display.Connection;
+    let font: text.Font;
+    let win: display.Window;
+    let items: vector<MenuItem>;
+    let width: int;
+    let height: int;
+    let hover: int;
+
+    ContextMenu(conn: display.Connection, font: text.Font) {
+        this.conn = conn;
+        this.font = font;
+        this.win = nil;
+        this.items = vector<MenuItem>();
+        this.width = 160;
+        this.height = 32;
+        this.hover = -1;
+    }
+
+    func is_open() -> bool {
+        return this.win != nil;
+    }
+
+    func owns(win_id: int) -> bool {
+        return this.win != nil && win_id == this.win.id;
+    }
+
+    func close() {
+        if (this.win != nil) {
+            let _ = this.win.destroy();
+            this.win = nil;
+        }
+        this.hover = -1;
+    }
+
+    func open(parent: display.Window, rel_x: int, rel_y: int, items: vector<MenuItem>) {
+        this.close();
+        if (items.len() == 0) { return; }
+        this.items = items;
+        let k = this.conn.scale;
+        let probe = new paint.Canvas(1, 1);
+        probe.scale = 1;
+
+        let max_w = 136;
+        let h = PAD * 2;
+        for it in this.items {
+            if (it.separator) {
+                h += SEP_H;
+            } else {
+                let lw = probe.text_width(this.font, it.label) + 28;
+                if (it.shortcut.len() > 0) {
+                    lw += probe.text_width(this.font, it.shortcut) + 20;
+                }
+                if (lw > max_w) { max_w = lw; }
+                h += ITEM_H;
+            }
+        }
+        this.width = max_w;
+        this.height = h;
+        this.hover = -1;
+
+        let w, err = this.conn.create_window(max_w * k, h * k, "menu");
+        if (err != nil || w == nil) { return; }
+        this.win = w;
+        let _ = w.set_scale(k);
+        let _ = w.set_role(proto.ROLE_MENU);
+        let _ = w.set_alpha(true);
+        let _ = w.set_anchor(parent, rel_x, rel_y);
+        this.draw();
+    }
+
+    func item_at(py: int) -> int {
+        let y = PAD;
+        for (let i = 0; i < this.items.len(); i += 1) {
+            let it = this.items[i];
+            if (it.separator) {
+                y += SEP_H;
+            } else {
+                if (py >= y && py < y + ITEM_H) {
+                    if (it.enabled) { return i; }
+                    return -1;
+                }
+                y += ITEM_H;
+            }
+        }
+        return -1;
+    }
+
+    func draw() {
+        if (this.win == nil) { return; }
+        let k = this.conn.scale;
+        let c = new paint.Canvas(this.width * k, this.height * k);
+        c.scale = k;
+        c.clear(0);
+        c.round_rect(0, 0, this.width, this.height, 8.0, u32(0x000000), 32);
+        c.round_rect(1, 1, this.width - 2, this.height - 2, 7.0, u32(0xf6f6f9), 148);
+        let y = PAD;
+        let lh = c.line_height(this.font);
+        for (let i = 0; i < this.items.len(); i += 1) {
+            let it = this.items[i];
+            if (it.separator) {
+                c.round_rect(10, y + SEP_H / 2, this.width - 20, 1, 0.0, u32(0x000000), 30);
+                y += SEP_H;
+            } else {
+                let text_col = u32(INK);
+                let text_a = 255;
+                if (!it.enabled) {
+                    text_col = u32(MUTED);
+                    text_a = 170;
+                }
+                if (i == this.hover && it.enabled) {
+                    c.round_rect(5, y, this.width - 10, ITEM_H, 5.0, u32(ACCENT), 255);
+                    text_col = u32(0xffffff);
+                    text_a = 255;
+                }
+                let ty = y + (ITEM_H - lh) / 2;
+                let _ = c.text(this.font, 14, ty, text_col, text_a, it.label);
+                if (it.shortcut.len() > 0) {
+                    let sw = c.text_width(this.font, it.shortcut);
+                    let sc = u32(MUTED);
+                    let sa = 190;
+                    if (i == this.hover && it.enabled) { sc = u32(0xffffff); sa = 220; }
+                    let _ = c.text(this.font, this.width - 14 - sw, ty, sc, sa, it.shortcut);
+                }
+                y += ITEM_H;
+            }
+        }
+        this.win.pixels().span().copy_from(c.px.span());
+        this.win.damage_rect(0, 0, this.win.width, this.win.height);
+        let _ = this.win.present();
+    }
+
+    func on_motion(x: int, y: int) {
+        if (this.win == nil) { return; }
+        let k = this.conn.scale;
+        let idx = this.item_at(y / k);
+        if (idx != this.hover) {
+            this.hover = idx;
+            this.draw();
+        }
+    }
+
+    // Returns chosen item id (>= 0), or -1 if nothing selected.
+    func on_button(button: int, pressed: bool, x: int, y: int) -> int {
+        if (this.win == nil) { return -1; }
+        if (button != proto.BTN_LEFT || !pressed) { return -1; }
+        let k = this.conn.scale;
+        let idx = this.item_at(y / k);
+        let id = -1;
+        if (idx >= 0 && idx < this.items.len() && this.items[idx].enabled) {
+            id = this.items[idx].id;
+        }
+        this.close();
+        return id;
+    }
+
+    // Returns chosen item id (>= 0), or -1 if still open / cancelled.
+    func on_key(code: int, pressed: bool) -> int {
+        if (this.win == nil || !pressed) { return -1; }
+        if (code == KEY_ESC) {
+            this.close();
+            return -1;
+        }
+        if (code == KEY_ENTER) {
+            if (this.hover >= 0 && this.hover < this.items.len() && this.items[this.hover].enabled) {
+                let id = this.items[this.hover].id;
+                this.close();
+                return id;
+            }
+            this.close();
+            return -1;
+        }
+        if (code == KEY_DOWN || code == KEY_UP) {
+            let dir = 1;
+            if (code == KEY_UP) { dir = -1; }
+            let n = this.items.len();
+            let cur = this.hover;
+            for (let step = 0; step < n; step += 1) {
+                cur = (cur + dir + n) % n;
+                if (!this.items[cur].separator && this.items[cur].enabled) {
+                    this.hover = cur;
+                    this.draw();
+                    break;
+                }
+            }
+        }
+        return -1;
+    }
+}

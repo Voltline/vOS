@@ -60,6 +60,8 @@ pub const WINDOW_SET_SCALE = 10;    // pixels per point the buffers are drawn at
 pub const WINDOW_MOVE = 11;     // x, y on the screen: places a menu (ROLE_MENU only)
 pub const WINDOW_SET_MENUS = 12;    // the program's menus for the menu bar, one item per line:
                                     // menu title TAB item label TAB item id (label "-": a separator)
+pub const WINDOW_SET_ANCHOR = 13;   // parent window id, rel_x, rel_y: anchors a ROLE_MENU relative
+                                    // to parent's content origin and clamps/flips on screen
 
 // Window roles. The shell's bars have no frame, stay above other windows, never take the
 // keyboard, and keep normal windows out of the screen edge they sit on.

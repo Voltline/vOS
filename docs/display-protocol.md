@@ -131,6 +131,7 @@ The error codes are:
 | 10 | `SET_SCALE` | pixels per point the buffers are drawn at, 1 to 4 (1 at first) |
 | 11 | `MOVE` | x, y on the screen, in pixels: places a menu (role 4 only) |
 | 12 | `SET_MENUS` | the program's menus for the menu bar: one item per line, "menu title TAB item label TAB item id"; the label "-" is a separator |
+| 13 | `SET_ANCHOR` | parent window id, rel_x, rel_y (pixels relative to parent content origin): anchors a menu (role 4 only), flipping/clamping away from screen edges and bars |
 
 Attach, damage, and frame requests take effect together at the next `COMMIT`.
 

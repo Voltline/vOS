@@ -156,10 +156,10 @@ To move beyond flat CPU translucency and prepare the visual foundation for **Vis
 
 | Step | Work | Key Outcome |
 |---|---|---|
-| **U1** | `anim.vl` + `vos_anim.h` + unit tests | Analytical springs, retargeting, cubic Bezier, linear-light color, demand-driven clock |
-| **U2** | Scroll direction detection + `desktop.conf` / `vprefs` Pointer & Scroll + smooth scrolling | Instant natural/traditional toggle + inertial scroll in `vfiles`/`vedit`/`vterm` |
-| **U3** | Context menu `SET_ANCHOR` + `menu.vl` + full-desktop menus | Clamped, animated right-click menus across desktop, Dock, `vfiles`, `vedit`, `vterm`, `vview` |
-| **U4** | Compositor-level animations in `vdisplay.vl` | Open/close/minimize/zoom/focus/`Alt+Tab`/menu/wallpaper/greeter motion; 0% idle CPU |
-| **U5** | Dock magnification wave, launch bounce, reorder + app control animations | Signature macOS Dock feel and animated controls across `vshell`/`vfiles`/`vedit`/`vprefs` |
+| **U1** | `anim.vl` + `vos_anim.h` + unit tests (**Done — Milestone A**) | Analytical springs, retargeting, cubic Bezier, linear-light color, demand-driven clock |
+| **U2** | Scroll direction detection + `desktop.conf` / `vprefs` Pointer & Scroll + smooth scrolling (**Done — Milestone A**) | Instant natural/traditional toggle + inertial scroll in `vfiles`/`vedit` |
+| **U3** | Context menu `SET_ANCHOR` + `menu.vl` + app menus (**Milestone A: `vfiles`/`vedit` wired; `vterm`/`vview` next**) | Clamped right-click menus with opaque accent highlight |
+| **U4** | Compositor-level animations in `vdisplay.vl` (**Milestone A: open fade-in + wallpaper crossfade; close/minimize ghost next**) | Demand-driven 60 Hz timer; 0% idle CPU |
+| **U5** | Dock wave lift, floating glass tooltip, launch bounce (**Done — Milestone A; icon bitmap scaling optional**) | Signature macOS Dock feel with compatible transparent headroom |
 | **U6** | System-level Drag & Drop protocol + cross-app flows (with Capsicum fd handoff) | `vfiles` -> `vedit`/`vview`/`vterm`/folders/Dock, text drag, spring-back on reject |
-| **U7** | Vitra-backed `vdisplay` compositor + 4-tier Liquid Glass (`solid` -> `frosted` -> `liquid_lite` -> `liquid`) + `glass_level` setting | Live-switchable Liquid Glass across Dock, menu bar, menus, sidebars, and Visor defaults |
+| **U7** | 4-tier Liquid Glass (`solid` -> `frosted` -> `liquid_lite` -> `liquid`) + `glass_level` setting (**Done in CPU compositor — Milestone A; Vitra Virgl compositor next**) | Live-switchable Liquid Glass (SDF edge refraction, chromatic dispersion, Fresnel rim, pointer sheen) |

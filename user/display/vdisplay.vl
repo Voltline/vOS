@@ -14,6 +14,7 @@ import keymap;
 import text;
 import image;
 import settings;
+import anim;
 
 extern "C" func lseek(fd: i32, offset: i64, whence: i32) -> i64;
 extern "C" func sqrt(x: f64) -> f64;
@@ -32,6 +33,9 @@ const VOSFB_FLUSH_ASYNC: u32 = 1;
 const EVIOCGABS_X: u64 = 0x80184540;
 const EVIOCGABS_Y: u64 = 0x80184541;
 const EVIOCGBIT_ABS: u64 = 0x80084523;
+const EVIOCGBIT_REL: u64 = 0x80084522;
+const EVIOCGNAME: u64 = 0x80404506;
+const EVIOCGPROP: u64 = 0x80084509;
 
 const EV_SYN = 0;
 const EV_KEY = 1;
@@ -41,6 +45,14 @@ const REL_X = 0;
 const REL_Y = 1;
 const REL_HWHEEL = 6;
 const REL_WHEEL = 8;
+const REL_WHEEL_HI_RES = 11;
+const REL_HWHEEL_HI_RES = 12;
+
+const GLASS_SOLID = 0;
+const GLASS_FROSTED = 1;
+const GLASS_LIQUID_LITE = 2;
+const GLASS_LIQUID = 3;
+const DOCK_VISIBLE_H = 70; // bottom Dock plate + lift height (points), above transparent headroom
 // Sessions (vsession sends SET_ACTIVE_SESSION): until the first, every window is shown
 const ALL_SESSIONS = -2;
 const GREETER = -1;     // the login and lock screen's desk
@@ -276,6 +288,7 @@ class Window {
     let frame_requests: vector<int>;   // callbacks of the next commit
     let frame_waiting: vector<int>;    // callbacks of committed content, done at the next frame
     let menus: string;                 // for the menu bar, from WINDOW_SET_MENUS
+    let open_t: f64;                   // 0..1 open fade-in animation progress
 
     func normal() -> bool { return this.role == proto.ROLE_NORMAL; }
 
@@ -400,6 +413,10 @@ class Input {
     let file: os.File;
     let fd: int;
     let absolute: bool;
+    let is_trackpad: bool;
+    let has_hi_res: bool;
+    let hi_wheel: int;
+    let hi_hwheel: int;
     let min_x: int;
     let max_x: int;
     let min_y: int;
@@ -414,6 +431,13 @@ class Server {
     let screen: sys.Mapping;
     let back: vector<u32>;
     let wallpaper: vector<u32>;
+    let old_wallpaper: vector<u32>;
+    let wp_fade: f64;               // 1.0 when settled, 0..1 while crossfading wallpaper
+    let glass_level: int;           // GLASS_SOLID..GLASS_LIQUID
+    let reduce_motion: bool;
+    let scroll_natural_mouse: bool;
+    let scroll_natural_trackpad: bool;
+    let anim_last_ns: i64;
     let wallpaper_path: string;     // the picture it shows, from desktop.conf; "" for the painted one
     let wallpaper_image: image.Image;
     let title_font: text.Font;
@@ -600,7 +624,21 @@ class Server {
             dev.file = file;
             dev.fd = file.fd();
             let bits: [8]byte;
+            let name_buf: [64]byte;
+            let rbits: [8]byte;
             unsafe {
+                if (ioctl(dev.fd, EVIOCGNAME, addr_of(name_buf).addr())) {
+                    let s = string(name_buf.span());
+                    if (s.contains("Touchpad") || s.contains("Trackpad") || s.contains("touchpad")) {
+                        dev.is_trackpad = true;
+                    }
+                }
+                if (ioctl(dev.fd, EVIOCGBIT_REL, addr_of(rbits).addr())) {
+                    if ((int(rbits[1]) & (1 << (REL_WHEEL_HI_RES - 8))) != 0) {
+                        dev.has_hi_res = true;
+                        dev.is_trackpad = true;
+                    }
+                }
                 if (ioctl(dev.fd, EVIOCGBIT_ABS, addr_of(bits).addr()) && (int(bits[0]) & 3) == 3) {
                     let ax: AbsInfo;
                     let ay: AbsInfo;
@@ -651,7 +689,9 @@ class Server {
         this.repeat_code = -1;
         this.next_handle = 1;
         // The system's settings until a user's session is shown
+        this.wp_fade = 1.0;
         let conf = settings.load("");
+        this.apply_conf_prefs(conf);
         this.set_wallpaper(conf["wallpaper"]);
         this.desk = new_desk();
         this.active = ALL_SESSIONS;
@@ -715,9 +755,20 @@ class Server {
         return nil;
     }
 
+    func has_active_anims() -> bool {
+        if (this.wp_fade < 1.0) { return true; }
+        for win in this.desk.stack {
+            if (win.mapped && !win.minimized && win.open_t > 0.0 && win.open_t < 1.0) { return true; }
+        }
+        for win in this.desk.panels {
+            if (win.mapped && win.open_t > 0.0 && win.open_t < 1.0) { return true; }
+        }
+        return false;
+    }
+
     func schedule() {
         if (this.armed) { return; }
-        let wanted = this.damage.len() > 0;
+        let wanted = this.damage.len() > 0 || this.has_active_anims();
         for fd in this.clients.keys() {
             let c = this.clients[fd];
             for id in c.windows.keys() {
@@ -919,6 +970,25 @@ class Server {
             if (win.mapped) { this.add_damage(win.bounds()); }
             win.x = x;
             win.y = y;
+            if (win.mapped) { this.place_panel(win); this.add_damage(win.bounds()); }
+        } else if (r.opcode == proto.WINDOW_SET_ANCHOR) {
+            let pid = r.next_int();
+            let rx = r.next_int();
+            let ry = r.next_int();
+            if (r.bad || win.role != proto.ROLE_MENU) { c.error(obj, proto.ERR_INVALID_REQUEST, "only menus anchor themselves"); return; }
+            if (!c.windows.contains(pid)) { c.error(obj, proto.ERR_INVALID_OBJECT, "unknown anchor parent"); return; }
+            let parent = c.windows[pid];
+            let pc = parent.content();
+            let sx = pc.x + rx;
+            let sy = pc.y + ry;
+            // Flip left/up when menu would overflow screen or collide with bars
+            if (sx + win.width > this.width - 4) { sx = pc.x + rx - win.width; }
+            if (sy + win.height > this.work.y + this.work.h) { sy = pc.y + ry - win.height; }
+            sx = max(4, min(this.width - win.width - 4, sx));
+            sy = max(this.work.y, min(this.height - win.height - 4, sy));
+            if (win.mapped) { this.add_damage(win.bounds()); }
+            win.x = sx;
+            win.y = sy;
             if (win.mapped) { this.place_panel(win); this.add_damage(win.bounds()); }
         } else if (r.opcode == proto.WINDOW_SET_MENUS) {
             let text = r.next_text();
@@ -1145,6 +1215,8 @@ class Server {
         c.send(new proto.Message(b.id, proto.BUFFER_RELEASE));
         if (!win.mapped) {
             win.mapped = true;
+            if (this.reduce_motion) { win.open_t = 1.0; }
+            else { win.open_t = 0.08; }
             let d = this.desk_for(win);
             if (win.normal()) {
                 d.stack.push(win);
@@ -1194,7 +1266,7 @@ class Server {
         let bottom = this.height;
         for p in this.desk.panels {
             if (p.role == proto.ROLE_MENU_BAR) { top = max(top, p.y + p.height); }
-            else if (p.role == proto.ROLE_DOCK) { bottom = min(bottom, p.y); }
+            else if (p.role == proto.ROLE_DOCK) { bottom = min(bottom, this.height - min(p.height, DOCK_VISIBLE_H * this.m.scale)); }
         }
         this.work = Rect(x: 0, y: top, w: this.width, h: max(this.m.title, bottom - top));
         for win in this.desk.stack {
@@ -1406,7 +1478,20 @@ class Server {
     // The topmost window under a point and which part of it is there
     func window_at(x: int, y: int) -> (Window, int) {
         for (let i = this.desk.panels.len() - 1; i >= 0; i -= 1) {
-            if (this.desk.panels[i].area(x, y) != AREA_NONE) { return this.desk.panels[i], AREA_CONTENT; }
+            let p = this.desk.panels[i];
+            if (p.area(x, y) != AREA_NONE) {
+                // Transparent headroom above the Dock passes clicks through to windows below
+                if (p.role == proto.ROLE_DOCK && p.alpha) {
+                    let cr = p.content();
+                    let lx = x - cr.x;
+                    let ly = y - cr.y;
+                    let vis_top = p.height - DOCK_VISIBLE_H * this.m.scale;
+                    if (ly < vis_top && lx >= 0 && lx < p.width && ly >= 0 && ly < p.height) {
+                        if ((p.pixels[ly * p.width + lx] >> 24) < 16) { continue; }
+                    }
+                }
+                return p, AREA_CONTENT;
+            }
         }
         for (let i = this.desk.stack.len() - 1; i >= 0; i -= 1) {
             let a = this.desk.stack[i].area(x, y);
@@ -1433,8 +1518,37 @@ class Server {
             } else if (type == EV_REL) {
                 if (code == REL_X) { this.rel_dx += value; this.moved = true; }
                 else if (code == REL_Y) { this.rel_dy += value; this.moved = true; }
-                else if (code == REL_WHEEL) { this.scroll(0, -value); }
-                else if (code == REL_HWHEEL) { this.scroll(value, 0); }
+                else if (code == REL_WHEEL_HI_RES) {
+                    dev.hi_wheel += value;
+                    let steps = dev.hi_wheel / 120;
+                    if (steps != 0) {
+                        dev.hi_wheel -= steps * 120;
+                        let dy = -steps;
+                        if (!this.scroll_natural_trackpad) { dy = steps; }
+                        this.scroll(0, dy);
+                    }
+                } else if (code == REL_HWHEEL_HI_RES) {
+                    dev.hi_hwheel += value;
+                    let steps = dev.hi_hwheel / 120;
+                    if (steps != 0) {
+                        dev.hi_hwheel -= steps * 120;
+                        let dx = steps;
+                        if (!this.scroll_natural_trackpad) { dx = -steps; }
+                        this.scroll(dx, 0);
+                    }
+                } else if (code == REL_WHEEL && !dev.has_hi_res) {
+                    let natural = this.scroll_natural_mouse;
+                    if (dev.is_trackpad) { natural = this.scroll_natural_trackpad; }
+                    let dy = -value;
+                    if (!natural) { dy = value; }
+                    this.scroll(0, dy);
+                } else if (code == REL_HWHEEL && !dev.has_hi_res) {
+                    let natural = this.scroll_natural_mouse;
+                    if (dev.is_trackpad) { natural = this.scroll_natural_trackpad; }
+                    let dx = value;
+                    if (!natural) { dx = -value; }
+                    this.scroll(dx, 0);
+                }
             } else if (type == EV_ABS && dev.absolute) {
                 if (code == 0) {
                     this.px = (value - dev.min_x) * (this.width - 1) / (dev.max_x - dev.min_x);
@@ -1687,7 +1801,37 @@ class Server {
     }
 
     func render() {
-        this.last_frame = sys.monotonic_ns();
+        let now_ns = sys.monotonic_ns();
+        let dt = 1.0 / 60.0;
+        if (this.anim_last_ns > 0) {
+            dt = f64(now_ns - this.anim_last_ns) * 1e-9;
+            if (dt < 0.0) { dt = 0.0; }
+            if (dt > 0.05) { dt = 0.05; }
+        }
+        this.anim_last_ns = now_ns;
+        this.last_frame = now_ns;
+        if (this.wp_fade < 1.0) {
+            if (this.reduce_motion) { this.wp_fade = 1.0; }
+            else {
+                this.wp_fade += dt / 0.32;
+                if (this.wp_fade >= 1.0) { this.wp_fade = 1.0; }
+            }
+            this.add_damage(Rect(x: 0, y: 0, w: this.width, h: this.height));
+        }
+        for win in this.desk.stack {
+            if (win.mapped && !win.minimized && win.open_t > 0.0 && win.open_t < 1.0) {
+                win.open_t += dt / 0.14;
+                if (win.open_t >= 1.0) { win.open_t = 1.0; }
+                this.add_damage(win.bounds());
+            }
+        }
+        for p in this.desk.panels {
+            if (p.mapped && p.open_t > 0.0 && p.open_t < 1.0) {
+                p.open_t += dt / 0.10;
+                if (p.open_t >= 1.0) { p.open_t = 1.0; }
+                this.add_damage(p.bounds());
+            }
+        }
         if (this.damage.len() > 0) {
             let w = this.width;
             let t0 = this.last_frame;
@@ -1835,8 +1979,19 @@ class Server {
     func compose_part(r: Rect, first: int, wallpaper: bool) {
         let w = this.width;
         if (wallpaper) {
-            for (let y = r.y; y < r.y + r.h; y += 1) {
-                this.back.span(y * w + r.x, r.w).copy_from(this.wallpaper.span(y * w + r.x, r.w));
+            if (this.wp_fade < 1.0 && this.old_wallpaper.len() == this.wallpaper.len()) {
+                let k = int(anim.bezier_eval(anim.decelerate(), this.wp_fade) * 256.0 + 0.5);
+                if (k < 0) { k = 0; } if (k > 256) { k = 256; }
+                for (let y = r.y; y < r.y + r.h; y += 1) {
+                    let row = y * w;
+                    for (let x = r.x; x < r.x + r.w; x += 1) {
+                        this.back[row + x] = mix(this.wallpaper[row + x], this.old_wallpaper[row + x], k);
+                    }
+                }
+            } else {
+                for (let y = r.y; y < r.y + r.h; y += 1) {
+                    this.back.span(y * w + r.x, r.w).copy_from(this.wallpaper.span(y * w + r.x, r.w));
+                }
             }
         }
         for (let i = first; i < this.desk.stack.len(); i += 1) {
@@ -1848,15 +2003,37 @@ class Server {
         }
     }
 
-    // Replaces what is behind panel p, inside o, by a soft blur of it, wherever p is not fully
-    // transparent. The blur is worked out at 1/d of the resolution and smoothly enlarged again.
+    // 4-tier Liquid Glass backdrop material for translucent panels (menu bar, Dock, menus):
+    //   0 (solid)       : no blur, crisp neutral fill
+    //   1 (frosted)     : downsampled 3-pass separable blur
+    //   2 (liquid_lite) : blur + adaptive luma tint + G2 top-left specular rim highlight
+    //   3 (liquid)      : blur + SDF edge-normal refraction + chromatic R/B dispersion +
+    //                     Fresnel rim specular + pointer-reactive sheen
     func frost(p: Window, o: Rect) {
+        let lvl = this.glass_level;
         let k = this.m.scale;
+        let w = this.width;
+        let h = this.height;
+        let cr = p.content();
+
+        if (lvl == GLASS_SOLID) {
+            let fill = u32(0xeaecef);
+            for (let y = o.y; y < o.y + o.h; y += 1) {
+                let prow = (y - cr.y) * p.width - cr.x;
+                for (let x = o.x; x < o.x + o.w; x += 1) {
+                    let a = int(p.pixels[prow + x] >> 24);
+                    if (a == 0) { continue; }
+                    this.back[y * w + x] = mix(fill, this.back[y * w + x], min(256, a * 4));
+                }
+            }
+            return;
+        }
+
         let d = 4 * k;
         let reach = 16 * k;
-        let w = this.width;
+        if (lvl == GLASS_LIQUID) { reach = 18 * k; }
         let around = Rect(x: o.x - reach, y: o.y - reach, w: o.w + 2 * reach, h: o.h + 2 * reach);
-        let e = around.intersect(Rect(x: 0, y: 0, w: this.width, h: this.height));
+        let e = around.intersect(Rect(x: 0, y: 0, w: w, h: h));
         let sw = (e.w + d - 1) / d;
         let sh = (e.h + d - 1) / d;
         let red = vector<int>(sw * sh, 0);
@@ -1896,18 +2073,100 @@ class Server {
             box_blur(green, sw, sh, sw, 1, radius, tmp);
             box_blur(blue, sw, sh, sw, 1, radius, tmp);
         }
-        // Back to full resolution, interpolating between the four nearest samples
-        let cr = p.content();
+
+        let is_card = (p.role == proto.ROLE_DOCK || p.role == proto.ROLE_MENU);
+        let bezel = 12 * k;
+        let top_y = cr.y;
+        let bot_y = cr.y + p.height - 1;
+        if (p.role == proto.ROLE_DOCK) {
+            // Align SDF bevel & Fresnel rim with the visible Dock glass capsule (below headroom)
+            top_y = cr.y + max(0, p.height - DOCK_VISIBLE_H * k);
+            bot_y = cr.y + p.height - 6 * k - 1;
+        }
+        let left_x = cr.x;
+        let right_x = cr.x + p.width - 1;
+        let sheens = (lvl == GLASS_LIQUID && is_card);
+        let sheen_r = 96 * k;
+        let sheen_r2 = sheen_r * sheen_r;
+        let inv_bezel = 1.0 / f64(max(1, bezel));
+
+        // Average luminance for adaptive glass tint (tiers 2 & 3)
+        let avg_luma = 128;
+        if (lvl >= GLASS_LIQUID_LITE && sw * sh > 0) {
+            let lsum = 0;
+            let lcnt = 0;
+            for (let i = 0; i < sw * sh; i += max(1, (sw * sh) / 64)) {
+                lsum += (red[i] * 3 + green[i] * 6 + blue[i]) / 10;
+                lcnt += 1;
+            }
+            if (lcnt > 0) { avg_luma = lsum / lcnt; }
+        }
+        let tint_boost = 0;
+        if (lvl >= GLASS_LIQUID_LITE) {
+            if (avg_luma < 110) { tint_boost = 14; }
+            else if (avg_luma > 190) { tint_boost = -6; }
+        }
+
+        // Back to full resolution with optional SDF edge-normal refraction + chromatic dispersion
         for (let y = o.y; y < o.y + o.h; y += 1) {
-            let v = max(0, ((y - e.y) * 256 + 128) / d - 128);
-            let iy = min(v >> 8, sh - 1);
-            let iy1 = min(iy + 1, sh - 1);
-            let fy = v & 255;
             let prow = (y - cr.y) * p.width - cr.x;
+            let dy_top = y - top_y;
+            let dy_bot = bot_y - y;
             for (let x = o.x; x < o.x + o.w; x += 1) {
                 let a = int(p.pixels[prow + x] >> 24);
                 if (a == 0) { continue; }
-                let u = max(0, ((x - e.x) * 256 + 128) / d - 128);
+                let sx_off = 0;
+                let sy_off = 0;
+                let spec = 0;
+                let disp_r = 0;
+
+                if (lvl >= GLASS_LIQUID_LITE && is_card) {
+                    let dx_l = x - left_x;
+                    let dx_r = right_x - x;
+                    let ed = min(min(dx_l, dx_r), min(dy_top, dy_bot));
+                    if (ed >= 0 && ed < bezel) {
+                        let f = 1.0 - f64(ed) * inv_bezel;
+                        let f2 = f * f;
+                        if (lvl == GLASS_LIQUID) {
+                            let nx = 0;
+                            let ny = 0;
+                            if (dx_l < bezel) { nx = bezel - dx_l; }
+                            else if (dx_r < bezel) { nx = -(bezel - dx_r); }
+                            if (dy_top < bezel) { ny = bezel - dy_top; }
+                            else if (dy_bot < bezel) { ny = -(bezel - dy_bot); }
+                            let push = int(f2 * f64(7 * k));
+                            if (nx > 0) { sx_off = push; } else if (nx < 0) { sx_off = -push; }
+                            if (ny > 0) { sy_off = push; } else if (ny < 0) { sy_off = -push; }
+                            disp_r = int(f * f64(2 * k));
+                        }
+                        // Directional Fresnel rim specular highlight (bright top-left, soft bottom)
+                        let dir = 0.35;
+                        if (dy_top < bezel) { dir = 1.0; }
+                        else if (dx_l < bezel) { dir = 0.8; }
+                        else if (dy_bot < bezel) { dir = 0.45; }
+                        spec = int(f2 * dir * 48.0);
+                    }
+                } else if (lvl >= GLASS_LIQUID_LITE && p.role == proto.ROLE_MENU_BAR) {
+                    if (dy_bot <= 2 * k) { spec = 26; }
+                }
+
+                if (sheens) {
+                    let pdx = x - this.px;
+                    let pdy = y - this.py;
+                    let pd2 = pdx * pdx + pdy * pdy;
+                    if (pd2 < sheen_r2) {
+                        let sf = 1.0 - f64(pd2) / f64(sheen_r2);
+                        spec += int(sf * sf * 26.0);
+                    }
+                }
+
+                let bx = max(e.x, min(e.x + e.w - 1, x + sx_off));
+                let by = max(e.y, min(e.y + e.h - 1, y + sy_off));
+                let v = max(0, ((by - e.y) * 256 + 128) / d - 128);
+                let iy = min(v >> 8, sh - 1);
+                let iy1 = min(iy + 1, sh - 1);
+                let fy = v & 255;
+                let u = max(0, ((bx - e.x) * 256 + 128) / d - 128);
                 let ix = min(u >> 8, sw - 1);
                 let ix1 = min(ix + 1, sw - 1);
                 let fx = u & 255;
@@ -1915,10 +2174,26 @@ class Server {
                 let i01 = iy * sw + ix1;
                 let i10 = iy1 * sw + ix;
                 let i11 = iy1 * sw + ix1;
-                let r = lerp2(red[i00], red[i01], red[i10], red[i11], fx, fy);
-                let g = lerp2(green[i00], green[i01], green[i10], green[i11], fx, fy);
-                let b = lerp2(blue[i00], blue[i01], blue[i10], blue[i11], fx, fy);
-                let blurred = u32((r << 16) | (g << 8) | b);
+
+                let rr = lerp2(red[i00], red[i01], red[i10], red[i11], fx, fy);
+                let gg = lerp2(green[i00], green[i01], green[i10], green[i11], fx, fy);
+                let bb = lerp2(blue[i00], blue[i01], blue[i10], blue[i11], fx, fy);
+
+                if (disp_r > 0) {
+                    let rx = max(e.x, min(e.x + e.w - 1, bx + disp_r));
+                    let bx2 = max(e.x, min(e.x + e.w - 1, bx - disp_r));
+                    let ur = max(0, ((rx - e.x) * 256 + 128) / d - 128);
+                    let ub = max(0, ((bx2 - e.x) * 256 + 128) / d - 128);
+                    let ir = min(ur >> 8, sw - 1);
+                    let ib = min(ub >> 8, sw - 1);
+                    rr = (rr + red[iy * sw + ir]) / 2;
+                    bb = (bb + blue[iy * sw + ib]) / 2;
+                }
+
+                rr = max(0, min(255, rr + tint_boost + spec));
+                gg = max(0, min(255, gg + tint_boost + spec));
+                bb = max(0, min(255, bb + tint_boost + spec + (spec / 6)));
+                let blurred = u32((rr << 16) | (gg << 8) | bb);
                 // Soft edges of the panel let the sharp picture through in proportion
                 this.back[y * w + x] = mix(blurred, this.back[y * w + x], min(256, a * 4));
             }
@@ -1934,9 +2209,20 @@ class Server {
         if (normal && win.frame_dirty) { this.build_frame(win); }
         let w = this.width;
         let cr = win.content();
+        let fading = (win.open_t > 0.0 && win.open_t < 1.0);
+        let fade_k = 256;
+        let pre_row = vector<u32>(0, u32(0));
+        if (fading) {
+            fade_k = int(anim.bezier_eval(anim.decelerate(), win.open_t) * 256.0 + 0.5);
+            if (fade_k < 0) { fade_k = 0; } if (fade_k > 256) { fade_k = 256; }
+            pre_row = vector<u32>(v.w, u32(0));
+        }
         let saved = vector<u32>(2 * this.m.radius, u32(0));
         for (let y = v.y; y < v.y + v.h; y += 1) {
             let row = y * w;
+            if (fading) {
+                pre_row.span().copy_from(this.back.span(row + v.x, v.w));
+            }
             // Rows in the rounded corners keep what is behind, to blend it in afterwards
             let cy = -1;
             if (normal) {
@@ -1961,7 +2247,14 @@ class Server {
             } else {
                 this.back.span(row + v.x, v.w).copy_from(win.pixels.span((y - cr.y) * win.width + v.x - cr.x, v.w));
             }
-            if (!normal) { continue; }
+            if (!normal) {
+                if (fading) {
+                    for (let x = v.x; x < v.x + v.w; x += 1) {
+                        this.back[row + x] = mix(this.back[row + x], pre_row[x - v.x], fade_k);
+                    }
+                }
+                continue;
+            }
             // A hairline edge around the content
             if (y >= cr.y) {
                 if (o.x >= v.x) { this.back[row + o.x] = shade(this.back[row + o.x], 48); }
@@ -1978,6 +2271,11 @@ class Server {
                     let rx = o.x + o.w - 1 - i;
                     if (lx >= v.x && lx < v.x + v.w) { this.back[row + lx] = mix(this.back[row + lx], saved[i], k); }
                     if (rx >= v.x && rx < v.x + v.w) { this.back[row + rx] = mix(this.back[row + rx], saved[this.m.radius + i], k); }
+                }
+            }
+            if (fading) {
+                for (let x = v.x; x < v.x + v.w; x += 1) {
+                    this.back[row + x] = mix(this.back[row + x], pre_row[x - v.x], fade_k);
                 }
             }
         }
@@ -2122,9 +2420,40 @@ class Server {
 
     // A dusk gradient, deep blue above and violet to rose below, with a soft band of light
     // sweeping across it
+    func apply_conf_prefs(conf: map<string, string>) {
+        let new_glass = settings.parse_glass_level(conf["glass_level"]);
+        let glass_changed = (new_glass != this.glass_level);
+        this.glass_level = new_glass;
+        this.reduce_motion = settings.parse_bool(conf["reduce_motion"], false);
+        let base_nat = settings.parse_bool(conf["scroll_natural"], true);
+        if (conf["scroll_natural_mouse"].len() > 0) {
+            this.scroll_natural_mouse = settings.parse_bool(conf["scroll_natural_mouse"], base_nat);
+        } else {
+            this.scroll_natural_mouse = base_nat;
+        }
+        if (conf["scroll_natural_trackpad"].len() > 0) {
+            this.scroll_natural_trackpad = settings.parse_bool(conf["scroll_natural_trackpad"], base_nat);
+        } else {
+            this.scroll_natural_trackpad = base_nat;
+        }
+        if (glass_changed && this.desk != nil) {
+            for p in this.desk.panels {
+                if (p.frosted()) { this.add_damage(p.bounds()); }
+            }
+        }
+    }
+
     // Loads the picture at path for the wallpaper; the painted one if it cannot be read
     func set_wallpaper(path: string) {
         if (path == this.wallpaper_path) { return; }
+        let had_wp = (this.wallpaper.len() == this.width * this.height && this.width > 0);
+        if (had_wp && !this.reduce_motion) {
+            this.old_wallpaper = vector<u32>(this.wallpaper.len(), u32(0));
+            this.old_wallpaper.span().copy_from(this.wallpaper.span());
+            this.wp_fade = 0.0;
+        } else {
+            this.wp_fade = 1.0;
+        }
         this.wallpaper_path = path;
         this.wallpaper_image = nil;
         if (path.len() > 0) {
@@ -2138,11 +2467,12 @@ class Server {
         }
     }
 
-    // The wallpaper of user uid's settings, or the system's for the login screen
+    // The wallpaper and appearance/scroll preferences of user uid, or the system's for the login screen
     func user_settings(uid: int) {
         let home = "";
         if (uid >= 0) { home = settings.home_of(uid); }
         let conf = settings.load(home);
+        this.apply_conf_prefs(conf);
         this.set_wallpaper(conf["wallpaper"]);
     }
 

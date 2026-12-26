@@ -1,0 +1,325 @@
+// anim.vl - System-level non-linear animation engine for vOS desktop and Visor UI.
+//
+// Provides:
+//   - Closed-form analytical damped harmonic springs (overdamped, critically damped, underdamped)
+//     with interruptible, velocity-continuous retargeting.
+//   - Cubic Bezier timing curves (Newton-Raphson with bisection fallback) + Tweens.
+//   - Linear-light sRGB color interpolation.
+//   - Demand-driven monotonic clock helper (0% idle CPU when all animations settle).
+
+import sys;
+
+extern "C" func sqrt(x: f64) -> f64;
+extern "C" func exp(x: f64) -> f64;
+extern "C" func sin(x: f64) -> f64;
+extern "C" func cos(x: f64) -> f64;
+extern "C" func pow(x: f64, y: f64) -> f64;
+extern "C" func fabs(x: f64) -> f64;
+
+const PI: f64 = 3.14159265358979323846;
+
+pub func now_sec() -> f64 {
+    return f64(sys.monotonic_ns()) * 1e-9;
+}
+
+pub func clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if (x < lo) { return lo; }
+    if (x > hi) { return hi; }
+    return x;
+}
+
+pub func lerp(a: f64, b: f64, t: f64) -> f64 {
+    return a + (b - a) * t;
+}
+
+// ---- Analytical Damped Spring ----
+
+pub struct SpringSpec {
+    let stiffness: f64;
+    let damping: f64;
+    let mass: f64;
+}
+
+pub func spring_spec(stiffness: f64, damping: f64, mass: f64) -> SpringSpec {
+    let m = mass;
+    if (m <= 0.0001) { m = 1.0; }
+    let k = stiffness;
+    if (k < 1.0) { k = 1.0; }
+    let c = damping;
+    if (c < 0.0) { c = 0.0; }
+    return SpringSpec(stiffness: k, damping: c, mass: m);
+}
+
+// SwiftUI-style parameterization: response (approx period in seconds) and damping_fraction (zeta).
+pub func spring_response(response: f64, damping_fraction: f64) -> SpringSpec {
+    let r = response;
+    if (r < 0.01) { r = 0.01; }
+    let z = damping_fraction;
+    if (z < 0.0) { z = 0.0; }
+    let omega = (2.0 * PI) / r;
+    return SpringSpec(
+        stiffness: omega * omega,
+        damping: 2.0 * z * omega,
+        mass: 1.0,
+    );
+}
+
+pub func spring_snappy() -> SpringSpec { return spring_response(0.22, 0.88); }
+pub func spring_smooth() -> SpringSpec { return spring_response(0.30, 1.00); }
+pub func spring_bouncy() -> SpringSpec { return spring_response(0.36, 0.68); }
+pub func spring_dock() -> SpringSpec { return spring_response(0.18, 0.82); }
+
+pub class Spring {
+    let value: f64;
+    let target: f64;
+    let velocity: f64;
+    let spec: SpringSpec;
+    let eps: f64;
+    let eps_v: f64;
+    let settled: bool;
+    let reduce_motion: bool;
+
+    Spring(initial: f64, spec: SpringSpec) {
+        this.value = initial;
+        this.target = initial;
+        this.velocity = 0.0;
+        this.spec = spec;
+        this.eps = 0.001;
+        this.eps_v = 0.01;
+        this.settled = true;
+        this.reduce_motion = false;
+    }
+
+    func set_eps(eps: f64, eps_v: f64) {
+        this.eps = eps;
+        this.eps_v = eps_v;
+    }
+
+    func snap(v: f64) {
+        this.value = v;
+        this.target = v;
+        this.velocity = 0.0;
+        this.settled = true;
+    }
+
+    // Interruptible retargeting: updates target while preserving current position & velocity.
+    func set_target(t: f64) {
+        if (this.reduce_motion) {
+            this.snap(t);
+            return;
+        }
+        if (fabs(t - this.target) < this.eps * 0.25 && this.settled && fabs(this.value - t) < this.eps) {
+            this.value = t;
+            this.target = t;
+            this.velocity = 0.0;
+            this.settled = true;
+            return;
+        }
+        this.target = t;
+        this.settled = false;
+    }
+
+    func step(dt_in: f64) -> f64 {
+        if (this.settled) { return this.value; }
+        if (this.reduce_motion) {
+            this.snap(this.target);
+            return this.value;
+        }
+        let dt = clamp(dt_in, 0.0, 0.05);
+        if (dt <= 0.0) { return this.value; }
+
+        let x0 = this.value - this.target;
+        let v0 = this.velocity;
+        let m = this.spec.mass;
+        let k = this.spec.stiffness;
+        let c = this.spec.damping;
+        let w0 = sqrt(k / m);
+        let zeta = c / (2.0 * sqrt(k * m));
+
+        let x = 0.0;
+        let v = 0.0;
+        if (zeta < 0.9999) {
+            // Underdamped
+            let wd = w0 * sqrt(1.0 - zeta * zeta);
+            let e = exp(-zeta * w0 * dt);
+            let a = x0;
+            let b = (v0 + zeta * w0 * x0) / wd;
+            let cs = cos(wd * dt);
+            let sn = sin(wd * dt);
+            x = e * (a * cs + b * sn);
+            v = e * ((b * wd - a * zeta * w0) * cs - (a * wd + b * zeta * w0) * sn);
+        } else if (zeta > 1.0001) {
+            // Overdamped
+            let s = sqrt(zeta * zeta - 1.0);
+            let r1 = -w0 * (zeta - s);
+            let r2 = -w0 * (zeta + s);
+            let denom = r2 - r1;
+            let c2 = (v0 - r1 * x0) / denom;
+            let c1 = x0 - c2;
+            let e1 = exp(r1 * dt);
+            let e2 = exp(r2 * dt);
+            x = c1 * e1 + c2 * e2;
+            v = c1 * r1 * e1 + c2 * r2 * e2;
+        } else {
+            // Critically damped
+            let e = exp(-w0 * dt);
+            let c1 = x0;
+            let c2 = v0 + w0 * x0;
+            x = e * (c1 + c2 * dt);
+            v = e * (c2 - w0 * (c1 + c2 * dt));
+        }
+
+        if (fabs(x) < this.eps && fabs(v) < this.eps_v) {
+            this.value = this.target;
+            this.velocity = 0.0;
+            this.settled = true;
+        } else {
+            this.value = this.target + x;
+            this.velocity = v;
+            this.settled = false;
+        }
+        return this.value;
+    }
+}
+
+// ---- Cubic Bezier Timing Curves & Tweens ----
+
+pub struct CubicBezier {
+    let x1: f64;
+    let y1: f64;
+    let x2: f64;
+    let y2: f64;
+}
+
+pub func bezier(x1: f64, y1: f64, x2: f64, y2: f64) -> CubicBezier {
+    return CubicBezier(x1: x1, y1: y1, x2: x2, y2: y2);
+}
+
+pub func ease_out() -> CubicBezier { return bezier(0.0, 0.0, 0.58, 1.0); }
+pub func ease_in_out() -> CubicBezier { return bezier(0.42, 0.0, 0.58, 1.0); }
+pub func decelerate() -> CubicBezier { return bezier(0.22, 1.0, 0.36, 1.0); }
+pub func quick_exit() -> CubicBezier { return bezier(0.4, 0.0, 1.0, 1.0); }
+
+func bezier_sample(p1: f64, p2: f64, u: f64) -> f64 {
+    let inv = 1.0 - u;
+    return 3.0 * inv * inv * u * p1 + 3.0 * inv * u * u * p2 + u * u * u;
+}
+
+func bezier_deriv(p1: f64, p2: f64, u: f64) -> f64 {
+    let inv = 1.0 - u;
+    return 3.0 * inv * inv * p1 + 6.0 * inv * u * (p2 - p1) + 3.0 * u * u * (1.0 - p2);
+}
+
+pub func bezier_eval(cb: CubicBezier, t_in: f64) -> f64 {
+    if (t_in <= 0.0) { return 0.0; }
+    if (t_in >= 1.0) { return 1.0; }
+    let t = t_in;
+    // Newton-Raphson solver for u where Bx(u) == t
+    let u = t;
+    for (let i = 0; i < 6; i += 1) {
+        let err = bezier_sample(cb.x1, cb.x2, u) - t;
+        if (fabs(err) < 1e-6) { return bezier_sample(cb.y1, cb.y2, u); }
+        let d = bezier_deriv(cb.x1, cb.x2, u);
+        if (fabs(d) < 1e-6) { break; }
+        u = clamp(u - err / d, 0.0, 1.0);
+    }
+    // Bisection fallback
+    let lo = 0.0;
+    let hi = 1.0;
+    u = t;
+    for (let i = 0; i < 16; i += 1) {
+        let x = bezier_sample(cb.x1, cb.x2, u);
+        if (fabs(x - t) < 1e-6) { break; }
+        if (x < t) { lo = u; } else { hi = u; }
+        u = (lo + hi) * 0.5;
+    }
+    return bezier_sample(cb.y1, cb.y2, u);
+}
+
+pub class Tween {
+    let from: f64;
+    let to: f64;
+    let elapsed: f64;
+    let duration: f64;
+    let curve: CubicBezier;
+    let settled: bool;
+    let reduce_motion: bool;
+
+    Tween(initial: f64) {
+        this.from = initial;
+        this.to = initial;
+        this.elapsed = 0.0;
+        this.duration = 0.2;
+        this.curve = decelerate();
+        this.settled = true;
+        this.reduce_motion = false;
+    }
+
+    func start(from: f64, to: f64, duration: f64, curve: CubicBezier) {
+        this.from = from;
+        this.to = to;
+        this.curve = curve;
+        this.elapsed = 0.0;
+        if (this.reduce_motion || duration <= 0.001) {
+            this.duration = 0.0;
+            this.settled = true;
+            return;
+        }
+        this.duration = duration;
+        this.settled = false;
+    }
+
+    func value() -> f64 {
+        if (this.settled || this.duration <= 0.0) { return this.to; }
+        let p = clamp(this.elapsed / this.duration, 0.0, 1.0);
+        return lerp(this.from, this.to, bezier_eval(this.curve, p));
+    }
+
+    func step(dt_in: f64) -> f64 {
+        if (this.settled) { return this.to; }
+        if (this.reduce_motion) {
+            this.settled = true;
+            return this.to;
+        }
+        this.elapsed += clamp(dt_in, 0.0, 0.05);
+        if (this.elapsed >= this.duration) {
+            this.elapsed = this.duration;
+            this.settled = true;
+            return this.to;
+        }
+        return this.value();
+    }
+}
+
+// ---- Linear-Light sRGB Color Interpolation ----
+
+func srgb_to_lin(c: f64) -> f64 {
+    if (c <= 0.04045) { return c / 12.92; }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+func lin_to_srgb(c: f64) -> f64 {
+    if (c <= 0.0) { return 0.0; }
+    if (c >= 1.0) { return 1.0; }
+    if (c <= 0.0031308) { return c * 12.92; }
+    return 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+}
+
+// Interpolates two 0xRRGGBB colors in linear light to avoid muddy dark midtones.
+pub func mix_color_linear(a: int, b: int, t_in: f64) -> int {
+    let t = clamp(t_in, 0.0, 1.0);
+    let inv = 1.0 - t;
+    let ar = srgb_to_lin(f64((a >> 16) & 0xff) / 255.0);
+    let ag = srgb_to_lin(f64((a >> 8) & 0xff) / 255.0);
+    let ab = srgb_to_lin(f64(a & 0xff) / 255.0);
+    let br = srgb_to_lin(f64((b >> 16) & 0xff) / 255.0);
+    let bg = srgb_to_lin(f64((b >> 8) & 0xff) / 255.0);
+    let bb = srgb_to_lin(f64(b & 0xff) / 255.0);
+    let rr = int(lin_to_srgb(ar * inv + br * t) * 255.0 + 0.5);
+    let rg = int(lin_to_srgb(ag * inv + bg * t) * 255.0 + 0.5);
+    let rb = int(lin_to_srgb(ab * inv + bb * t) * 255.0 + 0.5);
+    if (rr < 0) { rr = 0; } if (rr > 255) { rr = 255; }
+    if (rg < 0) { rg = 0; } if (rg > 255) { rg = 255; }
+    if (rb < 0) { rb = 0; } if (rb > 255) { rb = 255; }
+    return (rr << 16) | (rg << 8) | rb;
+}

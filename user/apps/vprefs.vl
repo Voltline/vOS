@@ -36,10 +36,12 @@ const KEY_TAB       = 15;
 const KEY_ENTER     = 28;
 
 // Panes
-const PANE_WALLPAPER = 0;
-const PANE_TIME      = 1;
-const PANE_USERS     = 2;
-const PANE_DISPLAY   = 3;
+const PANE_WALLPAPER  = 0;
+const PANE_TIME       = 1;
+const PANE_USERS      = 2;
+const PANE_DISPLAY    = 3;
+const PANE_APPEARANCE = 4;
+const PANE_POINTER    = 5;
 
 // Palette
 const COL_SIDEBAR: u32     = 0xeceef2;
@@ -150,6 +152,11 @@ class Prefs {
     let cur_wallpaper: string;
     let cur_scale: string;
 
+    // Appearance & Pointer
+    let cur_glass: string;
+    let cur_reduce_motion: bool;
+    let cur_scroll_natural: bool;
+
     // Date & Time
     let zones: vector<string>;
     let cur_tz: string;
@@ -178,6 +185,9 @@ class Prefs {
         let conf = settings.load(this.home);
         this.cur_wallpaper = conf["wallpaper"];
         this.cur_scale = conf["scale"];
+        this.cur_glass = conf["glass_level"];
+        this.cur_reduce_motion = settings.parse_bool(conf["reduce_motion"], false);
+        this.cur_scroll_natural = settings.parse_bool(conf["scroll_natural"], true);
         let tz, err = os.read_file("/etc/timezone");
         if (err == nil && tz.trim().len() > 0) { this.cur_tz = tz.trim(); }
         else { this.cur_tz = "UTC"; }
@@ -305,9 +315,9 @@ class Prefs {
         c.round_rect(0, 0, SIDEBAR_W, h, 0.0, COL_SIDEBAR, 255);
         c.round_rect(SIDEBAR_W - 1, 0, 1, h, 0.0, COL_BORDER, 255);
         let _ = c.text(this.small, 16, 16, COL_MUTED, 255, "SETTINGS");
-        let labels = ["Wallpaper", "Date & Time", "Users", "Display"];
-        let colors: vector<u32> = [0x4c9aff, 0xf25c54, 0x34c759, 0x5856d6];
-        for (let i = 0; i < 4; i += 1) {
+        let labels = ["Wallpaper", "Date & Time", "Users", "Display", "Appearance", "Pointer"];
+        let colors: vector<u32> = [0x4c9aff, 0xf25c54, 0x34c759, 0x5856d6, 0x32ade6, 0x8e8e93];
+        for (let i = 0; i < 6; i += 1) {
             let y = 40 + i * 34;
             let active = this.pane == i;
             if (active) { c.round_rect(10, y, SIDEBAR_W - 20, 28, 7.0, COL_ACCENT_SOFT, 255); }
@@ -457,6 +467,62 @@ class Prefs {
         }
     }
 
+    func draw_toggle(c: paint.Canvas, x: int, y: int, on: bool) {
+        let bg: u32 = 0xc7c9cf;
+        let kx = x + 3;
+        if (on) {
+            bg = COL_ACCENT;
+            kx = x + 23;
+        }
+        c.round_rect(x, y, 44, 24, 12.0, bg, 255);
+        c.disc(kx + 9, y + 12, 9.0, 0xffffff, 255);
+    }
+
+    func draw_appearance_pane(c: paint.Canvas, x0: int, w: int) {
+        let _ = c.text(this.title_font, x0, 20, COL_TEXT, 255, "Appearance");
+        c.round_rect(x0, 56, w, 152, 10.0, COL_CARD, 255);
+        let _ = c.text(this.bold, x0 + 16, 70, COL_TEXT, 255, "Glass Material");
+        let _ = c.text(this.small, x0 + 16, 92, COL_MUTED, 255,
+                       "Applies to menu bar, Dock, menus, and future Visor controls.");
+        let names = ["Solid", "Frosted", "Liquid Lite", "Liquid"];
+        let vals = ["solid", "frosted", "liquid_lite", "liquid"];
+        let sw_top: vector<u32> = [0xd8dce4, 0xdce6f5, 0xbfd8ff, 0x7cb9ff];
+        let sw_bot: vector<u32> = [0xc2c7d1, 0xe8edf5, 0xe2d4ff, 0xa8e0ff];
+        let cw = (w - 32 - 36) / 4;
+        for (let i = 0; i < 4; i += 1) {
+            let cx = x0 + 16 + i * (cw + 12);
+            let cy = 116;
+            let active = this.cur_glass == vals[i];
+            if (active) {
+                c.round_rect(cx - 2, cy - 2, cw + 4, 78, 10.0, COL_ACCENT, 255);
+            } else {
+                c.round_rect(cx - 1, cy - 1, cw + 2, 76, 9.0, COL_BORDER, 255);
+            }
+            c.round_rect_shaded(cx, cy, cw, 74, 8.0, sw_top[i], sw_bot[i], 255);
+            if (i >= 2) {
+                c.round_rect(cx + 6, cy + 6, cw - 12, 22, 6.0, 0xffffff, 115);
+            }
+            let _ = c.text(this.medium, cx + 10, cy + 48, COL_TEXT, 255, names[i]);
+        }
+
+        c.round_rect(x0, 224, w, 72, 10.0, COL_CARD, 255);
+        let _ = c.text(this.bold, x0 + 16, 240, COL_TEXT, 255, "Reduce Motion");
+        let _ = c.text(this.small, x0 + 16, 264, COL_MUTED, 255,
+                       "Replaces springs and zooms with instant transitions.");
+        this.draw_toggle(c, x0 + w - 60, 248, this.cur_reduce_motion);
+    }
+
+    func draw_pointer_pane(c: paint.Canvas, x0: int, w: int) {
+        let _ = c.text(this.title_font, x0, 20, COL_TEXT, 255, "Pointer & Scroll");
+        c.round_rect(x0, 56, w, 86, 10.0, COL_CARD, 255);
+        let _ = c.text(this.bold, x0 + 16, 74, COL_TEXT, 255, "Natural Scrolling");
+        let _ = c.text(this.small, x0 + 16, 98, COL_MUTED, 255,
+                       "Content tracks finger movement (recommended for trackpads).");
+        let _ = c.text(this.small, x0 + 16, 116, COL_MUTED, 255,
+                       "Turn off for traditional mouse-wheel scroll direction.");
+        this.draw_toggle(c, x0 + w - 60, 86, this.cur_scroll_natural);
+    }
+
     func draw() -> error {
         let k = this.conn.scale;
         let w = this.win_w();
@@ -470,6 +536,8 @@ class Prefs {
         if (this.pane == PANE_WALLPAPER) { this.draw_wallpaper_pane(c, x0, cw); }
         else if (this.pane == PANE_TIME) { this.draw_time_pane(c, x0, cw, h); }
         else if (this.pane == PANE_USERS) { this.draw_users_pane(c, x0, cw); }
+        else if (this.pane == PANE_APPEARANCE) { this.draw_appearance_pane(c, x0, cw); }
+        else if (this.pane == PANE_POINTER) { this.draw_pointer_pane(c, x0, cw); }
         else { this.draw_display_pane(c, x0, cw); }
 
         if (this.status.len() > 0) {
@@ -487,7 +555,7 @@ class Prefs {
         let w = this.win_w();
         let h = this.win_h();
         if (px < SIDEBAR_W) {
-            for (let i = 0; i < 4; i += 1) {
+            for (let i = 0; i < 6; i += 1) {
                 let y = 40 + i * 34;
                 if (py >= y && py < y + 28) {
                     this.pane = i;
@@ -553,6 +621,51 @@ class Prefs {
             this.active_field = 0;
             return true;
         }
+        if (this.pane == PANE_APPEARANCE) {
+            let vals = ["solid", "frosted", "liquid_lite", "liquid"];
+            let card_w = (cw - 32 - 36) / 4;
+            for (let i = 0; i < 4; i += 1) {
+                let cx = x0 + 16 + i * (card_w + 12);
+                if (new Rect(cx - 2, 114, card_w + 4, 78).hit(px, py)) {
+                    if (run_cmd(["vsettings", "set", "glass_level", vals[i]])) {
+                        this.cur_glass = vals[i];
+                        let _ = this.conn.reload_settings();
+                        this.set_status(f"Glass level set to {vals[i]}", false);
+                    } else {
+                        this.set_status("Failed to save glass level", true);
+                    }
+                    return true;
+                }
+            }
+            if (new Rect(x0 + cw - 68, 240, 60, 40).hit(px, py)) {
+                let nv = "true";
+                if (this.cur_reduce_motion) { nv = "false"; }
+                if (run_cmd(["vsettings", "set", "reduce_motion", nv])) {
+                    this.cur_reduce_motion = !this.cur_reduce_motion;
+                    let _ = this.conn.reload_settings();
+                    this.set_status(f"Reduce motion set to {nv}", false);
+                } else {
+                    this.set_status("Failed to save reduce_motion", true);
+                }
+                return true;
+            }
+            return false;
+        }
+        if (this.pane == PANE_POINTER) {
+            if (new Rect(x0 + cw - 68, 78, 60, 40).hit(px, py)) {
+                let nv = "true";
+                if (this.cur_scroll_natural) { nv = "false"; }
+                if (run_cmd(["vsettings", "set", "scroll_natural", nv])) {
+                    this.cur_scroll_natural = !this.cur_scroll_natural;
+                    let _ = this.conn.reload_settings();
+                    this.set_status(f"Natural scrolling set to {nv}", false);
+                } else {
+                    this.set_status("Failed to save scroll_natural", true);
+                }
+                return true;
+            }
+            return false;
+        }
         if (this.pane == PANE_DISPLAY) {
             let vals = ["auto", "1", "2"];
             for (let i = 0; i < 3; i += 1) {
@@ -617,6 +730,8 @@ func start() -> error {
             else if (p == "time") { init_pane = PANE_TIME; }
             else if (p == "users") { init_pane = PANE_USERS; }
             else if (p == "display") { init_pane = PANE_DISPLAY; }
+            else if (p == "appearance") { init_pane = PANE_APPEARANCE; }
+            else if (p == "pointer") { init_pane = PANE_POINTER; }
             i += 1;
         }
     }

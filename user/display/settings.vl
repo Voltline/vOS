@@ -30,9 +30,30 @@ pub func load(home: string) -> map<string, string> {
     out["wallpaper"] = DEFAULT_WALLPAPER;
     out["scale"] = "auto";
     out["dock"] = DEFAULT_DOCK;
+    out["glass_level"] = "liquid";
+    out["reduce_motion"] = "false";
+    out["scroll_natural"] = "true";
+    out["scroll_natural_mouse"] = "";
+    out["scroll_natural_trackpad"] = "";
     read_file(SYSTEM, out);
     if (home.len() > 0) { read_file(home + "/.config/vos/desktop.conf", out); }
     return out;
+}
+
+pub func parse_bool(s: string, fallback: bool) -> bool {
+    let v = s.trim();
+    if (v == "true" || v == "1" || v == "yes" || v == "on") { return true; }
+    if (v == "false" || v == "0" || v == "no" || v == "off") { return false; }
+    return fallback;
+}
+
+// 0 = solid, 1 = frosted, 2 = liquid_lite, 3 = liquid
+pub func parse_glass_level(s: string) -> int {
+    let v = s.trim();
+    if (v == "solid" || v == "0") { return 0; }
+    if (v == "frosted" || v == "1") { return 1; }
+    if (v == "liquid_lite" || v == "2") { return 2; }
+    return 3;
 }
 
 // The home directory of user `uid`, from /etc/passwd, or ""
