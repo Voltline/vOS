@@ -31,8 +31,13 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
+PASS_MARK = "[TEST] kernel: PASS"  # The last line of a passing boot: the replay stops after it
+
+
 def clean(text: str) -> str:
-    return re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", text).replace("\r", "")
+    """Drop terminal escapes (CSI, OSC titles, charset selection) and carriage returns."""
+    text = re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*\x07|\x1b[()][0-9A-Za-z]", "", text)
+    return text.replace("\r", "")
 
 
 def main() -> int:
@@ -83,7 +88,7 @@ def main() -> int:
                     sys.stdout.buffer.write(chunk)
                     sys.stdout.buffer.flush()
                 # smoke.py stops a boot one line after the kernel's final report
-                if b"\n" in output.partition(b"[TEST] kernel: PASS")[2]:
+                if b"\n" in output.partition(PASS_MARK.encode())[2]:
                     break
             else:
                 print("\nreplay: timed out", file=sys.stderr)
@@ -98,19 +103,25 @@ def main() -> int:
 
     replayed = clean(output.decode("utf-8", "replace"))
     recorded = clean(open(args.prefix + ".log", errors="replace").read()) if os.path.exists(args.prefix + ".log") else ""
-    rec_lines = [l for l in recorded.split("\n") if l.strip()]
-    rep_lines = [l for l in replayed.split("\n") if l.strip()]
+    with open(args.prefix + ".replay.log", "w") as f:
+        f.write(replayed)
+    # Compare the text, not the lines: how the bytes were split into reads and lines differs
+    rec = re.sub(r"\s+", "", recorded)
+    rep = re.sub(r"\s+", "", replayed)
     same = 0
-    for a, b in zip(rec_lines, rep_lines):
+    for a, b in zip(rec, rep):
         if a != b:
             break
         same += 1
-    print(f"\nreplay: {len(rep_lines)} lines in {elapsed:.1f}s; the first {same} of {len(rec_lines)} recorded lines match",
+    finished = PASS_MARK not in recorded or PASS_MARK in replayed
+    print(f"\nreplay: {elapsed:.1f}s; {same} of {len(rec)} recorded characters match "
+          f"({len(rep)} replayed)" + ("" if finished else f"; the replay did not reach {PASS_MARK!r}"),
           file=sys.stderr)
-    if same < len(rec_lines) and same < len(rep_lines):
-        print(f"replay: first difference at line {same + 1}:\n  recorded: {rec_lines[same]!r}\n  replayed: {rep_lines[same]!r}",
-              file=sys.stderr)
-    return 0 if same >= len(rec_lines) - 1 else 1
+    if same < len(rec) and same < len(rep):
+        print(f"replay: first difference at character {same}:\n  recorded: {rec[max(0, same - 40):same + 40]!r}"
+              f"\n  replayed: {rep[max(0, same - 40):same + 40]!r}", file=sys.stderr)
+        return 1
+    return 0 if finished else 1
 
 
 if __name__ == "__main__":
