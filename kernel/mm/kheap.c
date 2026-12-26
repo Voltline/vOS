@@ -1,6 +1,10 @@
 // FILE: kernel/kheap.c
 // Free-list kernel heap allocator backed by PMM pages, with optional KFENCE
 // sampling and KASAN left/right red zones + FIFO quarantine.
+//
+// Every block is on the block list (next/prev), which splitting and coalescing use; free
+// blocks are also on one of 64 free lists binned by the highest set bit of their size, so an
+// allocation looks only at free blocks of about the right size, not at every live one.
 
 #include "kasan.h"
 #include "kernel.h"
@@ -22,12 +26,64 @@ struct heap_block {
     uint8_t free; // KHEAP_STATE_ALLOC / FREE / QUAR
     struct heap_block *next;
     struct heap_block *prev;
-    size_t req_size; // Requested size (used by KASAN red zones; keeps header 48 bytes)
+    size_t req_size; // Requested size (used by KASAN red zones)
+    struct heap_block *fnext, *fprev; // In its free list, while free
 };
 _Static_assert(sizeof(struct heap_block) % 16 == 0, "heap_block must stay 16-byte aligned");
 
 static struct heap_block *heap_head = NULL;
+static struct heap_block *heap_tail = NULL;
 static struct spinlock kheap_lock = SPINLOCK_INIT("kheap");
+
+#define KHEAP_BINS 64
+static struct heap_block *bins[KHEAP_BINS];
+static uint64_t bin_map; // Bit b: bins[b] is not empty
+
+static unsigned bin_of(size_t size)
+{
+    return 63U - (unsigned)__builtin_clzl(size);
+}
+
+static void free_insert(struct heap_block *blk)
+{
+    unsigned b = bin_of(blk->size);
+    blk->fprev = NULL;
+    blk->fnext = bins[b];
+    if (blk->fnext) {
+        blk->fnext->fprev = blk;
+    }
+    bins[b] = blk;
+    bin_map |= 1UL << b;
+}
+
+static void free_remove(struct heap_block *blk)
+{
+    unsigned b = bin_of(blk->size);
+    if (blk->fprev) {
+        blk->fprev->fnext = blk->fnext;
+    } else {
+        bins[b] = blk->fnext;
+    }
+    if (blk->fnext) {
+        blk->fnext->fprev = blk->fprev;
+    }
+    if (!bins[b]) {
+        bin_map &= ~(1UL << b);
+    }
+}
+
+// A free block of at least `size` bytes, or NULL
+static struct heap_block *find_free(size_t size)
+{
+    unsigned b = bin_of(size);
+    for (struct heap_block *cur = bins[b]; cur; cur = cur->fnext) {
+        if (cur->size >= size) {
+            return cur;
+        }
+    }
+    uint64_t above = b >= 63 ? 0 : bin_map & ~((2UL << b) - 1);
+    return above ? bins[__builtin_ctzl(above)] : NULL; // Any block there is big enough
+}
 
 #ifdef CONFIG_KASAN
 #define KASAN_QUARANTINE_CAP       256UL
@@ -68,13 +124,11 @@ static struct heap_block *heap_grow(size_t min_bytes)
     if (!heap_head) {
         heap_head = blk;
     } else {
-        struct heap_block *tail = heap_head;
-        while (tail->next) {
-            tail = tail->next;
-        }
-        tail->next = blk;
-        blk->prev = tail;
+        heap_tail->next = blk;
+        blk->prev = heap_tail;
     }
+    heap_tail = blk;
+    free_insert(blk);
     kasan_poison_range(blk, sizeof(*blk), KASAN_POISON_LEFT);
     kasan_poison_range(blk + 1, blk->size, KASAN_POISON_FREE);
     return blk;
@@ -83,6 +137,9 @@ static struct heap_block *heap_grow(size_t min_bytes)
 void kheap_init(void)
 {
     heap_head = NULL;
+    heap_tail = NULL;
+    bin_map = 0;
+    memset(bins, 0, sizeof(bins));
 #ifdef CONFIG_KASAN
     q_head = 0;
     q_tail = 0;
@@ -110,13 +167,14 @@ void *kmalloc(size_t size)
 
     spin_lock(&kheap_lock);
     for (int attempt = 0; attempt < 2; attempt++) {
-        struct heap_block *cur = heap_head;
-        while (cur) {
-            if (cur->magic != KHEAP_MAGIC) {
+        struct heap_block *cur = find_free(size);
+        if (cur) {
+            if (cur->magic != KHEAP_MAGIC || cur->free != KHEAP_STATE_FREE) {
                 spin_unlock(&kheap_lock);
                 PANIC("kmalloc: heap corruption at %p", cur);
             }
-            if (cur->free == KHEAP_STATE_FREE && cur->size >= size) {
+            free_remove(cur);
+            {
                 if (cur->size >= size + sizeof(struct heap_block) + KHEAP_MIN_SPLIT) {
                     struct heap_block *rem =
                         (struct heap_block *)((uint8_t *)(cur + 1) + size);
@@ -128,9 +186,12 @@ void *kmalloc(size_t size)
                     rem->req_size = 0;
                     if (cur->next) {
                         cur->next->prev = rem;
+                    } else {
+                        heap_tail = rem;
                     }
                     cur->next = rem;
                     cur->size = size;
+                    free_insert(rem);
                     kasan_poison_range(rem, sizeof(*rem), KASAN_POISON_LEFT);
                     kasan_poison_range(rem + 1, rem->size, KASAN_POISON_FREE);
                 }
@@ -148,7 +209,6 @@ void *kmalloc(size_t size)
                 spin_unlock(&kheap_lock);
                 return ret;
             }
-            cur = cur->next;
         }
         heap_grow(size);
     }
@@ -179,22 +239,30 @@ static void free_block_locked(struct heap_block *blk)
     // Coalesce with physically adjacent next block.
     if (blk->next && blk->next->free == KHEAP_STATE_FREE && blocks_adjacent(blk, blk->next)) {
         struct heap_block *next = blk->next;
+        free_remove(next);
         blk->size += sizeof(struct heap_block) + next->size;
         blk->next = next->next;
         if (next->next) {
             next->next->prev = blk;
+        } else {
+            heap_tail = blk;
         }
     }
 
     // Coalesce with physically adjacent previous block.
     if (blk->prev && blk->prev->free == KHEAP_STATE_FREE && blocks_adjacent(blk->prev, blk)) {
         struct heap_block *prev = blk->prev;
+        free_remove(prev);
         prev->size += sizeof(struct heap_block) + blk->size;
         prev->next = blk->next;
         if (blk->next) {
             blk->next->prev = prev;
+        } else {
+            heap_tail = prev;
         }
+        blk = prev;
     }
+    free_insert(blk);
 }
 
 void kfree(void *ptr)

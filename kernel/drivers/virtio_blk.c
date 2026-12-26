@@ -385,8 +385,10 @@ int virtio_blk_submit(struct blk_bio *bio)
 
     TRACE(TRACE_BLK_SUBMIT, sl->sector, total_sectors, is_flush ? 2 : (is_write ? 1 : 0));
     virtq_push(&blk_vq, head);
-    virtio_mmio_notify(&blk_dev, 0);
     spin_unlock(&blk_lock);
+    // The ring already holds the request: the kick needs no lock, and under emulation the
+    // device may serve the request inside this write
+    virtio_mmio_notify(&blk_dev, 0);
     return 0;
 }
 
@@ -394,6 +396,9 @@ int virtio_blk_wait(struct blk_bio *bio)
 {
     if (!bio) {
         return -EINVAL;
+    }
+    if (__atomic_load_n(&bio->done, __ATOMIC_ACQUIRE)) {
+        return bio->error; // Finished already: set before done was
     }
     spin_lock(&blk_lock);
     while (!__atomic_load_n(&bio->done, __ATOMIC_ACQUIRE)) {
