@@ -99,11 +99,33 @@ void smp_sync_instructions(void)
 }
 
 static volatile uint64_t barrier_gen;
+static volatile bool panicking;
+
+static void panic_halt(void) __attribute__((noreturn));
+static void panic_halt(void)
+{
+    arch_irq_disable();
+    for (;;) {
+        arch_wait_for_interrupt();
+    }
+}
+
+void smp_panic_stop(void)
+{
+    arch_irq_disable();
+    if (__atomic_exchange_n(&panicking, true, __ATOMIC_ACQ_REL)) {
+        panic_halt(); // Another hart panicked first
+    }
+    smp_send_ipi(other_harts());
+}
 
 // Carry out every barrier requested so far. The software interrupt flag is cleared before this
 // runs, so a request made after the generation is read here interrupts the hart again.
 void smp_barrier_ack(void)
 {
+    if (__atomic_load_n(&panicking, __ATOMIC_ACQUIRE)) {
+        panic_halt();
+    }
     uint64_t gen = __atomic_load_n(&barrier_gen, __ATOMIC_ACQUIRE);
     arch_mb();
     arch_icache_sync_local();
@@ -169,6 +191,9 @@ void spin_lock(struct spinlock *lk)
     const void *held_by = lk->holder;
     while (__atomic_exchange_n(&lk->locked, 1U, __ATOMIC_ACQUIRE) != 0) {
         __asm__ __volatile__("" ::: "memory");
+        if (__atomic_load_n(&panicking, __ATOMIC_RELAXED)) {
+            panic_halt(); // The panicking hart may hold it
+        }
     }
     lk->holder = __builtin_return_address(0);
     lock_contended(lk->name, arch_time() - start, held_by);

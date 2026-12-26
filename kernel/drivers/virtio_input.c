@@ -265,6 +265,7 @@ static short input_poll(struct vnode *vn, int flags, short events)
     if (!d) {
         return (short)(POLLERR | POLLHUP);
     }
+    poll_register(d);
     short revents = (short)(events & POLLOUT);
     if (__atomic_load_n(&d->count, __ATOMIC_RELAXED) > 0) {
         revents |= (short)(events & POLLIN);

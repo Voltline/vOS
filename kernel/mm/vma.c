@@ -66,22 +66,21 @@ static uint64_t stat_huge_splits;
 
 static paddr_t alloc_user_page(void)
 {
+    // Reclaim until there is room again, not just once: one round may free little.
+    while (pmm_free_pages() < USER_RESERVE_PAGES && vfs_shrink_page_cache(256) > 0) {
+    }
     if (pmm_free_pages() < USER_RESERVE_PAGES) {
-        vfs_shrink_page_cache(256);
-        if (pmm_free_pages() < USER_RESERVE_PAGES) {
-            return 0;
-        }
+        return 0;
     }
     return alloc_pages_try(1);
 }
 
 static paddr_t alloc_user_huge_page(void)
 {
+    while (pmm_free_pages() < USER_RESERVE_PAGES + HUGE_PAGE_PAGES && vfs_shrink_page_cache(512) > 0) {
+    }
     if (pmm_free_pages() < USER_RESERVE_PAGES + HUGE_PAGE_PAGES) {
-        vfs_shrink_page_cache(512);
-        if (pmm_free_pages() < USER_RESERVE_PAGES + HUGE_PAGE_PAGES) {
-            return 0;
-        }
+        return 0;
     }
     return alloc_huge_page_try();
 }

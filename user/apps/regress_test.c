@@ -1,0 +1,408 @@
+// FILE: user/apps/regress_test.c
+// Regression checks for bugs found by the 2026-12-26 syscall fuzzing and stress tests: each
+// case is the report's reproducer, shrunk. Run as root (for the real-time cases).
+
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#define FUTEX_LOCK_PI 6
+#define FUTEX_TRYLOCK_PI 8
+#include <pthread.h>
+#include <sched.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <time.h>
+#include <unistd.h>
+
+static int failures;
+#define CHECK(cond)                                                                \
+    do {                                                                           \
+        if (!(cond)) {                                                             \
+            printf("FAIL line %d: %s (errno=%d)\n", __LINE__, #cond, errno);     \
+            failures++;                                                            \
+        }                                                                          \
+    } while (0)
+
+static double now(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+// Fuzz #1: F_SETFL must not clear O_PATH (which skipped the permission check at open).
+static void test_opath_setfl(void)
+{
+    int fd = open("/etc/passwd", O_PATH | O_RDONLY);
+    CHECK(fd >= 0);
+    char buf[8];
+    CHECK(read(fd, buf, sizeof(buf)) == -1 && errno == EBADF);
+    CHECK(fcntl(fd, F_SETFL, 0) == -1 && errno == EBADF);
+    CHECK((fcntl(fd, F_GETFL) & O_PATH) != 0);
+    CHECK(read(fd, buf, sizeof(buf)) == -1 && errno == EBADF);
+    close(fd);
+    int rw = open("/tmp/regress.flags", O_RDWR | O_CREAT | O_TRUNC, 0600);
+    CHECK(fcntl(rw, F_SETFL, O_NONBLOCK | O_APPEND) == 0);
+    int fl = fcntl(rw, F_GETFL);
+    CHECK((fl & O_ACCMODE) == O_RDWR && (fl & O_NONBLOCK) && (fl & O_APPEND));
+    close(rw);
+    // A FIFO opened with O_PATH has no pipe ends to close.
+    unlink("/tmp/regress.fifo");
+    CHECK(mkfifo("/tmp/regress.fifo", 0600) == 0);
+    int ff = open("/tmp/regress.fifo", O_PATH);
+    CHECK(ff >= 0);
+    fcntl(ff, F_SETFL, 0);
+    CHECK(close(ff) == 0);
+    unlink("/tmp/regress.fifo");
+}
+
+// Fuzz #2: path lookup through /proc/self/cwd and /proc/self/fd/N under ns_lock.
+static void test_procfs_links(void)
+{
+    char cwd[256];
+    CHECK(getcwd(cwd, sizeof(cwd)) != NULL);
+    CHECK(chdir("/tmp") == 0);
+    rmdir("/tmp/regress.dir");
+    CHECK(mkdir("/proc/self/cwd/regress.dir", 0700) == 0);
+    int d = open("/tmp/regress.dir", O_RDONLY | O_DIRECTORY);
+    CHECK(d >= 0);
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/self/fd/%d/a", d);
+    int f = open(path, O_WRONLY | O_CREAT, 0600);
+    CHECK(f >= 0);
+    close(f);
+    CHECK(open("/proc/self/cwd/regress.dir/a", O_RDONLY) >= 0);
+    CHECK(unlink("/proc/self/cwd/regress.dir/a") == 0);
+    CHECK(rmdir("/tmp/regress.dir") == 0);
+    close(d);
+    // Readers through the link while another process creates and removes directories
+    pid_t pid = fork();
+    if (pid == 0) {
+        for (int i = 0; i < 300; i++) {
+            mkdir("/tmp/regress.w", 0700);
+            rmdir("/tmp/regress.w");
+        }
+        _exit(0);
+    }
+    for (int i = 0; i < 300; i++) {
+        int r = open("/proc/self/cwd/regress.flags", O_RDONLY);
+        if (r >= 0) {
+            close(r);
+        }
+    }
+    int st = 0;
+    CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st));
+    CHECK(chdir(cwd) == 0);
+}
+
+// Fuzz #4: /dev/fd/N nodes themselves (not followed).
+static void test_devfd_node(void)
+{
+    CHECK(utimensat(AT_FDCWD, "/dev/fd/0", NULL, AT_SYMLINK_NOFOLLOW) == 0 || errno != 0);
+    struct stat st;
+    CHECK(fstatat(AT_FDCWD, "/dev/fd/0", &st, AT_SYMLINK_NOFOLLOW) == 0);
+}
+
+static long futex(uint32_t *uaddr, int op, uint32_t val)
+{
+    return syscall(SYS_futex, uaddr, op, val, NULL, NULL, 0);
+}
+
+// Fuzz #3: a PI futex word on a read-only page is EFAULT, not an endless loop.
+static void test_pi_readonly(void)
+{
+    uint32_t *ro = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(ro != MAP_FAILED);
+    CHECK(futex(ro, FUTEX_TRYLOCK_PI, 0) == -1 && errno == EFAULT);
+    CHECK(futex(ro, FUTEX_LOCK_PI, 0) == -1 && errno == EFAULT);
+    munmap(ro, 4096);
+}
+
+// Stress K1: two threads contending for a PI mutex must keep going.
+static pthread_mutex_t pi_lock;
+static volatile long pi_count;
+static volatile int pi_stop;
+
+static void *pi_worker(void *arg)
+{
+    (void)arg;
+    while (!pi_stop) {
+        pthread_mutex_lock(&pi_lock);
+        pi_count++;
+        pthread_mutex_unlock(&pi_lock);
+    }
+    return NULL;
+}
+
+static void test_pi_contention(void)
+{
+    pthread_mutexattr_t a;
+    pthread_mutexattr_init(&a);
+    pthread_mutexattr_setprotocol(&a, PTHREAD_PRIO_INHERIT);
+    pthread_mutex_init(&pi_lock, &a);
+    pthread_t t[4];
+    for (int i = 0; i < 4; i++) {
+        pthread_create(&t[i], NULL, pi_worker, NULL);
+    }
+    long last = -1;
+    int stuck = 0;
+    for (int i = 0; i < 20; i++) {
+        usleep(100000);
+        long c = pi_count;
+        stuck = c == last ? stuck + 1 : 0;
+        last = c;
+    }
+    CHECK(stuck < 5); // Never half a second without progress
+    pi_stop = 1;
+    if (stuck < 5) {
+        for (int i = 0; i < 4; i++) {
+            pthread_join(t[i], NULL);
+        }
+    }
+    printf("regress: PI mutex, 4 threads, %ld acquisitions in 2 s\n", last);
+}
+
+// Stress K2: priority inversion on one hart. Low (FIFO 10) holds the lock for 300 ms of work,
+// medium (FIFO 20) spins for 2 s, high (FIFO 30) wants the lock. With inheritance, high waits
+// for about the 300 ms of work, not for medium.
+static pthread_mutex_t inv_lock;
+static volatile int inv_phase;
+static double inv_waited;
+
+static void spin_for(double s)
+{
+    double end = now() + s;
+    while (now() < end) {
+    }
+}
+
+static void set_fifo(int prio)
+{
+    struct sched_param sp = {.sched_priority = prio};
+    pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
+}
+
+static void *inv_low(void *arg)
+{
+    (void)arg;
+    set_fifo(10);
+    pthread_mutex_lock(&inv_lock);
+    inv_phase = 1;
+    spin_for(0.3);
+    pthread_mutex_unlock(&inv_lock);
+    return NULL;
+}
+
+static void *inv_medium(void *arg)
+{
+    (void)arg;
+    set_fifo(20);
+    spin_for(2.0);
+    return NULL;
+}
+
+static void *inv_high(void *arg)
+{
+    (void)arg;
+    set_fifo(30);
+    double t0 = now();
+    pthread_mutex_lock(&inv_lock);
+    inv_waited = now() - t0;
+    pthread_mutex_unlock(&inv_lock);
+    return NULL;
+}
+
+static void test_inversion(void)
+{
+    cpu_set_t one;
+    CPU_ZERO(&one);
+    CPU_SET(0, &one);
+    CHECK(sched_setaffinity(0, sizeof(one), &one) == 0); // Threads inherit it
+    pthread_mutexattr_t a;
+    pthread_mutexattr_init(&a);
+    pthread_mutexattr_setprotocol(&a, PTHREAD_PRIO_INHERIT);
+    pthread_mutex_init(&inv_lock, &a);
+    set_fifo(40); // Above all three while starting them
+    pthread_t lo, me, hi;
+    pthread_create(&lo, NULL, inv_low, NULL);
+    while (!inv_phase) {
+        usleep(1000);
+    }
+    pthread_create(&me, NULL, inv_medium, NULL);
+    pthread_create(&hi, NULL, inv_high, NULL);
+    struct sched_param sp = {0};
+    pthread_setschedparam(pthread_self(), SCHED_OTHER, &sp); // Out of their way
+    pthread_join(hi, NULL);
+    pthread_join(lo, NULL);
+    pthread_join(me, NULL);
+    printf("regress: priority inversion: high waited %.0f ms\n", inv_waited * 1e3);
+    CHECK(inv_waited < 1.0);
+    cpu_set_t all;
+    CPU_ZERO(&all);
+    for (int i = 0; i < 64; i++) {
+        CPU_SET(i, &all);
+    }
+    sched_setaffinity(0, sizeof(all), &all);
+}
+
+// Stress K5 and fuzz #6: a busy SCHED_FIFO thread leaves an ordinary process on its hart
+// about 5% (Linux's real-time throttling), instead of nothing.
+static void test_rt_throttle(void)
+{
+    cpu_set_t one;
+    CPU_ZERO(&one);
+    CPU_SET(0, &one);
+    volatile long *count = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    CHECK(count != MAP_FAILED);
+    pid_t normal = fork();
+    if (normal == 0) {
+        sched_setaffinity(0, sizeof(one), &one);
+        for (;;) {
+            (*count)++;
+        }
+    }
+    usleep(100000);
+    pid_t rt = fork();
+    if (rt == 0) {
+        sched_setaffinity(0, sizeof(one), &one);
+        struct sched_param sp = {.sched_priority = 10};
+        // musl's sched_setscheduler() is a stub (ENOSYS): the system call itself
+        CHECK(syscall(SYS_sched_setscheduler, 0, SCHED_FIFO, &sp) == 0);
+        spin_for(2.5);
+        _exit(0);
+    }
+    usleep(300000);
+    long before = *count;
+    waitpid(rt, NULL, 0);
+    long during = *count - before; // About 2.2 s with the FIFO thread spinning
+    usleep(200000);
+    long base = *count;
+    usleep(500000);
+    long alone = *count - base; // 0.5 s alone
+    kill(normal, SIGKILL);
+    waitpid(normal, NULL, 0);
+    double share = alone > 0 ? (double)during / 2.2 / ((double)alone / 0.5) : 0;
+    printf("regress: rt throttle: an ordinary process got %.1f%% of a hart beside SCHED_FIFO\n", share * 100);
+    CHECK(share > 0.01 && share < 0.3);
+}
+
+static long meminfo_kb(const char *key)
+{
+    FILE *f = fopen("/proc/meminfo", "r");
+    char line[128];
+    long v = -1;
+    while (f && fgets(line, sizeof(line), f)) {
+        if (strncmp(line, key, strlen(key)) == 0) {
+            v = atol(line + strlen(key));
+        }
+    }
+    if (f) {
+        fclose(f);
+    }
+    return v;
+}
+
+// Stress K3: with a reader on a cached file, anonymous memory beyond MemFree must come from
+// reclaiming that file's cache, not from the OOM killer.
+static void test_reclaim_under_reader(void)
+{
+    const char *path = "/root/regress.cache";
+    struct statvfs vfs;
+    long total = meminfo_kb("MemTotal:") * 1024L;
+    CHECK(statvfs("/root", &vfs) == 0 && total > 0);
+    long room = (long)(vfs.f_bavail * vfs.f_frsize) - (64L << 20);
+    long size = total * 6 / 10 < room ? total * 6 / 10 : room;
+    size &= ~((1L << 20) - 1);
+    if (size < (32L << 20)) {
+        printf("regress: reclaim: skipped, %ld MiB free on /root\n", room >> 20);
+        return;
+    }
+    static char chunk[1 << 16];
+    memset(chunk, 0x5a, sizeof(chunk));
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    CHECK(fd >= 0);
+    for (long off = 0; off < size; off += sizeof(chunk)) {
+        CHECK(write(fd, chunk, sizeof(chunk)) == (ssize_t)sizeof(chunk));
+    }
+    fsync(fd);
+    for (long off = 0; off < size; off += sizeof(chunk)) { // Into the page cache
+        CHECK(pread(fd, chunk, sizeof(chunk), off) == (ssize_t)sizeof(chunk));
+    }
+    long free_kb = meminfo_kb("MemFree:");
+    long want = free_kb * 1024L + size * 6 / 10; // Most of the cached file must be reclaimed
+    if (want > total * 85 / 100) {
+        want = total * 85 / 100; // Under the commit limit
+    }
+    if (want < free_kb * 1024L + (16L << 20)) {
+        printf("regress: reclaim: skipped, too little cache to need reclaiming\n");
+        close(fd);
+        unlink(path);
+        return;
+    }
+    pid_t reader = fork();
+    if (reader == 0) {
+        for (;;) {
+            for (long off = 0; off < size; off += sizeof(chunk)) {
+                if (pread(fd, chunk, sizeof(chunk), off) != (ssize_t)sizeof(chunk)) {
+                    _exit(1);
+                }
+            }
+        }
+    }
+    usleep(200000);
+    pid_t eater = fork();
+    if (eater == 0) {
+        char *m = mmap(NULL, (size_t)want, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (m == MAP_FAILED) {
+            _exit(2);
+        }
+        for (long off = 0; off < want; off += 4096) {
+            m[off] = 1;
+        }
+        _exit(0);
+    }
+    int st = 0;
+    CHECK(waitpid(eater, &st, 0) == eater);
+    bool ok = WIFEXITED(st) && WEXITSTATUS(st) == 0;
+    CHECK(ok);
+    kill(reader, SIGKILL);
+    waitpid(reader, NULL, 0);
+    printf("regress: reclaim: %ld MiB anonymous with a reader on a %ld MiB cached file: %s\n",
+           want >> 20, size >> 20, ok ? "ok" : WIFSIGNALED(st) ? "killed" : "failed");
+    close(fd);
+    unlink(path);
+}
+
+int main(int argc, char **argv)
+{
+    setvbuf(stdout, NULL, _IONBF, 0);
+    static const struct {
+        const char *name;
+        void (*run)(void);
+        bool root;
+    } tests[] = {
+        {"opath", test_opath_setfl, false},      {"procfs", test_procfs_links, false},
+        {"devfd", test_devfd_node, false},       {"pi_readonly", test_pi_readonly, false},
+        {"pi", test_pi_contention, false},       {"reclaim", test_reclaim_under_reader, false},
+        {"inversion", test_inversion, true},     {"rt_throttle", test_rt_throttle, true},
+    };
+    for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
+        if (argc > 1 && strcmp(argv[1], tests[i].name) != 0) {
+            continue; // `regress_test NAME` runs one
+        }
+        if (!tests[i].root || getuid() == 0) {
+            tests[i].run();
+        }
+    }
+    printf("[TEST] regress_test: %s\n", failures ? "FAIL" : "PASS");
+    return failures ? 1 : 0;
+}

@@ -10,10 +10,10 @@
 
 #ifdef CONFIG_KFENCE
 
-#define KFENCE_NUM_OBJECTS     256UL
-#define KFENCE_SAMPLE_INTERVAL 100UL
-#define KFENCE_POOL_PAGES      (2UL * KFENCE_NUM_OBJECTS + 1UL)
-#define KFENCE_POOL_SIZE       (KFENCE_POOL_PAGES * PAGE_SIZE)
+#define KFENCE_NUM_OBJECTS       256UL
+#define KFENCE_SAMPLE_INTERVAL_NS (10UL * 1000000UL) // 10 ms (100 Hz max)
+#define KFENCE_POOL_PAGES        (2UL * KFENCE_NUM_OBJECTS + 1UL)
+#define KFENCE_POOL_SIZE         (KFENCE_POOL_PAGES * PAGE_SIZE)
 
 enum kfence_state {
     KFENCE_STATE_FREE = 0,
@@ -38,7 +38,7 @@ static struct spinlock kfence_lock = SPINLOCK_INIT("kfence");
 static bool kfence_ready = false;
 static paddr_t kfence_scratch_pa = 0;
 
-static uint64_t sample_counter = 0;
+static uint64_t next_sample_ns = 0;
 static uint64_t alloc_seq = 0;
 static size_t next_slot = 0;
 
@@ -175,8 +175,13 @@ void *kfence_alloc(size_t size, uintptr_t caller_pc)
     if (!kfence_ready || size == 0 || size > PAGE_SIZE) {
         return NULL;
     }
-    uint64_t cnt = __atomic_add_fetch(&sample_counter, 1, __ATOMIC_RELAXED);
-    if ((cnt % KFENCE_SAMPLE_INTERVAL) != 0) {
+    uint64_t now = monotonic_ns();
+    uint64_t due = __atomic_load_n(&next_sample_ns, __ATOMIC_RELAXED);
+    if (now < due) {
+        return NULL;
+    }
+    if (!__atomic_compare_exchange_n(&next_sample_ns, &due, now + KFENCE_SAMPLE_INTERVAL_NS,
+                                        false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
         return NULL;
     }
     uint64_t seq = __atomic_fetch_add(&alloc_seq, 1, __ATOMIC_RELAXED);

@@ -81,7 +81,8 @@ static void show_meminfo(struct text *t)
     put_field(t, "MemTotal:       ", total, " kB\n");
     put_field(t, "MemFree:        ", avail, " kB\n");
     uint64_t cached = vfs_page_cache_size() * (PAGE_SIZE / 1024);
-    put_field(t, "MemAvailable:   ", avail + cached, " kB\n");
+    // Only cache that reclaim can free: clean pages that nobody maps
+    put_field(t, "MemAvailable:   ", avail + vfs_page_cache_reclaimable() * (PAGE_SIZE / 1024), " kB\n");
     put_field(t, "Buffers:        0 kB\nCached:         ", cached, " kB\n");
     put_str(t, "Shmem:          0 kB\n"
                "SwapTotal:      0 kB\nSwapFree:       0 kB\nSReclaimable:   0 kB\n");

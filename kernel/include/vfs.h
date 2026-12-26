@@ -10,6 +10,7 @@
 struct vfs_mutex {
     struct spinlock guard;
     volatile int locked;
+    uint32_t reclaim_want; // A vnode's lock: pages reclaim asks the holder to free at unlock
 };
 #include "arch_impl.h"
 
@@ -352,7 +353,8 @@ void vfs_mark_page_dirty(struct vnode *vn, size_t index);
 void vfs_sync_pages(struct vnode *vn);
 int vfs_fsync(struct vnode *vn);
 void vfs_sync_all(void);
-void vfs_shrink_page_cache(size_t target); // Free up to `target` unused pages
+size_t vfs_shrink_page_cache(size_t target); // Free up to `target` unused pages; returns how many
+size_t vfs_page_cache_reclaimable(void);      // Cached pages that are clean and not mapped
 size_t vfs_page_cache_size(void);
 
 // Open files

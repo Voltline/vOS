@@ -79,6 +79,10 @@ static const struct vnode_ops random_ops = {.read = random_read, .write = random
 static struct vnode *fd_nodes[PROC_MAX_FDS];
 static struct spinlock fd_nodes_lock = SPINLOCK_INIT("devfs_fd");
 
+// Opening one opens the descriptor it names (VNODE_FD); the node itself does nothing, but has
+// operations, since the VFS calls them unchecked (utimensat with AT_SYMLINK_NOFOLLOW syncs it).
+static const struct vnode_ops fd_node_ops = {0};
+
 static struct vnode *fd_node(int fd)
 {
     spin_lock(&fd_nodes_lock);
@@ -90,6 +94,7 @@ static struct vnode *fd_node(int fd)
         vn->ino = 1000 + (uint64_t)fd;
         vn->rdev = (uint64_t)fd;
         vn->nlink = 1;
+        vn->ops = &fd_node_ops;
         fd_nodes[fd] = vn;
     }
     spin_unlock(&fd_nodes_lock);

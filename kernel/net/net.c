@@ -2230,6 +2230,7 @@ static short packet_poll(struct vnode *vn, int flags, short events)
 {
     (void)flags;
     struct packet_socket *p = (struct packet_socket *)vn->priv;
+    poll_register(p);
     spin_lock(&net_lock);
     short revents = (short)((p->count > 0 ? POLLIN : 0) | POLLOUT);
     spin_unlock(&net_lock);
@@ -2926,6 +2927,7 @@ static short sock_vnode_poll(struct vnode *vn, int flags, short events)
     (void)flags;
     spin_lock(&net_lock);
     struct net_socket *s = (struct net_socket *)vn->priv;
+    poll_register(s); // Data, connections, state changes, and room from a loopback peer wake it
     short revents = s->base.error ? POLLERR : 0;
     if (s->type == SOCK_DGRAM) {
         revents = (short)((s->udp_count > 0 ? POLLIN : 0) | POLLOUT);

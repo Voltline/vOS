@@ -264,7 +264,9 @@ struct process {
     // real-time priority, 1 to 99 for FIFO and RR. Protected by proc_lock.
     uint64_t cpu_mask;
     int policy;
-    int rt_priority;
+    int rt_priority; // Effective: the larger of rt_base and pi_boost
+    int rt_base;     // As set by sched_setscheduler()
+    int pi_boost;    // Inherited from waiters on a PI futex this thread owns (0: none)
     // EEVDF (Phase 24): virtual runtime and virtual deadline, in nanoseconds weighted by nice
     // (a nice-0 thread's advance at the rate of real time); the lag kept while the thread is
     // in no run queue; links in a hart's run queue. All protected by proc_lock.
@@ -281,6 +283,8 @@ struct process {
     // From being picked until its hart has switched away from it: its registers are still in
     // use, so no other hart may run it (the switch itself runs without proc_lock)
     bool on_cpu;
+    uint8_t ns_depth; // vfs.c: how deep this thread holds ns_lock (0: not at all)
+    bool ns_write;    // ... and whether for writing
     // Sleeping: links in the wait queue of wait_chan's hash bucket, and in the list of sleepers
     // with a deadline (protected by proc_lock)
     struct process *wq_next, *wq_prev;

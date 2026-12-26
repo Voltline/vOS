@@ -26,6 +26,7 @@ struct kcov {
 };
 
 static bool kcov_ready = false;
+static uint32_t kcov_active = 0;
 
 static void kcov_put(struct kcov *kc)
 {
@@ -103,6 +104,7 @@ static int kcov_ioctl(struct vnode *vn, unsigned long req, vaddr_t arg_va)
         kc->refcount++;
         kc->owner = p;
         p->kcov = kc;
+        __atomic_fetch_add(&kcov_active, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&kc->enabled, true, __ATOMIC_RELEASE);
         spin_unlock(&kc->lock);
         return 0;
@@ -114,6 +116,7 @@ static int kcov_ioctl(struct vnode *vn, unsigned long req, vaddr_t arg_va)
             return -EINVAL;
         }
         __atomic_store_n(&kc->enabled, false, __ATOMIC_RELEASE);
+        __atomic_fetch_sub(&kcov_active, 1, __ATOMIC_RELEASE);
         p->kcov = NULL;
         kc->owner = NULL;
         spin_unlock(&kc->lock);
@@ -200,7 +203,10 @@ void kcov_task_exit(struct process *p)
     }
     struct kcov *kc = (struct kcov *)p->kcov;
     spin_lock(&kc->lock);
-    __atomic_store_n(&kc->enabled, false, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&kc->enabled, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&kc->enabled, false, __ATOMIC_RELEASE);
+        __atomic_fetch_sub(&kcov_active, 1, __ATOMIC_RELEASE);
+    }
     p->kcov = NULL;
     kc->owner = NULL;
     spin_unlock(&kc->lock);
@@ -209,6 +215,9 @@ void kcov_task_exit(struct process *p)
 
 void __sanitizer_cov_trace_pc(void)
 {
+    if (__builtin_expect(__atomic_load_n(&kcov_active, __ATOMIC_RELAXED) == 0, 1)) {
+        return;
+    }
     if (!kcov_ready) {
         return;
     }

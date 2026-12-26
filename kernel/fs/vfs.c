@@ -69,6 +69,7 @@ static void vfs_mutex_init(struct vfs_mutex *m)
 {
     spin_init(&m->guard, "vnode");
     m->locked = 0;
+    m->reclaim_want = 0;
 }
 
 static void vfs_mutex_lock(struct vfs_mutex *m)
@@ -92,8 +93,18 @@ static bool vfs_mutex_trylock(struct vfs_mutex *m)
     return ok;
 }
 
+static size_t reclaim_from_locked(struct vnode *vn, size_t target, size_t avoid);
+
 static void vfs_mutex_unlock(struct vfs_mutex *m)
 {
+    // Reclaim found this vnode's lock busy and asked its holder (us) to free pages: a reader
+    // that holds it for each read would otherwise never let reclaim in.
+    uint32_t want = __atomic_exchange_n(&m->reclaim_want, 0, __ATOMIC_ACQ_REL);
+    if (want) {
+        struct vnode *vn = (struct vnode *)(void *)((char *)m - __builtin_offsetof(struct vnode, lock));
+        reclaim_from_locked(vn, want, (size_t)-1);
+        proc_wakeup(&m->reclaim_want);
+    }
     spin_lock(&m->guard);
     m->locked = 0;
     spin_unlock(&m->guard);
@@ -101,6 +112,56 @@ static void vfs_mutex_unlock(struct vfs_mutex *m)
 }
 
 static struct vfs_rwsem ns_lock = {.guard = SPINLOCK_INIT("vfs_ns")};
+
+// ns_lock is re-entrant for the thread that holds it. Path lookup runs under it and may follow a
+// procfs link (/proc/<pid>/cwd, /proc/<pid>/fd/N) whose text vfs_dir_path() builds, taking it
+// again: as a writer that waited on itself, and as a reader it queued behind a waiting writer.
+// A nested acquisition only counts. (Taking it for writing while holding it for reading is
+// still a deadlock, and nothing does that.)
+static void ns_read_lock(void)
+{
+    struct process *p = proc_current();
+    if (p && p->ns_depth++ > 0) {
+        return;
+    }
+    rwsem_read_lock(&ns_lock);
+    if (p) {
+        p->ns_write = false;
+    }
+}
+
+static void ns_read_unlock(void)
+{
+    struct process *p = proc_current();
+    if (p && --p->ns_depth > 0) {
+        return;
+    }
+    if (p && p->ns_write) {
+        p->ns_write = false;
+        rwsem_write_unlock(&ns_lock); // The outermost acquisition was for writing
+        return;
+    }
+    rwsem_read_unlock(&ns_lock);
+}
+
+static void ns_write_lock(void)
+{
+    struct process *p = proc_current();
+    if (p && p->ns_depth > 0 && p->ns_write) {
+        p->ns_depth++;
+        return;
+    }
+    rwsem_write_lock(&ns_lock);
+    if (p) {
+        p->ns_depth++;
+        p->ns_write = true;
+    }
+}
+
+static void ns_write_unlock(void)
+{
+    ns_read_unlock(); // Undoes whichever the outermost was
+}
 static struct spinlock page_cache_lock = SPINLOCK_INIT("vfs_pcache");
 static struct vnode *root_vnode = NULL;
 
@@ -408,68 +469,110 @@ static void cache_drop_from(struct vnode *vn, size_t index)
     }
 }
 
-// Reclaim up to `target` clean unmapped pages without holding any caller's vnode lock
-// across another vnode's lock (uses vfs_mutex_trylock to stay deadlock-free).
-static void shrink_reclaim(size_t target, struct vnode *exclude_vn)
+static bool reclaimable(const struct page_cache *c, size_t i)
 {
-    while (target > 0) {
+    return c->pages[i] && !c->dirty[i] && page_refs((paddr_t)(uintptr_t)c->pages[i]) == 1;
+}
+
+// Pages a file being read keeps around where it reads: reclaiming its own cache, the caller
+// that holds its lock (cache_load()) leaves this many pages either side of the one it loads.
+#define RECLAIM_SELF_WINDOW 64
+#define RECLAIM_ANYWHERE    ((size_t)-1)
+#define RECLAIM_SKIP        16
+
+// Free up to `target` of `vn`'s clean unmapped pages (its lock held), outside
+// [avoid - window, avoid + window) unless `avoid` is RECLAIM_ANYWHERE. Mapped pages stay: freeing them
+// needs their mappings taken down first.
+static size_t reclaim_from_locked(struct vnode *vn, size_t target, size_t avoid)
+{
+    struct page_cache *c = vn->cache;
+    size_t freed = 0;
+    for (size_t i = 0; c && i < c->slots && freed < target; i++) {
+        bool near = avoid != RECLAIM_ANYWHERE && i + RECLAIM_SELF_WINDOW > avoid && i < avoid + RECLAIM_SELF_WINDOW;
+        if (!near && reclaimable(c, i)) {
+            cache_remove_locked(c, i);
+            freed++;
+        }
+    }
+    return freed;
+}
+
+// Reclaim up to `target` clean unmapped pages, least recently used files first; returns how
+// many. A file whose lock is busy (a reader holds it for each read) is waited for briefly, then
+// skipped for the next: one busy file no longer stops reclaim. Other files' locks are only
+// tried, so that no caller's lock is held while waiting for another's. Last, `self` (whose lock
+// the caller holds) gives up pages away from `self_index`.
+static size_t shrink_reclaim(size_t target, struct vnode *self, size_t self_index)
+{
+    const struct vnode *skip[RECLAIM_SKIP];
+    int nskip = 0;
+    size_t total = 0;
+    while (total < target) {
         struct vnode *cand = NULL;
         uint64_t best_lru = 0xffffffffffffffffULL;
-
         spin_lock(&page_cache_lock);
         for (struct page_cache *c = caches; c; c = c->next) {
-            if (!c->vn || c->vn == exclude_vn || c->used == 0) {
+            if (!c->vn || c->vn == self || c->used == 0 || c->last_used >= best_lru ||
+                __atomic_load_n(&c->vn->refcount, __ATOMIC_RELAXED) <= 0) {
                 continue;
             }
-            if (__atomic_load_n(&c->vn->refcount, __ATOMIC_RELAXED) <= 0) {
-                continue;
+            bool skipped = false;
+            for (int k = 0; k < nskip && !skipped; k++) {
+                skipped = skip[k] == c->vn;
             }
-            if (c->last_used < best_lru) {
-                bool has_reclaimable = false;
-                for (size_t i = 0; i < c->slots; i++) {
-                    if (c->pages[i] && !c->dirty[i] &&
-                        page_refs((paddr_t)(uintptr_t)c->pages[i]) == 1) {
-                        has_reclaimable = true;
-                        break;
-                    }
-                }
-                if (has_reclaimable) {
-                    best_lru = c->last_used;
-                    cand = c->vn;
-                }
+            bool has_reclaimable = false;
+            for (size_t i = 0; !skipped && i < c->slots && !has_reclaimable; i++) {
+                has_reclaimable = reclaimable(c, i);
+            }
+            if (has_reclaimable) {
+                best_lru = c->last_used;
+                cand = c->vn;
             }
         }
         if (cand) {
             vnode_get(cand);
         }
         spin_unlock(&page_cache_lock);
-
         if (!cand) {
             break;
         }
-        if (!vfs_mutex_trylock(&cand->lock)) {
-            vnode_put(cand);
-            break;
-        }
+        bool locked = vfs_mutex_trylock(&cand->lock);
         size_t freed = 0;
-        struct page_cache *c = cand->cache;
-        for (size_t i = 0; c && i < c->slots && target > 0; i++) {
-            if (c->pages[i] && !c->dirty[i] &&
-                page_refs((paddr_t)(uintptr_t)c->pages[i]) == 1) {
-                cache_remove_locked(c, i);
-                target--;
-                freed++;
+        if (!locked) {
+            // Busy (a reader holds it for each read): its holder frees the pages when it
+            // unlocks. Wait a little for that, unless a spinlock is held here.
+            size_t before = pmm_free_pages();
+            uint32_t want = (uint32_t)(target - total < 4096 ? target - total : 4096);
+            __atomic_store_n(&cand->lock.reclaim_want, want, __ATOMIC_RELEASE);
+            for (int tries = 0; tries < 64 && smp_cpu()->noff == 0 &&
+                                __atomic_load_n(&cand->lock.reclaim_want, __ATOMIC_ACQUIRE) != 0;
+                 tries++) {
+                proc_yield();
             }
+            size_t after = pmm_free_pages();
+            freed = after > before ? after - before : 0;
+            freed = freed > want ? want : freed;
+        } else {
+            freed = reclaim_from_locked(cand, target - total, RECLAIM_ANYWHERE);
+            if (cand->cache && cand->cache->used == 0) {
+                cache_drop_from(cand, 0);
+            }
+            vfs_mutex_unlock(&cand->lock);
         }
-        if (c && c->used == 0) {
-            cache_drop_from(cand, 0);
-        }
-        vfs_mutex_unlock(&cand->lock);
-        vnode_put(cand);
         if (freed == 0) {
-            break;
+            if (nskip == RECLAIM_SKIP) {
+                vnode_put(cand);
+                break;
+            }
+            skip[nskip++] = cand; // Compared only, never used
         }
+        vnode_put(cand);
+        total += freed;
     }
+    if (total < target && self) {
+        total += reclaim_from_locked(self, target - total, self_index); // Its cache stays
+    }
+    return total;
 }
 
 static int cache_load(struct vnode *vn, size_t index, uint8_t **out)
@@ -479,11 +582,10 @@ static int cache_load(struct vnode *vn, size_t index, uint8_t **out)
         *out = page;
         return 0;
     }
-    if (pmm_free_pages() < 2048) {
-        shrink_reclaim(256, vn);
-        if (pmm_free_pages() < 1024) {
-            return -ENOMEM;
-        }
+    while (pmm_free_pages() < 2048 && shrink_reclaim(256, vn, index) > 0) {
+    }
+    if (pmm_free_pages() < 1024) {
+        return -ENOMEM;
     }
     page = (uint8_t *)(uintptr_t)alloc_pages_try(1);
     if (!page) {
@@ -513,11 +615,15 @@ static int cache_load(struct vnode *vn, size_t index, uint8_t **out)
             memcpy(pages, c->pages, c->slots * sizeof(*pages));
             memcpy(dirty, c->dirty, c->slots);
         }
-        kfree(c->pages);
-        kfree(c->dirty);
+        uint8_t **old_pages = c->pages;
+        uint8_t *old_dirty = c->dirty;
+        spin_lock(&page_cache_lock); // shrink_reclaim() scans the arrays under it
         c->pages = pages;
         c->dirty = dirty;
         c->slots = slots;
+        spin_unlock(&page_cache_lock);
+        kfree(old_pages);
+        kfree(old_dirty);
     }
     c->pages[index] = page;
     c->used++;
@@ -616,9 +722,22 @@ void vfs_sync_all(void)
     vfs_disk_sync_all();
 }
 
-void vfs_shrink_page_cache(size_t target)
+size_t vfs_shrink_page_cache(size_t target)
 {
-    shrink_reclaim(target, NULL);
+    return shrink_reclaim(target, NULL, RECLAIM_ANYWHERE);
+}
+
+size_t vfs_page_cache_reclaimable(void)
+{
+    size_t n = 0;
+    spin_lock(&page_cache_lock);
+    for (struct page_cache *c = caches; c; c = c->next) {
+        for (size_t i = 0; i < c->slots; i++) {
+            n += reclaimable(c, i);
+        }
+    }
+    spin_unlock(&page_cache_lock);
+    return n;
 }
 
 size_t vfs_page_cache_size(void)
@@ -1251,7 +1370,7 @@ static int rename_locked(struct walk *from, struct walk *to, bool no_replace)
 
 int vfs_mkdirat(struct vnode *at, const char *path, uint32_t mode)
 {
-    rwsem_write_lock(&ns_lock);
+    ns_write_lock();
     struct walk w;
     int ret = walk_path(at, path, false, &w);
     if (ret == 0) {
@@ -1264,7 +1383,7 @@ int vfs_mkdirat(struct vnode *at, const char *path, uint32_t mode)
             vfs_disk_tx_end();
         }
     }
-    rwsem_write_unlock(&ns_lock);
+    ns_write_unlock();
     return ret;
 }
 
@@ -1281,7 +1400,7 @@ int vfs_mknodat(struct vnode *at, const char *path, uint32_t mode, uint64_t dev)
     if (type != S_IFREG && type != S_IFIFO && type != S_IFSOCK && !device) {
         return -EINVAL;
     }
-    rwsem_write_lock(&ns_lock);
+    ns_write_lock();
     struct walk w;
     struct vnode *vn = NULL;
     int ret = walk_path(at, path, false, &w);
@@ -1299,7 +1418,7 @@ int vfs_mknodat(struct vnode *at, const char *path, uint32_t mode, uint64_t dev)
             vfs_disk_tx_end();
         }
     }
-    rwsem_write_unlock(&ns_lock);
+    ns_write_unlock();
     return ret;
 }
 
@@ -1307,7 +1426,7 @@ int vfs_mksock(const char *path, struct vnode **out)
 {
     struct walk w;
     struct vnode *vn = NULL;
-    rwsem_write_lock(&ns_lock);
+    ns_write_lock();
     int ret = walk_path(NULL, path, false, &w);
     if (ret == 0) {
         bool is_disk = (w.dir->dev == DEV_DISK);
@@ -1322,7 +1441,7 @@ int vfs_mksock(const char *path, struct vnode **out)
             vfs_disk_tx_end();
         }
     }
-    rwsem_write_unlock(&ns_lock);
+    ns_write_unlock();
     return ret;
 }
 
@@ -1331,7 +1450,7 @@ int vfs_symlinkat(const char *target, struct vnode *at, const char *path)
     if (target[0] == '\0') {
         return -ENOENT;
     }
-    rwsem_write_lock(&ns_lock);
+    ns_write_lock();
     struct walk w;
     int ret = walk_path(at, path, false, &w);
     if (ret == 0) {
@@ -1344,24 +1463,24 @@ int vfs_symlinkat(const char *target, struct vnode *at, const char *path)
             vfs_disk_tx_end();
         }
     }
-    rwsem_write_unlock(&ns_lock);
+    ns_write_unlock();
     return ret;
 }
 
 int vfs_linkat(struct vnode *old_at, const char *old_path, struct vnode *new_at,
                const char *new_path, bool follow)
 {
-    rwsem_write_lock(&ns_lock);
+    ns_write_lock();
     int ret = link_locked(old_at, old_path, new_at, new_path, follow);
-    rwsem_write_unlock(&ns_lock);
+    ns_write_unlock();
     return ret;
 }
 
 int vfs_unlinkat(struct vnode *at, const char *path, bool is_dir)
 {
-    rwsem_write_lock(&ns_lock);
+    ns_write_lock();
     int ret = unlink_locked(at, path, is_dir);
-    rwsem_write_unlock(&ns_lock);
+    ns_write_unlock();
     return ret;
 }
 
@@ -1370,7 +1489,7 @@ int vfs_renameat(struct vnode *old_at, const char *old_path, struct vnode *new_a
 {
     struct walk from;
     struct walk to;
-    rwsem_write_lock(&ns_lock);
+    ns_write_lock();
     int ret = walk_path(old_at, old_path, false, &from);
     if (ret == 0) {
         ret = walk_path(new_at, new_path, false, &to);
@@ -1385,7 +1504,7 @@ int vfs_renameat(struct vnode *old_at, const char *old_path, struct vnode *new_a
             vfs_disk_tx_end();
         }
     }
-    rwsem_write_unlock(&ns_lock);
+    ns_write_unlock();
     return ret;
 }
 
@@ -1394,7 +1513,7 @@ int vfs_renameat(struct vnode *old_at, const char *old_path, struct vnode *new_a
 int vfs_lookupat(struct vnode *at, const char *path, bool follow, struct vnode **out)
 {
     struct walk w;
-    rwsem_read_lock(&ns_lock);
+    ns_read_lock();
     int ret = walk_path(at, path, follow, &w);
     if (ret == 0 && !w.vn) {
         ret = -ENOENT;
@@ -1402,7 +1521,7 @@ int vfs_lookupat(struct vnode *at, const char *path, bool follow, struct vnode *
     if (ret == 0) {
         *out = vnode_get(w.vn);
     }
-    rwsem_read_unlock(&ns_lock);
+    ns_read_unlock();
     return ret;
 }
 
@@ -1477,21 +1596,21 @@ int vfs_mount(const char *path, struct vnode *fs_root)
     static const char *const names[][3] = {
         {"/dev", "devfs", "devtmpfs"}, {"/tmp", "tmpfs", "tmpfs"}, {"/run", "tmpfs", "tmpfs"}, {"/proc", "proc", "proc"},
     };
-    rwsem_write_lock(&ns_lock);
+    ns_write_lock();
     if (!path) {
         root_vnode = fs_root;
         fs_root->parent = fs_root;
         add_mount_locked(fs_root, NULL, "/dev/vda", "vfs", 0, true);
-        rwsem_write_unlock(&ns_lock);
+        ns_write_unlock();
         return 0;
     }
-    rwsem_write_unlock(&ns_lock);
+    ns_write_unlock();
     struct vnode *covered = NULL;
     int err = vfs_lookupat(NULL, path, true, &covered);
     if (err != 0) {
         return err;
     }
-    rwsem_write_lock(&ns_lock);
+    ns_write_lock();
     err = attach_locked(covered, fs_root);
     if (err == 0) {
         dcache_invalidate_vnode(covered);
@@ -1505,7 +1624,7 @@ int vfs_mount(const char *path, struct vnode *fs_root)
         }
         add_mount_locked(fs_root, covered, source, fstype, 0, strcmp(path, "/tmp") != 0 && strcmp(path, "/run") != 0);
     }
-    rwsem_write_unlock(&ns_lock);
+    ns_write_unlock();
     if (err != 0) {
         vnode_put(covered);
     }
@@ -1559,12 +1678,12 @@ int vfs_mount_fs(const char *source, const char *target, const char *fstype, uns
         return err;
     }
     if (flags & MS_REMOUNT) {
-        rwsem_write_lock(&ns_lock);
+        ns_write_lock();
         struct mount *m = mount_of_root_locked(covered);
         if (m) {
             m->flags = flags & ~MS_REMOUNT;
         }
-        rwsem_write_unlock(&ns_lock);
+        ns_write_unlock();
         vnode_put(covered);
         return m ? 0 : -EINVAL;
     }
@@ -1585,13 +1704,13 @@ int vfs_mount_fs(const char *source, const char *target, const char *fstype, uns
         err = -ENODEV;
     }
     if (root) {
-        rwsem_write_lock(&ns_lock);
+        ns_write_lock();
         err = attach_locked(covered, root);
         if (err == 0) {
             dcache_invalidate_vnode(covered);
             add_mount_locked(root, covered, source && source[0] ? source : "none", fstype, flags, false);
         }
-        rwsem_write_unlock(&ns_lock);
+        ns_write_unlock();
         if (err != 0 && strcmp(fstype, "tmpfs") == 0) {
             tmpfs_destroy(root);
         }
@@ -1615,7 +1734,7 @@ int vfs_umount(const char *target, int flags)
     if (err != 0) {
         return err;
     }
-    rwsem_write_lock(&ns_lock);
+    ns_write_lock();
     struct mount *m = root->covers ? mount_of_root_locked(root) : NULL;
     bool lazy = (flags & MNT_DETACH) != 0;
     bool tmpfs = m && strcmp(m->fstype, "tmpfs") == 0;
@@ -1652,7 +1771,7 @@ int vfs_umount(const char *target, int flags)
         kfree(m);
         inotify_event(root, IN_UNMOUNT, 0, NULL);
     }
-    rwsem_write_unlock(&ns_lock);
+    ns_write_unlock();
     vnode_put(root);
     if (err == 0) {
         vnode_put(covered);
@@ -1760,25 +1879,25 @@ int vfs_dir_path_locked(struct vnode *dir, char *buf, size_t size)
 
 ssize_t vfs_show_mounts(char *buf, size_t size)
 {
-    rwsem_read_lock(&ns_lock);
+    ns_read_lock();
     ssize_t n = vfs_show_mounts_locked(buf, size);
-    rwsem_read_unlock(&ns_lock);
+    ns_read_unlock();
     return n;
 }
 
 int vfs_dir_path(struct vnode *dir, char *buf, size_t size)
 {
-    rwsem_read_lock(&ns_lock);
+    ns_read_lock();
     int n = vfs_dir_path_locked(dir, buf, size);
-    rwsem_read_unlock(&ns_lock);
+    ns_read_unlock();
     return n;
 }
 
 int vfs_getcwd(char *buf, size_t size)
 {
-    rwsem_read_lock(&ns_lock);
+    ns_read_lock();
     int ret = vfs_dir_path_locked(start_dir(NULL, ""), buf, size);
-    rwsem_read_unlock(&ns_lock);
+    ns_read_unlock();
     return ret;
 }
 
@@ -2086,18 +2205,18 @@ int vfs_openat(struct vnode *at, const char *path, int flags, uint32_t mode, str
     struct vnode *vn = NULL;
     bool may_create = (flags & O_CREAT) != 0;
     if (may_create) {
-        rwsem_write_lock(&ns_lock);
+        ns_write_lock();
     } else {
-        rwsem_read_lock(&ns_lock);
+        ns_read_lock();
     }
     int err = open_locked(at, path, flags, mode, &vn);
     if (err == 0) {
         note_path_locked(vn, at, path);
     }
     if (may_create) {
-        rwsem_write_unlock(&ns_lock);
+        ns_write_unlock();
     } else {
-        rwsem_read_unlock(&ns_lock);
+        ns_read_unlock();
     }
     if (err != 0) {
         return err;
@@ -2384,13 +2503,13 @@ int vfs_open_program(const char *path, uint8_t *header, size_t *header_len, stru
                      char **out_path)
 {
     struct walk w;
-    rwsem_read_lock(&ns_lock);
+    ns_read_lock();
     int err = walk_path(NULL, path, true, &w);
     if (err == 0 && !w.vn) {
         err = -ENOENT;
     }
     if (err != 0) {
-        rwsem_read_unlock(&ns_lock);
+        ns_read_unlock();
         return err;
     }
     struct vnode *vn = vnode_get(w.vn);
@@ -2416,7 +2535,7 @@ int vfs_open_program(const char *path, uint8_t *header, size_t *header_len, stru
         }
         vfs_mutex_unlock(&vn->lock);
     }
-    rwsem_read_unlock(&ns_lock);
+    ns_read_unlock();
     err = vn->type != VNODE_FILE ? -EACCES : check_access(vn, X_OK);
     if (err == 0) {
         vfs_mutex_lock(&vn->lock);

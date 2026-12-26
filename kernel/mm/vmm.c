@@ -5,6 +5,7 @@
 #include "mm.h"
 #include "proc.h"
 #include "smp.h"
+#include "syscall.h"
 
 extern char __text_start[], __text_end[];
 extern char __rodata_start[], __rodata_end[];
@@ -233,6 +234,26 @@ static bool copy_user(paddr_t root_pt, vaddr_t va, uint8_t *buf, size_t len, boo
         len -= n;
     }
     return true;
+}
+
+int user_cmpxchg_u32(paddr_t root_pt, vaddr_t va, uint32_t *expected, uint32_t desired)
+{
+    paddr_t pa = 0;
+    if (va % sizeof(uint32_t) != 0) {
+        return -EINVAL;
+    }
+    if (!user_page(root_pt, va, true, &pa)) {
+        return -EFAULT;
+    }
+    uint32_t *word = (uint32_t *)(uintptr_t)pa; // The page offset included
+    return __atomic_compare_exchange_n(word, expected, desired, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)
+               ? 0 : -EAGAIN;
+}
+
+bool user_fault_in_writable(vaddr_t va)
+{
+    paddr_t pa = 0;
+    return user_page(proc_current()->root_pt, va, true, &pa);
 }
 
 bool copy_from_user(paddr_t root_pt, void *dst, vaddr_t src_va, size_t len)

@@ -1561,6 +1561,207 @@ static int t_mqueue(void)
     return 0;
 }
 
+static void *race_reader(void *arg)
+{
+    int fd = *(int *)arg;
+    char buf[64];
+    for (int i = 0; i < 64; i++) {
+        ssize_t n = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+        if (n < 0 && errno != EAGAIN && errno != EBADF && errno != ENOTCONN && errno != ECONNRESET) {
+            break;
+        }
+        struct pollfd pfd = {.fd = fd, .events = POLLIN};
+        poll(&pfd, 1, 0);
+    }
+    return NULL;
+}
+
+static void *backlog_connector(void *arg)
+{
+    uint16_t port = *(uint16_t *)arg;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return (void *)(uintptr_t)1;
+    struct sockaddr_in sa = {0};
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = htons(port);
+    int rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
+    close(fd);
+    return (void *)(uintptr_t)(rc != 0);
+}
+
+static int t_net_backlog(void)
+{
+    // listen() backlog > 8 and loopback connect() waits instead of ECONNREFUSED when full
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(lfd >= 0);
+    struct sockaddr_in sa = {0};
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(bind(lfd, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+    socklen_t sl = sizeof(sa);
+    CHECK(getsockname(lfd, (struct sockaddr *)&sa, &sl) == 0);
+    CHECK(listen(lfd, 64) == 0);
+
+    int fds[32];
+    for (int i = 0; i < 32; i++) {
+        fds[i] = socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(fds[i] >= 0);
+        CHECK(connect(fds[i], (struct sockaddr *)&sa, sizeof(sa)) == 0);
+    }
+    for (int i = 0; i < 32; i++) {
+        int c = accept(lfd, NULL, NULL);
+        CHECK(c >= 0);
+        close(c);
+        close(fds[i]);
+    }
+    close(lfd);
+
+    // Small backlog (2): 3rd concurrent connect waits until accept() frees a slot
+    int l2 = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(l2 >= 0);
+    sa.sin_port = 0;
+    CHECK(bind(l2, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+    sl = sizeof(sa);
+    CHECK(getsockname(l2, (struct sockaddr *)&sa, &sl) == 0);
+    CHECK(listen(l2, 2) == 0);
+    uint16_t port = ntohs(sa.sin_port);
+    pthread_t th[6];
+    for (int i = 0; i < 6; i++) {
+        CHECK(pthread_create(&th[i], NULL, backlog_connector, &port) == 0);
+    }
+    for (int i = 0; i < 6; i++) {
+        int c = accept(l2, NULL, NULL);
+        CHECK(c >= 0);
+        close(c);
+    }
+    for (int i = 0; i < 6; i++) {
+        void *res = NULL;
+        pthread_join(th[i], &res);
+        CHECK(res == NULL);
+    }
+    close(l2);
+
+    // UDP receive queue holds > 16 datagrams (byte-bounded by SO_RCVBUF)
+    int us = socket(AF_INET, SOCK_DGRAM, 0);
+    int uc = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(us >= 0 && uc >= 0);
+    sa.sin_port = 0;
+    CHECK(bind(us, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+    sl = sizeof(sa);
+    CHECK(getsockname(us, (struct sockaddr *)&sa, &sl) == 0);
+    char msg[64] = "udp-burst";
+    for (int i = 0; i < 40; i++) {
+        CHECK(sendto(uc, msg, sizeof(msg), 0, (struct sockaddr *)&sa, sizeof(sa)) == (ssize_t)sizeof(msg));
+    }
+    int got = 0;
+    for (int i = 0; i < 40; i++) {
+        char rx[64];
+        if (recv(us, rx, sizeof(rx), MSG_DONTWAIT) == (ssize_t)sizeof(msg)) got++;
+    }
+    CHECK(got == 40);
+    close(us);
+    close(uc);
+    return 0;
+}
+
+static int t_sock_race(void)
+{
+    // Concurrent recv/poll + close on AF_UNIX and AF_INET TCP sockets (checked under KASAN)
+    for (int iter = 0; iter < 16; iter++) {
+        int pair[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+        pthread_t r1, r2;
+        CHECK(pthread_create(&r1, NULL, race_reader, &pair[0]) == 0);
+        CHECK(pthread_create(&r2, NULL, race_reader, &pair[1]) == 0);
+        close(pair[0]);
+        close(pair[1]);
+        pthread_join(r1, NULL);
+        pthread_join(r2, NULL);
+    }
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(lfd >= 0);
+    struct sockaddr_in sa = {0};
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(bind(lfd, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+    socklen_t sl = sizeof(sa);
+    CHECK(getsockname(lfd, (struct sockaddr *)&sa, &sl) == 0);
+    CHECK(listen(lfd, 16) == 0);
+    for (int iter = 0; iter < 16; iter++) {
+        int cfd = socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(cfd >= 0);
+        CHECK(connect(cfd, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+        int sfd = accept(lfd, NULL, NULL);
+        CHECK(sfd >= 0);
+        pthread_t r;
+        CHECK(pthread_create(&r, NULL, race_reader, &sfd) == 0);
+        shutdown(sfd, SHUT_RDWR);
+        close(sfd);
+        close(cfd);
+        pthread_join(r, NULL);
+    }
+    close(lfd);
+    return 0;
+}
+
+static long raw_clone_stack0_and_exit(unsigned long flags)
+{
+#if defined(__riscv)
+    register long a0 __asm__("a0") = (long)flags;
+    register long a1 __asm__("a1") = 0;
+    register long a2 __asm__("a2") = 0;
+    register long a3 __asm__("a3") = 0;
+    register long a4 __asm__("a4") = 0;
+    register long a7 __asm__("a7") = SYS_clone;
+    __asm__ __volatile__(
+        "ecall\n"
+        "bnez a0, 1f\n"
+        "li a0, 0\n"
+        "li a7, %6\n"
+        "ecall\n"
+        "1:\n"
+        : "+r"(a0), "+r"(a7)
+        : "r"(a1), "r"(a2), "r"(a3), "r"(a4), "i"(SYS_exit)
+        : "memory");
+    return a0;
+#elif defined(__aarch64__)
+    register long x0 __asm__("x0") = (long)flags;
+    register long x1 __asm__("x1") = 0;
+    register long x2 __asm__("x2") = 0;
+    register long x3 __asm__("x3") = 0;
+    register long x4 __asm__("x4") = 0;
+    register long x8 __asm__("x8") = SYS_clone;
+    __asm__ __volatile__(
+        "svc #0\n"
+        "cbnz x0, 1f\n"
+        "mov x0, #0\n"
+        "mov x8, %6\n"
+        "svc #0\n"
+        "1:\n"
+        : "+r"(x0), "+r"(x8)
+        : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "i"(SYS_exit)
+        : "memory");
+    return x0;
+#else
+    (void)flags;
+    return -ENOSYS;
+#endif
+}
+
+static int t_clone_args(void)
+{
+    errno = 0;
+    CHECK(syscall(SYS_clone, CLONE_SIGHAND, 0, 0, 0, 0) == -1 && errno == EINVAL);
+    errno = 0;
+    CHECK(syscall(SYS_clone, CLONE_VM | CLONE_THREAD, 0, 0, 0, 0) == -1 && errno == EINVAL);
+    // CLONE_THREAD with stack == 0 must succeed and keep the current stack pointer
+    long tid = raw_clone_stack0_and_exit(CLONE_VM | CLONE_SIGHAND | CLONE_THREAD | CLONE_FILES);
+    CHECK(tid > 0);
+    nap(20);
+    return 0;
+}
+
 static const struct { const char *name; int (*fn)(void); } tests[] = {
     {"mask", t_mask}, {"fpu", t_fpu}, {"fault", t_fault}, {"status", t_status},
     {"interrupt", t_interrupt}, {"pipe", t_pipe}, {"jobs", t_jobs}, {"threads", t_threads},
@@ -1569,6 +1770,7 @@ static const struct { const char *name; int (*fn)(void); } tests[] = {
     {"ptrace", t_ptrace}, {"aslr", t_aslr}, {"mount", t_mount}, {"chroot", t_chroot}, {"mknod", t_mknod},
     {"inotify", t_inotify}, {"splice", t_splice}, {"affinity", t_affinity}, {"sched", t_sched},
     {"rusage", t_rusage}, {"shm", t_shm}, {"msg", t_msg}, {"sem", t_sem}, {"mqueue", t_mqueue},
+    {"netbacklog", t_net_backlog}, {"sockrace", t_sock_race}, {"cloneargs", t_clone_args},
 };
 
 // For job-control checks: wait a minute, and say "foreground" once the process, continued

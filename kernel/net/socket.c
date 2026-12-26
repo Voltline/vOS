@@ -135,7 +135,7 @@ static int get_socket_cap(int fd, uint64_t need, struct file **out_file, struct 
     if (!f || (f->flags & O_PATH)) {
         return -EBADF;
     }
-    if (f->vnode->type != VNODE_SOCKET) {
+    if (f->vnode->type != VNODE_SOCKET || f->vnode->dev != DEV_SOCKET) {
         return -ENOTSOCK;
     }
     uint64_t rights = __atomic_load_n(&f->rights, __ATOMIC_ACQUIRE);
@@ -276,7 +276,8 @@ static ssize_t send_data(struct socket *s, struct user_buf *ub, struct socket_ms
         return -EMSGSIZE;
     }
     size_t chunk = stream && ub->total > STREAM_CHUNK ? STREAM_CHUNK : ub->total;
-    uint8_t *kbuf = (uint8_t *)kmalloc(chunk + 1);
+    uint8_t sbuf[512];
+    uint8_t *kbuf = chunk < sizeof(sbuf) ? sbuf : (uint8_t *)kmalloc(chunk + 1);
     size_t done = 0;
     ssize_t err = 0;
     m->deadline = deadline_in(s->sndtimeo);
@@ -295,7 +296,9 @@ static ssize_t send_data(struct socket *s, struct user_buf *ub, struct socket_ms
             break;
         }
     } while (done < ub->total);
-    kfree(kbuf);
+    if (kbuf != sbuf) {
+        kfree(kbuf);
+    }
     if (done > 0) {
         return (ssize_t)done;
     }
@@ -314,7 +317,8 @@ static ssize_t recv_data(struct socket *s, struct user_buf *ub, struct socket_ms
     }
     size_t limit = stream ? STREAM_CHUNK : SOCKET_BUF_MAX;
     size_t chunk = ub->total < limit ? ub->total : limit;
-    uint8_t *kbuf = (uint8_t *)kmalloc(chunk + 1);
+    uint8_t sbuf[512];
+    uint8_t *kbuf = chunk < sizeof(sbuf) ? sbuf : (uint8_t *)kmalloc(chunk + 1);
     size_t done = 0;
     ssize_t err = 0;
     m->deadline = deadline_in(s->rcvtimeo);
@@ -330,19 +334,21 @@ static ssize_t recv_data(struct socket *s, struct user_buf *ub, struct socket_ms
         }
         done += (size_t)err;
     } while (stream && (m->flags & MSG_WAITALL) && !(m->flags & MSG_PEEK) && m->nfiles == 0 && done < ub->total);
-    kfree(kbuf);
+    if (kbuf != sbuf) {
+        kfree(kbuf);
+    }
     return done > 0 ? (ssize_t)done : err;
 }
 
 static long transfer(struct file *f, struct user_buf *ub, bool write)
 {
     struct socket *s = (struct socket *)f->vnode->priv;
-    struct socket_msg *m = (struct socket_msg *)kzalloc(sizeof(*m));
-    m->flags = file_flags(f);
+    struct socket_msg m;
+    memset(&m, 0, sizeof(m));
+    m.flags = file_flags(f);
     // Like Linux, an empty read() succeeds at once while an empty write() sends an empty message.
-    long ret = write ? send_data(s, ub, m) : ub->total == 0 ? 0 : recv_data(s, ub, m);
-    drop_files(m);
-    kfree(m);
+    long ret = write ? send_data(s, ub, &m) : ub->total == 0 ? 0 : recv_data(s, ub, &m);
+    drop_files(&m);
     return ret;
 }
 
@@ -384,13 +390,13 @@ long sys_sendto(int fd, vaddr_t buf_va, size_t len, int flags, vaddr_t dest_va, 
     }
     struct iovec iov = {.iov_base = buf_va, .iov_len = len < MAX_RW_COUNT ? len : MAX_RW_COUNT};
     struct user_buf ub = {.iov = &iov, .count = 1, .total = iov.iov_len};
-    struct socket_msg *m = (struct socket_msg *)kzalloc(sizeof(*m));
-    m->flags = flags | file_flags(f);
-    ret = dest_va ? get_addr(&m->addr, dest_va, addrlen) : 0;
+    struct socket_msg m;
+    memset(&m, 0, sizeof(m));
+    m.flags = flags | file_flags(f);
+    ret = dest_va ? get_addr(&m.addr, dest_va, addrlen) : 0;
     if (ret == 0) {
-        ret = send_data(s, &ub, m);
+        ret = send_data(s, &ub, &m);
     }
-    kfree(m);
     return ret;
 }
 
@@ -404,15 +410,15 @@ long sys_recvfrom(int fd, vaddr_t buf_va, size_t len, int flags, vaddr_t src_va,
     }
     struct iovec iov = {.iov_base = buf_va, .iov_len = len < MAX_RW_COUNT ? len : MAX_RW_COUNT};
     struct user_buf ub = {.iov = &iov, .count = 1, .total = iov.iov_len};
-    struct socket_msg *m = (struct socket_msg *)kzalloc(sizeof(*m));
-    m->flags = flags | file_flags(f);
-    ret = recv_data(s, &ub, m);
+    struct socket_msg m;
+    memset(&m, 0, sizeof(m));
+    m.flags = flags | file_flags(f);
+    ret = recv_data(s, &ub, &m);
     if (ret >= 0 && src_va) {
-        int err = put_addr_ptr(&m->addr, src_va, addrlen_va);
+        int err = put_addr_ptr(&m.addr, src_va, addrlen_va);
         ret = err != 0 ? err : ret;
     }
-    drop_files(m);
-    kfree(m);
+    drop_files(&m);
     return ret;
 }
 
@@ -571,19 +577,19 @@ static long send_msg(struct file *f, struct socket *s, vaddr_t msg_va, int flags
         kfree(ub.iov);
         return -ECAPMODE;
     }
-    struct socket_msg *m = (struct socket_msg *)kzalloc(sizeof(*m));
-    m->flags = flags | file_flags(f);
+    struct socket_msg m;
+    memset(&m, 0, sizeof(m));
+    m.flags = flags | file_flags(f);
     if (h.name && h.namelen) {
-        ret = get_addr(&m->addr, h.name, h.namelen);
+        ret = get_addr(&m.addr, h.name, h.namelen);
     }
     if (ret == 0 && s->domain == AF_UNIX) {
-        ret = get_control(m, &h);
+        ret = get_control(&m, &h);
     }
     if (ret == 0) {
-        ret = send_data(s, &ub, m);
+        ret = send_data(s, &ub, &m);
     }
-    drop_files(m);
-    kfree(m);
+    drop_files(&m);
     kfree(ub.iov);
     return ret;
 }
@@ -596,24 +602,24 @@ static long recv_msg(struct file *f, struct socket *s, vaddr_t msg_va, int flags
     if (ret != 0) {
         return ret;
     }
-    struct socket_msg *m = (struct socket_msg *)kzalloc(sizeof(*m));
-    m->flags = flags | file_flags(f);
-    ret = recv_data(s, &ub, m);
+    struct socket_msg m;
+    memset(&m, 0, sizeof(m));
+    m.flags = flags | file_flags(f);
+    ret = recv_data(s, &ub, &m);
     if (ret >= 0) {
         struct control_out out = {.va = h.control, .room = h.control ? h.controllen : 0};
-        int err = h.name ? put_addr(&m->addr, h.name, h.namelen, msg_va + offsetof(struct msghdr, namelen)) : 0;
-        if (err == 0 && ((m->has_cred && !put_cred(m, &out)) || (m->nfiles > 0 && !put_files(m, &out)))) {
+        int err = h.name ? put_addr(&m.addr, h.name, h.namelen, msg_va + offsetof(struct msghdr, namelen)) : 0;
+        if (err == 0 && ((m.has_cred && !put_cred(&m, &out)) || (m.nfiles > 0 && !put_files(&m, &out)))) {
             err = -EFAULT;
         }
-        uint32_t out_flags = (uint32_t)m->out_flags;
+        uint32_t out_flags = (uint32_t)m.out_flags;
         if (err == 0 && (!to_user(msg_va + offsetof(struct msghdr, controllen), &out.used, sizeof(out.used)) ||
                          !to_user(msg_va + offsetof(struct msghdr, flags), &out_flags, sizeof(out_flags)))) {
             err = -EFAULT;
         }
         ret = err != 0 ? err : ret;
     }
-    drop_files(m);
-    kfree(m);
+    drop_files(&m);
     kfree(ub.iov);
     return ret;
 }

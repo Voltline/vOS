@@ -1004,7 +1004,7 @@ static int proc_fork_impl(struct trap_frame *parent_tf, uint64_t flags, vaddr_t 
     child->sig_mask = parent->sig_mask;
     child->cpu_mask = parent->cpu_mask;
     child->policy = parent->policy;
-    child->rt_priority = parent->rt_priority;
+    child->rt_priority = child->rt_base = parent->rt_base; // Not a boost
     child->altstack_sp = parent->altstack_sp;
     child->altstack_size = parent->altstack_size;
     cg->tgid = child->tgid;
@@ -1088,7 +1088,7 @@ int proc_clone(struct trap_frame *parent_tf, uint64_t flags, vaddr_t child_stack
     child->sig_mask = parent->sig_mask;
     child->cpu_mask = parent->cpu_mask;
     child->policy = parent->policy;
-    child->rt_priority = parent->rt_priority;
+    child->rt_priority = child->rt_base = parent->rt_base; // Not a boost
     if (flags & CLONE_CHILD_CLEARTID) {
         child->clear_child_tid = ctid_va;
     }
@@ -1580,11 +1580,14 @@ static void handle_robust_futex_death(struct process *p, vaddr_t entry, int64_t 
     if (!copy_from_user(p->root_pt, &val, uaddr, sizeof(val))) {
         return;
     }
-    if ((val & FUTEX_TID_MASK) != (uint32_t)p->pid) {
-        return;
+    int err = -EAGAIN;
+    while (err == -EAGAIN) { // Other threads may lock or set FUTEX_WAITERS meanwhile
+        if ((val & FUTEX_TID_MASK) != (uint32_t)p->pid) {
+            return;
+        }
+        err = user_cmpxchg_u32(p->root_pt, uaddr, &val, (val & FUTEX_WAITERS) | FUTEX_OWNER_DIED);
     }
-    uint32_t nval = (val & FUTEX_WAITERS) | FUTEX_OWNER_DIED;
-    if (!copy_to_user(p->root_pt, uaddr, &nval, sizeof(nval))) {
+    if (err != 0) {
         return;
     }
     if (is_pi || (val & FUTEX_WAITERS)) {

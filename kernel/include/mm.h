@@ -64,6 +64,12 @@ ssize_t vmm_asid_proc_command(const char *cmd, size_t len);
 bool copy_from_user(paddr_t root_pt, void *dst, vaddr_t src_va, size_t len);
 bool copy_to_user(paddr_t root_pt, vaddr_t dst_va, const void *src, size_t len);
 bool copy_str_from_user(paddr_t root_pt, char *dst, vaddr_t src_va, size_t max_len);
+// Compare-and-exchange on a user word (futexes): 0 if it held *expected and now holds `desired`;
+// -EAGAIN with the word's value in *expected; -EFAULT if not writable (or not resident under a
+// spinlock: then fault it in with user_fault_in_writable() once no lock is held); -EINVAL if
+// unaligned.
+int user_cmpxchg_u32(paddr_t root_pt, vaddr_t va, uint32_t *expected, uint32_t desired);
+bool user_fault_in_writable(vaddr_t va);
 
 // User address spaces (kernel/mm/vma.c)
 struct mm;

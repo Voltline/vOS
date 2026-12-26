@@ -762,7 +762,15 @@ static long sys_fcntl(int fd, int cmd, uint64_t arg)
         if (cmd == 3) {
             return f->flags;
         }
-        f->flags = (f->flags & O_ACCMODE) | ((int)arg & (O_APPEND | O_NONBLOCK));
+        if (f->flags & O_PATH) {
+            return -EBADF; // As Linux: and O_PATH must never be cleared
+        }
+        // Only O_APPEND and O_NONBLOCK change; the access mode and the open flags stay.
+        const int settable = O_APPEND | O_NONBLOCK;
+        int old = __atomic_load_n(&f->flags, __ATOMIC_RELAXED);
+        while (!__atomic_compare_exchange_n(&f->flags, &old, (old & ~settable) | ((int)arg & settable), false,
+                                            __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+        }
         return 0;
     }
     case 5:  // F_GETLK

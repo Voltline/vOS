@@ -321,6 +321,7 @@ static short signalfd_poll(struct vnode *vn, int flags, short events)
 {
     (void)flags;
     struct process *p = proc_current();
+    poll_register(&p->group->pending); // Every signal sent wakes it
     spin_lock(&proc_lock);
     bool ready = ((p->pending.set | p->group->pending.set) & event_of(vn)->mask) != 0;
     spin_unlock(&proc_lock);

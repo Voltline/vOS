@@ -707,6 +707,7 @@ static short fb_poll(struct vnode *vn, int flags, short events)
 {
     (void)vn;
     (void)flags;
+    poll_register(&display_changed);
     short revents = (short)(events & (POLLIN | POLLOUT));
     if (__atomic_load_n(&display_changed, __ATOMIC_RELAXED)) {
         revents |= (short)(events & POLLPRI);

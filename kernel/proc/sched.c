@@ -51,6 +51,24 @@ struct runq {
 };
 
 static struct runq runqs[SMP_MAX_HARTS];
+
+// Real-time throttling, Linux's default: real-time threads get at most 950 ms of each second on
+// a hart while an ordinary thread waits there (sched_rt_runtime_us), so that a runaway SCHED_FIFO
+// thread cannot starve init or a shell. With no ordinary thread waiting they keep running.
+#define RT_PERIOD_NS  1000000000ULL
+#define RT_RUNTIME_NS 950000000ULL
+static uint64_t rt_window_start[SMP_MAX_HARTS];
+static uint64_t rt_used[SMP_MAX_HARTS];
+
+static bool rt_throttled(uint64_t h)
+{
+    uint64_t now = monotonic_ns();
+    if (now - rt_window_start[h] >= RT_PERIOD_NS) {
+        rt_window_start[h] = now;
+        rt_used[h] = 0;
+    }
+    return rt_used[h] >= RT_RUNTIME_NS;
+}
 // When a hart must look again at a preemption it put off (timebase ticks, 0: none)
 static uint64_t protect_until[SMP_MAX_HARTS];
 static void arm_timer_locked(void);
@@ -208,6 +226,7 @@ static void update_curr(struct process *p)
     p->exec_start = now;
     if (!fair(p)) {
         p->rr_used += ran;
+        rt_used[smp_hartid()] += ran; // Charged where it ran: update_curr() runs on its hart
         return;
     }
     p->vruntime += scaled(ran, p);
@@ -227,13 +246,18 @@ static struct process *pick_locked(uint64_t h)
 {
     struct runq *rq = &runqs[h];
     struct process *best = NULL;
+    bool fair_waiting = false;
     for (struct process *q = rq->head; q; q = q->rq_next) {
         if (!pickable(q, h)) {
             continue;
         }
+        fair_waiting |= fair(q);
         if (q->rt_priority > (best ? best->rt_priority : 0)) {
             best = q; // The first of the highest priority
         }
+    }
+    if (best && fair_waiting && rt_throttled(h)) {
+        best = NULL; // Real-time threads used up this second's share: an ordinary one runs
     }
     if (best || !rq->head) {
         return best;
@@ -241,8 +265,8 @@ static struct process *pick_locked(uint64_t h)
     uint64_t v = avg_vruntime(h);
     struct process *least = NULL;
     for (struct process *q = rq->head; q; q = q->rq_next) {
-        if (!pickable(q, h)) {
-            continue;
+        if (!pickable(q, h) || !fair(q)) {
+            continue; // Real-time threads are here only when throttled: not this time
         }
         if (vdiff(q->vruntime, v) <= 0 && (!best || vdiff(q->vdeadline, best->vdeadline) < 0)) {
             best = q;
@@ -988,6 +1012,17 @@ void proc_tick(void)
     if (c->current != c->idle) {
         update_curr(c->current);
         steal_locked(h, 2); // Even out the queues: take one from a queue two longer than ours
+        // Throttling: a real-time thread over its share yields to a waiting ordinary thread,
+        // and when a new second starts, a waiting real-time thread takes the hart back.
+        bool rt_waiting = false, fair_waiting = false;
+        for (struct process *q = runqs[h].head; q; q = q->rq_next) {
+            rt_waiting |= !fair(q);
+            fair_waiting |= fair(q);
+        }
+        bool throttled = rt_throttled(h);
+        if ((!fair(c->current) && throttled && fair_waiting) || (fair(c->current) && rt_waiting && !throttled)) {
+            c->resched = true;
+        }
     }
     if (arch_time() >= c->next_tick) {
         c->next_tick = arch_time() + ARCH_TICK_INTERVAL;
@@ -1065,6 +1100,8 @@ long proc_sched_getaffinity(int tid, uint64_t *mask)
     return err;
 }
 
+static void update_rt_priority_locked(struct process *p);
+
 // sched_setscheduler() with `policy` >= 0, sched_setparam() with policy -1
 long proc_sched_set(int tid, int policy, int priority)
 {
@@ -1081,17 +1118,9 @@ long proc_sched_set(int tid, int policy, int priority)
         } else if (proc_current()->group->euid != 0 && (rt || p->rt_priority > 0)) {
             err = -EPERM; // Real-time scheduling, or leaving it, is for root
         } else {
-            if (fair(p) != !rt) {
-                p->placed = false; // Its vruntime is stale: place it afresh as an ordinary thread
-            }
             p->policy = rt ? pol : SCHED_OTHER;
-            p->rt_priority = rt ? priority : 0;
-            if (p->rq_hart && !p->placed) {
-                uint64_t qh = (uint64_t)p->rq_hart - 1;
-                rq_remove(p);
-                place(p, qh);
-                rq_add(p, qh, false);
-            }
+            p->rt_base = rt ? priority : 0;
+            update_rt_priority_locked(p);
         }
     }
     spin_unlock(&proc_lock);
@@ -1108,7 +1137,7 @@ long proc_sched_get(int tid, int *policy, int *priority)
     struct process *p = sched_target_locked(tid, false, &err);
     if (p) {
         *policy = p->policy;
-        *priority = p->rt_priority;
+        *priority = p->rt_base; // Not what it inherited
     }
     spin_unlock(&proc_lock);
     return err;
@@ -1195,6 +1224,56 @@ static bool futex_has_waiters_locked(uint64_t key)
     return false;
 }
 
+// The effective real-time priority changed (sched_setscheduler(), or priority inheritance):
+// requeue `p` if it changed between ordinary and real-time, and let its hart preempt for it.
+static void set_rt_priority_locked(struct process *p, int prio)
+{
+    if (p->rt_priority == prio) {
+        return;
+    }
+    bool was_fair = fair(p);
+    p->rt_priority = prio;
+    if (was_fair != fair(p)) {
+        p->placed = false; // Its vruntime is stale: place it afresh as an ordinary thread
+    }
+    if (p->rq_hart) {
+        uint64_t qh = (uint64_t)p->rq_hart - 1;
+        if (!p->placed) {
+            rq_remove(p);
+            place(p, qh);
+            rq_add(p, qh, false);
+        }
+        kick_locked(p, qh);
+    }
+}
+
+static void update_rt_priority_locked(struct process *p)
+{
+    set_rt_priority_locked(p, p->rt_base > p->pi_boost ? p->rt_base : p->pi_boost);
+}
+
+// Priority inheritance, one level: the owner of a PI futex runs at least at the priority of
+// the most important thread waiting for it, until it unlocks one.
+static void pi_boost_owner_locked(uint32_t owner_tid, int prio)
+{
+    if (prio <= 0) {
+        return;
+    }
+    for_each_proc(o) {
+        if (o->pid == (int)owner_tid && o->state != PROC_UNUSED && o->state != PROC_EXITED &&
+            o->state != PROC_ZOMBIE_THREAD) {
+            if (o->pi_boost < prio) {
+                o->pi_boost = prio;
+                update_rt_priority_locked(o);
+            }
+            return;
+        }
+    }
+}
+
+// The futex word is changed only by compare-and-exchange: user space takes and releases an
+// uncontended PI lock with its own CAS at any moment, so a read-modify-write would lose its
+// update (the lock then looks owned by a thread that released it, and everyone sleeps).
 long proc_futex_lock_pi(vaddr_t uaddr, uint64_t deadline, bool trylock)
 {
     struct process *p = proc_current();
@@ -1205,42 +1284,50 @@ long proc_futex_lock_pi(vaddr_t uaddr, uint64_t deadline, bool trylock)
         }
         spin_lock(&proc_lock);
         uint32_t val = 0;
-        if (!copy_from_user(p->root_pt, &val, uaddr, sizeof(val))) {
+        int err = copy_from_user(p->root_pt, &val, uaddr, sizeof(val)) ? -EAGAIN : -EFAULT;
+        while (err == -EAGAIN) {
+            uint32_t owner = val & FUTEX_TID_MASK;
+            if (owner == (uint32_t)p->pid) {
+                spin_unlock(&proc_lock);
+                return -EDEADLK;
+            }
+            if (owner == 0) {
+                uint32_t nval = (uint32_t)p->pid | (val & FUTEX_OWNER_DIED);
+                if (futex_has_waiters_locked(key)) {
+                    nval |= FUTEX_WAITERS;
+                }
+                err = user_cmpxchg_u32(p->root_pt, uaddr, &val, nval);
+                if (err == 0) {
+                    spin_unlock(&proc_lock);
+                    return 0;
+                }
+                continue; // Changed under us (-EAGAIN: look again), or not writable
+            }
+            if (trylock) {
+                spin_unlock(&proc_lock);
+                return -EAGAIN;
+            }
+            if (!(val & FUTEX_WAITERS)) {
+                err = user_cmpxchg_u32(p->root_pt, uaddr, &val, val | FUTEX_WAITERS);
+                if (err != 0) {
+                    continue;
+                }
+            }
+            pi_boost_owner_locked(owner, p->rt_priority);
+            // The owner clears the word in unlock_pi(), under proc_lock, and wakes one waiter.
+            long ret = sched_sleep_locked(key, deadline, true);
             spin_unlock(&proc_lock);
+            if (ret != 0) {
+                return ret;
+            }
+            err = 1; // Woken: start over
+        }
+        if (err == 1) {
             continue;
         }
-        uint32_t owner = val & FUTEX_TID_MASK;
-        if (owner == (uint32_t)p->pid) {
-            spin_unlock(&proc_lock);
-            return -EDEADLK;
-        }
-        if (owner == 0) {
-            uint32_t nval = (uint32_t)p->pid | (val & FUTEX_OWNER_DIED);
-            if (futex_has_waiters_locked(key)) {
-                nval |= FUTEX_WAITERS;
-            }
-            bool wrote = copy_to_user(p->root_pt, uaddr, &nval, sizeof(nval));
-            spin_unlock(&proc_lock);
-            if (!wrote) {
-                continue;
-            }
-            return 0;
-        }
-        if (trylock) {
-            spin_unlock(&proc_lock);
-            return -EAGAIN;
-        }
-        if (!(val & FUTEX_WAITERS)) {
-            uint32_t nval = val | FUTEX_WAITERS;
-            if (!copy_to_user(p->root_pt, uaddr, &nval, sizeof(nval))) {
-                spin_unlock(&proc_lock);
-                continue;
-            }
-        }
-        long ret = sched_sleep_locked(key, deadline, true);
         spin_unlock(&proc_lock);
-        if (ret != 0) {
-            return ret;
+        if (err == -EINVAL || !user_fault_in_writable(uaddr)) {
+            return err == -EINVAL ? -EINVAL : -EFAULT; // Unaligned, or a read-only page
         }
     }
 }
@@ -1255,25 +1342,32 @@ long proc_futex_unlock_pi(vaddr_t uaddr)
         }
         spin_lock(&proc_lock);
         uint32_t val = 0;
-        if (!copy_from_user(p->root_pt, &val, uaddr, sizeof(val))) {
-            spin_unlock(&proc_lock);
-            continue;
+        int err = copy_from_user(p->root_pt, &val, uaddr, sizeof(val)) ? -EAGAIN : -EFAULT;
+        while (err == -EAGAIN) {
+            if ((val & FUTEX_TID_MASK) != (uint32_t)p->pid) {
+                spin_unlock(&proc_lock);
+                return -EPERM;
+            }
+            err = user_cmpxchg_u32(p->root_pt, uaddr, &val, 0);
         }
-        if ((val & FUTEX_TID_MASK) != (uint32_t)p->pid) {
+        if (err == 0) {
+            for_each_waiter(q, next, key) {
+                (void)next;
+                sched_wake_locked(q, 0);
+                break;
+            }
+            bool unboosted = p->pi_boost > 0;
+            p->pi_boost = 0; // Waiters on other PI locks it holds boost it again when they sleep
+            update_rt_priority_locked(p);
             spin_unlock(&proc_lock);
-            return -EPERM;
-        }
-        uint32_t nval = 0;
-        if (!copy_to_user(p->root_pt, uaddr, &nval, sizeof(nval))) {
-            spin_unlock(&proc_lock);
-            continue;
-        }
-        for_each_waiter(q, next, key) {
-            (void)next;
-            sched_wake_locked(q, 0);
-            break;
+            if (unboosted) {
+                proc_yield(); // A more important thread may be waiting for this hart
+            }
+            return 0;
         }
         spin_unlock(&proc_lock);
-        return 0;
+        if (err == -EINVAL || !user_fault_in_writable(uaddr)) {
+            return err == -EINVAL ? -EINVAL : -EFAULT;
+        }
     }
 }
