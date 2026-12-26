@@ -256,6 +256,10 @@ bool ptrace_step_trap(struct trap_frame *f)
 static struct process *stopped_tracee_locked(int pid)
 {
     struct process *t = proc_find_task_locked(pid);
+    if (t && t->tracer == proc_current()->tgid && t->ptrace_stopped && __atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE)) {
+        sched_wait_off_cpu_locked(t); // Its registers are saved once its hart switched away
+        t = proc_find_task_locked(pid);
+    }
     return t && t->tracer == proc_current()->tgid && t->ptrace_stopped ? t : NULL;
 }
 

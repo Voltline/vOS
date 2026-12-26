@@ -217,11 +217,20 @@ static void update_curr(struct process *p)
 }
 
 // Hart `h`'s next thread, still in its queue, or NULL if the queue is empty.
+// Whether hart `h` may run `q` now: not while another hart is still switching away from it
+static bool pickable(const struct process *q, uint64_t h)
+{
+    return !__atomic_load_n(&q->on_cpu, __ATOMIC_ACQUIRE) || smp_cpu_by_id(h)->current == q;
+}
+
 static struct process *pick_locked(uint64_t h)
 {
     struct runq *rq = &runqs[h];
     struct process *best = NULL;
     for (struct process *q = rq->head; q; q = q->rq_next) {
+        if (!pickable(q, h)) {
+            continue;
+        }
         if (q->rt_priority > (best ? best->rt_priority : 0)) {
             best = q; // The first of the highest priority
         }
@@ -232,6 +241,9 @@ static struct process *pick_locked(uint64_t h)
     uint64_t v = avg_vruntime(h);
     struct process *least = NULL;
     for (struct process *q = rq->head; q; q = q->rq_next) {
+        if (!pickable(q, h)) {
+            continue;
+        }
         if (vdiff(q->vruntime, v) <= 0 && (!best || vdiff(q->vdeadline, best->vdeadline) < 0)) {
             best = q;
         }
@@ -337,7 +349,7 @@ static bool steal_locked(uint64_t h, int want)
         if (v != h && runqs[v].nr >= runqs[h].nr + want &&
             (victim < 0 || runqs[v].nr > runqs[victim].nr)) {
             for (struct process *q = runqs[v].head; q; q = q->rq_next) {
-                if (may_run_on(q, h)) {
+                if (may_run_on(q, h) && !__atomic_load_n(&q->on_cpu, __ATOMIC_ACQUIRE)) {
                     victim = (int)v;
                     break;
                 }
@@ -348,7 +360,7 @@ static bool steal_locked(uint64_t h, int want)
         return false;
     }
     for (struct process *q = runqs[victim].tail; q; q = q->rq_prev) { // The coldest cache
-        if (may_run_on(q, h)) {
+        if (may_run_on(q, h) && !__atomic_load_n(&q->on_cpu, __ATOMIC_ACQUIRE)) {
             save_lag(q, (uint64_t)victim);
             rq_remove(q);
             place(q, h);
@@ -479,6 +491,17 @@ void proc_account(enum cpu_time kind)
 
 // Switch away from the current process, whose state the caller has already updated.
 // proc_lock must be the only spinlock held.
+// The thread each hart is switching away from, for the context it switches to
+static struct process *switched_from[SMP_MAX_HARTS];
+
+// Right after a switch, on the context switched to: the one switched away from is free to run
+// elsewhere now that its registers are saved
+static void finish_switch(void)
+{
+    struct process *from = switched_from[smp_hartid()];
+    __atomic_store_n(&from->on_cpu, false, __ATOMIC_RELEASE);
+}
+
 void sched_switch_locked(void)
 {
     struct cpu *c = smp_cpu();
@@ -580,6 +603,15 @@ void sched_switch_locked(void)
         timers_switch_in_locked(next); // After charging `prev`, whose time `next` must not get
     }
 
+    // The rest runs without proc_lock, with interrupts still off: `prev` stays on_cpu until
+    // the context that runs next on this hart clears it, so no other hart runs it before its
+    // registers are saved, and `next` was on_cpu-free when picked.
+    __atomic_store_n(&next->on_cpu, true, __ATOMIC_RELAXED);
+    switched_from[h] = prev;
+    // The interrupt-enable state belongs to the interrupted context, not the hart.
+    bool intena = c->intena;
+    push_off();
+    spin_unlock(&proc_lock);
     if (prev != c->idle) {
         arch_fp_save(prev->fp);
         if (prev->vec) {
@@ -592,11 +624,29 @@ void sched_switch_locked(void)
             arch_vec_restore(next->vec);
         }
     }
-    // The interrupt-enable state belongs to the interrupted context, not the hart.
-    bool intena = c->intena;
     vmm_switch(next->root_pt);
     arch_switch_context(&prev->ctx, &next->ctx);
+    finish_switch();
+    spin_lock(&proc_lock);
+    pop_off();
     smp_cpu()->intena = intena;
+}
+
+void sched_finish_first_switch(void)
+{
+    finish_switch();
+    pop_off();
+}
+
+void sched_wait_off_cpu_locked(struct process *p)
+{
+    while (__atomic_load_n(&p->on_cpu, __ATOMIC_ACQUIRE)) {
+        spin_unlock(&proc_lock);
+        while (__atomic_load_n(&p->on_cpu, __ATOMIC_ACQUIRE)) {
+            __asm__ __volatile__("" ::: "memory");
+        }
+        spin_lock(&proc_lock);
+    }
 }
 
 void proc_yield(void)
@@ -651,7 +701,7 @@ bool proc_run_one(void)
     bool found = runqs[h].nr > 0 || steal_locked(h, 1);
     c->idle_waiting = !found;
     if (found) {
-        sched_switch_locked();
+        sched_switch_locked(); // May pick nothing yet (still on_cpu elsewhere): then look again
     } else {
         arm_timer_locked(); // The hart that set the deadline may be busy in the kernel
     }

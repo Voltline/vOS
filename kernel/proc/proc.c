@@ -22,10 +22,9 @@ static void fd_table_free(struct proc_group *g);
 
 static void user_proc_trampoline(void)
 {
-    // Release proc_lock acquired by the context that switched to us. Interrupts stay
-    // disabled until trap_return() enters user mode.
+    // Finish the switch to us. Interrupts stay disabled until trap_return() enters user mode.
     smp_cpu()->intena = false;
-    spin_unlock(&proc_lock);
+    sched_finish_first_switch();
     struct process *p = proc_current();
     if (p->tracer) {
         signal_deliver(p->initial_tf); // A new tracee stops before its first instruction
@@ -123,6 +122,9 @@ void proc_reap_locked(void)
         bool current = false;
         for (uint64_t h = 0; h < SMP_MAX_HARTS; h++) {
             current = current || smp_cpu_by_id(h)->current == p;
+        }
+        if (__atomic_load_n(&p->on_cpu, __ATOMIC_ACQUIRE)) {
+            current = true; // Its hart is still switching away from it
         }
         if (!current) {
             release_slot_locked(p);

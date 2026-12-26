@@ -41,6 +41,11 @@ void proc_reap_locked(void);
 // scans every thread, runs only when there is something to reap
 extern bool proc_reap_wanted;
 void proc_free_released(void); // Free what reaping released: call without proc_lock
+// A new thread's first code: finish the switch to it (sched_switch_locked() left proc_lock
+// unlocked, interrupts off)
+void sched_finish_first_switch(void);
+// With proc_lock held: wait until `p` has fully switched away (the lock is dropped meanwhile)
+void sched_wait_off_cpu_locked(struct process *p);
 // Marks the stopped groups of the session that are not orphaned yet.
 void signal_mark_stopped_groups_locked(int sid);
 // Sends SIGHUP and SIGCONT to marked groups that are orphaned now, and clears the marks.
