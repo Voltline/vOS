@@ -294,3 +294,98 @@
 - **`vLang/runtime/vlang_cycles.c:31-32, 60, 105, 240`**: non-atomic cross-thread reads/writes on `threshold`, `paused`, `collecting`.
 - **`vLang/runtime/vlang_net.c:91, 162`**: unchecked `max_len < 0` wraps `malloc((size_t)max_len + 1)`.
 - **`vLang/runtime/vlang_os.c:650-677`**: unchecked `count == 0` in `vlang_os_start` passes `argv[0] == NULL` to `posix_spawnp`.
+
+---
+
+## 8. Wave 4 — Kernel 3D GPU, Sanitizers, Lock Ordering, VFS Crash Recovery & Sync
+
+### High Priority (Security, Data Loss, UAF & Races)
+
+1. **`vfs_disk_commit()` silently drops dirty metadata past `VFS_J_MAX_BLOCKS` (`kernel/fs/vfs_disk.c:429-455, 536-556`)**
+   - Phase 1 stops collecting dirty metadata blocks once the journal transaction buffer reaches `VFS_J_MAX_BLOCKS`, but phase 3 unconditionally clears `bitmap_dirty[i]`, `inode_dirty[i]`, and `e->dirty_meta` across *all* dirty entries. Any omitted metadata block is permanently lost if power/crash occurs before a checkpoint.
+   - **Fix:** Clear dirty flags only for blocks actually written into the committed transaction, or split large transactions into sequential journal commits.
+2. **`journal_replay_on_mount()` accepts block 0 (superblock) and journal ring as replay targets (`kernel/fs/vfs_disk.c:1342-1356`)**
+   - Replay validates `blk < sb.total_blocks` without checking `blk >= sb.bitmap_start`, allowing a corrupted or crafted journal record to overwrite the superblock or the journal ring itself.
+   - **Fix:** Require `blk >= sb.bitmap_start && blk < sb.total_blocks` before replaying any descriptor block.
+3. **`reclaim_candidate()` vnode UAF / resurrection race (`kernel/fs/vfs.c:506-528, 455-469`)**
+   - Inspects `refcount <= 0` with a relaxed load under `page_cache_lock`, then calls `vnode_get(cand)` outside `cand->lock`. A concurrent `vnode_put()` dropping `1 -> 0` before removing `cand` from `caches` can race with resurrection and free the vnode underneath reclaim.
+   - **Fix:** Use an atomic `vnode_try_get()` (CAS loop failing if `refcount == 0`) before dropping `page_cache_lock`.
+4. **`virtio_gpu_3d.c` unvalidated transfer box/offset/stride & `res_id` TOCTOU (`kernel/drivers/virtio_gpu_3d.c:525-561`)**
+   - User-supplied transfer dimensions, offsets, and strides are forwarded straight to the host Virgl device without validating bounds against the backing resource or guest buffer; `ctx->lock` is released before submitting under `gpu3d_io_lock`, racing with concurrent `VOSGPU_RES_DESTROY`.
+   - **Fix:** Validate box/offset/stride against resource geometry and size, and hold a per-resource refcount (or submit under a resource pin) across host submission.
+5. **`virtio_gpu_3d.c` `ioctl_res_create()` integer overflow & slot-0 destroy race (`kernel/drivers/virtio_gpu_3d.c:364-379, 417, 536, 571, 672`)**
+   - `width * height * 4UL` can overflow 64-bit arithmetic (and ignores `depth`), and `align_up` can wrap to `0`. Setting `in_use = true` with `res_id == 0` while releasing `ctx->lock` races with `VOSGPU_RES_DESTROY(0)`. Monotonic allocators `next_res_id`, `next_ctx_id`, and `next_fence_id` do not guard against wraparound to `0` or collision with 2D resource IDs `1..9`.
+   - **Fix:** Check multiplication/alignment overflow, initialize `res_id` before publishing `in_use`, and enforce non-zero / non-2D ID allocation ranges.
+6. **`virtio_gpu_3d.c` `copy_from_user()` under IRQ-off spinlock & fence reordering (`kernel/drivers/virtio_gpu_3d.c:571-588`, `kernel/drivers/virtio_gpu.c:443-474`)**
+   - Holds IRQ-off `gpu3d_io_lock` across up to 64 KiB `copy_from_user()` (which may page-fault) and nests into busy-spinning `gpu_lock`. Also allocates `fence` before acquiring `gpu3d_io_lock`, allowing out-of-order fence submission to the host.
+   - **Fix:** Copy the command buffer into a kernel bounce buffer before taking `gpu3d_io_lock`, and allocate the fence sequence number strictly inside `gpu3d_io_lock`.
+7. **`rename_locked()` missing rollback on `from->dir->ops->remove()` failure (`kernel/fs/vfs.c:1391-1402`)**
+   - If removing the source entry fails after linking/replacing the destination, the rename returns an error while leaving a duplicate directory entry and leaking any overwritten destination inode/blocks.
+8. **`pick_victim()` set-collision `-EIO` during large transactions (`kernel/fs/vfs_disk.c:202-238`)**
+   - When more than `CACHE_WAYS` (8) `dirty_meta` blocks hash to the same cache set while `tx_depth > 0`, `pick_victim()` finds no evictable slot and returns `NULL`, failing the operation with `-EIO`.
+
+### Medium Priority
+
+9. **`kfence_handle_fault()` unlocked slot/stats reads & stale-TLB window (`kernel/mm/kfence.c:171-189, 260-275, 280-316`)**
+   - Reads KFENCE slot metadata and updates stats without `kfence_lock`; `kfence_free()` runs `smp_tlb_shootdown()` *after* dropping `kfence_lock` (allowing reuse before remote TLBs flush); `kfence_alloc()` calls `monotonic_ns()` (`isb` on AArch64) on every `kmalloc <= 4 KiB`.
+10. **`kcov.c` `UINT64_MAX` wrap & weak-order publication (`kernel/mm/kcov.c:218-247`)**
+    - If userspace writes `UINT64_MAX` into `area[0]`, `pos = area[0] + 1` wraps to `0` and overwrites the count slot with a kernel PC. Plain store to `area[0]` lacks `__ATOMIC_RELEASE`; global `kcov_active` slows all CPUs whenever one task enables kcov.
+11. **`kasan.c` unaligned `poison`/`unpoison` corruption & stubbed stack checks (`kernel/mm/kasan.c:71-110, 236-247`)**
+    - Ignores `start & 7` and rounds `end` up to an 8-byte granule, poisoning adjacent live bytes on unaligned ranges; `__asan_alloca_*` and `set_shadow_*` are no-ops.
+12. **Futex CoW lost-wakeup, `requeue(uaddr==uaddr2)` spin & PI bugs (`kernel/proc/sched.c:1224-1269, 1321-1336, 1341-1435`)**
+    - `mm_futex_key()` is resolved before acquiring `proc_lock`, so a concurrent CoW split leaves the waiter hashed on the stale physical page (lost wakeup).
+    - `FUTEX_REQUEUE` with `key == key2` spins re-enqueuing the same waiter.
+    - `futex_unlock_pi()` unconditionally clears `p->pi_boost = 0` (`L1424`) even if the thread holds other boosted PI futexes; `pi_boost_owner_locked()` is non-transitive (1 level only); `user_cmpxchg_u32` retries in an unbounded loop under IRQ-off `proc_lock`; no `FUTEX_OWNER_DIED` handling.
+13. **Unfair TAS spinlocks & `smp_barrier_all()` redundant I-cache flushes (`kernel/core/smp.c:50-74, 133-147, 177-197`)**
+    - Raw test-and-set spinlocks without TTAS/backoff/ticket fairness; `smp_barrier_all()` calls `smp_barrier_ack()` (full `arch_mb` + `icache_sync`) on every spin iteration; `cpus[h].online` uses plain non-atomic loads.
+14. **`vfs_rwsem` thundering herd & `vfs_disk.c` unchecked allocs / block leaks (`kernel/fs/vfs.c:28-66, 119-163`, `kernel/fs/vfs_disk.c:685-691, 722-728, 760, 842, 934, 1033, 1384`)**
+    - `vfs_rwsem` wakes all waiters on every unlock; multiple `kmalloc`/`kzalloc` and block-allocation error paths in `vfs_disk.c` skip NULL checks or leak newly allocated blocks.
+
+### Low Priority / Latent Bugs
+
+- **`kernel/drivers/virtio_gpu_3d.c:611-613`**: `VOSGPU_WAIT_FENCE` ignores its `arg` and returns `0` unconditionally; `L481-489` sends detach on failed attach; `L320-346` ignores detach/unref errors.
+- **`kernel/fs/vfs_disk.c:822`**: `di->nlink` silently truncates to `uint16_t` past 65,535 links; `L525-533` reuses `j_tail`/`j_seq` on partial commit failure.
+- **`kernel/proc/ptrace.c:155-190, 512, 543`**: calls `kmalloc`/`kfree` under IRQ-off `proc_lock`; `proc_process_vm` accepts TGID-only lookups and overwrites non-`EFAULT` errors.
+- **`kernel/core/ubsan.c:119-135`**: `ubsan_report` is unlocked and non-reentrant; **`kernel/mm/kfence.c:146-148`**: right-aligned padding delays small right-side OOB detection.
+- **Verified clean:** `rename_locked` ancestor cycle check under `ns_write_lock()`, `user_cmpxchg_u32` `SEQ_CST` ordering, `stopped_tracee_locked` `on_cpu == 0` guard, re-entrant `disk_lock`.
+
+---
+
+## 9. Wave 4 — Userspace Daemons, Coreutils, `vslc` & Toolchain
+
+### High Priority (Security, Memory Safety & Correctness)
+
+1. **`vsession.c` (runs as root) privilege, race & crypto issues (`user/apps/vsession.c`)**
+   - **World-readable race & symlink following (`L261-269, 314-322`):** creates predictable `/etc/shadow.tmp` and `/etc/group.tmp` without `O_EXCL`/`O_NOFOLLOW` or `flock()`, so concurrent password/user changes can corrupt `/etc/shadow`, `/etc/passwd`, or `/etc/group`.
+   - **Symlink clobber in `/tmp` (`L545-552`):** opens `/tmp/vshell.log` as root without `O_NOFOLLOW`.
+   - **Weak salt fallback (`L237-247`):** falls back to predictable `getpid() + i * 37` if `/dev/urandom` fails.
+   - **Sensitive buffer clearing (`L740, 826-882`):** uses plain `memset()` (eligible for dead-store elimination) on password buffers and leaves `hash[256]` unzeroed.
+   - **Protocol & session integrity (`L182, 729-747, 792-799, 891-898, 910, 1079-1085`):** appends `/etc/passwd` before `update_shadow_hash()` (orphaned user on error); no auth rate-limiting; `read_str()` `uint32_t` length wrap; `recv()` ignores `MSG_TRUNC`; no `vgreeter` respawn on crash; `SESS_SWITCH_USER` clears `active_uid`/`locked_uid` without locking.
+2. **`vsettings.c` config injection, symlink following & silent truncation (`user/apps/vsettings.c:63, 84-86, 102-114, 156-168, 204-224`)**
+   - Does not reject `=`, `\r`, or `\n` in `key`/`val` (config-file injection).
+   - `cmd_tz()` accepts empty strings, newlines, or symlinks escaping `/usr/share/zoneinfo`, and writes `/etc/timezone` non-atomically.
+   - Follows symlinks on predictable `.tmp` paths; silently truncates lines >384 B and drops keys past `MAX_KV = 64`.
+3. **`vslc` shader compiler buffer overflows & TGSI codegen bugs (`user/vitra/vslc/`)**
+   - **Stack buffer overflow (`tgsi_emit.inc:208-211`, `vslc.c:949-954`):** `t_emit_helper()` writes `call->nargs` entries into fixed `arg_temps[16]` without bounds checking, and `vslc.c` skips arity validation.
+   - **OOB array indexing (`vslc.c:723-736`, `tgsi_emit.inc:328, 571, 701`):** `varying` `loc` is never bounds-checked before indexing `varying_out_reg[16]`.
+   - **TGSI `mat4` helper return truncated (`tgsi_emit.inc:646-652`):** returns only 1 register instead of 4 columns.
+   - **TGSI helper parameter aliasing (`tgsi_emit.inc:43, 142, 213-214`):** passes caller temp registers by alias (`TVar.is_const` unused), so mutating a parameter inside a helper corrupts caller locals.
+   - **TGSI compound assignment scalar-splat bug (`tgsi_emit.inc:561`):** passes `lhs->type` instead of `rhs->type` to `t_splat_if_scalar`, breaking `vec3 += f32`.
+   - Unchecked `nargs` / `EX_IDENT` / `slot >= 0` assumptions (`vslc.c:916-925, 1164-1166, 1272-1275`).
+4. **`vsh.c` redirection drop & pipeline deadlock (`user/apps/vsh.c:416-425, 512-542`)**
+   - Silently drops unspaced redirections (e.g., `echo hi>out`); built-ins writing >4 KiB into a pipeline deadlock waiting for the downstream reader that has not been spawned yet.
+
+### Medium / Low Priority
+
+5. **vLang coreutils performance & correctness (`user/apps/*.vl`)**
+   - Full-file RAM loads in `cp.vl:13-14`, `mv.vl:55-62`, `head.vl:32` (also mishandles negative counts), and `hexdump.vl:15`.
+   - `grep.vl:36-45, 162-190, 282`: per-character `VlangFmt` allocation in `to_lower_ascii()`, O(L²) `substr` + repeated lowercasing per match, O(N²) `pending + chunk` string concatenation.
+   - `tail.vl:43-49`: O(N²) unbounded `kept` rebuild; `cat.vl:40-53`: per-byte `print()` in non-plain mode; `hexdump.vl:24-54`: 32+ `print()` calls per line; `sort.vl`/`ls.vl`: allocating merge sort.
+   - `ls.vl:36-42, 214`: infinite recursion on `ls -RL` symlink loops; `du.vl:31-35`: overcounts sparse files (`st_size` vs `st_blocks`) and double-counts hardlinks.
+6. **`vslc` TGSI register pressure & edge cases (`user/vitra/vslc/tgsi_emit.inc`, `vslc.c`)**
+   - No TEMP register recycling (`tgsi_emit.inc:66, 619-620`) — shaders exceeding 256 expressions fall back to C11 CPU path; `EX_TERNARY` `LRP` evaluates both arms (`L446`); in-place `t_splat_if_scalar` mutates local registers (`L189-192, 415-416, 486-510`); unchecked `realloc` (`vslc.c:447, 525`).
+7. **Toolchain scripts & VFS image tools (`toolchain/`)**
+   - `mkvfs.py:42` and `fsckvfs.py:86-87` materialize the entire 512 MiB disk image in RAM (`bytearray`).
+   - `mkvfs.py:124, 217-223`: `--tree` dereferences symlinks into regular file copies; unchecked >255-byte filenames.
+   - `fsckvfs.py:88-166`: missing bounds checks on inode/block tables, reads block 0 (superblock) on missing `lbn` (`L155`), overwrites `owner[blk]` on duplicate block claims (`L120, 139`), skips `.`/`..` and directory-cycle validation.
+   - `--strip-debug` leaves full symbol tables bloating image binaries in `build_bash.sh:146`, `build_fish.sh:92`, `build_llvm_tree.sh:152`, `build_vlangc_target.sh:100`; `build_shared_libs.sh:47` hardcodes `-j8` and risks stale caches.
