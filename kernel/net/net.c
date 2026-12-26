@@ -156,9 +156,8 @@ static volatile uint16_t icmp_echo_expect_seq = 0;
 
 #define NET_MAX_SOCKETS     1024 // 328 bytes each; buffers are allocated on use
 #define NET_TCP_RX_SIZE     65536
-#define NET_UDP_QUEUE_MAX   16
 #define NET_UDP_MAX_PAYLOAD 1472
-#define NET_ACCEPT_QUEUE    8
+#define NET_ACCEPT_MAX      128
 
 enum sock_state {
     SOCK_ST_FREE = 0,
@@ -226,10 +225,11 @@ struct tcb {
 };
 
 struct udp_dgram {
+    struct udp_dgram *next;
     uint32_t src_ip;   // host byte order
     uint16_t src_port; // host byte order
     uint16_t len;
-    uint8_t data[NET_UDP_MAX_PAYLOAD];
+    uint8_t data[];
 };
 
 struct net_socket {
@@ -261,20 +261,23 @@ struct net_socket {
     size_t rx_tail;
     size_t rx_count;
 
-    // TCP accept queue (socket indices)
-    int accept_q[NET_ACCEPT_QUEUE];
+    // TCP accept queue (socket indices, dynamically allocated on listen())
+    int *accept_q;
+    int accept_cap;
+    int accept_backlog;
     int accept_head;
     int accept_tail;
     int accept_count;
 
-    // UDP datagram queue (lazily allocated)
-    struct udp_dgram *udp_q;
-    int udp_head;
-    int udp_tail;
+    // UDP datagram queue (byte-bounded linked list, respects SO_RCVBUF)
+    struct udp_dgram *udp_head;
+    struct udp_dgram *udp_tail;
+    size_t udp_bytes;
     int udp_count;
 };
 
 static struct net_socket sockets[NET_MAX_SOCKETS];
+static int net_high_water = 0; // One past the highest in-use socket index
 static const struct socket_ops net_ops;
 static struct spinlock net_lock = SPINLOCK_INIT("net");
 static uint16_t next_ephemeral_port = 49152;
@@ -556,24 +559,36 @@ static void deliver_udp_locked(uint32_t src_ip_h, uint16_t src_port,
     if (len > NET_UDP_MAX_PAYLOAD) {
         len = NET_UDP_MAX_PAYLOAD;
     }
-    for (int i = 0; i < NET_MAX_SOCKETS; i++) {
+    for (int i = 0; i < net_high_water; i++) {
         struct net_socket *s = &sockets[i];
         if (!s->in_use || s->type != SOCK_DGRAM || s->local_port != dst_port) {
             continue;
         }
-        if (!s->udp_q) {
-            s->udp_q = (struct udp_dgram *)kzalloc(sizeof(struct udp_dgram) * NET_UDP_QUEUE_MAX);
+        size_t cost = sizeof(struct udp_dgram) + len;
+        size_t limit = (size_t)(s->base.rcvbuf > 0 ? s->base.rcvbuf : 65536);
+        if (s->udp_count > 0 && s->udp_bytes + cost > limit) {
+            return; // Receive buffer full; drop datagram
         }
-        if (s->udp_count < NET_UDP_QUEUE_MAX) {
-            struct udp_dgram *dg = &s->udp_q[s->udp_tail];
-            dg->src_ip = src_ip_h;
-            dg->src_port = src_port;
-            dg->len = (uint16_t)len;
+        struct udp_dgram *dg = (struct udp_dgram *)kmalloc(cost);
+        if (!dg) {
+            return;
+        }
+        dg->next = NULL;
+        dg->src_ip = src_ip_h;
+        dg->src_port = src_port;
+        dg->len = (uint16_t)len;
+        if (len > 0) {
             memcpy(dg->data, data, len);
-            s->udp_tail = (s->udp_tail + 1) % NET_UDP_QUEUE_MAX;
-            s->udp_count++;
-            proc_wakeup_io(s);
         }
+        if (s->udp_tail) {
+            s->udp_tail->next = dg;
+        } else {
+            s->udp_head = dg;
+        }
+        s->udp_tail = dg;
+        s->udp_bytes += cost;
+        s->udp_count++;
+        proc_wakeup_io(s);
         return;
     }
 }
@@ -1006,7 +1021,7 @@ void net_timer_tick(void)
     spin_lock(&net_lock);
     __atomic_store_n(&tcp_next_due, NO_DEADLINE, __ATOMIC_RELAXED);
     uint64_t next = NO_DEADLINE;
-    for (int i = 0; i < NET_MAX_SOCKETS; i++) {
+    for (int i = 0; i < net_high_water; i++) {
         struct net_socket *s = &sockets[i];
         if (!s->in_use || !s->tcb || s->tcb->st == TCP_CLOSE) {
             continue;
@@ -1289,7 +1304,7 @@ static void tcp_ack_locked(struct net_socket *s, struct txq *q, uint32_t seq, ui
 
 static struct net_socket *tcp_lookup_locked(uint16_t lport, uint32_t pip, uint16_t pport)
 {
-    for (int i = 0; i < NET_MAX_SOCKETS; i++) {
+    for (int i = 0; i < net_high_water; i++) {
         struct net_socket *s = &sockets[i];
         if (s->in_use && s->tcb && s->tcb->st != TCP_CLOSE && s->local_port == lport && s->peer_ip == pip &&
             s->peer_port == pport) {
@@ -1307,7 +1322,7 @@ static void passive_open_locked(struct txq *q, uint32_t src_ip, uint16_t src_por
 {
     uint32_t seq = ntohl(th->seq);
     int listener = -1;
-    for (int i = 0; i < NET_MAX_SOCKETS; i++) {
+    for (int i = 0; i < net_high_water; i++) {
         const struct net_socket *s = &sockets[i];
         if (s->in_use && s->type == SOCK_STREAM && s->state == SOCK_ST_LISTENING && s->local_port == dst_port &&
             (s->local_ip == 0 || s->local_ip == NET_LOCAL_IP)) {
@@ -1320,10 +1335,10 @@ static void passive_open_locked(struct txq *q, uint32_t src_ip, uint16_t src_por
         return;
     }
     int pending = sockets[listener].accept_count;
-    for (int i = 0; i < NET_MAX_SOCKETS; i++) {
+    for (int i = 0; i < net_high_water; i++) {
         pending += sockets[i].in_use && sockets[i].state == SOCK_ST_SYN_RCVD && sockets[i].listener_idx == listener;
     }
-    int idx = pending < NET_ACCEPT_QUEUE ? alloc_socket_locked(SOCK_STREAM) : -1;
+    int idx = pending < sockets[listener].accept_backlog ? alloc_socket_locked(SOCK_STREAM) : -1;
     if (idx < 0) {
         return;
     }
@@ -1352,7 +1367,7 @@ static bool passive_open_done_locked(struct net_socket *s, struct txq *q)
     struct tcb *t = s->tcb;
     struct net_socket *l = &sockets[s->listener_idx];
     if (!l->in_use || l->state != SOCK_ST_LISTENING || l->local_port != s->local_port ||
-        l->accept_count >= NET_ACCEPT_QUEUE) {
+        !l->accept_q || l->accept_count >= l->accept_backlog) {
         tcp_send_reset(q, s->local_port, s->peer_ip, s->peer_port, t->snd_nxt, 0, false);
         drop_socket_locked(s);
         return false;
@@ -1363,7 +1378,7 @@ static bool passive_open_done_locked(struct net_socket *s, struct txq *q)
     t->retries = 0;
     s->state = SOCK_ST_ESTABLISHED;
     l->accept_q[l->accept_tail] = (int)(s - sockets);
-    l->accept_tail = (l->accept_tail + 1) % NET_ACCEPT_QUEUE;
+    l->accept_tail = (l->accept_tail + 1) % l->accept_cap;
     l->accept_count++;
     proc_wakeup_io(l);
     return true;
@@ -1489,7 +1504,11 @@ static void handle_tcp_packet(uint32_t src_ip_h, const uint8_t *pkt, size_t len)
     struct net_socket *s = tcp_lookup_locked(dst_port, src_ip_h, src_port);
     if (s && s->tcb->st == TCP_TIME_WAIT && (flags & (TCP_FLAG_SYN | TCP_FLAG_ACK)) == TCP_FLAG_SYN &&
         seq_gt(seq, s->tcb->rcv_nxt)) {
-        drop_socket_locked(s); // The peer reuses the port pair for a new connection
+        if (s->orphan) {
+            drop_socket_locked(s); // The peer reuses the port pair for a new connection
+        } else {
+            tcp_finish_locked(s, 0); // Keep s->base.ops valid while a file descriptor is still open
+        }
         s = NULL;
     }
     if (s) {
@@ -1964,7 +1983,7 @@ static void show_sockets(struct ntext *t, int type)
 {
     nt_str(t, "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n");
     int line = 0;
-    for (int i = 0; i < NET_MAX_SOCKETS; i++) {
+    for (int i = 0; i < net_high_water; i++) {
         const struct net_socket *s = &sockets[i];
         if (!s->in_use || s->type != type || (s->state == SOCK_ST_UNBOUND && type == SOCK_STREAM)) {
             continue;
@@ -2303,6 +2322,9 @@ static int alloc_socket_locked(int type)
             s->type = type;
             s->state = SOCK_ST_UNBOUND;
             s->peer_idx = -1;
+            if (i + 1 > net_high_water) {
+                net_high_water = i + 1;
+            }
             return i;
         }
     }
@@ -2324,7 +2346,7 @@ static uint16_t alloc_ephemeral_port_locked(void)
             next_ephemeral_port = 49152;
         }
         bool used = false;
-        for (int i = 0; i < NET_MAX_SOCKETS; i++) {
+        for (int i = 0; i < net_high_water; i++) {
             if (sockets[i].in_use && sockets[i].local_port == port) {
                 used = true;
                 break;
@@ -2352,12 +2374,23 @@ static void drop_socket_locked(struct net_socket *s)
     if (s->rx_buf) {
         kfree(s->rx_buf);
     }
-    if (s->udp_q) {
-        kfree(s->udp_q);
+    if (s->accept_q) {
+        kfree(s->accept_q);
+    }
+    struct udp_dgram *dg = s->udp_head;
+    while (dg) {
+        struct udp_dgram *next = dg->next;
+        kfree(dg);
+        dg = next;
     }
     tcb_free(s->tcb);
     memset(s, 0, sizeof(*s));
     s->peer_idx = -1;
+    if (idx + 1 == net_high_water) {
+        while (net_high_water > 0 && !sockets[net_high_water - 1].in_use) {
+            net_high_water--;
+        }
+    }
 }
 
 // Connections that a closing listener never accepted, finished or still in the handshake, go
@@ -2365,15 +2398,16 @@ static void drop_socket_locked(struct net_socket *s)
 static void drop_unaccepted_locked(struct net_socket *listener)
 {
     int idx = (int)(listener - sockets);
-    for (; listener->accept_count > 0; listener->accept_count--) {
+    for (; listener->accept_count > 0 && listener->accept_q; listener->accept_count--) {
         drop_socket_locked(&sockets[listener->accept_q[listener->accept_head]]);
-        listener->accept_head = (listener->accept_head + 1) % NET_ACCEPT_QUEUE;
+        listener->accept_head = (listener->accept_head + 1) % listener->accept_cap;
     }
-    for (int i = 0; i < NET_MAX_SOCKETS; i++) {
+    for (int i = 0; i < net_high_water; i++) {
         if (sockets[i].in_use && sockets[i].state == SOCK_ST_SYN_RCVD && sockets[i].listener_idx == idx) {
             drop_socket_locked(&sockets[i]);
         }
     }
+    proc_wakeup_io(listener);
 }
 
 static void sock_vnode_release(struct vnode *vn)
@@ -2469,7 +2503,7 @@ static int net_bind(struct socket *so, const struct socket_addr *addr)
     if (port == 0) {
         port = alloc_ephemeral_port_locked();
     } else {
-        for (int i = 0; i < NET_MAX_SOCKETS; i++) {
+        for (int i = 0; i < net_high_water; i++) {
             const struct net_socket *o = &sockets[i];
             bool connection = o->state == SOCK_ST_ESTABLISHED || o->state == SOCK_ST_SYN_RCVD ||
                               o->state == SOCK_ST_SYN_SENT;
@@ -2491,13 +2525,30 @@ static int net_bind(struct socket *so, const struct socket_addr *addr)
 
 static int net_listen(struct socket *so, int backlog)
 {
-    (void)backlog;
     spin_lock(&net_lock);
     struct net_socket *s = (struct net_socket *)so;
     if (s->type != SOCK_STREAM) {
         spin_unlock(&net_lock);
         return -EOPNOTSUPP;
     }
+    if (!s->accept_q) {
+        spin_unlock(&net_lock);
+        int *q = (int *)kmalloc(sizeof(int) * NET_ACCEPT_MAX);
+        if (!q) {
+            return -ENOMEM;
+        }
+        spin_lock(&net_lock);
+        if (s->accept_q) {
+            spin_unlock(&net_lock);
+            kfree(q);
+            spin_lock(&net_lock);
+        } else {
+            s->accept_q = q;
+            s->accept_cap = NET_ACCEPT_MAX;
+        }
+    }
+    int cap = backlog <= 0 ? 1 : (backlog > NET_ACCEPT_MAX ? NET_ACCEPT_MAX : backlog);
+    s->accept_backlog = cap;
     if (s->local_port == 0) {
         s->local_port = alloc_ephemeral_port_locked();
     }
@@ -2522,10 +2573,11 @@ static int net_accept(struct socket *so, int flags, uint64_t deadline, struct vn
             err = -EOPNOTSUPP;
         } else if (s->state != SOCK_ST_LISTENING) {
             err = -EINVAL;
-        } else if (s->accept_count > 0) {
+        } else if (s->accept_count > 0 && s->accept_q) {
             child_idx = s->accept_q[s->accept_head];
-            s->accept_head = (s->accept_head + 1) % NET_ACCEPT_QUEUE;
+            s->accept_head = (s->accept_head + 1) % s->accept_cap;
             s->accept_count--;
+            proc_wakeup_io(s); // Loopback connect() may be waiting for room in the backlog
         } else {
             err = socket_wait(s, &net_lock, flags, deadline);
         }
@@ -2607,51 +2659,56 @@ static int net_connect(struct socket *so, const struct socket_addr *addr, int fl
 
     // Loopback / local TCP connect
     if (is_local_ip(dst_ip_h)) {
-        int srv_idx = -1;
-        for (int i = 0; i < NET_MAX_SOCKETS; i++) {
-            if (sockets[i].in_use && sockets[i].type == SOCK_STREAM &&
-                sockets[i].state == SOCK_ST_LISTENING &&
-                sockets[i].local_port == dst_port) {
-                srv_idx = i;
-                break;
+        for (;;) {
+            int srv_idx = -1;
+            for (int i = 0; i < net_high_water; i++) {
+                if (sockets[i].in_use && sockets[i].type == SOCK_STREAM &&
+                    sockets[i].state == SOCK_ST_LISTENING &&
+                    sockets[i].local_port == dst_port) {
+                    srv_idx = i;
+                    break;
+                }
+            }
+            if (srv_idx < 0) {
+                spin_unlock(&net_lock);
+                return -ECONNREFUSED;
+            }
+            struct net_socket *srv = &sockets[srv_idx];
+            if (srv->accept_q && srv->accept_count < srv->accept_backlog) {
+                int child_idx = alloc_socket_locked(SOCK_STREAM);
+                if (child_idx < 0) {
+                    spin_unlock(&net_lock);
+                    return -ENOMEM;
+                }
+                struct net_socket *child = &sockets[child_idx];
+                child->state = SOCK_ST_ESTABLISHED;
+                child->is_loopback = true;
+                child->local_ip = dst_ip_h ? dst_ip_h : NET_LOOPBACK;
+                child->local_port = dst_port;
+                child->peer_ip = NET_LOOPBACK;
+                child->peer_port = s->local_port;
+                child->peer_idx = idx;
+
+                s->state = SOCK_ST_ESTABLISHED;
+                s->is_loopback = true;
+                s->local_ip = NET_LOOPBACK;
+                s->peer_ip = child->local_ip;
+                s->peer_idx = child_idx;
+
+                srv->accept_q[srv->accept_tail] = child_idx;
+                srv->accept_tail = (srv->accept_tail + 1) % srv->accept_cap;
+                srv->accept_count++;
+                proc_wakeup_io(srv);
+
+                spin_unlock(&net_lock);
+                return 0;
+            }
+            int werr = socket_wait(srv, &net_lock, flags, deadline);
+            if (werr != 0) {
+                spin_unlock(&net_lock);
+                return werr;
             }
         }
-        if (srv_idx < 0) {
-            spin_unlock(&net_lock);
-            return -ECONNREFUSED;
-        }
-        struct net_socket *srv = &sockets[srv_idx];
-        if (srv->accept_count >= NET_ACCEPT_QUEUE) {
-            spin_unlock(&net_lock);
-            return -ECONNREFUSED;
-        }
-        int child_idx = alloc_socket_locked(SOCK_STREAM);
-        if (child_idx < 0) {
-            spin_unlock(&net_lock);
-            return -ENOMEM;
-        }
-        struct net_socket *child = &sockets[child_idx];
-        child->state = SOCK_ST_ESTABLISHED;
-        child->is_loopback = true;
-        child->local_ip = dst_ip_h ? dst_ip_h : NET_LOOPBACK;
-        child->local_port = dst_port;
-        child->peer_ip = NET_LOOPBACK;
-        child->peer_port = s->local_port;
-        child->peer_idx = idx;
-
-        s->state = SOCK_ST_ESTABLISHED;
-        s->is_loopback = true;
-        s->local_ip = NET_LOOPBACK;
-        s->peer_ip = child->local_ip;
-        s->peer_idx = child_idx;
-
-        srv->accept_q[srv->accept_tail] = child_idx;
-        srv->accept_tail = (srv->accept_tail + 1) % NET_ACCEPT_QUEUE;
-        srv->accept_count++;
-        proc_wakeup_io(srv);
-
-        spin_unlock(&net_lock);
-        return 0;
     }
 
     // External TCP active open via VirtIO-net
@@ -2800,18 +2857,27 @@ static ssize_t net_recv(struct socket *so, void *buf, size_t len, struct socket_
     spin_lock(&net_lock);
     for (;;) {
         if (s->type == SOCK_DGRAM) {
-            if (s->udp_count > 0 && s->udp_q) {
-                struct udp_dgram *dg = &s->udp_q[s->udp_head];
+            if (s->udp_count > 0 && s->udp_head) {
+                struct udp_dgram *dg = s->udp_head;
                 size_t copy_len = (dg->len < len) ? dg->len : len;
-                memcpy(buf, dg->data, copy_len);
+                if (copy_len > 0) {
+                    memcpy(buf, dg->data, copy_len);
+                }
                 if (copy_len < dg->len) {
                     m->out_flags |= MSG_TRUNC;
                     copy_len = (m->flags & MSG_TRUNC) ? dg->len : copy_len;
                 }
                 set_addr(&m->addr, dg->src_ip, dg->src_port);
                 if (!peek) {
-                    s->udp_head = (s->udp_head + 1) % NET_UDP_QUEUE_MAX;
+                    s->udp_head = dg->next;
+                    if (!s->udp_head) {
+                        s->udp_tail = NULL;
+                    }
+                    s->udp_bytes -= sizeof(*dg) + dg->len;
                     s->udp_count--;
+                    spin_unlock(&net_lock);
+                    kfree(dg);
+                    return (ssize_t)copy_len;
                 }
                 spin_unlock(&net_lock);
                 return (ssize_t)copy_len;
@@ -2917,7 +2983,7 @@ static int sock_vnode_ioctl(struct vnode *vn, unsigned long req, vaddr_t arg_va)
     }
     struct net_socket *s = (struct net_socket *)vn->priv;
     spin_lock(&net_lock);
-    size_t n = s->type == SOCK_STREAM ? s->rx_count : s->udp_count > 0 ? s->udp_q[s->udp_head].len : 0;
+    size_t n = s->type == SOCK_STREAM ? s->rx_count : (s->udp_head ? s->udp_head->len : 0);
     spin_unlock(&net_lock);
     return socket_int_to_user(arg_va, (int32_t)n);
 }

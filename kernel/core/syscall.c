@@ -926,7 +926,7 @@ static long read_common(int fd, vaddr_t buf_va, size_t count, bool positioned, s
         return -ESPIPE;
     }
     if (f->vnode->type == VNODE_SOCKET) {
-        return socket_rw(f, buf_va, count, false);
+        return f->vnode->dev == DEV_SOCKET ? socket_rw(f, buf_va, count, false) : -ENXIO;
     }
     if (count == 0) {
         return 0;
@@ -967,7 +967,7 @@ static long write_common(int fd, vaddr_t buf_va, size_t count, bool positioned, 
         return -ESPIPE;
     }
     if (f->vnode->type == VNODE_SOCKET) {
-        return socket_rw(f, buf_va, count, true);
+        return f->vnode->dev == DEV_SOCKET ? socket_rw(f, buf_va, count, true) : -ENXIO;
     }
     if (count == 0) {
         return 0;
@@ -1112,7 +1112,8 @@ static long move_bytes(struct file *in, int64_t *in_pos, struct file *out, int64
         size_t done = 0;
         while (done < (size_t)n) {
             ssize_t w = *out_pos >= 0 ? vfs_pwrite(out, kbuf + done, (size_t)n - done, (size_t)*out_pos + done)
-                        : out->vnode->type == VNODE_SOCKET ? socket_write_kernel(out, kbuf + done, (size_t)n - done)
+                        : out->vnode->type == VNODE_SOCKET
+                            ? (out->vnode->dev == DEV_SOCKET ? socket_write_kernel(out, kbuf + done, (size_t)n - done) : -ENXIO)
                                                            : vfs_write(out, kbuf + done, (size_t)n - done);
             if (w <= 0) {
                 ret = done ? (long)done : (w < 0 ? w : -EIO);
@@ -1270,7 +1271,8 @@ static long sys_sendfile(int out_fd, int in_fd, vaddr_t off_va, size_t count)
             err = n;
             break;
         }
-        ssize_t w = out->vnode->type == VNODE_SOCKET ? socket_write_kernel(out, kbuf, (size_t)n)
+        ssize_t w = out->vnode->type == VNODE_SOCKET
+                        ? (out->vnode->dev == DEV_SOCKET ? socket_write_kernel(out, kbuf, (size_t)n) : -ENXIO)
                                                      : vfs_write(out, kbuf, (size_t)n);
         if (w < 0) {
             err = w;
@@ -1318,7 +1320,7 @@ static long sys_readv(int fd, vaddr_t iov_va, int iovcnt)
         return cap_err;
     }
     if (f->vnode->type == VNODE_SOCKET) {
-        return socket_rwv(f, iov_va, iovcnt, false);
+        return f->vnode->dev == DEV_SOCKET ? socket_rwv(f, iov_va, iovcnt, false) : -ENXIO;
     }
     long total = 0;
     for (int i = 0; i < iovcnt; i++) {
@@ -1382,7 +1384,7 @@ static long sys_writev(int fd, vaddr_t iov_va, int iovcnt)
         return cap_err;
     }
     if (f->vnode->type == VNODE_SOCKET) {
-        return socket_rwv(f, iov_va, iovcnt, true);
+        return f->vnode->dev == DEV_SOCKET ? socket_rwv(f, iov_va, iovcnt, true) : -ENXIO;
     }
     struct iovec small[8];
     size_t bytes = 0;
@@ -3146,7 +3148,16 @@ void syscall_dispatch(struct trap_frame *f)
         break;
     case SYS_clone: {
         uint64_t flags = a0;
-        ret = proc_clone(f, flags, (vaddr_t)a1, (vaddr_t)a2, a3, (vaddr_t)a4);
+        vaddr_t stack = (vaddr_t)a1;
+        if (((flags & CLONE_SIGHAND) && !(flags & CLONE_VM)) ||
+            ((flags & CLONE_THREAD) && !(flags & CLONE_SIGHAND))) {
+            ret = -EINVAL;
+            break;
+        }
+        if ((flags & CLONE_THREAD) && stack == 0) {
+            stack = arch_user_sp(f);
+        }
+        ret = proc_clone(f, flags, stack, (vaddr_t)a2, a3, (vaddr_t)a4);
         if (ret > 0 && proc_current()->tracer) {
             ptrace_note_clone(flags, (int)ret);
         }
