@@ -1612,7 +1612,7 @@ void net_init(void)
 
     if (virtio_net_init()) {
         virtio_net_get_mac(local_mac);
-        printf("[INIT] VirtIO-net ready: mac=%x:%x:%x:%x:%x:%x ip=10.0.2.15 gw=10.0.2.2\n",
+        printf("[INIT] VirtIO-net ready: mac=%02x:%02x:%02x:%02x:%02x:%02x ip=10.0.2.15 gw=10.0.2.2\n",
                local_mac[0], local_mac[1], local_mac[2],
                local_mac[3], local_mac[4], local_mac[5]);
     } else {

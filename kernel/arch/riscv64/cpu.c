@@ -113,7 +113,9 @@ void arch_vec_init(void)
         }
     }
     WRITE_CSR(sstatus, prev & ~SSTATUS_VS_MASK);
-    if (rvv_vlenb != 0 && smp_hartid() == 0) {
+    // Announce it once, from whichever hart probes first (the boot hart need not be hart 0)
+    static int announced;
+    if (rvv_vlenb != 0 && __atomic_exchange_n(&announced, 1, __ATOMIC_RELAXED) == 0) {
         printf("[INIT] RVV enabled: VLEN=%lu bits (vlenb=%lu)\n",
                (unsigned long)(rvv_vlenb * 8), (unsigned long)rvv_vlenb);
     }

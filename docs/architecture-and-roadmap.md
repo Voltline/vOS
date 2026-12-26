@@ -742,6 +742,31 @@ Vitra is the renderer of Phase 21, brought forward: a tiled software rasterizer 
 
 
 
+### Phase 24: A Kernel That Holds Up Under Load (Planned)
+
+The POSIX surface is wide, but the kernel inside is still its first design: one `proc_lock` (about 250 uses) for scheduling, one global run list scanned on every switch (`pick_next_locked`), one `fs_mutex` for the whole file system, and a block driver that spins on its used ring with one request in flight. Phase 24 makes the kernel trustworthy and inspectable when many harts are busy, before any new system calls. It follows the survey of 2026-12-25 ("vOS advanced features") and a first build on a stranger's machine (Ubuntu 24.04, clang 18, TCG, 4 harts).
+
+**Step 0: what the Ubuntu build found.** User programs keep `.sdata` (clang 18 puts small globals there; `user.ld` left it next to `.rodata` on a read-only page, and `hello` failed with `ENOEXEC`). Kernel `printf` takes widths and flags, so `%x` no longer pads to eight digits. RVV is announced and listed in `/proc/cpuinfo` whichever hart boots. vLang's `fill` on a `bool` span no longer emits `bitcast i1 to i8`. The build scripts work on Linux with a distribution LLVM (no Homebrew paths, no Darwin `--build`, compiler-rt with `--sysroot`), and conformance suites can be skipped when their sources cannot be fetched (`SKIP_CONFORMANCE=1`).
+
+**Stage one: tools that make bugs visible** (no prerequisites).
+1. **Sanitizers and coverage.** A test build of the kernel with KFENCE (sampled guarded allocations from `kheap`, cheap enough to keep on), UBSAN with a minimal runtime, `-fstack-protector-strong` with a per-thread canary, then KASAN (shadow memory, red zones, a quarantine) and kcov (`-fsanitize-coverage=trace-pc`, a per-thread buffer opened by ioctl) for a future syscall fuzzer.
+2. **Tracepoints and record/replay.** `TRACE(event, ...)` writes into a lock-free ring per hart; `/proc/vos/trace` and the `vtrace` command export Chrome trace JSON, viewable as a timeline in a browser. First events: context switches, wake-ups, page faults, system call entry and exit, block requests, and packets. `tests/smoke.py --record` runs QEMU with `-icount shift=auto,rr=record` (and blkreplay), so a failing run can be replayed exactly under gdb.
+
+**Stage two: remove the three biggest serial points.**
+3. **Asynchronous block I/O.** virtio-blk completes by interrupt with many requests in flight, each with a callback and a wait channel, then a small block layer: request merging, read-ahead, and flushes.
+4. **EEVDF and per-hart run queues.** A run queue per hart (ordered by virtual deadline, with its own lock), weights from `nice`, lag, work stealing for idle harts within `cpu_mask`, real-time classes above it, and `proc_lock` split into run-queue, process-table, and wait-channel locks. Success: the desktop stays smooth under `make -j` without `vdisplay` at `SCHED_RR`.
+5. **ASIDs.** `satp` and `TTBR0` ASIDs allocated by generation, so switching address spaces stops flushing the whole TLB.
+
+**Stage three: built on stage two.**
+6. **vFS v4: a metadata journal and a write-back cache**, ordered mode like ext4, replayed at mount, with crash injection in the smoke tests (kill QEMU at a random moment; fsck must be clean). Then `fs_mutex` split into per-vnode locks and a dentry cache.
+7. **epoll ready lists and an io_uring subset** (read, write, readv, writev, openat, close, accept, recv, send, poll_add, timeout; Linux's ABI, no SQPOLL).
+8. **Capability file descriptors** (Capsicum: rights on `struct file`, `cap_enter`), first for `vview` and `vfiles` through files the shell opens for them.
+9. **Huge pages**: 2 MiB pages for the direct map and the framebuffer, then aligned anonymous memory, once the page allocator can hand out 2 MiB blocks.
+
+**Later:** namespaces and Landlock-style path rules, an eBPF subset (tracepoint filters, seccomp-bpf), CFI (stack protector first, PAC/BTI, Zicfiss/Zicfilp, MTE), snapshots, and a hypervisor on RVA23.
+
+**Who does what.** Claude: step 0 (except the build scripts), 2, 4, and 7. Gemini: the build scripts of step 0, 1, 3, 5, 6, 8, and 9. Within a stage the steps are independent. Every step lands with a smoke test that reproduces what it fixes, and from stage two on, with before-and-after numbers from step 2's traces.
+
 ---
 
 ## 7. Next Horizons (Post-Phase 21)

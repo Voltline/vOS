@@ -17,6 +17,7 @@ SECTIONS {
 
     .data : ALIGN(4096) {
         *(.data .data.*);
+        *(.sdata .sdata.*);        /* small data (clang 18 puts small globals here) */
     }
 
     .bss : ALIGN(4096) {
