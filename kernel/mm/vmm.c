@@ -142,7 +142,7 @@ void vmm_switch(paddr_t root_pt)
     if (!is_aligned(root_pt, PAGE_SIZE)) {
         PANIC("vmm_switch: unaligned root page table %lx", root_pt);
     }
-    arch_mmu_switch(root_pt);
+    vmm_asid_switch(root_pt);
 }
 
 paddr_t vmm_kernel_root(void)
@@ -246,5 +246,6 @@ void vmm_init(void)
                       PTE_R | PTE_W | PTE_G | PTE_DEVICE);
     }
 
-    vmm_switch(kernel_root_pt);
+    arch_mmu_switch(kernel_root_pt);
+    vmm_asid_init();
 }

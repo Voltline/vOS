@@ -45,6 +45,12 @@ void vmm_map_range(paddr_t root_pt, vaddr_t va, paddr_t pa, size_t size, uint64_
 void vmm_unmap_page(paddr_t root_pt, vaddr_t va);
 bool vmm_translate(paddr_t root_pt, vaddr_t va, paddr_t *out_pa, uint64_t *out_flags);
 void vmm_switch(paddr_t root_pt);
+void vmm_asid_init(void);
+void vmm_asid_switch(paddr_t root_pt);
+void vmm_asid_flush(paddr_t root_pt);
+void vmm_asid_free(paddr_t root_pt);
+size_t vmm_asid_proc_status(char *buf, size_t cap);
+ssize_t vmm_asid_proc_command(const char *cmd, size_t len);
 
 // Safe user/kernel memory transfer helpers. For the current address space they fault pages in
 // as needed, unless a spinlock is held; then only resident pages are accessible.

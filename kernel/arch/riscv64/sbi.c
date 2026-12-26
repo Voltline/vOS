@@ -68,6 +68,17 @@ void arch_remote_tlb_flush(uint64_t cpu_mask)
     }
 }
 
+void arch_remote_tlb_flush_asid(uint64_t cpu_mask, uint16_t asid)
+{
+    if (cpu_mask) {
+        if (asid == 0) {
+            arch_remote_tlb_flush(cpu_mask);
+        } else {
+            sbi_call((long)cpu_mask, 0, 0, -1, (long)asid, 0, 2, SBI_EID_RFENCE);
+        }
+    }
+}
+
 void arch_remote_icache_sync(uint64_t cpu_mask)
 {
     if (cpu_mask) {

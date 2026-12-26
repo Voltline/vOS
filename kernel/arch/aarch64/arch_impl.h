@@ -209,6 +209,14 @@ static inline paddr_t pte_pa(uint64_t d) { return d & DESC_ADDR; }
 static inline bool pte_valid(uint64_t d) { return (d & DESC_VALID) != 0; }
 static inline bool pte_is_leaf(uint64_t d) { return (d & DESC_SW_LEAF) != 0; }
 
+#define TTBR_ASID_SHIFT 48
+
+static inline unsigned arch_asid_bits(void)
+{
+    // TCR_EL1.AS=0 selects 8-bit ASIDs in TTBR0_EL1[55:48].
+    return 8;
+}
+
 static inline void arch_tlb_flush_all(void)
 {
     __asm__ __volatile__("dsb ishst\n\ttlbi vmalle1\n\tdsb nsh\n\tisb" ::: "memory");
@@ -216,6 +224,17 @@ static inline void arch_tlb_flush_all(void)
 static inline void arch_tlb_flush_page(vaddr_t va)
 {
     __asm__ __volatile__("dsb ishst\n\ttlbi vaae1, %0\n\tdsb nsh\n\tisb" ::"r"(va >> 12) : "memory");
+}
+static inline void arch_tlb_flush_asid(uint16_t asid)
+{
+    uint64_t arg = (uint64_t)asid << TTBR_ASID_SHIFT;
+    __asm__ __volatile__("dsb ishst\n\ttlbi aside1, %0\n\tdsb nsh\n\tisb" ::"r"(arg) : "memory");
+}
+
+static inline void arch_mmu_switch_asid(paddr_t root_pt, uint16_t asid)
+{
+    uint64_t ttbr = ((uint64_t)asid << TTBR_ASID_SHIFT) | root_pt;
+    __asm__ __volatile__("dsb ishst\n\tmsr ttbr0_el1, %0\n\tisb" ::"r"(ttbr) : "memory");
 }
 
 static inline void arch_mmu_switch(paddr_t root_pt)

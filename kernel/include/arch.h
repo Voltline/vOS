@@ -27,6 +27,7 @@ void secondary_main(uint64_t cpu);
 
 void arch_send_ipi(uint64_t cpu_mask);
 void arch_remote_tlb_flush(uint64_t cpu_mask);    // Flush user translations on other CPUs
+void arch_remote_tlb_flush_asid(uint64_t cpu_mask, uint16_t asid);
 void arch_remote_icache_sync(uint64_t cpu_mask);  // After writing code they may execute
 
 void arch_console_putc(char ch);        // Early, polled console output

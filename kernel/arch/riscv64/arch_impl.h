@@ -219,13 +219,37 @@ static inline bool pte_is_leaf(uint64_t pte) { return (pte & (PTE_R | PTE_W | PT
 
 static inline void arch_tlb_flush_all(void) { __asm__ __volatile__("sfence.vma" ::: "memory"); }
 static inline void arch_tlb_flush_page(vaddr_t va) { __asm__ __volatile__("sfence.vma %0, zero" ::"r"(va) : "memory"); }
+static inline void arch_tlb_flush_asid(uint16_t asid)
+{
+    __asm__ __volatile__("sfence.vma zero, %0" ::"r"((uint64_t)asid) : "memory");
+}
 
-#define SATP_MODE_SV39 (8UL << 60)
+#define SATP_MODE_SV39  (8UL << 60)
+#define SATP_ASID_SHIFT 44
+#define SATP_ASID_MASK  (0xffffUL << SATP_ASID_SHIFT)
+
+static inline unsigned arch_asid_bits(void)
+{
+    uint64_t old = READ_CSR(satp);
+    WRITE_CSR(satp, old | SATP_ASID_MASK);
+    uint64_t mask = (READ_CSR(satp) & SATP_ASID_MASK) >> SATP_ASID_SHIFT;
+    WRITE_CSR(satp, old);
+    unsigned bits = 0;
+    while (bits < 16 && (mask & (1UL << bits))) {
+        bits++;
+    }
+    return bits;
+}
+
+static inline void arch_mmu_switch_asid(paddr_t root_pt, uint16_t asid)
+{
+    WRITE_CSR(satp, SATP_MODE_SV39 | ((uint64_t)asid << SATP_ASID_SHIFT) | (root_pt >> 12));
+}
 
 static inline void arch_mmu_switch(paddr_t root_pt)
 {
     arch_tlb_flush_all();
-    WRITE_CSR(satp, SATP_MODE_SV39 | (root_pt >> 12));
+    arch_mmu_switch_asid(root_pt, 0);
     arch_tlb_flush_all();
 }
 

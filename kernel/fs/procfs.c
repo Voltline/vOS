@@ -362,6 +362,7 @@ static const struct {
 
 static const struct proc_file vos_files[] = {
     {"sanitizers", S_IFREG | 0644, NULL, NULL},
+    {"asid", S_IFREG | 0644, NULL, NULL},
 };
 
 // A node is identified by its process (0 for system files) and file. Nodes come from a pool and
@@ -520,6 +521,8 @@ static ssize_t proc_read(struct vnode *vn, size_t offset, void *buf, size_t len,
         put_num(&t, (uint64_t)proc_current()->tgid);
     } else if (n->pid == 0 && n->file == FILE_VOS0) {
         t.len = sanitizer_proc_status(t.buf, TEXT_MAX);
+    } else if (n->pid == 0 && n->file == FILE_VOS0 + 1) {
+        t.len = vmm_asid_proc_status(t.buf, TEXT_MAX);
     } else if (n->pid == 0 && n->file >= FILE_NET0 && n->file < FILE_FD0) {
         ssize_t got = net_proc_show(net_files[n->file - FILE_NET0].name, t.buf, TEXT_MAX);
         if (got < 0) {
@@ -729,6 +732,12 @@ static ssize_t proc_write(struct vnode *vn, size_t offset, const void *buf, size
             return -EPERM;
         }
         return sanitizer_proc_command((const char *)buf, len);
+    }
+    if (n->pid == 0 && n->file == FILE_VOS0 + 1) {
+        if (proc_current()->group->euid != 0) {
+            return -EPERM;
+        }
+        return vmm_asid_proc_command((const char *)buf, len);
     }
     if (n->pid != 0 || n->file != FILE_NET0 + 4) { // Only vos_loss
         return -EACCES;

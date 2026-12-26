@@ -161,12 +161,7 @@ static bool is_current(const struct mm *mm)
 // Make changed or removed entries visible to every hart that may be using them.
 static void flush_tlb(const struct mm *mm)
 {
-    if (is_current(mm)) {
-        arch_tlb_flush_all();
-        if (proc_current()->group->live > 1) {
-            smp_tlb_shootdown();
-        }
-    }
+    vmm_asid_flush(mm->root_pt);
 }
 
 // Drop the pages of a range. Pages are released only once no hart can reach them.
@@ -397,7 +392,7 @@ static void set_pte(struct mm *mm, uint64_t *pte, uint64_t value)
         arch_code_written(pte_pa(value), PAGE_SIZE);
     }
     if (is_current(mm)) {
-        arch_tlb_flush_all();
+        vmm_asid_flush(mm->root_pt);
         if (pte_flags(value) & PTE_X) {
             smp_sync_instructions();
         }
@@ -495,7 +490,7 @@ static int fault_locked(struct mm *mm, vaddr_t va, int access, int *code)
         return make_writable(mm, v, va, pte, code);
     }
     if (is_current(mm)) {
-        arch_tlb_flush_all(); // Another thread may have resolved it
+        vmm_asid_flush(mm->root_pt); // Another thread may have resolved it
     }
     return 0;
 }
@@ -734,6 +729,7 @@ void mm_destroy(struct mm *mm)
             free_tables(pte_pa(l2[i]), 1);
         }
     }
+    vmm_asid_free(mm->root_pt);
     free_page(mm->root_pt);
     while (mm->vmas) {
         struct vma *v = mm->vmas;

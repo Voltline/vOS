@@ -61,6 +61,18 @@ void arch_remote_tlb_flush(uint64_t cpu_mask)
     }
 }
 
+void arch_remote_tlb_flush_asid(uint64_t cpu_mask, uint16_t asid)
+{
+    if (cpu_mask) {
+        if (asid == 0) {
+            arch_remote_tlb_flush(cpu_mask);
+        } else {
+            uint64_t arg = (uint64_t)asid << TTBR_ASID_SHIFT;
+            __asm__ __volatile__("dsb ishst\n\ttlbi aside1is, %0\n\tdsb ish\n\tisb" ::"r"(arg) : "memory");
+        }
+    }
+}
+
 void arch_remote_icache_sync(uint64_t cpu_mask)
 {
     (void)cpu_mask; // arch_icache_sync_local() already used ic ialluis

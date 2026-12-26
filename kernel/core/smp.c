@@ -86,6 +86,11 @@ void smp_tlb_shootdown(void)
     arch_remote_tlb_flush(other_harts());
 }
 
+void smp_tlb_shootdown_asid(uint16_t asid)
+{
+    arch_remote_tlb_flush_asid(other_harts(), asid);
+}
+
 void smp_sync_instructions(void)
 {
     arch_icache_sync_local();
