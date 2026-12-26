@@ -87,6 +87,12 @@ bool virtio_mmio_begin(struct virtio_dev *d, uint32_t features)
     return (rd(d, REG_STATUS) & STATUS_FEATURES_OK) != 0;
 }
 
+uint32_t virtio_mmio_device_features(struct virtio_dev *d)
+{
+    wr(d, REG_DEVICE_FEATURES_SEL, 0);
+    return rd(d, REG_DEVICE_FEATURES);
+}
+
 bool virtio_mmio_queue(struct virtio_dev *d, uint32_t index, uint16_t size, struct virtq *q)
 {
     wr(d, REG_QUEUE_SEL, index);

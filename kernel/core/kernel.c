@@ -1,6 +1,7 @@
 // FILE: kernel/core/kernel.c
 // vOS kernel entry point (loads /sbin/init from persistent vFS over VirtIO-blk)
 
+#include "blk.h"
 #include "common.h"
 #include "format.h"
 #include "kasan.h"
@@ -155,6 +156,7 @@ void kernel_main(uint64_t boot_hartid, const uint8_t *dtb)
     if (!virtio_blk_init()) {
         PANIC("kernel_main: no VirtIO-blk device found (attach disk.img via QEMU)");
     }
+    blk_init();
     printf("[INIT] VirtIO-blk ready: %lu sectors (%lu KiB)\n",
            virtio_blk_capacity_sectors(),
            (virtio_blk_capacity_sectors() * VIRTIO_BLK_SECTOR_SIZE) / 1024);
@@ -174,6 +176,7 @@ void kernel_main(uint64_t boot_hartid, const uint8_t *dtb)
     net_init();
     arch_irq_init_cpu(boot_hartid);
     timer_init();
+    virtio_blk_irq_ready();
     smp_start_secondary_harts(smp_boot_hartid());
     printf("[INIT] SMP ready: %d hart(s) online (boot hart=%lu)\n",
            smp_online_count(), smp_boot_hartid());

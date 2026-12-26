@@ -275,6 +275,7 @@ JOBS_REQUIRED = []
 
 FS_COMMANDS = [
     "fs_test",
+    "blk_test",
     "fs_test persist-write",
     "bash --norc",
     "read x < <(echo procsub); echo \"PS=$x\"",
@@ -282,7 +283,7 @@ FS_COMMANDS = [
     "exit",
     "exit",
 ]
-FS_REQUIRED = ["[TEST] fs_test: PASS", "[TEST] fs persist-write: PASS", "PS=procsub", "CF:b"]
+FS_REQUIRED = ["[TEST] fs_test: PASS", "[TEST] blk_test: PASS", "[TEST] fs persist-write: PASS", "PS=procsub", "CF:b"]
 FS_REBOOT = (in_vsh(["fs_test persist-check", "exit"]), ["[TEST] fs persist-check: PASS"])
 
 # The login environment: Bash with BusyBox tools. Each line prints a tag that must match.

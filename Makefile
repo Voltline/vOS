@@ -83,6 +83,7 @@ USER_DNS_TEST_ELF   := $(BUILD_DIR)/user_dns_test.elf
 USER_VPROF_ELF      := $(BUILD_DIR)/user_vprof.elf
 USER_KCOV_TEST_ELF  := $(BUILD_DIR)/user_kcov_test.elf
 USER_ASID_TEST_ELF  := $(BUILD_DIR)/user_asid_test.elf
+USER_BLK_TEST_ELF   := $(BUILD_DIR)/user_blk_test.elf
 USER_VTRACE_ELF     := $(BUILD_DIR)/user_vtrace.elf
 USER_VPLAY_ELF      := $(BUILD_DIR)/user_vplay.elf
 USER_SDL_AUDIO_TEST_ELF := $(BUILD_DIR)/user_sdl_audio_test.elf
@@ -242,6 +243,7 @@ KERNEL_C_SRCS := \
 	$(KERNEL_DIR)/drivers/tty.c \
 	$(KERNEL_DIR)/drivers/pty.c \
 	$(KERNEL_DIR)/drivers/virtio_blk.c \
+	$(KERNEL_DIR)/drivers/blk.c \
 	$(KERNEL_DIR)/drivers/virtio_net.c \
 	$(KERNEL_DIR)/drivers/virtio_mmio.c \
 	$(KERNEL_DIR)/drivers/virtio_gpu.c \
@@ -303,6 +305,7 @@ USER_ELFS := \
 	$(USER_VPROF_ELF) \
 	$(USER_KCOV_TEST_ELF) \
 	$(USER_ASID_TEST_ELF) \
+	$(USER_BLK_TEST_ELF) \
 	$(USER_VTRACE_ELF) \
 	$(USER_VPLAY_ELF) \
 	$(USER_SDL_AUDIO_TEST_ELF) \
@@ -543,6 +546,10 @@ $(USER_KCOV_TEST_ELF): $(USER_DIR)/apps/kcov_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 $(USER_ASID_TEST_ELF): $(USER_DIR)/apps/asid_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -o $@
+
+$(USER_BLK_TEST_ELF): $(USER_DIR)/apps/blk_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -pthread $< -o $@
 
 $(USER_VTRACE_ELF): $(USER_DIR)/apps/vtrace.c $(USER_DIR)/include/vos_trace.h $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
@@ -903,6 +910,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /usr/vos/bin/vprof=$(USER_VPROF_ELF) \
 		--file /usr/vos/bin/kcov_test=$(USER_KCOV_TEST_ELF) \
 		--file /usr/vos/bin/asid_test=$(USER_ASID_TEST_ELF) \
+		--file /usr/vos/bin/blk_test=$(USER_BLK_TEST_ELF) \
 		--file /usr/bin/vtrace=$(USER_VTRACE_ELF) \
 		--file /usr/bin/vplay=$(USER_VPLAY_ELF) \
 		--file /usr/vos/bin/sdl_audio_test=$(USER_SDL_AUDIO_TEST_ELF) \

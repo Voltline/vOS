@@ -49,6 +49,7 @@ struct virtio_dev {
 bool virtio_mmio_find(uint32_t device_id, int *slot, struct virtio_dev *out);
 // Reset, acknowledge, and accept `features` (bits 0..31); modern devices also get VERSION_1.
 bool virtio_mmio_begin(struct virtio_dev *d, uint32_t features);
+uint32_t virtio_mmio_device_features(struct virtio_dev *d);
 bool virtio_mmio_queue(struct virtio_dev *d, uint32_t index, uint16_t size, struct virtq *q);
 void virtio_mmio_ready(struct virtio_dev *d);
 void virtio_mmio_notify(struct virtio_dev *d, uint32_t queue);

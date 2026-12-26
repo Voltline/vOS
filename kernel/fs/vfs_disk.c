@@ -1,6 +1,7 @@
 // FILE: kernel/fs/vfs_disk.c
 // Persistent vFS v3 file system over VirtIO-blk, with a write-through block cache
 
+#include "blk.h"
 #include "vfs_disk.h"
 #include "kernel.h"
 #include "mm.h"
@@ -59,7 +60,7 @@ static uint8_t *cache_get(uint32_t block, bool load)
         victim->data = (uint8_t *)(uintptr_t)alloc_page();
     }
     victim->block = 0;
-    if (load && virtio_blk_read_block(block, victim->data) != 0) {
+    if (load && blk_read_block(block, victim->data) != 0) {
         return NULL;
     }
     victim->block = block;
@@ -73,7 +74,7 @@ static bool write_block(uint32_t block, const void *data)
     if (cached != data) {
         memcpy(cached, data, BLOCK_SIZE);
     }
-    return virtio_blk_write_block(block, cached) == 0;
+    return blk_write_block(block, cached) == 0;
 }
 
 // ===== Allocation =====
@@ -81,13 +82,13 @@ static bool write_block(uint32_t block, const void *data)
 static void flush_bitmap(uint32_t block)
 {
     uint32_t idx = block / (BLOCK_SIZE * 8);
-    virtio_blk_write_block(sb.bitmap_start + idx, bitmap + (size_t)idx * BLOCK_SIZE);
+    blk_write_block(sb.bitmap_start + idx, bitmap + (size_t)idx * BLOCK_SIZE);
 }
 
 static void flush_inode(uint32_t ino)
 {
     uint32_t idx = ino / INODES_PER_BLOCK;
-    virtio_blk_write_block(sb.inode_start + idx, &inode_table[idx * INODES_PER_BLOCK]);
+    blk_write_block(sb.inode_start + idx, &inode_table[idx * INODES_PER_BLOCK]);
 }
 
 // Allocate a block for `di` without initializing it on disk. Returns 0 if the disk is full.
@@ -248,6 +249,7 @@ static void disk_sync(struct vnode *vn)
     di->ctime = vn->ctime;
     di->reserved[0] = (uint32_t)vn->rdev; // Device nodes: the device number
     flush_inode((uint32_t)vn->ino);
+    blk_flush();
 }
 
 static struct vnode *get_vnode(uint32_t ino)
@@ -662,10 +664,8 @@ static const struct vnode_ops disk_dir_ops = {
 static uint8_t *read_blocks(uint32_t start, uint32_t count)
 {
     uint8_t *mem = (uint8_t *)(uintptr_t)alloc_pages(count);
-    for (uint32_t i = 0; i < count; i++) {
-        if (virtio_blk_read_block(start + i, mem + (size_t)i * BLOCK_SIZE) != 0) {
-            return NULL;
-        }
+    if (blk_read_contig(start, mem, count) != 0) {
+        return NULL;
     }
     return mem;
 }
@@ -673,7 +673,8 @@ static uint8_t *read_blocks(uint32_t start, uint32_t count)
 struct vnode *vfs_disk_mount(void)
 {
     uint8_t *blk0 = (uint8_t *)kmalloc(BLOCK_SIZE);
-    bool ok = virtio_blk_read_block(0, blk0) == 0;
+    int rerr = blk_read_block(0, blk0);
+    bool ok = rerr == 0;
     memcpy(&sb, blk0, sizeof(sb));
     kfree(blk0);
 
@@ -683,8 +684,8 @@ struct vnode *vfs_disk_mount(void)
         sb.inode_count <= VFS_DISK_ROOT_INO || sb.data_start >= sb.total_blocks ||
         (uint64_t)sb.bitmap_blocks * BLOCK_SIZE * 8 < sb.total_blocks ||
         (uint64_t)sb.inode_blocks * INODES_PER_BLOCK < sb.inode_count) {
-        printf("[DISK] not a vFS v3 image (magic=%x version=%u); rebuild it with `make disk`\n",
-               sb.magic, sb.version);
+        printf("[DISK] not a vFS v3 image (err=%d magic=%x version=%u); rebuild it with `make disk`\n",
+               rerr, sb.magic, sb.version);
         return NULL;
     }
 

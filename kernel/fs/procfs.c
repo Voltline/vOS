@@ -1,6 +1,7 @@
 // FILE: kernel/fs/procfs.c
 // /proc: system and process information in the Linux format used by ps, top, free, and df
 
+#include "blk.h"
 #include "kernel.h"
 #include "mm.h"
 #include "proc_internal.h"
@@ -363,6 +364,7 @@ static const struct {
 static const struct proc_file vos_files[] = {
     {"sanitizers", S_IFREG | 0644, NULL, NULL},
     {"asid", S_IFREG | 0644, NULL, NULL},
+    {"blk", S_IFREG | 0444, NULL, NULL},
 };
 
 // A node is identified by its process (0 for system files) and file. Nodes come from a pool and
@@ -523,6 +525,8 @@ static ssize_t proc_read(struct vnode *vn, size_t offset, void *buf, size_t len,
         t.len = sanitizer_proc_status(t.buf, TEXT_MAX);
     } else if (n->pid == 0 && n->file == FILE_VOS0 + 1) {
         t.len = vmm_asid_proc_status(t.buf, TEXT_MAX);
+    } else if (n->pid == 0 && n->file == FILE_VOS0 + 2) {
+        t.len = blk_proc_status(t.buf, TEXT_MAX);
     } else if (n->pid == 0 && n->file >= FILE_NET0 && n->file < FILE_FD0) {
         ssize_t got = net_proc_show(net_files[n->file - FILE_NET0].name, t.buf, TEXT_MAX);
         if (got < 0) {
