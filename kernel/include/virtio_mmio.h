@@ -70,6 +70,12 @@ bool virtio_mmio_dispatch(uint32_t irq); // From trap_device_irq(); false if no 
 void virtio_gpu_init(void);
 void virtio_gpu_tick(void); // From the timer interrupt: push the framebuffer to the display
 bool virtio_gpu_present(void);
+bool virtio_gpu_has_3d(void);
+void virtio_gpu_3d_init(void);
+uint32_t virtio_gpu_num_capsets(void);
+uint32_t virtio_gpu_3d_cmd(paddr_t req_pa, uint32_t req_len, paddr_t resp_pa, uint32_t resp_len);
+uint32_t virtio_gpu_3d_cmd2(paddr_t req1_pa, uint32_t req1_len, paddr_t req2_pa, uint32_t req2_len,
+                            paddr_t resp_pa, uint32_t resp_len);
 void virtio_input_init(void);
 int virtio_input_count(void);
 void virtio_snd_init(void);
@@ -77,6 +83,7 @@ bool virtio_snd_present(void);
 struct vnode_ops;
 struct vnode;
 const struct vnode_ops *virtio_gpu_fb_ops(void);
+const struct vnode_ops *virtio_gpu_3d_ops(void);
 const struct vnode_ops *virtio_input_ops(void);
 const struct vnode_ops *virtio_snd_dsp_ops(void);
 void virtio_gpu_set_node(struct vnode *vn); // The /dev/fb0 vnode, to tell whether it is in use

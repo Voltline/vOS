@@ -59,12 +59,14 @@ vitra_result vitra_buffer_write(vitra_buffer *b, size_t offset, const void *data
         return VITRA_ERROR_INVALID;
     }
     memcpy(b->data + offset, data, size);
+    vt_virgl_buf_dirty(b);
     return VITRA_OK;
 }
 
 void vitra_buffer_destroy(vitra_buffer *b)
 {
     if (!b) return;
+    vt_virgl_buf_destroy(b);
     free(b->data);
     free(b);
 }
@@ -175,6 +177,7 @@ static vitra_result copy_rect(vitra_texture *t, int level, int x, int y, int w, 
 vitra_result vitra_texture_write(vitra_texture *t, int level, int x, int y, int w, int h, const void *px, size_t stride)
 {
     vitra_result r = copy_rect(t, level, x, y, w, h, (void *)px, stride, true);
+    if (r == VITRA_OK) vt_virgl_tex_dirty(t);
     if (r != VITRA_OK) vt_warn(t ? t->dev : NULL, "vitra_texture_write", "rectangle outside the level, or an MSAA texture");
     return r;
 }
@@ -207,6 +210,7 @@ vitra_result vitra_texture_generate_mips(vitra_texture *t)
             }
         }
     }
+    vt_virgl_tex_dirty(t);
     return VITRA_OK;
 }
 
@@ -221,6 +225,7 @@ vitra_format vitra_texture_format(const vitra_texture *t) { return t ? t->format
 void vitra_texture_destroy(vitra_texture *t)
 {
     if (!t) return;
+    vt_virgl_tex_destroy(t);
     if (!t->external) free(t->data);
     free(t);
 }
@@ -238,4 +243,9 @@ vitra_result vitra_sampler_create(vitra_device *dev, const vitra_sampler_desc *d
     return VITRA_OK;
 }
 
-void vitra_sampler_destroy(vitra_sampler *s) { free(s); }
+void vitra_sampler_destroy(vitra_sampler *s)
+{
+    if (!s) return;
+    vt_virgl_smp_destroy(s);
+    free(s);
+}

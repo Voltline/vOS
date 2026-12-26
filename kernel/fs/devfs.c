@@ -240,6 +240,10 @@ struct vnode *devfs_create_root(void)
             virtio_gpu_set_node(fb);
         }
     }
+    if (virtio_gpu_has_3d()) {
+        struct vnode *gpu3d = add_device(root, "vosgpu", MKDEV(226, 128), 0666, virtio_gpu_3d_ops());
+        gpu3d->gid = 44;
+    }
     if (virtio_input_count() > 0) {
         struct vnode *input = root->ops->alloc(root, S_IFDIR | 0755);
         input->nlink = 2;

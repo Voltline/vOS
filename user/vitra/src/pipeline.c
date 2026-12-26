@@ -36,4 +36,9 @@ vitra_result vitra_pipeline_create(vitra_device *dev, const vitra_pipeline_desc 
     return VITRA_OK;
 }
 
-void vitra_pipeline_destroy(vitra_pipeline *p) { free(p); }
+void vitra_pipeline_destroy(vitra_pipeline *p)
+{
+    if (!p) return;
+    vt_virgl_pipe_destroy(p);
+    free(p);
+}

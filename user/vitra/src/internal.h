@@ -42,6 +42,7 @@ struct vitra_device {
     pthread_mutex_t qlock;
     pthread_cond_t qcond, qidle;
     struct vt_submission *queue, *queue_tail;
+    void *gpu;                  // optional Virgl GPU backend (virgl.c)
 };
 
 struct vt_submission {
@@ -58,6 +59,7 @@ struct vitra_buffer {
     uint8_t *data;
     size_t size;
     uint32_t usage;
+    void *gpu;
 };
 
 struct vitra_texture {
@@ -71,16 +73,19 @@ struct vitra_texture {
     size_t offset[16];          // byte offset of each level
     int lw[16], lh[16];         // size of each level
     bool external;              // data belongs to someone else (a window or the framebuffer)
+    void *gpu;
 };
 
 struct vitra_sampler {
     vitra_sampler_desc d;
+    void *gpu;
 };
 
 struct vitra_pipeline {
     vitra_device *dev;
     vitra_pipeline_desc d;      // with defaults filled in
     uint32_t nattributes;
+    void *gpu;
 };
 
 struct vitra_fence {
@@ -129,6 +134,7 @@ typedef struct { vitra_texture *src, *dst; } vt_cmd_copy_texture;
 typedef struct {                // the state one draw call sees, snapshot at the draw
     const vitra_pipeline *pipeline;
     vitra_bindings bindings;    // uniforms point into the command list
+    uint32_t uniform_size[VITRA_MAX_UNIFORM_SLOTS];
     const vitra_buffer *vb[VITRA_MAX_VERTEX_BUFFERS];
     size_t vb_offset[VITRA_MAX_VERTEX_BUFFERS];
     const vitra_buffer *ib;
@@ -258,5 +264,17 @@ void vt_texture_wrap(vitra_texture *t, vitra_device *dev, vitra_format f, int w,
 
 // validate.c
 void vt_warn(const vitra_device *dev, const char *call, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+
+// virgl.c (Phase 21 step 4: optional VirtIO-GPU 3D backend)
+void *vt_virgl_create(void);
+void vt_virgl_destroy(void *gp);
+void vt_virgl_buf_dirty(vitra_buffer *b);
+void vt_virgl_buf_destroy(vitra_buffer *b);
+void vt_virgl_tex_dirty(vitra_texture *t);
+void vt_virgl_tex_destroy(vitra_texture *t);
+void vt_virgl_smp_destroy(vitra_sampler *s);
+void vt_virgl_pipe_destroy(vitra_pipeline *p);
+bool vt_virgl_can_run_pass(vitra_device *dev, const vt_pass *p);
+vitra_result vt_virgl_run_pass(vitra_device *dev, vt_pass *p);
 
 #endif

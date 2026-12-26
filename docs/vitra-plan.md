@@ -11,7 +11,7 @@ Shaders in a vLang dialect, and their JIT, are A6 and not part of this plan. In 
 - The `vitra` smoke group passes on both architectures: unit tests of each stage, plus whole frames compared against reference images.
 - `docs/vitra.md` documents the API, and the roadmap records the benchmark numbers.
 
-**Not in A5:** the shader dialect and JIT (A6), GPU back ends (Phase 21 step 4), OpenGL ES, compute shaders, geometry or tessellation stages, sRGB render targets, float colour targets, anisotropic filtering, and occlusion queries. The API leaves room for them: every create call takes a description struct with a `struct_size` field.
+**Not in A5:** the shader dialect and JIT (A6), GPU back ends (later implemented as Phase 21 step 4 — VirtIO-GPU 3D / Virgl via `/dev/vosgpu`, `vslc` TGSI backend, and `user/vitra/src/virgl.c`), OpenGL ES, compute shaders, geometry or tessellation stages, sRGB render targets, float colour targets, anisotropic filtering, and occlusion queries. The API leaves room for them: every create call takes a description struct with a `struct_size` field.
 
 **Performance targets** (AArch64, HVF, 2 harts, 640x480):
 

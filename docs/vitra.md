@@ -44,10 +44,22 @@ The leading `user` pointer matches vLang's closure/function-value ABI (`src/vlan
 | `VITRA_VALIDATE=1` | Print validation warnings to `stderr` on API misuse. |
 | `VITRA_STATS=1` | Print per-pass front-end and tile timings to `stderr`. |
 | `VITRA_WORKERS=N` | Override worker thread count (1–64; defaults to online hart count from `sched_getaffinity`). |
+| `VITRA_BACKEND=sw` | Force the software rasterizer even when `/dev/vosgpu` (VirtIO-GPU 3D / Virgl) is available. |
+
+## Virgl GPU Backend (Phase 21 Step 4)
+
+When QEMU runs with `virtio-gpu-gl-device` (e.g. `make run-gui GPU_3D=1` on a host with Virgl/OpenGL, such as WSLg `-display sdl,gl=on`), the kernel exposes `/dev/vosgpu` (`user/include/vos_gpu.h`, `kernel/drivers/virtio_gpu_3d.c`).
+
+- **`vslc` TGSI backend (`user/vitra/vslc/tgsi_emit.inc`):** emits `VERT` / `FRAG` TGSI text alongside C11 shaders (registered automatically via `__attribute__((constructor))` for AOT headers or exported symbols for `--shared`). Unsupported constructs emit `NULL` and fall back to C11 transparently.
+- **Vitra Virgl driver (`user/vitra/src/virgl.c`, `virgl_proto.h`):** probed automatically at `vitra_device_create()` unless `VITRA_BACKEND=sw`. Dispatches passes whose pipelines all carry TGSI IR over `VOSGPU_SUBMIT_3D` (supporting `CLEAR`, `phong.vsl`/`tunnel.vsl`, uniforms, textures, samplers, blending, depth/stencil `D32F`/`D24S8`, and 4× MSAA resolve via `VIRGL_CCMD_BLIT`), reading back color/resolve targets for CPU readers and `/dev/fb0`.
+- **2D compatibility:** on 2D-only QEMU (e.g. macOS Homebrew QEMU without Virgl) `/dev/vosgpu` is absent and Vitra runs entirely on the tile-based software rasterizer with zero API changes.
+- **Measured `tunnel.vsl` 640×480 benchmark (WSLg, `-display sdl,gl=on`):**
+  - AArch64: `virgl=16.66 ms/frame` vs `sw=115.96 ms/frame` (**6.96× speedup**).
+  - RISC-V: `virgl=17.57 ms/frame` vs `sw=183.24 ms/frame` (**10.43× speedup**).
 
 ## Tests & Examples
 
 - **Examples:** `/usr/bin/vitra_showcase` (`.vsl` Phong sphere, stencil outline, alpha blending, 4× MSAA), `/usr/bin/vitra_tunnel` (animated `.vsl` corridor with trilinear mipmaps, distance fog, 4× MSAA), `/usr/bin/vitra_cube` (`--msaa`, `M`), `/usr/bin/vitra_cube_vl` (`--msaa`, `vitra.vl` `Vec2`/`Vec3`/`Vec4`/`Mat4` value types), `/usr/bin/vitra_obj` (Wavefront `.obj` and glTF 2.0 `.glb` viewer with Vitra glyph-atlas HUD and `--msaa`/`M`; default `/usr/share/vitra/models/knot.obj`, plus `/usr/share/vitra/models/knot.glb`).
 - **Shaders (`.vsl`):** see [vsl.md](vsl.md). `/usr/bin/vslc` compiles `.vsl` files (e.g. `/usr/share/vitra/shaders/phong.vsl`, `tunnel.vsl`) into C11 matching Vitra's 2×2 quad SoA ABI (AOT `--prefix` or `--shared` for runtime `vitra_shader_compile()` via `clang -shared` + `dlopen`). Vim syntax highlighting (`vsl.vim`) and `vlangc lsp` `.vsl` support are included.
 - **Quickstart:** see [quickstart.md](quickstart.md) for hands-on commands and controls.
-- **Unit & reference tests:** `/usr/vos/bin/vitra_test [NAME]` (35 tests including `vsl_aot` and tolerance image comparison with PPM diff output) and `/usr/vos/bin/vitra_vsl_test` (dynamic runtime `.vsl` compilation + `dlopen` test).
+- **Unit & reference tests:** `/usr/vos/bin/vitra_test [NAME]` (35 tests including `vsl_aot` and tolerance image comparison with PPM diff output), `/usr/vos/bin/vitra_vsl_test` (dynamic runtime `.vsl` compilation + `dlopen` test), `/usr/vos/bin/gpu3d_test` (raw Virgl `/dev/vosgpu` clear test), and `/usr/vos/bin/vitra_gpu_test` (compares Virgl vs `VITRA_BACKEND=sw` across clear, `phong.vsl`, blending, stencil, 4× MSAA, and `tunnel.vsl` benchmark; opt-in `vitra-gpu` smoke group).

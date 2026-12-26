@@ -1217,9 +1217,28 @@ KASAN_REQUIRED = [
     "kasan_quarantine=",
 ]
 
+VITRA_GPU_COMMANDS = [
+    "/usr/vos/bin/gpu3d_test",
+    "/usr/vos/bin/vitra_gpu_test",
+    "/usr/bin/vitra_tunnel --seconds 1",
+    "exit",
+]
+VITRA_GPU_REQUIRED = [
+    "[INIT] VirtIO-GPU 3D",
+    "[TEST] gpu3d_test: PASS",
+    "[TEST] vitra_gpu clear: PASS",
+    "[TEST] vitra_gpu phong: PASS",
+    "[TEST] vitra_gpu blend: PASS",
+    "[TEST] vitra_gpu stencil: PASS",
+    "[TEST] vitra_gpu msaa: PASS",
+    "[TEST] vitra_gpu tunnel: PASS",
+    "[TEST] vitra_gpu_test: PASS",
+]
+
 OPT_GROUPS = {
     "sanitize": [(SANITIZE_COMMANDS, SANITIZE_REQUIRED), (SANITIZE_SSP_COMMANDS, SANITIZE_SSP_REQUIRED)],
     "kasan": [(KASAN_COMMANDS, KASAN_REQUIRED)],
+    "vitra-gpu": [(in_vsh(VITRA_GPU_COMMANDS), VITRA_GPU_REQUIRED)],
 }
 PANIC_BOOTS = {("sanitize", 2)}
 
@@ -1268,7 +1287,7 @@ def qemu_machine(record: bool = False) -> list:
 
 
 def run_boot(kernel_elf: str, disk_img: str, commands: list, timeouts: tuple = (BOOT_TIMEOUT, IDLE_TIMEOUT),
-             gui: bool = False, sound_wav: str = "", record: str = "") -> str:
+             gui: bool = False, gpu_3d: bool = False, sound_wav: str = "", record: str = "") -> str:
     """Boots once and drives the console. With `record` (a path prefix), QEMU records the run
     (record/replay): PREFIX.rr is the event log, PREFIX.img the disk as it was at power-on,
     PREFIX.kernel the kernel, PREFIX.json the command line, and PREFIX.log the console;
@@ -1279,6 +1298,8 @@ def run_boot(kernel_elf: str, disk_img: str, commands: list, timeouts: tuple = (
     if gui:
         QMP_PATH = os.path.join(os.path.dirname(disk_img), "qmp.sock")
         extra = GUI_DEVICES + ["-qmp", f"unix:{QMP_PATH},server=on,wait=off"]
+    if gpu_3d:
+        extra += ["-device", "virtio-gpu-gl-device", "-display", "sdl,gl=on", "-serial", "stdio", "-monitor", "none"]
     if sound_wav:
         extra += ["-audiodev", f"wav,id=snd0,path={sound_wav}",
                   "-device", "virtio-sound-device,audiodev=snd0"]
@@ -1305,7 +1326,7 @@ def run_boot(kernel_elf: str, disk_img: str, commands: list, timeouts: tuple = (
     argv = qemu_machine(bool(record)) + [
         "-smp", os.environ.get("VOS_SMP", "2"),  # Harts and memory can be varied per run
         "-m", os.environ.get("VOS_MEM", "512M"),
-        "-nographic",
+        *([] if gpu_3d else ["-nographic"]),
         "--no-reboot",
     ] + drive + [
         "-device", "virtio-blk-device,drive=hd0",
@@ -1507,7 +1528,8 @@ def run_group(name: str, kernel_elf: str, disk_img: str) -> tuple[bool, str]:
             if record:  # Recording runs under icount, a dozen times slower (fish starts slowly)
                 timeouts = (timeouts[0] * 12, timeouts[1] * 12)
             output = run_boot(kernel_elf, disk, commands, timeouts,
-                              gui=name in GUI_GROUPS, sound_wav=wav_path, record=record)
+                              gui=name in GUI_GROUPS, gpu_3d=name == "vitra-gpu",
+                              sound_wav=wav_path, record=record)
             bad = [] if expect_panic else [m for m in FORBIDDEN_MARKERS if m in output]
             base_req = [] if expect_panic else BOOT_REQUIRED
             missing = [m for m in base_req + required if m not in output]

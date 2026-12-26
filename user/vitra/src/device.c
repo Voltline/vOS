@@ -57,7 +57,12 @@ vitra_result vitra_device_create(const vitra_device_desc *d, vitra_device **out)
 #else
     const char *simd = "";
 #endif
-    snprintf(dev->renderer, sizeof(dev->renderer), "vitra software rasterizer (%s%s)", arch, simd);
+    dev->gpu = vt_virgl_create();
+    if (dev->gpu) {
+        snprintf(dev->renderer, sizeof(dev->renderer), "vitra virgl gpu (virtio-gpu-3d, %s)", arch);
+    } else {
+        snprintf(dev->renderer, sizeof(dev->renderer), "vitra software rasterizer (%s%s)", arch, simd);
+    }
     *out = dev;
     return VITRA_OK;
 }
@@ -66,6 +71,8 @@ void vitra_device_destroy(vitra_device *dev)
 {
     if (!dev) return;
     vt_submitter_drain(dev, true);
+    vt_virgl_destroy(dev->gpu);
+    dev->gpu = NULL;
     pthread_cond_destroy(&dev->qidle);
     pthread_cond_destroy(&dev->qcond);
     pthread_mutex_destroy(&dev->qlock);

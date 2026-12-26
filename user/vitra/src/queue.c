@@ -235,6 +235,18 @@ static double seconds(void)
 
 static vitra_result pass_run(vt_pass *p)
 {
+    if (vt_virgl_can_run_pass(p->dev, p)) {
+        double t0 = p->dev->stats ? seconds() : 0;
+        vitra_result vr = vt_virgl_run_pass(p->dev, p);
+        if (vr == VITRA_OK) {
+            if (p->dev->stats) {
+                fprintf(stderr, "vitra: pass %dx%d: %u draws (virgl gpu), %.2f ms\n",
+                        p->width, p->height, p->ndraws, (seconds() - t0) * 1e3);
+            }
+            return VITRA_OK;
+        }
+        vt_warn(p->dev, "vitra_submit", "virgl pass failed (%s), falling back to software", vitra_result_name(vr));
+    }
     double t0 = p->dev->stats ? seconds() : 0;
     double shade = 0, tile_time = 0;
     vitra_pass_desc orig_desc = p->desc;
@@ -282,6 +294,8 @@ static vitra_result pass_run(vt_pass *p)
     double t1 = p->dev->stats ? seconds() : 0;
     double fe_time = p->dev->stats ? (t1 - t0) - tile_time : 0;
     vt_pool_run(p->dev->pool, (uint32_t)(p->tiles_x * p->tiles_y), tile_job, p);
+    if (p->desc.color) vt_virgl_tex_dirty(p->desc.color);
+    if (p->desc.resolve) vt_virgl_tex_dirty(p->desc.resolve);
     if (p->dev->stats) {
         double t2 = seconds();
         tile_time += t2 - t1;
@@ -297,6 +311,7 @@ static vitra_result pass_run(vt_pass *p)
 typedef struct {                // what later draws see: the state set so far in the list
     const vitra_pipeline *pipeline;
     vitra_bindings bindings;
+    uint32_t uniform_size[VITRA_MAX_UNIFORM_SLOTS];
     const vitra_buffer *vb[VITRA_MAX_VERTEX_BUFFERS];
     size_t vb_offset[VITRA_MAX_VERTEX_BUFFERS];
     const vitra_buffer *ib;
@@ -331,6 +346,7 @@ static vitra_result add_draw(vt_pass *p, const state *s, const vt_cmd_draw *c)
     vt_draw *d = &p->draws[p->ndraws++];
     d->pipeline = s->pipeline;
     d->bindings = s->bindings;
+    memcpy(d->uniform_size, s->uniform_size, sizeof(d->uniform_size));
     memcpy(d->vb, s->vb, sizeof(d->vb));
     memcpy(d->vb_offset, s->vb_offset, sizeof(d->vb_offset));
     d->ib = s->ib;
@@ -398,6 +414,7 @@ static vitra_result run_list(vitra_device *dev, const vitra_cmdlist *l)
         case VT_CMD_UNIFORMS: {
             const vt_cmd_uniforms *u = body;
             s.bindings.uniforms[u->slot] = u->size ? (const void *)(u + 1) : NULL;
+            s.uniform_size[u->slot] = u->size;
             break;
         }
         case VT_CMD_TEXTURE: {

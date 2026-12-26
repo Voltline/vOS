@@ -173,6 +173,8 @@ vitra_fragment_fn vitra_shader_fragment(const vitra_shader *s);
 uint32_t vitra_shader_nvaryings(const vitra_shader *s);
 uint32_t vitra_shader_flags(const vitra_shader *s);
 void vitra_shader_destroy(vitra_shader *s);
+// Registers optional GPU TGSI IR strings for a (vertex, fragment) shader pair (called automatically by vslc output).
+void vitra_register_shader_ir(vitra_vertex_fn vs, vitra_fragment_fn fs, const char *vs_tgsi, const char *fs_tgsi);
 
 // ---- pipelines ----
 

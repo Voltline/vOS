@@ -31,6 +31,8 @@
 #define EVENT_DISPLAY 1U
 #define CFG_EVENTS_READ  0
 #define CFG_EVENTS_CLEAR 4
+#define CFG_NUM_CAPSETS  12
+#define VIRTIO_GPU_F_VIRGL (1U << 0)
 
 #define FB_RESOURCE     1U
 #define CURSOR_RESOURCE 2U
@@ -159,15 +161,18 @@ struct vosfb_cursor_pos {
     uint32_t visible;
 };
 
-// Control queue descriptors: 0-1 a synchronous command, 2-5 the periodic transfer and flush.
+// Control queue descriptors: 0-1 a synchronous command, 2-5 the periodic transfer and flush,
+// 6-8 a 3-descriptor synchronous 3D command chain (header + payload + response).
 #define CTRL_SYNC  0
 #define CTRL_XFER  2
 #define CTRL_FLUSH 4
+#define CTRL_3D    6
 
 static struct virtio_dev gpu;
 static struct virtq ctrlq;
 static struct virtq cursorq;
 static bool gpu_ready;
+static bool gpu_has_virgl;
 static struct spinlock gpu_lock = SPINLOCK_INIT("virtio_gpu");
 
 static paddr_t fb_mem;
@@ -202,7 +207,7 @@ static void reap_locked(void)
 {
     uint32_t id;
     while (virtq_pop(&ctrlq, &id, NULL)) {
-        if (id == CTRL_SYNC) {
+        if (id == CTRL_SYNC || id == CTRL_3D) {
             sync_done = true;
         } else {
             flush_inflight--;
@@ -386,10 +391,11 @@ static bool cursor_init_locked(void)
 void virtio_gpu_init(void)
 {
     int slot = 0;
-    if (!virtio_mmio_find(VIRTIO_DEV_GPU, &slot, &gpu) || !virtio_mmio_begin(&gpu, 0) ||
-        !virtio_mmio_queue(&gpu, 0, 16, &ctrlq) || !virtio_mmio_queue(&gpu, 1, 16, &cursorq)) {
+    if (!virtio_mmio_find(VIRTIO_DEV_GPU, &slot, &gpu) || !virtio_mmio_begin(&gpu, VIRTIO_GPU_F_VIRGL) ||
+        !virtio_mmio_queue(&gpu, 0, 64, &ctrlq) || !virtio_mmio_queue(&gpu, 1, 16, &cursorq)) {
         return;
     }
+    gpu_has_virgl = (virtio_mmio_device_features(&gpu) & VIRTIO_GPU_F_VIRGL) != 0;
     // The device needs no interrupts: completions are reaped from the timer tick.
     ctrlq.avail[0] = 1; // VRING_AVAIL_F_NO_INTERRUPT
     cursorq.avail[0] = 1;
@@ -419,6 +425,53 @@ void virtio_gpu_init(void)
     }
     gpu_ready = true;
     printf("[INIT] VirtIO-GPU ready: %ux%u framebuffer on /dev/fb0\n", fb_w, fb_h);
+    if (gpu_has_virgl) {
+        virtio_gpu_3d_init();
+    }
+}
+
+bool virtio_gpu_has_3d(void)
+{
+    return gpu_ready && gpu_has_virgl;
+}
+
+uint32_t virtio_gpu_num_capsets(void)
+{
+    return gpu_has_virgl ? virtio_cfg_read32(&gpu, CFG_NUM_CAPSETS) : 0;
+}
+
+uint32_t virtio_gpu_3d_cmd(paddr_t req_pa, uint32_t req_len, paddr_t resp_pa, uint32_t resp_len)
+{
+    spin_lock(&gpu_lock);
+    sync_done = false;
+    ctrlq.desc[CTRL_3D] = (struct vring_desc){(uint64_t)req_pa, req_len, VRING_DESC_F_NEXT, CTRL_3D + 1};
+    ctrlq.desc[CTRL_3D + 1] = (struct vring_desc){(uint64_t)resp_pa, resp_len, VRING_DESC_F_WRITE, 0};
+    virtq_push(&ctrlq, CTRL_3D);
+    virtio_mmio_notify(&gpu, 0);
+    while (!sync_done) {
+        reap_locked();
+    }
+    uint32_t type = ((const struct gpu_hdr *)(uintptr_t)resp_pa)->type;
+    spin_unlock(&gpu_lock);
+    return type;
+}
+
+uint32_t virtio_gpu_3d_cmd2(paddr_t req1_pa, uint32_t req1_len, paddr_t req2_pa, uint32_t req2_len,
+                            paddr_t resp_pa, uint32_t resp_len)
+{
+    spin_lock(&gpu_lock);
+    sync_done = false;
+    ctrlq.desc[CTRL_3D] = (struct vring_desc){(uint64_t)req1_pa, req1_len, VRING_DESC_F_NEXT, CTRL_3D + 1};
+    ctrlq.desc[CTRL_3D + 1] = (struct vring_desc){(uint64_t)req2_pa, req2_len, VRING_DESC_F_NEXT, CTRL_3D + 2};
+    ctrlq.desc[CTRL_3D + 2] = (struct vring_desc){(uint64_t)resp_pa, resp_len, VRING_DESC_F_WRITE, 0};
+    virtq_push(&ctrlq, CTRL_3D);
+    virtio_mmio_notify(&gpu, 0);
+    while (!sync_done) {
+        reap_locked();
+    }
+    uint32_t type = ((const struct gpu_hdr *)(uintptr_t)resp_pa)->type;
+    spin_unlock(&gpu_lock);
+    return type;
 }
 
 bool virtio_gpu_present(void)

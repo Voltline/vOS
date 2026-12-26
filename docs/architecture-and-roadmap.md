@@ -620,7 +620,7 @@ A windowed desktop for vOS, with the window server written in vLang. QEMU on the
 
 **Later:** a Wayland compatibility layer (libwayland and the core protocols translated to the native ones) for GTK and Qt, virgl 3D acceleration with Mesa, multiple displays, input methods, and the display on real hardware once Phase 19 or a RISC-V board brings native drivers.
 
-### Phase 21: Vitra, a 3D Graphics Engine (Steps 1–3 Done; Step 4 Deferred)
+### Phase 21: Vitra, a 3D Graphics Engine (Done — Steps 1–4)
 
 **Vitra** (Latin for panes of glass) is vOS's own rendering API, in the role OpenGL plays elsewhere: applications describe geometry, textures, and shaders, and Vitra draws them into a window of the Phase 20 window server. It is a library first (`libvitra`, with a C header `vitra.h`, a vLang module `vitra`, and the `.vsl` shader compiler `vslc`; C names use the `vitra_` prefix).
 
@@ -638,7 +638,12 @@ A windowed desktop for vOS, with the window server written in vLang. QEMU on the
 - `/usr/bin/vitra_cube`, `/usr/bin/vitra_cube_vl`, and `/usr/bin/vitra_obj` (Wavefront `.obj` + glTF 2.0 `.glb` loader, Vitra glyph-atlas HUD overlay; ships `/usr/share/vitra/models/knot.{obj,glb}` and `/usr/share/vitra/shaders/phong.vsl`).
 - `vitra_test` (35 unit/reference tests including `check_image_tol` ±2/channel ≤0.1% with PPM diff and `vsl_aot`) plus dynamic `vitra_vsl_test` (runtime `.vsl` compilation + `dlopen`).
 
-**Step 4: GPU back ends (Deferred).** virgl (`virtio-gpu-gl`) / Venus require host QEMU builds compiled with 3D support (current local QEMU offers 2D `virtio-gpu` only) or native GPU hardware.
+**Step 4: GPU back end — VirtIO-GPU 3D / Virgl (Done).**
+- Kernel driver (`kernel/drivers/virtio_gpu_3d.c`, `user/include/vos_gpu.h`, minimal Virgl feature/ctrlq hook in `kernel/drivers/virtio_gpu.c`) exposes `/dev/vosgpu` with per-`open` contexts, 3D resource backing & `mmap`, `TRANSFER_{TO,FROM}_HOST_3D`, `SUBMIT_3D`, and fence waits. Tested directly by `/usr/vos/bin/gpu3d_test`.
+- `vslc` emits `VERT` / `FRAG` TGSI strings (`user/vitra/vslc/tgsi_emit.inc`) alongside C11 shaders, registered via `__attribute__((constructor))` (AOT) or exported symbols (`--shared`). Unsupported constructs emit `NULL` for seamless C11 fallback.
+- Vitra Virgl backend (`user/vitra/src/virgl.c`, `virgl_proto.h`) automatically accelerates passes whose pipelines carry TGSI IR when `/dev/vosgpu` is present (unless `VITRA_BACKEND=sw`), supporting clear, `phong.vsl`/`tunnel.vsl`, uniforms, textures, samplers, blending, depth/stencil (`D32F`/`D24S8`), and 4× MSAA resolve via `VIRGL_CCMD_BLIT`.
+- `Makefile` adds `GPU_3D=1` (`virtio-gpu-gl-device`, `-display sdl,gl=on` on Linux), and `tests/smoke.py` adds the opt-in `vitra-gpu` group (`gpu3d_test`, `vitra_gpu_test`, `vitra_tunnel --seconds 1`). On 2D-only QEMU without `/dev/vosgpu`, Vitra falls back seamlessly to software rendering.
+- **Measured `tunnel.vsl` 640×480 (WSLg, `-display sdl,gl=on`):** AArch64 `16.66 ms/frame` vs `115.96 ms/frame` (**6.96×**); RISC-V `17.57 ms/frame` vs `183.24 ms/frame` (**10.43×**).
 
 **Later:** an OpenGL ES 2.0/3.0 compatibility layer on Vitra, then compute shaders.
 

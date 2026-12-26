@@ -102,6 +102,11 @@ vitra_result vitra_shader_compile(vitra_device *dev, const char *vsl_source, vit
         return VITRA_ERROR_INVALID;
     }
     bind(vitra_sample_quad);
+    const char **vs_tgsi = (const char **)dlsym(dl, "vitra_vsl_vs_tgsi");
+    const char **fs_tgsi = (const char **)dlsym(dl, "vitra_vsl_fs_tgsi");
+    if (vs_tgsi && fs_tgsi && *vs_tgsi && *fs_tgsi) {
+        vitra_register_shader_ir(*vs_sym, *fs_sym, *vs_tgsi, *fs_tgsi);
+    }
 
     vitra_shader *s = calloc(1, sizeof(*s));
     if (!s) {

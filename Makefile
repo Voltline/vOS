@@ -55,6 +55,7 @@ USER_VITRA_SHOWCASE_ELF := $(BUILD_DIR)/user_vitra_showcase.elf
 USER_VITRA_TUNNEL_ELF := $(BUILD_DIR)/user_vitra_tunnel.elf
 USER_VSLC_ELF       := $(BUILD_DIR)/user_vslc.elf
 USER_VITRA_VSL_TEST_ELF := $(BUILD_DIR)/user_vitra_vsl_test.elf
+USER_VITRA_GPU_TEST_ELF := $(BUILD_DIR)/user_vitra_gpu_test.elf
 HOST_VSLC           := build/vslc
 VITRA_KNOT_OBJ      := $(BUILD_DIR)/vitra/knot.obj
 VITRA_KNOT_GLB      := $(BUILD_DIR)/vitra/knot.glb
@@ -85,6 +86,7 @@ USER_KCOV_TEST_ELF  := $(BUILD_DIR)/user_kcov_test.elf
 USER_ASID_TEST_ELF  := $(BUILD_DIR)/user_asid_test.elf
 USER_HUGE_TEST_ELF  := $(BUILD_DIR)/user_huge_test.elf
 USER_CAP_TEST_ELF   := $(BUILD_DIR)/user_cap_test.elf
+USER_GPU3D_TEST_ELF := $(BUILD_DIR)/user_gpu3d_test.elf
 VOS_CAP_FFI_OBJ     := $(BUILD_DIR)/vos_cap_ffi.o
 USER_BLK_TEST_ELF   := $(BUILD_DIR)/user_blk_test.elf
 USER_JOURNAL_TEST_ELF := $(BUILD_DIR)/user_journal_test.elf
@@ -255,6 +257,7 @@ KERNEL_C_SRCS := \
 	$(KERNEL_DIR)/drivers/virtio_net.c \
 	$(KERNEL_DIR)/drivers/virtio_mmio.c \
 	$(KERNEL_DIR)/drivers/virtio_gpu.c \
+	$(KERNEL_DIR)/drivers/virtio_gpu_3d.c \
 	$(KERNEL_DIR)/drivers/virtio_input.c \
 	$(KERNEL_DIR)/drivers/virtio_snd.c \
 	$(KERNEL_DIR)/net/net.c \
@@ -273,6 +276,7 @@ USER_ELFS := \
 	$(USER_VITRA_TUNNEL_ELF) \
 	$(USER_VSLC_ELF) \
 	$(USER_VITRA_VSL_TEST_ELF) \
+	$(USER_VITRA_GPU_TEST_ELF) \
 	$(VITRA_KNOT_OBJ) \
 	$(VITRA_KNOT_GLB) \
 	$(USER_FISH_ELF) \
@@ -315,6 +319,7 @@ USER_ELFS := \
 	$(USER_ASID_TEST_ELF) \
 	$(USER_HUGE_TEST_ELF) \
 	$(USER_CAP_TEST_ELF) \
+	$(USER_GPU3D_TEST_ELF) \
 	$(USER_BLK_TEST_ELF) \
 	$(USER_JOURNAL_TEST_ELF) \
 	$(USER_VTRACE_ELF) \
@@ -569,6 +574,10 @@ $(USER_CAP_TEST_ELF): $(USER_DIR)/apps/cap_test.c $(USER_DIR)/include/vos_cap.h 
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I$(USER_DIR)/include $< -o $@
 
+$(USER_GPU3D_TEST_ELF): $(USER_DIR)/apps/gpu3d_test.c $(USER_DIR)/include/vos_gpu.h $(MUSL_LIBC) $(BUILTINS_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I$(USER_DIR)/include $< -o $@
+
 $(VOS_CAP_FFI_OBJ): $(USER_DIR)/apps/vos_cap_ffi.c $(USER_DIR)/include/vos_cap.h $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I$(USER_DIR)/include -c $< -o $@
@@ -725,7 +734,7 @@ VITRA_SIMD := $(if $(filter aarch64,$(ARCH)),-msimd,)
 VITRA_CFLAGS := -std=gnu11 -O2 -fPIC $(VITRA_SIMD) -Wall -Wextra -Werror -D__EXPORTED_HEADERS__ -I$(USER_DIR)/vitra/include \
 	-I$(USER_DIR)/vitra/src -I$(USER_DIR)/include -idirafter $(BUILD_DIR)/linux-headers/include
 
-$(HOST_VSLC): $(USER_DIR)/vitra/vslc/vslc.c
+$(HOST_VSLC): $(USER_DIR)/vitra/vslc/vslc.c $(USER_DIR)/vitra/vslc/tgsi_emit.inc
 	@mkdir -p $(dir $@)
 	$(CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -lm -o $@
 
@@ -737,7 +746,7 @@ $(VITRA_TUNNEL_VSL_H): $(USER_DIR)/vitra/examples/tunnel.vsl $(HOST_VSLC)
 	@mkdir -p $(dir $@)
 	$(HOST_VSLC) $< -o $@ --prefix tunnel_vsl
 
-$(USER_VSLC_ELF): $(USER_DIR)/vitra/vslc/vslc.c $(MUSL_LIBC) $(BUILTINS_LIB)
+$(USER_VSLC_ELF): $(USER_DIR)/vitra/vslc/vslc.c $(USER_DIR)/vitra/vslc/tgsi_emit.inc $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -lm -o $@
 
@@ -755,6 +764,10 @@ $(VITRA_LIB): $(VITRA_OBJ)
 	$(LLVM_AR) rcs $@ $(VITRA_OBJ)
 
 $(USER_VITRA_TEST_ELF): $(USER_DIR)/vitra/tests/vitra_test.c $(VITRA_PHONG_VSL_H) $(VITRA_LIB) $(DISPLAY_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) $(VITRA_CFLAGS) -I$(BUILD_DIR)/vitra $< -L$(SYSROOT)/usr/lib -lvitra -lvosdisplay -lfreetype -lm -o $@
+
+$(USER_VITRA_GPU_TEST_ELF): $(USER_DIR)/vitra/tests/vitra_gpu_test.c $(VITRA_PHONG_VSL_H) $(VITRA_TUNNEL_VSL_H) $(VITRA_LIB) $(DISPLAY_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) $(VITRA_CFLAGS) -I$(BUILD_DIR)/vitra $< -L$(SYSROOT)/usr/lib -lvitra -lvosdisplay -lfreetype -lm -o $@
 
@@ -932,6 +945,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /usr/bin/vitra_tunnel=$(USER_VITRA_TUNNEL_ELF) \
 		--file /usr/bin/vslc=$(USER_VSLC_ELF) \
 		--file /usr/vos/bin/vitra_vsl_test=$(USER_VITRA_VSL_TEST_ELF) \
+		--file /usr/vos/bin/vitra_gpu_test=$(USER_VITRA_GPU_TEST_ELF) \
 		--file /usr/share/vitra/models/knot.obj=$(VITRA_KNOT_OBJ) \
 		--file /usr/share/vitra/models/knot.glb=$(VITRA_KNOT_GLB) \
 		--file /usr/share/vitra/shaders/phong.vsl=$(USER_DIR)/vitra/examples/phong.vsl \
@@ -958,6 +972,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /usr/vos/bin/asid_test=$(USER_ASID_TEST_ELF) \
 		--file /usr/vos/bin/huge_test=$(USER_HUGE_TEST_ELF) \
 		--file /usr/vos/bin/cap_test=$(USER_CAP_TEST_ELF) \
+		--file /usr/vos/bin/gpu3d_test=$(USER_GPU3D_TEST_ELF) \
 		--file /usr/vos/bin/blk_test=$(USER_BLK_TEST_ELF) \
 		--file /usr/vos/bin/journal_test=$(USER_JOURNAL_TEST_ELF) \
 		--file /usr/bin/vtrace=$(USER_VTRACE_ELF) \
@@ -1080,13 +1095,16 @@ run: $(QEMU_KERNEL) $(DISK_IMG)
 # The screen starts at 1440x900 points: on a Mac at twice the pixels (2880x1800), which vdisplay
 # draws at scale 2 so that it is sharp on a Retina display. GUI_SIZE=WxH picks another size.
 GUI_SIZE ?= $(shell [ "$$(uname -s)" = "Darwin" ] && echo 2880x1800 || echo 1440x900)
-GUI_DEVICES := -device virtio-gpu-device,xres=$(word 1,$(subst x, ,$(GUI_SIZE))),yres=$(word 2,$(subst x, ,$(GUI_SIZE))) \
+GPU_3D ?= 0
+GUI_GPU_DEV := $(if $(filter 1,$(GPU_3D)),virtio-gpu-gl-device,virtio-gpu-device)
+GUI_DEVICES := -device $(GUI_GPU_DEV),xres=$(word 1,$(subst x, ,$(GUI_SIZE))),yres=$(word 2,$(subst x, ,$(GUI_SIZE))) \
 	-device virtio-keyboard-device -device virtio-tablet-device
 AUDIO_BACKEND ?= $(shell [ "$$(uname -s)" = "Darwin" ] && echo coreaudio || echo none)
 AUDIO_DEVICES := -audiodev $(AUDIO_BACKEND),id=snd0 -device virtio-sound-device,audiodev=snd0
 # On macOS the picture scales with the QEMU window (drag it larger, or go full screen).
+# On Linux with GPU_3D=1, use SDL with OpenGL enabled for Virgl.
 # GUI_DISPLAY= turns this off.
-GUI_DISPLAY ?= $(shell [ "$$(uname -s)" = "Darwin" ] && echo "-display cocoa,zoom-to-fit=on,zoom-interpolation=on")
+GUI_DISPLAY ?= $(shell if [ "$$(uname -s)" = "Darwin" ]; then echo "-display cocoa,zoom-to-fit=on,zoom-interpolation=on"; elif [ "$(GPU_3D)" = "1" ]; then echo "-display sdl,gl=on"; fi)
 run-gui: $(QEMU_KERNEL) $(DISK_IMG)
 	$(QEMU) -serial mon:stdio $(filter-out -nographic,$(QEMU_FLAGS)) $(GUI_DEVICES) $(AUDIO_DEVICES) $(GUI_DISPLAY)
 
