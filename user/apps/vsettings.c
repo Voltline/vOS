@@ -177,6 +177,14 @@ static int cmd_set(const char *path, const char *key, const char *val)
 static int cmd_tz(const char *zone)
 {
     if (!zone) {
+        struct kv items[MAX_KV];
+        int n = load_merged(items);
+        for (int i = 0; i < n; i++) {
+            if (strcmp(items[i].key, "timezone") == 0 && items[i].val[0]) {
+                printf("%s\n", items[i].val);
+                return 0;
+            }
+        }
         FILE *f = fopen(TZ_FILE, "r");
         if (!f) {
             printf("UTC\n");
@@ -202,25 +210,26 @@ static int cmd_tz(const char *zone)
         fprintf(stderr, "vsettings: unknown timezone '%s'\n", zone);
         return 1;
     }
-    if (geteuid() != 0) {
-        fprintf(stderr, "vsettings: setting system timezone requires root\n");
-        return 1;
-    }
-    char tmp[512];
-    snprintf(tmp, sizeof(tmp), "%s.tmp", LOCALTIME);
-    unlink(tmp);
-    if (symlink(target, tmp) != 0 || rename(tmp, LOCALTIME) != 0) {
-        perror(LOCALTIME);
+    char uconf[512];
+    user_conf_path(uconf, sizeof(uconf));
+    int rc = cmd_set(uconf, "timezone", zone);
+    if (geteuid() == 0) {
+        char tmp[512];
+        snprintf(tmp, sizeof(tmp), "%s.tmp", LOCALTIME);
         unlink(tmp);
-        return 1;
+        if (symlink(target, tmp) != 0 || rename(tmp, LOCALTIME) != 0) {
+            perror(LOCALTIME);
+            unlink(tmp);
+            return 1;
+        }
+        FILE *f = fopen(TZ_FILE, "w");
+        if (f) {
+            fprintf(f, "%s\n", zone);
+            fclose(f);
+        }
+        (void)cmd_set(SYSTEM_CONF, "timezone", zone);
     }
-    FILE *f = fopen(TZ_FILE, "w");
-    if (f) {
-        fprintf(f, "%s\n", zone);
-        fclose(f);
-    }
-    (void)cmd_set(SYSTEM_CONF, "timezone", zone);
-    return 0;
+    return rc;
 }
 
 int main(int argc, char **argv)

@@ -18,6 +18,7 @@ import anim;
 
 extern "C" func lseek(fd: i32, offset: i64, whence: i32) -> i64;
 extern "C" func sqrt(x: f64) -> f64;
+extern "C" func cbrt(x: f64) -> f64;
 extern "C" func vd_realtime(priority: i32) -> i32;
 extern "C" func vd_peer_uid(fd: i32) -> i32;
 extern "C" func sin(x: f64) -> f64;
@@ -437,6 +438,7 @@ class Server {
     let reduce_motion: bool;
     let scroll_natural_mouse: bool;
     let scroll_natural_trackpad: bool;
+    let timezone: string;
     let anim_last_ns: i64;
     let wallpaper_path: string;     // the picture it shows, from desktop.conf; "" for the painted one
     let wallpaper_image: image.Image;
@@ -699,15 +701,7 @@ class Server {
         this.min_width = this.width;
         this.min_height = this.height;
         // Twice the pixels per point on screens as large as a Retina Mac's
-        let scale = this.scale_option;
-        if (scale <= 0 && (conf["scale"] == "1" || conf["scale"] == "2")) {
-            let n, _ = parse_int(conf["scale"]);
-            scale = int(n);
-        }
-        if (scale <= 0) {
-            scale = 1;
-            if (this.width >= 2560 && this.height >= 1600) { scale = 2; }
-        }
+        let scale = this.compute_scale(conf["scale"]);
         this.m = new Metrics(scale);
         let tf, ferr = text.open(text.SANS_MEDIUM, 13 * scale);
         if (ferr != nil) { tf, ferr = text.builtin(1); }
@@ -1858,7 +1852,6 @@ class Server {
                 if (o.empty() || !hit) { continue; }
                 this.frost(p, o);
                 this.compose_window(p, o);
-                if (this.glass_level >= GLASS_LIQUID_LITE) { this.glass_finish(p, o); }
             }
             let t1 = sys.monotonic_ns();
             unsafe {
@@ -2004,45 +1997,52 @@ class Server {
         }
     }
 
-    // Signed distance (< 0 inside) and unit outward normal for a rounded rectangle.
-    func rrect_sdf(x: f64, y: f64, x0: f64, y0: f64, x1: f64, y1: f64, r: f64) -> (f64, f64, f64) {
-        let cx = (x0 + x1) * 0.5;
-        let cy = (y0 + y1) * 0.5;
-        let hw = (x1 - x0) * 0.5 - r;
-        let hh = (y1 - y0) * 0.5 - r;
-        if (hw < 0.0) { hw = 0.0; }
-        if (hh < 0.0) { hh = 0.0; }
-        let dx = x - cx;
-        let dy = y - cy;
-        let sx = 1.0; if (dx < 0.0) { sx = -1.0; dx = -dx; }
-        let sy = 1.0; if (dy < 0.0) { sy = -1.0; dy = -dy; }
-        let qx = dx - hw;
-        let qy = dy - hh;
-        let mx = qx; if (mx < 0.0) { mx = 0.0; }
-        let my = qy; if (my < 0.0) { my = 0.0; }
-        let out_d = sqrt(mx * mx + my * my);
-        let in_d = qx; if (qy > in_d) { in_d = qy; }
-        if (in_d > 0.0) { in_d = 0.0; }
-        let sd = out_d + in_d - r;
-        let nx = 0.0;
-        let ny = 0.0;
-        if (out_d > 0.0001) {
-            nx = (mx / out_d) * sx;
-            ny = (my / out_d) * sy;
-        } else if (qx > qy) {
-            nx = sx;
-        } else {
-            ny = sy;
+    // Distance inside (>= 0 inside, < 0 outside) and unit outward normal for a rounded rectangle
+    // whose corners are G2 cubic superellipses (|u|^3 + |v|^3 = 1), matching paint.vl exactly.
+    func superellipse_sdf(px: f64, py: f64, x0: f64, y0: f64, x1: f64, y1: f64, r: f64) -> (f64, f64, f64) {
+        let dx = 0.0;
+        let sx = 0.0;
+        if (px < x0 + r) { dx = x0 + r - px; sx = -1.0; }
+        else if (px > x1 - r) { dx = px - (x1 - r); sx = 1.0; }
+        let dy = 0.0;
+        let sy = 0.0;
+        if (py < y0 + r) { dy = y0 + r - py; sy = -1.0; }
+        else if (py > y1 - r) { dy = py - (y1 - r); sy = 1.0; }
+        if (dx > 0.0 && dy > 0.0 && r > 0.0) {
+            let u = dx / r;
+            let v = dy / r;
+            let f = u * u * u + v * v * v;
+            if (f <= 1e-12) { return r, 0.0, 0.0; }
+            let c: f64 = 0.0;
+            let g: f64 = 0.0;
+            unsafe {
+                c = cbrt(f);
+                g = sqrt(u * u * u * u + v * v * v * v);
+            }
+            let dist_in = r * (1.0 - c) * c * c / g;
+            return dist_in, (u * u / g) * sx, (v * v / g) * sy;
         }
-        return sd, nx, ny;
+        let d_l = px - x0;
+        let d_r = x1 - px;
+        let d_t = py - y0;
+        let d_b = y1 - py;
+        let m = d_l;
+        let nx = -1.0;
+        let ny = 0.0;
+        if (d_r < m) { m = d_r; nx = 1.0; ny = 0.0; }
+        if (d_t < m) { m = d_t; nx = 0.0; ny = -1.0; }
+        if (d_b < m) { m = d_b; nx = 0.0; ny = 1.0; }
+        return m, nx, ny;
     }
 
     // 4-tier Liquid Glass backdrop material for translucent panels (menu bar, Dock, menus):
-    //   0 (solid)       : opaque flat neutral fill (no blur, no refraction)
+    //   0 (solid)       : opaque flat neutral fill with smooth AA corners
     //   1 (frosted)     : wide 3-pass Gaussian blur + soft milky lift
-    //   2 (liquid_lite) : crisp half-res blur + vibrance boost + subtle meniscus gradient
-    //   3 (liquid)      : crisp blur + sharp-snapshot SDF bevel refraction + chromatic R/B
-    //                     dispersion + vibrance boost (paired with glass_finish() specular rim)
+    //   2 (liquid_lite) : crisp half-res blur + vibrance boost + subtle meniscus + smooth rim
+    //   3 (liquid)      : crisp blur + sharp-snapshot G2 SDF bevel refraction + chromatic R/B
+    //                     dispersion + vibrance boost + smooth diagonal Fresnel rim
+    // All rim highlights are folded inside frost() BEFORE compose_window() so icons/text/buttons
+    // are never touched and outer corners retain exact 256-level anti-aliased coverage.
     func frost(p: Window, o_in: Rect) {
         let lvl = this.glass_level;
         let k = this.m.scale;
@@ -2052,28 +2052,70 @@ class Server {
         let o = o_in;
 
         let is_card = (p.role == proto.ROLE_DOCK || p.role == proto.ROLE_MENU);
+        let left_x = cr.x;
+        let right_x_excl = cr.x + p.width;
         let top_y = cr.y;
-        let bot_y = cr.y + p.height - 1;
-        let corner_r_i = 8 * k;
+        let bot_y_excl = cr.y + p.height;
+        let x0f = f64(left_x);
+        let x1f = f64(right_x_excl);
+        let corner_r = 0.0;
         if (p.role == proto.ROLE_DOCK) {
             top_y = cr.y + max(0, p.height - DOCK_VISIBLE_H * k);
-            bot_y = cr.y + p.height - 6 * k - 1;
-            corner_r_i = 18 * k;
+            bot_y_excl = cr.y + p.height - 6 * k;
+            let box_w = x1f - x0f;
+            let box_h = f64(bot_y_excl - top_y);
+            let half = box_w;
+            if (box_h < half) { half = box_h; }
+            half = half * 0.5;
+            corner_r = 18.0 * 1.8 * f64(k);
+            if (corner_r > half) { corner_r = half; }
             // Skip transparent headroom above the visible Dock glass plate
             let ny0 = max(o.y, top_y);
-            let ny1 = min(o.y + o.h, bot_y + 1);
+            let ny1 = min(o.y + o.h, bot_y_excl);
             if (ny1 <= ny0) { return; }
             o = Rect(x: o.x, y: ny0, w: o.w, h: ny1 - ny0);
+        } else if (p.role == proto.ROLE_MENU) {
+            let box_w = x1f - x0f;
+            let box_h = f64(bot_y_excl - top_y);
+            let half = box_w;
+            if (box_h < half) { half = box_h; }
+            half = half * 0.5;
+            corner_r = 8.0 * 1.8 * f64(k);
+            if (corner_r > half) { corner_r = half; }
         }
+        let y0f = f64(top_y);
+        let y1f = f64(bot_y_excl);
+        let corner_r_i = int(corner_r) + 2;
 
         if (lvl == GLASS_SOLID) {
             let fill = u32(0xeaecef);
             for (let y = o.y; y < o.y + o.h; y += 1) {
-                let prow = (y - cr.y) * p.width - cr.x;
+                let py = f64(y) + 0.5;
+                let dy_t = y - top_y;
+                let dy_b = bot_y_excl - 1 - y;
+                let in_y_corner = (dy_t < corner_r_i || dy_b < corner_r_i);
                 for (let x = o.x; x < o.x + o.w; x += 1) {
-                    let a = int(p.pixels[prow + x] >> 24);
-                    if (a == 0) { continue; }
-                    this.back[y * w + x] = fill;
+                    if (!is_card) {
+                        this.back[y * w + x] = fill;
+                        continue;
+                    }
+                    let dx_l = x - left_x;
+                    let dx_r = right_x_excl - 1 - x;
+                    let cov = 256;
+                    if (in_y_corner && (dx_l < corner_r_i || dx_r < corner_r_i)) {
+                        let px = f64(x) + 0.5;
+                        let dist_in = 0.0;
+                        let _nx = 0.0;
+                        let _ny = 0.0;
+                        dist_in, _nx, _ny = this.superellipse_sdf(px, py, x0f, y0f, x1f, y1f, corner_r);
+                        if (dist_in <= -0.5) { continue; }
+                        if (dist_in < 0.5) {
+                            cov = int((dist_in + 0.5) * 256.0 + 0.5);
+                            if (cov <= 0) { continue; }
+                            if (cov > 256) { cov = 256; }
+                        }
+                    }
+                    this.back[y * w + x] = mix(fill, this.back[y * w + x], cov);
                 }
             }
             return;
@@ -2141,35 +2183,55 @@ class Server {
             box_blur(blue, sw, sh, sw, 1, radius, tmp);
         }
 
-        let corner_r = f64(corner_r_i);
-        let left_x = cr.x;
-        let right_x = cr.x + p.width - 1;
         let bevel_i = 16 * k;
         let bevel_f = f64(bevel_i);
         let inv_bezel = 1.0 / max(1.0, bevel_f);
+        let rim_w = 1.6 * f64(k);
+        let rim_soft = 4.5 * f64(k);
+        let bar_rim = 2.0 * f64(k);
         let sat_pct = 100;
         if (lvl == GLASS_LIQUID_LITE) { sat_pct = 120; }
         else if (lvl == GLASS_LIQUID) { sat_pct = 128; }
-
-        let x0f = f64(left_x);
-        let y0f = f64(top_y);
-        let x1f = f64(right_x);
-        let y1f = f64(bot_y);
-        let span_y = max(1, bot_y - top_y);
+        let span_y = max(1, bot_y_excl - top_y);
 
         for (let y = o.y; y < o.y + o.h; y += 1) {
-            let prow = (y - cr.y) * p.width - cr.x;
+            let py = f64(y) + 0.5;
             let dy_top = y - top_y;
-            let dy_bot = bot_y - y;
+            let dy_bot = bot_y_excl - 1 - y;
             let in_y_bevel = (dy_top < bevel_i || dy_bot < bevel_i);
             let in_y_corner = (dy_top < corner_r_i || dy_bot < corner_r_i);
             let meniscus = 0;
-            if (lvl >= GLASS_LIQUID_LITE && y >= top_y && y <= bot_y) {
+            if (lvl >= GLASS_LIQUID_LITE && y >= top_y && y < bot_y_excl) {
                 meniscus = 16 - ((y - top_y) * 20) / span_y;
             }
             for (let x = o.x; x < o.x + o.w; x += 1) {
-                let a = int(p.pixels[prow + x] >> 24);
-                if (a == 0) { continue; }
+                let cov = 256;
+                let dist_in = bevel_f;
+                let nx = 0.0;
+                let ny = 0.0;
+                if (is_card) {
+                    let dx_l = x - left_x;
+                    let dx_r = right_x_excl - 1 - x;
+                    let in_corner = (in_y_corner && (dx_l < corner_r_i || dx_r < corner_r_i));
+                    if (in_corner) {
+                        dist_in, nx, ny = this.superellipse_sdf(f64(x) + 0.5, py, x0f, y0f, x1f, y1f, corner_r);
+                        if (dist_in <= -0.5) { continue; }
+                        if (dist_in < 0.5) {
+                            cov = int((dist_in + 0.5) * 256.0 + 0.5);
+                            if (cov <= 0) { continue; }
+                            if (cov > 256) { cov = 256; }
+                        }
+                    } else if (in_y_bevel || dx_l < bevel_i || dx_r < bevel_i) {
+                        let m = min(min(dx_l, dx_r), min(dy_top, dy_bot));
+                        dist_in = f64(m) + 0.5;
+                        if (m == dy_top) { ny = -1.0; }
+                        else if (m == dy_bot) { ny = 1.0; }
+                        else if (m == dx_l) { nx = -1.0; }
+                        else { nx = 1.0; }
+                    }
+                } else {
+                    dist_in = y1f - py;
+                }
 
                 let v = max(0, ((y - e.y) * 256 + 128) / d - 128);
                 let iy = min(v >> 8, sh - 1);
@@ -2188,49 +2250,31 @@ class Server {
                 let gg = lerp2(green[i00], green[i01], green[i10], green[i11], fx, fy);
                 let bb = lerp2(blue[i00], blue[i01], blue[i10], blue[i11], fx, fy);
 
+                let di = dist_in;
+                if (di < 0.0) { di = 0.0; }
+
                 if (lvl == GLASS_FROSTED) {
                     rr = min(255, rr + 22);
                     gg = min(255, gg + 22);
                     bb = min(255, bb + 24);
-                } else if (lvl == GLASS_LIQUID && is_card) {
-                    let dx_l = x - left_x;
-                    let dx_r = right_x - x;
-                    if (in_y_bevel || dx_l < bevel_i || dx_r < bevel_i) {
-                        let dist_in = -1.0;
-                        let nx = 0.0;
-                        let ny = 0.0;
-                        if (in_y_corner && (dx_l < corner_r_i || dx_r < corner_r_i)) {
-                            let sd = 0.0;
-                            sd, nx, ny = this.rrect_sdf(f64(x), f64(y), x0f, y0f, x1f, y1f, corner_r);
-                            dist_in = -sd;
-                        } else {
-                            let m = min(min(dx_l, dx_r), min(dy_top, dy_bot));
-                            dist_in = f64(m);
-                            if (m == dy_top) { ny = -1.0; }
-                            else if (m == dy_bot) { ny = 1.0; }
-                            else if (m == dx_l) { nx = -1.0; }
-                            else { nx = 1.0; }
-                        }
-                        if (dist_in >= 0.0 && dist_in < bevel_f) {
-                            let f = 1.0 - dist_in * inv_bezel;
-                            let f2 = f * f;
-                            let push = 18.0 * f64(k) * f2;
-                            let disp = 3.0 * f64(k) * f;
-                            let sx_g = max(e.x, min(e.x + e.w - 1, x - int(nx * push)));
-                            let sy_g = max(e.y, min(e.y + e.h - 1, y - int(ny * push)));
-                            let sx_r = max(e.x, min(e.x + e.w - 1, sx_g + int(nx * disp)));
-                            let sy_r = max(e.y, min(e.y + e.h - 1, sy_g + int(ny * disp)));
-                            let sx_b = max(e.x, min(e.x + e.w - 1, sx_g - int(nx * disp)));
-                            let sy_b = max(e.y, min(e.y + e.h - 1, sy_g - int(ny * disp)));
-                            let pr = int((orig[(sy_r - e.y) * e.w + (sx_r - e.x)] >> 16) & 0xff);
-                            let pg = int((orig[(sy_g - e.y) * e.w + (sx_g - e.x)] >> 8) & 0xff);
-                            let pb = int(orig[(sy_b - e.y) * e.w + (sx_b - e.x)] & 0xff);
-                            let lw = int(f * 210.0);
-                            rr = (rr * (256 - lw) + pr * lw) >> 8;
-                            gg = (gg * (256 - lw) + pg * lw) >> 8;
-                            bb = (bb * (256 - lw) + pb * lw) >> 8;
-                        }
-                    }
+                } else if (lvl == GLASS_LIQUID && is_card && di < bevel_f) {
+                    let f = 1.0 - di * inv_bezel;
+                    let f2 = f * f;
+                    let push = 18.0 * f64(k) * f2;
+                    let disp = 3.0 * f64(k) * f;
+                    let sx_g = max(e.x, min(e.x + e.w - 1, x - int(nx * push)));
+                    let sy_g = max(e.y, min(e.y + e.h - 1, y - int(ny * push)));
+                    let sx_r = max(e.x, min(e.x + e.w - 1, sx_g + int(nx * disp)));
+                    let sy_r = max(e.y, min(e.y + e.h - 1, sy_g + int(ny * disp)));
+                    let sx_b = max(e.x, min(e.x + e.w - 1, sx_g - int(nx * disp)));
+                    let sy_b = max(e.y, min(e.y + e.h - 1, sy_g - int(ny * disp)));
+                    let pr = int((orig[(sy_r - e.y) * e.w + (sx_r - e.x)] >> 16) & 0xff);
+                    let pg = int((orig[(sy_g - e.y) * e.w + (sx_g - e.x)] >> 8) & 0xff);
+                    let pb = int(orig[(sy_b - e.y) * e.w + (sx_b - e.x)] & 0xff);
+                    let lw = int(f * 210.0);
+                    rr = (rr * (256 - lw) + pr * lw) >> 8;
+                    gg = (gg * (256 - lw) + pg * lw) >> 8;
+                    bb = (bb * (256 - lw) + pb * lw) >> 8;
                 } else if (lvl == GLASS_LIQUID && p.role == proto.ROLE_MENU_BAR && dy_bot >= 0 && dy_bot < 6 * k) {
                     let f = 1.0 - f64(dy_bot) / f64(6 * k);
                     let sy_g = max(e.y, min(e.y + e.h - 1, y - int(f * f * f64(6 * k))));
@@ -2249,121 +2293,31 @@ class Server {
                     rr = luma + ((rr - luma) * sat_pct) / 100 + meniscus;
                     gg = luma + ((gg - luma) * sat_pct) / 100 + meniscus;
                     bb = luma + ((bb - luma) * sat_pct) / 100 + meniscus + 2;
-                    rr = max(0, min(255, rr));
-                    gg = max(0, min(255, gg));
-                    bb = max(0, min(255, bb));
-                }
-
-                let blurred = u32((rr << 16) | (gg << 8) | bb);
-                this.back[y * w + x] = mix(blurred, this.back[y * w + x], min(256, a * 4));
-            }
-        }
-    }
-
-    // Overlays the crisp diagonal Fresnel specular ring and pointer-reactive sheen
-    // on top of the glass body AFTER compose_window(), never touching opaque icons/text/accents.
-    func glass_finish(p: Window, o_in: Rect) {
-        let lvl = this.glass_level;
-        let k = this.m.scale;
-        let w = this.width;
-        let cr = p.content();
-        let o = o_in;
-        let is_card = (p.role == proto.ROLE_DOCK || p.role == proto.ROLE_MENU);
-        let top_y = cr.y;
-        let bot_y = cr.y + p.height - 1;
-        let corner_r_i = 8 * k;
-        if (p.role == proto.ROLE_DOCK) {
-            top_y = cr.y + max(0, p.height - DOCK_VISIBLE_H * k);
-            bot_y = cr.y + p.height - 6 * k - 1;
-            corner_r_i = 18 * k;
-            let ny0 = max(o.y, top_y);
-            let ny1 = min(o.y + o.h, bot_y + 1);
-            if (ny1 <= ny0) { return; }
-            o = Rect(x: o.x, y: ny0, w: o.w, h: ny1 - ny0);
-        }
-        let corner_r = f64(corner_r_i);
-        let left_x = cr.x;
-        let right_x = cr.x + p.width - 1;
-        let x0f = f64(left_x);
-        let y0f = f64(top_y);
-        let x1f = f64(right_x);
-        let y1f = f64(bot_y);
-        let sheen_r = 110 * k;
-        let sheen_r2 = sheen_r * sheen_r;
-        let do_sheen = (lvl == GLASS_LIQUID);
-        let rim_outer = 1.4 * f64(k);
-        let rim_inner_i = 5 * k;
-        let rim_inner = f64(rim_inner_i);
-
-        for (let y = o.y; y < o.y + o.h; y += 1) {
-            let row = y * w;
-            let prow = (y - cr.y) * p.width - cr.x;
-            let dy_top = y - top_y;
-            let dy_bot = bot_y - y;
-            let in_y_rim = (dy_top < rim_inner_i || dy_bot < rim_inner_i);
-            let in_y_corner = (dy_top < corner_r_i || dy_bot < corner_r_i);
-            let pdy = y - this.py;
-            let pdy2 = pdy * pdy;
-            let sheen_y = do_sheen && (pdy2 < sheen_r2);
-            for (let x = o.x; x < o.x + o.w; x += 1) {
-                let a = int(p.pixels[prow + x] >> 24);
-                // Strictly touch only translucent glass pixels, never opaque icons, text, or 0x2f6fe0 menu rows
-                if (a == 0 || a >= 215) { continue; }
-                let spec = 0;
-
-                if (is_card) {
-                    let dx_l = x - left_x;
-                    let dx_r = right_x - x;
-                    if (in_y_rim || dx_l < rim_inner_i || dx_r < rim_inner_i) {
-                        let dist_in = -1.0;
-                        let nx = 0.0;
-                        let ny = 0.0;
-                        if (in_y_corner && (dx_l < corner_r_i || dx_r < corner_r_i)) {
-                            let sd = 0.0;
-                            sd, nx, ny = this.rrect_sdf(f64(x), f64(y), x0f, y0f, x1f, y1f, corner_r);
-                            dist_in = -sd;
-                        } else {
-                            let m = min(min(dx_l, dx_r), min(dy_top, dy_bot));
-                            dist_in = f64(m);
-                            if (m == dy_top) { ny = -1.0; }
-                            else if (m == dy_bot) { ny = 1.0; }
-                            else if (m == dx_l) { nx = -1.0; }
-                            else { nx = 1.0; }
-                        }
-                        if (dist_in >= 0.0 && dist_in < rim_inner) {
-                            let diag = nx * ny;
-                            let side = 0.42;
-                            if (diag > 0.0) { side = 0.45 + diag * 0.95; }
-                            else if (ny < -0.5) { side = 0.85; }
-                            else if (nx < -0.5) { side = 0.72; }
-                            if (dist_in < rim_outer) {
-                                spec += int(side * 125.0);
-                            } else {
-                                let fi = 1.0 - (dist_in - rim_outer) / (rim_inner - rim_outer);
-                                spec += int(fi * fi * side * 42.0);
-                            }
-                        }
+                    let spec = 0;
+                    if (is_card && dist_in < rim_soft) {
+                        let diag = nx * ny;
+                        let side = 0.45;
+                        if (diag > 0.0) { side = 0.48 + diag * 0.85; }
+                        else if (ny < -0.5) { side = 0.80; }
+                        else if (nx < -0.5) { side = 0.65; }
+                        let d_off = di - 0.35 * f64(k);
+                        if (d_off < 0.0) { d_off = 0.0; }
+                        let t_outer = 1.0 - d_off / rim_w;
+                        if (t_outer < 0.0) { t_outer = 0.0; }
+                        let t_inner = 1.0 - di / rim_soft;
+                        if (t_inner < 0.0) { t_inner = 0.0; }
+                        spec = int((t_outer * t_outer * 72.0 + t_inner * t_inner * 22.0) * side);
+                    } else if (p.role == proto.ROLE_MENU_BAR && dist_in < bar_rim) {
+                        let t = 1.0 - di / bar_rim;
+                        if (t > 0.0) { spec = int(t * t * 44.0); }
                     }
-                } else if (p.role == proto.ROLE_MENU_BAR && dy_bot >= 0 && dy_bot <= 1 * k) {
-                    spec += 62;
+                    rr = max(0, min(255, rr + spec));
+                    gg = max(0, min(255, gg + spec));
+                    bb = max(0, min(255, bb + spec + (spec / 8)));
                 }
 
-                if (sheen_y) {
-                    let pdx = x - this.px;
-                    let pd2 = pdx * pdx + pdy2;
-                    if (pd2 < sheen_r2) {
-                        let sf = 1.0 - f64(pd2) / f64(sheen_r2);
-                        spec += int(sf * sf * 50.0);
-                    }
-                }
-
-                if (spec > 0) {
-                    let cur = this.back[row + x];
-                    let rr = min(255, int((cur >> 16) & 0xff) + spec);
-                    let gg = min(255, int((cur >> 8) & 0xff) + spec);
-                    let bb = min(255, int(cur & 0xff) + spec + (spec / 8));
-                    this.back[row + x] = u32((rr << 16) | (gg << 8) | bb);
-                }
+                let glass_px = u32((rr << 16) | (gg << 8) | bb);
+                this.back[y * w + x] = mix(glass_px, this.back[y * w + x], cov);
             }
         }
     }
@@ -2586,6 +2540,50 @@ class Server {
         }
     }
 
+    func compute_scale(conf_scale: string) -> int {
+        if (this.scale_option > 0) { return this.scale_option; }
+        let s = conf_scale.trim();
+        if (s == "1" || s == "2") {
+            let n, _ = parse_int(s);
+            return int(n);
+        }
+        if (this.width >= 2560 && this.height >= 1600) { return 2; }
+        return 1;
+    }
+
+    func apply_scale(new_scale: int) {
+        if (new_scale < 1 || new_scale > 4 || new_scale == this.m.scale) { return; }
+        this.m = new Metrics(new_scale);
+        for fd in this.clients.keys() {
+            let c = this.clients[fd];
+            for id in c.windows.keys() {
+                let win = c.windows[id];
+                win.m = this.m;
+                win.frame_dirty = true;
+            }
+        }
+        let tf, ferr = text.open(text.SANS_MEDIUM, 13 * new_scale);
+        if (ferr == nil && tf != nil) { this.title_font = tf; }
+        this.make_tables();
+        let prev = this.cursor_shape;
+        this.cursor_shape = -1;
+        if (prev < 0) { prev = proto.CURSOR_ARROW; }
+        this.set_cursor(prev);
+        if (this.desk != nil) {
+            for p in this.desk.panels { this.place_panel(p); }
+            this.update_work();
+            for win in this.desk.stack {
+                win.x = min(win.x, max(0, this.width - 64 * this.m.scale));
+                win.y = max(this.work.y, min(win.y, max(this.work.y, this.height - this.m.title)));
+            }
+        }
+        for fd in this.clients.keys() {
+            this.clients[fd].send(new proto.Message(proto.DISPLAY, proto.SCREEN).arg(this.width).arg(this.height).arg(this.m.scale));
+        }
+        this.add_damage(Rect(x: 0, y: 0, w: this.width, h: this.height));
+        println(f"vdisplay: scale is now {this.m.scale}x");
+    }
+
     // A dusk gradient, deep blue above and violet to rose below, with a soft band of light
     // sweeping across it
     func apply_conf_prefs(conf: map<string, string>) {
@@ -2603,6 +2601,22 @@ class Server {
             this.scroll_natural_trackpad = settings.parse_bool(conf["scroll_natural_trackpad"], base_nat);
         } else {
             this.scroll_natural_trackpad = base_nat;
+        }
+        let new_tz = conf["timezone"].trim();
+        let tz_changed = (new_tz.len() > 0 && new_tz != this.timezone);
+        if (tz_changed) { this.timezone = new_tz; }
+        let broadcasted = false;
+        if (this.desk != nil && this.width > 0) {
+            let new_scale = this.compute_scale(conf["scale"]);
+            if (new_scale != this.m.scale) {
+                this.apply_scale(new_scale);
+                broadcasted = true;
+            }
+            if (tz_changed && !broadcasted) {
+                for fd in this.clients.keys() {
+                    this.clients[fd].send(new proto.Message(proto.DISPLAY, proto.SCREEN).arg(this.width).arg(this.height).arg(this.m.scale));
+                }
+            }
         }
         if (glass_changed && this.desk != nil) {
             for p in this.desk.panels {

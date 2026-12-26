@@ -151,6 +151,8 @@ class Prefs {
     let wallpapers: vector<Wallpaper>;
     let cur_wallpaper: string;
     let cur_scale: string;
+    let cur_scale_k: int;
+    let pending_scale: string;
 
     // Appearance & Pointer
     let cur_glass: string;
@@ -181,6 +183,15 @@ class Prefs {
         this.status_err = is_err;
     }
 
+    func reload_fonts(k: int) -> error {
+        this.title_font = try text.open(text.SANS_BOLD, 20 * k);
+        this.bold = try text.open(text.SANS_BOLD, 13 * k);
+        this.medium = try text.open(text.SANS_MEDIUM, 12 * k);
+        this.sans = try text.open(text.SANS, 13 * k);
+        this.small = try text.open(text.SANS, 11 * k);
+        return nil;
+    }
+
     func reload_conf() {
         let conf = settings.load(this.home);
         this.cur_wallpaper = conf["wallpaper"];
@@ -188,9 +199,8 @@ class Prefs {
         this.cur_glass = conf["glass_level"];
         this.cur_reduce_motion = settings.parse_bool(conf["reduce_motion"], false);
         this.cur_scroll_natural = settings.parse_bool(conf["scroll_natural"], true);
-        let tz, err = os.read_file("/etc/timezone");
-        if (err == nil && tz.trim().len() > 0) { this.cur_tz = tz.trim(); }
-        else { this.cur_tz = "UTC"; }
+        this.cur_tz = settings.current_timezone(this.home);
+        settings.apply_timezone(this.cur_tz);
     }
 
     // ---- vsession ----
@@ -458,7 +468,7 @@ class Prefs {
 
         c.round_rect(x0, 158, w, 108, 10.0, COL_CARD, 255);
         let _ = c.text(this.bold, x0 + 16, 174, COL_TEXT, 255, "Interface Scale");
-        let _ = c.text(this.small, x0 + 16, 196, COL_MUTED, 255, "Saved to ~/.config/vos/desktop.conf (takes effect on next restart or reload).");
+        let _ = c.text(this.small, x0 + 16, 196, COL_MUTED, 255, "Choose a scale factor. You can reload the desktop UI now or apply it later.");
         let opts = ["Auto", "1x", "2x"];
         let vals = ["auto", "1", "2"];
         for (let i = 0; i < 3; i += 1) {
@@ -523,6 +533,51 @@ class Prefs {
         this.draw_toggle(c, x0 + w - 60, 86, this.cur_scroll_natural);
     }
 
+    func scale_label(val: string) -> string {
+        if (val == "1") { return "1x"; }
+        if (val == "2") { return "2x"; }
+        return "Auto";
+    }
+
+    func apply_pending_scale(reload_now: bool) {
+        let target = this.pending_scale;
+        this.pending_scale = "";
+        if (target.len() == 0) { return; }
+        if (run_cmd(["vsettings", "set", "scale", target])) {
+            this.cur_scale = target;
+            if (reload_now) {
+                let _ = this.conn.reload_settings();
+                this.set_status(f"Display scale applied: {this.scale_label(target)}", false);
+            } else {
+                this.set_status(f"Scale saved ({this.scale_label(target)}). Will apply on next reload.", false);
+            }
+        } else {
+            this.set_status("Failed to save scale preference", true);
+        }
+    }
+
+    func draw_scale_dialog(c: paint.Canvas, w: int, h: int) {
+        let dw = 352;
+        let dh = 152;
+        let dx = (w - dw) / 2;
+        let dy = (h - dh) / 2;
+        c.round_rect(0, 0, w, h, 0.0, u32(0x10131a), 115);
+        c.round_rect(dx + 2, dy + 6, dw, dh, 13.0, u32(0x000000), 48);
+        c.round_rect(dx - 1, dy - 1, dw + 2, dh + 2, 12.5, COL_BORDER, 255);
+        c.round_rect(dx, dy, dw, dh, 12.0, COL_CARD, 255);
+        let _ = c.text(this.bold, dx + 20, dy + 22, COL_TEXT, 255, "Apply Display Scale?");
+        let label = this.scale_label(this.pending_scale);
+        let _ = c.text(this.sans, dx + 20, dy + 52, COL_MUTED, 255,
+                       f"Change interface scale to {label} and reload the");
+        let _ = c.text(this.sans, dx + 20, dy + 72, COL_MUTED, 255,
+                       "desktop UI immediately?");
+        let by = dy + dh - 42;
+        let bh = 28;
+        this.draw_button(c, dx + 18, by, 78, bh, "Cancel", false);
+        this.draw_button(c, dx + 106, by, 96, bh, "Later", false);
+        this.draw_button(c, dx + 212, by, 122, bh, "Reload Now", true);
+    }
+
     func draw() -> error {
         let k = this.conn.scale;
         let w = this.win_w();
@@ -545,6 +600,9 @@ class Prefs {
             if (this.status_err) { sc = COL_ERR; }
             let _ = c.text(this.small, x0, h - 28, sc, 255, trunc_text(c, this.small, this.status, cw));
         }
+        if (this.pending_scale.len() > 0) {
+            this.draw_scale_dialog(c, w, h);
+        }
         this.win.pixels().span().copy_from(c.px.span());
         return this.win.present();
     }
@@ -554,6 +612,19 @@ class Prefs {
     func handle_click(px: int, py: int) -> bool {
         let w = this.win_w();
         let h = this.win_h();
+        if (this.pending_scale.len() > 0) {
+            let dw = 352;
+            let dh = 152;
+            let dx = (w - dw) / 2;
+            let dy = (h - dh) / 2;
+            let by = dy + dh - 42;
+            let bh = 28;
+            if (new Rect(dx + 212, by, 122, bh).hit(px, py)) { this.apply_pending_scale(true); return true; }
+            if (new Rect(dx + 106, by, 96, bh).hit(px, py)) { this.apply_pending_scale(false); return true; }
+            if (new Rect(dx + 18, by, 78, bh).hit(px, py)) { this.pending_scale = ""; return true; }
+            if (!new Rect(dx, dy, dw, dh).hit(px, py)) { this.pending_scale = ""; return true; }
+            return true;
+        }
         if (px < SIDEBAR_W) {
             for (let i = 0; i < 6; i += 1) {
                 let y = 40 + i * 34;
@@ -597,9 +668,11 @@ class Prefs {
                     let z = this.zones[idx];
                     if (run_cmd(["vsettings", "tz", z])) {
                         this.cur_tz = z;
+                        settings.apply_timezone(z);
+                        let _ = this.conn.reload_settings();
                         this.set_status(f"Timezone set to {z}", false);
                     } else {
-                        this.set_status("Changing system timezone requires root", true);
+                        this.set_status("Failed to set timezone", true);
                     }
                     return true;
                 }
@@ -670,13 +743,7 @@ class Prefs {
             let vals = ["auto", "1", "2"];
             for (let i = 0; i < 3; i += 1) {
                 if (new Rect(x0 + 16 + i * 96, 224, 84, 28).hit(px, py)) {
-                    if (run_cmd(["vsettings", "set", "scale", vals[i]])) {
-                        this.cur_scale = vals[i];
-                        let _ = this.conn.reload_settings();
-                        this.set_status(f"Scale preference saved: {vals[i]}", false);
-                    } else {
-                        this.set_status("Failed to save scale preference", true);
-                    }
+                    this.pending_scale = vals[i];
                     return true;
                 }
             }
@@ -685,6 +752,11 @@ class Prefs {
     }
 
     func handle_key(code: int, ch: int) -> bool {
+        if (this.pending_scale.len() > 0) {
+            if (code == KEY_ESCAPE) { this.pending_scale = ""; return true; }
+            if (code == KEY_ENTER) { this.apply_pending_scale(true); return true; }
+            return true;
+        }
         if (this.pane != PANE_USERS || this.active_field == 0) { return false; }
         if (code == KEY_ESCAPE) { this.active_field = 0; return true; }
         if (code == KEY_TAB) {
@@ -746,11 +818,9 @@ func start() -> error {
     let p = new Prefs();
     p.conn = conn;
     p.win = win;
-    p.title_font = try text.open(text.SANS_BOLD, 20 * k);
-    p.bold = try text.open(text.SANS_BOLD, 13 * k);
-    p.medium = try text.open(text.SANS_MEDIUM, 12 * k);
-    p.sans = try text.open(text.SANS, 13 * k);
-    p.small = try text.open(text.SANS, 11 * k);
+    p.cur_scale_k = k;
+    p.pending_scale = "";
+    try p.reload_fonts(k);
     p.pane = init_pane;
     p.home = os.env("HOME");
     if (p.home.len() == 0) { p.home = "/root"; }
@@ -807,16 +877,38 @@ func start() -> error {
             match ev {
                 case Close(_) { return nil; }
                 case Configure(_, w, h) {
-                    let nw = imax(MIN_W * k, w);
-                    let nh = imax(MIN_H * k, h);
+                    let ck = conn.scale;
+                    let nw = imax(MIN_W * ck, w);
+                    let nh = imax(MIN_H * ck, h);
                     if (nw != win.width || nh != win.height) {
+                        try win.resize(nw, nh);
+                        dirty = true;
+                    }
+                }
+                case Screen(_, _) {
+                    let tz = settings.current_timezone(p.home);
+                    if (tz != p.cur_tz) {
+                        p.cur_tz = tz;
+                        settings.apply_timezone(tz);
+                        dirty = true;
+                    }
+                    if (conn.scale != p.cur_scale_k) {
+                        let old_k = p.cur_scale_k;
+                        let pw = win.width / old_k;
+                        let ph = win.height / old_k;
+                        let nk = conn.scale;
+                        p.cur_scale_k = nk;
+                        try p.reload_fonts(nk);
+                        try win.set_scale(nk);
+                        let nw = imin(pw * nk, imax(MIN_W * nk, conn.width - 40 * nk));
+                        let nh = imin(ph * nk, imax(MIN_H * nk, conn.height - 80 * nk));
                         try win.resize(nw, nh);
                         dirty = true;
                     }
                 }
                 case PointerButton(_, button, pressed, x, y) {
                     if (button == proto.BTN_LEFT && pressed) {
-                        if (p.handle_click(x / k, y / k)) { dirty = true; }
+                        if (p.handle_click(x / conn.scale, y / conn.scale)) { dirty = true; }
                     }
                 }
                 case Scroll(_, _, dy) {

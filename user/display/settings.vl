@@ -5,6 +5,9 @@
 
 import os;
 
+extern "C" func setenv(name: string, val: string, overwrite: i32) -> i32;
+extern "C" func tzset() -> void;
+
 pub const SYSTEM = "/etc/vos/desktop.conf";
 pub const DEFAULT_WALLPAPER = "/usr/share/vos/wallpapers/dusk.ppm";
 pub const DEFAULT_DOCK = "/etc/vos/dock.conf";
@@ -29,6 +32,7 @@ pub func load(home: string) -> map<string, string> {
     let out = map<string, string>();
     out["wallpaper"] = DEFAULT_WALLPAPER;
     out["scale"] = "auto";
+    out["timezone"] = "";
     out["dock"] = DEFAULT_DOCK;
     out["glass_level"] = "liquid";
     out["reduce_motion"] = "false";
@@ -54,6 +58,29 @@ pub func parse_glass_level(s: string) -> int {
     if (v == "frosted" || v == "1") { return 1; }
     if (v == "liquid_lite" || v == "2") { return 2; }
     return 3;
+}
+
+// Effective timezone name for the user (desktop.conf -> /etc/timezone -> UTC)
+pub func current_timezone(home: string) -> string {
+    let conf = load(home);
+    let tz = conf["timezone"].trim();
+    if (tz.len() > 0) { return tz; }
+    let sys_tz, err = os.read_file("/etc/timezone");
+    if (err == nil) {
+        let t = sys_tz.trim();
+        if (t.len() > 0) { return t; }
+    }
+    return "UTC";
+}
+
+// Applies a timezone name to the current process for subsequent localtime()/strftime() calls
+pub func apply_timezone(tz: string) {
+    let t = tz.trim();
+    if (t.len() == 0) { return; }
+    unsafe {
+        let _ = setenv("TZ", t, i32(1));
+        tzset();
+    }
 }
 
 // The home directory of user `uid`, from /etc/passwd, or ""

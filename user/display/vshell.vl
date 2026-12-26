@@ -148,6 +148,27 @@ class Shell {
     let dock_bounce_t: f64;
     let dock_last_t: f64;
     let reduce_motion: bool;
+    let cur_scale: int;
+    let timezone: string;
+
+    func sync_timezone() -> bool {
+        let tz = settings.current_timezone(os.env("HOME"));
+        if (tz != this.timezone) {
+            this.timezone = tz;
+            settings.apply_timezone(tz);
+            return true;
+        }
+        return false;
+    }
+
+    func reload_fonts() -> error {
+        let k = this.conn.scale;
+        this.sans = try text.open(text.SANS, 13 * k);
+        this.bold = try text.open(text.SANS_BOLD, 13 * k);
+        this.mono = try text.open(text.MONO_BOLD, 17 * k);
+        this.big = try text.open(text.SANS_BOLD, 24 * k);
+        return nil;
+    }
 
     // ---- configuration ----
 
@@ -398,8 +419,8 @@ class Shell {
         let w = this.popup_w;
         let h = this.popup_h;
         let c = this.canvas(w, h);
-        c.round_rect(0, 0, w, h, 6.0, u32(0x000000), 28);
-        c.round_rect(1, 1, w - 2, h - 2, 5.5, u32(0xf4f6fa), 96);
+        c.round_rect(0, 0, w, h, 8.0, u32(0x000000), 28);
+        c.round_rect(1, 1, w - 2, h - 2, 7.0, u32(0xf4f6fa), 96);
         let y = MENU_PAD;
         let items = this.menus[this.open_menu].items;
         for (let i = 0; i < items.len(); i += 1) {
@@ -654,7 +675,21 @@ class Shell {
                         dock_dirty = true;
                     }
                     case Screen(width, _) {
-                        try this.bar.resize(width, BAR_H * this.conn.scale);
+                        if (this.conn.scale != this.cur_scale) {
+                            this.cur_scale = this.conn.scale;
+                            this.close_popup();
+                            try this.reload_fonts();
+                            try this.bar.set_scale(this.cur_scale);
+                            try this.dock.set_scale(this.cur_scale);
+                        }
+                        let conf = settings.load(os.env("HOME"));
+                        this.reduce_motion = settings.parse_bool(conf["reduce_motion"], false);
+                        for sp in this.dock_scales { sp.reduce_motion = this.reduce_motion; }
+                        let _ = this.sync_timezone();
+                        let bh = BAR_H * this.cur_scale;
+                        if (width != this.bar.width || bh != this.bar.height) {
+                            try this.bar.resize(width, bh);
+                        }
                         bar_dirty = true;
                         dock_dirty = true;
                     }
@@ -702,7 +737,10 @@ class Shell {
                     default { }
                 }
             }
-            if (std.time() / 60 != this.minute) { bar_dirty = true; }
+            if (std.time() / 60 != this.minute) {
+                let _ = this.sync_timezone();
+                bar_dirty = true;
+            }
             if (this.update_items()) { dock_dirty = true; }
             if (this.step_dock_anims(dt)) { dock_dirty = true; }
             if (bar_dirty) { try this.draw_bar(); }
@@ -849,10 +887,11 @@ func start() -> error {
     s.conn = conn;
     // Drawn at the screen's scale, in points
     let k = conn.scale;
-    s.sans = try text.open(text.SANS, 13 * k);
-    s.bold = try text.open(text.SANS_BOLD, 13 * k);
-    s.mono = try text.open(text.MONO_BOLD, 17 * k);
-    s.big = try text.open(text.SANS_BOLD, 24 * k);
+    s.cur_scale = k;
+    s.timezone = "";
+    let _ = s.sync_timezone();
+    s.reduce_motion = settings.parse_bool(settings.load(os.env("HOME"))["reduce_motion"], false);
+    try s.reload_fonts();
     s.bar = try s.conn.create_window(s.conn.width, BAR_H * k, "Menu Bar");
     try s.bar.set_scale(k);
     try s.bar.set_role(proto.ROLE_MENU_BAR);

@@ -7,6 +7,7 @@ import display;
 import proto;
 import text;
 import paint;
+import settings;
 
 extern "C" func sin(x: f64) -> f64;
 extern "C" func cos(x: f64) -> f64;
@@ -86,6 +87,9 @@ func start() -> error {
     }
     let conn = try display.connect();
     let k = conn.scale;
+    let home = os.env("HOME");
+    let cur_tz = settings.current_timezone(home);
+    settings.apply_timezone(cur_tz);
     let numbers = try text.open(text.SANS, 15 * k);
     let small = try text.open(text.SANS, 13 * k);
     let win = try conn.create_window(SIZE * k, (SIZE + DATE_H) * k, "Clock");
@@ -96,10 +100,12 @@ func start() -> error {
     c.scale = k;
     try draw(win, c, numbers, small);
     let drawn = std.time();
+    let tz_check = drawn;
     println("vclock: ready");
     while (limit < 0 || std.time() - began < limit) {
         let events = try conn.events(1000 - int(std.clock_ms()) % 1000);
         let resized = false;
+        let tz_changed = false;
         for ev in events {
             match ev {
                 case Close(_) { return nil; }
@@ -107,7 +113,35 @@ func start() -> error {
                     try win.resize(max(120 * k, w), max(140 * k, h));
                     resized = true;
                 }
+                case Screen(_, _) {
+                    let tz = settings.current_timezone(home);
+                    if (tz != cur_tz) {
+                        cur_tz = tz;
+                        settings.apply_timezone(tz);
+                        tz_changed = true;
+                    }
+                    if (conn.scale != k) {
+                        let pw = win.width / k;
+                        let ph = win.height / k;
+                        k = conn.scale;
+                        numbers = try text.open(text.SANS, 15 * k);
+                        small = try text.open(text.SANS, 13 * k);
+                        try win.set_scale(k);
+                        try win.resize(max(120 * k, pw * k), max(140 * k, ph * k));
+                        resized = true;
+                    }
+                }
                 default { }
+            }
+        }
+        let now_s = std.time();
+        if (now_s - tz_check >= 2) {
+            tz_check = now_s;
+            let tz = settings.current_timezone(home);
+            if (tz != cur_tz) {
+                cur_tz = tz;
+                settings.apply_timezone(tz);
+                tz_changed = true;
             }
         }
         // Other events (frame callbacks, focus, the pointer) change nothing on the face: redraw
@@ -116,9 +150,9 @@ func start() -> error {
             c = new paint.Canvas(win.width, win.height);
             c.scale = k;
         }
-        if (resized || std.time() != drawn) {
+        if (resized || tz_changed || now_s != drawn) {
             try draw(win, c, numbers, small);
-            drawn = std.time();
+            drawn = now_s;
         }
     }
     return nil;
