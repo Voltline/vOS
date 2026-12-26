@@ -3,6 +3,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,6 +38,10 @@ struct fs_stats {
     uint64_t dirty_data;
     uint64_t dirty_meta;
     uint64_t data_flushes;
+    uint64_t dcache_hits;
+    uint64_t dcache_misses;
+    uint64_t dcache_entries;
+    uint64_t dcache_invalidations;
 };
 
 static uint32_t fnv1a(const void *buf, size_t len)
@@ -89,6 +94,10 @@ static int read_fs_stats(struct fs_stats *st)
             else if (strcmp(line, "dirty_data") == 0) st->dirty_data = v;
             else if (strcmp(line, "dirty_meta") == 0) st->dirty_meta = v;
             else if (strcmp(line, "data_flushes") == 0) st->data_flushes = v;
+            else if (strcmp(line, "dcache_hits") == 0) st->dcache_hits = v;
+            else if (strcmp(line, "dcache_misses") == 0) st->dcache_misses = v;
+            else if (strcmp(line, "dcache_entries") == 0) st->dcache_entries = v;
+            else if (strcmp(line, "dcache_invalidations") == 0) st->dcache_invalidations = v;
         }
         if (!nl) {
             break;
@@ -339,11 +348,136 @@ static int cmd_verify(void)
     return 0;
 }
 
+struct conc_arg {
+    int id;
+    int err;
+};
+
+static void *conc_worker(void *arg)
+{
+    struct conc_arg *ca = (struct conc_arg *)arg;
+    const char *shared_paths[3] = {"/etc/hostname", "/bin/busybox", "/usr/vos/bin/journal_test"};
+    struct stat st;
+    char tmp_path[64], disk_path[64], ddir[64], f1[96], f2[96];
+    uint8_t wbuf[8192], rbuf[8192];
+
+    for (size_t i = 0; i < sizeof(wbuf); i++) {
+        wbuf[i] = (uint8_t)((ca->id * 41U + i * 19U) & 0xffU);
+    }
+
+    // 1. Hammer shared path lookups (ns_lock shared + dcache).
+    for (int i = 0; i < 200; i++) {
+        if (stat(shared_paths[i % 3], &st) != 0) {
+            ca->err = 1;
+            return NULL;
+        }
+    }
+
+    // 2. Parallel tmpfs per-vnode file I/O.
+    snprintf(tmp_path, sizeof(tmp_path), "/tmp/.vconc_t%d", ca->id);
+    int tfd = open(tmp_path, O_CREAT | O_TRUNC | O_RDWR, 0644);
+    if (tfd < 0 || write_all(tfd, wbuf, sizeof(wbuf)) != 0 ||
+        lseek(tfd, 0, SEEK_SET) != 0 || read_all(tfd, rbuf, sizeof(rbuf)) != 0 ||
+        memcmp(wbuf, rbuf, sizeof(wbuf)) != 0 || ftruncate(tfd, 2048) != 0) {
+        if (tfd >= 0) close(tfd);
+        ca->err = 2;
+        return NULL;
+    }
+    close(tfd);
+    unlink(tmp_path);
+
+    // 3. Parallel DEV_DISK per-vnode file I/O + fsync.
+    snprintf(disk_path, sizeof(disk_path), "/root/.vconc_t%d", ca->id);
+    int dfd = open(disk_path, O_CREAT | O_TRUNC | O_RDWR, 0644);
+    if (dfd < 0 || write_all(dfd, wbuf, sizeof(wbuf)) != 0 || fsync(dfd) != 0 ||
+        lseek(dfd, 0, SEEK_SET) != 0 || read_all(dfd, rbuf, sizeof(rbuf)) != 0 ||
+        memcmp(wbuf, rbuf, sizeof(wbuf)) != 0) {
+        if (dfd >= 0) close(dfd);
+        ca->err = 3;
+        return NULL;
+    }
+    close(dfd);
+    unlink(disk_path);
+
+    // 4. Concurrent namespace mutations (ns_lock write + dcache invalidation + journal).
+    snprintf(ddir, sizeof(ddir), "/root/.vconc_d%d", ca->id);
+    mkdir(ddir, 0755);
+    for (int i = 0; i < 10; i++) {
+        snprintf(f1, sizeof(f1), "%s/a%d", ddir, i);
+        snprintf(f2, sizeof(f2), "%s/b%d", ddir, i);
+        int fd = open(f1, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+        if (fd < 0 || write_all(fd, wbuf, 512) != 0) {
+            if (fd >= 0) close(fd);
+            ca->err = 4;
+            return NULL;
+        }
+        close(fd);
+        if (rename(f1, f2) != 0 || stat(f2, &st) != 0 || unlink(f2) != 0) {
+            ca->err = 5;
+            return NULL;
+        }
+    }
+    rmdir(ddir);
+    return NULL;
+}
+
+static int cmd_conc(void)
+{
+    struct fs_stats before, after;
+    if (read_fs_stats(&before) != 0) {
+        return 1;
+    }
+
+    pthread_t th[4];
+    struct conc_arg args[4];
+    for (int i = 0; i < 4; i++) {
+        args[i].id = i;
+        args[i].err = 0;
+        if (pthread_create(&th[i], NULL, conc_worker, &args[i]) != 0) {
+            fprintf(stderr, "journal_test: pthread_create failed\n");
+            return 1;
+        }
+    }
+    for (int i = 0; i < 4; i++) {
+        pthread_join(th[i], NULL);
+        if (args[i].err != 0) {
+            fprintf(stderr, "journal_test: conc worker %d failed with %d\n", i, args[i].err);
+            return 1;
+        }
+    }
+    sync();
+
+    if (read_fs_stats(&after) != 0) {
+        return 1;
+    }
+    if (after.dcache_hits <= before.dcache_hits) {
+        fprintf(stderr, "journal_test: expected dcache_hits to increase (%llu -> %llu)\n",
+                (unsigned long long)before.dcache_hits, (unsigned long long)after.dcache_hits);
+        return 1;
+    }
+    if (after.dcache_invalidations <= before.dcache_invalidations) {
+        fprintf(stderr, "journal_test: expected dcache_invalidations to increase (%llu -> %llu)\n",
+                (unsigned long long)before.dcache_invalidations,
+                (unsigned long long)after.dcache_invalidations);
+        return 1;
+    }
+
+    printf("[TEST] vfs_conc: PASS (dcache_hits=%llu misses=%llu entries=%llu inv=%llu)\n",
+           (unsigned long long)(after.dcache_hits - before.dcache_hits),
+           (unsigned long long)(after.dcache_misses - before.dcache_misses),
+           (unsigned long long)after.dcache_entries,
+           (unsigned long long)(after.dcache_invalidations - before.dcache_invalidations));
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     const char *mode = argc > 1 ? argv[1] : "check";
     if (strcmp(mode, "check") == 0) {
         return cmd_check();
+    }
+    if (strcmp(mode, "conc") == 0) {
+        return cmd_conc();
     }
     if (strcmp(mode, "churn") == 0) {
         return cmd_churn();
@@ -351,6 +485,6 @@ int main(int argc, char **argv)
     if (strcmp(mode, "verify") == 0) {
         return cmd_verify();
     }
-    fprintf(stderr, "usage: journal_test [check|churn|verify]\n");
+    fprintf(stderr, "usage: journal_test [check|conc|churn|verify]\n");
     return 1;
 }

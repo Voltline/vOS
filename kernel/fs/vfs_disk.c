@@ -30,6 +30,43 @@ static struct vfs_superblock sb;
 static uint32_t mounted_version = 0;
 static bool journal_enabled = false;
 
+// Level 3 re-entrant backend lock (strictly ordered below ns_lock and vn->lock).
+static struct spinlock disk_guard = SPINLOCK_INIT("vfs_disk");
+static int disk_locked = 0;
+static struct process *disk_owner = NULL;
+static int disk_depth = 0;
+
+static void disk_lock_acquire(void)
+{
+    struct process *me = proc_current();
+    spin_lock(&disk_guard);
+    if (disk_locked && disk_owner == me) {
+        disk_depth++;
+        spin_unlock(&disk_guard);
+        return;
+    }
+    while (disk_locked) {
+        proc_sleep(&disk_locked, &disk_guard, 0, false);
+    }
+    disk_locked = 1;
+    disk_owner = me;
+    disk_depth = 1;
+    spin_unlock(&disk_guard);
+}
+
+static void disk_lock_release(void)
+{
+    spin_lock(&disk_guard);
+    if (--disk_depth == 0) {
+        disk_locked = 0;
+        disk_owner = NULL;
+        spin_unlock(&disk_guard);
+        proc_wakeup(&disk_locked);
+        return;
+    }
+    spin_unlock(&disk_guard);
+}
+
 static uint8_t *bitmap;                     // Active allocation bitmap
 static uint8_t *checkpoint_bitmap;          // Bitmap as of last checkpoint (prevents reuse before checkpoint)
 static bool *bitmap_dirty;                  // Dirty in current uncommitted tx
@@ -373,17 +410,22 @@ static uint8_t *meta_ptrs[VFS_J_MAX_BLOCKS];
 
 int vfs_disk_commit(void)
 {
+    disk_lock_acquire();
     if (!journal_enabled) {
-        return blk_flush();
+        int r = blk_flush();
+        disk_lock_release();
+        return r;
     }
 
     // Ordered mode: flush dirty data blocks to their home locations before committing metadata.
     int err = flush_all_dirty_data();
     if (err != 0) {
+        disk_lock_release();
         return err;
     }
     err = blk_flush();
     if (err != 0) {
+        disk_lock_release();
         return err;
     }
 
@@ -415,6 +457,7 @@ int vfs_disk_commit(void)
 
     if (count == 0) {
         first_dirty_tick = 0;
+        disk_lock_release();
         return 0;
     }
 
@@ -422,10 +465,12 @@ int vfs_disk_commit(void)
     if (j_ring_used + count + 2 > j_ring_blocks) {
         err = journal_checkpoint();
         if (err != 0) {
+            disk_lock_release();
             return err;
         }
     }
     if (count + 2 > j_ring_blocks) {
+        disk_lock_release();
         return -EIO;
     }
 
@@ -448,16 +493,19 @@ int vfs_disk_commit(void)
 
     // 1. Write descriptor + payload blocks to the journal ring.
     if (blk_write_block(j_ring_base + (j_tail % j_ring_blocks), j_desc_buf) != 0) {
+        disk_lock_release();
         return -EIO;
     }
     for (uint32_t i = 0; i < count; i++) {
         uint32_t slot = (j_tail + 1 + i) % j_ring_blocks;
         if (blk_write_block(j_ring_base + slot, meta_ptrs[i]) != 0) {
+            disk_lock_release();
             return -EIO;
         }
     }
     err = blk_flush();
     if (err != 0) {
+        disk_lock_release();
         return err;
     }
 
@@ -471,10 +519,12 @@ int vfs_disk_commit(void)
     jc->crc32 = crc32_update(0, j_commit_buf, 20);
     uint32_t c_slot = (j_tail + 1 + count) % j_ring_blocks;
     if (blk_write_block(j_ring_base + c_slot, j_commit_buf) != 0) {
+        disk_lock_release();
         return -EIO;
     }
     err = blk_flush();
     if (err != 0) {
+        disk_lock_release();
         return err;
     }
 
@@ -510,22 +560,26 @@ int vfs_disk_commit(void)
 
     // Eagerly checkpoint when the ring is at least half full.
     if (j_ring_used >= j_ring_blocks / 2) {
-        return journal_checkpoint();
+        err = journal_checkpoint();
     }
-    return 0;
+    disk_lock_release();
+    return err;
 }
 
 int vfs_disk_sync_all(void)
 {
+    disk_lock_acquire();
     int err = vfs_disk_commit();
-    if (err != 0) {
-        return err;
+    if (err == 0) {
+        err = journal_checkpoint();
     }
-    return journal_checkpoint();
+    disk_lock_release();
+    return err;
 }
 
 void vfs_disk_tx_begin(void)
 {
+    disk_lock_acquire();
     tx_depth++;
 }
 
@@ -534,16 +588,16 @@ void vfs_disk_tx_end(void)
     if (tx_depth > 0) {
         tx_depth--;
     }
-    if (tx_depth != 0 || !journal_enabled) {
-        return;
+    if (tx_depth == 0 && journal_enabled) {
+        uint32_t dm = count_dirty_meta();
+        uint32_t dd = count_dirty_data();
+        uint64_t age = first_dirty_tick ? timer_ticks() - first_dirty_tick : 0;
+        if (dm >= VFS_J_COMMIT_META_THRESH || dd >= VFS_J_COMMIT_DATA_THRESH ||
+            ((dm > 0 || dd > 0) && age >= VFS_J_COMMIT_TICKS)) {
+            vfs_disk_commit();
+        }
     }
-    uint32_t dm = count_dirty_meta();
-    uint32_t dd = count_dirty_data();
-    uint64_t age = first_dirty_tick ? timer_ticks() - first_dirty_tick : 0;
-    if (dm >= VFS_J_COMMIT_META_THRESH || dd >= VFS_J_COMMIT_DATA_THRESH ||
-        ((dm > 0 || dd > 0) && age >= VFS_J_COMMIT_TICKS)) {
-        vfs_disk_commit();
-    }
+    disk_lock_release();
 }
 
 uint32_t vfs_disk_version(void)
@@ -746,6 +800,7 @@ static struct vfs_disk_inode *inode_of(const struct vnode *vn)
 
 static void disk_sync(struct vnode *vn)
 {
+    disk_lock_acquire();
     struct vfs_disk_inode *di = inode_of(vn);
     di->mode = (uint16_t)vn->mode;
     di->nlink = (uint16_t)vn->nlink;
@@ -757,6 +812,7 @@ static void disk_sync(struct vnode *vn)
     di->ctime = vn->ctime;
     di->reserved[0] = (uint32_t)vn->rdev; // Device nodes: the device number
     flush_inode((uint32_t)vn->ino);
+    disk_lock_release();
 }
 
 static struct vnode *get_vnode(uint32_t ino)
@@ -794,17 +850,20 @@ static struct vnode *get_vnode(uint32_t ino)
 static struct vnode *disk_alloc(struct vnode *dir, uint32_t mode)
 {
     (void)dir;
+    disk_lock_acquire();
+    struct vnode *vn = NULL;
     for (uint32_t ino = VFS_DISK_ROOT_INO + 1; ino < sb.inode_count; ino++) {
         if (inode_table[ino].mode == 0) {
             memset(&inode_table[ino], 0, sizeof(struct vfs_disk_inode));
             inode_table[ino].mode = (uint16_t)mode;
             flush_inode(ino);
-            struct vnode *vn = get_vnode(ino);
+            vn = get_vnode(ino);
             vn->atime = vn->mtime = vn->ctime = realtime_ns();
-            return vn;
+            break;
         }
     }
-    return NULL;
+    disk_lock_release();
+    return vn;
 }
 
 // The last reference to a deleted inode is gone: reclaim its storage.
@@ -823,6 +882,7 @@ static void disk_release(struct vnode *vn)
 static void disk_statfs(struct vnode *vn, struct linux_statfs *st)
 {
     (void)vn;
+    disk_lock_acquire();
     st->f_type = VFS_DISK_MAGIC;
     st->f_blocks = sb.total_blocks - sb.data_start;
     st->f_bfree = st->f_bavail = free_blocks;
@@ -830,6 +890,7 @@ static void disk_statfs(struct vnode *vn, struct linux_statfs *st)
     for (uint32_t ino = 1; ino < sb.inode_count; ino++) {
         st->f_ffree += inode_table[ino].mode == 0;
     }
+    disk_lock_release();
 }
 
 // ===== File data =====
@@ -843,6 +904,7 @@ static ssize_t disk_read(struct vnode *vn, size_t offset, void *buf, size_t len,
     if (len > vn->size - offset) {
         len = vn->size - offset;
     }
+    disk_lock_acquire();
     uint8_t *dst = (uint8_t *)buf;
     size_t done = 0;
     while (done < len) {
@@ -855,10 +917,12 @@ static ssize_t disk_read(struct vnode *vn, size_t offset, void *buf, size_t len,
         } else if (block == 0) {
             memset(dst + done, 0, chunk);
         } else {
+            disk_lock_release();
             return done > 0 ? (ssize_t)done : -EIO;
         }
         done += chunk;
     }
+    disk_lock_release();
     return (ssize_t)done;
 }
 
@@ -869,6 +933,7 @@ static ssize_t disk_write(struct vnode *vn, size_t offset, const void *buf, size
     if (offset >= MAX_FILE_SIZE || len > MAX_FILE_SIZE - offset) {
         return -EFBIG;
     }
+    disk_lock_acquire();
     const uint8_t *src = (const uint8_t *)buf;
     bool is_dir = (vn->type == VNODE_DIR);
     size_t done = 0;
@@ -904,6 +969,7 @@ static ssize_t disk_write(struct vnode *vn, size_t offset, const void *buf, size
     struct vfs_disk_inode *di = inode_of(vn);
     di->size = vn->size;
     flush_inode((uint32_t)vn->ino);
+    disk_lock_release();
     return done > 0 ? (ssize_t)done : err;
 }
 
@@ -912,6 +978,7 @@ static int disk_truncate(struct vnode *vn, size_t new_size)
     if (new_size > MAX_FILE_SIZE) {
         return -EFBIG;
     }
+    disk_lock_acquire();
     if (new_size < vn->size) {
         // Clear the tail of the last kept block so that growing again reads zeros.
         size_t off = new_size % BLOCK_SIZE;
@@ -930,6 +997,7 @@ static int disk_truncate(struct vnode *vn, size_t new_size)
     vn->size = new_size;
     inode_of(vn)->size = new_size;
     flush_inode((uint32_t)vn->ino);
+    disk_lock_release();
     return 0;
 }
 
@@ -992,11 +1060,14 @@ static struct vfs_disk_dirent *dir_find(struct vnode *dir, const char *name, uin
 
 static struct vnode *disk_lookup(struct vnode *dir, const char *name)
 {
+    disk_lock_acquire();
     uint32_t block;
     uint8_t *data;
     struct vfs_disk_dirent *prev;
     struct vfs_disk_dirent *de = dir_find(dir, name, &block, &data, &prev);
-    return de ? get_vnode(de->ino) : NULL;
+    struct vnode *vn = de ? get_vnode(de->ino) : NULL;
+    disk_lock_release();
+    return vn;
 }
 
 static void fill_entry(struct vfs_disk_dirent *de, uint32_t ino, const char *name, size_t len)
@@ -1009,6 +1080,7 @@ static void fill_entry(struct vfs_disk_dirent *de, uint32_t ino, const char *nam
 
 static int disk_add(struct vnode *dir, const char *name, struct vnode *vn)
 {
+    disk_lock_acquire();
     size_t len = name_length(name);
     size_t need = VFS_DISK_DIRENT_SIZE(len);
     for (size_t base = 0; base < dir->size; base += BLOCK_SIZE) {
@@ -1027,7 +1099,9 @@ static int disk_add(struct vnode *dir, const char *name, struct vnode *vn)
                 de = tail;
             }
             fill_entry(de, (uint32_t)vn->ino, name, len);
-            return write_meta_block(block, data) ? 0 : -EIO;
+            int r = write_meta_block(block, data) ? 0 : -EIO;
+            disk_lock_release();
+            return r;
         }
     }
 
@@ -1037,16 +1111,19 @@ static int disk_add(struct vnode *dir, const char *name, struct vnode *vn)
     fill_entry(de, (uint32_t)vn->ino, name, len);
     ssize_t n = disk_write(dir, dir->size, data, BLOCK_SIZE, 0);
     kfree(data);
+    disk_lock_release();
     return n == (ssize_t)BLOCK_SIZE ? 0 : n < 0 ? (int)n : -ENOSPC;
 }
 
 static int disk_remove(struct vnode *dir, const char *name)
 {
+    disk_lock_acquire();
     uint32_t block;
     uint8_t *data;
     struct vfs_disk_dirent *prev;
     struct vfs_disk_dirent *de = dir_find(dir, name, &block, &data, &prev);
     if (!de) {
+        disk_lock_release();
         return -ENOENT;
     }
     if (prev) {
@@ -1054,20 +1131,26 @@ static int disk_remove(struct vnode *dir, const char *name)
     } else {
         de->ino = 0;
     }
-    return write_meta_block(block, data) ? 0 : -EIO;
+    int r = write_meta_block(block, data) ? 0 : -EIO;
+    disk_lock_release();
+    return r;
 }
 
 static int disk_replace(struct vnode *dir, const char *name, struct vnode *vn)
 {
+    disk_lock_acquire();
     uint32_t block;
     uint8_t *data;
     struct vfs_disk_dirent *prev;
     struct vfs_disk_dirent *de = dir_find(dir, name, &block, &data, &prev);
     if (!de) {
+        disk_lock_release();
         return -ENOENT;
     }
     de->ino = (uint32_t)vn->ino;
-    return write_meta_block(block, data) ? 0 : -EIO;
+    int r = write_meta_block(block, data) ? 0 : -EIO;
+    disk_lock_release();
+    return r;
 }
 
 // Call `visit` for each entry at or after byte position `start` until it returns true.
@@ -1098,7 +1181,10 @@ static bool visit_any(const struct vfs_disk_dirent *de, size_t next, void *arg)
 
 static bool disk_is_empty(struct vnode *dir)
 {
-    return !dir_iterate(dir, 0, visit_any, NULL);
+    disk_lock_acquire();
+    bool empty = !dir_iterate(dir, 0, visit_any, NULL);
+    disk_lock_release();
+    return empty;
 }
 
 struct name_query {
@@ -1120,8 +1206,14 @@ static bool visit_name(const struct vfs_disk_dirent *de, size_t next, void *arg)
 
 static bool disk_name_of(struct vnode *dir, const struct vnode *child, char name[VFS_NAME_MAX + 1])
 {
+    if (child->dev != dir->dev) {
+        return false;
+    }
+    disk_lock_acquire();
     struct name_query q = {.ino = child->ino, .name = name};
-    return child->dev == dir->dev && dir_iterate(dir, 0, visit_name, &q);
+    bool ok = dir_iterate(dir, 0, visit_name, &q);
+    disk_lock_release();
+    return ok;
 }
 
 struct dents_query {
@@ -1144,8 +1236,10 @@ static bool visit_dents(const struct vfs_disk_dirent *de, size_t next, void *arg
 
 static ssize_t disk_getdents64(struct vnode *dir, size_t *offset, void *buf, size_t len)
 {
+    disk_lock_acquire();
     struct dents_query q = {.buf = buf, .len = len, .offset = offset};
     bool full = dir_iterate(dir, *offset, visit_dents, &q);
+    disk_lock_release();
     return full && q.used == 0 ? -EINVAL : (ssize_t)q.used;
 }
 
@@ -1404,6 +1498,7 @@ size_t vfs_disk_proc_status(char *buf, size_t max)
     if (!buf || max == 0) {
         return 0;
     }
+    disk_lock_acquire();
     size_t pos = 0;
     pos = append_kv(buf, max, pos, "version", mounted_version);
     pos = append_kv(buf, max, pos, "journal_blocks", sb.journal_blocks);
@@ -1417,5 +1512,13 @@ size_t vfs_disk_proc_status(char *buf, size_t max)
     pos = append_kv(buf, max, pos, "dirty_data", count_dirty_data());
     pos = append_kv(buf, max, pos, "dirty_meta", count_dirty_meta());
     pos = append_kv(buf, max, pos, "data_flushes", stat_data_flushes);
+    disk_lock_release();
+
+    uint64_t dc_hits = 0, dc_misses = 0, dc_entries = 0, dc_inv = 0;
+    vfs_dcache_stats(&dc_hits, &dc_misses, &dc_entries, &dc_inv);
+    pos = append_kv(buf, max, pos, "dcache_hits", dc_hits);
+    pos = append_kv(buf, max, pos, "dcache_misses", dc_misses);
+    pos = append_kv(buf, max, pos, "dcache_entries", dc_entries);
+    pos = append_kv(buf, max, pos, "dcache_invalidations", dc_inv);
     return pos;
 }

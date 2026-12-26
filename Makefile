@@ -555,7 +555,7 @@ $(USER_BLK_TEST_ELF): $(USER_DIR)/apps/blk_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 
 $(USER_JOURNAL_TEST_ELF): $(USER_DIR)/apps/journal_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
-	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -o $@
+	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -pthread $< -o $@
 
 $(USER_VTRACE_ELF): $(USER_DIR)/apps/vtrace.c $(USER_DIR)/include/vos_trace.h $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)

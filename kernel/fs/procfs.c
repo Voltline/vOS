@@ -174,7 +174,7 @@ static void show_filesystems(struct text *t)
 
 static void show_mounts(struct text *t)
 {
-    ssize_t n = vfs_show_mounts_locked(t->buf + t->len, TEXT_MAX - t->len);
+    ssize_t n = vfs_show_mounts(t->buf + t->len, TEXT_MAX - t->len);
     t->len += n > 0 ? (size_t)n : 0;
 }
 
@@ -390,6 +390,7 @@ struct proc_node {
 static struct proc_node *nodes;
 static size_t next_victim;
 static struct vnode *proc_root;
+static struct spinlock proc_node_lock = SPINLOCK_INIT("procfs_nodes");
 
 static const struct vnode_ops proc_file_ops;
 static const struct vnode_ops proc_root_ops;
@@ -419,6 +420,7 @@ static uint64_t node_ino(int pid, uint32_t file)
 static struct vnode *get_node(int pid, uint32_t file, uint32_t mode)
 {
     struct proc_node *n = NULL;
+    spin_lock(&proc_node_lock);
     for (size_t i = 0; i < NODE_MAX && !n; i++) {
         if (nodes[i].used && nodes[i].pid == pid && nodes[i].file == file) {
             n = &nodes[i];
@@ -445,6 +447,7 @@ static struct vnode *get_node(int pid, uint32_t file, uint32_t mode)
             n = c;
         }
     }
+    spin_unlock(&proc_node_lock);
     if (n && pid != 0) { // Show the process's owner
         spin_lock(&proc_lock);
         struct process *p = find_locked(pid);
@@ -488,7 +491,7 @@ static void show_fd(struct text *t, struct vnode *vn, int fd)
     char *path = (char *)kmalloc(VFS_PATH_MAX);
     size_t len = tty_name(vn, path);
     path[len] = '\0';
-    if (len == 0 && vn->type == VNODE_DIR && vfs_dir_path_locked(vn, path, VFS_PATH_MAX) <= 0) {
+    if (len == 0 && vn->type == VNODE_DIR && vfs_dir_path(vn, path, VFS_PATH_MAX) <= 0) {
         path[0] = '\0';
     }
     if (len == 0 && vn->type == VNODE_FILE && vn->path) { // Where it was opened; memfds have a name
@@ -564,7 +567,7 @@ static ssize_t proc_read(struct vnode *vn, size_t offset, void *buf, size_t len,
         struct vnode *target = get_fd_vnode(n->pid, fd);
         if (target) {
             show_fd(&t, target, fd);
-            vnode_put_locked(target);
+            vnode_put(target);
         } else {
             err = -ENOENT;
         }
@@ -591,9 +594,9 @@ static ssize_t proc_read(struct vnode *vn, size_t offset, void *buf, size_t len,
         }
         if (cwd) {
             char *path = (char *)kmalloc(VFS_PATH_MAX);
-            put_str(&t, vfs_dir_path_locked(cwd, path, VFS_PATH_MAX) > 0 ? path : "(deleted)");
+            put_str(&t, vfs_dir_path(cwd, path, VFS_PATH_MAX) > 0 ? path : "(deleted)");
             kfree(path);
-            vnode_put_locked(cwd);
+            vnode_put(cwd);
         } else if (err == 0 && t.len == 0 && vn->type == VNODE_SYMLINK) {
             put_char(&t, '/');
         }
@@ -651,7 +654,7 @@ static struct vnode *fd_lookup(struct vnode *dir, const char *name)
     if (!target) {
         return NULL;
     }
-    vnode_put_locked(target);
+    vnode_put(target);
     return get_node(pid, FILE_FD0 + (uint32_t)fd, S_IFLNK | 0700);
 }
 
@@ -665,7 +668,7 @@ static ssize_t fd_getdents64(struct vnode *dir, size_t *offset, void *buf, size_
         if (!target) {
             continue;
         }
-        vnode_put_locked(target);
+        vnode_put(target);
         char digits[12];
         struct text t = {.buf = digits};
         put_num(&t, (uint64_t)fd);

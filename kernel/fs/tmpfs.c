@@ -49,7 +49,7 @@ static struct vnode *tmpfs_alloc(struct vnode *dir, uint32_t mode)
     vnode_init(vn, mode);
     vn->dev = DEV_TMPFS;
     vn->fsid = dir ? dir->fsid : __atomic_fetch_add(&next_fsid, 1, __ATOMIC_RELAXED); // A root starts one
-    vn->ino = next_ino++;
+    vn->ino = __atomic_fetch_add(&next_ino, 1, __ATOMIC_RELAXED);
     vn->priv = kzalloc(sizeof(struct tmpfs_node));
     vn->ops = vn->type == VNODE_DIR ? &tmpfs_dir_ops : &tmpfs_file_ops;
     return vn;

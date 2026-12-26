@@ -4,6 +4,12 @@
 #pragma once
 
 #include "common.h"
+#include "smp.h"
+
+struct vfs_mutex {
+    struct spinlock guard;
+    volatile int locked;
+};
 #include "arch_impl.h"
 
 // Open flags (Linux asm-generic/fcntl.h)
@@ -243,6 +249,7 @@ struct page_cache;
 struct file_lock;
 
 struct vnode {
+    struct vfs_mutex lock;
     enum vnode_type type;
     uint32_t dev;
     uint32_t fsid;            // Instance of a file system kind that has several (tmpfs); 0: one
@@ -294,6 +301,7 @@ int vfs_mount(const char *path, struct vnode *fs_root); // NULL path mounts the 
 int vfs_mount_fs(const char *source, const char *target, const char *fstype, unsigned long flags,
                  const char *data);
 int vfs_umount(const char *target, int flags);
+ssize_t vfs_show_mounts(char *buf, size_t size); // /proc/mounts
 ssize_t vfs_show_mounts_locked(char *buf, size_t size); // /proc/mounts
 int vfs_chroot(struct vnode *dir); // Consumes the reference
 void vnode_init(struct vnode *vn, uint32_t mode);
@@ -317,7 +325,9 @@ int vfs_renameat(struct vnode *old_at, const char *old_path, struct vnode *new_a
                  const char *new_path, bool no_replace);
 int vfs_getcwd(char *buf, size_t size);
 // Absolute path of a directory, for file system operations. Returns its size or an error.
+int vfs_dir_path(struct vnode *dir, char *buf, size_t size);
 int vfs_dir_path_locked(struct vnode *dir, char *buf, size_t size);
+void vfs_dcache_stats(uint64_t *hits, uint64_t *misses, uint64_t *entries, uint64_t *invalidations);
 // Open a program for execution, checking permission, and read its first `*header_len` bytes (up
 // to a page). The caller drops the vnode and frees `*out_path`, its absolute path.
 int vfs_open_program(const char *path, uint8_t *header, size_t *header_len, struct vnode **out_vn,
