@@ -3089,10 +3089,8 @@ class Server {
                 let k = int(anim.bezier_eval(anim.decelerate(), this.wp_fade) * 256.0 + 0.5);
                 if (k < 0) { k = 0; } if (k > 256) { k = 256; }
                 for (let y = r.y; y < r.y + r.h; y += 1) {
-                    let row = y * w;
-                    for (let x = r.x; x < r.x + r.w; x += 1) {
-                        this.back[row + x] = mix(this.wallpaper[row + x], this.old_wallpaper[row + x], k);
-                    }
+                    let at = y * w + r.x;
+                    mix_span(this.back.span(at, r.w), this.wallpaper.span(at, r.w), this.old_wallpaper.span(at, r.w), k);
                 }
             } else {
                 for (let y = r.y; y < r.y + r.h; y += 1) {
@@ -3528,18 +3526,14 @@ class Server {
             if (normal && y < strip) {
                 this.back.span(row + v.x, v.w).copy_from(win.frame.span((y - o.y) * o.w + v.x - o.x, v.w));
             } else if (win.alpha) {
-                let src = (y - cr.y) * win.width - cr.x;
-                for (let x = v.x; x < v.x + v.w; x += 1) {
-                    this.back[row + x] = over(win.pixels[src + x], this.back[row + x]);
-                }
+                over_span(this.back.span(row + v.x, v.w), win.pixels.span((y - cr.y) * win.width + v.x - cr.x, v.w));
             } else {
                 this.back.span(row + v.x, v.w).copy_from(win.pixels.span((y - cr.y) * win.width + v.x - cr.x, v.w));
             }
             if (!normal) {
                 if (fading) {
-                    for (let x = v.x; x < v.x + v.w; x += 1) {
-                        this.back[row + x] = mix(this.back[row + x], pre_row[x - v.x], fade_k);
-                    }
+                    let line = this.back.span(row + v.x, v.w);
+                    mix_span(line, line, pre_row.span(), fade_k);
                 }
                 continue;
             }
@@ -4137,6 +4131,40 @@ func mix(a: u32, b: u32, k: int) -> u32 {
     let rb = (((a & 0xff00ff) * ka + (b & 0xff00ff) * kb) >> 8) & 0xff00ff;
     let g = (((a & 0x00ff00) * ka + (b & 0x00ff00) * kb) >> 8) & 0x00ff00;
     return rb | g;
+}
+
+// mix() over a row, eight pixels at a time; dst may be a or b
+func mix_span(dst: span<u32>, a: span<u32>, b: span<u32>, k: int) {
+    let n = dst.len();
+    let ka = u32(k);
+    let kb = u32(256 - k);
+    let i = 0;
+    while (i + 8 <= n) {
+        let x = simd<u32, 8>.load(a, i);
+        let y = simd<u32, 8>.load(b, i);
+        let rb = (((x & 0xff00ff) * ka + (y & 0xff00ff) * kb) >> 8) & 0xff00ff;
+        let g = (((x & 0x00ff00) * ka + (y & 0x00ff00) * kb) >> 8) & 0x00ff00;
+        (rb | g).store(dst, i);
+        i += 8;
+    }
+    while (i < n) { dst[i] = mix(a[i], b[i], k); i += 1; }
+}
+
+// over() for a row of premultiplied source pixels, eight at a time; gives the same pixels as over()
+func over_span(dst: span<u32>, src: span<u32>) {
+    let n = dst.len();
+    let i = 0;
+    while (i + 8 <= n) {
+        let s = simd<u32, 8>.load(src, i);
+        let d = simd<u32, 8>.load(dst, i);
+        let a = s >> 24;
+        let k = 256 - a - (a >> 7); // 0 for opaque pixels
+        let rb = (((d & 0xff00ff) * k) >> 8) & 0xff00ff;
+        let g = (((d & 0x00ff00) * k) >> 8) & 0x00ff00;
+        (s == 0).select(d, (rb | g) + (s & 0xffffff)).store(dst, i);
+        i += 8;
+    }
+    while (i < n) { dst[i] = over(src[i], dst[i]); i += 1; }
 }
 
 // Darkens c by a / 256

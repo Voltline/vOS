@@ -842,7 +842,9 @@ What Phase 27 and the Next Horizons below leave open, in two tracks of about equ
 - **Claude:** vLang small-object allocation and compile-time hotspots (`bench/trees.vl` is now 330 ms against 240 for C and 150 for Go); vLang SIMD vector types and `parallel_for` on the system pool (syntax proposed first); `vview`, `vprefs`, and vshell's windows moved to Visor, with the remaining desktop double-buffer and state-cache items; QoS lent by queued port requests and through futexes, and the `sched_yield()` lock contention noted in [qos.md](qos.md).
 - **Gemini:** a per-hart page cache, fault-around, and targeted TLB shootdowns; an opt-in thread-caching allocator (mimalloc); clang at `-O2` with ThinLTO, precompiled libc++ headers, and a terminfo database; vLang `cp`, `mv`, `rm`, `sort`, `find`; `sudo` or OpenDoas, DNS from DHCP, I/O throttling for background QoS, and a real `SCHED_IDLE`.
 
-Status (2026-12-27): done except SIMD and `parallel_for`, whose syntax waits for a decision.
+Status (2026-12-27): done.
+
+- vLang `simd<T, N>` (lanes a literal 2 to 64, lowered to LLVM vectors: NEON on AArch64, scalar lanes on RISC-V without V) and `std.parallel_for` / `parallel_chunks` / `parallel_reduce` on the spawn pool, whose bodies may not write captured variables. vdisplay blends alpha windows, fades, and the wallpaper crossfade eight pixels at a time with the same pixels as before: on a native AArch64 core `over` takes 0.31 ms instead of 4.6 ms for a 1280x800 frame and `mix` 0.27 ms instead of 1.2 ms.
 
 - The per-hart page cache, fault-around, and targeted TLB shootdowns.
 - mimalloc as an opt-in allocator (`VOS_MALLOC=mimalloc`, `-lmimalloc`, or `LD_PRELOAD`), linked into the native `vlangc` by default ([mimalloc.md](mimalloc.md)). clang at `-O2` with ThinLTO, precompiled headers, and terminfo were already done in Phase 22.
