@@ -261,6 +261,7 @@ int virtio_blk_submit(struct blk_bio *bio)
     bool is_flush = (bio->flags & BLK_BIO_FLUSH) != 0;
     bool is_write = (bio->flags & BLK_BIO_WRITE) != 0;
     bool nowait = (bio->flags & BLK_BIO_NOWAIT) != 0;
+    blk_note_io();
 
     paddr_t seg_pas[BLK_MAX_DATA_DESCS];
     uint32_t seg_lens[BLK_MAX_DATA_DESCS];

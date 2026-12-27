@@ -108,8 +108,6 @@ telnetd). A name or leading a session no longer protects a process: `prctl(PR_SE
 
 - QoS inheritance through plain (non-PI) futexes: the kernel does not know who will wake a
   plain futex waiter.
-- Throttling or I/O priority by class (macOS also throttles background I/O).
-- `SCHED_IDLE` still runs as `SCHED_OTHER`.
 
 ## sched_yield() and proc_lock
 
@@ -136,3 +134,17 @@ permissions). Arguments run parts: `interface`, `bands`, `crossing`, `nice`, `rt
   port's last message, which is most likely busy with it and will take this one next, until a
   receiver takes the next message; then the request's own loan (above) applies. Counted as
   `lends` in `/proc/vos/ports` (`port_test`).
+
+## Background I/O throttling and SCHED_IDLE (Phase 28)
+
+- **I/O throttling.** A thread of the background class that submits disk I/O is marked; on its
+  way back to user space, holding no locks, it waits while threads of a higher class did disk
+  I/O within the last 30 ms, at most 250 ms per system call, and not once it has been lent a
+  higher class. Waiting after the call rather than in the driver keeps a throttled thread from
+  holding a file system lock the threads it yields to need. `/proc/vos/blk` counts the waits
+  (`throttled`, `throttled_ms`). `qos_test io`: a background writer doing `write` + `fsync`
+  against a default-class one on another hart got 6 writes done to its 1028 in 1.5 s.
+- **`SCHED_IDLE`** weighs 3, as on Linux (nice 19 weighs 15), does not preempt on waking, and
+  any other ordinary thread preempts it, even inside the minimum run time. `SCHED_BATCH` does not
+  preempt on waking. Both stay in their thread's QoS band. `qos_test idle`: nice 19 against
+  `SCHED_IDLE` on one hart is 5.4 to 1.

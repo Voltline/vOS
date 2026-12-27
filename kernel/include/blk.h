@@ -48,5 +48,11 @@ int blk_write_contig(uint64_t start_block, const void *buf, uint32_t count);
 // Issue a durable cache flush to the underlying block device (no-op if device lacks FLUSH).
 int blk_flush(void);
 
+// Background-class I/O throttling (docs/qos.md): blk_note_io() is called for each request a
+// thread submits; blk_throttle() on the way back to user space, with no locks held, makes a
+// background-class thread that did I/O wait while other threads' I/O is still going on.
+void blk_note_io(void);
+void blk_throttle(void);
+
 // Format /proc/vos/blk status text.
 size_t blk_proc_status(char *buf, size_t max);

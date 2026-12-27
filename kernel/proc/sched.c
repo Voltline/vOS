@@ -41,6 +41,11 @@ static uint64_t next_deadline = NO_DEADLINE; // Earliest deadline of all sleeper
 // picks it and scheduling is what it was without QoS.
 
 #define NICE0_WEIGHT  1024
+#define IDLE_WEIGHT   3 // SCHED_IDLE, as Linux: below nice 19's 15
+
+#define SCHED_OTHER 0
+#define SCHED_BATCH 3
+#define SCHED_IDLE  5
 #define SLICE_NS      3000000ULL  // One slice of virtual time for a nice-0 default-band thread
 #define LAG_LIMIT_NS  10000000ULL // Lag is kept within one scheduler tick either way
 #define RR_QUANTUM_NS 10000000ULL // sched_rr_get_interval() reports the same
@@ -112,6 +117,9 @@ static bool may_run_here(const struct process *p)
 
 static uint64_t weight_of(const struct process *p)
 {
+    if (p->policy == SCHED_IDLE) {
+        return IDLE_WEIGHT;
+    }
     int nice = p->nice;
     nice = nice < -20 ? -20 : nice > 19 ? 19 : nice;
     return nice_weight[nice + 20];
@@ -498,6 +506,13 @@ static void kick_locked(struct process *p, uint64_t h)
         preempt = bp == bc ? vdiff(p->vdeadline, cur->vdeadline) < 0
                            : vdiff(rq->band_vruntime[bp] + band_slice_scaled(bp),
                                    rq->band_vruntime[bc] + band_slice_scaled(bc)) < 0;
+        // As Linux: SCHED_IDLE and SCHED_BATCH threads do not preempt on waking, and any other
+        // ordinary thread preempts a SCHED_IDLE one
+        if (p->policy == SCHED_IDLE || p->policy == SCHED_BATCH) {
+            preempt = cur->policy == SCHED_IDLE && p->policy != SCHED_IDLE;
+        } else if (cur->policy == SCHED_IDLE) {
+            preempt = true;
+        }
     }
     if (preempt) {
         c->resched = true;
@@ -740,7 +755,7 @@ void sched_switch_locked(void)
         // Run to parity: an ordinary thread keeps the hart for MIN_RUN_NS after it got it, so
         // that a stream of wake-ups (every poller, on every change) cannot make it thrash.
         uint64_t ran = monotonic_ns() - prev->picked_ns;
-        if (ran < MIN_RUN_NS) {
+        if (ran < MIN_RUN_NS && (prev->policy != SCHED_IDLE || next->policy == SCHED_IDLE)) {
             next = prev;
             protect_until[h] = arch_time() + arch_ns_to_ticks(MIN_RUN_NS - ran) + 1;
             arm_timer_locked();
@@ -1292,10 +1307,6 @@ void proc_tick(void)
 
 // ===== Scheduling policy and affinity =====
 
-#define SCHED_OTHER 0
-#define SCHED_BATCH 3
-#define SCHED_IDLE  5
-
 static uint64_t online_mask(void)
 {
     int n = smp_online_count();
@@ -1376,7 +1387,7 @@ long proc_sched_set(int tid, int policy, int priority)
         } else if (proc_current()->group->euid != 0 && (rt || p->rt_priority > 0)) {
             err = -EPERM; // Real-time scheduling, or leaving it, is for root
         } else {
-            p->policy = rt ? pol : SCHED_OTHER;
+            p->policy = pol;
             p->rt_base = rt ? priority : 0;
             update_rt_priority_locked(p);
         }
@@ -1863,7 +1874,7 @@ long proc_sched_setattr(int tid, uint32_t policy, uint64_t flags, int nice, uint
     } else if (!rt && !keep && !root && nice < p->nice) {
         err = -EPERM; // Lowering the nice value is for root (Linux: CAP_SYS_NICE)
     } else {
-        p->policy = rt ? pol : SCHED_OTHER;
+        p->policy = pol;
         p->rt_base = rt ? prio : 0;
         update_rt_priority_locked(p);
         if (!rt && !keep) {

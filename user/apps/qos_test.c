@@ -9,6 +9,7 @@
 
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdbool.h>
@@ -67,6 +68,7 @@ struct worker {
     int qos;      // Class to run in (-1: leave it)
     int nice;     // Nice value to run at
     int fifo;     // SCHED_FIFO priority (0: ordinary)
+    int idle;     // SCHED_IDLE
     int tid;
     pthread_t thread;
     volatile int ready;
@@ -92,9 +94,14 @@ static void *spin(void *arg)
             failures++;
         }
     }
+    if (w->idle) {
+        struct sched_param sp = {.sched_priority = 0};
+        if (syscall(SYS_sched_setscheduler, 0, 5 /* SCHED_IDLE */, &sp) != 0) {
+            printf("FAIL: sched_setscheduler(SCHED_IDLE): errno %d\n", errno);
+            failures++;
+        }
+    }
     w->ready = 1;
-    // Spin, not sched_yield(): a thread calling sched_yield() in a loop takes proc_lock so often
-    // that the other hart can wait on it for seconds (a separate issue, see docs/qos.md)
     while (!go_flag) {
     }
     // The class is set while the thread already spins, so that a band change of a running or
@@ -387,6 +394,90 @@ static void test_interface(void)
 #define FUTEX_UNLOCK_PI 7
 #define FUTEX_TID_MASK 0x3fffffffU
 
+// SCHED_IDLE weighs 3, as on Linux: a nice-0 thread gets about 340 times its time, and even a
+// nice-19 one (weight 15) about 5 times
+static void test_idle(void)
+{
+    struct worker a[2] = {{.qos = -1}, {.qos = -1, .idle = 1}};
+    run_workers(a, 2, 1200);
+    double r = share_ratio(&a[0], &a[1]);
+    printf("  idle: nice 0 vs SCHED_IDLE = %.1f to 1 (weights give 341)\n", r);
+    CHECK(r > 60.0, "SCHED_IDLE ratio %.1f", r);
+    struct worker b[2] = {{.qos = -1, .nice = 19}, {.qos = -1, .idle = 1}};
+    run_workers(b, 2, 1200);
+    r = share_ratio(&b[0], &b[1]);
+    printf("  idle: nice 19 vs SCHED_IDLE = %.1f to 1 (weights give 5)\n", r);
+    CHECK(r > 2.5 && r < 12.0, "SCHED_IDLE vs nice 19 ratio %.1f", r);
+}
+
+// Disk I/O of the background class waits while other I/O is going on (docs/qos.md)
+static volatile int io_stop;
+
+static uint64_t blk_stat(const char *key)
+{
+    FILE *f = fopen("/proc/vos/blk", "r");
+    char line[128];
+    uint64_t v = 0;
+    size_t n = strlen(key);
+    while (f && fgets(line, sizeof(line), f)) {
+        if (strncmp(line, key, n) == 0 && line[n] == '=') {
+            v = strtoull(line + n + 1, NULL, 10);
+        }
+    }
+    if (f) {
+        fclose(f);
+    }
+    return v;
+}
+
+static void write_sync(const char *path)
+{
+    static char block[16384];
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) {
+        if (write(fd, block, sizeof(block)) < 0) {
+            printf("  io: write failed: errno %d\n", errno);
+        }
+        fsync(fd);
+        close(fd);
+    }
+}
+
+static void *io_writer(void *arg)
+{
+    int *rounds = arg;
+    pin(0); // Its own hart: the background thread is held back by I/O, not by the CPU bands
+    while (!io_stop) {
+        write_sync("/root/.qos_io_fg");
+        (*rounds)++;
+    }
+    return NULL;
+}
+
+static void test_io(void)
+{
+    uint64_t before = blk_stat("throttled");
+    int fg_rounds = 0;
+    io_stop = 0;
+    pthread_t t;
+    pthread_create(&t, NULL, io_writer, &fg_rounds);
+    qos_set(0, QOS_BACKGROUND);
+    int bg_rounds = 0;
+    for (uint64_t t0 = now_ns(); now_ns() - t0 < 1500000000ULL; bg_rounds++) {
+        write_sync("/root/.qos_io_bg");
+    }
+    qos_set(0, QOS_UNSPECIFIED);
+    io_stop = 1;
+    pthread_join(t, NULL);
+    uint64_t throttled = blk_stat("throttled") - before;
+    unlink("/root/.qos_io_fg");
+    unlink("/root/.qos_io_bg");
+    printf("  io: background %d writes, default %d, %llu throttled waits\n", bg_rounds, fg_rounds,
+           (unsigned long long)throttled);
+    CHECK(throttled > 0, "no throttled waits");
+    CHECK(fg_rounds > bg_rounds, "background %d writes outpaced default %d", bg_rounds, fg_rounds);
+}
+
 // A thread waiting for a PI futex lends the owner its class until the owner unlocks it
 static volatile uint32_t pi_word;
 static volatile int pi_waiting, pi_got;
@@ -482,6 +573,12 @@ int main(int argc, char **argv)
     pin(1); // Out of the way of the workers on hart 0
     if (wanted(argc, argv, "interface") || wanted(argc, argv, "quick")) {
         test_interface();
+    }
+    if (wanted(argc, argv, "idle")) {
+        test_idle();
+    }
+    if (wanted(argc, argv, "io")) {
+        test_io();
     }
     if (wanted(argc, argv, "pi") || wanted(argc, argv, "quick")) {
         test_pi_qos();

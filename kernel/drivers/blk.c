@@ -7,6 +7,9 @@
 #include "smp.h"
 #include "syscall.h"
 #include "virtio.h"
+#include "proc.h"
+#include "qos.h"
+#include "trap.h"
 
 #define SECTORS_PER_BLOCK (BLK_BLOCK_SIZE / BLK_SECTOR_SIZE)
 
@@ -50,6 +53,57 @@ static uint64_t blk_ra_misses = 0;
 static uint64_t blk_ra_submitted = 0;
 static uint64_t blk_merged_bios = 0;
 static uint64_t blk_merged_blocks = 0;
+
+// macOS's policy, simplified: I/O of the background class waits while threads of a higher class
+// did I/O within the last THROTTLE_WINDOW_NS, so a backup or an indexer does not slow what the
+// user waits for. The wait happens after the system call, holding no locks (a throttled thread
+// that held a file system lock would stall the very threads it yields to), and is capped so
+// background work still makes progress.
+#define THROTTLE_WINDOW_NS 30000000ULL
+#define THROTTLE_MAX_NS    250000000ULL
+static uint64_t last_fg_io_ns;
+static uint64_t blk_throttled, blk_throttled_ns;
+
+void blk_note_io(void)
+{
+    struct process *p = proc_current();
+    if (!p || p->pid == 0) {
+        return;
+    }
+    if (sched_qos_effective(p) <= QOS_BACKGROUND) {
+        p->io_throttle = true;
+    } else {
+        __atomic_store_n(&last_fg_io_ns, monotonic_ns(), __ATOMIC_RELAXED);
+    }
+}
+
+void blk_throttle(void)
+{
+    struct process *p = proc_current();
+    if (!p->io_throttle) {
+        return;
+    }
+    p->io_throttle = false;
+    uint64_t start = monotonic_ns();
+    uint64_t now = start;
+    for (;;) {
+        uint64_t until = __atomic_load_n(&last_fg_io_ns, __ATOMIC_RELAXED) + THROTTLE_WINDOW_NS;
+        if (until <= now || now - start >= THROTTLE_MAX_NS || sched_qos_effective(p) > QOS_BACKGROUND) {
+            break; // Quiet, waited long enough, or lent a higher class meanwhile
+        }
+        if (until > start + THROTTLE_MAX_NS) {
+            until = start + THROTTLE_MAX_NS;
+        }
+        if (proc_sleep(&last_fg_io_ns, NULL, until, true) == -EINTR) {
+            break;
+        }
+        now = monotonic_ns();
+    }
+    if (now != start) {
+        __atomic_add_fetch(&blk_throttled, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&blk_throttled_ns, now - start, __ATOMIC_RELAXED);
+    }
+}
 
 void blk_init(void)
 {
@@ -494,6 +548,8 @@ size_t blk_proc_status(char *buf, size_t max)
     pos = append_kv(buf, max, pos, "write_sectors", st.write_sectors);
     pos = append_kv(buf, max, pos, "irqs", st.irqs);
     pos = append_kv(buf, max, pos, "flushes", st.flushes);
+    pos = append_kv(buf, max, pos, "throttled", __atomic_load_n(&blk_throttled, __ATOMIC_RELAXED));
+    pos = append_kv(buf, max, pos, "throttled_ms", __atomic_load_n(&blk_throttled_ns, __ATOMIC_RELAXED) / 1000000);
     pos = append_kv(buf, max, pos, "ra_hits", ra_hits);
     pos = append_kv(buf, max, pos, "ra_misses", ra_misses);
     pos = append_kv(buf, max, pos, "ra_submitted", ra_submitted);

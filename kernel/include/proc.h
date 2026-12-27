@@ -270,6 +270,7 @@ struct process {
     int rt_priority; // Effective: the larger of rt_base and pi_boost
     int rt_base;     // As set by sched_setscheduler()
     int pi_boost;    // Inherited from waiters on a PI futex this thread owns (0: none)
+    bool io_throttle; // Did disk I/O at the background class: may wait before returning to user
     // While this thread waits for a PI futex, the QoS class it lends the owner (0: none)
     struct process *pi_qos_owner;
     int pi_qos_tid;

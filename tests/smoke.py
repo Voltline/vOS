@@ -1298,7 +1298,7 @@ SCHED_COMMANDS = [
     (PROMPT, "exit\n"),
 ]
 SCHED_REQUIRED = ["nice 0 vs nice 5 on one hart:", "epoll round trip:", "[TEST] sched_test: PASS", "wait avg",
-                  "no crossing:", "rt cap:", "  pi: a PI futex owner", "  yield: worst", "[TEST] qos_test: PASS"]
+                  "no crossing:", "rt cap:", "  pi: a PI futex owner", "  yield: worst", "  idle: nice 19 vs SCHED_IDLE", "  io: background", "[TEST] qos_test: PASS"]
 
 # Kernel sanitizers (Phase 24, step 1): opt-in group run against build/kernel-san.{elf,img}.
 SANITIZE_COMMANDS = [

@@ -1,6 +1,7 @@
 // FILE: kernel/syscall.c
 // The Linux-compatible system call dispatcher
 
+#include "blk.h"
 #include "epoll.h"
 #include "io_uring.h"
 #include "port.h"
@@ -3398,4 +3399,5 @@ void syscall_dispatch(struct trap_frame *f)
     arch_syscall_set_ret(f, (uint64_t)ret);
     proc_current()->restarting = false;
     proc_release_held();
+    blk_throttle();
 }
