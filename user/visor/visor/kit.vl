@@ -22,6 +22,7 @@ import paint;
 import proto;
 import visor.core as vc;
 import menu;
+import theme;
 
 func max(a: int, b: int) -> int { if (a > b) { return a; } return b; }
 func min(a: int, b: int) -> int { if (a < b) { return a; } return b; }
@@ -77,40 +78,29 @@ pub class Theme {
     let font_size: int;
 }
 
-pub func light() -> Theme {
+// A control theme from the desktop's tokens (theme.vl), in either appearance and any accent
+pub func from_palette(p: theme.Palette) -> Theme {
     let t = new Theme();
-    t.window = u32(0xf5f5f7);
-    t.text = u32(0x1d1d1f);
-    t.secondary = u32(0x6e6e73);
-    t.accent = u32(0x0a84ff);
-    t.accent_pressed = u32(0x0064d2);
-    t.control = u32(0xffffff);
-    t.control_pressed = u32(0xe3e3e8);
-    t.border = u32(0xc7c7cc);
-    t.separator = u32(0xd8d8dc);
-    t.selection = u32(0xd4e6ff);
+    t.window = p.window;
+    t.text = p.text;
+    t.secondary = p.secondary;
+    t.accent = p.accent;
+    t.accent_pressed = p.accent_pressed;
+    t.control = p.control;
+    t.control_pressed = p.control_pressed;
+    t.border = p.border;
+    t.separator = p.separator;
+    t.selection = p.selection;
     t.scrollbar = u32(0x000000);
-    t.font_size = 13;
+    if (p.dark) { t.scrollbar = u32(0xffffff); }
+    t.font_size = theme.TEXT_BODY;
     return t;
 }
 
+pub func light() -> Theme { return from_palette(theme.palette(false, "blue")); }
+
 // The same controls on a dark window
-pub func dark() -> Theme {
-    let t = new Theme();
-    t.window = u32(0x1e1e1e);
-    t.text = u32(0xf5f5f7);
-    t.secondary = u32(0x98989d);
-    t.accent = u32(0x0a84ff);
-    t.accent_pressed = u32(0x409cff);
-    t.control = u32(0x3a3a3c);
-    t.control_pressed = u32(0x48484a);
-    t.border = u32(0x545458);
-    t.separator = u32(0x38383a);
-    t.selection = u32(0x1f4f8f);
-    t.scrollbar = u32(0xffffff);
-    t.font_size = 13;
-    return t;
-}
+pub func dark() -> Theme { return from_palette(theme.palette(true, "blue")); }
 
 // ---- animation ----
 

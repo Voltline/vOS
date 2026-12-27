@@ -1,0 +1,412 @@
+// vicon - vOS icons: a short text description of layers of vector shapes, drawn at whatever
+// size is asked for, in a light or a dark appearance, and cached.
+//
+//     vicon 1
+//     grid 1024                               # design units of the square (default 1024)
+//     tile #f6f7f9 #d9dde4                    # the standard tile: squircle, gradient, shadow
+//     path M300 400 L724 400 L724 700 Z       # a shape starts a layer ...
+//       fill linear 0 400 0 700 #5cb2ff #1e88f0
+//       stroke 8 #ffffff80                    # ... and attributes follow it
+//       shadow 0 8 12 #00000040
+//     +circle 512 300 40                      # '+' adds a contour to the current shape
+//
+// Shapes: rect x y w h [r], squircle x y w h r, circle cx cy r, ellipse cx cy rx ry,
+// hole cx cy r (a circle wound backwards, to cut a hole), path <SVG path data>.
+// Attributes: fill <paint>, dark <paint> (the fill in the dark appearance), stroke <w> <paint>,
+// shadow <dx> <dy> <blur> <colour>, opacity <0..1>, clip (keep the layer inside the tile).
+// Paints: #rgb, #rrggbb, #rrggbbaa; linear x0 y0 x1 y1 <stops>; radial cx cy r <stops>, where
+// stops are colours spread evenly, or off:colour pairs (off 0..1). `#` after a space starts a
+// comment.
+//
+// Icons are looked up by name: a bundle's own icon file, then /usr/share/vos/icons/<name>.vicon,
+// then the generic app icon.
+
+import vector;
+import os;
+
+pub const ICON_DIR = "/usr/share/vos/icons";
+
+// The tile every app icon sits on, in a 1024 grid: the content area of macOS-style icon grids,
+// leaving room for the shadow
+pub const TILE_X = 100.0;
+pub const TILE_SIZE = 824.0;
+pub const TILE_CORNER = 300.0;
+
+class Layer {
+    let path: vector.Path;
+    let fill: vector.Paint;
+    let dark: vector.Paint;
+    let stroke_w: f64;
+    let stroke: vector.Paint;
+    let shadow: bool;
+    let sdx: f64;
+    let sdy: f64;
+    let sblur: f64;
+    let scolor: u32;
+    let opacity: f64;
+    let clip: bool;
+}
+
+pub class Icon {
+    let grid: f64;
+    let layers: vector<Layer>;
+    let tile: vector.Path;      // the tile's shape, for `clip`; nil without a tile
+
+    Icon() {
+        this.grid = 1024.0;
+        this.layers = vector<Layer>();
+    }
+
+    // Draws the icon size x size pixels, premultiplied ARGB
+    func render(size: int, dark: bool) -> vector<u32> {
+        let px = vector<u32>(size * size, u32(0));
+        this.draw(px, size, size, 0.0, 0.0, f64(size), dark);
+        return px;
+    }
+
+    // Draws the icon into a canvas of cw x ch pixels with its top left at (x, y), side `side`
+    func draw(px: vector<u32>, cw: int, ch: int, x: f64, y: f64, side: f64, dark: bool) {
+        let s = side / this.grid;
+        let xf = vector.xform(s, x, y);
+        let tile_mask: vector.Mask = nil;
+        for (let i = 0; i < this.layers.len(); i += 1) {
+            let l = this.layers[i];
+            let paint = l.fill;
+            if (dark && l.dark != nil) { paint = l.dark; }
+            if (l.shadow) {
+                let r = int(l.sblur * s + 0.5);
+                vector.shadow(px, cw, ch, l.path, xf, l.sdx * s, l.sdy * s, r, l.scolor);
+            }
+            if (!l.clip || this.tile == nil) {
+                if (paint != nil) { vector.fill_alpha(px, cw, ch, l.path, xf, paint, l.opacity); }
+                if (l.stroke != nil) { vector.stroke(px, cw, ch, l.path, xf, l.stroke_w, l.stroke, l.opacity); }
+                continue;
+            }
+            // Clipped: draw the layer alone, cut it to the tile, then lay it on
+            let tmp = vector<u32>(cw * ch, u32(0));
+            if (paint != nil) { vector.fill_alpha(tmp, cw, ch, l.path, xf, paint, l.opacity); }
+            if (l.stroke != nil) { vector.stroke(tmp, cw, ch, l.path, xf, l.stroke_w, l.stroke, l.opacity); }
+            if (tile_mask == nil) { tile_mask = vector.coverage(this.tile, xf, cw, ch); }
+            vector.clip_to(tmp, cw, ch, tile_mask);
+            vector.compose(px, cw, ch, tmp, cw, ch, 0, 0, 256);
+        }
+    }
+}
+
+// ---- parsing ----
+
+func words(line: string) -> vector<string> {
+    let out = vector<string>();
+    let cur = "";
+    for (let i = 0; i < line.len(); i += 1) {
+        let c = int(line[i]);
+        if (c == 32 || c == 9) {
+            if (cur.len() > 0) { out.push(cur); cur = ""; }
+            continue;
+        }
+        cur = cur + line.substr(i, 1);
+    }
+    if (cur.len() > 0) { out.push(cur); }
+    return out;
+}
+
+// Drops a comment: '#' at the start or after a space and not followed by a hex colour's digit
+// run is a comment; colours are always written right after a space too, so a comment needs '# '
+func strip_comment(line: string) -> string {
+    for (let i = 0; i < line.len(); i += 1) {
+        if (int(line[i]) != 35) { continue; }
+        let after_space = i == 0 || int(line[i - 1]) == 32 || int(line[i - 1]) == 9;
+        let next_space = i + 1 >= line.len() || int(line[i + 1]) == 32;
+        if (after_space && next_space) { return line.substr(0, i); }
+    }
+    return line;
+}
+
+func hexval(c: int) -> int {
+    if (c >= 48 && c <= 57) { return c - 48; }
+    if (c >= 97 && c <= 102) { return c - 87; }
+    if (c >= 65 && c <= 70) { return c - 55; }
+    return -1;
+}
+
+// #rgb, #rrggbb or #rrggbbaa as straight 0xAARRGGBB
+pub func parse_color(s: string) -> (u32, error) {
+    if (s.len() < 4 || int(s[0]) != 35) { return u32(0), error(f"vicon: bad colour {s}"); }
+    let v: u32 = 0;
+    for (let i = 1; i < s.len(); i += 1) {
+        let h = hexval(int(s[i]));
+        if (h < 0) { return u32(0), error(f"vicon: bad colour {s}"); }
+        v = (v << 4) | u32(h);
+    }
+    let n = s.len() - 1;
+    if (n == 3) {
+        let r = (v >> 8) & 0xf;
+        let g = (v >> 4) & 0xf;
+        let b = v & 0xf;
+        return u32(0xff000000) | (r * 17 << 16) | (g * 17 << 8) | (b * 17), nil;
+    }
+    if (n == 6) { return u32(0xff000000) | v, nil; }
+    if (n == 8) { return ((v & 0xff) << 24) | (v >> 8), nil; }
+    return u32(0), error(f"vicon: bad colour {s}");
+}
+
+func num(s: string) -> (f64, error) {
+    let p = new vector.Path();
+    // Reuse the SVG number reader through a one-point path: "M<n> 0"
+    let err = p.svg(f"M{s} 0");
+    if (err != nil || p.args.len() < 1) { return 0.0, error(f"vicon: bad number {s}"); }
+    return p.args[0], nil;
+}
+
+func nums(w: vector<string>, from: int, n: int) -> (vector<f64>, error) {
+    let out = vector<f64>();
+    if (w.len() < from + n) { return out, error(f"vicon: {w[0]} needs {n} numbers"); }
+    for (let i = 0; i < n; i += 1) {
+        let v = try num(w[from + i]);
+        out.push(v);
+    }
+    return out, nil;
+}
+
+// Stops: colours spread evenly, or off:colour
+func add_stops(p: vector.Paint, w: vector<string>, from: int) -> error {
+    let n = w.len() - from;
+    if (n < 1) { return error("vicon: a gradient needs colour stops"); }
+    for (let i = 0; i < n; i += 1) {
+        let t = w[from + i];
+        let colon = t.find(":");
+        let off = 0.0;
+        if (n > 1) { off = f64(i) / f64(n - 1); }
+        let cs = t;
+        if (colon > 0) {
+            off = try num(t.substr(0, colon));
+            cs = t.substr(colon + 1, t.len() - colon - 1);
+        }
+        let c = try parse_color(cs);
+        p.stop(off, c);
+    }
+    return nil;
+}
+
+func parse_paint(w: vector<string>, from: int) -> (vector.Paint, error) {
+    if (w.len() <= from) { return nil, error(f"vicon: {w[0]} needs a paint"); }
+    let k = w[from];
+    if (k == "linear") {
+        let v = try nums(w, from + 1, 4);
+        let p = vector.linear(v[0], v[1], v[2], v[3]);
+        try add_stops(p, w, from + 5);
+        return p, nil;
+    }
+    if (k == "radial") {
+        let v = try nums(w, from + 1, 3);
+        let p = vector.radial(v[0], v[1], v[2]);
+        try add_stops(p, w, from + 4);
+        return p, nil;
+    }
+    let c = try parse_color(k);
+    return vector.solid(c), nil;
+}
+
+// Adds the shape of words w (without a leading '+') to path p; false if w is not a shape
+func add_shape(p: vector.Path, w: vector<string>, line: string) -> (bool, error) {
+    let k = w[0];
+    if (k == "rect") {
+        if (w.len() >= 6) {
+            let v = try nums(w, 1, 5);
+            p.round_rect(v[0], v[1], v[2], v[3], v[4]);
+        } else {
+            let v = try nums(w, 1, 4);
+            p.rect(v[0], v[1], v[2], v[3]);
+        }
+        return true, nil;
+    }
+    if (k == "squircle") {
+        let v = try nums(w, 1, 5);
+        p.squircle(v[0], v[1], v[2], v[3], v[4]);
+        return true, nil;
+    }
+    if (k == "circle") {
+        let v = try nums(w, 1, 3);
+        p.circle(v[0], v[1], v[2]);
+        return true, nil;
+    }
+    if (k == "hole") {
+        let v = try nums(w, 1, 3);
+        p.hole_circle(v[0], v[1], v[2]);
+        return true, nil;
+    }
+    if (k == "ellipse") {
+        let v = try nums(w, 1, 4);
+        p.ellipse(v[0], v[1], v[2], v[3]);
+        return true, nil;
+    }
+    if (k == "path") {
+        let at = line.find("path");
+        try p.svg(line.substr(at + 4, line.len() - at - 4));
+        return true, nil;
+    }
+    return false, nil;
+}
+
+func new_layer(p: vector.Path) -> Layer {
+    let l = new Layer();
+    l.path = p;
+    l.opacity = 1.0;
+    return l;
+}
+
+pub func parse(src: string) -> (Icon, error) {
+    let icon = new Icon();
+    let cur: Layer = nil;
+    let lines = src.split("\n");
+    for (let n = 0; n < lines.len(); n += 1) {
+        let line = strip_comment(lines[n]).trim();
+        if (line.len() == 0) { continue; }
+        let w = words(line);
+        let k = w[0];
+        if (k == "vicon") { continue; }
+        if (k == "grid") {
+            let v = try nums(w, 1, 1);
+            icon.grid = v[0];
+            continue;
+        }
+        if (k == "tile") {
+            // The standard app tile: a squircle with a vertical gradient and a soft shadow
+            let p = new vector.Path();
+            p.squircle(TILE_X, TILE_X, TILE_SIZE, TILE_SIZE, TILE_CORNER);
+            let l = new_layer(p);
+            if (w.len() < 3) { return nil, error(f"vicon: line {n + 1}: tile needs two colours"); }
+            let g = vector.linear(0.0, TILE_X, 0.0, TILE_X + TILE_SIZE);
+            let e = add_stops(g, w, 1);
+            if (e != nil) { return nil, e; }
+            l.fill = g;
+            l.shadow = true;
+            l.sdx = 0.0;
+            l.sdy = 14.0;
+            l.sblur = 18.0;
+            l.scolor = u32(0x40000000);
+            icon.layers.push(l);
+            icon.tile = p;
+            cur = l;
+            continue;
+        }
+        if (int(k[0]) == 43) {          // '+': another contour for the current shape
+            if (cur == nil) { return nil, error(f"vicon: line {n + 1}: '+' before any shape"); }
+            let w2 = words(line.substr(1, line.len() - 1));
+            let ok, e = add_shape(cur.path, w2, line.substr(1, line.len() - 1));
+            if (e != nil) { return nil, error(f"vicon: line {n + 1}: {e}"); }
+            if (!ok) { return nil, error(f"vicon: line {n + 1}: unknown shape {w2[0]}"); }
+            continue;
+        }
+        let p = new vector.Path();
+        let is_shape, e = add_shape(p, w, line);
+        if (e != nil) { return nil, error(f"vicon: line {n + 1}: {e}"); }
+        if (is_shape) {
+            cur = new_layer(p);
+            icon.layers.push(cur);
+            continue;
+        }
+        if (cur == nil) { return nil, error(f"vicon: line {n + 1}: {k} before any shape"); }
+        if (k == "fill") {
+            let pt, pe = parse_paint(w, 1);
+            if (pe != nil) { return nil, error(f"vicon: line {n + 1}: {pe}"); }
+            cur.fill = pt;
+        } else if (k == "dark") {
+            let pt, pe = parse_paint(w, 1);
+            if (pe != nil) { return nil, error(f"vicon: line {n + 1}: {pe}"); }
+            cur.dark = pt;
+        } else if (k == "stroke") {
+            let v, ve = nums(w, 1, 1);
+            if (ve != nil) { return nil, error(f"vicon: line {n + 1}: {ve}"); }
+            let pt, pe = parse_paint(w, 2);
+            if (pe != nil) { return nil, error(f"vicon: line {n + 1}: {pe}"); }
+            cur.stroke_w = v[0];
+            cur.stroke = pt;
+        } else if (k == "shadow") {
+            let v, ve = nums(w, 1, 3);
+            if (ve != nil || w.len() < 5) { return nil, error(f"vicon: line {n + 1}: shadow dx dy blur colour"); }
+            let c, ce = parse_color(w[4]);
+            if (ce != nil) { return nil, error(f"vicon: line {n + 1}: {ce}"); }
+            cur.shadow = true;
+            cur.sdx = v[0];
+            cur.sdy = v[1];
+            cur.sblur = v[2];
+            cur.scolor = c;
+        } else if (k == "opacity") {
+            let v, ve = nums(w, 1, 1);
+            if (ve != nil) { return nil, error(f"vicon: line {n + 1}: {ve}"); }
+            cur.opacity = v[0];
+        } else if (k == "clip") {
+            cur.clip = true;
+        } else {
+            return nil, error(f"vicon: line {n + 1}: unknown word {k}");
+        }
+    }
+    return icon, nil;
+}
+
+pub func load(path: string) -> (Icon, error) {
+    let st = try os.stat(path);
+    let f = try os.open(path, "r");
+    let d = vector<byte>(int(st.size), byte(0));
+    let off = 0;
+    while (off < d.len()) {
+        let n = try f.read_into(d.span(off, d.len() - off));
+        if (n <= 0) { break; }
+        off += n;
+    }
+    f.close();
+    return parse(string(d.span()));
+}
+
+// ---- lookup and cache ----
+
+func exists(path: string) -> bool {
+    let _st, err = os.stat(path);
+    return err == nil;
+}
+
+// The file of an icon: `own` (a bundle's icon, may be ""), else the system icon of that name,
+// else the generic app icon; "" when there is none at all
+pub func find(name: string, own: string) -> string {
+    if (own.len() > 0 && exists(own)) { return own; }
+    let sys = f"{ICON_DIR}/{name}.vicon";
+    if (exists(sys)) { return sys; }
+    let generic = f"{ICON_DIR}/app.vicon";
+    if (exists(generic)) { return generic; }
+    return "";
+}
+
+// Drawn icons by file, size and appearance; parsed icons by file
+pub class Cache {
+    let icons: map<string, Icon>;
+    let pixels: map<string, vector<u32>>;
+
+    Cache() {
+        this.icons = map<string, Icon>();
+        this.pixels = map<string, vector<u32>>();
+    }
+
+    func icon(path: string) -> Icon {
+        if (this.icons.contains(path)) { return this.icons[path]; }
+        let ic, err = load(path);
+        if (err != nil) { ic = nil; }
+        this.icons[path] = ic;
+        return ic;
+    }
+
+    // size x size premultiplied pixels, or an empty vector if the file is missing or broken
+    func get(path: string, size: int, dark: bool) -> vector<u32> {
+        let key = f"{path}@{size}";
+        if (dark) { key = key + "d"; }
+        if (this.pixels.contains(key)) { return this.pixels[key]; }
+        let ic = this.icon(path);
+        let px = vector<u32>();
+        if (ic != nil) { px = ic.render(size, dark); }
+        this.pixels[key] = px;
+        return px;
+    }
+
+    // Forgets drawn sizes (after a scale change); parsed icons stay
+    func flush() { this.pixels = map<string, vector<u32>>(); }
+}

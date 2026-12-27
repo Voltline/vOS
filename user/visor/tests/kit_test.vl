@@ -208,7 +208,7 @@ func test_drawing() {
     check((c.px[2 * 400 + 2] & u32(0xffffff)) == u32(0x202020), "background drawn");
     let mx = (btn.frame.x + 4) * 2;
     let my = (btn.frame.y + btn.frame.h / 2) * 2;
-    check((c.px[my * 400 + mx] & u32(0xffffff)) == u32(0x0a84ff), f"button fill {c.px[my * 400 + mx]:x}");
+    check((c.px[my * 400 + mx] & u32(0xffffff)) == kit.light().accent, f"button fill {c.px[my * 400 + mx]:x}");
     // The label's text left some pixels lighter than the background
     let lit = 0;
     for (let y = lbl.frame.y * 2; y < (lbl.frame.y + lbl.frame.h) * 2; y += 1) {

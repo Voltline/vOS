@@ -1,0 +1,941 @@
+// vector - anti-aliased vector drawing on paint canvases: paths of lines and curves, filled with a
+// colour or a gradient, stroked, blurred, and masked. Icons (vicon.vl) and cursors are drawn
+// with it, at whatever size the screen needs.
+//
+//     import vector;
+//     let p = new vector.Path();
+//     p.move_to(10.0, 10.0); p.cubic_to(40.0, 0.0, 60.0, 40.0, 90.0, 10.0); p.close();
+//     p.squircle(0.0, 0.0, 100.0, 100.0, 22.0);          // or rect, circle, svg("M ... Z")
+//     vector.fill(c.px, c.w, c.h, p, vector.xform(2.0, 0.0, 0.0), vector.solid(u32(0xff3d8cff)));
+//
+// Pixels are premultiplied 0xAARRGGBB. Coverage is exact: each edge adds the signed area it
+// covers in every pixel of its rows (as font rasterizers do), so a fill has no sampling error.
+// Overlapping contours that wind the same way add up and clamp (non-zero); a contour that winds
+// the other way cuts a hole.
+
+extern "C" func sqrt(x: f64) -> f64;
+extern "C" func cbrt(x: f64) -> f64;
+extern "C" func exp(x: f64) -> f64;
+
+func root(v: f64) -> f64 {
+    let r: f64 = 0.0;
+    unsafe { r = sqrt(v); }
+    return r;
+}
+
+func ffloor(v: f64) -> f64 {
+    let i = f64(int(v));
+    if (i > v) { return i - 1.0; }
+    return i;
+}
+
+func fceil(v: f64) -> f64 {
+    let i = f64(int(v));
+    if (i < v) { return i + 1.0; }
+    return i;
+}
+
+func fabs(v: f64) -> f64 { if (v < 0.0) { return -v; } return v; }
+func fmin(a: f64, b: f64) -> f64 { if (a < b) { return a; } return b; }
+func fmax(a: f64, b: f64) -> f64 { if (a > b) { return a; } return b; }
+func imin(a: int, b: int) -> int { if (a < b) { return a; } return b; }
+func imax(a: int, b: int) -> int { if (a > b) { return a; } return b; }
+
+// ---- paths ----
+
+// Contours of points: curves are kept as they come and flattened when drawn, at the size drawn
+pub class Path {
+    // Commands: 0 move (x, y), 1 line (x, y), 2 quad (cx, cy, x, y), 3 cubic (c1, c2, p), 4 close
+    let ops: vector<int>;
+    let args: vector<f64>;
+    let cx: f64;            // the current point
+    let cy: f64;
+    let sx: f64;            // where the contour started
+    let sy: f64;
+
+    Path() {
+        this.ops = vector<int>();
+        this.args = vector<f64>();
+    }
+
+    func empty() -> bool { return this.ops.len() == 0; }
+
+    func move_to(x: f64, y: f64) {
+        this.ops.push(0);
+        this.args.push(x);
+        this.args.push(y);
+        this.cx = x;
+        this.cy = y;
+        this.sx = x;
+        this.sy = y;
+    }
+
+    func line_to(x: f64, y: f64) {
+        this.ops.push(1);
+        this.args.push(x);
+        this.args.push(y);
+        this.cx = x;
+        this.cy = y;
+    }
+
+    func quad_to(x1: f64, y1: f64, x: f64, y: f64) {
+        this.ops.push(2);
+        this.args.push(x1);
+        this.args.push(y1);
+        this.args.push(x);
+        this.args.push(y);
+        this.cx = x;
+        this.cy = y;
+    }
+
+    func cubic_to(x1: f64, y1: f64, x2: f64, y2: f64, x: f64, y: f64) {
+        this.ops.push(3);
+        this.args.push(x1);
+        this.args.push(y1);
+        this.args.push(x2);
+        this.args.push(y2);
+        this.args.push(x);
+        this.args.push(y);
+        this.cx = x;
+        this.cy = y;
+    }
+
+    func close() {
+        this.ops.push(4);
+        this.cx = this.sx;
+        this.cy = this.sy;
+    }
+
+    // Appends all of another path
+    func append(o: Path) {
+        let a = 0;
+        for (let i = 0; i < o.ops.len(); i += 1) {
+            let op = o.ops[i];
+            this.ops.push(op);
+            let n = op_args(op);
+            for (let k = 0; k < n; k += 1) { this.args.push(o.args[a + k]); }
+            a += n;
+        }
+        this.cx = o.cx;
+        this.cy = o.cy;
+        this.sx = o.sx;
+        this.sy = o.sy;
+    }
+
+    func rect(x: f64, y: f64, w: f64, h: f64) {
+        this.move_to(x, y);
+        this.line_to(x + w, y);
+        this.line_to(x + w, y + h);
+        this.line_to(x, y + h);
+        this.close();
+    }
+
+    // A rectangle with circular corners of radius r
+    func round_rect(x: f64, y: f64, w: f64, h: f64, r: f64) {
+        let rr = fmin(r, fmin(w, h) / 2.0);
+        if (rr <= 0.0) { this.rect(x, y, w, h); return; }
+        let k = 0.5522847498 * rr;
+        this.move_to(x + rr, y);
+        this.line_to(x + w - rr, y);
+        this.cubic_to(x + w - rr + k, y, x + w, y + rr - k, x + w, y + rr);
+        this.line_to(x + w, y + h - rr);
+        this.cubic_to(x + w, y + h - rr + k, x + w - rr + k, y + h, x + w - rr, y + h);
+        this.line_to(x + rr, y + h);
+        this.cubic_to(x + rr - k, y + h, x, y + h - rr + k, x, y + h - rr);
+        this.line_to(x, y + rr);
+        this.cubic_to(x, y + rr - k, x + rr - k, y, x + rr, y);
+        this.close();
+    }
+
+    // A rectangle whose corners are quarter superellipses |u|^3 + |v|^3 = 1 reaching r along
+    // each edge: the continuous-curvature corner the window frames and icon tiles use
+    func squircle(x: f64, y: f64, w: f64, h: f64, r: f64) {
+        let rr = fmin(r, fmin(w, h) / 2.0);
+        if (rr <= 0.0) { this.rect(x, y, w, h); return; }
+        let n = 12;
+        // Corner centres, clockwise from the top right, and the quadrant each one sweeps
+        let ccx: vector<f64> = [x + w - rr, x + w - rr, x + rr, x + rr];
+        let ccy: vector<f64> = [y + rr, y + h - rr, y + h - rr, y + rr];
+        let sgx: vector<f64> = [1.0, 1.0, -1.0, -1.0];
+        let sgy: vector<f64> = [-1.0, 1.0, 1.0, -1.0];
+        this.move_to(x + rr, y);
+        for (let c = 0; c < 4; c += 1) {
+            for (let i = 0; i <= n; i += 1) {
+                // t runs along the quarter: from the edge the corner starts on to the next one
+                let t = f64(i) / f64(n);
+                let a = t * 1.5707963267948966;
+                let u: f64 = 0.0;
+                let v: f64 = 0.0;
+                let ca = cosine(a);
+                let sa = sine(a);
+                unsafe {
+                    u = cbrt(sa * sa);
+                    v = cbrt(ca * ca);
+                }
+                // Top right: from (0, -1) to (1, 0); each corner is the same turned clockwise
+                let px: f64 = 0.0;
+                let py: f64 = 0.0;
+                if (c == 0 || c == 2) { px = u; py = v; } else { px = v; py = u; }
+                this.line_to(ccx[c] + sgx[c] * px * rr, ccy[c] + sgy[c] * py * rr);
+            }
+        }
+        this.close();
+    }
+
+    func ellipse(cx: f64, cy: f64, rx: f64, ry: f64) {
+        let kx = 0.5522847498 * rx;
+        let ky = 0.5522847498 * ry;
+        this.move_to(cx + rx, cy);
+        this.cubic_to(cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry);
+        this.cubic_to(cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy);
+        this.cubic_to(cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry);
+        this.cubic_to(cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy);
+        this.close();
+    }
+
+    func circle(cx: f64, cy: f64, r: f64) { this.ellipse(cx, cy, r, r); }
+
+    // The same circle wound the other way: inside another shape of this path it cuts a hole
+    func hole_circle(cx: f64, cy: f64, r: f64) {
+        let k = 0.5522847498 * r;
+        this.move_to(cx + r, cy);
+        this.cubic_to(cx + r, cy - k, cx + k, cy - r, cx, cy - r);
+        this.cubic_to(cx - k, cy - r, cx - r, cy - k, cx - r, cy);
+        this.cubic_to(cx - r, cy + k, cx - k, cy + r, cx, cy + r);
+        this.cubic_to(cx + k, cy + r, cx + r, cy + k, cx + r, cy);
+        this.close();
+    }
+
+    // SVG path data: M L H V C S Q T Z, absolute and relative; A (arcs) is not supported
+    func svg(d: string) -> error {
+        let p = new SvgReader(d);
+        let cmd = 0;
+        let lcx = 0.0;          // the last control point, for S and T
+        let lcy = 0.0;
+        let last = 0;
+        while (true) {
+            p.skip();
+            if (p.done()) { break; }
+            let ch = p.peek();
+            if (is_cmd(ch)) { cmd = ch; p.at += 1; }
+            else if (cmd == 0) { return error(f"vector: path data must start with a command at {p.at}"); }
+            let rel = cmd >= 97;
+            let up = cmd;
+            if (rel) { up = cmd - 32; }
+            let bx = 0.0;
+            let by = 0.0;
+            if (rel) { bx = this.cx; by = this.cy; }
+            if (up == 90) {             // Z
+                this.close();
+                last = 90;
+                cmd = 0;
+                continue;
+            }
+            if (up == 77) {             // M, then implicit L
+                let x = try p.num();
+                let y = try p.num();
+                this.move_to(bx + x, by + y);
+                if (rel) { cmd = 108; } else { cmd = 76; }
+            } else if (up == 76) {
+                let x = try p.num();
+                let y = try p.num();
+                this.line_to(bx + x, by + y);
+            } else if (up == 72) {
+                let x = try p.num();
+                this.line_to(bx + x, this.cy);
+            } else if (up == 86) {
+                let y = try p.num();
+                this.line_to(this.cx, by + y);
+            } else if (up == 67) {
+                let x1 = try p.num();
+                let y1 = try p.num();
+                let x2 = try p.num();
+                let y2 = try p.num();
+                let x = try p.num();
+                let y = try p.num();
+                this.cubic_to(bx + x1, by + y1, bx + x2, by + y2, bx + x, by + y);
+                lcx = bx + x2;
+                lcy = by + y2;
+            } else if (up == 83) {
+                let x2 = try p.num();
+                let y2 = try p.num();
+                let x = try p.num();
+                let y = try p.num();
+                let x1 = this.cx;
+                let y1 = this.cy;
+                if (last == 67 || last == 83) { x1 = 2.0 * this.cx - lcx; y1 = 2.0 * this.cy - lcy; }
+                this.cubic_to(x1, y1, bx + x2, by + y2, bx + x, by + y);
+                lcx = bx + x2;
+                lcy = by + y2;
+            } else if (up == 81) {
+                let x1 = try p.num();
+                let y1 = try p.num();
+                let x = try p.num();
+                let y = try p.num();
+                this.quad_to(bx + x1, by + y1, bx + x, by + y);
+                lcx = bx + x1;
+                lcy = by + y1;
+            } else if (up == 84) {
+                let x = try p.num();
+                let y = try p.num();
+                let x1 = this.cx;
+                let y1 = this.cy;
+                if (last == 81 || last == 84) { x1 = 2.0 * this.cx - lcx; y1 = 2.0 * this.cy - lcy; }
+                this.quad_to(x1, y1, bx + x, by + y);
+                lcx = x1;
+                lcy = y1;
+            } else {
+                return error(f"vector: unsupported path command {cmd}");
+            }
+            last = up;
+        }
+        return nil;
+    }
+}
+
+func op_args(op: int) -> int {
+    if (op == 0 || op == 1) { return 2; }
+    if (op == 2) { return 4; }
+    if (op == 3) { return 6; }
+    return 0;
+}
+
+func is_cmd(c: int) -> bool {
+    let u = c;
+    if (u >= 97) { u -= 32; }
+    return u == 77 || u == 76 || u == 72 || u == 86 || u == 67 || u == 83 || u == 81 || u == 84 || u == 90;
+}
+
+class SvgReader {
+    let s: string;
+    let at: int;
+
+    SvgReader(s: string) { this.s = s; }
+
+    func done() -> bool { return this.at >= this.s.len(); }
+    func peek() -> int { return int(this.s[this.at]); }
+
+    func skip() {
+        while (this.at < this.s.len()) {
+            let c = int(this.s[this.at]);
+            if (c == 32 || c == 44 || c == 9 || c == 10 || c == 13) { this.at += 1; } else { break; }
+        }
+    }
+
+    func num() -> (f64, error) {
+        this.skip();
+        let start = this.at;
+        let neg = false;
+        if (this.at < this.s.len() && (this.peek() == 45 || this.peek() == 43)) {
+            neg = this.peek() == 45;
+            this.at += 1;
+        }
+        let v = 0.0;
+        let digits = 0;
+        while (this.at < this.s.len() && this.peek() >= 48 && this.peek() <= 57) {
+            v = v * 10.0 + f64(this.peek() - 48);
+            this.at += 1;
+            digits += 1;
+        }
+        if (this.at < this.s.len() && this.peek() == 46) {
+            this.at += 1;
+            let f = 0.1;
+            while (this.at < this.s.len() && this.peek() >= 48 && this.peek() <= 57) {
+                v += f * f64(this.peek() - 48);
+                f /= 10.0;
+                this.at += 1;
+                digits += 1;
+            }
+        }
+        if (digits == 0) { return 0.0, error(f"vector: number expected at {start}"); }
+        if (neg) { v = -v; }
+        return v, nil;
+    }
+}
+
+// sin and cos for the squircle without libm's trigonometry: a short Taylor series on [0, pi/2]
+func sine(a: f64) -> f64 {
+    let a2 = a * a;
+    return a * (1.0 - a2 / 6.0 * (1.0 - a2 / 20.0 * (1.0 - a2 / 42.0 * (1.0 - a2 / 72.0 * (1.0 - a2 / 110.0)))));
+}
+
+func cosine(a: f64) -> f64 {
+    let a2 = a * a;
+    return 1.0 - a2 / 2.0 * (1.0 - a2 / 12.0 * (1.0 - a2 / 30.0 * (1.0 - a2 / 56.0 * (1.0 - a2 / 90.0))));
+}
+
+// ---- transforms ----
+
+// x' = s * x + dx, y' = s * y + dy: icons and cursors only scale and move
+pub struct Xform {
+    let s: f64;
+    let dx: f64;
+    let dy: f64;
+}
+
+pub func xform(s: f64, dx: f64, dy: f64) -> Xform { return Xform(s: s, dx: dx, dy: dy); }
+pub func identity() -> Xform { return Xform(s: 1.0, dx: 0.0, dy: 0.0); }
+
+// ---- paints ----
+
+// A colour, or a gradient through colour stops (offset 0..1, premultiplied ARGB)
+pub class Paint {
+    let kind: int;              // 0 solid, 1 linear, 2 radial
+    let color: u32;             // solid
+    let x0: f64;                // linear: from (x0, y0) to (x1, y1); radial: centre and radius
+    let y0: f64;
+    let x1: f64;
+    let y1: f64;
+    let r: f64;
+    let offs: vector<f64>;
+    let cols: vector<u32>;
+
+    Paint() {
+        this.offs = vector<f64>();
+        this.cols = vector<u32>();
+    }
+
+    func stop(off: f64, argb: u32) -> Paint {
+        this.offs.push(off);
+        this.cols.push(premul_argb(argb));
+        return this;
+    }
+
+    // The same paint in device space
+    func moved(x: Xform) -> Paint {
+        let p = new Paint();
+        p.kind = this.kind;
+        p.color = this.color;
+        p.x0 = this.x0 * x.s + x.dx;
+        p.y0 = this.y0 * x.s + x.dy;
+        p.x1 = this.x1 * x.s + x.dx;
+        p.y1 = this.y1 * x.s + x.dy;
+        p.r = this.r * x.s;
+        p.offs = this.offs;
+        p.cols = this.cols;
+        return p;
+    }
+
+    // The premultiplied colour at device point (px, py)
+    func at(px: f64, py: f64) -> u32 {
+        if (this.kind == 0) { return this.color; }
+        let t = 0.0;
+        if (this.kind == 1) {
+            let vx = this.x1 - this.x0;
+            let vy = this.y1 - this.y0;
+            let l2 = vx * vx + vy * vy;
+            if (l2 > 0.0) { t = ((px - this.x0) * vx + (py - this.y0) * vy) / l2; }
+        } else if (this.r > 0.0) {
+            let dx = px - this.x0;
+            let dy = py - this.y0;
+            t = root(dx * dx + dy * dy) / this.r;
+        }
+        return this.ramp(t);
+    }
+
+    func ramp(t: f64) -> u32 {
+        let n = this.offs.len();
+        if (n == 0) { return u32(0); }
+        if (t <= this.offs[0]) { return this.cols[0]; }
+        if (t >= this.offs[n - 1]) { return this.cols[n - 1]; }
+        for (let i = 1; i < n; i += 1) {
+            if (t <= this.offs[i]) {
+                let span = this.offs[i] - this.offs[i - 1];
+                let k = 256;
+                if (span > 0.0) { k = int((t - this.offs[i - 1]) / span * 256.0 + 0.5); }
+                return lerp_argb(this.cols[i - 1], this.cols[i], k);
+            }
+        }
+        return this.cols[n - 1];
+    }
+}
+
+pub func solid(argb: u32) -> Paint {
+    let p = new Paint();
+    p.color = premul_argb(argb);
+    return p;
+}
+
+pub func linear(x0: f64, y0: f64, x1: f64, y1: f64) -> Paint {
+    let p = new Paint();
+    p.kind = 1;
+    p.x0 = x0;
+    p.y0 = y0;
+    p.x1 = x1;
+    p.y1 = y1;
+    return p;
+}
+
+pub func radial(cx: f64, cy: f64, r: f64) -> Paint {
+    let p = new Paint();
+    p.kind = 2;
+    p.x0 = cx;
+    p.y0 = cy;
+    p.r = r;
+    return p;
+}
+
+// Straight 0xAARRGGBB to premultiplied
+pub func premul_argb(c: u32) -> u32 {
+    let a = (c >> 24) & 0xff;
+    if (a == 0xff) { return c; }
+    let r = ((c >> 16) & 0xff) * a / 255;
+    let g = ((c >> 8) & 0xff) * a / 255;
+    let b = (c & 0xff) * a / 255;
+    return (a << 24) | (r << 16) | (g << 8) | b;
+}
+
+// a + (b - a) * k / 256 on all four channels
+func lerp_argb(a: u32, b: u32, k: int) -> u32 {
+    let ka = u32(256 - k);
+    let kb = u32(k);
+    let rb = (((a & 0xff00ff) * ka + (b & 0xff00ff) * kb) >> 8) & 0xff00ff;
+    let ag = ((((a >> 8) & 0xff00ff) * ka + ((b >> 8) & 0xff00ff) * kb) >> 8) & 0xff00ff;
+    return (ag << 8) | rb;
+}
+
+// Premultiplied colour c at a further coverage k, 0..256
+func scale_argb(c: u32, k: int) -> u32 {
+    if (k >= 256) { return c; }
+    let kk = u32(k);
+    let rb = (((c & 0xff00ff) * kk) >> 8) & 0xff00ff;
+    let ag = ((((c >> 8) & 0xff00ff) * kk) >> 8) & 0xff00ff;
+    return (ag << 8) | rb;
+}
+
+// Premultiplied src over premultiplied dst
+pub func over(src: u32, dst: u32) -> u32 {
+    let a = int(src >> 24);
+    if (a == 255) { return src; }
+    if (src == 0) { return dst; }
+    let k = u32(256 - a - (a >> 7));
+    let rb = (((dst & 0xff00ff) * k) >> 8) & 0xff00ff;
+    let ag = ((((dst >> 8) & 0xff00ff) * k) >> 8) & 0xff00ff;
+    return ((ag << 8) | rb) + src;
+}
+
+// ---- coverage ----
+
+// Coverage of a path over a box of the canvas, 0..1 per pixel
+pub class Mask {
+    let x: int;                 // the box, in canvas pixels
+    let y: int;
+    let w: int;
+    let h: int;
+    let a: vector<f64>;         // w x h
+
+    func at(px: int, py: int) -> f64 {
+        let lx = px - this.x;
+        let ly = py - this.y;
+        if (lx < 0 || ly < 0 || lx >= this.w || ly >= this.h) { return 0.0; }
+        return this.a[ly * this.w + lx];
+    }
+}
+
+// Flattened, transformed edges of a path
+class Edges {
+    let pts: vector<f64>;       // x0, y0, x1, y1 per edge
+    let minx: f64;
+    let miny: f64;
+    let maxx: f64;
+    let maxy: f64;
+
+    Edges() {
+        this.pts = vector<f64>();
+        this.minx = 1e30;
+        this.miny = 1e30;
+        this.maxx = -1e30;
+        this.maxy = -1e30;
+    }
+
+    func add(x0: f64, y0: f64, x1: f64, y1: f64) {
+        this.pts.push(x0);
+        this.pts.push(y0);
+        this.pts.push(x1);
+        this.pts.push(y1);
+        this.minx = fmin(this.minx, fmin(x0, x1));
+        this.maxx = fmax(this.maxx, fmax(x0, x1));
+        this.miny = fmin(this.miny, fmin(y0, y1));
+        this.maxy = fmax(this.maxy, fmax(y0, y1));
+    }
+}
+
+// How many straight pieces a curve needs at this size: within 0.1 pixel of the curve
+func pieces(dev: f64) -> int {
+    let n = int(fceil(root(dev / 0.1 * 0.75)));
+    return imax(1, imin(n, 100));
+}
+
+// The path's contours as straight edges in device space; for fills every contour is closed,
+// for strokes only those the path closes
+func flatten(p: Path, x: Xform) -> Edges { return flatten_as(p, x, true); }
+
+func flatten_as(p: Path, x: Xform, close_all: bool) -> Edges {
+    let e = new Edges();
+    let a = 0;
+    let cx = 0.0;
+    let cy = 0.0;
+    let sx = 0.0;
+    let sy = 0.0;
+    let open = false;
+    for (let i = 0; i < p.ops.len(); i += 1) {
+        let op = p.ops[i];
+        if (op == 0) {
+            if (close_all && open && (cx != sx || cy != sy)) { e.add(cx, cy, sx, sy); }
+            cx = p.args[a] * x.s + x.dx;
+            cy = p.args[a + 1] * x.s + x.dy;
+            sx = cx;
+            sy = cy;
+            open = true;
+        } else if (op == 1) {
+            let nx = p.args[a] * x.s + x.dx;
+            let ny = p.args[a + 1] * x.s + x.dy;
+            e.add(cx, cy, nx, ny);
+            cx = nx;
+            cy = ny;
+        } else if (op == 2) {
+            let x1 = p.args[a] * x.s + x.dx;
+            let y1 = p.args[a + 1] * x.s + x.dy;
+            let x2 = p.args[a + 2] * x.s + x.dx;
+            let y2 = p.args[a + 3] * x.s + x.dy;
+            let dev = fabs(cx - 2.0 * x1 + x2) + fabs(cy - 2.0 * y1 + y2);
+            let n = pieces(dev);
+            let px = cx;
+            let py = cy;
+            for (let k = 1; k <= n; k += 1) {
+                let t = f64(k) / f64(n);
+                let mt = 1.0 - t;
+                let qx = mt * mt * cx + 2.0 * mt * t * x1 + t * t * x2;
+                let qy = mt * mt * cy + 2.0 * mt * t * y1 + t * t * y2;
+                e.add(px, py, qx, qy);
+                px = qx;
+                py = qy;
+            }
+            cx = x2;
+            cy = y2;
+        } else if (op == 3) {
+            let x1 = p.args[a] * x.s + x.dx;
+            let y1 = p.args[a + 1] * x.s + x.dy;
+            let x2 = p.args[a + 2] * x.s + x.dx;
+            let y2 = p.args[a + 3] * x.s + x.dy;
+            let x3 = p.args[a + 4] * x.s + x.dx;
+            let y3 = p.args[a + 5] * x.s + x.dy;
+            let dev = fmax(fabs(cx - 2.0 * x1 + x2) + fabs(cy - 2.0 * y1 + y2),
+                           fabs(x1 - 2.0 * x2 + x3) + fabs(y1 - 2.0 * y2 + y3));
+            let n = pieces(dev * 1.5);
+            let px = cx;
+            let py = cy;
+            for (let k = 1; k <= n; k += 1) {
+                let t = f64(k) / f64(n);
+                let mt = 1.0 - t;
+                let b0 = mt * mt * mt;
+                let b1 = 3.0 * mt * mt * t;
+                let b2 = 3.0 * mt * t * t;
+                let b3 = t * t * t;
+                let qx = b0 * cx + b1 * x1 + b2 * x2 + b3 * x3;
+                let qy = b0 * cy + b1 * y1 + b2 * y2 + b3 * y3;
+                e.add(px, py, qx, qy);
+                px = qx;
+                py = qy;
+            }
+            cx = x3;
+            cy = y3;
+        } else if (op == 4) {
+            if (cx != sx || cy != sy) { e.add(cx, cy, sx, sy); }
+            cx = sx;
+            cy = sy;
+        }
+        a += op_args(op);
+    }
+    if (close_all && open && (cx != sx || cy != sy)) { e.add(cx, cy, sx, sy); }
+    return e;
+}
+
+// Adds one edge's signed area to the accumulation rows (w + 2 columns each, x already relative)
+func accumulate(acc: vector<f64>, w: int, h: int, ax: f64, ay: f64, bx: f64, by: f64) {
+    if (ay == by) { return; }
+    let dir = 1.0;
+    let x0p = ax;
+    let y0p = ay;
+    let x1p = bx;
+    let y1p = by;
+    if (ay > by) { dir = -1.0; x0p = bx; y0p = by; x1p = ax; y1p = ay; }
+    if (y1p <= 0.0 || y0p >= f64(h)) { return; }
+    let dxdy = (x1p - x0p) / (y1p - y0p);
+    let x = x0p;
+    if (y0p < 0.0) { x -= y0p * dxdy; }
+    let ystart = imax(0, int(y0p));
+    let yend = imin(h, int(fceil(y1p)));
+    let stride = w + 2;
+    let xmax = f64(w) + 0.999;
+    for (let y = ystart; y < yend; y += 1) {
+        let row = y * stride;
+        let dy = fmin(f64(y + 1), y1p) - fmax(f64(y), y0p);
+        let xnext = x + dxdy * dy;
+        let d = dy * dir;
+        // Columns are shifted by one so that x = 0 lands in column 1 and nothing goes below 0
+        let xa = fmin(fmax(x, -0.999), xmax) + 1.0;
+        let xb = fmin(fmax(xnext, -0.999), xmax) + 1.0;
+        let lo = xa;
+        let hi = xb;
+        if (lo > hi) { lo = xb; hi = xa; }
+        let lof = ffloor(lo);
+        let loi = int(lof);
+        let hii = int(fceil(hi));
+        if (hii <= loi + 1) {
+            let xmf = 0.5 * (xa + xb) - lof;
+            acc[row + loi] += d - d * xmf;
+            if (loi + 1 < stride) { acc[row + loi + 1] += d * xmf; }
+        } else {
+            let s = 1.0 / (hi - lo);
+            let x0f = lo - lof;
+            let a0 = 0.5 * s * (1.0 - x0f) * (1.0 - x0f);
+            let x1f = hi - f64(hii) + 1.0;
+            let am = 0.5 * s * x1f * x1f;
+            acc[row + loi] += d * a0;
+            if (hii == loi + 2) {
+                acc[row + loi + 1] += d * (1.0 - a0 - am);
+            } else {
+                let a1 = s * (1.5 - x0f);
+                acc[row + loi + 1] += d * (a1 - a0);
+                for (let xi = loi + 2; xi < hii - 1; xi += 1) { acc[row + xi] += d * s; }
+                let a2 = a1 + f64(hii - loi - 3) * s;
+                acc[row + hii - 1] += d * (1.0 - a2 - am);
+            }
+            if (hii < stride) { acc[row + hii] += d * am; }
+        }
+        x = xnext;
+    }
+}
+
+// The coverage of a path drawn with transform x, within a canvas of cw x ch pixels
+pub func coverage(p: Path, x: Xform, cw: int, ch: int) -> Mask {
+    let m = new Mask();
+    let e = flatten(p, x);
+    if (e.pts.len() == 0) { m.a = vector<f64>(); return m; }
+    let x0 = imax(0, int(ffloor(e.minx)));
+    let y0 = imax(0, int(ffloor(e.miny)));
+    let x1 = imin(cw, int(fceil(e.maxx)) + 1);
+    let y1 = imin(ch, int(fceil(e.maxy)) + 1);
+    if (x1 <= x0 || y1 <= y0) { m.a = vector<f64>(); return m; }
+    let w = x1 - x0;
+    let h = y1 - y0;
+    let stride = w + 2;
+    let acc = vector<f64>(stride * h, 0.0);
+    let ox = f64(x0);
+    let oy = f64(y0);
+    for (let i = 0; i + 3 < e.pts.len(); i += 4) {
+        accumulate(acc, w, h, e.pts[i] - ox, e.pts[i + 1] - oy, e.pts[i + 2] - ox, e.pts[i + 3] - oy);
+    }
+    m.x = x0;
+    m.y = y0;
+    m.w = w;
+    m.h = h;
+    m.a = vector<f64>(w * h, 0.0);
+    for (let y = 0; y < h; y += 1) {
+        let sum = acc[y * stride];
+        let row = y * stride;
+        for (let xx = 0; xx < w; xx += 1) {
+            sum += acc[row + xx + 1];
+            let v = fabs(sum);
+            if (v > 1.0) { v = 1.0; }
+            m.a[y * w + xx] = v;
+        }
+    }
+    return m;
+}
+
+// ---- drawing ----
+
+// Lays paint over the canvas where the mask covers it, at opacity 0..1
+pub func paint_mask(px: vector<u32>, cw: int, ch: int, m: Mask, paint: Paint, opacity: f64) {
+    if (m.a.len() == 0) { return; }
+    let op = int(opacity * 256.0 + 0.5);
+    if (op <= 0) { return; }
+    for (let y = 0; y < m.h; y += 1) {
+        let cy = m.y + y;
+        if (cy < 0 || cy >= ch) { continue; }
+        for (let xx = 0; xx < m.w; xx += 1) {
+            let c = m.a[y * m.w + xx];
+            if (c <= 0.0) { continue; }
+            let cx = m.x + xx;
+            if (cx < 0 || cx >= cw) { continue; }
+            let k = int(c * f64(op) + 0.5);
+            if (k <= 0) { continue; }
+            let src = scale_argb(paint.at(f64(cx) + 0.5, f64(cy) + 0.5), k);
+            let at = cy * cw + cx;
+            px[at] = over(src, px[at]);
+        }
+    }
+}
+
+// Fills a path (in its own units, placed by x) with a paint given in the same units
+pub func fill(px: vector<u32>, cw: int, ch: int, p: Path, x: Xform, paint: Paint) {
+    fill_alpha(px, cw, ch, p, x, paint, 1.0);
+}
+
+pub func fill_alpha(px: vector<u32>, cw: int, ch: int, p: Path, x: Xform, paint: Paint, opacity: f64) {
+    paint_mask(px, cw, ch, coverage(p, x, cw, ch), paint.moved(x), opacity);
+}
+
+// The outline of a stroke `width` wide along the path, with round joins and caps, as a path of
+// pieces that all wind the same way (so their overlaps add up to full coverage, not holes)
+pub func stroke_path(p: Path, width: f64) -> Path {
+    let out = new Path();
+    let e = flatten_as(p, identity(), false);
+    let half = width / 2.0;
+    for (let i = 0; i + 3 < e.pts.len(); i += 4) {
+        let ax = e.pts[i];
+        let ay = e.pts[i + 1];
+        let bx = e.pts[i + 2];
+        let by = e.pts[i + 3];
+        let dx = bx - ax;
+        let dy = by - ay;
+        let l = root(dx * dx + dy * dy);
+        if (l <= 1e-9) { continue; }
+        let nx = -dy / l * half;
+        let ny = dx / l * half;
+        // A quad around the segment, wound like the circles (clockwise on screen)
+        out.move_to(ax - nx, ay - ny);
+        out.line_to(bx - nx, by - ny);
+        out.line_to(bx + nx, by + ny);
+        out.line_to(ax + nx, ay + ny);
+        out.close();
+        // Round joins and caps: a disc at every point
+        out.circle(bx, by, half);
+        if (i == 0) { out.circle(ax, ay, half); }
+    }
+    return out;
+}
+
+// Strokes an open or closed path. Pieces are clamped, so the stroke may be up to a few percent
+// heavier where its pieces' anti-aliased rims overlap.
+pub func stroke(px: vector<u32>, cw: int, ch: int, p: Path, x: Xform, width: f64, paint: Paint, opacity: f64) {
+    let s = stroke_path(open_contours(p), width);
+    paint_mask(px, cw, ch, coverage(s, x, cw, ch), paint.moved(x), opacity);
+}
+
+// A path with its closing edges written out as lines, so stroke_path draws them too
+func open_contours(p: Path) -> Path {
+    let o = new Path();
+    let a = 0;
+    for (let i = 0; i < p.ops.len(); i += 1) {
+        let op = p.ops[i];
+        if (op == 0) { o.move_to(p.args[a], p.args[a + 1]); }
+        else if (op == 1) { o.line_to(p.args[a], p.args[a + 1]); }
+        else if (op == 2) { o.quad_to(p.args[a], p.args[a + 1], p.args[a + 2], p.args[a + 3]); }
+        else if (op == 3) { o.cubic_to(p.args[a], p.args[a + 1], p.args[a + 2], p.args[a + 3], p.args[a + 4], p.args[a + 5]); }
+        else if (op == 4) { o.line_to(o.sx, o.sy); }
+        a += op_args(op);
+    }
+    return o;
+}
+
+// ---- masks and blur ----
+
+// Multiplies every pixel of the canvas by the mask's coverage (0 outside its box)
+pub func clip_to(px: vector<u32>, cw: int, ch: int, m: Mask) {
+    for (let y = 0; y < ch; y += 1) {
+        for (let x = 0; x < cw; x += 1) {
+            let at = y * cw + x;
+            if (px[at] == 0) { continue; }
+            let k = int(m.at(x, y) * 256.0 + 0.5);
+            px[at] = scale_argb(px[at], k);
+        }
+    }
+}
+
+// A box blur of radius r along rows, then columns, three times: close to a Gaussian of
+// sigma about r. Works on premultiplied pixels in place.
+pub func blur(px: vector<u32>, w: int, h: int, r: int) {
+    if (r <= 0 || w <= 0 || h <= 0) { return; }
+    let n = imax(w, h);
+    let tmp = vector<u32>(n, u32(0));
+    for (let pass = 0; pass < 3; pass += 1) {
+        for (let y = 0; y < h; y += 1) { box_line(px, y * w, 1, w, r, tmp); }
+        for (let x = 0; x < w; x += 1) { box_line(px, x, w, h, r, tmp); }
+    }
+}
+
+func box_line(px: vector<u32>, start: int, step: int, n: int, r: int, tmp: vector<u32>) {
+    let a = 0;
+    let rr = 0;
+    let g = 0;
+    let b = 0;
+    let win = 2 * r + 1;
+    // The window starts r pixels before the line, which count as transparent
+    for (let i = 0; i < r && i < n; i += 1) {
+        let p = px[start + i * step];
+        a += int(p >> 24);
+        rr += int((p >> 16) & 0xff);
+        g += int((p >> 8) & 0xff);
+        b += int(p & 0xff);
+    }
+    for (let i = 0; i < n; i += 1) {
+        let add = i + r;
+        if (add < n) {
+            let p = px[start + add * step];
+            a += int(p >> 24);
+            rr += int((p >> 16) & 0xff);
+            g += int((p >> 8) & 0xff);
+            b += int(p & 0xff);
+        }
+        tmp[i] = (u32(a / win) << 24) | (u32(rr / win) << 16) | (u32(g / win) << 8) | u32(b / win);
+        let sub = i - r;
+        if (sub >= 0) {
+            let p = px[start + sub * step];
+            a -= int(p >> 24);
+            rr -= int((p >> 16) & 0xff);
+            g -= int((p >> 8) & 0xff);
+            b -= int(p & 0xff);
+        }
+    }
+    for (let i = 0; i < n; i += 1) { px[start + i * step] = tmp[i]; }
+}
+
+// A soft shadow of a path: its shape in colour (straight ARGB, the alpha is the shadow's
+// strength), moved by (ox, oy) device pixels and blurred by radius r, laid under nothing: it is
+// drawn straight onto the canvas, so draw it before the shape itself.
+pub func shadow(px: vector<u32>, cw: int, ch: int, p: Path, x: Xform, ox: f64, oy: f64, r: int, argb: u32) {
+    let pad = 3 * r + 2;
+    let m = coverage(p, Xform(s: x.s, dx: x.dx + ox, dy: x.dy + oy), cw + 2 * pad, ch + 2 * pad);
+    if (m.a.len() == 0) { return; }
+    // Work in a layer the size of the shape's box plus the blur's reach
+    let lx = m.x - pad;
+    let ly = m.y - pad;
+    let lw = m.w + 2 * pad;
+    let lh = m.h + 2 * pad;
+    let layer = vector<u32>(lw * lh, u32(0));
+    let col = premul_argb(argb);
+    for (let y = 0; y < m.h; y += 1) {
+        for (let xx = 0; xx < m.w; xx += 1) {
+            let c = m.a[y * m.w + xx];
+            if (c > 0.0) { layer[(y + pad) * lw + xx + pad] = scale_argb(col, int(c * 256.0 + 0.5)); }
+        }
+    }
+    blur(layer, lw, lh, r);
+    for (let y = 0; y < lh; y += 1) {
+        let cy = ly + y;
+        if (cy < 0 || cy >= ch) { continue; }
+        for (let xx = 0; xx < lw; xx += 1) {
+            let cx = lx + xx;
+            if (cx < 0 || cx >= cw) { continue; }
+            let s = layer[y * lw + xx];
+            if (s == 0) { continue; }
+            let at = cy * cw + cx;
+            px[at] = over(s, px[at]);
+        }
+    }
+}
+
+// Lays a premultiplied sw x sh image over the canvas at (x, y), at opacity 0..256
+pub func compose(px: vector<u32>, cw: int, ch: int, src: vector<u32>, sw: int, sh: int, x: int, y: int, k: int) {
+    for (let yy = imax(0, -y); yy < sh && y + yy < ch; yy += 1) {
+        for (let xx = imax(0, -x); xx < sw && x + xx < cw; xx += 1) {
+            let s = src[yy * sw + xx];
+            if (s == 0) { continue; }
+            let at = (y + yy) * cw + x + xx;
+            px[at] = over(scale_argb(s, k), px[at]);
+        }
+    }
+}

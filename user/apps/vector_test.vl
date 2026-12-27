@@ -1,0 +1,100 @@
+// vector_test.vl - tests for the vector painter (vector.vl), PNG decoding (png.vl), vOS icons
+// (vicon.vl) and the design tokens (theme.vl), Phase 30 D1.
+import vector;
+import png;
+import vicon;
+import theme;
+
+extern "C" func exit(code: i32) -> void;
+
+func fail(msg: string) {
+    println("[TEST] vector_test: FAIL (" + msg + ")");
+    exit(1);
+}
+
+func near(a: f64, b: f64, tol: f64) -> bool { return a - b <= tol && b - a <= tol; }
+
+func hexval(c: int) -> int {
+    if (c >= 97) { return c - 87; }
+    return c - 48;
+}
+
+// A 5x3 RGBA PNG made with zlib: pixel (x, y) = (50x, 100y, 200), alpha 128 in column 2
+const TINY = "89504e470d0a1a0a0000000d49484452000000050000000308060000005b36c5f80000002f4944415478da15c8410d00300cc3c0602aa600198a6232abcd7b9c2c390977d470d6a2a44eb54e4bffc4a9e2b4e80112bf24e53f6659030000000049454e44ae426082";
+
+func main() {
+    // 1. Exact coverage: a square on half pixels has full insides, half edges, quarter corners
+    let px = vector<u32>(16 * 16, u32(0));
+    let sq = new vector.Path();
+    sq.rect(2.5, 2.5, 10.0, 10.0);
+    vector.fill(px, 16, 16, sq, vector.identity(), vector.solid(u32(0xffffffff)));
+    if (px[5 * 16 + 5] != u32(0xffffffff)) { fail(f"square inside {px[5 * 16 + 5]:x}"); }
+    if ((px[5 * 16 + 2] >> 24) != 0x7f) { fail(f"square edge {px[5 * 16 + 2]:x}"); }
+    if ((px[2 * 16 + 2] >> 24) != 0x3f) { fail(f"square corner {px[2 * 16 + 2]:x}"); }
+
+    // 2. A circle of radius 20 (10 at scale 2) covers pi * 400 pixels, within half a percent
+    let c = new vector.Path();
+    c.circle(25.0, 25.0, 10.0);
+    let m = vector.coverage(c, vector.xform(2.0, 0.0, 0.0), 100, 100);
+    let area = 0.0;
+    for (let i = 0; i < m.a.len(); i += 1) { area += m.a[i]; }
+    if (!near(area, 1256.6, 7.0)) { fail(f"circle area {area}"); }
+
+    // 3. A hole: a ring from a circle and a backwards circle leaves the middle empty
+    let ring = new vector.Path();
+    ring.circle(50.0, 50.0, 30.0);
+    ring.hole_circle(50.0, 50.0, 15.0);
+    let rm = vector.coverage(ring, vector.identity(), 100, 100);
+    if (rm.at(50, 50) > 0.01 || rm.at(50, 27) < 0.99) { fail(f"ring hole {rm.at(50, 50)} body {rm.at(50, 27)}"); }
+
+    // 4. SVG path data and an open stroke: the chevron's open side stays empty
+    let chev = new vector.Path();
+    let err = chev.svg("M10 10 l20 20 L10 50");
+    if (err != nil) { fail(f"svg: {err}"); }
+    let sp = vector<u32>(64 * 64, u32(0));
+    vector.stroke(sp, 64, 64, chev, vector.identity(), 4.0, vector.solid(u32(0xff000000)), 1.0);
+    if ((sp[30 * 64 + 30] >> 24) < 0xf0) { fail("stroke misses the chevron's tip"); }
+    if ((sp[30 * 64 + 10] >> 24) != 0) { fail("open stroke was closed"); }
+    if (chev.svg("M10 10 A 5 5 0 0 1 20 20") == nil) { fail("arcs should be refused"); }
+
+    // 5. Gradients: a linear ramp from black to white is mid-grey halfway
+    let g = vector.linear(0.0, 0.0, 100.0, 0.0);
+    g.stop(0.0, u32(0xff000000));
+    g.stop(1.0, u32(0xffffffff));
+    let mid = int(g.at(50.0, 0.0) & u32(0xff));
+    if (mid < 124 || mid > 132) { fail(f"gradient middle {mid}"); }
+
+    // 6. Blur keeps the total and spreads a dot
+    let b = vector<u32>(21 * 21, u32(0));
+    b[10 * 21 + 10] = u32(0xff000000);
+    vector.blur(b, 21, 21, 2);
+    if ((b[10 * 21 + 10] >> 24) == 0xff || (b[10 * 21 + 12] >> 24) == 0) { fail("blur did not spread"); }
+
+    // 7. PNG: colours, straight alpha, and size
+    let d = vector<byte>(TINY.len() / 2, byte(0));
+    for (let i = 0; i < d.len(); i += 1) { d[i] = byte(hexval(int(TINY[2 * i])) * 16 + hexval(int(TINY[2 * i + 1]))); }
+    let pic, perr = png.decode(d);
+    if (perr != nil) { fail(f"png: {perr}"); }
+    if (pic.w != 5 || pic.h != 3 || !pic.alpha) { fail(f"png size {pic.w}x{pic.h}"); }
+    if (pic.px[1 * 5 + 3] != u32(0xff9664c8)) { fail(f"png pixel {pic.px[1 * 5 + 3]:x}"); }
+    if (pic.px[2 * 5 + 2] != u32(0x6464c8c8) && pic.px[2 * 5 + 2] != u32(0x8064c8c8)) { fail(f"png alpha {pic.px[2 * 5 + 2]:x}"); }
+
+    // 8. vOS icons: the installed terminal icon draws, a broken one says where
+    let path = vicon.find("vterm", "");
+    if (path.len() == 0) { fail("no vterm icon installed"); }
+    let cache = new vicon.Cache();
+    let icon = cache.get(path, 64, false);
+    if (icon.len() != 64 * 64) { fail(f"vterm icon did not draw from {path}"); }
+    if ((icon[32 * 64 + 32] >> 24) != 0xff || icon[0] != u32(0)) { fail("vterm icon tile"); }
+    let _, perr2 = vicon.parse("vicon 1\ncircle 10 10\n");
+    if (perr2 == nil) { fail("a short circle should not parse"); }
+    if (vicon.find("no-such-program", "") != vicon.ICON_DIR + "/app.vicon") { fail("generic icon"); }
+
+    // 9. Design tokens: dark is darker, accents differ
+    let light = theme.palette(false, "blue");
+    let dark = theme.palette(true, "green");
+    if ((dark.window & u32(0xff)) >= (light.window & u32(0xff))) { fail("dark window not darker"); }
+    if (light.accent == dark.accent || !theme.is_dark("auto", 22) || theme.is_dark("auto", 12)) { fail("accent or auto"); }
+
+    println("[TEST] vector_test: PASS");
+}

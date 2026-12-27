@@ -1,0 +1,18 @@
+vicon 1
+# Terminal: a dark window with a prompt, soft-depth style (B)
+tile #4a4f5c #1b1d23
+rect 170 190 684 92 40
+  fill linear 0 190 0 282 #686e7c #525865
+  clip
+circle 230 236 17
+  fill #ff5f57
+circle 285 236 17
+  fill #febc2e
+circle 340 236 17
+  fill #28c840
+path M300 420 L430 512 L300 604
+  stroke 52 #e9ecf1
+  shadow 0 6 8 #00000060
+rect 470 576 210 50 25
+  fill #e9ecf1
+  shadow 0 6 8 #00000060

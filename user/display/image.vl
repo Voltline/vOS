@@ -1,7 +1,8 @@
-// image - reads pictures: binary PPM (P6) and uncompressed 24- and 32-bit BMP, as 0xRRGGBB
-// pixels. vview shows them; vdisplay draws the wallpaper with them.
+// image - reads pictures: PNG, binary PPM (P6) and uncompressed 24- and 32-bit BMP, as 0xRRGGBB
+// pixels (load_rgba() keeps transparency, premultiplied). vview shows them; vdisplay draws the wallpaper with them.
 
 import os;
+import png;
 
 pub class Image {
     let w: int;
@@ -88,10 +89,40 @@ func load_bmp(d: vector<byte>) -> (Image, error) {
     return img, nil;
 }
 
+// A PNG as 0xRRGGBB, laid over white where it is transparent (or kept premultiplied with alpha)
+func load_png(d: vector<byte>, keep_alpha: bool) -> (Image, error) {
+    let p = try png.decode(d);
+    let img = new Image();
+    img.w = p.w;
+    img.h = p.h;
+    img.px = p.px;
+    for (let i = 0; i < img.px.len(); i += 1) {
+        let c = img.px[i];
+        let a = (c >> 24) & 0xff;
+        if (a == 0xff) { if (!keep_alpha) { img.px[i] = c & u32(0xffffff); } continue; }
+        let r = ((c >> 16) & 0xff) * a / 255;
+        let g = ((c >> 8) & 0xff) * a / 255;
+        let b = (c & 0xff) * a / 255;
+        if (keep_alpha) { img.px[i] = (a << 24) | (r << 16) | (g << 8) | b; }
+        else { img.px[i] = ((r + 255 - a) << 16) | ((g + 255 - a) << 8) | (b + 255 - a); }
+    }
+    return img, nil;
+}
+
+// A picture with its transparency: premultiplied 0xAARRGGBB (opaque for PPM and BMP)
+pub func load_rgba(path: string) -> (Image, error) {
+    let d = try read_bytes(path);
+    if (png.is_png(d)) { return load_png(d, true); }
+    let img = try load_bytes(d);
+    for (let i = 0; i < img.px.len(); i += 1) { img.px[i] = img.px[i] | u32(0xff000000); }
+    return img, nil;
+}
+
 pub func load_bytes(d: vector<byte>) -> (Image, error) {
+    if (png.is_png(d)) { return load_png(d, false); }
     if (d.len() >= 2 && int(d[0]) == 80 && int(d[1]) == 54) { return load_ppm(d); }
     if (d.len() >= 2 && int(d[0]) == 66 && int(d[1]) == 77) { return load_bmp(d); }
-    return nil, error("not a PPM (P6) or BMP file");
+    return nil, error("not a PNG, PPM (P6) or BMP file");
 }
 
 pub func load(path: string) -> (Image, error) {

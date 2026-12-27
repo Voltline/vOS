@@ -109,6 +109,7 @@ CORE_COMMANDS = [
     "hexdump /home/renamed.txt",
     "calc 6 x 7",
     "/usr/vos/bin/anim_test",
+    "/usr/vos/bin/vector_test",
     "vlang_tool hello-vlang",
     "vlang_hello",
     "exit",
@@ -120,6 +121,7 @@ CORE_REQUIRED = [
     "[TEST] musl: PASS",
     "[TEST] vlang_hello: PASS",
     "[TEST] anim_test: PASS",
+    "[TEST] vector_test: PASS",
     "[TEST] visor_test: PASS",
     "[TEST] kit_test: PASS",
     "[TEST] ui_test: PASS",
@@ -753,18 +755,22 @@ def _screen_until(ready) -> tuple:
     return at
 
 
+# The light appearance's blue accent (theme.vl), which Visor's controls fill with
+ACCENT = "007aff"
+
+
 def todo_shot(_port: int) -> str:
     """visor_todo's window once its test has added two items and ticked one: a checked box and the
     Add button in the accent colour. With VOS_SMOKE_SHOTS set, the screen is kept as todo.ppm."""
     def has(at, color):
         return any(at(x, y) == color for x in range(0, 1280, 4) for y in range(0, 800, 4))
-    _screen_until(lambda at: has(at, "0a84ff"))
+    _screen_until(lambda at: has(at, ACCENT))
     time.sleep(2.5)         # the test types and ticks 0.8 s after start
-    at = _screen_until(lambda at: has(at, "0a84ff"))
+    at = _screen_until(lambda at: has(at, ACCENT))
     keep = os.environ.get("VOS_SMOKE_SHOTS")
     if keep:
         shutil.copy(os.path.join(os.path.dirname(QMP_PATH), "ws.ppm"), os.path.join(keep, "todo.ppm"))
-    return f"echo TODOSHOT={'ok' if has(at, '0a84ff') else 'missing'}\n"
+    return f"echo TODOSHOT={'ok' if has(at, ACCENT) else 'missing'}\n"
 
 
 def prefs_shot(_port: int) -> str:
@@ -786,11 +792,11 @@ def kit_shot(_port: int) -> str:
     With VOS_SMOKE_SHOTS set to a directory, the screen is kept there as kitdemo.ppm."""
     def has(at, color):
         return any(at(x, y) == color for x in range(0, 1280, 4) for y in range(0, 800, 4))
-    at = _screen_until(lambda at: has(at, "e9e9ee") and has(at, "0a84ff"))
+    at = _screen_until(lambda at: has(at, "e9e9ee") and has(at, ACCENT))
     keep = os.environ.get("VOS_SMOKE_SHOTS")
     if keep:
         shutil.copy(os.path.join(os.path.dirname(QMP_PATH), "ws.ppm"), os.path.join(keep, "kitdemo.ppm"))
-    ok = "ok" if has(at, "e9e9ee") and has(at, "0a84ff") else "missing"
+    ok = "ok" if has(at, "e9e9ee") and has(at, ACCENT) else "missing"
     return f"echo KITSHOT={ok}\n"
 
 

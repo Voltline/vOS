@@ -1,0 +1,164 @@
+// theme - the desktop's design tokens: colours for the light and dark appearance, the accent
+// colour, corner radii, spacing, type sizes and motion timings. Visor's controls, the shell and
+// the window server all read them here, so a setting changes them everywhere at once.
+//
+// Settings (desktop.conf): appearance = light | dark | auto (dark from 19:00 to 07:00),
+// accent = blue | purple | pink | red | orange | yellow | green | graphite.
+
+import settings;
+
+// ---- colours ----
+
+// One appearance's colours, 0xRRGGBB
+pub class Palette {
+    let dark: bool;
+    let window: u32;            // window and sheet backgrounds
+    let content: u32;           // lists, text views, grouped rows
+    let sidebar: u32;
+    let text: u32;
+    let secondary: u32;         // supporting text
+    let tertiary: u32;          // placeholders, disabled labels
+    let separator: u32;
+    let border: u32;            // control outlines
+    let control: u32;           // buttons, fields
+    let control_pressed: u32;
+    let accent: u32;
+    let accent_pressed: u32;
+    let accent_text: u32;       // text on the accent colour
+    let selection: u32;         // selected rows and text, a light wash of the accent
+    let red: u32;               // system colours for status and badges
+    let orange: u32;
+    let yellow: u32;
+    let green: u32;
+    let shadow_alpha: int;      // strength of soft shadows, 0-255
+}
+
+pub const ACCENTS = "blue purple pink red orange yellow green graphite";
+
+// The accent colour by name, in the light (dark = false) or dark appearance
+pub func accent_color(name: string, dark: bool) -> u32 {
+    let n = name.trim();
+    if (n == "purple") { if (dark) { return u32(0xbf5af2); } return u32(0xaf52de); }
+    if (n == "pink") { if (dark) { return u32(0xff375f); } return u32(0xff2d55); }
+    if (n == "red") { if (dark) { return u32(0xff453a); } return u32(0xff3b30); }
+    if (n == "orange") { if (dark) { return u32(0xff9f0a); } return u32(0xff9500); }
+    if (n == "yellow") { if (dark) { return u32(0xffd60a); } return u32(0xf5b800); }
+    if (n == "green") { if (dark) { return u32(0x30d158); } return u32(0x28b446); }
+    if (n == "graphite") { if (dark) { return u32(0x98989d); } return u32(0x8e8e93); }
+    if (dark) { return u32(0x0a84ff); }
+    return u32(0x007aff);
+}
+
+// a * k + b * (256 - k) per channel, k in 0..256
+pub func mix(a: u32, b: u32, k: int) -> u32 {
+    let ka = u32(k);
+    let kb = u32(256 - k);
+    let rb = (((a & 0xff00ff) * ka + (b & 0xff00ff) * kb) >> 8) & 0xff00ff;
+    let g = (((a & 0x00ff00) * ka + (b & 0x00ff00) * kb) >> 8) & 0x00ff00;
+    return rb | g;
+}
+
+pub func palette(dark: bool, accent: string) -> Palette {
+    let p = new Palette();
+    p.dark = dark;
+    p.accent = accent_color(accent, dark);
+    p.accent_text = u32(0xffffff);
+    if (accent.trim() == "yellow") { p.accent_text = u32(0x1d1d1f); }
+    if (!dark) {
+        p.window = u32(0xf5f5f7);
+        p.content = u32(0xffffff);
+        p.sidebar = u32(0xe8e8ed);
+        p.text = u32(0x1d1d1f);
+        p.secondary = u32(0x6e6e73);
+        p.tertiary = u32(0xaeaeb2);
+        p.separator = u32(0xd8d8dc);
+        p.border = u32(0xc7c7cc);
+        p.control = u32(0xffffff);
+        p.control_pressed = u32(0xe3e3e8);
+        p.accent_pressed = mix(u32(0x000000), p.accent, 40);
+        p.selection = mix(p.accent, u32(0xffffff), 52);
+        p.red = u32(0xff3b30);
+        p.orange = u32(0xff9500);
+        p.yellow = u32(0xffcc00);
+        p.green = u32(0x34c759);
+        p.shadow_alpha = 64;
+    } else {
+        p.window = u32(0x1e1e1e);
+        p.content = u32(0x2a2a2c);
+        p.sidebar = u32(0x262628);
+        p.text = u32(0xf5f5f7);
+        p.secondary = u32(0x98989d);
+        p.tertiary = u32(0x636366);
+        p.separator = u32(0x38383a);
+        p.border = u32(0x545458);
+        p.control = u32(0x3a3a3c);
+        p.control_pressed = u32(0x48484a);
+        p.accent_pressed = mix(u32(0xffffff), p.accent, 48);
+        p.selection = mix(p.accent, u32(0x1e1e1e), 90);
+        p.red = u32(0xff453a);
+        p.orange = u32(0xff9f0a);
+        p.yellow = u32(0xffd60a);
+        p.green = u32(0x30d158);
+        p.shadow_alpha = 110;
+    }
+    return p;
+}
+
+// Whether the appearance setting means dark at `hour` (0-23, local time)
+pub func is_dark(appearance: string, hour: int) -> bool {
+    let a = appearance.trim();
+    if (a == "dark") { return true; }
+    if (a == "auto") { return hour >= 19 || hour < 7; }
+    return false;
+}
+
+// The palette the settings ask for, at `hour` local time
+pub func from_settings(conf: map<string, string>, hour: int) -> Palette {
+    let appearance = "light";
+    if (conf.contains("appearance")) { appearance = conf["appearance"]; }
+    let accent = "blue";
+    if (conf.contains("accent")) { accent = conf["accent"]; }
+    return palette(is_dark(appearance, hour), accent);
+}
+
+// ---- sizes, in points ----
+
+pub const RADIUS_SMALL = 5;     // checkboxes, small buttons
+pub const RADIUS_CONTROL = 7;   // buttons, fields, pop-up menus
+pub const RADIUS_CARD = 10;     // grouped rows, popovers, menus
+pub const RADIUS_SHEET = 14;    // sheets and alerts
+
+pub const SPACE_XS = 4;
+pub const SPACE_S = 8;
+pub const SPACE_M = 12;
+pub const SPACE_L = 16;
+pub const SPACE_XL = 24;
+
+pub const TEXT_CAPTION = 11;
+pub const TEXT_BODY = 13;
+pub const TEXT_HEADLINE = 15;
+pub const TEXT_TITLE = 20;
+pub const TEXT_LARGE = 28;
+
+pub const ROW_HEIGHT = 32;      // a grouped settings row
+pub const CONTROL_HEIGHT = 24;  // a button or field
+pub const SIDEBAR_WIDTH = 220;
+
+// ---- motion, in milliseconds ----
+
+pub const QUICK_MS = 120;       // hovers, small state changes
+pub const STANDARD_MS = 240;    // menus, sheets, view changes
+pub const EMPHASIZED_MS = 400;  // login, lock, user switching
+pub const REDUCED_MS = 160;     // the cross-fade that replaces movement under Reduce Motion
+
+// How long a transition of `ms` takes when Reduce Motion is on: movement becomes a short fade
+pub func duration(ms: int, reduce_motion: bool) -> int {
+    if (reduce_motion) { return REDUCED_MS; }
+    return ms;
+}
+
+// Whether the settings ask to reduce motion
+pub func reduce_motion(conf: map<string, string>) -> bool {
+    if (!conf.contains("reduce_motion")) { return false; }
+    return settings.parse_bool(conf["reduce_motion"], false);
+}

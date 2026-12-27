@@ -29,6 +29,8 @@ The kernel has gone far; the desktop now needs a designed look and feel. This pl
 - **Theme tokens** in one module (`visor.theme`, used by Visor apps and by `vshell`/`vdisplay`): colours for light and dark, an accent colour, radii, spacing, type sizes, and the motion table below. A system-wide dark mode follows from it.
 - **Icon lookup:** bundles name their icon, `/usr/share/vos/icons/<id>.vicon` covers the system programs, and the Dock, `vfiles`, menus and the switcher all ask the same lookup.
 
+**Status (2026-12-27): D0 and D1 done.** `vector.vl` (exact signed-area coverage, curves, strokes, linear and radial gradients, masks, blur and shadows, SVG path data), `png.vl` (inflate, all colour types, palettes, tRNS, Adam7), `vicon.vl` (format, renderer, cache, lookup in `/usr/share/vos/icons`), `theme.vl` (palettes for both appearances, eight accents, radii, spacing, type and motion; Visor's light and dark themes now come from it), vector cursors drawn at the screen's scale, and `vector_test` in the core smoke group. The light appearance's accent is now `#007aff`.
+
 ## D2. The icon set
 
 Style **B, soft depth** (chosen 2026-12-27 from the samples in [icon-directions.html](icon-directions.html)): light, slightly rounded objects on a squircle tile, a top-left light, soft contact shadows and gentle gradients, closer to illustration than to a flat glyph. Rules for the whole set:

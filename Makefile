@@ -42,6 +42,7 @@ USER_FBTEST_ELF     := $(BUILD_DIR)/user_fbtest.elf
 USER_SDL_DEMO_ELF   := $(BUILD_DIR)/user_sdl_demo.elf
 # The window server (Phase 20 step 3), its client libraries, and demo clients
 DISPLAY_SRC         := $(wildcard $(USER_DIR)/display/*.vl)
+ICON_FILES          := $(wildcard $(USER_DIR)/share/icons/*.vicon)
 USER_VDISPLAY_ELF   := $(BUILD_DIR)/user_vdisplay.elf
 USER_WSDEMO_ELF     := $(BUILD_DIR)/user_wsdemo.elf
 USER_WSHELLO_ELF    := $(BUILD_DIR)/user_wshello.elf
@@ -122,6 +123,7 @@ USER_VSETTINGS_ELF  := $(BUILD_DIR)/user_vsettings.elf
 USER_VFILES_ELF     := $(BUILD_DIR)/user_vfiles.elf
 USER_VPREFS_ELF     := $(BUILD_DIR)/user_vprefs.elf
 USER_ANIM_TEST_ELF  := $(BUILD_DIR)/user_anim_test.elf
+USER_VECTOR_TEST_ELF := $(BUILD_DIR)/user_vector_test.elf
 USER_VEDIT_ELF      := $(BUILD_DIR)/user_vedit.elf
 USER_VMON_ELF       := $(BUILD_DIR)/user_vmon.elf
 USER_VSESSION_ELF   := $(BUILD_DIR)/user_vsession.elf
@@ -380,6 +382,7 @@ USER_ELFS := \
 	$(USER_VFILES_ELF) \
 	$(USER_VPREFS_ELF) \
 	$(USER_ANIM_TEST_ELF) \
+	$(USER_VECTOR_TEST_ELF) \
 	$(USER_VEDIT_ELF) \
 	$(USER_VMON_ELF) \
 	$(USER_VSESSION_ELF) \
@@ -748,6 +751,10 @@ $(USER_VPREFS_ELF): $(USER_DIR)/apps/vprefs.vl $(VISOR_SRC) $(DISPLAY_SRC) $(DIS
 	@mkdir -p $(dir $@)
 	$(VLANG_VOS) -I $(USER_DIR)/visor -I $(USER_DIR)/display $(USER_DIR)/apps/vprefs.vl -o $@ -lvosdisplay -lfreetype
 
+$(USER_VECTOR_TEST_ELF): $(USER_DIR)/apps/vector_test.vl $(DISPLAY_SRC) $(VLANGRT_LIB) $(VLANGC)
+	@mkdir -p $(dir $@)
+	$(VLANG_VOS) -I $(USER_DIR)/display $(USER_DIR)/apps/vector_test.vl -o $@ -lm
+
 $(USER_ANIM_TEST_ELF): $(USER_DIR)/apps/anim_test.vl $(USER_DIR)/display/anim.vl $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
 	$(VLANG_VOS) -I $(USER_DIR)/display $(USER_DIR)/apps/anim_test.vl -o $@ -lm
@@ -1035,7 +1042,7 @@ $(BUILD_DIR)/user_%.elf: $(USER_DIR)/apps/%.vl $(USER_DIR)/apps/cli.vl $(VLANGRT
 $(USER_VLANGC_ELF): $(LLVM_CORE_LIB) $(VLANG_COMPILER_SRC)
 	./toolchain/build_vlangc_target.sh $@
 
-$(DISK_IMG): $(USER_ELFS) $(USER_ETC) $(USER_DIR)/bundles/Lens.app/Info toolchain/mkvfs.py $(MIMALLOC_A) $(MIMALLOC_SO)
+$(DISK_IMG): $(USER_ELFS) $(USER_ETC) $(USER_DIR)/bundles/Lens.app/Info toolchain/mkvfs.py $(MIMALLOC_A) $(MIMALLOC_SO) $(ICON_FILES)
 	python3 toolchain/mkvfs.py -o $@ --size-mb 512 \
 		--file /sbin/init=$(USER_INIT_ELF) \
 		--file /sbin/launchd=$(USER_LAUNCHD_ELF) \
@@ -1119,6 +1126,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) $(USER_DIR)/bundles/Lens.app/Info toolchai
 		--file /usr/bin/desktop=$(USER_DIR)/display/desktop \
 		--mode /usr/bin/desktop=0755 \
 		--file /usr/share/vos/keymaps/us.map=$(USER_DIR)/display/keymaps/us.map \
+		--tree /usr/share/vos/icons=$(USER_DIR)/share/icons \
 		--file /usr/vos/bin/wsdemo=$(USER_WSDEMO_ELF) \
 		--file /usr/vos/bin/wshello=$(USER_WSHELLO_ELF) \
 		--file /usr/lib/libvosdisplay.a=$(DISPLAY_LIB) \
@@ -1181,6 +1189,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) $(USER_DIR)/bundles/Lens.app/Info toolchai
 		--file /usr/bin/vfiles=$(USER_VFILES_ELF) \
 		--file /usr/bin/vprefs=$(USER_VPREFS_ELF) \
 		--file /usr/vos/bin/anim_test=$(USER_ANIM_TEST_ELF) \
+		--file /usr/vos/bin/vector_test=$(USER_VECTOR_TEST_ELF) \
 		--file /usr/include/vos_anim.h=$(USER_DIR)/include/vos_anim.h \
 		--file /usr/bin/vedit=$(USER_VEDIT_ELF) \
 		--file /usr/bin/vmon=$(USER_VMON_ELF) \

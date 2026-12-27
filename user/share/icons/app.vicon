@@ -1,0 +1,26 @@
+vicon 1
+# A program without its own icon: a window on a light tile
+tile #f7f8fa #d8dce3
+rect 210 250 604 500 56
+  fill linear 0 250 0 750 #ffffff #eef1f5
+  shadow 0 10 18 #00000030
+rect 210 250 604 110 56
+  fill linear 0 250 0 360 #8fa2bd #6f839f
+  clip
+rect 210 330 604 30
+  fill linear 0 250 0 360 #8fa2bd #6f839f
+circle 290 305 18
+  fill #ffffff
+  opacity 0.85
+circle 345 305 18
+  fill #ffffff
+  opacity 0.6
+circle 400 305 18
+  fill #ffffff
+  opacity 0.4
+rect 280 430 300 36 18
+  fill #c9d1dc
+rect 280 500 460 36 18
+  fill #dde2e9
+rect 280 570 380 36 18
+  fill #dde2e9

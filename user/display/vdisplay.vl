@@ -15,6 +15,7 @@ import text;
 import image;
 import settings;
 import anim;
+import vector;
 
 extern "C" func lseek(fd: i32, offset: i64, whence: i32) -> i64;
 extern "C" func sqrt(x: f64) -> f64;
@@ -841,7 +842,7 @@ class Server {
         this.cursor_shape = shape;
         if (shape != proto.CURSOR_NONE) {
             let key = shape * 16 + this.m.scale;
-            if (!this.cursor_cache.contains(key)) { this.cursor_cache[key] = scale_cursor(cursor_image(shape), this.m.scale); }
+            if (!this.cursor_cache.contains(key)) { this.cursor_cache[key] = cursor_image(shape, this.m.scale); }
             let image = this.cursor_cache[key];
             unsafe { _, _ = sys.ioctl(this.fbfd, VOSFB_CURSOR_IMAGE, image.span().raw_ptr().addr()); }
         }
@@ -4331,99 +4332,77 @@ func edge_cursor(edges: int) -> int {
     return proto.CURSOR_ARROW;
 }
 
-// The cursor enlarged for a HiDPI screen; the images fit in 32x32
-func scale_cursor(image: vector<u32>, scale: int) -> vector<u32> {
-    if (scale <= 1) { return image; }
-    let out = vector<u32>(2 + 64 * 64, u32(0));
-    out[0] = image[0] * u32(scale);
-    out[1] = image[1] * u32(scale);
-    for (let y = 0; y < 64; y += 1) {
-        for (let x = 0; x < 64; x += 1) {
-            out[2 + y * 64 + x] = image[2 + (y / scale) * 64 + x / scale];
-        }
-    }
-    return out;
+// ---- cursor art: vector shapes on a 32-point square, drawn at the screen's scale ----
+
+// A point (u, v) along a direction at angle (cos c, sin s), around (cx, cy)
+func turned(p: vector.Path, first: bool, cx: f64, cy: f64, c: f64, s: f64, u: f64, v: f64) {
+    let x = cx + u * c - v * s;
+    let y = cy + u * s + v * c;
+    if (first) { p.move_to(x, y); } else { p.line_to(x, y); }
 }
 
-// A cursor for VOSFB_CURSOR_IMAGE: hot spot x and y, then 64x64 ARGB pixels
-func cursor_image(shape: int) -> vector<u32> {
-    let image = vector<u32>(2 + 64 * 64, u32(0));
-    if (shape >= CURSOR_EW) {
-        double_arrow(image, shape);
-        return image;
-    }
-    // 'X' black, 'o' white
-    let art: vector<string> = [];
-    let hx = 0;
-    let hy = 0;
+// The resize arrow along a direction: a shaft with a head at each end
+func double_arrow_path(c: f64, s: f64) -> vector.Path {
+    let p = new vector.Path();
+    let us: vector<f64> = [-9.5, -4.5, -4.5, 4.5, 4.5, 9.5, 4.5, 4.5, -4.5, -4.5];
+    let vs: vector<f64> = [0.0, -4.6, -1.3, -1.3, -4.6, 0.0, 4.6, 1.3, 1.3, 4.6];
+    for (let i = 0; i < us.len(); i += 1) { turned(p, i == 0, 16.0, 16.0, c, s, us[i], vs[i]); }
+    p.close();
+    return p;
+}
+
+func cursor_art(shape: int) -> (vector.Path, vector.Path, bool, f64, f64) {
+    // The body, thin marks drawn over it (may be empty), whether the body is white with a black
+    // rim (else black with a white rim), and the hot spot in points
+    let body = new vector.Path();
+    let marks = new vector.Path();
     if (shape == proto.CURSOR_TEXT) {
-        art = ["ooo ooo", "oXXoXXo", " ooXoo ", "  oXo  ", "  oXo  ", "  oXo  ", "  oXo  ", "  oXo  ", "  oXo  ",
-               "  oXo  ", "  oXo  ", "  oXo  ", "  oXo  ", " ooXoo ", "oXXoXXo", "ooo ooo"];
-        hx = 3;
-        hy = 8;
-    } else if (shape == proto.CURSOR_HAND) {
-        art = ["     XX          ", "    XooX         ", "    XooX         ", "    XooX         ",
-               "    XooXXX       ", "    XooXooXXX    ", "    XooXooXooXX  ", " XX XooXooXooXoX ",
-               "XooXXooooooooXooX", "XoooXoooooooooooX", " XooXoooooooooooX", "  XoXoooooooooooX",
-               "  XooooooooooooX ", "   XoooooooooooX ", "    XoooooooooX  ", "     XooooooooX  ",
-               "     XXXXXXXXXX  "];
-        hx = 6;
-        hy = 0;
-    } else {
-        art = ["o", "oo", "oXo", "oXXo", "oXXXo", "oXXXXo", "oXXXXXo", "oXXXXXXo", "oXXXXXXXo",
-               "oXXXXXXXXo", "oXXXXXXXXXo", "oXXXXXXooooo", "oXXXoXXo", "oXXooXXo", "oXo  oXXo",
-               "oo   oXXo", "o     oXXo", "      oXXo", "       oo"];
+        let _ = body.svg("M12.2 5.2 C14.4 5.2 15.4 5.9 16 7.2 C16.6 5.9 17.6 5.2 19.8 5.2 L19.8 6.9 C17.9 6.9 16.9 7.6 16.9 9.3 L16.9 22.7 C16.9 24.4 17.9 25.1 19.8 25.1 L19.8 26.8 C17.6 26.8 16.6 26.1 16 24.8 C15.4 26.1 14.4 26.8 12.2 26.8 L12.2 25.1 C14.1 25.1 15.1 24.4 15.1 22.7 L15.1 9.3 C15.1 7.6 14.1 6.9 12.2 6.9 Z");
+        return body, marks, false, 16.0, 16.0;
     }
-    image[0] = u32(hx);
-    image[1] = u32(hy);
-    for (let y = 0; y < art.len(); y += 1) {
-        let row = art[y];
-        for (let x = 0; x < row.len(); x += 1) {
-            let c = row.char_at(x);
-            if (c == 'X') { image[2 + y * 64 + x] = u32(0xff000000); }
-            else if (c == 'o') { image[2 + y * 64 + x] = u32(0xffffffff); }
-        }
+    if (shape == proto.CURSOR_HAND) {
+        let _ = body.svg("M12.2 4.2 C13.5 4.2 14.4 5.1 14.4 6.5 L14.4 13.2 C14.8 12.5 15.6 12.1 16.4 12.2 C17.4 12.3 18 13 18.1 13.8 C18.5 13.1 19.3 12.8 20.1 12.9 C21.1 13.1 21.6 13.8 21.7 14.6 C22.1 14.1 22.8 13.9 23.5 14.1 C24.4 14.4 24.9 15.2 24.9 16.2 L24.9 20.6 C24.9 24.6 22.4 27.6 18.4 27.6 L16.4 27.6 C13.8 27.6 12.1 26.5 10.7 24.6 L7.2 19.8 C6.5 18.8 6.7 17.6 7.6 17 C8.5 16.4 9.6 16.6 10.3 17.5 L10 17.2 L10 6.5 C10 5.1 10.9 4.2 12.2 4.2 Z");
+        let _ = marks.svg("M18.1 14.4 L18.1 19 M21.7 15.2 L21.7 19.4 M14.4 13.6 L14.4 18.8");
+        return body, marks, true, 12.2, 4.6;
+    }
+    if (shape == CURSOR_EW) { return double_arrow_path(1.0, 0.0), marks, false, 16.0, 16.0; }
+    if (shape == CURSOR_NS) { return double_arrow_path(0.0, 1.0), marks, false, 16.0, 16.0; }
+    if (shape == CURSOR_NWSE) { return double_arrow_path(0.7071, 0.7071), marks, false, 16.0, 16.0; }
+    if (shape == CURSOR_NESW) { return double_arrow_path(0.7071, -0.7071), marks, false, 16.0, 16.0; }
+    let _ = body.svg("M5 3.5 L5 22.6 L9.4 18.4 L12.4 25.4 L15.6 24 L12.7 17.2 L18.8 17.2 Z");
+    return body, marks, false, 5.0, 3.5;
+}
+
+// A cursor for VOSFB_CURSOR_IMAGE at `scale`: hot spot x and y, then 64x64 straight ARGB pixels
+func cursor_image(shape: int, scale: int) -> vector<u32> {
+    let image = vector<u32>(2 + 64 * 64, u32(0));
+    let body, marks, white, hx, hy = cursor_art(shape);
+    let k = f64(min(scale, 2));
+    let xf = vector.xform(k, 0.0, 0.0);
+    let px = vector<u32>(64 * 64, u32(0));
+    let rim = vector.stroke_path(body, 2.6);
+    rim.append(body);
+    // A soft shadow below, then the rim, then the body and its marks
+    vector.shadow(px, 64, 64, rim, xf, 0.0, 1.0 * k, int(1.5 * k + 0.5), u32(0x55000000));
+    let rim_color = u32(0xffffffff);
+    let body_color = u32(0xff000000);
+    if (white) { rim_color = u32(0xff000000); body_color = u32(0xffffffff); }
+    vector.fill(px, 64, 64, rim, xf, vector.solid(rim_color));
+    vector.fill(px, 64, 64, body, xf, vector.solid(body_color));
+    if (!marks.empty()) { vector.stroke(px, 64, 64, marks, xf, 1.1, vector.solid(rim_color), 1.0); }
+    image[0] = u32(int(hx * k + 0.5));
+    image[1] = u32(int(hy * k + 0.5));
+    // The hardware cursor takes straight alpha
+    for (let i = 0; i < 64 * 64; i += 1) {
+        let c = px[i];
+        let a = (c >> 24) & 0xff;
+        if (a == 0 || a == 0xff) { image[2 + i] = c; continue; }
+        let r = min(255, int(((c >> 16) & 0xff) * 255 / a));
+        let g = min(255, int(((c >> 8) & 0xff) * 255 / a));
+        let b = min(255, int((c & 0xff) * 255 / a));
+        image[2 + i] = (a << 24) | (u32(r) << 16) | (u32(g) << 8) | u32(b);
     }
     return image;
-}
-
-// The resize cursors: a black double-headed arrow with a white rim, centred on (12, 12)
-func double_arrow(image: vector<u32>, shape: int) {
-    image[0] = u32(12);
-    image[1] = u32(12);
-    let inside = vector<bool>(25 * 25, false);
-    for (let y = 0; y < 25; y += 1) {
-        for (let x = 0; x < 25; x += 1) {
-            let fx = f64(x - 12);
-            let fy = f64(y - 12);
-            let u = fx;
-            let v = fy;
-            if (shape == CURSOR_NS) { u = fy; v = fx; }
-            else if (shape == CURSOR_NWSE) { u = (fx + fy) * 0.7071; v = (fx - fy) * 0.7071; }
-            else if (shape == CURSOR_NESW) { u = (fx - fy) * 0.7071; v = (fx + fy) * 0.7071; }
-            let au = u;
-            if (au < 0.0) { au = -au; }
-            let av = v;
-            if (av < 0.0) { av = -av; }
-            let shaft = au <= 6.0 && av <= 1.0;
-            let head = au >= 5.0 && au <= 10.0 && av <= (10.0 - au) * 0.85 + 0.2;
-            inside[y * 25 + x] = shaft || head;
-        }
-    }
-    for (let y = 0; y < 25; y += 1) {
-        for (let x = 0; x < 25; x += 1) {
-            if (inside[y * 25 + x]) { image[2 + y * 64 + x] = u32(0xff000000); continue; }
-            let near = false;
-            for (let dy = -1; dy <= 1; dy += 1) {
-                for (let dx = -1; dx <= 1; dx += 1) {
-                    let nx = x + dx;
-                    let ny = y + dy;
-                    if (nx >= 0 && ny >= 0 && nx < 25 && ny < 25 && inside[ny * 25 + nx]) { near = true; }
-                }
-            }
-            if (near) { image[2 + y * 64 + x] = u32(0xffffffff); }
-        }
-    }
 }
 
 func new_desk() -> Desk {
