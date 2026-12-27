@@ -122,7 +122,8 @@ class Vterm {
         let h = this.win.height;
         let px = this.win.pixels();
         let t = this.t;
-        if (this.full_redraw) {
+        let full = this.full_redraw;
+        if (full) {
             px.span().fill(u32(BG));
             t.touch_all();
             this.full_redraw = false;
@@ -134,7 +135,7 @@ class Vterm {
             if (!t.dirty[y]) { continue; }
             t.dirty[y] = false;
             this.draw_row(px, w, h, y);
-            this.win.damage_rect(0, this.pad + y * this.chh, w, this.chh);
+            if (!full) { this.win.damage_rect(0, this.pad + y * this.chh, w, this.chh); }
         }
         this.cursor_row = t.cy;
         if (this.view > 0) { this.draw_scrollbar(px, w, h); }

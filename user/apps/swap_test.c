@@ -137,12 +137,16 @@ static int test_zpool_basic(void)
         fill_compressible_page(buf + i * PAGE_SZ, (uint32_t)i);
     }
 
+    long scanned = read_kv("/proc/vos/mm", "anon_scanned");
+    long freed = read_kv("/proc/vos/mm", "anon_freed");
     long comp_before = read_kv("/proc/vos/mm", "zpool_compresses");
     long decomp_before = read_kv("/proc/vos/mm", "zpool_decompresses");
     CHECK(comp_before >= 0 && decomp_before >= 0);
 
     CHECK(write_cmd("reclaim 2048\n") == 0);
 
+    CHECK(scanned >= 0 && read_kv("/proc/vos/mm", "anon_scanned") > scanned);
+    CHECK(freed >= 0 && read_kv("/proc/vos/mm", "anon_freed") > freed);
     long comp_after = read_kv("/proc/vos/mm", "zpool_compresses");
     long stored = read_kv("/proc/vos/mm", "zpool_stored_pages");
     long backing_kb = read_kv("/proc/vos/mm", "zpool_backing_kb");

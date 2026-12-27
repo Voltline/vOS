@@ -37,6 +37,9 @@ sysroot/
 *.exe
 *.out
 *.app
+!user/bundles/Lens.app/
+user/bundles/Lens.app/*
+!user/bundles/Lens.app/Info
 *.i*86
 *.x86_64
 *.hex

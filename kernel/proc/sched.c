@@ -787,6 +787,15 @@ void sched_switch_locked(void)
     }
     next->state = PROC_RUNNING;
     c->current = next;
+    if (prev == c->idle && next != prev) {
+        // A parked secondary can have a deferred maintenance tick. Never
+        // let its first runnable thread inherit the longer quantum.
+        uint64_t due = arch_time() + ARCH_TICK_INTERVAL;
+        if (due < c->next_tick) {
+            c->next_tick = due;
+            arm_timer_locked();
+        }
+    }
     c->resched = false;
     if (next != c->idle) {
         next->exec_start = monotonic_ns();
@@ -983,14 +992,20 @@ void proc_sched_yield(void)
     spin_unlock(&proc_lock);
 }
 
-int sched_wakeup_locked(uint64_t chan)
+int sched_wakeup_n_locked(uint64_t chan, uint32_t limit)
 {
     int n = 0;
     for_each_waiter(q, next, chan) {
+        if ((uint32_t)n == limit) break;
         sched_wake_locked(q, 0);
         n++;
     }
     return n;
+}
+
+int sched_wakeup_locked(uint64_t chan)
+{
+    return sched_wakeup_n_locked(chan, PROC_MAX);
 }
 
 int sched_sleep_locked(uint64_t chan, uint64_t deadline, bool intr)
@@ -1229,7 +1244,10 @@ static bool throttle_switch(const struct process *cur, uint64_t h)
 static void tick_rearm(struct cpu *c)
 {
     if (arch_time() >= c->next_tick) {
-        c->next_tick = arch_time() + ARCH_TICK_INTERVAL;
+        // The boot hart services network/GPU housekeeping. Idle secondary
+        // harts can coalesce up to ten ticks. Deadlines and IPIs still win.
+        bool parked = c->current == c->idle && smp_hartid() != smp_boot_hartid();
+        c->next_tick = arch_time() + ARCH_TICK_INTERVAL * (parked ? 10 : 1);
     }
     c->timer_at = NO_DEADLINE;
     arm_timer_locked();

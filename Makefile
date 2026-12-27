@@ -1035,7 +1035,7 @@ $(BUILD_DIR)/user_%.elf: $(USER_DIR)/apps/%.vl $(USER_DIR)/apps/cli.vl $(VLANGRT
 $(USER_VLANGC_ELF): $(LLVM_CORE_LIB) $(VLANG_COMPILER_SRC)
 	./toolchain/build_vlangc_target.sh $@
 
-$(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py $(MIMALLOC_A) $(MIMALLOC_SO)
+$(DISK_IMG): $(USER_ELFS) $(USER_ETC) $(USER_DIR)/bundles/Lens.app/Info toolchain/mkvfs.py $(MIMALLOC_A) $(MIMALLOC_SO)
 	python3 toolchain/mkvfs.py -o $@ --size-mb 512 \
 		--file /sbin/init=$(USER_INIT_ELF) \
 		--file /sbin/launchd=$(USER_LAUNCHD_ELF) \

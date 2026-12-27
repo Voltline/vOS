@@ -4,6 +4,7 @@
 
 #include "virtio_mmio.h"
 #include "kernel.h"
+#include "trace.h"
 #include "mm.h"
 #include "proc.h"
 #include "smp.h"
@@ -146,6 +147,7 @@ static void input_irq(void *arg)
     }
     spin_unlock(&d->lock);
     if (got) {
+        TRACE(TRACE_INPUT_BATCH, 0, 0, 0);
         virtio_mmio_notify(&d->vdev, 0);
         proc_wakeup_io(d);
     }

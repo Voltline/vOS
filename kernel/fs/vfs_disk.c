@@ -111,6 +111,7 @@ static uint8_t j_commit_buf[BLOCK_SIZE] __attribute__((aligned(4096)));
 static uint8_t j_replay_buf[BLOCK_SIZE] __attribute__((aligned(4096)));
 
 // Telemetry for /proc/vos/fs
+static uint64_t stat_journal_bios; // Descriptor + payload, excluding commit records
 static uint64_t stat_tx_commits = 0;
 static uint64_t stat_tx_blocks = 0;
 static uint64_t stat_checkpoints = 0;
@@ -644,22 +645,27 @@ int vfs_disk_commit(void)
         jd->crc32 = crc;
 
         // 1. Write descriptor + payload blocks to the journal ring.
-        if (blk_write_block(j_ring_base + (j_tail % j_ring_blocks), j_desc_buf) != 0) {
-            j_seq++;
-            err = -EIO;
-            break;
-        }
-        for (uint32_t i = 0; i < count; i++) {
-            uint32_t slot = (j_tail + 1 + i) % j_ring_blocks;
-            if (blk_write_block(j_ring_base + slot, meta_ptrs[i]) != 0) {
+        // The descriptor and payload share one durability barrier. Gather
+        // adjacent journal slots, splitting at the ring wrap and bio limit.
+        // Keep the commit record in its own write after the flush.
+        for (uint32_t i = 0; i <= count;) {
+            uint32_t slot = (j_tail + i) % j_ring_blocks;
+            uint32_t n = count + 1 - i;
+            if (n > j_ring_blocks - slot) n = j_ring_blocks - slot;
+            if (n > BLK_MAX_SEGS) n = BLK_MAX_SEGS;
+            const void *blocks[BLK_MAX_SEGS];
+            for (uint32_t k = 0; k < n; k++) {
+                blocks[k] = i + k == 0 ? j_desc_buf : meta_ptrs[i + k - 1];
+            }
+            if (blk_write_blocks(j_ring_base + slot, blocks, n) != 0) {
                 j_seq++;
                 err = -EIO;
                 break;
             }
+            stat_journal_bios++;
+            i += n;
         }
-        if (err != 0) {
-            break;
-        }
+        if (err != 0) break;
         err = blk_flush();
         if (err != 0) {
             j_seq++;
@@ -2649,6 +2655,7 @@ size_t vfs_disk_proc_status(char *buf, size_t max)
     pos = append_kv(buf, max, pos, "extents", has_extents ? 1 : 0);
     pos = append_kv(buf, max, pos, "reflink", has_reflink ? 1 : 0);
     pos = append_kv(buf, max, pos, "reflink_clones", stat_reflink_clones);
+    pos = append_kv(buf, max, pos, "journal_bios", stat_journal_bios);
     pos = append_kv(buf, max, pos, "tx_commits", stat_tx_commits);
     pos = append_kv(buf, max, pos, "tx_blocks", stat_tx_blocks);
     pos = append_kv(buf, max, pos, "checkpoints", stat_checkpoints);

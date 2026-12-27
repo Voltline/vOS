@@ -219,6 +219,42 @@ struct Rect {
     }
 }
 
+// Keep the old one-request path for dense updates. For sparse damage
+// fit the rectangles into four requests by paying the smallest extra
+// area at each merge. The caller still needs the original damage list.
+func flush_parts(damage: vector<Rect>) -> vector<Rect> {
+    if (damage.len() <= 1) { return damage; }
+    let all = damage[0];
+    let sum = 0;
+    for r in damage {
+        all = all.join(r);
+        sum += r.w * r.h;
+    }
+    if (all.w * all.h <= 2 * sum) { return [all]; }
+    if (damage.len() <= 4) { return damage; }
+    let parts: vector<Rect> = [];
+    for r in damage { parts.push(r); }
+    while (parts.len() > 4) {
+        let best = 2147483647;
+        let a = 0;
+        let b = 1;
+        for (let i = 0; i < parts.len(); i += 1) {
+            let x = parts[i];
+            for (let j = i + 1; j < parts.len(); j += 1) {
+                let y = parts[j];
+                let u = x.join(y);
+                let extra = u.w * u.h - x.w * x.h - y.w * y.h;
+                if (extra < best) { best = extra; a = i; b = j; }
+            }
+        }
+        parts[a] = parts[a].join(parts[b]);
+        parts.erase(b);
+        sum += best;
+        if (all.w * all.h <= 2 * sum) { return [all]; }
+    }
+    return parts;
+}
+
 // An ioctl whose result only matters as success or failure
 func ioctl(fd: int, request: u64, arg: u64) -> bool {
     let _, err = sys.ioctl(fd, request, arg);
@@ -631,6 +667,7 @@ class Server {
     let stat_start: i64;
     let stat_frames: int;
     let stat_pixels: int;
+    let stat_submitted: i64;   // pixels queued for 2D transfer, including gaps
     let stat_compose: i64;          // nanoseconds in compose()
     let stat_copy: i64;             // copying to the screen
     let stat_flush: i64;            // the pan ioctl that sends the frame to the display
@@ -2860,16 +2897,7 @@ class Server {
             }
             let t2 = sys.monotonic_ns();
             // Send only what changed to the display; older kernels send the whole screen on a pan
-            // One rectangle around all of it, unless that is mostly pixels that did not change
-            // (two far corners): then each of a few rectangles on its own
-            let all = Rect(x: 0, y: 0, w: 0, h: 0);
-            let sum = 0;
-            for r in this.damage {
-                all = all.join(r);
-                sum += r.w * r.h;
-            }
-            let parts: vector<Rect> = [all];
-            if (this.damage.len() > 1 && this.damage.len() <= 4 && all.w * all.h > 2 * sum) { parts = this.damage; }
+            let parts = flush_parts(this.damage);
             let flushed = true;
             for p in parts {
                 let fl = FbFlush(x: u32(p.x), y: u32(p.y), w: u32(p.w), h: u32(p.h), flags: VOSFB_FLUSH_ASYNC,
@@ -2877,6 +2905,7 @@ class Server {
                 let ok = false;
                 unsafe { ok = ioctl(this.fbfd, VOSFB_FLUSH, addr_of(fl).addr()); }
                 if (!ok) { flushed = false; break; }
+                if (this.stats) { this.stat_submitted += i64(p.w * p.h); }
             }
             if (!flushed) {
                 let var: FbVar;
@@ -3035,10 +3064,12 @@ class Server {
         let wc = this.stat_worst_compose / 1000;
         let wf = this.stat_worst_flush / 1000;
         let late = this.stat_late / 1000;
-        eprintln(f"vdisplay: stats fps={fps} compose_us={compose} copy_us={copy} flush_us={flush} commit_us={commit} worst_us={worst} (compose {wc}, flush {wf}) late_us={late} kpx={kpx}");
+        let sent = this.stat_submitted / n / 1000;
+        eprintln(f"vdisplay: stats fps={fps} compose_us={compose} copy_us={copy} flush_us={flush} commit_us={commit} worst_us={worst} (compose {wc}, flush {wf}) late_us={late} kpx={kpx} transfer2d_kpx={sent}");
         this.stat_start = now;
         this.stat_frames = 0;
         this.stat_pixels = 0;
+        this.stat_submitted = 0;
         this.stat_compose = 0;
         this.stat_copy = 0;
         this.stat_flush = 0;

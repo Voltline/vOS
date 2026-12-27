@@ -25,6 +25,11 @@ Numbers are in vOS's native range (same on RISC-V and AArch64):
   `WQ_EV_WAKE`, and `WQ_EV_CLOSED` notices along with `running`, `blocked`, `parked`, `target`,
   `registered`, `block_seq`, and `wake_seq`.
 
+A work notification wakes at most the requested number of sleepers. Unused credits stay
+available to a worker that parks after the notification. Closing the queue wakes every waiter.
+Registration and removal maintain a thread ID index under the scheduler lock, so an unrelated
+sleep or wake only searches one bucket.
+
 When a registered worker thread exits without unregistering, the kernel automatically removes it and
 rebalances concurrency if `running < target`.
 
