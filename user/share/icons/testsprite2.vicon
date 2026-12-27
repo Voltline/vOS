@@ -1,0 +1,21 @@
+vicon 1
+# Sprites: glossy balls bouncing
+tile #6e4fd6 #3a2a8a
+circle 380 600 150
+  fill radial 330 540 220 #ffe27a #f2a516
+  shadow 0 14 20 #00000055
+circle 640 420 120
+  fill radial 600 370 180 #9ff0ff #2fb6e6
+  shadow 0 14 20 #00000055
+circle 650 700 90
+  fill radial 620 670 130 #ff9fc0 #ea4f83
+  shadow 0 14 20 #00000055
+ellipse 330 520 50 30
+  fill #ffffff
+  opacity 0.55
+ellipse 605 360 40 24
+  fill #ffffff
+  opacity 0.55
+ellipse 625 650 30 18
+  fill #ffffff
+  opacity 0.55

@@ -1,0 +1,13 @@
+vicon 1
+# Vitra Cube: a lit cube floating over a night tile
+tile #2b3570 #121838
+ellipse 512 800 230 34
+  fill radial 512 800 230 #00000070 #00000000
+path M294.5 395 L512 520 L512 770 L294.5 645 Z
+  fill linear 294.5 0 512 0 #e8742c #c24e18
+path M512 520 L729.5 395 L729.5 645 L512 770 Z
+  fill linear 512 0 729.5 0 #f58a3a #d85f1e
+path M512 270 L729.5 395 L512 520 L294.5 395 Z
+  fill linear 0 270 0 520 #ffd29a #ffae5c
+path M294.5 395 L512 270 L729.5 395
+  stroke 6 #ffffff80

@@ -26,6 +26,8 @@ import paint;
 import settings;
 import anim;
 import menu;
+import vicon;
+import theme;
 
 extern "C" func waitpid(pid: i32, status: rawptr<i32>, options: i32) -> i32;
 extern "C" func sin(x: f64) -> f64;
@@ -266,6 +268,8 @@ class Shell {
     let icon_base: map<string, IconBitmap>;
     let font_cache: map<string, text.Font>;    // by face and pixel size: a Dock resize revisits sizes
     let icon_mag: map<string, IconBitmap>;
+    let vicons: vicon.Cache;        // parsed .vicon files, drawn into icon_base / icon_mag
+    let dark: bool;                 // the dark appearance: icons use their dark tiles
 
     func d_icon() -> int { return this.dock_size; }
     func d_pad_top() -> int { return settings.dock_pad_top(this.dock_size); }
@@ -1387,7 +1391,19 @@ class Shell {
         if (mag) { sz = this.mag_size(); mono = this.mono_mag; big = this.big_mag; }
         let c = this.canvas(sz, sz);
         c.clear(0);
-        draw_icon(c, mono, big, app, 0, 0, sz);
+        // A .vicon when there is one (the program's own, else the generic app icon), drawn a
+        // little larger than the square so its tile, which leaves room for a shadow, fills
+        // about as much of it as the old artwork did
+        let path = vicon.find(app, "");
+        let ic: vicon.Icon = nil;
+        if (path.len() > 0) { ic = this.vicons.icon(path); }
+        if (ic != nil) {
+            let side = f64(c.w) / 0.88;
+            let off = (side - f64(c.w)) / 2.0;
+            ic.draw(c.px, c.w, c.h, -off, -off * 0.6, side, this.dark);
+        } else {
+            draw_icon(c, mono, big, app, 0, 0, sz);
+        }
         let b = new IconBitmap();
         b.w = c.w;
         b.px = c.px;
@@ -1533,6 +1549,12 @@ class Shell {
                             if (!scale_changed) { let _ = this.reload_icon_fonts(); }
                         }
                         this.reduce_motion = settings.parse_bool(conf["reduce_motion"], false);
+                        let dark = dark_appearance(conf);
+                        if (dark != this.dark) {
+                            this.dark = dark;
+                            this.icon_base = map<string, IconBitmap>();
+                            this.icon_mag = map<string, IconBitmap>();
+                        }
                         for it in this.items { this.set_item_motion(it); }
                         for it in this.pinned { this.set_item_motion(it); }
                         let _ = this.sync_timezone();
@@ -1783,6 +1805,15 @@ func blit_icon(c: paint.Canvas, b: IconBitmap, x: f64, y: f64, size: f64, alpha:
     }
 }
 
+// Whether the settings ask for the dark appearance now
+func dark_appearance(conf: map<string, string>) -> bool {
+    let hour, err = parse_int(std.format_time(std.time(), "%H"));
+    if (err != nil) { hour = 12; }
+    let a = "light";
+    if (conf.contains("appearance")) { a = conf["appearance"]; }
+    return theme.is_dark(a, int(hour));
+}
+
 // ---- icons: original artwork, scaled proportionally to `icon` points ----
 // ---- icons: original artwork, scaled proportionally to `icon` points ----
 
@@ -1931,6 +1962,8 @@ func start() -> error {
     let _ = s.sync_timezone();
     let conf = settings.load(os.env("HOME"));
     s.reduce_motion = settings.parse_bool(conf["reduce_motion"], false);
+    s.vicons = new vicon.Cache();
+    s.dark = dark_appearance(conf);
     s.dock_size = settings.parse_dock_size(conf["dock_size"]);
     s.dock_last_saved = s.dock_size;
     s.load_dock();

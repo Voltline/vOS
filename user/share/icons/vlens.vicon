@@ -1,0 +1,16 @@
+vicon 1
+# Glass Lens: a magnifying glass on a deep blue tile
+tile #33508a #182545
+rect 0 0 1 1
+  fill #00000000
+path M596.4 525.7 L723.7 653 L653 723.7 L525.7 596.4 Z
+  fill linear 600 600 760 760 #3a3f48 #15171b
+  shadow 0 10 16 #00000060
+circle 440 440 232
+  fill linear 0 208 0 672 #f1f3f6 #8e96a3
+  shadow 0 12 22 #00000060
+circle 440 440 196
+  fill radial 380 360 300 #d9f3ffcc #4aa8e866
+path M300 360 Q330 270 430 250 Q360 300 340 390 Z
+  fill #ffffff
+  opacity 0.55

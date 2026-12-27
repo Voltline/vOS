@@ -1,0 +1,13 @@
+vicon 1
+# Files: a blue folder holding a sheet of paper
+tile #f5f7fa #d6dbe3 dark #4a4e57 #2a2c32
+path M232 338 Q232 296 274 296 L418 296 Q446 296 462 318 L486 350 L752 350 Q794 350 794 392 L794 700 L232 700 Z
+  fill linear 0 296 0 700 #3f95f2 #2a6fd6
+rect 268 372 488 300 18
+  fill linear 0 372 0 672 #ffffff #eef2f7
+  shadow 0 4 10 #00000030
+rect 212 430 600 330 46
+  fill linear 0 430 0 760 #86c4ff #3d8ff0
+  shadow 0 10 22 #1b4f9a55
+path M256 446 L768 446
+  stroke 8 #ffffff70

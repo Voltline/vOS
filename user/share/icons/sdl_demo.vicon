@@ -1,0 +1,12 @@
+vicon 1
+# SDL Demo: three coloured blocks, stacked
+tile #f6f7f9 #d7dbe2 dark #4a4e57 #2a2c32
+rect 250 470 260 260 40
+  fill linear 0 470 0 730 #5fa8ff #2a6fe0
+  shadow 0 10 18 #00000040
+rect 514 470 260 260 40
+  fill linear 0 470 0 730 #6fe08a #2fa64e
+  shadow 0 10 18 #00000040
+rect 382 230 260 260 40
+  fill linear 0 230 0 490 #ff8f70 #e24a3a
+  shadow 0 10 18 #00000040

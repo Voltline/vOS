@@ -1,0 +1,25 @@
+vicon 1
+# TextEdit: a page of text with a pencil across it
+tile #fbfbfc #dcdfe5 dark #4a4e57 #2a2c32
+path M262 196 L650 196 L762 308 L762 828 L262 828 Z
+  fill linear 0 196 0 828 #ffffff #f1f3f6
+  shadow 0 10 20 #00000038
+path M650 196 L762 308 L650 308 Z
+  fill linear 650 196 762 308 #e8ebf0 #c9ced6
+path M320 380 L600 380 M320 438 L700 438 M320 496 L660 496 M320 554 L700 554 M320 612 L540 612 M320 670 L680 670 M320 728 L620 728
+  stroke 22 #c3c9d2
+path M430 740 L493.7 644.8 L534.8 693.8 Z
+  fill linear 430 740 493.7 644.8 #f3d2a2 #d9a76a
+  shadow 0 8 14 #00000040
+path M430 740 L450.8 708.8 L464.3 724.9 Z
+  fill #3a3d42
+path M493.7 644.8 L708.2 464.8 L749.3 513.8 L534.8 693.8 Z
+  fill linear 493.7 644.8 534.8 693.8 #ffd25a #f29a1f
+  shadow 0 8 14 #00000040
+path M507.4 661.1 L721.9 481.1 L735.6 497.5 L521.1 677.5 Z
+  fill #ffe48a
+  opacity 0.6
+path M706.9 463.3 L745.2 431.1 L788.9 483.2 L750.6 515.4 Z
+  fill linear 706.9 463.3 750.6 515.4 #e9ecf0 #9aa1ab
+path M746.5 432.7 L784.8 400.5 L798.9 401.8 L827.2 435.5 L825.9 449.5 L787.6 481.7 Z
+  fill linear 746.5 432.7 787.6 481.7 #ffa0b0 #f0607a

@@ -1,0 +1,19 @@
+vicon 1
+# Preview: a photo in a white frame over a tilted one
+tile #f7f8fa #d9dde4 dark #4a4e57 #2a2c32
+path M218.8 343.7 L736.4 261.7 L798.9 656.8 L281.4 738.8 Z
+  fill #ffffff
+  shadow 0 8 16 #00000035
+path M246.3 363.6 L716.4 289.2 L771.5 636.8 L301.3 711.3 Z
+  fill linear 0 324 0 676 #ffb36b #ef6b4a
+rect 232 330 560 420 10
+  fill #ffffff
+  shadow 0 12 22 #00000040
+rect 260 358 504 364 4
+  fill linear 0 358 0 722 #6cc3ff #cdeaff
+circle 660 450 44
+  fill radial 650 440 60 #fff7c2 #ffd34d
+path M260 722 L260 610 Q340 540 430 600 Q520 660 600 590 Q680 520 764 580 L764 722 Z
+  fill linear 0 540 0 722 #5cc46b #2f8f45
+path M260 722 L260 660 Q360 620 470 670 Q570 712 764 650 L764 722 Z
+  fill linear 0 620 0 722 #3fa654 #23753a

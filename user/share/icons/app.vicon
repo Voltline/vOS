@@ -1,6 +1,6 @@
 vicon 1
 # A program without its own icon: a window on a light tile
-tile #f7f8fa #d8dce3
+tile #f7f8fa #d8dce3 dark #4a4e57 #2a2c32
 rect 210 250 604 500 56
   fill linear 0 250 0 750 #ffffff #eef1f5
   shadow 0 10 18 #00000030

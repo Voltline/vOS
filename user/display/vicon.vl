@@ -3,7 +3,7 @@
 //
 //     vicon 1
 //     grid 1024                               # design units of the square (default 1024)
-//     tile #f6f7f9 #d9dde4                    # the standard tile: squircle, gradient, shadow
+//     tile #f6f7f9 #d9dde4 dark #4a4d55 #2a2c31   # the standard tile (and its dark version)
 //     path M300 400 L724 400 L724 700 Z       # a shape starts a layer ...
 //       fill linear 0 400 0 700 #5cb2ff #1e88f0
 //       stroke 8 #ffffff80                    # ... and attributes follow it
@@ -276,10 +276,24 @@ pub func parse(src: string) -> (Icon, error) {
             p.squircle(TILE_X, TILE_X, TILE_SIZE, TILE_SIZE, TILE_CORNER);
             let l = new_layer(p);
             if (w.len() < 3) { return nil, error(f"vicon: line {n + 1}: tile needs two colours"); }
+            // tile TOP BOTTOM [dark TOP BOTTOM]: the second pair is the dark appearance's tile
+            let light_w = vector<string>();
+            let dark_w = vector<string>();
+            let in_dark = false;
+            for (let i = 0; i < w.len(); i += 1) {
+                if (w[i] == "dark") { in_dark = true; dark_w.push("tile"); continue; }
+                if (in_dark) { dark_w.push(w[i]); } else { light_w.push(w[i]); }
+            }
             let g = vector.linear(0.0, TILE_X, 0.0, TILE_X + TILE_SIZE);
-            let e = add_stops(g, w, 1);
+            let e = add_stops(g, light_w, 1);
             if (e != nil) { return nil, e; }
             l.fill = g;
+            if (dark_w.len() > 1) {
+                let dg = vector.linear(0.0, TILE_X, 0.0, TILE_X + TILE_SIZE);
+                let de = add_stops(dg, dark_w, 1);
+                if (de != nil) { return nil, de; }
+                l.dark = dg;
+            }
             l.shadow = true;
             l.sdx = 0.0;
             l.sdy = 14.0;
