@@ -29,6 +29,87 @@ static uint32_t f2u(float f)
     return u;
 }
 
+static int test_validation(int fd, uint32_t res_id, uint32_t w, uint32_t h)
+{
+    // Overflowing width*height*4 with backing_size == 0
+    struct vosgpu_res_create rc = {0};
+    rc.target = PIPE_TEXTURE_2D;
+    rc.format = VIRGL_FORMAT_B8G8R8A8_UNORM;
+    rc.width = 0x80000000U;
+    rc.height = 0x80000000U;
+    rc.depth = 1;
+    if (ioctl(fd, VOSGPU_RES_CREATE, &rc) == 0 || errno != EINVAL) {
+        printf("gpu3d_test: FAIL (res_create overflow expected EINVAL, got errno=%d)\n", errno);
+        return 1;
+    }
+
+    // Excessive backing_size
+    memset(&rc, 0, sizeof(rc));
+    rc.target = PIPE_TEXTURE_2D;
+    rc.format = VIRGL_FORMAT_B8G8R8A8_UNORM;
+    rc.width = 16;
+    rc.height = 16;
+    rc.depth = 1;
+    rc.backing_size = UINT64_MAX;
+    if (ioctl(fd, VOSGPU_RES_CREATE, &rc) == 0 || errno != EINVAL) {
+        printf("gpu3d_test: FAIL (res_create UINT64_MAX expected EINVAL, got errno=%d)\n", errno);
+        return 1;
+    }
+
+    // Destroy resource ID 0
+    uint32_t bad_id = 0;
+    if (ioctl(fd, VOSGPU_RES_DESTROY, &bad_id) == 0 || errno != ENOENT) {
+        printf("gpu3d_test: FAIL (destroy 0 expected ENOENT, got errno=%d)\n", errno);
+        return 1;
+    }
+
+    // Out-of-bounds transfer box
+    struct vosgpu_transfer tr = {0};
+    tr.res_id = res_id;
+    tr.x = w - 1;
+    tr.y = 0;
+    tr.w = 2;
+    tr.h = 1;
+    tr.d = 1;
+    tr.stride = w * 4;
+    if (ioctl(fd, VOSGPU_TRANSFER_TO_HOST, &tr) == 0 || errno != EINVAL) {
+        printf("gpu3d_test: FAIL (oob box expected EINVAL, got errno=%d)\n", errno);
+        return 1;
+    }
+
+    // Out-of-bounds mip level
+    memset(&tr, 0, sizeof(tr));
+    tr.res_id = res_id;
+    tr.level = 1;
+    tr.w = 1;
+    tr.h = 1;
+    tr.d = 1;
+    if (ioctl(fd, VOSGPU_TRANSFER_TO_HOST, &tr) == 0 || errno != EINVAL) {
+        printf("gpu3d_test: FAIL (oob level expected EINVAL, got errno=%d)\n", errno);
+        return 1;
+    }
+
+    // Out-of-bounds offset
+    memset(&tr, 0, sizeof(tr));
+    tr.res_id = res_id;
+    tr.w = 1;
+    tr.h = 1;
+    tr.d = 1;
+    tr.offset = 1024 * 1024;
+    if (ioctl(fd, VOSGPU_TRANSFER_TO_HOST, &tr) == 0 || errno != EINVAL) {
+        printf("gpu3d_test: FAIL (oob offset expected EINVAL, got errno=%d)\n", errno);
+        return 1;
+    }
+    (void)h;
+
+    // NULL pointer for VOSGPU_WAIT_FENCE
+    if (ioctl(fd, VOSGPU_WAIT_FENCE, NULL) == 0 || errno != EFAULT) {
+        printf("gpu3d_test: FAIL (wait_fence NULL expected EFAULT, got errno=%d)\n", errno);
+        return 1;
+    }
+    return 0;
+}
+
 int main(void)
 {
     int fd = open("/dev/vosgpu", O_RDWR);
@@ -146,14 +227,15 @@ int main(void)
             bad++;
         }
     }
+    int val_fail = test_validation(fd, rc.res_id, W, H);
     munmap(px, rc.mapped_size);
     ioctl(fd, VOSGPU_RES_DESTROY, &rc.res_id);
     close(fd);
 
-    if (bad) {
-        printf("gpu3d_test: FAIL (%d bad pixels)\n", bad);
+    if (bad || val_fail) {
+        printf("gpu3d_test: FAIL (%d bad pixels, val_fail=%d)\n", bad, val_fail);
         return 1;
     }
-    printf("[TEST] gpu3d_test: PASS (virgl clear 64x64 BGRA ok)\n");
+    printf("[TEST] gpu3d_test: PASS (virgl clear 64x64 BGRA + validation ok)\n");
     return 0;
 }
