@@ -14,6 +14,8 @@ import paint;
 import vector;
 import vicon;
 import image;
+import anim;
+import theme;
 
 // vsession (docs/display-protocol.md, "Sessions"), on object 1
 const SESS_LIST_USERS = 0;
@@ -74,6 +76,19 @@ class Greeter {
     let mid: text.Font;             // the initials of users not chosen
     let name: text.Font;
     let small: text.Font;
+    // Motion (D3): the password dots grow in and shrink out, a wrong password shakes the field,
+    // a spinner shows while checking, the caret blinks, and the clock and users come in when
+    // the screen is shown
+    let dots: vector<anim.Spring>;          // one a character typed, 0..1 its size
+    let gone: vector<anim.Spring>;          // dots shrinking out after a delete
+    let gone_at: vector<int>;               // ... and where they were
+    let shake_t: f64;                       // 0..1 while shaking, 1 at rest
+    let intro_t: f64;                       // 0..1 while coming in, 1 at rest
+    let sizes: map<string, anim.Spring>;    // each user's picture size, in points
+    let caret_since: i64;                   // ms: the caret is shown for the first half of each second from here
+    let caret_shown: bool;
+    let last_ns: i64;
+    let reduce_motion: bool;
 
     // ---- vsession ----
 
@@ -148,6 +163,8 @@ class Greeter {
             let text = r.next_text();
             this.busy = false;
             this.clear_password();
+            this.shake_t = 0.0;
+            if (this.reduce_motion) { this.shake_t = 1.0; }
             this.message = "Incorrect password";
             if (text != "" && text != "incorrect password") { this.message = capitalized(text); }
             return true;
@@ -167,6 +184,7 @@ class Greeter {
             this.busy = false;
             this.clear_password();
             this.message = "";
+            this.start_intro();
             let _ = this.request(new proto.Message(proto.DISPLAY, SESS_LIST_USERS));
             this.selected = this.pick(this.locked);
             return true;
@@ -189,6 +207,25 @@ class Greeter {
     func clear_password() {
         this.password.span().fill(byte(0));
         this.password = [];
+        for (let i = 0; i < this.dots.len() && i < 22; i += 1) { this.drop_dot(i); }
+        this.dots = [];
+        this.caret_since = now_ms();
+    }
+
+    // Dot i shrinks out from where it is
+    func drop_dot(i: int) {
+        let d = this.dots[i];
+        if (this.reduce_motion) { return; }
+        let g = new anim.Spring(d.value, anim.spring_snappy());
+        g.set_target(0.0);
+        this.gone.push(g);
+        this.gone_at.push(i);
+    }
+
+    func start_intro() {
+        this.intro_t = 0.0;
+        if (this.reduce_motion) { this.intro_t = 1.0; }
+        this.last_ns = 0;
     }
 
     func log_in() {
@@ -208,7 +245,15 @@ class Greeter {
         if (code == KEY_ENTER) { this.log_in(); return true; }
         if (code == KEY_ESC) { this.clear_password(); this.message = ""; return true; }
         if (code == KEY_BACKSPACE) {
-            if (this.password.len() > 0) { this.password.erase(this.password.len() - 1); }
+            if (this.password.len() > 0) {
+                this.password.erase(this.password.len() - 1);
+                let last = this.dots.len() - 1;
+                if (last >= 0) {
+                    if (last < 22) { this.drop_dot(last); }
+                    this.dots.erase(last);
+                }
+            }
+            this.caret_since = now_ms();
             return true;
         }
         if ((code == KEY_LEFT || code == KEY_RIGHT) && this.locked == "" && this.users.len() > 1) {
@@ -221,7 +266,11 @@ class Greeter {
         }
         if (ch >= 32 && ch < 127 && this.password.len() < 120) {
             this.password.push(byte(ch));
+            let d = new anim.Spring(0.0, anim.spring_bouncy());
+            if (this.reduce_motion) { d.snap(1.0); } else { d.set_target(1.0); }
+            this.dots.push(d);
             this.message = "";
+            this.caret_since = now_ms();
             return true;
         }
         return false;
@@ -283,8 +332,16 @@ class Greeter {
         return out;
     }
     func avatar_size(i: int) -> int {
-        if (i == this.selected) { return AVATAR; }
-        return AVATAR * 3 / 4;
+        let want = AVATAR * 3 / 4;
+        if (i == this.selected) { want = AVATAR; }
+        let name = this.users[i].name;
+        if (!this.sizes.contains(name)) {
+            this.sizes[name] = new anim.Spring(f64(want), anim.spring_smooth());
+        }
+        let sp = this.sizes[name];
+        if (this.reduce_motion) { sp.snap(f64(want)); } else { sp.set_target(f64(want)); }
+        // Even sizes keep the picture centred on whole points
+        return (int(sp.value + 0.5) / 2) * 2;
     }
     func avatar_row(w: int, n: int) -> int { return (w - (n * AVATAR + (n - 1) * 40)) / 2; }
     func avatar_y(h: int) -> int { return h / 2 - 10; }
@@ -319,6 +376,136 @@ class Greeter {
         return px;
     }
 
+    // The password field with its top at fy, at opacity `fade` (0..1)
+    func paint_field(c: paint.Canvas, w: int, fy: int, fade: f64) {
+        // A wrong password: a damped shake, about three swings
+        let shake = 0.0;
+        if (this.shake_t < 1.0) {
+            let left = 1.0 - this.shake_t;
+            shake = 11.0 * sine(this.shake_t * 6.0 * 3.14159265) * left * left;
+        }
+        let fx = (w - FIELD_W) / 2 + int(shake);
+        let a = fade;
+        c.round_rect(fx, fy, FIELD_W, FIELD_H, f64(FIELD_H) / 2.0 / 1.8, u32(WHITE), int(46.0 * a));
+        let mid = f64(fy) + f64(FIELD_H) / 2.0;
+        let n = this.password.len();
+        let caret_x = fx + 14;
+        if (n == 0 && this.gone.len() == 0) {
+            let hint = "Enter Password";
+            if (this.locked != "") { hint = "Enter Password to Unlock"; }
+            let _ = c.text(this.small, fx + 14, fy + (FIELD_H - c.line_height(this.small)) / 2, u32(WHITE), int(140.0 * a), hint);
+        } else {
+            let shown = min(this.dots.len(), 22);
+            for (let i = 0; i < shown; i += 1) {
+                let r = 3.6 * this.dots[i].value;
+                if (r > 0.2) { c.disc(f64(fx + 18 + i * 12), mid, r, u32(WHITE), int(235.0 * a)); }
+            }
+            for (let i = 0; i < this.gone.len(); i += 1) {
+                let r = 3.6 * this.gone[i].value;
+                if (r > 0.2) { c.disc(f64(fx + 18 + this.gone_at[i] * 12), mid, r, u32(WHITE), int(235.0 * a)); }
+            }
+            caret_x = fx + 18 + shown * 12 - 4;
+        }
+        // The caret, blinking, while the field takes typing
+        if (this.caret_shown) {
+            c.round_rect(caret_x, fy + 8, 2, FIELD_H - 16, 1.0, u32(WHITE), int(220.0 * a));
+        }
+        // The arrow that logs in, or a spinner while the password is checked
+        let ax = f64(fx + FIELD_W - FIELD_H / 2);
+        c.disc(ax, mid, 11.0, u32(WHITE), int(60.0 * a));
+        if (this.busy) {
+            let spokes = 10;
+            let turn = f64(now_ms() % 1000) / 1000.0;
+            for (let i = 0; i < spokes; i += 1) {
+                let ang = (f64(i) / f64(spokes) + turn) * 6.283185307;
+                let tail = int(230.0 * a * f64(i + 1) / f64(spokes));
+                c.line(ax + 3.0 * sine(ang), mid - 3.0 * cosine(ang), ax + 6.5 * sine(ang), mid - 6.5 * cosine(ang), 1.6, u32(WHITE), tail);
+            }
+        } else {
+            let ia = int(230.0 * a);
+            c.line(ax - 4.5, mid, ax + 4.5, mid, 1.8, u32(WHITE), ia);
+            c.line(ax + 0.5, mid - 4.0, ax + 4.5, mid, 1.8, u32(WHITE), ia);
+            c.line(ax + 0.5, mid + 4.0, ax + 4.5, mid, 1.8, u32(WHITE), ia);
+        }
+        let note = this.message;
+        if (note == "" && this.busy) { note = "Logging in…"; }
+        if (note == "" && this.locked != "") { note = "Locked"; }
+        if (note != "") {
+            let _ = c.text(this.small, (w - c.text_width(this.small, note)) / 2, fy + FIELD_H + 14, u32(WHITE), int(200.0 * a), note);
+        }
+    }
+
+    // Draws again only the band of the field (typing, the caret, the shake, the spinner)
+    func draw_field() -> error {
+        let k = this.conn.scale;
+        let w = this.win.width / k;
+        let h = this.win.height / k;
+        let fy = this.avatar_y(h) + AVATAR + 50;
+        let top = fy - 4;
+        let bottom = fy + FIELD_H + 36;
+        let c = paint.on_pixels(this.win.pixels(), this.win.width, this.win.height);
+        c.scale = k;
+        let bg = paint.premul(u32(0x0c0d18), 90);
+        let y0 = max(0, top * k);
+        let y1 = min(this.win.height, bottom * k);
+        c.px.span(y0 * c.w, (y1 - y0) * c.w).fill(bg);
+        this.paint_field(c, w, fy, 1.0);
+        if (!c.borrowed) { this.win.pixels().span().copy_from(c.px.span()); }
+        this.win.damage_rect(0, y0, this.win.width, y1 - y0);
+        return this.win.present();
+    }
+
+    // Moves the animations on by the time since the last frame. Returns 2 when the whole screen
+    // needs drawing, 1 when only the field does, 0 when nothing moved
+    func step() -> int {
+        let now = sys.monotonic_ns();
+        let dt = 1.0 / 60.0;
+        if (this.last_ns > 0) { dt = f64(now - this.last_ns) * 1e-9; }
+        if (dt > 0.05) { dt = 0.05; }
+        this.last_ns = now;
+        let full = 0;
+        let field = 0;
+        if (this.intro_t < 1.0) {
+            this.intro_t += dt / (f64(theme.EMPHASIZED_MS) / 1000.0 * 1.6);
+            if (this.intro_t > 1.0) { this.intro_t = 1.0; }
+            full = 2;
+        }
+        for name in this.sizes.keys() {
+            let sp = this.sizes[name];
+            if (!sp.settled) { let _ = sp.step(dt); full = 2; }
+        }
+        if (this.shake_t < 1.0) {
+            this.shake_t += dt / 0.45;
+            if (this.shake_t > 1.0) { this.shake_t = 1.0; }
+            field = 1;
+        }
+        for d in this.dots { if (!d.settled) { let _ = d.step(dt); field = 1; } }
+        let i = 0;
+        while (i < this.gone.len()) {
+            let _ = this.gone[i].step(dt);
+            field = 1;
+            if (this.gone[i].settled || this.gone[i].value < 0.02) {
+                this.gone.erase(i);
+                this.gone_at.erase(i);
+                continue;
+            }
+            i += 1;
+        }
+        if (this.busy) { field = 1; }
+        let caret = !this.busy && this.selected >= 0 && !this.hidden && (now_ms() - this.caret_since) % 1000 < 550;
+        if (caret != this.caret_shown) { this.caret_shown = caret; field = 1; }
+        if (full > 0) { return full; }
+        return field;
+    }
+
+    // Whether something moves on its own: frames come every 16 ms while it does
+    func moving() -> bool {
+        if (this.intro_t < 1.0 || this.shake_t < 1.0 || this.busy || this.gone.len() > 0) { return true; }
+        for d in this.dots { if (!d.settled) { return true; } }
+        for name in this.sizes.keys() { if (!this.sizes[name].settled) { return true; } }
+        return false;
+    }
+
     func draw() -> error {
         let k = this.conn.scale;
         let w = this.win.width / k;
@@ -330,12 +517,18 @@ class Greeter {
         let now = std.time();
         let day = std.format_time(now, "%A, %B %e");
         let time = std.format_time(now, "%H:%M");
-        let _ = c.text(this.date, (w - c.text_width(this.date, day)) / 2, h / 8, u32(WHITE), 230, day);
-        let _ = c.text(this.clock, (w - c.text_width(this.clock, time)) / 2, h / 8 + 26, u32(WHITE), 235, time);
+        // Coming in: the clock drops into place, then the users rise and fade in
+        let ce = anim.bezier_eval(anim.decelerate(), clamp01(this.intro_t * 1.25));
+        let ue = anim.bezier_eval(anim.decelerate(), clamp01(this.intro_t * 1.25 - 0.25));
+        let drop = int((1.0 - ce) * -28.0);
+        let ca = ce;
+        let _ = c.text(this.date, (w - c.text_width(this.date, day)) / 2, h / 8 + drop, u32(WHITE), int(230.0 * ca), day);
+        let _ = c.text(this.clock, (w - c.text_width(this.clock, time)) / 2, h / 8 + 26 + drop, u32(WHITE), int(235.0 * ca), time);
+        let rise = int((1.0 - ue) * 18.0);
 
         let shown = this.shown();
         let row = this.avatar_row(w, shown.len());
-        let ay = this.avatar_y(h);
+        let ay = this.avatar_y(h) + rise;
         for (let i = 0; i < shown.len(); i += 1) {
             let u = this.users[shown[i]];
             let size = this.avatar_size(shown[i]);
@@ -344,6 +537,7 @@ class Greeter {
             let r = f64(size) / 2.0;
             let alpha = 255;
             if (shown[i] != this.selected) { alpha = 150; }
+            alpha = int(f64(alpha) * ue);
             c.disc(cx, cy + 2.0, r + 1.0, u32(0x000000), 50);
             let pic = this.picture(u.name, size * k);
             if (pic.len() > 0) {
@@ -368,38 +562,13 @@ class Greeter {
             let nw = c.text_width(this.name, nm);
             let tint = 255;
             if (shown[i] != this.selected) { tint = 170; }
+            tint = int(f64(tint) * ue);
             let _ = c.text(this.name, int(cx) - nw / 2, ay + AVATAR + 14, u32(WHITE), tint, nm);
         }
 
         // The password field under the chosen user
         if (this.selected >= 0) {
-            let fx = (w - FIELD_W) / 2;
-            let fy = ay + AVATAR + 50;
-            c.round_rect(fx, fy, FIELD_W, FIELD_H, f64(FIELD_H) / 2.0 / 1.8, u32(WHITE), 46);
-            let n = this.password.len();
-            if (n == 0) {
-                let hint = "Enter Password";
-                if (this.locked != "") { hint = "Enter Password to Unlock"; }
-                let _ = c.text(this.small, fx + 14, fy + (FIELD_H - c.line_height(this.small)) / 2, u32(WHITE), 140, hint);
-            } else {
-                let dots = min(n, 22);
-                for (let i = 0; i < dots; i += 1) {
-                    c.disc(f64(fx + 18 + i * 12), f64(fy) + f64(FIELD_H) / 2.0, 3.6, u32(WHITE), 235);
-                }
-            }
-            // The arrow that logs in
-            let ax = f64(fx + FIELD_W - FIELD_H / 2);
-            let ayc = f64(fy) + f64(FIELD_H) / 2.0;
-            c.disc(ax, ayc, 11.0, u32(WHITE), 60);
-            c.line(ax - 4.5, ayc, ax + 4.5, ayc, 1.8, u32(WHITE), 230);
-            c.line(ax + 0.5, ayc - 4.0, ax + 4.5, ayc, 1.8, u32(WHITE), 230);
-            c.line(ax + 0.5, ayc + 4.0, ax + 4.5, ayc, 1.8, u32(WHITE), 230);
-            let note = this.message;
-            if (note == "" && this.busy) { note = "Logging in…"; }
-            if (note == "" && this.locked != "") { note = "Locked"; }
-            if (note != "") {
-                let _ = c.text(this.small, (w - c.text_width(this.small, note)) / 2, fy + FIELD_H + 14, u32(WHITE), 200, note);
-            }
+            this.paint_field(c, w, ay + AVATAR + 50, ue);
         } else if (this.message != "") {
             let _ = c.text(this.small, (w - c.text_width(this.small, this.message)) / 2, ay + AVATAR + 50, u32(WHITE), 200, this.message);
         }
@@ -430,6 +599,14 @@ class Greeter {
             let fds: vector<sys.PollFd> = [sys.PollFd(fd: this.conn.fd, events: sys.POLLIN, revents: 0)];
             if (this.sess >= 0) { fds.push(sys.PollFd(fd: this.sess, events: sys.POLLIN, revents: 0)); }
             let wait = 1000 - int(std.clock_ms()) % 1000;
+            if (this.selected >= 0) {
+                // The caret's next blink
+                let phase = int((now_ms() - this.caret_since) % 1000);
+                let next = 550 - phase;
+                if (phase >= 550) { next = 1000 - phase; }
+                wait = min(wait, max(1, next));
+            }
+            if (this.moving()) { wait = 16; }
             if (this.hidden) {
                 wait = -1;
                 if (!this.released) { wait = max(0, int(this.release_at - std.clock_ms())); }
@@ -466,7 +643,13 @@ class Greeter {
                 this.minute = std.time() / 60;
                 dirty = true;
             }
-            if (dirty && !this.released) { try this.draw(); }
+            if (!this.released && !this.hidden) {
+                let moved = this.step();
+                if (dirty || moved == 2) { try this.draw(); }
+                else if (moved == 1) { try this.draw_field(); }
+            } else if (dirty && !this.released) {
+                try this.draw();
+            }
         }
         return nil;
     }
@@ -499,6 +682,25 @@ func default_picture(name: string) -> string {
     let _st, err = os.stat(path);
     if (err != nil) { return ""; }
     return path;
+}
+
+func now_ms() -> i64 { return i64(std.clock_ms()); }
+
+func clamp01(x: f64) -> f64 {
+    if (x < 0.0) { return 0.0; }
+    if (x > 1.0) { return 1.0; }
+    return x;
+}
+
+// Reduce Motion from the system's desktop settings (the greeter runs before any user's)
+func reduce_motion_set() -> bool {
+    let text, err = os.read_file("/etc/vos/desktop.conf");
+    if (err != nil) { return false; }
+    for line in text.split("\n") {
+        let t = line.trim();
+        if (t == "reduce_motion=true" || t == "reduce_motion = true" || t == "reduce_motion=1") { return true; }
+    }
+    return false;
 }
 
 func initial_of(name: string) -> string {
@@ -564,6 +766,14 @@ func start() -> error {
     g.small = try text.open(text.SANS, 13 * k);
     g.selected = -1;
     g.minute = std.time() / 60;
+    g.dots = [];
+    g.gone = [];
+    g.gone_at = [];
+    g.sizes = map<string, anim.Spring>();
+    g.shake_t = 1.0;
+    g.caret_since = now_ms();
+    g.reduce_motion = reduce_motion_set();
+    g.start_intro();
     g.win = try conn.create_window(conn.width, conn.height, "Login");
     try g.win.set_scale(k);
     try g.win.set_role(proto.ROLE_GREETER);

@@ -17,6 +17,7 @@ import settings;
 import anim;
 import vector;
 import vicon;
+import theme;
 
 extern "C" func lseek(fd: i32, offset: i64, whence: i32) -> i64;
 extern "C" func sqrt(x: f64) -> f64;
@@ -343,6 +344,11 @@ class Window {
     let full: bool;                    // STYLE_FULL_CONTENT: the content fills the frame
     let drags: vector<Rect>;           // its drag regions, in buffer pixels (empty: the title strip)
     let open_t: f64;                   // 0..1 open fade-in animation progress
+    let open_delay: f64;               // seconds before open_t starts (windows shown in turn)
+    let sliding: bool;                 // a panel sliding in after log in (the menu bar, the Dock)
+    let slide_t: f64;
+    let slide_delay: f64;
+    let slide_from: int;               // its offset from its place when the slide starts, pixels
     let ghost_hide: bool;              // a Ghost stands in for it until the ghost lands
 
     func normal() -> bool { return this.role == proto.ROLE_NORMAL; }
@@ -571,6 +577,21 @@ class Ghost {
     }
 }
 
+// A change of session on the screen: a picture of the screen as it was, laid over the new one
+// and scaled and faded away from the centre. Going to the login screen the old desk moves back
+// (shrinks) as it fades; logging in, the login screen grows away. `hold` keeps it opaque until
+// the new desk's menu bar and Dock are up, so a session never shows half-built.
+class Transition {
+    let img: vector<u32>;
+    let t: f64;
+    let dur: f64;
+    let s1: f64;                // the scale it ends at
+    let curve: anim.CubicBezier;
+    let hold: bool;
+    let hold_until: i64;        // monotonic ns: give up waiting then
+    let to_login: bool;
+}
+
 // The Alt+Tab window switcher: thumbnails of the windows, the chosen one highlighted
 class Switcher {
     let wins: vector<Window>;   // top of the stack first
@@ -688,6 +709,11 @@ class Server {
     let dnd: DragSession;           // a drag and drop in progress, or nil
     let ghosts: vector<Ghost>;
     let sw: Switcher;               // the Alt+Tab switcher while it is up, or nil
+    let trans: Transition;          // a session change in progress, or nil
+    let splash: bool;               // the boot splash is up (vdisplay --splash), until a login screen or window shows
+    let splash_img: vector<u32>;    // the splash without its progress bar
+    let splash_t0: i64;
+    let splash_p: f64;              // the bar, 0..1
     let vicons: vicon.Cache;        // app icons for the switcher
     let last_click: i64;            // when the last title bar press was, for double clicks
     let last_click_win: Window;
@@ -934,7 +960,7 @@ class Server {
         return nil;
     }
 
-    func start(layout: string) -> error {
+    func start(layout: string, splash: bool) -> error {
         this.m = new Metrics(1);
         this.keys = new keymap.Keymap();
         let kerr = this.keys.load(layout);
@@ -971,6 +997,7 @@ class Server {
         try this.listen();
         this.cascade = 0;
         this.update_work();
+        if (splash) { this.begin_splash(); }
         this.render();
         println(f"vdisplay: listening on {this.path}, display {this.width}x{this.height}, {this.inputs.len()} input devices, scale {this.m.scale}");
         return nil;
@@ -1010,6 +1037,7 @@ class Server {
     func has_active_anims() -> bool {
         if (this.wp_fade < 1.0) { return true; }
         if (this.ghosts.len() > 0) { return true; }
+        if (this.transition_active() || this.splash) { return true; }
         if (this.sw != nil && (!this.sw.scale.settled || !this.sw.alpha.settled || this.sw.closing)) { return true; }
         if (this.dnd != nil) {
             let d = this.dnd;
@@ -1587,6 +1615,7 @@ class Server {
         c.send(new proto.Message(b.id, proto.BUFFER_RELEASE));
         if (!win.mapped) {
             win.mapped = true;
+            if (this.splash && (win.role == proto.ROLE_GREETER || win.normal())) { this.end_splash(); }
             if (this.reduce_motion) { win.open_t = 1.0; }
             else { win.open_t = 0.08; }
             let d = this.desk_for(win);
@@ -1595,6 +1624,7 @@ class Server {
                 if (d == this.desk) {
                     this.add_damage(win.bounds());
                     this.set_focus(win);
+                    this.ghost_opening(win);
                 } else {
                     d.focus = win;
                 }
@@ -1689,6 +1719,9 @@ class Server {
     // Shows the windows of session `uid` (GREETER for the login screen) instead of the current ones
     func switch_session(uid: int) {
         if (uid == this.active) { return; }
+        // The picture of the screen as it is, for the transition (not from the boot screen)
+        let from_img = vector<u32>();
+        if (!this.reduce_motion && this.active != ALL_SESSIONS) { from_img = this.screen_snapshot(); }
         let _ = this.close_menus(nil);
         this.set_focus(nil);
         this.stop_repeat();
@@ -1725,6 +1758,264 @@ class Server {
         this.add_damage(Rect(x: 0, y: 0, w: this.width, h: this.height));
         this.moved = true;
         this.update_cursor();
+        if (from_img.len() == this.width * this.height) { this.begin_transition(from_img, uid == GREETER); }
+    }
+
+    // ---- session transitions ----
+
+    // What is on the screen now, frosted panels included (the GPU path blurs those itself, so
+    // they are drawn here on a copy of the scene)
+    func screen_snapshot() -> vector<u32> {
+        let n = this.width * this.height;
+        let img = vector<u32>(n, u32(0));
+        img.span().copy_from(this.back.span(0, n));
+        if (!this.gpu) { return img; }
+        let saved = this.back;
+        this.back = img;
+        let screen_rect = Rect(x: 0, y: 0, w: this.width, h: this.height);
+        for p in this.desk.panels {
+            if (!p.mapped || !p.frosted()) { continue; }
+            let o = p.outer().intersect(screen_rect);
+            if (o.empty()) { continue; }
+            this.frost(p, o);
+            this.compose_window(p, o);
+        }
+        this.back = saved;
+        return img;
+    }
+
+    func begin_transition(img: vector<u32>, to_login: bool) {
+        let tr = new Transition();
+        tr.img = img;
+        tr.t = 0.0;
+        tr.to_login = to_login;
+        if (this.splash) {
+            // The boot splash fades into the login screen
+            this.splash = false;
+            tr.dur = 0.5;
+            tr.s1 = 1.0;
+            tr.curve = anim.ease_in_out();
+        } else if (to_login) {
+            tr.dur = theme_s(theme.EMPHASIZED_MS) + 0.05;
+            tr.s1 = 0.94;
+            tr.curve = anim.ease_in_out();
+        } else {
+            tr.dur = theme_s(theme.EMPHASIZED_MS);
+            tr.s1 = 1.06;
+            tr.curve = anim.decelerate();
+            tr.hold = !this.desk_ready();
+            tr.hold_until = sys.monotonic_ns() + i64(4000000000);
+            if (!tr.hold) { this.begin_reveal(); }
+        }
+        this.trans = tr;
+        this.add_damage(Rect(x: 0, y: 0, w: this.width, h: this.height));
+    }
+
+    // ---- the boot splash ----
+
+    func splash_bar() -> Rect {
+        let s = this.m.scale;
+        let bw = 150 * s;
+        let bh = 4 * s;
+        return Rect(x: (this.width - bw) / 2, y: this.height / 2 + 64 * s, w: bw, h: bh);
+    }
+
+    func begin_splash() {
+        let w = this.width;
+        let h = this.height;
+        let s = f64(this.m.scale);
+        let img = vector<u32>(w * h, u32(0xff0b0c10));
+        // The vOS mark: a white squircle with a V cut in it
+        let side = 84.0 * s;
+        let x0 = (f64(w) - side) / 2.0;
+        let y0 = f64(h) / 2.0 - side / 2.0 - 16.0 * s;
+        let tile = new vector.Path();
+        tile.squircle(x0, y0, side, side, side * 0.36);
+        vector.fill_alpha(img, w, h, tile, vector.identity(), vector.solid(u32(0xfff2f3f6)), 1.0);
+        let v = new vector.Path();
+        v.move_to(x0 + side * 0.30, y0 + side * 0.31);
+        v.line_to(x0 + side * 0.50, y0 + side * 0.70);
+        v.line_to(x0 + side * 0.70, y0 + side * 0.31);
+        vector.stroke(img, w, h, v, vector.identity(), side * 0.11, vector.solid(u32(0xff0b0c10)), 1.0);
+        this.splash_img = img;
+        this.splash = true;
+        this.splash_t0 = sys.monotonic_ns();
+        this.splash_p = 0.0;
+        this.add_damage(Rect(x: 0, y: 0, w: w, h: h));
+    }
+
+    func step_splash(dt: f64) {
+        if (!this.splash) { return; }
+        let elapsed = f64(sys.monotonic_ns() - this.splash_t0) * 1e-9;
+        if (elapsed > 20.0) {
+            // No login screen came: show what there is
+            this.splash = false;
+            this.splash_img = [];
+            this.add_damage(Rect(x: 0, y: 0, w: this.width, h: this.height));
+            return;
+        }
+        // Most of the way in the first few seconds, never quite there until the login screen
+        let target = 0.9 * (1.0 - expo(-elapsed / 2.2));
+        let p = this.splash_p + (target - this.splash_p) * min(1.0, dt * 6.0);
+        if (int(p * 400.0) != int(this.splash_p * 400.0)) { this.add_damage(this.splash_bar()); }
+        this.splash_p = p;
+    }
+
+    // The splash over everything drawn, in the damaged parts
+    func draw_splash(p: f64) {
+        if (this.splash_img.len() != this.width * this.height) { return; }
+        let w = this.width;
+        for r in this.damage {
+            for (let y = r.y; y < r.y + r.h; y += 1) {
+                this.back.span(y * w + r.x, r.w).copy_from(this.splash_img.span(y * w + r.x, r.w));
+            }
+        }
+        let b = this.splash_bar();
+        let rad = f64(b.h) / 2.0;
+        fill_rr(this.back, w, this.height, b.x, b.y, b.w, b.h, rad, u32(0xffffff), 46);
+        let done = max(b.h, int(f64(b.w) * p));
+        fill_rr(this.back, w, this.height, b.x, b.y, done, b.h, rad, u32(0xffffff), 230);
+    }
+
+    // Ends the splash: it fades into what is under it
+    func end_splash() {
+        if (!this.splash) { return; }
+        this.draw_splash_full();
+        let img = this.splash_img;
+        this.splash_img = [];
+        if (this.reduce_motion) {
+            this.splash = false;
+            this.add_damage(Rect(x: 0, y: 0, w: this.width, h: this.height));
+            return;
+        }
+        this.begin_transition(img, false);
+    }
+
+    // The splash picture with a full bar, for the fade out
+    func draw_splash_full() {
+        let saved = this.back;
+        this.back = this.splash_img;
+        let keep = this.damage;
+        this.damage = [Rect(x: 0, y: 0, w: 0, h: 0)];
+        this.draw_splash(1.0);
+        this.damage = keep;
+        this.back = saved;
+    }
+
+    // Whether the shown desk has its menu bar and Dock (a session that has started)
+    func desk_ready() -> bool {
+        let bar = false;
+        let dock = false;
+        for p in this.desk.panels {
+            if (!p.mapped) { continue; }
+            if (p.role == proto.ROLE_MENU_BAR) { bar = true; }
+            if (p.role == proto.ROLE_DOCK) { dock = true; }
+        }
+        return bar && dock;
+    }
+
+    // After log in: the menu bar slides down, the Dock rises, the windows come in one by one
+    func begin_reveal() {
+        for p in this.desk.panels {
+            if (!p.mapped) { continue; }
+            if (p.role == proto.ROLE_MENU_BAR) { p.slide_from = -p.height; }
+            else if (p.role == proto.ROLE_DOCK) { p.slide_from = p.height; }
+            else { continue; }
+            p.sliding = true;
+            p.slide_t = 0.0;
+            p.slide_delay = 0.10;
+            this.add_damage(p.bounds());
+            p.y += p.slide_from;
+        }
+        let n = 0;
+        for win in this.desk.stack {
+            if (!win.mapped || win.minimized) { continue; }
+            win.open_t = 0.08;
+            win.open_delay = 0.12 + 0.05 * f64(n);
+            n += 1;
+        }
+    }
+
+    func step_transition(dt: f64) {
+        let full = Rect(x: 0, y: 0, w: this.width, h: this.height);
+        let tr = this.trans;
+        if (tr != nil) {
+            if (tr.hold) {
+                if (this.desk_ready() || sys.monotonic_ns() >= tr.hold_until) {
+                    tr.hold = false;
+                    this.begin_reveal();
+                    this.add_damage(full);
+                }
+            } else {
+                tr.t += dt / tr.dur;
+                if (tr.t >= 1.0) { this.trans = nil; }
+                this.add_damage(full);
+            }
+        }
+        for p in this.desk.panels {
+            if (!p.sliding) { continue; }
+            this.add_damage(p.bounds());
+            if (p.slide_delay > 0.0) { p.slide_delay -= dt; continue; }
+            p.slide_t += dt / theme_s(theme.EMPHASIZED_MS);
+            this.place_panel(p);
+            if (p.slide_t >= 1.0) {
+                p.sliding = false;
+            } else {
+                let e = anim.bezier_eval(anim.decelerate(), p.slide_t);
+                p.y += int(f64(p.slide_from) * (1.0 - e));
+            }
+            this.add_damage(p.bounds());
+        }
+    }
+
+    func transition_active() -> bool {
+        if (this.trans != nil) { return true; }
+        for p in this.desk.panels { if (p.sliding) { return true; } }
+        return false;
+    }
+
+    // Lays the old screen over what was drawn, in the damaged parts
+    func draw_transition() {
+        let tr = this.trans;
+        if (tr == nil) { return; }
+        let e = 0.0;
+        if (!tr.hold) { e = anim.bezier_eval(tr.curve, tr.t); }
+        let k = int((1.0 - e) * 256.0 + 0.5);
+        if (k <= 0) { return; }
+        if (k > 256) { k = 256; }
+        let w = this.width;
+        let h = this.height;
+        let s = anim.lerp(1.0, tr.s1, e);
+        let cx = f64(w) / 2.0;
+        let cy = f64(h) / 2.0;
+        let plain = s > 0.9995 && s < 1.0005;
+        let xs = vector<int>(0, 0);
+        if (!plain) {
+            xs = vector<int>(w, -1);
+            for (let x = 0; x < w; x += 1) {
+                let sx = int(cx + (f64(x) + 0.5 - cx) / s);
+                if (sx >= 0 && sx < w) { xs[x] = sx; }
+            }
+        }
+        let tmp = vector<u32>(w, u32(0));
+        for r in this.damage {
+            for (let y = r.y; y < r.y + r.h; y += 1) {
+                let row = this.back.span(y * w + r.x, r.w);
+                if (plain) {
+                    mix_span(row, tr.img.span(y * w + r.x, r.w), row, k);
+                    continue;
+                }
+                let sy = int(cy + (f64(y) + 0.5 - cy) / s);
+                if (sy < 0 || sy >= h) { continue; }
+                let src = sy * w;
+                let part = tmp.span(0, r.w);
+                for (let x = 0; x < r.w; x += 1) {
+                    let at = xs[r.x + x];
+                    if (at < 0) { part[x] = row[x]; } else { part[x] = tr.img[src + at]; }
+                }
+                mix_span(row, part, row, k);
+            }
+        }
     }
 
     // Disconnects every client of user `uid`: their session ended. For root that leaves out the
@@ -2633,6 +2924,26 @@ class Server {
         this.add_damage(g.from);
     }
 
+    // An opening window grows from 94% to its size as it fades in; the window itself shows once
+    // the picture lands (the first frame it drew)
+    func ghost_opening(win: Window) {
+        if (this.reduce_motion || this.splash || this.trans != nil || win.frosted()) { return; }
+        let g = this.ghost_of(win, true);
+        let s = 0.94;
+        let w = int(f64(g.from.w) * s);
+        let h = int(f64(g.from.h) * s);
+        g.to = g.from;
+        g.from = Rect(x: g.to.x + (g.to.w - w) / 2, y: g.to.y + (g.to.h - h) / 2 + 6 * this.m.scale, w: w, h: h);
+        g.a0 = 0.0;
+        g.a1 = 1.0;
+        g.dur = theme_s(theme.STANDARD_MS) - 0.04;
+        g.curve = anim.decelerate();
+        g.reveal = win;
+        win.ghost_hide = true;
+        win.open_t = 1.0;
+        this.ghosts.push(g);
+    }
+
     // Where a window minimizes to: the right end of the Dock, or the bottom of the screen
     func dock_spot(iw: int, ih: int) -> Rect {
         let s = this.m.scale;
@@ -2904,6 +3215,7 @@ class Server {
         }
         for win in this.desk.stack {
             if (win.mapped && !win.minimized && win.open_t > 0.0 && win.open_t < 1.0) {
+                if (win.open_delay > 0.0) { win.open_delay -= dt; continue; }
                 win.open_t += dt / 0.14;
                 if (win.open_t >= 1.0) { win.open_t = 1.0; }
                 this.add_damage(win.bounds());
@@ -2911,17 +3223,21 @@ class Server {
         }
         for p in this.desk.panels {
             if (p.mapped && p.open_t > 0.0 && p.open_t < 1.0) {
-                p.open_t += dt / 0.10;
+                p.open_t += dt / theme_s(theme.QUICK_MS);
                 if (p.open_t >= 1.0) { p.open_t = 1.0; }
                 this.add_damage(p.bounds());
             }
         }
         this.step_ghosts(dt);
+        this.step_transition(dt);
+        this.step_splash(dt);
         this.step_switcher(dt);
         this.step_dnd(dt);
         if (this.damage.len() > 0 && this.gpu) {
             let t0 = this.last_frame;
             for r in this.damage { this.compose(r); }
+            if (this.splash) { this.draw_splash(this.splash_p); }
+            this.draw_transition();
             this.present_gpu(t0);
             this.damage.clear();
         }
@@ -2955,6 +3271,8 @@ class Server {
             this.draw_ghosts();
             this.draw_switcher();
             this.draw_dnd();
+            if (this.splash) { this.draw_splash(this.splash_p); }
+            this.draw_transition();
             let t1 = sys.monotonic_ns();
             unsafe {
                 let screen = rawptr<u32>(this.screen.addr).as_span(this.width * this.height);
@@ -4240,6 +4558,12 @@ func mix(a: u32, b: u32, k: int) -> u32 {
 }
 
 // mix() over a row, eight pixels at a time; dst may be a or b
+extern "C" func exp(x: f64) -> f64;
+func expo(x: f64) -> f64 { let v: f64 = 0.0; unsafe { v = exp(x); } return v; }
+
+// A duration of the motion table (theme.vl) in seconds
+func theme_s(ms: int) -> f64 { return f64(ms) / 1000.0; }
+
 func mix_span(dst: span<u32>, a: span<u32>, b: span<u32>, k: int) {
     let n = dst.len();
     let ka = u32(k);
@@ -4428,18 +4752,20 @@ func new_desk() -> Desk {
 }
 
 func usage() {
-    eprintln("usage: vdisplay [--keymap FILE] [--scale N] [--stats]");
+    eprintln("usage: vdisplay [--keymap FILE] [--scale N] [--stats] [--splash]");
     os.exit(2);
 }
 
 func main() -> int {
     let layout = "/usr/share/vos/keymaps/us.map";
     let stats = false;
+    let splash = false;
     let scale = 0;
     let args = os.args();
     for (let i = 1; i < args.len(); i += 1) {
         if (args[i] == "--keymap" && i + 1 < args.len()) { layout = args[i + 1]; i += 1; }
         else if (args[i] == "--stats") { stats = true; }
+        else if (args[i] == "--splash") { splash = true; }
         else if (args[i] == "--scale" && i + 1 < args.len()) {
             let n, perr = parse_int(args[i + 1]);
             if (perr != nil || n < 1 || n > 4) { usage(); }
@@ -4456,7 +4782,7 @@ func main() -> int {
     server.vicons = new vicon.Cache();
     server.stats = stats;
     server.scale_option = scale;
-    let err = server.start(layout);
+    let err = server.start(layout, splash);
     if (err == nil) { err = server.run(); }
     if (err != nil) { eprintln("vdisplay:", err); return 1; }
     return 0;

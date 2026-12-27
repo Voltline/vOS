@@ -63,6 +63,8 @@ Motion table (shared through the theme): *quick* 120 ms, *standard* 240 ms, *emp
 - **Boot:** a splash with the vOS mark and a thin progress bar from the kernel console to the greeter, in place of text.
 - **Desktop at large:** menus and context menus open with a short fade and scale from where they were invoked, sheets slide from the title bar, alerts bounce in once, and window open, close, minimize and full screen get one consistent set of curves.
 
+**Status (2026-12-27): D3 done** except the alert bounce and sheets (no sheets yet). Greeter: blinking caret, dots that spring in and shrink out, a damped shake on a wrong password, a spinner while checking, the clock dropping in and the users rising when the screen shows, picture sizes that spring. `vdisplay`: session changes lay a picture of the old screen over the new one (to the login screen the desk shrinks back and fades; logging in the login screen grows away, held until the menu bar and Dock are up, then they slide in and the windows fade in one by one); a boot splash (`vdisplay --splash`, from launchd) with the vOS mark and a progress bar that fades into the login screen; windows open from 94% with a fade; menus fade in the quick duration.
+
 ## D4. System Settings
 
 A new `vprefs` on Visor: a sidebar with coloured symbol chips and a search field at the top, grouped inset rows on the right, and standard controls (switches, sliders, segmented controls, pop-up menus, steppers). Search finds any setting by name. Each pane lists what it needs from below.
