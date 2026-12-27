@@ -1299,12 +1299,17 @@ SSH_REBOOT_COMMANDS = [
 SSH_REBOOT_REQUIRED = ["SSH_PERSIST=ok"]
 
 SOUND_COMMANDS = [
-    (PROMPT, "test -c /dev/dsp && echo DSP_DEV=ok\n"),
+    (PROMPT, "test -c /dev/dsp && test -c /dev/mixer && echo DSP_DEV=ok\n"),
+    (PROMPT, "/usr/vos/bin/sound_test\n"),
+    (PROMPT, "vsettings set volume 75 && vsettings get volume && vsettings set mute true && vsettings get mute && "
+             "vsettings set mute false && vsettings set volume 100 && "
+             "vplay /usr/share/vos/sounds/alert.wav && vplay /usr/share/vos/sounds/login.wav && echo SOUNDS_OK=1\n"),
     (PROMPT, "vplay --write-wav /tmp/tone.wav 440 200 && vplay /tmp/tone.wav && echo VPLAY_OK=1\n"),
     (PROMPT, "/usr/vos/bin/sdl_audio_test\n"),
     (PROMPT, "exit\n"),
 ]
-SOUND_REQUIRED = ["[INIT] VirtIO-snd ready:", "DSP_DEV=ok", "VPLAY_OK=1", "[TEST] sdl_audio: PASS (driver=vosdsp)"]
+SOUND_REQUIRED = ["[INIT] VirtIO-snd ready:", "DSP_DEV=ok", "[TEST] sound_test: PASS",
+                  "SOUNDS_OK=1", "VPLAY_OK=1", "[TEST] sdl_audio: PASS (driver=vosdsp)"]
 
 # Kernel tracepoints (Phase 24, step 2): vtrace records a command and writes Chrome trace JSON.
 # The markers are printed with printf, so the echoed command line does not match them.

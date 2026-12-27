@@ -117,6 +117,7 @@ USER_QOS_TEST_ELF   := $(BUILD_DIR)/user_qos_test.elf
 USER_URING_TEST_ELF := $(BUILD_DIR)/user_uring_test.elf
 USER_REGRESS_TEST_ELF := $(BUILD_DIR)/user_regress_test.elf
 USER_VPLAY_ELF      := $(BUILD_DIR)/user_vplay.elf
+USER_SOUND_TEST_ELF := $(BUILD_DIR)/user_sound_test.elf
 USER_SDL_AUDIO_TEST_ELF := $(BUILD_DIR)/user_sdl_audio_test.elf
 USER_SIMD_TEST_ELF  := $(BUILD_DIR)/user_simd_test.elf
 USER_VSETTINGS_ELF  := $(BUILD_DIR)/user_vsettings.elf
@@ -130,6 +131,7 @@ USER_VSESSION_ELF   := $(BUILD_DIR)/user_vsession.elf
 USER_SESSION_TEST_ELF := $(BUILD_DIR)/user_session_test.elf
 TZDATA_STAMP        := build/zoneinfo/UTC
 WALLPAPERS_STAMP    := build/wallpapers/dusk.ppm
+SOUNDS_STAMP        := build/sounds/alert.wav
 USER_DOAS_ELF       := $(BUILD_DIR)/user_doas.elf
 USER_DROPBEAR_ELF   := $(BUILD_DIR)/user_dropbear.elf
 TERMINFO_STAMP      := build/terminfo/x/xterm-256color
@@ -376,6 +378,7 @@ USER_ELFS := \
 	$(USER_URING_TEST_ELF) \
 	$(USER_REGRESS_TEST_ELF) \
 	$(USER_VPLAY_ELF) \
+	$(USER_SOUND_TEST_ELF) \
 	$(USER_SDL_AUDIO_TEST_ELF) \
 	$(USER_SIMD_TEST_ELF) \
 	$(USER_VSETTINGS_ELF) \
@@ -389,6 +392,7 @@ USER_ELFS := \
 	$(USER_SESSION_TEST_ELF) \
 	$(TZDATA_STAMP) \
 	$(WALLPAPERS_STAMP) \
+	$(SOUNDS_STAMP) \
 	$(USER_DOAS_ELF) \
 	$(USER_DROPBEAR_ELF) \
 	$(TERMINFO_STAMP) \
@@ -730,6 +734,10 @@ $(USER_VPLAY_ELF): $(USER_DIR)/apps/vplay.c $(DSP_HEADER) $(MUSL_LIBC) $(BUILTIN
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -lm -o $@
 
+$(USER_SOUND_TEST_ELF): $(USER_DIR)/apps/sound_test.c $(DSP_HEADER) $(MUSL_LIBC) $(BUILTINS_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -lm -o $@
+
 $(USER_SDL_AUDIO_TEST_ELF): $(USER_DIR)/apps/sdl_audio_test.c $(SDL_STAMP)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I$(SYSROOT)/usr/include/SDL2 $< \
@@ -739,7 +747,7 @@ $(USER_SIMD_TEST_ELF): $(USER_DIR)/apps/simd_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=gnu11 -O2 -msimd -Wall -Wextra -Werror $< -o $@
 
-$(USER_VSETTINGS_ELF): $(USER_DIR)/apps/vsettings.c $(MUSL_LIBC) $(BUILTINS_LIB)
+$(USER_VSETTINGS_ELF): $(USER_DIR)/apps/vsettings.c $(DSP_HEADER) $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -o $@
 
@@ -772,6 +780,9 @@ $(TZDATA_STAMP): toolchain/build_tzdata.py
 
 $(WALLPAPERS_STAMP): toolchain/gen_wallpapers.py
 	python3 toolchain/gen_wallpapers.py -o build/wallpapers
+
+$(SOUNDS_STAMP): toolchain/gen_sounds.py
+	python3 toolchain/gen_sounds.py -o build/sounds
 
 $(USER_VSESSION_ELF): $(USER_DIR)/apps/vsession.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
@@ -1183,6 +1194,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) $(USER_DIR)/bundles/Lens.app/Info toolchai
 		--file /usr/vos/bin/uring_test=$(USER_URING_TEST_ELF) \
 		--file /usr/vos/bin/regress_test=$(USER_REGRESS_TEST_ELF) \
 		--file /usr/bin/vplay=$(USER_VPLAY_ELF) \
+		--file /usr/vos/bin/sound_test=$(USER_SOUND_TEST_ELF) \
 		--file /usr/vos/bin/sdl_audio_test=$(USER_SDL_AUDIO_TEST_ELF) \
 		--file /usr/vos/bin/simd_test=$(USER_SIMD_TEST_ELF) \
 		--file /usr/bin/vsettings=$(USER_VSETTINGS_ELF) \
@@ -1196,6 +1208,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) $(USER_DIR)/bundles/Lens.app/Info toolchai
 		--tree /usr/share/zoneinfo=build/zoneinfo \
 		--symlink /etc/localtime=/usr/share/zoneinfo/UTC \
 		--tree /usr/share/vos/wallpapers=build/wallpapers \
+		--tree /usr/share/vos/sounds=build/sounds \
 		--file /usr/sbin/vsession=$(USER_VSESSION_ELF) \
 		--symlink /usr/bin/vsession=/usr/sbin/vsession \
 		--file /usr/vos/bin/session_test=$(USER_SESSION_TEST_ELF) \

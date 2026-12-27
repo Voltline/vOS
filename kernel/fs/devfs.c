@@ -278,6 +278,8 @@ struct vnode *devfs_create_root(void)
     if (virtio_snd_present()) {
         struct vnode *dsp = add_device(root, "dsp", MKDEV(14, 3), 0666, virtio_snd_dsp_ops());
         dsp->gid = 0;
+        struct vnode *mixer = add_device(root, "mixer", MKDEV(14, 0), 0666, virtio_snd_mixer_ops());
+        mixer->gid = 0;
     }
     first = false;
 

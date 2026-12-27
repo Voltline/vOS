@@ -100,4 +100,5 @@ const struct vnode_ops *virtio_gpu_fb_ops(void);
 const struct vnode_ops *virtio_gpu_3d_ops(void);
 const struct vnode_ops *virtio_input_ops(void);
 const struct vnode_ops *virtio_snd_dsp_ops(void);
+const struct vnode_ops *virtio_snd_mixer_ops(void);
 void virtio_gpu_set_node(struct vnode *vn); // The /dev/fb0 vnode, to tell whether it is in use

@@ -18,12 +18,19 @@
 #define VOSDSP_GET_PARAMS 0x5621UL
 #define VOSDSP_DRAIN      0x5622UL
 #define VOSDSP_RESET      0x5623UL
+#define VOSDSP_GET_VOLUME 0x5624UL
+#define VOSDSP_SET_VOLUME 0x5625UL
 
 struct vos_dsp_params {
     uint32_t rate;
     uint32_t channels;
     uint32_t format;
     uint32_t period_bytes;
+};
+
+struct vos_dsp_volume {
+    uint32_t volume;
+    uint32_t mute;
 };
 
 // VirtIO-sound control codes and statuses
@@ -138,6 +145,10 @@ static struct tx_slot tx_slots[TX_SLOTS];
 static int tx_inflight;
 static int next_slot;
 static uint32_t partial_len;
+
+// Master mixer state (protected by snd_lock; persists across dsp open/close)
+static uint32_t master_volume = 100U;
+static uint32_t master_mute = 0U;
 
 static uint8_t map_rate(uint32_t hz)
 {
@@ -314,9 +325,84 @@ static int ensure_started_locked(void)
     return 0;
 }
 
+// Apply software gain/mute in place using integer-only arithmetic (kernel has no FP).
+static void apply_gain_locked(uint8_t *buf, uint32_t len)
+{
+    uint32_t vol = master_volume;
+    if (!master_mute && vol >= 100U) {
+        return;
+    }
+    if (master_mute || vol == 0U) {
+        uint8_t pad = (cur_params.format == VOSDSP_FMT_U8) ? 0x80U : 0x00U;
+        memset(buf, pad, len);
+        return;
+    }
+    switch (cur_params.format) {
+    case VOSDSP_FMT_U8:
+        for (uint32_t i = 0; i < len; i++) {
+            int32_t d = (int32_t)buf[i] - 128;
+            d = (d * (int32_t)vol) / 100;
+            buf[i] = (uint8_t)(d + 128);
+        }
+        break;
+    case VOSDSP_FMT_S16LE:
+        for (uint32_t i = 0; i + 2U <= len; i += 2U) {
+            uint16_t u = (uint16_t)buf[i] | ((uint16_t)buf[i + 1] << 8);
+            int32_t s = (int16_t)u;
+            s = (s * (int32_t)vol) / 100;
+            uint16_t out = (uint16_t)(int16_t)s;
+            buf[i] = (uint8_t)(out & 0xffU);
+            buf[i + 1] = (uint8_t)(out >> 8);
+        }
+        break;
+    case VOSDSP_FMT_S32LE:
+        for (uint32_t i = 0; i + 4U <= len; i += 4U) {
+            uint32_t u = (uint32_t)buf[i] | ((uint32_t)buf[i + 1] << 8) |
+                         ((uint32_t)buf[i + 2] << 16) | ((uint32_t)buf[i + 3] << 24);
+            int64_t s = ((int64_t)(int32_t)u * (int64_t)vol) / 100;
+            uint32_t out = (uint32_t)(int32_t)s;
+            buf[i] = (uint8_t)(out & 0xffU);
+            buf[i + 1] = (uint8_t)((out >> 8) & 0xffU);
+            buf[i + 2] = (uint8_t)((out >> 16) & 0xffU);
+            buf[i + 3] = (uint8_t)((out >> 24) & 0xffU);
+        }
+        break;
+    case VOSDSP_FMT_F32LE:
+        for (uint32_t i = 0; i + 4U <= len; i += 4U) {
+            uint32_t bits = (uint32_t)buf[i] | ((uint32_t)buf[i + 1] << 8) |
+                            ((uint32_t)buf[i + 2] << 16) | ((uint32_t)buf[i + 3] << 24);
+            uint32_t sign = bits >> 31;
+            uint32_t exp = (bits >> 23) & 0xffU;
+            uint32_t mant = bits & 0x7fffffU;
+            if (exp == 0xffU) {
+                continue;
+            }
+            uint32_t out = sign << 31;
+            if (exp != 0U) {
+                uint64_t m = ((uint64_t)(0x800000U | mant) * (uint64_t)vol) / 100ULL;
+                while (m != 0ULL && (m & 0x800000ULL) == 0ULL && exp > 1U) {
+                    m <<= 1;
+                    exp--;
+                }
+                if (m & 0x800000ULL) {
+                    out = (sign << 31) | (exp << 23) | ((uint32_t)m & 0x7fffffU);
+                }
+            }
+            buf[i] = (uint8_t)(out & 0xffU);
+            buf[i + 1] = (uint8_t)((out >> 8) & 0xffU);
+            buf[i + 2] = (uint8_t)((out >> 16) & 0xffU);
+            buf[i + 3] = (uint8_t)((out >> 24) & 0xffU);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
 static void submit_slot_locked(int slot, uint32_t len)
 {
     struct tx_slot *s = &tx_slots[slot];
+    apply_gain_locked(s->buf, len);
     s->xfer.stream_id = playback_stream;
     s->status.status = 0;
     s->status.latency_bytes = 0;
@@ -485,6 +571,38 @@ static ssize_t dsp_write(struct vnode *vn, size_t offset, const void *buf, size_
     return (ssize_t)done;
 }
 
+static int snd_volume_ioctl(unsigned long req, vaddr_t arg)
+{
+    struct process *p = proc_current();
+    switch (req) {
+    case VOSDSP_GET_VOLUME: {
+        struct vos_dsp_volume out;
+        spin_lock(&snd_lock);
+        out.volume = master_volume;
+        out.mute = master_mute;
+        spin_unlock(&snd_lock);
+        return copy_to_user(p->root_pt, arg, &out, sizeof(out)) ? 0 : -EFAULT;
+    }
+    case VOSDSP_SET_VOLUME: {
+        struct vos_dsp_volume in;
+        if (!copy_from_user(p->root_pt, &in, arg, sizeof(in))) {
+            return -EFAULT;
+        }
+        if (in.volume > 100U) {
+            return -EINVAL;
+        }
+        in.mute = in.mute ? 1U : 0U;
+        spin_lock(&snd_lock);
+        master_volume = in.volume;
+        master_mute = in.mute;
+        spin_unlock(&snd_lock);
+        return copy_to_user(p->root_pt, arg, &in, sizeof(in)) ? 0 : -EFAULT;
+    }
+    default:
+        return -ENOTTY;
+    }
+}
+
 static int dsp_ioctl(struct vnode *vn, unsigned long req, vaddr_t arg)
 {
     (void)vn;
@@ -493,6 +611,9 @@ static int dsp_ioctl(struct vnode *vn, unsigned long req, vaddr_t arg)
     }
     struct process *p = proc_current();
     switch (req) {
+    case VOSDSP_GET_VOLUME:
+    case VOSDSP_SET_VOLUME:
+        return snd_volume_ioctl(req, arg);
     case VOSDSP_GET_PARAMS: {
         struct vos_dsp_params out;
         spin_lock(&snd_lock);
@@ -547,11 +668,32 @@ static int dsp_ioctl(struct vnode *vn, unsigned long req, vaddr_t arg)
     }
 }
 
+static int mixer_open(struct vnode **vn, int flags)
+{
+    (void)vn;
+    (void)flags;
+    return snd_ready ? 0 : -ENODEV;
+}
+
+static int mixer_ioctl(struct vnode *vn, unsigned long req, vaddr_t arg)
+{
+    (void)vn;
+    if (!snd_ready) {
+        return -ENODEV;
+    }
+    return snd_volume_ioctl(req, arg);
+}
+
 static const struct vnode_ops dsp_ops = {
     .open = dsp_open,
     .close = dsp_close,
     .write = dsp_write,
     .ioctl = dsp_ioctl,
+};
+
+static const struct vnode_ops mixer_ops = {
+    .open = mixer_open,
+    .ioctl = mixer_ioctl,
 };
 
 bool virtio_snd_present(void)
@@ -562,6 +704,11 @@ bool virtio_snd_present(void)
 const struct vnode_ops *virtio_snd_dsp_ops(void)
 {
     return &dsp_ops;
+}
+
+const struct vnode_ops *virtio_snd_mixer_ops(void)
+{
+    return &mixer_ops;
 }
 
 void virtio_snd_init(void)

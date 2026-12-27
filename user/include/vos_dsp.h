@@ -21,3 +21,11 @@ struct vos_dsp_params {
 #define VOSDSP_GET_PARAMS 0x5621UL // arg: struct vos_dsp_params * (out)
 #define VOSDSP_DRAIN      0x5622UL // flush partial period and wait for playback queue to drain
 #define VOSDSP_RESET      0x5623UL // stop playback and drop queued partial data
+
+struct vos_dsp_volume {
+    uint32_t volume; // 0..100 (percent; default 100)
+    uint32_t mute;   // 0 = unmuted, 1 = muted (default 0)
+};
+
+#define VOSDSP_GET_VOLUME 0x5624UL // arg: struct vos_dsp_volume * (out)
+#define VOSDSP_SET_VOLUME 0x5625UL // arg: struct vos_dsp_volume * (in/out)
