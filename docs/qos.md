@@ -1,0 +1,110 @@
+# Per-thread QoS
+
+Phase 27 decision 2: QoS classes are the outer band, `nice` adjusts only within a band, real-time
+threads stay outside the bands and are throttled. Everything here is per thread.
+
+## Classes
+
+| Class | Value | For | Band weight | Slice (nice 0) |
+| --- | --- | --- | --- | --- |
+| `QOS_USER_INTERACTIVE` | 5 | Drawing, input, animation | 8192 | 1 ms |
+| `QOS_USER_INITIATED` | 4 | Work the user is waiting for | 3072 | 2 ms |
+| `QOS_DEFAULT` | 3 | | 1024 | 3 ms |
+| `QOS_UTILITY` | 2 | Long work the user knows about | 256 | 6 ms |
+| `QOS_BACKGROUND` | 1 | Work the user does not see | 32 | 12 ms |
+| `QOS_UNSPECIFIED` | 0 | Never set (every Linux program) | runs in the default band | |
+
+A thread starts in the class of the thread that created it (`clone()`, `fork()`, and spawned
+programs alike) and keeps it across `execve()`. Overrides (below) are not inherited.
+
+## How the bands share a hart
+
+Each hart schedules its ordinary threads on two levels, both EEVDF:
+
+1. **Bands.** Every band with a thread on the hart is an entity with the weight and slice in the
+   table. The hart picks the eligible band with the earliest band deadline, so under contention
+   the bands share the hart by their weights: a default-band thread gets 4 times what a utility
+   one gets, a user-interactive one 256 times what a background one gets. A band that empties
+   keeps its lag (bounded like a thread's) for when it comes back.
+2. **Threads within the band.** The thread is picked as before Phase 27, by its nice weight
+   (Linux's table), with the averages taken over that band's threads only.
+
+So `nice` divides a band's share and cannot move a thread past another band: a utility thread at
+nice -20 still gets a quarter of what a default thread at nice 19 gets. A band's shorter slice
+also means a thread woken in a more important band preempts a less important one at once.
+
+When only one band is present, as when every thread is unspecified, the band level always picks
+it and scheduling is exactly the old single-level EEVDF; Linux programs see no change.
+
+## Real-time threads and priority inheritance
+
+`SCHED_FIFO` and `SCHED_RR` threads are outside the bands and go first, as before. Throttling is
+unchanged: they get at most 950 ms of each second while an ordinary thread waits on the hart.
+The 50 ms left is shared by the bands present by their weights. PI futexes still raise only
+the real-time priority (`pi_boost`) of the owner, from real-time waiters; an ordinary waiter
+does not raise the owner's QoS. The override interface below is what QoS inheritance (for port
+requests, and later futexes) is meant to use.
+
+Order of precedence: real-time priority (the larger of `rt_base` and `pi_boost`), then band
+(the larger of the requested class and the strongest override), then nice.
+
+## User interface
+
+`user/include/vos_qos.h`:
+
+- `qos_set(tid, class)` (system call 512): `tid` 0 is the calling thread. Root, or the owner of
+  the thread's process, as for `sched_setaffinity()`. Any class may be set; `QOS_UNSPECIFIED`
+  goes back to the default band. `EINVAL` for a bad class, `ESRCH`, `EPERM`.
+- `qos_get(tid, which)` (513): `QOS_GET_REQUESTED` gives the class set (0 if never),
+  `QOS_GET_EFFECTIVE` the class the thread runs in, raised by overrides, never 0.
+
+Linux interfaces, now per thread as on Linux:
+
+- `setpriority(PRIO_PROCESS, tid, nice)` and `nice()` change one thread (0: the caller);
+  `PRIO_PGRP` and `PRIO_USER` change every thread of the processes they match.
+  `getpriority()` reports the strongest nice value among the threads it names.
+- `sched_setattr()` and `sched_getattr()` (274, 275): `SCHED_OTHER`, `SCHED_BATCH`,
+  `SCHED_IDLE`, `SCHED_FIFO`, `SCHED_RR`, `sched_nice`, `SCHED_FLAG_KEEP_POLICY`,
+  `SCHED_FLAG_KEEP_PARAMS` and `SCHED_FLAG_RESET_ON_FORK` (accepted, not acted on). No
+  `SCHED_DEADLINE` (`EINVAL`) and no utilization clamps (`EOPNOTSUPP`). Lowering a nice value
+  is for root, as with `setpriority()`.
+
+`/proc/PID/task/TID/status` (and `/proc/PID/status` for the main thread) shows `Qos:` (the class
+it runs in), `QosRequested:` and `Nice:`; field 19 of `stat` is the thread's nice value.
+
+## Kernel interface
+
+`kernel/include/qos.h`. None of these sleeps; each takes `proc_lock` (the `_locked` forms need it
+held). Changing a class costs O(1) unless the thread's band changes while it waits in a run
+queue, which requeues it.
+
+- `sched_set_qos_locked(p, class)` and `sched_set_nice_locked(p, nice)`: what `qos_set()`,
+  `setpriority()` and `sched_setattr()` call; for the workqueue and the vLang thread pool, which
+  set a worker's class per work item.
+- `sched_qos_effective(p)`: the class it runs in, readable without the lock (a snapshot), for
+  memory-pressure policy.
+- `sched_qos_override_add[_locked](p, class)` / `sched_qos_override_remove[_locked](p, class)`:
+  a temporary raise, counted per class so that raises nest and may come from several sources
+  (a port server inheriting each request's QoS, then dropping it when it replies). Each add must
+  be matched by one remove of the same class; the thread runs in at least the strongest class
+  with an override in force. Overrides end with the thread and are not inherited.
+
+## Not done
+
+- QoS inheritance itself (ports, PI futexes): only the override interface.
+- Throttling or I/O priority by class (macOS also throttles background I/O).
+- `SCHED_IDLE` still runs as `SCHED_OTHER`.
+
+## Known issue found while testing
+
+A thread calling `sched_yield()` in a tight loop takes `proc_lock` so often that the other hart
+can wait on the lock for seconds under QEMU (seen with a `SCHED_FIFO` thread spinning on
+`sched_yield()` on hart 0: threads on hart 1 stopped making progress; the same happens without
+this change). `qos_test` spins without yielding.
+
+## Tests
+
+`qos_test` (smoke group `sched`): band shares, no crossing at nice -20/19, nice within three
+bands, `SCHED_FIFO` beside ordinary threads, wake-up latency of a user-interactive thread among
+default-band hogs, and the interfaces (inheritance, per-thread nice, `sched_setattr()`, `/proc`,
+permissions). Arguments run parts: `interface`, `bands`, `crossing`, `nice`, `rt`, `latency`.

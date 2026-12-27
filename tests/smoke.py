@@ -1247,13 +1247,17 @@ TRACE_REQUIRED = ["vtrace: ", "system calls by time:", "getdents64", "threads by
 
 # The scheduler (Phase 24, step 4): nice weights share a hart in proportion (EEVDF), and a
 # thread that sleeps 4 ms at a time among CPU hogs wakes on time; vtrace measures the wait.
+# Per-thread QoS (Phase 27 decision 2): bands share a hart by their weights, nice stays inside
+# a band, real-time throttling still leaves ordinary threads time.
 SCHED_COMMANDS = [
     (PROMPT, "/usr/vos/bin/sched_test\n"),
+    (PROMPT, "/usr/vos/bin/qos_test\n"),
     (PROMPT, "vtrace record -e switch,wake,name -o /tmp/s.json -- /usr/vos/bin/sched_test latency > /dev/null 2> /tmp/s.txt; "
              "busybox grep -A12 'threads by time' /tmp/s.txt\n"),
     (PROMPT, "exit\n"),
 ]
-SCHED_REQUIRED = ["nice 0 vs nice 5 on one hart:", "epoll round trip:", "[TEST] sched_test: PASS", "wait avg"]
+SCHED_REQUIRED = ["nice 0 vs nice 5 on one hart:", "epoll round trip:", "[TEST] sched_test: PASS", "wait avg",
+                  "no crossing:", "rt cap:", "[TEST] qos_test: PASS"]
 
 # Kernel sanitizers (Phase 24, step 1): opt-in group run against build/kernel-san.{elf,img}.
 SANITIZE_COMMANDS = [
