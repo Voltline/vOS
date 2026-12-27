@@ -172,11 +172,72 @@ func test_animate() {
     check(width.peek() == 7.0, f"set() wins over the animation: {width.peek()}");
 }
 
+// Controls at one place bound to other states (pages): syncing the value does not write it into
+// the state bound before; -1 in a list's state means no row
+func test_rebinding() {
+    let cx = ui.context();
+    let page = ui.state(cx, 0);
+    let vol_a = ui.state(cx, f64(0.2));
+    let vol_b = ui.state(cx, f64(0.9));
+    let sel_a = ui.state(cx, 1);
+    let sel_b = ui.state(cx, 3);
+    let on_a = ui.state(cx, false);
+    let on_b = ui.state(cx, true);
+    let items = ["a", "b", "c", "d"];
+    let host, root = ui.headless(cx, 300, 300) func() -> ui.Node {
+        if (page.get() == 0) {
+            return ui.vstack([ui.slider(vol_a), ui.toggle("x", on_a), ui.list(items, sel_a)], spacing: 0);
+        }
+        return ui.vstack([ui.slider(vol_b), ui.toggle("x", on_b), ui.list(items, sel_b)], spacing: 0);
+    };
+    host.prepare();
+    page.set(1);
+    host.prepare();
+    page.set(0);
+    host.prepare();
+    check(vol_a.peek() == 0.2 && vol_b.peek() == 0.9, f"sliders keep their own states: {vol_a.peek()} {vol_b.peek()}");
+    check(sel_a.peek() == 1 && sel_b.peek() == 3, f"lists keep their own states: {sel_a.peek()} {sel_b.peek()}");
+    check(!on_a.peek() && on_b.peek(), "toggles keep their own states");
+    sel_a.set(-1);
+    host.prepare();
+    host.prepare();
+    check(sel_a.peek() == -1, f"-1 stays: no row selected ({sel_a.peek()})");
+}
+
+// Rows with ids keep their views (and the focus) when rows before them go
+func test_ids() {
+    let cx = ui.context();
+    let names = ui.state(cx, ["milk", "eggs", "bread"]);
+    let done = vector<ui.State<bool>>();
+    for (let i = 0; i < 3; i += 1) { done.push(ui.state(cx, false)); }
+    let host, root = ui.headless(cx, 300, 200) func() -> ui.Node {
+        let rows = vector<ui.Node>();
+        let list = names.get();
+        for (let i = 0; i < list.len(); i += 1) {
+            let at = 0;
+            if (list[i] == "eggs") { at = 1; }
+            if (list[i] == "bread") { at = 2; }
+            rows.push(ui.toggle(list[i], done[at]).id(list[i]).frame(height: 24));
+        }
+        return ui.vstack(rows, spacing: 0);
+    };
+    host.prepare();
+    let eggs = at(host, 10, 24 + 12);
+    eggs.focus();
+    names.set(["eggs", "bread"]);
+    host.prepare();
+    check(at(host, 10, 12) == eggs && eggs.is_focused(), "the eggs row kept its view and the focus");
+    let _ = host.handle(vc.Event.KeyDown(code: kit.KEY_SPACE, ch: 32, mods: 0));
+    check(done[1].peek() && !done[2].peek(), "space checks eggs, not bread");
+}
+
 func main() {
+    test_rebinding();
+    test_ids();
     test_nodes();
     test_counter();
     test_bindings();
     test_structure();
     test_animate();
-    println("[TEST] ui_test: PASS (state, descriptions, kept views, bindings, structure, animation)");
+    println("[TEST] ui_test: PASS (state, descriptions, kept views, bindings, structure, animation, rebinding, ids)");
 }

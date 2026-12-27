@@ -34,7 +34,7 @@ const CUSTOM = 12;
 
 // Which root is describing itself: what reads state then is recorded
 pub class Context {
-    let current: Root;
+    let current: weak Root;
     let builds: int;        // descriptions made, for tests
     let animator: kit.Animator;
 
@@ -62,7 +62,7 @@ pub class State<T> {
 
     // The value; while a root describes itself, it follows the value from now on
     func get() -> T {
-        let r = this.cx.current;
+        let r = this.cx.current.get();
         if (r != nil) {
             let known = false;
             for w in this.watchers {
@@ -152,6 +152,15 @@ pub class Node {
     let line: State<string>;
     let index: State<int>;
     let make: func() -> kit.View;
+    let key: string;        // id(): what it is matched by among its stack's children
+
+    // Who it is among its stack's children: a node with an id is matched with the view of the
+    // same id the last time, wherever it was, so a view (and its focus) follows its item when
+    // rows before it come or go
+    func id(key: string) -> Node {
+        this.key = key;
+        return this;
+    }
 
     // In a stack: a share of the space left over
     func grow(share: int = 1) -> Node {
@@ -309,6 +318,7 @@ class Mounted {
     let stack: kit.Stack;
     let scroll: kit.ScrollView;
     let children: vector<Mounted>;
+    let key: string;
 }
 
 func create(n: Node) -> Mounted {
@@ -405,16 +415,19 @@ func update(m: Mounted, n: Node) {
             c.needs_layout();
             c.invalidate();
         }
+        c.on_change = nil;      // syncing the value must not reach the state bound last time
         c.set_checked(n.flag.peek());
         let st = n.flag;
         c.on_change = func(on: bool) { st.set(on); };
     } else if (n.kind == SLIDER) {
+        m.slider.on_change = nil;
         m.slider.set_value(n.number.peek());
         let st = n.number;
         m.slider.on_change = func(x: f64) { st.set(x); };
     } else if (n.kind == FIELD) {
         let f = m.field;
         // Only a change from elsewhere moves the caret: typing has already put the text there
+        f.on_change = nil;
         if (f.text != n.line.peek()) { f.set_text(n.line.peek()); }
         if (f.placeholder != n.text) {
             f.placeholder = n.text;
@@ -430,7 +443,10 @@ func update(m: Mounted, n: Node) {
             l.plain = n.plain;
             l.invalidate();
         }
-        if (l.selected != n.index.peek()) { l.select(n.index.peek()); }
+        l.on_select = nil;
+        let want = n.index.peek();
+        if (want < 0) { l.deselect(); }
+        else if (l.selected != want) { l.select(want); }
         let st = n.index;
         l.on_select = func(i: int) { st.set(i); };
     } else if (n.kind == STACK) {
@@ -445,10 +461,21 @@ func update(m: Mounted, n: Node) {
         }
         let kids = vector<Mounted>();
         let views = vector<kit.View>();
+        let keyed = map<string, Mounted>();
+        for c in m.children { if (c.key != "") { keyed[c.key] = c; } }
         for (let i = 0; i < n.children.len(); i += 1) {
+            let child = n.children[i];
             let old: Mounted = nil;
-            if (i < m.children.len()) { old = m.children[i]; }
-            let k = reconcile(old, n.children[i]);
+            if (child.key != "") {
+                if (keyed.contains(child.key)) {
+                    old = keyed[child.key];
+                    keyed.erase(child.key);    // one view for each id
+                }
+            } else if (i < m.children.len() && m.children[i].key == "") {
+                old = m.children[i];
+            }
+            let k = reconcile(old, child);
+            k.key = child.key;
             kids.push(k);
             views.push(k.view);
         }
@@ -491,7 +518,7 @@ pub class Root extends kit.View {
 
     func rebuild() {
         this.dirty = false;
-        let outer = this.cx.current;
+        let outer = this.cx.current.get();
         this.cx.current = this;
         let n = this.build();
         this.cx.current = outer;

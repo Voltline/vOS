@@ -15,6 +15,8 @@
 #include <sys/statvfs.h>
 #include <unistd.h>
 
+#include "vos_cap.h"
+
 #ifndef FICLONE
 #define FICLONE 0x40049409UL
 #endif
@@ -240,6 +242,20 @@ int main(void)
     errno = 0;
     CHECK(ioctl(ro, FICLONE, fd_s) == -1 && errno == EBADF);
     close(ro);
+
+    // The target must be writable by its rights too, and not append-only: a descriptor limited
+    // to reading (with CAP_IOCTL) cannot have its file replaced
+    int lim = open(f_dst2, O_RDWR);
+    CHECK(lim >= 0);
+    CHECK(vos_cap_rights_limit(lim, CAP_READ | CAP_SEEK | CAP_FSTAT | CAP_IOCTL) == 0);
+    errno = 0;
+    CHECK(ioctl(lim, FICLONE, fd_s) == -1 && errno == ENOTCAPABLE);
+    close(lim);
+    int app = open(f_dst2, O_WRONLY | O_APPEND);
+    CHECK(app >= 0);
+    errno = 0;
+    CHECK(ioctl(app, FICLONE, fd_s) == -1 && errno == EBADF);
+    close(app);
 
     int tf = open(f_tmp, O_RDWR | O_CREAT | O_TRUNC, 0600);
     CHECK(tf >= 0);

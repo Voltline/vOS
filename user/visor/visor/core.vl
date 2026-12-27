@@ -156,6 +156,12 @@ pub class Loop {
         return t.id;
     }
 
+    func has(id: int) -> bool {
+        for t in this.timers { if (t.id == id) { return true; } }
+        for w in this.watches { if (w.id == id) { return true; } }
+        return false;
+    }
+
     func cancel(id: int) {
         for (let i = 0; i < this.timers.len(); i += 1) {
             if (this.timers[i].id == id) { this.timers.erase(i); return; }
@@ -195,6 +201,7 @@ pub class Loop {
         let due = vector<Timer>();
         for t in this.timers { if (t.due <= now) { due.push(t); } }
         for t in due {
+            if (!this.has(t.id)) { continue; }    // cancelled by an earlier callback
             if (t.period > 0) {
                 t.due += t.period;
                 if (t.due <= now) { t.due = now + t.period; }  // fell behind: skip, do not burst
@@ -227,9 +234,11 @@ pub class Loop {
                 extra_ready = fds[0].revents != 0;
                 base = 1;
             }
-            let watches = this.watches;  // callbacks may change the list
+            // A copy: callbacks may add or cancel watches (vector assignment shares the vector)
+            let watches = vector<Watch>();
+            for w in this.watches { watches.push(w); }
             for (let i = 0; i < watches.len() && base + i < fds.len(); i += 1) {
-                if (fds[base + i].revents != 0) {
+                if (fds[base + i].revents != 0 && this.has(watches[i].id)) {
                     let cb = watches[i].f;
                     cb(fds[base + i].revents);
                 }
@@ -378,7 +387,12 @@ pub class Window {
             case PointerEnter(_, x, y) { e = Event.PointerEnter(x: x / k, y: y / k); }
             case PointerLeave(_) { e = Event.PointerLeave; }
             case PointerMotion(_, x, y) { e = Event.PointerMove(x: x / k, y: y / k); }
-            case PointerButton(_, b, pressed, x, y) {
+            case PointerButton(_, code, pressed, x, y) {
+                // The server sends evdev codes; Visor numbers buttons 1 left, 2 middle, 3 right
+                let b = code;
+                if (code == proto.BTN_LEFT) { b = 1; }
+                else if (code == proto.BTN_MIDDLE) { b = 2; }
+                else if (code == proto.BTN_RIGHT) { b = 3; }
                 if (pressed) { e = Event.PointerDown(button: b, x: x / k, y: y / k); }
                 else { e = Event.PointerUp(button: b, x: x / k, y: y / k); }
             }

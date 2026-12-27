@@ -261,6 +261,7 @@ pub class View {
     let frame: vc.Rect;         // in the parent's coordinates
     let children: vector<View>;
     let parent: weak View;
+    let kept: bool;         // set_children's mark
     let host: weak Host;
     let hidden: bool;
     let background: u32;        // drawn when has_background
@@ -299,21 +300,27 @@ pub class View {
     // The children become `list`, in order. Views in both keep their state (the focus, a caret, a
     // scroll offset); those only in the old list leave the window
     func set_children(list: vector<View>) {
+        // The same children in the same order: nothing to do
+        if (list.len() == this.children.len()) {
+            let same = true;
+            for (let i = 0; i < list.len() && same; i += 1) { if (list[i] != this.children[i]) { same = false; } }
+            if (same) { return; }
+        }
         let h = this.host.get();
+        for n in list { n.kept = true; }
         for c in this.children {
-            let kept = false;
-            for n in list { if (n == c) { kept = true; } }
-            if (kept) { continue; }
+            if (c.kept) { continue; }
             c.invalidate();
             if (h != nil) { h.forget(c); }
             c.parent = nil;
             c.attach(nil);
         }
         for c in list {
+            c.kept = false;
             let old = c.parent.get();
             if (old != nil && old != this) { old.remove(c); }
             c.parent = this;
-            c.attach(h);
+            if (c.host.get() != h) { c.attach(h); }
         }
         this.children = list;
         this.needs_layout();
@@ -451,6 +458,10 @@ pub class View {
     func cursor() -> int { return proto.CURSOR_ARROW; }
 
     func focusable() -> bool { return false; }
+    // Whether a click gives it the focus (buttons and the like do not, as on macOS: typing goes on
+    // into the text field), and whether it takes the focus when the window opens
+    func focus_on_click() -> bool { return true; }
+    func first_focus() -> bool { return false; }
     func focus_changed(on: bool) { this.invalidate(); }
 
     func is_focused() -> bool {
@@ -481,7 +492,8 @@ pub class Host implements vc.Content {
     let window_focused: bool;
     let layout_pending: bool;
     let painter: Painter;
-    let fonts: map<string, tx.Font>;
+    let fonts: map<int, tx.Font>;     // by (size in pixels) * 2 + bold
+    let focus_placed: bool;
     let pending: vc.Region;     // what to draw, without a window (tests)
     let shape: int;             // the pointer shape last set
     let on_menu: func(int);     // a menu item was chosen
@@ -516,17 +528,21 @@ pub class Host implements vc.Content {
     }
 
     func font(size: int, bold: bool) -> tx.Font {
+        let key = size * this.scale * 2;
+        if (bold) { key += 1; }
+        if (this.fonts.contains(key)) { return this.fonts[key]; }
         let face: string = tx.SANS;
         if (bold) { face = tx.SANS_BOLD; }
+        let f: tx.Font = nil;
         if (this.app != nil) {
-            let f, err = this.app.font(face, size, this.scale);
+            let af, err = this.app.font(face, size, this.scale);
             if (err != nil) { return nil; }
-            return f;
+            f = af;
+        } else {
+            let tf, err = tx.open(face, size * this.scale);
+            if (err != nil) { return nil; }
+            f = tf;
         }
-        let key = f"{face}@{size * this.scale}";
-        if (this.fonts.contains(key)) { return this.fonts[key]; }
-        let f, err = tx.open(face, size * this.scale);
-        if (err != nil) { return nil; }
         this.fonts[key] = f;
         return f;
     }
@@ -538,6 +554,7 @@ pub class Host implements vc.Content {
         v.attach(this);
         v.frame = vc.rect(0, 0, this.width, this.height);
         this.focus = nil;
+        this.focus_placed = false;
         this.capture = nil;
         this.hovered = nil;
         this.layout_pending = true;
@@ -569,6 +586,20 @@ pub class Host implements vc.Content {
         for (let pass = 0; pass < 4 && this.layout_pending && this.root != nil; pass += 1) {
             this.layout_pending = false;
             this.layout_tree(this.root);
+        }
+        // The first text field has the focus when the window opens
+        if (!this.focus_placed && this.root != nil) {
+            this.focus_placed = true;
+            if (this.focus == nil) {
+                let all = vector<View>();
+                this.collect_focusable(this.root, all);
+                for v in all {
+                    if (v.first_focus()) {
+                        this.set_focus(v);
+                        break;
+                    }
+                }
+            }
         }
     }
 
@@ -672,7 +703,7 @@ pub class Host implements vc.Content {
         // The first focusable view under the pointer takes the focus
         let f = target;
         while (f != nil && !f.focusable()) { f = f.parent.get(); }
-        if (f != nil) { this.set_focus(f); }
+        if (f != nil && f.focus_on_click()) { this.set_focus(f); }
         let v = target;
         while (v != nil) {
             let ox, oy, _ = v.origin();
@@ -1039,6 +1070,7 @@ pub class Button extends View {
     }
 
     override func focusable() -> bool { return this.enabled; }
+    override func focus_on_click() -> bool { return false; }
 
     override func draw(p: Painter) {
         let t = p.theme;
@@ -1127,6 +1159,7 @@ pub class Checkbox extends View {
     }
 
     override func focusable() -> bool { return true; }
+    override func focus_on_click() -> bool { return false; }
 
     override func draw(p: Painter) {
         let t = p.theme;
@@ -1193,6 +1226,7 @@ pub class Slider extends View {
 
     override func measure() -> Size { return Size(w: 160, h: 22); }
     override func focusable() -> bool { return true; }
+    override func focus_on_click() -> bool { return false; }
 
     func track() -> (int, int) { return 9, max(1, this.frame.w - 18); }
 
@@ -1229,8 +1263,10 @@ pub class Slider extends View {
         return false;
     }
 
+    // Only a sideways wheel moves it: an up-and-down wheel scrolls what it is in
     override func scroll(dx: int, dy: int) -> bool {
-        this.set_value(this.value + this.step * f64(dy));
+        if (dx == 0) { return false; }
+        this.set_value(this.value + this.step * f64(dx));
         return true;
     }
 }
@@ -1332,6 +1368,7 @@ pub class TextField extends View {
 
     override func measure() -> Size { return Size(w: 200, h: 28); }
     override func focusable() -> bool { return true; }
+    override func first_focus() -> bool { return true; }
     override func cursor() -> int { return proto.CURSOR_TEXT; }
 
     func caret_x(f: tx.Font) -> int { return this.text_width(f, this.text.substr(0, this.caret)); }
@@ -1555,6 +1592,15 @@ pub class ListView extends View {
     }
 
     func max_offset() -> int { return max(0, this.items.len() * this.row_h - this.frame.h); }
+
+    // No row selected
+    func deselect() {
+        if (this.selected < 0) { return; }
+        this.invalidate_row(this.selected);
+        this.selected = -1;
+        let f = this.on_select;
+        if (f != nil) { f(-1); }
+    }
 
     func select(i: int) {
         if (this.items.len() == 0) { return; }

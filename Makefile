@@ -961,9 +961,9 @@ $(USER_FS_TEST_ELF): $(USER_DIR)/apps/fs_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=c11 -O2 -Wall -Wextra -Werror $< -o $@
 
-$(USER_CLONE_TEST_ELF): $(USER_DIR)/apps/clone_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
+$(USER_CLONE_TEST_ELF): $(USER_DIR)/apps/clone_test.c $(USER_DIR)/include/vos_cap.h $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
-	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -o $@
+	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I$(USER_DIR)/include $< -o $@
 
 $(USER_TIMER_TEST_ELF): $(USER_DIR)/apps/timer_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)

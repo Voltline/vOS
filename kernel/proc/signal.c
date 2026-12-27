@@ -327,27 +327,30 @@ static bool comm_is(const char *comm, const char *name)
     return strcmp(comm, name) == 0;
 }
 
+// Who is never a victim. Not decided by a name or by leading a session, which any process can
+// get (prctl(PR_SET_NAME), setsid()): init, the processes a root process marked (launchd marks
+// its services, vsession a user's session leader before it drops root), and root's own system
+// daemons by name (a root process gains nothing by renaming itself).
 static bool is_oom_protected(const struct proc_group *g)
 {
-    if (g->tgid <= 1) {
+    if (g->tgid <= 1 || g->oom_protected) {
         return true;
+    }
+    if (g->euid != 0) {
+        return false;
     }
     const char *c = g->comm;
-    if (comm_is(c, "init") || comm_is(c, "login") ||
-        comm_is(c, "vdisplay") || comm_is(c, "vsession") ||
-        comm_is(c, "vgreeter") || comm_is(c, "vshell") ||
-        comm_is(c, "launchd") || comm_is(c, "dropbear") ||
-        comm_is(c, "telnetd")) {
-        return true;
-    }
-    if (comm_is(c, "vsh") || comm_is(c, "bash") || comm_is(c, "fish") ||
-        comm_is(c, "sh") || comm_is(c, "ash")) {
-        return true;
-    }
-    if (g->tgid == g->sid) {
-        return true; // Login session leader
-    }
-    return false;
+    return comm_is(c, "init") || comm_is(c, "login") ||
+           comm_is(c, "vdisplay") || comm_is(c, "vsession") ||
+           comm_is(c, "launchd") || comm_is(c, "dropbear") ||
+           comm_is(c, "telnetd");
+}
+
+// Background and utility work goes first (design decision 3), then the largest. A process can
+// only lower itself into these bands, so they give no way to shield oneself.
+static int oom_tier(const struct process *p)
+{
+    return (p->qos == QOS_BACKGROUND || p->qos == QOS_UTILITY) ? 0 : 1;
 }
 
 int proc_oom_kill(struct mm *faulting_mm, int *killed_pid, char killed_comm[16], size_t *killed_rss_pages)
@@ -357,6 +360,7 @@ int proc_oom_kill(struct mm *faulting_mm, int *killed_pid, char killed_comm[16],
     size_t best_rss = 0;
     size_t best_mapped = 0;
     int best_tgid = 0;
+    int best_tier = 0;
 
     spin_lock(&proc_lock);
     for_each_proc(p) {
@@ -372,11 +376,13 @@ int proc_oom_kill(struct mm *faulting_mm, int *killed_pid, char killed_comm[16],
         if (resident == 0 && mapped == 0) {
             continue;
         }
-        bool better = !best ||
-                      resident > best_rss ||
-                      (resident == best_rss && mapped > best_mapped) ||
-                      (resident == best_rss && mapped == best_mapped && g->tgid > best_tgid);
+        int tier = oom_tier(p);
+        bool better = !best || tier < best_tier ||
+                      (tier == best_tier && resident > best_rss) ||
+                      (tier == best_tier && resident == best_rss && mapped > best_mapped) ||
+                      (tier == best_tier && resident == best_rss && mapped == best_mapped && g->tgid > best_tgid);
         if (better) {
+            best_tier = tier;
             best = g;
             best_rss = resident;
             best_mapped = mapped;

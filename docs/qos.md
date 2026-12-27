@@ -90,6 +90,20 @@ queue, which requeues it.
   be matched by one remove of the same class; the thread runs in at least the strongest class
   with an override in force. Overrides end with the thread and are not inherited.
 
+## Low memory
+
+When memory runs out, the kernel kills one process (`proc_oom_kill` in `kernel/proc/signal.c`).
+Processes whose main thread asked for `QOS_BACKGROUND` or `QOS_UTILITY` go first, then the one with
+the most resident pages. A process can only lower itself into those classes, so they give no way to
+shield oneself.
+
+Never chosen: init; a process that a root process marked with `prctl(PR_VOS_SET_OOM_PROTECTED, 1)`
+(`0x564f0001`; kept across `execve()` and `setuid()`, not inherited by `fork()`): launchd marks
+its services, vsession its greeter and each user's session leader (vshell) before it drops root;
+and root's own system daemons by name (init, login, vdisplay, vsession, launchd, dropbear,
+telnetd). A name or leading a session no longer protects a process: `prctl(PR_SET_NAME)` and
+`setsid()` are open to every program. `PR_VOS_GET_OOM_PROTECTED` (`0x564f0002`) reads the mark.
+
 ## Not done
 
 - QoS inheritance through futexes (PI or not); ports have it.

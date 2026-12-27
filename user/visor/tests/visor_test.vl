@@ -1,6 +1,7 @@
 // Tests of Visor's core without a window server: dirty regions and the run loop.
 
 import os;
+import std;
 import sys;
 import visor.core as vc;
 
@@ -9,6 +10,8 @@ class Counts {
     let ticks: int;
     let canceled: int;
     let piped: string;
+    let wrong: int;
+    let ids: vector<int>;
 }
 
 func fail(what: string) {
@@ -90,9 +93,46 @@ func test_loop() {
     check(ms >= 55 && ms < 2000, f"loop time ({ms} ms)");
 }
 
+// A callback that cancels another watch or timer: the rest still get their own events, and a
+// cancelled timer due in the same round does not run
+func test_cancel_in_callback() {
+    let loop = vc.new_loop();
+    let c = new Counts();
+    let a_rd, a_wr, e1 = os.pipe();
+    let b_rd, b_wr, e2 = os.pipe();
+    let c_rd, c_wr, e3 = os.pipe();
+    check(e1 == nil && e2 == nil && e3 == nil, "pipes");
+    let _ = a_wr.write("a");
+    let _ = b_wr.write("b");
+    // W0 (on A) cancels W1 (on B); W2 (on C, never written) must not be called
+    let w0 = loop.watch(a_rd.fd(), sys.POLLIN, func(ev: int) {
+        let _, _ = a_rd.read(8);
+        loop.cancel(c.ids[1]);
+        c.once += 1;
+    });
+    let w1 = loop.watch(b_rd.fd(), sys.POLLIN, func(ev: int) { c.wrong += 1; });
+    let w2 = loop.watch(c_rd.fd(), sys.POLLIN, func(ev: int) { c.wrong += 100; });
+    c.ids = [w0, w1, w2];
+    let _, err = loop.wait(-1, 50);
+    check(err == nil, "wait");
+    check(c.once == 1 && c.wrong == 0, f"a cancelled watch is not called, nor another in its place ({c.wrong})");
+    loop.cancel(w0);
+    loop.cancel(w2);
+    // Two timers due together: the first cancels the second
+    let t2 = 0;
+    loop.after(0, func() { loop.cancel(c.ids[0]); });
+    t2 = loop.after(0, func() { c.canceled += 1; });
+    c.ids = [t2];
+    std.sleep_ms(2);
+    let _, err2 = loop.wait(-1, 0);
+    check(err2 == nil && c.canceled == 0, "a timer cancelled in the same round does not run");
+    let _ = c_wr.write("");
+}
+
 func main() {
     test_rects();
     test_region();
     test_loop();
-    println("[TEST] visor_test: PASS (rects, regions, timers, watches)");
+    test_cancel_in_callback();
+    println("[TEST] visor_test: PASS (rects, regions, timers, watches, cancelling in callbacks)");
 }

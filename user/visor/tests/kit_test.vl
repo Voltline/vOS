@@ -101,7 +101,8 @@ func test_controls() {
     let _ = host.handle(vc.Event.PointerMove(x: bx, y: 230));
     let _ = host.handle(vc.Event.PointerUp(button: 1, x: bx, y: 230));
     check(st.clicks == 1, "release outside does not click");
-    check(host.focus == btn, "click focuses the button");
+    check(host.focus != btn, "a click does not focus the button");
+    btn.focus();       // the keyboard reaches it with Tab
     // Space on the focused button, Tab to the checkbox, Space toggles it
     key(host, kit.KEY_SPACE, 32);
     check(st.clicks == 2, "space clicks");
@@ -292,11 +293,39 @@ func test_v4() {
     check(seen.value < 0.25 && !host.animator.active(), "a cancelled animation stops");
 }
 
+// A click on a button does not take the focus from the text field; the first text field has the
+// focus when the window opens
+func test_focus() {
+    let host = kit.headless(300, 200, 1);
+    let col = kit.vstack(8);
+    let clicks = new State();
+    let b = kit.button("Add", func() { clicks.clicks += 1; });
+    col.add(b);
+    let tf = kit.text_field("", nil);
+    col.add(tf);
+    host.set_root(col);
+    host.prepare();
+    check(tf.is_focused(), "the text field has the first focus");
+    keys(host, "mi");
+    press(host, b.frame.x + 10, b.frame.y + 8);
+    check(clicks.clicks == 1 && tf.is_focused(), "a button click keeps the focus in the field");
+    keys(host, "lk");
+    check(tf.text == "milk", f"typing goes on: '{tf.text}'");
+    // A slider ignores an up-and-down wheel
+    let sl = kit.slider(0.5, nil);
+    col.add(sl);
+    host.prepare();
+    let _ = host.handle(vc.Event.PointerMove(x: sl.frame.x + 10, y: sl.frame.y + 5));
+    let _ = host.handle(vc.Event.Scroll(dx: 0, dy: 3));
+    check(sl.value == 0.5, f"the wheel leaves the slider: {sl.value}");
+}
+
 func main() {
     test_stacks();
     test_controls();
     test_list_and_scroll();
     test_drawing();
     test_v4();
+    test_focus();
     println("[TEST] kit_test: PASS (stacks, controls, focus, text, lists, scrolling, drawing, selection, clipboard, theme, animation)");
 }

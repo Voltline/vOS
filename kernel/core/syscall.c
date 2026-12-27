@@ -1533,8 +1533,13 @@ static long sys_ioctl(int fd, unsigned long req, vaddr_t arg_va)
         return -ENOTCAPABLE;
     }
     if (req == FICLONE) {
-        if ((f->flags & O_PATH) || (f->flags & O_ACCMODE) == O_RDONLY) {
+        // The target's whole content is replaced: it needs a writable, non-append descriptor
+        // with the rights to write and truncate (as FreeBSD asks for copy_file_range's target)
+        if ((f->flags & O_PATH) || (f->flags & O_ACCMODE) == O_RDONLY || (f->flags & O_APPEND)) {
             return -EBADF;
+        }
+        if ((rights & (CAP_WRITE | CAP_FTRUNCATE)) != (CAP_WRITE | CAP_FTRUNCATE)) {
+            return -ENOTCAPABLE;
         }
         struct file *src_f = proc_fd_ref((int)arg_va);
         if (!src_f) {
@@ -2470,6 +2475,8 @@ static long sys_prlimit64(int pid, int resource, vaddr_t new_va, vaddr_t old_va)
 #define PR_SET_DUMPABLE 4
 #define PR_SET_NAME 15
 #define PR_GET_NAME 16
+#define PR_VOS_SET_OOM_PROTECTED 0x564f0001 // vOS: never choose this process as an OOM victim (root)
+#define PR_VOS_GET_OOM_PROTECTED 0x564f0002
 
 static long sys_prctl(int option, uint64_t arg2)
 {
@@ -2492,6 +2499,17 @@ static long sys_prctl(int option, uint64_t arg2)
         return 1;
     case PR_SET_DUMPABLE: // There are no core dumps
         return arg2 <= 1 ? 0 : -EINVAL;
+    case PR_VOS_SET_OOM_PROTECTED:
+        if (arg2 > 1) {
+            return -EINVAL;
+        }
+        if (p->group->euid != 0) {
+            return -EPERM;
+        }
+        p->group->oom_protected = arg2 != 0;
+        return 0;
+    case PR_VOS_GET_OOM_PROTECTED:
+        return p->group->oom_protected ? 1 : 0;
     default:
         return -EINVAL;
     }

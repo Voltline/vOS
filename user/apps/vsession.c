@@ -8,6 +8,10 @@
 
 #define _GNU_SOURCE
 
+#include <sys/prctl.h>
+#ifndef PR_VOS_SET_OOM_PROTECTED
+#define PR_VOS_SET_OOM_PROTECTED 0x564f0001 // never an OOM victim (kept across exec, not by fork)
+#endif
 #include <crypt.h>
 #include <dirent.h>
 #include <errno.h>
@@ -831,6 +835,7 @@ static bool start_user_session(const struct passwd *pw)
         }
         if (pid == 0) {
             setsid();
+            prctl(PR_VOS_SET_OOM_PROTECTED, 1, 0, 0, 0); // the session leader, while still root
             if (initgroups(pw->pw_name, pw->pw_gid) != 0 || setgid(pw->pw_gid) != 0 || setuid(pw->pw_uid) != 0) {
                 _exit(126);
             }
@@ -904,6 +909,7 @@ static void spawn_greeter(void)
     if (pid == 0) {
         setenv("PATH", "/usr/vos/bin:/usr/bin:/bin", 1);
         setenv("VOS_DISPLAY", opt_display, 1);
+        prctl(PR_VOS_SET_OOM_PROTECTED, 1, 0, 0, 0);
         execl("/usr/bin/vgreeter", "vgreeter", (char *)NULL);
         _exit(127);
     }

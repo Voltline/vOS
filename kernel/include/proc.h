@@ -223,6 +223,9 @@ struct proc_group {
     uint64_t cminflt, cmaxrss_pages, cnvcsw, cnivcsw;
     uint64_t start_tick;
     char comm[16];   // Program name
+    // Never an OOM victim: set by a root process for itself (prctl PR_VOS_SET_OOM_PROTECTED), kept
+    // across execve() and setuid(), not inherited by fork()
+    bool oom_protected;
     char *cmdline;   // NUL-separated arguments, truncated to PROC_CMDLINE_MAX
     size_t cmdline_len;
     char *exe_path;

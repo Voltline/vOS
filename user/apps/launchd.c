@@ -6,6 +6,10 @@
 
 #define _GNU_SOURCE
 
+#include <sys/prctl.h>
+#ifndef PR_VOS_SET_OOM_PROTECTED
+#define PR_VOS_SET_OOM_PROTECTED 0x564f0001 // never an OOM victim (kept across exec, not by fork)
+#endif
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -684,6 +688,7 @@ static void spawn_service(struct service *svc)
         }
 
         setenv("LAUNCHD_SERVICE", svc->name, 1);
+        prctl(PR_VOS_SET_OOM_PROTECTED, 1, 0, 0, 0); // a system service: never the OOM victim
         setenv("PATH", "/bin:/sbin:/usr/bin:/usr/vos/bin", 1);
         for (int i = 0; i < svc->nenvs; i++) {
             char *eq = strchr(svc->envs[i], '=');

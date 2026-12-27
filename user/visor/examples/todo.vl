@@ -7,6 +7,7 @@ import visor.kit as kit;
 import visor.ui as ui;
 
 class Todo {
+    let id: int;            // who it is among the rows, when rows before it are cleared
     let title: string;
     let done: ui.State<bool>;
 }
@@ -15,11 +16,14 @@ class List {
     let cx: ui.Context;
     let items: ui.State<vector<Todo>>;
     let draft: ui.State<string>;
+    let next_id: int;
 
     func add() {
         let title = this.draft.peek().trim();
         if (title == "") { return; }
         let t = new Todo();
+        this.next_id += 1;
+        t.id = this.next_id;
         t.title = title;
         t.done = ui.state(this.cx, false);
         let next = this.items.peek();
@@ -47,7 +51,7 @@ class List {
     // The window's content
     func body() -> ui.Node {
         let rows = vector<ui.Node>();
-        for t in this.items.get() { rows.push(ui.toggle(t.title, t.done)); }
+        for t in this.items.get() { rows.push(ui.toggle(t.title, t.done).id(f"{t.id}")); }
         if (rows.len() == 0) { rows.push(ui.text("Nothing to do.", secondary: true)); }
         let done = this.done_count();
         let total = this.items.get().len();
@@ -78,15 +82,14 @@ func run() -> error {
     let root = try ui.window(l.cx, app, 380, 420, "To Do") func() -> ui.Node { return l.body(); };
     let args = os.args();
     if (args.len() > 1 && args[1] == "--test") {
-        // Add two items from the keyboard, then tick the first: Tab goes from the field to Add,
-        // then to the first check box
+        // Add two items from the keyboard (the field has the focus when the window opens), then
+        // tick the first: Tab goes from the field to Add, then to the first check box
         app.after(800, func() {
             let host = root.host.get();
             let keys = func(s: string) {
                 for ch in s { let _ = host.handle(vc.Event.KeyDown(code: 0, ch: int(ch), mods: 0)); }
             };
             let press = func(code: int, ch: int) { let _ = host.handle(vc.Event.KeyDown(code: code, ch: ch, mods: 0)); };
-            host.focus_next(false);
             keys("milk");
             press(kit.KEY_ENTER, 13);
             host.prepare();

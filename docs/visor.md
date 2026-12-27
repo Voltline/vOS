@@ -195,6 +195,24 @@ description: made the first time, then kept while a node of this kind stays at i
 **vclock** is now a Visor program: the face is a view that draws itself, the date a `ui.text` bound
 to a `State<string>` that changes once a day.
 
+## Fixes after review (2026-12-27)
+
+- Mouse buttons arrive from the window server as evdev codes (`BTN_LEFT` 0x110); `visor.core`
+  numbers them 1 (left), 2 (middle), 3 (right), as its documentation and the controls expect.
+- A click on a button, checkbox, or slider does not take the focus (as on macOS: typing goes on in
+  the text field); Tab still reaches them. The first text field has the focus when a window opens.
+- A slider, toggle, field, or list at one place bound to another state (switching pages) no longer
+  writes its old value into the new state, or the new value into the old one: its callback is off
+  while the value is synced. `-1` in a list's state means no row (`ListView.deselect()`).
+- `.id(key)` on a node in a stack: it is matched with the view of the same id from the last
+  description, wherever it was, so a row keeps its view and the focus when rows before it go.
+- State belongs outside the description function: a `ui.state(...)` made inside it is a new
+  state each time, so what the user typed into a field bound to it is lost at the next description.
+- A watch or timer cancelled by another callback in the same round of the loop is not called.
+- A vertical wheel over a slider scrolls what it is in; only a sideways wheel moves the slider.
+- Faster descriptions: `set_children` in one pass, no attach for children already in the window,
+  fonts cached by size, the same children skipped.
+
 ## What comes next
 
 Phase 28 moves `vview`, `vprefs`, and vshell's windows over.

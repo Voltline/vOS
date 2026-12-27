@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -114,6 +115,12 @@ int main(void)
     CHECK(hog >= 0);
     if (hog == 0) {
         close(ready_pipe[0]);
+        // Leading a session and a shell's name protect nobody: the hog is still the victim
+        setsid();
+        prctl(PR_SET_NAME, "sh", 0, 0, 0);
+        if (prctl(0x564f0002, 0, 0, 0, 0) != 0) { // PR_VOS_GET_OOM_PROTECTED: not inherited
+            _exit(4);
+        }
         uint8_t *buf = mmap(NULL, hog_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (buf == MAP_FAILED) {
             _exit(2);
