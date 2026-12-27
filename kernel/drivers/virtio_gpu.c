@@ -8,6 +8,7 @@
 
 #include "virtio_mmio.h"
 #include "kernel.h"
+#include "trace.h"
 #include "mm.h"
 #include "proc.h"
 #include "smp.h"
@@ -335,6 +336,7 @@ static void reap_locked(struct gpu_wakes *wakes)
             break;
         }
         flush_slots[s].done = false;
+        TRACE(TRACE_FB_DONE, flush_slots[s].seq, 0, 0);
         __atomic_store_n(&flush_completed_seq, flush_slots[s].seq, __ATOMIC_RELEASE);
         flush_head++;
         wakes->flush_seq = true;
@@ -605,6 +607,7 @@ static bool fill_and_push_flush_locked(uint32_t x, uint32_t y, uint32_t w, uint3
     memset(fresp, 0, sizeof(*fresp));
 
     uint16_t head = (uint16_t)(GPU_FLUSH_DESC_BASE + s * GPU_FLUSH_DESCS);
+    TRACE(TRACE_FB_SUBMIT, seq, w, h);
     chain2(head, (paddr_t)(uintptr_t)t, sizeof(*t), (paddr_t)(uintptr_t)tresp, sizeof(*tresp));
     chain2((uint16_t)(head + 2), (paddr_t)(uintptr_t)f, sizeof(*f),
            (paddr_t)(uintptr_t)fresp, sizeof(*fresp));

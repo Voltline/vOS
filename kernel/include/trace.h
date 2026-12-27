@@ -20,6 +20,9 @@ enum trace_event {
     TRACE_BLK_DONE,
     TRACE_NET_RX,
     TRACE_NET_TX,
+    TRACE_INPUT_BATCH,
+    TRACE_FB_SUBMIT,
+    TRACE_FB_DONE,
     TRACE_EVENTS
 };
 

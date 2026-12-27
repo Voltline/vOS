@@ -7,7 +7,7 @@
 //
 // record starts tracing, runs COMMAND (or waits SECONDS, 1 by default), stops, writes FILE
 // (trace.json by default), and prints a summary. EVENTS is a comma-separated list of switch,
-// wake, syscall, fault, name, exit, blk, net, or all (the default).
+// wake, syscall, fault, name, exit, blk, net, display, or all (the default).
 //
 // The timeline has a track per thread (when it ran, and each system call as a slice), a track
 // per hart (which thread it ran), and tracks for the disk and the network.
@@ -119,6 +119,7 @@ static uint32_t parse_events(const char *list)
         {"syscall", (1U << VOSTRACE_SYSCALL) | (1U << VOSTRACE_SYSRET)}, {"fault", 1U << VOSTRACE_FAULT},
         {"name", 1U << VOSTRACE_NAME}, {"exit", 1U << VOSTRACE_EXIT},
         {"blk", (1U << VOSTRACE_BLK_SUBMIT) | (1U << VOSTRACE_BLK_DONE)},
+        {"display", (1U << VOSTRACE_INPUT_BATCH) | (1U << VOSTRACE_FB_SUBMIT) | (1U << VOSTRACE_FB_DONE)},
         {"net", (1U << VOSTRACE_NET_RX) | (1U << VOSTRACE_NET_TX)}, {"all", 0},
     };
     uint32_t mask = 0;
@@ -170,6 +171,7 @@ static int by_time(const void *x, const void *y)
 #define PID_HARTS 1000000 // synthetic process for the per-hart tracks
 #define PID_DISK  1000001
 #define PID_NET   1000002
+#define PID_DISPLAY 1000003
 
 static FILE *out;
 static bool first_event = true;
@@ -349,6 +351,18 @@ static void write_json(const struct vos_trace_record *r, size_t n, const struct 
                 slice(e->c ? "write" : "read", "blk", PID_DISK, 0, e->ts, end, args);
             }
             break;
+        case VOSTRACE_INPUT_BATCH:
+            if (out) instant("input", "display", PID_DISPLAY, 0, e->ts, NULL);
+            break;
+        case VOSTRACE_FB_SUBMIT:
+        case VOSTRACE_FB_DONE:
+            if (out) {
+                snprintf(args, sizeof(args), "\"seq\":%llu,\"pixels\":%llu",
+                         (unsigned long long)e->a, (unsigned long long)(e->b * e->c));
+                instant(e->event == VOSTRACE_FB_SUBMIT ? "fb_submit" : "fb_done",
+                        "display", PID_DISPLAY, 1, e->ts, args);
+            }
+            break;
         case VOSTRACE_NET_RX:
         case VOSTRACE_NET_TX:
             if (out) {
@@ -380,6 +394,7 @@ static void write_json(const struct vos_trace_record *r, size_t n, const struct 
         meta("thread_name", PID_HARTS, h, hn);
     }
     meta("process_name", PID_DISK, 0, "disk");
+    meta("process_name", PID_DISPLAY, 0, "display");
     meta("process_name", PID_NET, 0, "network");
     for (int t = 1; t < MAX_TIDS; t++) {
         if (tid_name[t][0] || tid_tgid[t] > 0) {
@@ -398,6 +413,7 @@ static const char *const event_names[VOSTRACE_EVENTS] = {
     [VOSTRACE_SWITCH] = "switch", [VOSTRACE_WAKE] = "wake", [VOSTRACE_SYSCALL] = "syscall",
     [VOSTRACE_SYSRET] = "sysret", [VOSTRACE_FAULT] = "fault", [VOSTRACE_NAME] = "name",
     [VOSTRACE_EXIT] = "exit", [VOSTRACE_BLK_SUBMIT] = "blk_submit", [VOSTRACE_BLK_DONE] = "blk_done",
+    [VOSTRACE_INPUT_BATCH] = "input", [VOSTRACE_FB_SUBMIT] = "fb_submit", [VOSTRACE_FB_DONE] = "fb_done",
     [VOSTRACE_NET_RX] = "net_rx", [VOSTRACE_NET_TX] = "net_tx",
 };
 
@@ -455,7 +471,7 @@ static void usage(void)
 {
     fputs("usage: vtrace record [-o FILE] [-e EVENTS] [-s SECONDS] [-- COMMAND [ARGS...]]\n"
           "       vtrace start [-e EVENTS] | stop | dump [-o FILE] | stat | locks\n"
-          "EVENTS: switch,wake,syscall,fault,name,exit,blk,net or all\n", stderr);
+          "EVENTS: switch,wake,syscall,fault,name,exit,blk,net,display or all\n", stderr);
     exit(2);
 }
 

@@ -23,6 +23,9 @@ enum vos_trace_event {
     VOSTRACE_BLK_DONE,     // a: first sector; b: status (0 ok)
     VOSTRACE_NET_RX,       // a: frame bytes
     VOSTRACE_NET_TX,       // a: frame bytes
+    VOSTRACE_INPUT_BATCH,  // No key codes, positions or values
+    VOSTRACE_FB_SUBMIT,    // a: flush sequence, b: width, c: height
+    VOSTRACE_FB_DONE,      // a: completed sequence
     VOSTRACE_EVENTS        // one past the last event
 };
 

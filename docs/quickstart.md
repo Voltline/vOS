@@ -110,3 +110,18 @@ See [vitra.md](vitra.md) for the API guide and [vsl.md](vsl.md) for the `.vsl` l
   - `vlangc app.vl -o app` (native self-hosting via `/bin/llc` + `/bin/ld.lld`)
 - **Audio:** `vplay --write-wav /tmp/tone.wav 440 400 && vplay /tmp/tone.wav`
 - **SSH (while QEMU is running):** from the host, `ssh -p 2222 vos@127.0.0.1` (password `vos`).
+
+## 5. Measuring desktop and memory activity
+
+Run `vtrace record -e display -s 5 -o /tmp/display.json` as root while moving a window.
+The display track marks input batches without recording key codes or pointer coordinates.
+Match `fb_submit` and `fb_done` by sequence number to measure VirtIO 2D queue time.
+The pixel count belongs to the submission. Completion indicates that the driver reaped the
+request. It does not establish when the host displayed a frame or which input caused it.
+
+Compare counter deltas around a workload. In `/proc/vos/mm`, `anon_scanned` counts page table
+probes, including holes, and `anon_aged` counts accessed bits cleared. Both include pressure
+sampling. `anon_freed` and `reclaim_ns` cover explicit anonymous reclaim, including fallback
+sweeps. In `/proc/vos/fs`, `journal_bios` counts descriptor and payload writes. Compare it
+with the sum of `tx_commits` and `tx_blocks` for successful transactions. Commit records,
+flushes and checkpoints are separate.
