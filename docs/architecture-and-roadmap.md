@@ -743,7 +743,7 @@ Vitra is the renderer of Phase 21, brought forward: a tiled software rasterizer 
 
 
 
-### Phase 24: A Kernel That Holds Up Under Load (Planned)
+### Phase 24: A Kernel That Holds Up Under Load (Done)
 
 The POSIX surface is wide, but the kernel inside is still its first design: one `proc_lock` (about 250 uses) for scheduling, one global run list scanned on every switch (`pick_next_locked`), one `fs_mutex` for the whole file system, and a block driver that spins on its used ring with one request in flight. Phase 24 makes the kernel trustworthy and inspectable when many harts are busy, before any new system calls. It follows the survey of 2026-12-25 ("vOS advanced features") and a first build on a stranger's machine (Ubuntu 24.04, clang 18, TCG, 4 harts).
 
@@ -805,6 +805,33 @@ The POSIX surface is wide, but the kernel inside is still its first design: one 
 
 **Who does what.** Claude: step 0 (except the build scripts), 2, 4, and 7. Gemini: the build scripts of step 0, 1, 3, 5, 6, 8, and 9. Within a stage the steps are independent. Every step lands with a smoke test that reproduces what it fixes, and from stage two on, with before-and-after numbers from step 2's traces.
 
+### Phase 27: vOS Native Design (Planned)
+
+Linux compatibility stays as it is; this phase adds vOS's own design next to it. Eight decisions (2026-12-26):
+
+| # | Area | Choice | Reference |
+| --- | --- | --- | --- |
+| 1 | Native interface | Mach-style ports: a port is a kernel message queue; processes hold receive and send rights; messages carry data, send rights, and memory regions. Short messages in registers, direct handoff to the receiver, large data as copy-on-write or moved pages. File systems and networking stay direct kernel calls. | XNU Mach, L4, seL4 |
+| 2 | Priority | QoS classes as the outer band, `nice` only within a band, real-time threads throttled (already 950 ms/s). Per-thread, not per-process. | macOS QoS, Linux EEVDF |
+| 3 | Low memory | Reclaim clean cache, compress anonymous pages, suspend and page out background programs by QoS, swap, ask the user, and only then kill; the login session, shell, and desktop are never candidates. | macOS compressor, zswap, PSI |
+| 4 | Security | Linux level: users, groups, permissions, Capsicum (done). No code signing or entitlements. | Linux, FreeBSD |
+| 5 | File system | vFS goes the ext3 → ext4 way and leaves room for copy-on-write: feature bits, metadata checksums, extents, block reference counts, `FICLONE`. | ext4, XFS reflink, APFS |
+| 6 | Drivers | Core virtio drivers stay in the kernel; new peripheral drivers run in user space and talk over ports. | IOKit + DriverKit |
+| 7 | Services | launchd-style: services are described by files, restarted when they crash, and later started when the first message reaches their port. | launchd |
+| 8 | Concurrency | A system thread pool with QoS-tagged work; the kernel tells the pool when one of its threads blocks. vLang `spawn` runs on it, with preemption. | GCD, XNU workqueue |
+
+Also: the window server keeps drawing title bars, but a window may extend its content under the title bar (full-size content) and name its own drag regions; desktop programs ship as self-contained `.app` directories.
+
+**What already exists.** The stress and fuzzing fixes above cover the urgent items (`O_PATH`, `ns_lock`, PI futexes and inheritance, page-cache reclaim with readers, real-time throttling). Still open: a failed user allocation kills the faulting process (no victim choice), vLang's thread pool has no preemption (a busy task starves later `spawn`s), there are no ports, no service manager (`/etc/rc` services are not restarted), no feature bits or home-location checksums in the vFS superblock and metadata.
+
+**Stages.**
+1. **Independent.** vLang runtime preemption; full-size content windows and `.app` bundles with a launcher; low-memory victim choice (a never-kill list, choice by memory use, a pressure event to `vsession`); vFS v5 format (feature bits `compat`/`ro_compat`/`incompat`, checksums on all metadata), with `mkvfs.py` and `fsckvfs.py`. Per-thread QoS and `nice` (decision 2) are developed separately.
+2. **Ports and launchd.** Port objects and rights, messages with ports and memory regions, ports usable as file descriptors for epoll and io_uring, the register convention for short messages on RISC-V and AArch64; launchd as a child of init that takes over `/etc/rc`'s services and restarts them, then on-demand start once ports exist. The handoff fast path waits for stage 3, because it changes the scheduler's switch path.
+3. **After per-thread QoS.** The direct-handoff fast path and QoS inheritance for port requests; the kernel workqueue (block and wake notices) and vLang `spawn` on the system pool; anonymous-page LRU, a compression pool, swap, and the "close a program" dialog from `vsession` and `vdisplay`.
+4. **Extensions.** The user-space driver interface (MMIO mapping, interrupts as port messages, DMA memory, matching through launchd), first with virtio-rng; extents, block reference counts, and `FICLONE`; launchd as PID 1.
+
+**Who does what.** Claude: vLang preemption, full-size content and `.app` (stage 1), ports (stage 2), the handoff path, QoS inheritance and `spawn` on the pool (stage 3), user-space drivers (stage 4). Gemini: low-memory victim choice and vFS v5 (stage 1), launchd (stage 2), the workqueue and compression/swap/dialog (stage 3), extents and reflinks (stage 4).
+
 ---
 
 ## 7. Next Horizons (Post-Phase 21)
@@ -840,3 +867,4 @@ Known simplifications that remain: telnet sends passwords in the clear (it is fo
 - **Phase 24 (Kernel Under Load):** Steps 0, 1a/1b (`kernel-san`, `kernel-kasan`, `kcov`), 2 (`vtrace` + record/replay), 3 (async `virtio-blk`), 5 (hardware ASIDs), 6a/6b (`vFS v4` journal + lock split + `dcache`), 7 (`io_uring`), 8 (Capsicum), 9 (2 MiB huge pages), plus `G-a..G-e` stress/fuzz fixes and `C-b`/`C-e` (`proc_lock` trim + mapped page-cache reclaim) are complete.
 - **Phase 25 (Desktop Motion, Interaction & Liquid Glass):** Milestone A (`fea09ad`), AA/timezone/live scale reload fixes (`f76adce`), macOS-proportioned resizable Dock + `vlens` (`2494b73`), crystal-clear bilinear Liquid Glass (`482b736`), and `vmon` Activity Monitor are complete; Milestone B/C (Claude): context menus, window motion, Dock magnification and drag and drop (`ace0b6d`), and the GPU compositor (U7: `vdisplay` on Vitra/Virgl with direct scanout, see [vitra.md](vitra.md)) are done.
 - **Phase 26 (Performance and hardening, from [perf-audit.md](perf-audit.md)):** desktop side done: no window drop shadow, reused compositor buffers, in-place canvases, per-rectangle flushes, message draining, cheaper glyph blending, Virgl fences and state binds only when needed, vslc bounds fixes (`3516eeb`, `82f7503`, `91a6b03`); vLang borrow analysis for field chains and for-in elements, inlined `vector[i]`, static capture-less lambdas (`bench/trees.vl` 1.43 s to about 0.33 s). Kernel, driver, vFS and runtime items run in parallel.
+- **Phase 27 (vOS native design):** planned: Mach-style ports, launchd, QoS, staged low-memory handling, vFS v5 format, a system thread pool, user-space drivers; see Phase 27 above.
