@@ -1170,6 +1170,7 @@ GUI_COMMANDS = [
     (PROMPT, "echo GREETER_UP=$(busybox pidof vgreeter | wc -w)\n"),
     ("GREETER_UP=1", greeter_login),
     (PROMPT, "fbtest info\n"),
+    (PROMPT, "fbtest modes\n"),
     (PROMPT, "vtrace start -e display\n"),
     (PROMPT, "fbtest draw\n"),
     ("FB=", check_screen),
@@ -1226,7 +1227,7 @@ GUI_COMMANDS = [
     ("vview: actual size", "kill %1; wait\n"),
     (PROMPT, "exit\n"),
 ]
-GUI_REQUIRED = ["DISPLAY_TRACED", "[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[TEST] fbtest draw: PASS", "SHOT=42",
+GUI_REQUIRED = ["DISPLAY_TRACED", "[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[TEST] fbtest modes: PASS", "[TEST] fbtest draw: PASS", "SHOT=42",
                 "[TEST] fbtest cursor: PASS", "[TEST] fbtest input: PASS", "type 1 code 30 value 1",
                 "type 3 code 0 value 16384", "QEMU Virtio Keyboard", "[TEST] mm_test: PASS (1/1)",
                 "crw-rw----    1 root     video      29,   0", "44(video),105(input)",

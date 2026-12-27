@@ -134,12 +134,28 @@ struct cmd_cursor {
 #define VOSFB_DISPLAY_SIZE  0x5612UL // uint32_t[2]: the size the display asks for
 #define VOSFB_FLUSH         0x5613UL // struct vosfb_flush: damage-rect transfer/flush + completion seq
 #define VOSFB_FLUSH_ASYNC   1U
+#define VOSFB_GET_MODES     0x5614UL // struct vosfb_modes: supported framebuffer modes
+#define VOSFB_MAX_MODES     16U
+#define VOSFB_MODE_PREFERRED (1U << 0)
+#define VOSFB_MODE_CURRENT   (1U << 1)
 
 struct vosfb_flush {
     uint32_t x, y, w, h;
     uint32_t flags;
     uint32_t seq;
     uint32_t completed_seq;
+};
+
+struct vosfb_mode {
+    uint32_t width;
+    uint32_t height;
+    uint32_t flags;
+};
+
+struct vosfb_modes {
+    uint32_t count;
+    uint32_t reserved;
+    struct vosfb_mode modes[VOSFB_MAX_MODES];
 };
 
 struct fb_bitfield {
@@ -920,6 +936,8 @@ void virtio_gpu_init(void)
     fb_back = b;
     fb_w = w;
     fb_h = h;
+    want_w = w;
+    want_h = h;
     spin_unlock(&gpu_q_lock);
 
     uint32_t seq = 0;
@@ -1420,6 +1438,8 @@ static int fb_ioctl(struct vnode *vn, unsigned long req, vaddr_t arg)
         if (changed) {
             uint32_t w, h;
             if (query_display(&w, &h)) {
+                w = w > FB_MAX_W ? FB_MAX_W : w;
+                h = h > FB_MAX_H ? FB_MAX_H : h;
                 spin_lock(&gpu_q_lock);
                 want_w = w;
                 want_h = h;
@@ -1431,6 +1451,72 @@ static int fb_ioctl(struct vnode *vn, unsigned long req, vaddr_t arg)
         spin_unlock(&gpu_q_lock);
         mutex_unlock(&gpu_mutex);
         return copy_to_user(p->root_pt, arg, size, sizeof(size)) ? 0 : -EFAULT;
+    }
+    case VOSFB_GET_MODES: {
+        static const struct {
+            uint32_t w, h;
+        } std_modes[] = {
+            {800, 600},   {1024, 768},  {1280, 720},  {1280, 800},
+            {1440, 900},  {1600, 900},  {1680, 1050}, {1920, 1080},
+            {1920, 1200}, {2560, 1440}, {2560, 1600}, {2880, 1800},
+            {3840, 2160},
+        };
+        spin_lock(&gpu_q_lock);
+        uint32_t cur_w = fb_w;
+        uint32_t cur_h = fb_h;
+        uint32_t pref_w = want_w ? want_w : fb_w;
+        uint32_t pref_h = want_h ? want_h : fb_h;
+        spin_unlock(&gpu_q_lock);
+
+        struct vosfb_modes out;
+        memset(&out, 0, sizeof(out));
+
+        // Preferred mode always goes first.
+        if (mode_fits(pref_w, pref_h)) {
+            uint32_t flags = VOSFB_MODE_PREFERRED;
+            if (pref_w == cur_w && pref_h == cur_h) {
+                flags |= VOSFB_MODE_CURRENT;
+            }
+            out.modes[out.count++] = (struct vosfb_mode){pref_w, pref_h, flags};
+        }
+
+        // Collect remaining unique modes sorted ascending by (width, height).
+        struct {
+            uint32_t w, h;
+        } extra[sizeof(std_modes) / sizeof(std_modes[0]) + 1];
+        uint32_t nextra = 0;
+        for (size_t i = 0; i < sizeof(std_modes) / sizeof(std_modes[0]); i++) {
+            uint32_t w = std_modes[i].w;
+            uint32_t h = std_modes[i].h;
+            if (!mode_fits(w, h) || (w == pref_w && h == pref_h)) {
+                continue;
+            }
+            extra[nextra].w = w;
+            extra[nextra].h = h;
+            nextra++;
+        }
+        bool have_cur = (cur_w == pref_w && cur_h == pref_h);
+        for (uint32_t i = 0; i < nextra && !have_cur; i++) {
+            if (extra[i].w == cur_w && extra[i].h == cur_h) {
+                have_cur = true;
+            }
+        }
+        if (!have_cur && mode_fits(cur_w, cur_h)) {
+            uint32_t pos = nextra;
+            while (pos > 0 && (extra[pos - 1].w > cur_w ||
+                               (extra[pos - 1].w == cur_w && extra[pos - 1].h > cur_h))) {
+                extra[pos] = extra[pos - 1];
+                pos--;
+            }
+            extra[pos].w = cur_w;
+            extra[pos].h = cur_h;
+            nextra++;
+        }
+        for (uint32_t i = 0; i < nextra && out.count < VOSFB_MAX_MODES; i++) {
+            uint32_t flags = (extra[i].w == cur_w && extra[i].h == cur_h) ? VOSFB_MODE_CURRENT : 0U;
+            out.modes[out.count++] = (struct vosfb_mode){extra[i].w, extra[i].h, flags};
+        }
+        return copy_to_user(p->root_pt, arg, &out, sizeof(out)) ? 0 : -EFAULT;
     }
     case VOSFB_FLUSH: {
         struct vosfb_flush fl;

@@ -34,3 +34,21 @@ struct vosfb_flush {
     uint32_t seq;           // Out: sequence number assigned to this flush
     uint32_t completed_seq; // Out: latest flush sequence completed by the host
 };
+
+// Modes the display device can switch to via FBIOPUT_VSCREENINFO.
+#define VOSFB_GET_MODES      0x5614UL
+#define VOSFB_MAX_MODES      16U
+#define VOSFB_MODE_PREFERRED (1U << 0) // Host display's native/requested size
+#define VOSFB_MODE_CURRENT   (1U << 1) // Active framebuffer mode
+
+struct vosfb_mode {
+    uint32_t width;
+    uint32_t height;
+    uint32_t flags; // VOSFB_MODE_*
+};
+
+struct vosfb_modes {
+    uint32_t count;                           // Out: number of valid entries in modes[]
+    uint32_t reserved;                        // Out: 0
+    struct vosfb_mode modes[VOSFB_MAX_MODES]; // Out: deduplicated modes, preferred first
+};

@@ -1,6 +1,6 @@
 // FILE: user/apps/fbtest.c
 // Exercises /dev/fb0 and /dev/input/event* (Phase 20 step 1).
-// Usage: fbtest info | draw | cursor | input [seconds]
+// Usage: fbtest info | modes | draw | cursor | input [seconds]
 
 #define _GNU_SOURCE
 
@@ -57,6 +57,93 @@ static int info(void)
         printf("display asks for %ux%u\n", want[0], want[1]);
     }
     close(fd);
+    return 0;
+}
+
+static int modes(void)
+{
+    struct fb_var_screeninfo orig_var, v;
+    struct fb_fix_screeninfo orig_fix;
+    int fd = fb_open(&orig_var, &orig_fix);
+
+    struct vosfb_modes m;
+    memset(&m, 0, sizeof(m));
+    CHECK(ioctl(fd, VOSFB_GET_MODES, &m) == 0);
+    CHECK(m.count >= 2 && m.count <= VOSFB_MAX_MODES);
+    CHECK((m.modes[0].flags & VOSFB_MODE_PREFERRED) != 0);
+
+    uint32_t cur_hits = 0;
+    uint32_t target_w = 0, target_h = 0;
+    for (uint32_t i = 0; i < m.count; i++) {
+        CHECK(m.modes[i].width > 0 && m.modes[i].width <= 3840U);
+        CHECK(m.modes[i].height > 0 && m.modes[i].height <= 2400U);
+        for (uint32_t j = i + 1; j < m.count; j++) {
+            CHECK(!(m.modes[i].width == m.modes[j].width &&
+                    m.modes[i].height == m.modes[j].height));
+        }
+        if (m.modes[i].flags & VOSFB_MODE_CURRENT) {
+            CHECK(m.modes[i].width == orig_var.xres && m.modes[i].height == orig_var.yres);
+            cur_hits++;
+        } else if (m.modes[i].width == 1024U && m.modes[i].height == 768U) {
+            target_w = m.modes[i].width;
+            target_h = m.modes[i].height;
+        } else if (target_w == 0) {
+            target_w = m.modes[i].width;
+            target_h = m.modes[i].height;
+        }
+    }
+    CHECK(cur_hits == 1 && target_w > 0 && target_h > 0);
+
+    // Switch to the target mode and verify VOSFB_GET_MODES tracks CURRENT.
+    v = orig_var;
+    v.xres = target_w;
+    v.yres = target_h;
+    v.xres_virtual = target_w;
+    v.yres_virtual = target_h;
+    v.bits_per_pixel = 32;
+    CHECK(ioctl(fd, FBIOPUT_VSCREENINFO, &v) == 0);
+    CHECK(ioctl(fd, FBIOGET_VSCREENINFO, &v) == 0);
+    CHECK(v.xres == target_w && v.yres == target_h);
+
+    struct vosfb_modes m2;
+    memset(&m2, 0, sizeof(m2));
+    CHECK(ioctl(fd, VOSFB_GET_MODES, &m2) == 0);
+    CHECK(m2.count == m.count);
+    CHECK((m2.modes[0].flags & VOSFB_MODE_PREFERRED) != 0);
+    CHECK(m2.modes[0].width == m.modes[0].width && m2.modes[0].height == m.modes[0].height);
+    uint32_t cur_hits2 = 0;
+    for (uint32_t i = 0; i < m2.count; i++) {
+        if (m2.modes[i].flags & VOSFB_MODE_CURRENT) {
+            CHECK(m2.modes[i].width == target_w && m2.modes[i].height == target_h);
+            cur_hits2++;
+        }
+    }
+    CHECK(cur_hits2 == 1);
+
+    // Restore original mode.
+    v = orig_var;
+    v.bits_per_pixel = 32;
+    CHECK(ioctl(fd, FBIOPUT_VSCREENINFO, &v) == 0);
+    CHECK(ioctl(fd, FBIOGET_VSCREENINFO, &v) == 0);
+    CHECK(v.xres == orig_var.xres && v.yres == orig_var.yres);
+
+    memset(&m2, 0, sizeof(m2));
+    CHECK(ioctl(fd, VOSFB_GET_MODES, &m2) == 0);
+    CHECK((m2.modes[0].flags & VOSFB_MODE_PREFERRED) != 0);
+    uint32_t cur_hits3 = 0;
+    for (uint32_t i = 0; i < m2.count; i++) {
+        if (m2.modes[i].flags & VOSFB_MODE_CURRENT) {
+            CHECK(m2.modes[i].width == orig_var.xres && m2.modes[i].height == orig_var.yres);
+            cur_hits3++;
+        }
+    }
+    CHECK(cur_hits3 == 1);
+
+    printf("modes: %u listed (preferred %ux%u, switched %ux%u and restored %ux%u)\n",
+           m.count, m.modes[0].width, m.modes[0].height, target_w, target_h,
+           orig_var.xres, orig_var.yres);
+    close(fd);
+    printf("[TEST] fbtest modes: PASS\n");
     return 0;
 }
 
@@ -199,6 +286,9 @@ int main(int argc, char **argv)
     if (strcmp(cmd, "info") == 0) {
         return info();
     }
+    if (strcmp(cmd, "modes") == 0) {
+        return modes();
+    }
     if (strcmp(cmd, "draw") == 0) {
         return draw();
     }
@@ -208,6 +298,6 @@ int main(int argc, char **argv)
     if (strcmp(cmd, "input") == 0) {
         return input(argc > 2 ? atoi(argv[2]) : 10);
     }
-    fprintf(stderr, "usage: fbtest info | draw | cursor | input [seconds]\n");
+    fprintf(stderr, "usage: fbtest info | modes | draw | cursor | input [seconds]\n");
     return 2;
 }
