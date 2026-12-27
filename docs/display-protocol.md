@@ -230,7 +230,7 @@ convert between paths and `text/uri-list`. In C, use `vd_start_drag`, `vd_drag_a
 
 1. The client draws into its memfd.
 2. It sends `ATTACH`, `DAMAGE`, `FRAME`, and `COMMIT`.
-3. On `COMMIT`, the server copies the damaged rectangles into its own copy of the window and sends `RELEASE`. The client can therefore reuse one buffer, waiting only for `RELEASE` and not for the screen. The first commit maps the window: the server places new windows in a cascade from (48, 40).
+3. On `COMMIT`, the server copies the damaged rectangles into its own copy of the window and sends `RELEASE`. The client can therefore reuse one buffer, waiting only for `RELEASE` and not for the screen. `display.vl` keeps a second buffer, made the first time it presents while the first is still held, and fills whichever is free with what changed since that buffer was last filled, so `present()` does not wait for the server at all. The first commit maps the window: the server places new windows in a cascade from (48, 40).
 4. The server renders at most about 60 times a second, from a one-shot `timerfd`:
    1. It composites only the damaged parts of the screen into a back buffer: wallpaper, then windows from bottom to top with their decorations.
    2. It copies those parts to the mapped framebuffer.
