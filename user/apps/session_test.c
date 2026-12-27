@@ -31,6 +31,9 @@
 #define SESS_GREETER_HELLO   7
 #define SESS_CHANGE_PASSWORD 8
 #define SESS_ADD_USER        9
+#define SESS_DELETE_USER     11
+#define SESS_SET_FULL_NAME   12
+#define SESS_SET_USER_PICTURE 13
 
 #define EV_USER              0
 #define EV_AUTH_OK           1
@@ -59,6 +62,12 @@ static void m_init(struct msg *m, uint16_t op)
     w32(m->b, 1);
     w16(m->b + 4, op);
     m->n = PROTO_HEADER;
+}
+
+static void m_i32(struct msg *m, int32_t v)
+{
+    w32(m->b + m->n, (uint32_t)v);
+    m->n += 4;
 }
 
 static void m_str(struct msg *m, const char *s)
@@ -334,10 +343,216 @@ int main(void)
     CHECK(m_send(fd, &m) == 0);
     CHECK(m_recv(fd, buf, &op) >= 12 && op == EV_AUTH_OK && r32(buf + 8) == stest_uid);
 
+    // 10. E4: SET_FULL_NAME as stest (self allowed, other denied).
+    pid_t fn_pid = fork();
+    CHECK(fn_pid >= 0);
+    if (fn_pid == 0) {
+        if (setgid(100) != 0 || setuid(stest_uid) != 0) {
+            _exit(2);
+        }
+        int cfd = connect_sock();
+        if (cfd < 0) {
+            _exit(3);
+        }
+        struct msg cm;
+        uint8_t cb[PROTO_MAX];
+        uint16_t cop = 0;
+        m_init(&cm, SESS_SET_FULL_NAME);
+        m_str(&cm, "vos");
+        m_str(&cm, "Blocked");
+        if (m_send(cfd, &cm) != 0 || m_recv(cfd, cb, &cop) < PROTO_HEADER || cop != EV_SESSION_ERROR) {
+            _exit(4);
+        }
+        m_init(&cm, SESS_SET_FULL_NAME);
+        m_str(&cm, "stest");
+        m_str(&cm, "Renamed Tester");
+        if (m_send(cfd, &cm) != 0 || m_recv(cfd, cb, &cop) < 12 || cop != EV_OP_OK) {
+            _exit(5);
+        }
+        close(cfd);
+        _exit(0);
+    }
+    CHECK(waitpid(fn_pid, &status, 0) == fn_pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    m_init(&m, SESS_LIST_USERS);
+    CHECK(m_send(fd, &m) == 0);
+    int saw_renamed = 0;
+    for (;;) {
+        ssize_t rn = m_recv(fd, buf, &op);
+        CHECK(rn >= PROTO_HEADER);
+        if (op == EV_USERS_DONE) {
+            break;
+        }
+        if (op == EV_USER && r32(buf + 8) == stest_uid) {
+            size_t o = 16;
+            uint32_t nlen = r32(buf + o);
+            o += 4 + ((nlen + 3U) & ~3U);
+            uint32_t flen = r32(buf + o);
+            o += 4;
+            if (flen == strlen("Renamed Tester") &&
+                memcmp(buf + o, "Renamed Tester", flen) == 0) {
+                saw_renamed = 1;
+            }
+        }
+    }
+    CHECK(saw_renamed == 1);
+
+    // 11. E4: SET_USER_PICTURE (PNG, .vicon replacement, clear, permission checks).
+    const char *tmp_png = "/tmp/stest-pic.png";
+    const uint8_t mini_png[] = {
+        0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n',
+        0x00, 0x00, 0x00, 0x0d, 'I', 'H', 'D', 'R',
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+        0xde, 0x00, 0x00, 0x00, 0x00, 'I', 'E', 'N',
+        'D', 0xae, 0x42, 0x60, 0x82,
+    };
+    int pfd = open(tmp_png, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    CHECK(pfd >= 0 && write(pfd, mini_png, sizeof(mini_png)) == (ssize_t)sizeof(mini_png));
+    close(pfd);
+
+    pid_t pic_pid = fork();
+    CHECK(pic_pid >= 0);
+    if (pic_pid == 0) {
+        if (setgid(100) != 0 || setuid(stest_uid) != 0) {
+            _exit(2);
+        }
+        int cfd = connect_sock();
+        if (cfd < 0) {
+            _exit(3);
+        }
+        struct msg cm;
+        uint8_t cb[PROTO_MAX];
+        uint16_t cop = 0;
+        m_init(&cm, SESS_SET_USER_PICTURE);
+        m_str(&cm, "vos");
+        m_str(&cm, tmp_png);
+        if (m_send(cfd, &cm) != 0 || m_recv(cfd, cb, &cop) < PROTO_HEADER || cop != EV_SESSION_ERROR) {
+            _exit(4);
+        }
+        m_init(&cm, SESS_SET_USER_PICTURE);
+        m_str(&cm, "stest");
+        m_str(&cm, "/etc/shadow");
+        if (m_send(cfd, &cm) != 0 || m_recv(cfd, cb, &cop) < PROTO_HEADER || cop != EV_SESSION_ERROR) {
+            _exit(5);
+        }
+        m_init(&cm, SESS_SET_USER_PICTURE);
+        m_str(&cm, "stest");
+        m_str(&cm, tmp_png);
+        if (m_send(cfd, &cm) != 0 || m_recv(cfd, cb, &cop) < 12 || cop != EV_OP_OK) {
+            _exit(6);
+        }
+        close(cfd);
+        _exit(0);
+    }
+    CHECK(waitpid(pic_pid, &status, 0) == pic_pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    struct stat pst;
+    CHECK(stat("/var/lib/vos/users/stest.png", &pst) == 0 && (pst.st_mode & 0444) == 0444);
+
+    // Replace with .vicon and ensure stale .png is removed.
+    m_init(&m, SESS_SET_USER_PICTURE);
+    m_str(&m, "stest");
+    m_str(&m, "/usr/share/vos/pictures/planet.vicon");
+    CHECK(m_send(fd, &m) == 0 && m_recv(fd, buf, &op) >= 12 && op == EV_OP_OK);
+    CHECK(stat("/var/lib/vos/users/stest.vicon", &pst) == 0);
+    CHECK(stat("/var/lib/vos/users/stest.png", &pst) != 0);
+
+    // Clear picture.
+    m_init(&m, SESS_SET_USER_PICTURE);
+    m_str(&m, "stest");
+    m_str(&m, "");
+    CHECK(m_send(fd, &m) == 0 && m_recv(fd, buf, &op) >= 12 && op == EV_OP_OK);
+    CHECK(stat("/var/lib/vos/users/stest.vicon", &pst) != 0);
+    unlink(tmp_png);
+
+    // 12. E4: DELETE_USER (non-root denied, root denied, delete stest + home).
+    pid_t del_nr = fork();
+    CHECK(del_nr >= 0);
+    if (del_nr == 0) {
+        if (setgid(100) != 0 || setuid(stest_uid) != 0) {
+            _exit(2);
+        }
+        int cfd = connect_sock();
+        if (cfd < 0) {
+            _exit(3);
+        }
+        struct msg cm;
+        uint8_t cb[PROTO_MAX];
+        uint16_t cop = 0;
+        m_init(&cm, SESS_DELETE_USER);
+        m_str(&cm, "vos");
+        if (m_send(cfd, &cm) != 0 || m_recv(cfd, cb, &cop) < PROTO_HEADER || cop != EV_SESSION_ERROR) {
+            _exit(4);
+        }
+        close(cfd);
+        _exit(0);
+    }
+    CHECK(waitpid(del_nr, &status, 0) == del_nr && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    m_init(&m, SESS_DELETE_USER);
+    m_str(&m, "root");
+    CHECK(m_send(fd, &m) == 0 && m_recv(fd, buf, &op) >= PROTO_HEADER && op == EV_SESSION_ERROR);
+
+    m_init(&m, SESS_DELETE_USER);
+    m_str(&m, "stest");
+    m_i32(&m, 1); // remove_home = 1
+    CHECK(m_send(fd, &m) == 0);
+    do {
+        CHECK(m_recv(fd, buf, &op) >= PROTO_HEADER);
+    } while (op == EV_SHOW_LOGIN);
+    CHECK(op == EV_OP_OK);
+    CHECK(stat("/home/stest", &pst) != 0);
+    CHECK(query_logged_in(fd, stest_uid) == -1);
+
     close(fd);
     kill(daemon, SIGTERM);
     waitpid(daemon, NULL, 0);
     unlink(SOCK_PATH);
+
+    // 13. E4: autologin=<name> from desktop.conf.
+    const char *auto_conf = "/tmp/test-autologin.conf";
+    const char *auto_sock = "/tmp/test-autologin.sock";
+    FILE *af = fopen(auto_conf, "w");
+    CHECK(af != NULL);
+    fprintf(af, "# test config\nautologin=vos\n");
+    fclose(af);
+    unlink(auto_sock);
+    pid_t apid = fork();
+    CHECK(apid >= 0);
+    if (apid == 0) {
+        int dn = open("/dev/null", O_WRONLY);
+        if (dn >= 0) {
+            dup2(dn, STDOUT_FILENO);
+            dup2(dn, STDERR_FILENO);
+            close(dn);
+        }
+        execl("/usr/sbin/vsession", "vsession", "--socket", auto_sock,
+              "--desktop-conf", auto_conf, "--no-display", "--no-spawn", (char *)NULL);
+        _exit(127);
+    }
+    int afd = -1;
+    for (int i = 0; i < 100; i++) {
+        afd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+        if (afd >= 0) {
+            struct sockaddr_un addr;
+            memset(&addr, 0, sizeof(addr));
+            addr.sun_family = AF_UNIX;
+            snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", auto_sock);
+            if (connect(afd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+                break;
+            }
+            close(afd);
+            afd = -1;
+        }
+        usleep(20000);
+    }
+    CHECK(afd >= 0);
+    CHECK(query_logged_in(afd, 1000) == 1);
+    close(afd);
+    kill(apid, SIGTERM);
+    waitpid(apid, NULL, 0);
+    unlink(auto_sock);
+    unlink(auto_conf);
+
     printf("[TEST] session_test: PASS\n");
     return 0;
 }

@@ -62,6 +62,13 @@
 #define SESS_CHANGE_PASSWORD  8
 #define SESS_ADD_USER         9
 #define SESS_KILL_APP         10
+#define SESS_DELETE_USER      11
+#define SESS_SET_FULL_NAME    12
+#define SESS_SET_USER_PICTURE 13
+
+#define USER_PIC_DIR          "/var/lib/vos/users"
+#define MAX_PIC_PNG_BYTES     (4 * 1024 * 1024)
+#define MAX_PIC_VICON_BYTES   (256 * 1024)
 
 // Session events (vsession -> client).
 #define EV_USER               0
@@ -98,6 +105,7 @@ struct session {
 
 static const char *opt_socket = "/run/vos-session";
 static const char *opt_display = "/run/vos-display";
+static const char *opt_desktop_conf = "/etc/vos/desktop.conf";
 static const char *opt_autologin = NULL;
 static bool opt_no_display = false;
 static bool opt_no_spawn = false;
@@ -492,6 +500,324 @@ static uid_t next_free_uid(void)
     }
     endpwent();
     return max_uid + 1;
+}
+
+static bool mkdir_p(const char *path, mode_t mode)
+{
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s", path);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            if (mkdir(tmp, mode) != 0 && errno != EEXIST) {
+                return false;
+            }
+            *p = '/';
+        }
+    }
+    return mkdir(tmp, mode) == 0 || errno == EEXIST;
+}
+
+static bool remove_tree_nofollow(const char *path)
+{
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        return errno == ENOENT;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        return unlink(path) == 0 || errno == ENOENT;
+    }
+    DIR *d = opendir(path);
+    if (!d) {
+        return false;
+    }
+    struct dirent *de;
+    bool ok = true;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) {
+            continue;
+        }
+        char child[512];
+        int n = snprintf(child, sizeof(child), "%s/%s", path, de->d_name);
+        if (n < 0 || (size_t)n >= sizeof(child)) {
+            ok = false;
+            continue;
+        }
+        if (!remove_tree_nofollow(child)) {
+            ok = false;
+        }
+    }
+    closedir(d);
+    if (rmdir(path) != 0 && errno != ENOENT) {
+        ok = false;
+    }
+    return ok;
+}
+
+static bool remove_user_from_passwd(const char *username)
+{
+    char tmp[128];
+    FILE *in = fopen("/etc/passwd", "r");
+    if (!in) {
+        return false;
+    }
+    FILE *out = open_unique_temp("/etc/passwd", 0644, tmp, sizeof(tmp));
+    if (!out) {
+        fclose(in);
+        return false;
+    }
+    size_t ulen = strlen(username);
+    bool found = false;
+    char line[512];
+    while (fgets(line, sizeof(line), in)) {
+        if (strncmp(line, username, ulen) == 0 && line[ulen] == ':') {
+            found = true;
+            continue;
+        }
+        fputs(line, out);
+    }
+    fclose(in);
+    if (!found || fflush(out) != 0 || fclose(out) != 0 || rename(tmp, "/etc/passwd") != 0) {
+        unlink(tmp);
+        return false;
+    }
+    return true;
+}
+
+static bool remove_user_from_shadow(const char *username)
+{
+    char tmp[128];
+    FILE *in = fopen("/etc/shadow", "r");
+    if (!in) {
+        return true;
+    }
+    FILE *out = open_unique_temp("/etc/shadow", 0600, tmp, sizeof(tmp));
+    if (!out) {
+        fclose(in);
+        return false;
+    }
+    size_t ulen = strlen(username);
+    char line[512];
+    while (fgets(line, sizeof(line), in)) {
+        if (strncmp(line, username, ulen) == 0 && line[ulen] == ':') {
+            continue;
+        }
+        fputs(line, out);
+    }
+    fclose(in);
+    if (fflush(out) != 0 || fclose(out) != 0 || rename(tmp, "/etc/shadow") != 0) {
+        unlink(tmp);
+        return false;
+    }
+    return true;
+}
+
+static bool remove_user_from_groups(const char *username)
+{
+    char tmp[128];
+    FILE *in = fopen("/etc/group", "r");
+    if (!in) {
+        return true;
+    }
+    FILE *out = open_unique_temp("/etc/group", 0644, tmp, sizeof(tmp));
+    if (!out) {
+        fclose(in);
+        return false;
+    }
+    char line[512];
+    while (fgets(line, sizeof(line), in)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        char *last = strrchr(line, ':');
+        if (!last || *(last + 1) == '\0') {
+            fprintf(out, "%s\n", line);
+            continue;
+        }
+        char members[512];
+        snprintf(members, sizeof(members), "%s", last + 1);
+        *(last + 1) = '\0';
+        char rebuilt[512];
+        rebuilt[0] = '\0';
+        size_t off = 0;
+        char *save = NULL;
+        for (char *tok = strtok_r(members, ",", &save); tok != NULL;
+             tok = strtok_r(NULL, ",", &save)) {
+            if (strcmp(tok, username) == 0) {
+                continue;
+            }
+            off += (size_t)snprintf(rebuilt + off, sizeof(rebuilt) - off,
+                                    "%s%s", off > 0 ? "," : "", tok);
+        }
+        fprintf(out, "%s%s\n", line, rebuilt);
+    }
+    fclose(in);
+    if (fflush(out) != 0 || fclose(out) != 0 || rename(tmp, "/etc/group") != 0) {
+        unlink(tmp);
+        return false;
+    }
+    return true;
+}
+
+static bool update_passwd_full_name(const char *username, const char *full_name)
+{
+    char tmp[128];
+    FILE *in = fopen("/etc/passwd", "r");
+    if (!in) {
+        return false;
+    }
+    FILE *out = open_unique_temp("/etc/passwd", 0644, tmp, sizeof(tmp));
+    if (!out) {
+        fclose(in);
+        return false;
+    }
+    size_t ulen = strlen(username);
+    bool updated = false;
+    char line[512];
+    while (fgets(line, sizeof(line), in)) {
+        if (strncmp(line, username, ulen) == 0 && line[ulen] == ':') {
+            char copy[512];
+            snprintf(copy, sizeof(copy), "%s", line);
+            copy[strcspn(copy, "\r\n")] = '\0';
+            char *fields[7];
+            int nf = 0;
+            char *p = copy;
+            fields[nf++] = p;
+            while (nf < 7 && (p = strchr(p, ':')) != NULL) {
+                *p++ = '\0';
+                fields[nf++] = p;
+            }
+            if (nf == 7) {
+                fprintf(out, "%s:%s:%s:%s:%s:%s:%s\n",
+                        fields[0], fields[1], fields[2], fields[3],
+                        full_name, fields[5], fields[6]);
+                updated = true;
+                continue;
+            }
+        }
+        fputs(line, out);
+    }
+    fclose(in);
+    if (!updated || fflush(out) != 0 || fclose(out) != 0 || rename(tmp, "/etc/passwd") != 0) {
+        unlink(tmp);
+        return false;
+    }
+    return true;
+}
+
+static void read_desktop_autologin(const char *path, char *out, size_t cap)
+{
+    out[0] = '\0';
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        return;
+    }
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        char *p = line;
+        while (*p == ' ' || *p == '\t') {
+            p++;
+        }
+        if (!*p || *p == '#') {
+            continue;
+        }
+        if (strncmp(p, "autologin", 9) == 0) {
+            char *q = p + 9;
+            while (*q == ' ' || *q == '\t') {
+                q++;
+            }
+            if (*q != '=') {
+                continue;
+            }
+            q++;
+            while (*q == ' ' || *q == '\t') {
+                q++;
+            }
+            size_t len = strlen(q);
+            while (len > 0 && (q[len - 1] == ' ' || q[len - 1] == '\t')) {
+                q[--len] = '\0';
+            }
+            snprintf(out, cap, "%s", q);
+        }
+    }
+    fclose(f);
+}
+
+static void clear_desktop_autologin_if_user(const char *path, const char *username)
+{
+    char cur[64];
+    read_desktop_autologin(path, cur, sizeof(cur));
+    if (strcmp(cur, username) != 0) {
+        return;
+    }
+    char tmp[256];
+    FILE *in = fopen(path, "r");
+    if (!in) {
+        return;
+    }
+    FILE *out = open_unique_temp(path, 0644, tmp, sizeof(tmp));
+    if (!out) {
+        fclose(in);
+        return;
+    }
+    char line[512];
+    while (fgets(line, sizeof(line), in)) {
+        char *p = line;
+        while (*p == ' ' || *p == '\t') {
+            p++;
+        }
+        if (strncmp(p, "autologin=", 10) == 0) {
+            fprintf(out, "autologin=\n");
+        } else {
+            fputs(line, out);
+        }
+    }
+    fclose(in);
+    if (fflush(out) != 0 || fclose(out) != 0 || rename(tmp, path) != 0) {
+        unlink(tmp);
+    }
+}
+
+static void unlink_user_pictures(const char *username)
+{
+    char path[160];
+    snprintf(path, sizeof(path), "%s/%s.png", USER_PIC_DIR, username);
+    (void)unlink(path);
+    snprintf(path, sizeof(path), "%s/%s.vicon", USER_PIC_DIR, username);
+    (void)unlink(path);
+}
+
+static bool copy_fd_to_file_atomic(int sfd, const char *dst_path, mode_t mode)
+{
+    char tmp[256];
+    FILE *out = open_unique_temp(dst_path, mode, tmp, sizeof(tmp));
+    if (!out) {
+        return false;
+    }
+    if (lseek(sfd, 0, SEEK_SET) < 0) {
+        fclose(out);
+        unlink(tmp);
+        return false;
+    }
+    uint8_t buf[4096];
+    ssize_t n;
+    bool ok = true;
+    while ((n = read(sfd, buf, sizeof(buf))) > 0) {
+        if (fwrite(buf, 1, (size_t)n, out) != (size_t)n) {
+            ok = false;
+            break;
+        }
+    }
+    if (n < 0) {
+        ok = false;
+    }
+    if (!ok || fflush(out) != 0 || fclose(out) != 0 || rename(tmp, dst_path) != 0) {
+        if (!ok) {
+            fclose(out);
+        }
+        unlink(tmp);
+        return false;
+    }
+    return true;
 }
 
 static void display_disconnect(void)
@@ -1250,6 +1576,194 @@ static void handle_request(struct client *c, const uint8_t *buf, size_t size)
         msg_send(c->fd, &m);
         break;
     }
+    case SESS_DELETE_USER: {
+        if (c->uid != 0) {
+            send_error(c->fd, 2, "deleting users requires root");
+            return;
+        }
+        char name[64];
+        if (!read_str(buf, size, &off, name, sizeof(name))) {
+            send_error(c->fd, 1, "bad DELETE_USER arguments");
+            return;
+        }
+        int32_t remove_home = 0;
+        if (off + 4 <= size) {
+            memcpy(&remove_home, buf + off, 4);
+        }
+        if (!valid_username(name)) {
+            send_error(c->fd, 1, "invalid username");
+            return;
+        }
+        const struct passwd *pw = getpwnam(name);
+        if (!pw) {
+            send_error(c->fd, 3, "user not found");
+            return;
+        }
+        if (pw->pw_uid == 0) {
+            send_error(c->fd, 2, "cannot delete root");
+            return;
+        }
+        if (pw->pw_uid < 1000) {
+            send_error(c->fd, 2, "cannot delete system user");
+            return;
+        }
+        uid_t target_uid = pw->pw_uid;
+        char dir[128];
+        snprintf(dir, sizeof(dir), "%s", pw->pw_dir ? pw->pw_dir : "");
+        if (find_session(target_uid)) {
+            end_user_session(target_uid);
+        }
+        if (!remove_user_from_passwd(name)) {
+            send_error(c->fd, 3, "failed to update /etc/passwd");
+            return;
+        }
+        (void)remove_user_from_shadow(name);
+        (void)remove_user_from_groups(name);
+        unlink_user_pictures(name);
+        clear_desktop_autologin_if_user(opt_desktop_conf, name);
+        if (remove_home) {
+            char expected[128];
+            snprintf(expected, sizeof(expected), "/home/%s", name);
+            if (strcmp(dir, expected) == 0) {
+                (void)remove_tree_nofollow(expected);
+            }
+        }
+        struct msg_buf m;
+        msg_init(&m, PROTO_DISPLAY_OBJ, EV_OP_OK);
+        msg_i32(&m, (int32_t)target_uid);
+        msg_str(&m, "user deleted");
+        msg_send(c->fd, &m);
+        break;
+    }
+    case SESS_SET_FULL_NAME: {
+        char name[64], full[128];
+        if (!read_str(buf, size, &off, name, sizeof(name)) ||
+            !read_str(buf, size, &off, full, sizeof(full))) {
+            send_error(c->fd, 1, "bad SET_FULL_NAME arguments");
+            return;
+        }
+        if (!valid_username(name) || strpbrk(full, ":,\r\n") != NULL) {
+            send_error(c->fd, 1, "invalid user or full name");
+            return;
+        }
+        const struct passwd *pw = getpwnam(name);
+        if (!pw) {
+            send_error(c->fd, 3, "user not found");
+            return;
+        }
+        if (c->uid != 0 && pw->pw_uid != c->uid) {
+            send_error(c->fd, 2, "permission denied");
+            return;
+        }
+        uid_t target_uid = pw->pw_uid;
+        if (!update_passwd_full_name(name, full)) {
+            send_error(c->fd, 3, "failed to update /etc/passwd");
+            return;
+        }
+        struct msg_buf m;
+        msg_init(&m, PROTO_DISPLAY_OBJ, EV_OP_OK);
+        msg_i32(&m, (int32_t)target_uid);
+        msg_str(&m, "full name updated");
+        msg_send(c->fd, &m);
+        break;
+    }
+    case SESS_SET_USER_PICTURE: {
+        char name[64], src_path[256];
+        if (!read_str(buf, size, &off, name, sizeof(name)) ||
+            !read_str(buf, size, &off, src_path, sizeof(src_path))) {
+            send_error(c->fd, 1, "bad SET_USER_PICTURE arguments");
+            return;
+        }
+        if (!valid_username(name)) {
+            send_error(c->fd, 1, "invalid username");
+            return;
+        }
+        const struct passwd *pw = getpwnam(name);
+        if (!pw) {
+            send_error(c->fd, 3, "user not found");
+            return;
+        }
+        if (c->uid != 0 && pw->pw_uid != c->uid) {
+            send_error(c->fd, 2, "permission denied");
+            return;
+        }
+        uid_t target_uid = pw->pw_uid;
+        if (!mkdir_p(USER_PIC_DIR, 0755)) {
+            send_error(c->fd, 3, "failed to create picture directory");
+            return;
+        }
+        if (src_path[0] == '\0') {
+            unlink_user_pictures(name);
+            struct msg_buf m;
+            msg_init(&m, PROTO_DISPLAY_OBJ, EV_OP_OK);
+            msg_i32(&m, (int32_t)target_uid);
+            msg_str(&m, "picture cleared");
+            msg_send(c->fd, &m);
+            break;
+        }
+        if (src_path[0] != '/' || strstr(src_path, "..") != NULL) {
+            send_error(c->fd, 1, "invalid picture path");
+            return;
+        }
+        int sfd = -1;
+        if (c->uid != 0) {
+            if (seteuid(c->uid) != 0) {
+                send_error(c->fd, 3, "failed to drop privileges");
+                return;
+            }
+            sfd = open(src_path, O_RDONLY | O_CLOEXEC);
+            int saved_errno = errno;
+            if (seteuid(0) != 0) {
+                if (sfd >= 0) {
+                    close(sfd);
+                }
+                send_error(c->fd, 3, "failed to restore privileges");
+                return;
+            }
+            errno = saved_errno;
+        } else {
+            sfd = open(src_path, O_RDONLY | O_CLOEXEC);
+        }
+        if (sfd < 0) {
+            send_error(c->fd, 2, "cannot open picture file");
+            return;
+        }
+        struct stat st;
+        if (fstat(sfd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+            st.st_size > MAX_PIC_PNG_BYTES) {
+            close(sfd);
+            send_error(c->fd, 1, "invalid picture file");
+            return;
+        }
+        uint8_t magic[8] = {0};
+        ssize_t mn = read(sfd, magic, sizeof(magic));
+        const uint8_t png_sig[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
+        size_t slen = strlen(src_path);
+        bool is_png = (mn == 8 && memcmp(magic, png_sig, 8) == 0);
+        bool is_vicon = (!is_png && slen >= 6 && strcmp(src_path + slen - 6, ".vicon") == 0 &&
+                         st.st_size <= MAX_PIC_VICON_BYTES);
+        if (!is_png && !is_vicon) {
+            close(sfd);
+            send_error(c->fd, 1, "picture must be a PNG or .vicon file");
+            return;
+        }
+        char dst[160], other[160];
+        snprintf(dst, sizeof(dst), "%s/%s.%s", USER_PIC_DIR, name, is_png ? "png" : "vicon");
+        snprintf(other, sizeof(other), "%s/%s.%s", USER_PIC_DIR, name, is_png ? "vicon" : "png");
+        bool ok = copy_fd_to_file_atomic(sfd, dst, 0644);
+        close(sfd);
+        if (!ok) {
+            send_error(c->fd, 3, "failed to save picture");
+            return;
+        }
+        (void)unlink(other);
+        struct msg_buf m;
+        msg_init(&m, PROTO_DISPLAY_OBJ, EV_OP_OK);
+        msg_i32(&m, (int32_t)target_uid);
+        msg_str(&m, "picture updated");
+        msg_send(c->fd, &m);
+        break;
+    }
     default:
         send_error(c->fd, 1, "unknown opcode");
         break;
@@ -1315,12 +1829,14 @@ int main(int argc, char **argv)
             opt_socket = argv[++i];
         } else if (strcmp(argv[i], "--display") == 0 && i + 1 < argc) {
             opt_display = argv[++i];
+        } else if (strcmp(argv[i], "--desktop-conf") == 0 && i + 1 < argc) {
+            opt_desktop_conf = argv[++i];
         } else if (strcmp(argv[i], "--no-display") == 0) {
             opt_no_display = true;
         } else if (strcmp(argv[i], "--no-spawn") == 0) {
             opt_no_spawn = true;
         } else {
-            fprintf(stderr, "usage: vsession [--autologin USER] [--socket PATH] [--display PATH] [--no-display] [--no-spawn]\n");
+            fprintf(stderr, "usage: vsession [--autologin USER] [--socket PATH] [--display PATH] [--desktop-conf PATH] [--no-display] [--no-spawn]\n");
             return 2;
         }
     }
@@ -1360,18 +1876,25 @@ int main(int argc, char **argv)
     }
     mempressure_fd = open("/proc/vos/mempressure", O_RDONLY | O_CLOEXEC);
 
-    if (opt_autologin) {
-        const struct passwd *pw = getpwnam(opt_autologin);
-        if (pw) {
-            start_user_session(pw);
+    char conf_autologin[64];
+    read_desktop_autologin(opt_desktop_conf, conf_autologin, sizeof(conf_autologin));
+    const char *auto_user = opt_autologin ? opt_autologin : conf_autologin;
+    bool autologged = false;
+    if (auto_user[0] != '\0' && valid_username(auto_user)) {
+        const struct passwd *pw = getpwnam(auto_user);
+        if (pw && start_user_session(pw)) {
+            autologged = true;
         }
-    } else if (!opt_no_spawn && access("/usr/bin/vgreeter", X_OK) == 0) {
-        spawn_greeter();
-    } else if (!opt_no_spawn) {
-        // Fallback until vgreeter (Phase 23 step C5) exists: start root's desktop session.
-        const struct passwd *pw = getpwuid(0);
-        if (pw) {
-            start_user_session(pw);
+    }
+    if (!autologged) {
+        if (!opt_no_spawn && access("/usr/bin/vgreeter", X_OK) == 0) {
+            spawn_greeter();
+        } else if (!opt_no_spawn) {
+            // Fallback until vgreeter (Phase 23 step C5) exists: start root's desktop session.
+            const struct passwd *pw = getpwuid(0);
+            if (pw) {
+                start_user_session(pw);
+            }
         }
     }
 

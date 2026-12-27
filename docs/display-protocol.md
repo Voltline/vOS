@@ -298,6 +298,11 @@ Translation rules:
 | 8 | `CHANGE_PASSWORD` | old, new | logged-in user (replies `OP_OK` or `SESSION_ERROR`) |
 | 9 | `ADD_USER` | name, full_name, password | root only (replies `OP_OK` or `SESSION_ERROR`) |
 | 10 | `KILL_APP` | pid | active session user (own non-protected PIDs) or root (replies `OP_OK` or `SESSION_ERROR`) |
+| 11 | `DELETE_USER` | name, remove_home (optional i32) | root only; rejects uid < 1000, ends active session, updates `/etc/{passwd,shadow,group}`, removes pictures, clears matching `autologin=` (replies `OP_OK` or `SESSION_ERROR`) |
+| 12 | `SET_FULL_NAME` | name, full_name | self or root; updates GECOS field in `/etc/passwd` atomically (replies `OP_OK` or `SESSION_ERROR`) |
+| 13 | `SET_USER_PICTURE` | name, src_path | self or root; `""` clears, otherwise copies a readable PNG (≤ 4 MiB) or `.vicon` (≤ 256 KiB) to `/var/lib/vos/users/<name>.{png,vicon}` (mode `0644`) (replies `OP_OK` or `SESSION_ERROR`) |
+
+If `autologin=<name>` is set in `/etc/vos/desktop.conf` (and `--autologin` is not passed), `vsession` starts that user's session directly at boot and falls back to `vgreeter` if the user does not exist. `vgreeter` loads `/var/lib/vos/users/<name>.png` first, then `<name>.vicon`, then a built-in picture from `/usr/share/vos/pictures/`.
 
 ### Events (`vsession` -> client)
 
