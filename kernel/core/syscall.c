@@ -8,6 +8,7 @@
 #include "smp.h"
 #include "kernel.h"
 #include "mm.h"
+#include "swap.h"
 #include "proc.h"
 #include "random.h"
 #include "socket.h"
@@ -3225,6 +3226,12 @@ void syscall_dispatch(struct trap_frame *f)
         break;
     case SYS_vos_spawn_ex:
         ret = sys_vos_spawn_common((vaddr_t)a0, (vaddr_t)a1, (vaddr_t)a2);
+        break;
+    case SYS_swapon:
+        ret = sys_swapon((vaddr_t)a0, (int)a1);
+        break;
+    case SYS_swapoff:
+        ret = sys_swapoff((vaddr_t)a0);
         break;
     case SYS_port_create:
     case SYS_port_send_right:

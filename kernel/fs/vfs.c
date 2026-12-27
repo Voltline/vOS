@@ -73,7 +73,7 @@ static void vfs_mutex_init(struct vfs_mutex *m)
     m->reclaim_want = 0;
 }
 
-static void vfs_mutex_lock(struct vfs_mutex *m)
+void vfs_mutex_lock(struct vfs_mutex *m)
 {
     spin_lock(&m->guard);
     while (m->locked) {
@@ -96,7 +96,7 @@ static bool vfs_mutex_trylock(struct vfs_mutex *m)
 
 static size_t reclaim_from_locked(struct vnode *vn, size_t target, size_t avoid);
 
-static void vfs_mutex_unlock(struct vfs_mutex *m)
+void vfs_mutex_unlock(struct vfs_mutex *m)
 {
     // Reclaim found this vnode's lock busy and asked its holder (us) to free pages: a reader
     // that holds it for each read would otherwise never let reclaim in.

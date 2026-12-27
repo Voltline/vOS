@@ -12,6 +12,7 @@
 #include "mm.h"
 #include "proc.h"
 #include "smp.h"
+#include "swap.h"
 #include "syscall.h"
 #include "vfs.h"
 
@@ -52,6 +53,7 @@ struct mm {
     uint64_t rlim_data_cur, rlim_data_max;
     uint64_t rlim_as_cur, rlim_as_max;
     int users;   // References: the process, and tracers or /proc readers meanwhile
+    vaddr_t reclaim_cursor;
     struct mm *list_next, *list_prev; // all_mms, for reclaiming mapped file pages
 };
 
@@ -353,6 +355,13 @@ static void zap_range(struct mm *mm, vaddr_t from, vaddr_t to)
         for (; va < chunk_end; va += PAGE_SIZE) {
             uint64_t *pte = &l0[vpn(va, 0)];
             if (*pte == 0) {
+                continue;
+            }
+            if (pte_is_swap(*pte)) {
+                unsigned stype = pte_swap_type(*pte);
+                uint32_t sslot = pte_swap_slot(*pte);
+                *pte = 0;
+                swap_put(stype, sslot);
                 continue;
             }
             batch[n++] = pte_pa(*pte);
@@ -779,6 +788,16 @@ static int fault_locked(struct mm *mm, vaddr_t va, int access, int *code)
     }
 
     if (l1_is_huge(*l1e)) {
+        if (pte_valid(*l1e) && !(pte_flags(*l1e) & PTE_A)) {
+            uint64_t hf = pte_flags(*l1e) | PTE_A;
+            *l1e = pte_make_huge(pte_pa(*l1e), hf);
+            if (is_current(mm)) {
+                vmm_asid_flush_local(mm->root_pt);
+            }
+            if (!(write && !(hf & PTE_W))) {
+                return 0;
+            }
+        }
         if (write && !(pte_flags(*l1e) & PTE_W)) {
             paddr_t hpa = pte_pa(*l1e);
             if (v->shared || all_subpages_exclusive(hpa)) {
@@ -822,6 +841,41 @@ static int fault_locked(struct mm *mm, vaddr_t va, int access, int *code)
             }
         }
     }
+    if (pte_is_swap(*pte)) {
+        paddr_t pa = alloc_user_page();
+        if (pa == 0) {
+            return FAULT_OOM;
+        }
+        unsigned stype = pte_swap_type(*pte);
+        uint32_t sslot = pte_swap_slot(*pte);
+        int err = (stype == PTE_SWAP_TYPE_ZPOOL) ? swap_zpool_load(sslot, pa)
+                                                 : swap_disk_load(sslot, pa);
+        if (err != 0) {
+            free_page(pa);
+            return fail(code, SIGBUS, SI_KERNEL);
+        }
+        *pte = make_pte(pa, v->prot, (v->prot & PROT_WRITE) != 0);
+        mm->resident_pages++;
+        mm->minflt++;
+        if (mm->resident_pages > mm->peak_resident) {
+            mm->peak_resident = mm->resident_pages;
+        }
+        swap_put(stype, sslot);
+        if (is_current(mm)) {
+            vmm_asid_flush_local(mm->root_pt);
+        }
+        return 0;
+    }
+    if (pte_valid(*pte) && !(pte_flags(*pte) & PTE_A)) {
+        uint64_t pf = pte_flags(*pte) | PTE_A;
+        *pte = pte_make(pte_pa(*pte), pf);
+        if (is_current(mm)) {
+            vmm_asid_flush_local(mm->root_pt);
+        }
+        if (!(write && !(pf & PTE_W))) {
+            return 0;
+        }
+    }
     if (write && !(pte_flags(*pte) & PTE_W)) {
         return make_writable(mm, v, va, pte, code);
     }
@@ -850,6 +904,10 @@ int mm_fault(struct mm *mm, vaddr_t va, int access, int *code)
         }
         size_t freed = vfs_shrink_page_cache(512);
         if (freed >= 16) {
+            continue;
+        }
+        size_t anon_freed = mm_reclaim_anon(256, false);
+        if (anon_freed >= 8) {
             continue;
         }
         size_t free_before = pmm_free_pages();
@@ -1098,6 +1156,8 @@ static void free_tables(paddr_t table, int level)
             free_pages(pte_pa(pt[i]), HUGE_PAGE_PAGES);
         } else if (level > 0) {
             free_tables(pte_pa(pt[i]), level - 1);
+        } else if (pte_is_swap(pt[i])) {
+            swap_put(pte_swap_type(pt[i]), pte_swap_slot(pt[i]));
         } else {
             free_page(pte_pa(pt[i]));
         }
@@ -1217,6 +1277,11 @@ struct mm *mm_fork(struct mm *parent)
                 if (!to) {
                     ok = false;
                     break;
+                }
+                if (pte_is_swap(*pte)) {
+                    swap_get(pte_swap_type(*pte), pte_swap_slot(*pte));
+                    *to = *pte;
+                    continue;
                 }
                 if (!v->shared) {
                     *pte = pte_make(pte_pa(*pte), pte_flags(*pte) & ~(PTE_W | PTE_D));
@@ -1603,7 +1668,7 @@ long mm_mprotect(struct mm *mm, vaddr_t addr, size_t len, int prot)
             vaddr_t chunk_end = hend < v->end ? hend : v->end;
             for (; va < chunk_end; va += PAGE_SIZE) {
                 uint64_t *pte = &l0[vpn(va, 0)];
-                if (*pte == 0) {
+                if (*pte == 0 || pte_is_swap(*pte)) {
                     continue;
                 }
                 paddr_t pa = pte_pa(*pte);
@@ -1920,8 +1985,241 @@ size_t mm_proc_status(char *buf, size_t cap)
     put_u(buf, cap, &len, __atomic_load_n(&stat_huge_splits, __ATOMIC_RELAXED), 10, 1);
     put_s(buf, cap, &len, "\nreclaim_unmapped ");
     put_u(buf, cap, &len, __atomic_load_n(&stat_reclaim_unmapped, __ATOMIC_RELAXED), 10, 1);
+    struct swap_stats ss;
+    swap_get_stats(&ss);
+    put_s(buf, cap, &len, "\nzpool_stored_pages ");
+    put_u(buf, cap, &len, ss.zpool_stored_pages, 10, 1);
+    put_s(buf, cap, &len, "\nzpool_backing_kb ");
+    put_u(buf, cap, &len, ss.zpool_backing_pages * (PAGE_SIZE / 1024), 10, 1);
+    put_s(buf, cap, &len, "\nzpool_compresses ");
+    put_u(buf, cap, &len, ss.zpool_compresses, 10, 1);
+    put_s(buf, cap, &len, "\nzpool_decompresses ");
+    put_u(buf, cap, &len, ss.zpool_decompresses, 10, 1);
+    put_s(buf, cap, &len, "\nzpool_rejected ");
+    put_u(buf, cap, &len, ss.zpool_rejected, 10, 1);
+    put_s(buf, cap, &len, "\nswap_total_kb ");
+    put_u(buf, cap, &len, ss.disk_total_pages * (PAGE_SIZE / 1024), 10, 1);
+    put_s(buf, cap, &len, "\nswap_used_kb ");
+    put_u(buf, cap, &len, ss.disk_used_pages * (PAGE_SIZE / 1024), 10, 1);
+    put_s(buf, cap, &len, "\nswap_outs ");
+    put_u(buf, cap, &len, ss.disk_swapouts, 10, 1);
+    put_s(buf, cap, &len, "\nswap_ins ");
+    put_u(buf, cap, &len, ss.disk_swapins, 10, 1);
     put_c(buf, cap, &len, '\n');
     return len;
+}
+
+static size_t reclaim_anon_one_mm(struct mm *mm, size_t max, bool prefer_disk)
+{
+    paddr_t batch[64];
+    size_t n = 0;
+    size_t done = 0;
+    size_t failed = 0;
+    bool need_flush = false;
+
+    for (struct vma *v = mm->vmas; v && done + n < max && failed < max; v = v->next) {
+        if (v->vn || v->shared || v->prot == PROT_NONE || v->start == USER_SIGTRAMP_VA) {
+            continue;
+        }
+        vaddr_t va = v->start;
+        while (va < v->end && done + n < max && failed < max) {
+            vaddr_t hbase = va & ~(HUGE_PAGE_SIZE - 1);
+            vaddr_t hend = hbase + HUGE_PAGE_SIZE;
+            uint64_t *l1e = pte_l1_walk(mm->root_pt, va, false);
+            if (!l1e || *l1e == 0) {
+                va = hend;
+                continue;
+            }
+            if (l1_is_huge(*l1e)) {
+                if (!pte_valid(*l1e)) {
+                    va = hend;
+                    continue;
+                }
+                uint64_t hf = pte_flags(*l1e);
+                if (hf & PTE_A) {
+                    *l1e = pte_make_huge(pte_pa(*l1e), hf & ~PTE_A);
+                    need_flush = true;
+                    va = hend;
+                    continue;
+                }
+                if (!split_huge_pte(mm, l1e, true)) {
+                    va = hend;
+                    continue;
+                }
+            }
+            uint64_t *l0 = (uint64_t *)(uintptr_t)pte_pa(*l1e);
+            vaddr_t chunk_end = hend < v->end ? hend : v->end;
+            for (; va < chunk_end && done + n < max && failed < max; va += PAGE_SIZE) {
+                uint64_t *pte = &l0[vpn(va, 0)];
+                if (!pte_valid(*pte)) {
+                    continue;
+                }
+                paddr_t pa = pte_pa(*pte);
+                if (page_refs(pa) != 1) {
+                    continue;
+                }
+                uint64_t pf = pte_flags(*pte);
+                if (pf & PTE_A) {
+                    *pte = pte_make(pa, pf & ~PTE_A);
+                    need_flush = true;
+                    continue;
+                }
+                unsigned stype = 0;
+                uint32_t sslot = 0;
+                int err = -ENOSPC;
+                if (prefer_disk && swap_disk_active()) {
+                    err = swap_disk_store(pa, &sslot);
+                    stype = PTE_SWAP_TYPE_DISK;
+                } else {
+                    err = swap_zpool_store(pa, &sslot);
+                    stype = PTE_SWAP_TYPE_ZPOOL;
+                    if (err != 0 && swap_disk_active()) {
+                        err = swap_disk_store(pa, &sslot);
+                        stype = PTE_SWAP_TYPE_DISK;
+                    }
+                }
+                if (err != 0) {
+                    failed++;
+                    continue;
+                }
+                *pte = pte_make_swap(stype, sslot);
+                mm->resident_pages--;
+                need_flush = true;
+                batch[n++] = pa;
+                if (n == 64) {
+                    drop_unmapped(mm, batch, &n, &done);
+                    need_flush = false;
+                }
+            }
+        }
+    }
+    if (n > 0) {
+        drop_unmapped(mm, batch, &n, &done);
+    } else if (need_flush) {
+        flush_tlb(mm);
+    }
+    return done;
+}
+
+size_t mm_reclaim_anon(size_t goal_pages, bool prefer_disk)
+{
+    size_t freed = 0;
+    for (int pass = 0; pass < 2 && freed < goal_pages; pass++) {
+        uint32_t after = 0;
+        struct mm *mm;
+        while (freed < goal_pages && (mm = next_unlocked_mm(&after)) != NULL) {
+            freed += reclaim_anon_one_mm(mm, goal_pages - freed, prefer_disk);
+            mutex_unlock(&mm->lock);
+        }
+    }
+    return freed;
+}
+
+int mm_swapoff_disk(void)
+{
+    uint32_t after = 0;
+    struct mm *mm;
+    while ((mm = next_unlocked_mm(&after)) != NULL) {
+        bool flushed = false;
+        int err = 0;
+        for (struct vma *v = mm->vmas; v && err == 0; v = v->next) {
+            if (v->vn || v->shared) {
+                continue;
+            }
+            vaddr_t va = v->start;
+            while (va < v->end && err == 0) {
+                vaddr_t hbase = va & ~(HUGE_PAGE_SIZE - 1);
+                vaddr_t hend = hbase + HUGE_PAGE_SIZE;
+                uint64_t *l1e = pte_l1_walk(mm->root_pt, va, false);
+                if (!l1e || *l1e == 0 || l1_is_huge(*l1e)) {
+                    va = hend;
+                    continue;
+                }
+                uint64_t *l0 = (uint64_t *)(uintptr_t)pte_pa(*l1e);
+                vaddr_t chunk_end = hend < v->end ? hend : v->end;
+                for (; va < chunk_end; va += PAGE_SIZE) {
+                    uint64_t *pte = &l0[vpn(va, 0)];
+                    if (!pte_is_swap(*pte) || pte_swap_type(*pte) != PTE_SWAP_TYPE_DISK) {
+                        continue;
+                    }
+                    paddr_t pa = alloc_user_page();
+                    if (pa == 0) {
+                        err = -ENOMEM;
+                        break;
+                    }
+                    uint32_t slot = pte_swap_slot(*pte);
+                    int lerr = swap_disk_load(slot, pa);
+                    if (lerr != 0) {
+                        free_page(pa);
+                        err = lerr;
+                        break;
+                    }
+                    *pte = make_pte(pa, v->prot, (v->prot & PROT_WRITE) != 0);
+                    mm->resident_pages++;
+                    if (mm->resident_pages > mm->peak_resident) {
+                        mm->peak_resident = mm->resident_pages;
+                    }
+                    swap_put(PTE_SWAP_TYPE_DISK, slot);
+                    flushed = true;
+                }
+            }
+        }
+        if (flushed) {
+            flush_tlb(mm);
+        }
+        mutex_unlock(&mm->lock);
+        if (err != 0) {
+            return err;
+        }
+    }
+    return 0;
+}
+
+static bool cmd_prefix(const char *s, const char *p)
+{
+    while (*p) {
+        if (*s++ != *p++) {
+            return false;
+        }
+    }
+    return true;
+}
+
+ssize_t mm_proc_control(const char *buf, size_t len)
+{
+    char cmd[64];
+    size_t n = len < sizeof(cmd) - 1 ? len : sizeof(cmd) - 1;
+    memcpy(cmd, buf, n);
+    while (n > 0 && (cmd[n - 1] == '\n' || cmd[n - 1] == '\r' || cmd[n - 1] == ' ')) {
+        n--;
+    }
+    cmd[n] = '\0';
+
+    bool prefer_disk = false;
+    const char *num = NULL;
+    if (cmd_prefix(cmd, "reclaim_disk ")) {
+        prefer_disk = true;
+        num = cmd + 13;
+    } else if (cmd_prefix(cmd, "reclaim ")) {
+        num = cmd + 8;
+    } else {
+        return -EINVAL;
+    }
+    size_t goal = 0;
+    while (*num == ' ') {
+        num++;
+    }
+    while (*num >= '0' && *num <= '9') {
+        goal = goal * 10 + (size_t)(*num++ - '0');
+    }
+    if (goal == 0) {
+        return -EINVAL;
+    }
+    if (goal > 16384) {
+        goal = 16384;
+    }
+    (void)mm_reclaim_anon(goal, prefer_disk);
+    return (ssize_t)len;
 }
 
 // ===== Pages carried by port messages =====
@@ -1951,7 +2249,7 @@ int mm_take_pages(struct mm *mm, vaddr_t va, size_t len, paddr_t *pages, bool un
                 break;
             }
             pte = pte_walk(mm->root_pt, a, false);
-            if (!pte || *pte == 0) {
+            if (!pte || *pte == 0 || pte_is_swap(*pte)) {
                 pte = NULL;
                 int code = 0;
                 if (tries == 1 || fault_locked(mm, a, PROT_READ, &code) != 0) {

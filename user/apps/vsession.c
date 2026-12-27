@@ -9,6 +9,7 @@
 #define _GNU_SOURCE
 
 #include <crypt.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -42,6 +43,7 @@
 #define DP_HELLO              0
 #define DP_SET_ACTIVE_SESSION 8
 #define DP_END_SESSION        9
+#define DP_MEMORY_PRESSURE    17
 #define DP_VERSION            1
 
 // Session requests (client -> vsession).
@@ -55,6 +57,7 @@
 #define SESS_GREETER_HELLO    7
 #define SESS_CHANGE_PASSWORD  8
 #define SESS_ADD_USER         9
+#define SESS_KILL_APP         10
 
 // Session events (vsession -> client).
 #define EV_USER               0
@@ -100,6 +103,9 @@ static volatile sig_atomic_t child_exited = 0;
 
 static int listen_fd = -1;
 static int display_fd = -1;
+static int mempressure_fd = -1;
+static int last_pressure_level = 0;
+static uint64_t last_pressure_notify_ms = 0;
 static struct client clients[MAX_CLIENTS];
 static struct session sessions[MAX_SESSIONS];
 static int32_t active_uid = -1;   // -1 = locked / login screen
@@ -550,6 +556,162 @@ static void display_drain(void)
         }
         // Ignore older vdisplay ERROR replies before C5 implements opcodes 8/9.
     }
+}
+
+static uint64_t monotonic_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
+static bool is_protected_comm(const char *comm)
+{
+    static const char *const keep[] = {
+        "init", "login", "vdisplay", "vsession", "vgreeter", "vshell",
+        "launchd", "dropbear", "telnetd", "vsh", "bash", "fish", "sh", "ash",
+    };
+    for (size_t i = 0; i < sizeof(keep) / sizeof(keep[0]); i++) {
+        if (strcmp(comm, keep[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool read_proc_status_info(pid_t pid, char comm_out[32], long *rss_kb_out, uid_t *uid_out)
+{
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/status", (int)pid);
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        return false;
+    }
+    comm_out[0] = '\0';
+    *rss_kb_out = 0;
+    *uid_out = (uid_t)-1;
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "Name:", 5) == 0) {
+            const char *p = line + 5;
+            while (*p == ' ' || *p == '\t') {
+                p++;
+            }
+            size_t len = strcspn(p, "\r\n");
+            if (len >= 32) {
+                len = 31;
+            }
+            memcpy(comm_out, p, len);
+            comm_out[len] = '\0';
+        } else if (strncmp(line, "VmRSS:", 6) == 0) {
+            *rss_kb_out = strtol(line + 6, NULL, 10);
+        } else if (strncmp(line, "Uid:", 4) == 0) {
+            *uid_out = (uid_t)strtoul(line + 4, NULL, 10);
+        }
+    }
+    fclose(f);
+    return comm_out[0] != '\0';
+}
+
+static void find_top_app(int32_t *out_pid, int32_t *out_rss_kb, char out_comm[32])
+{
+    *out_pid = 0;
+    *out_rss_kb = 0;
+    snprintf(out_comm, 32, "-");
+    DIR *d = opendir("/proc");
+    if (!d) {
+        return;
+    }
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] < '1' || de->d_name[0] > '9') {
+            continue;
+        }
+        pid_t pid = (pid_t)atoi(de->d_name);
+        if (pid <= 1) {
+            continue;
+        }
+        char comm[32];
+        long rss_kb = 0;
+        uid_t uid = (uid_t)-1;
+        if (!read_proc_status_info(pid, comm, &rss_kb, &uid)) {
+            continue;
+        }
+        if (is_protected_comm(comm)) {
+            continue;
+        }
+        if (rss_kb > *out_rss_kb) {
+            *out_pid = (int32_t)pid;
+            *out_rss_kb = (int32_t)(rss_kb > 0x7fffffffL ? 0x7fffffffL : rss_kb);
+            snprintf(out_comm, 32, "%s", comm);
+        }
+    }
+    closedir(d);
+}
+
+static void handle_mempressure(void)
+{
+    if (mempressure_fd < 0) {
+        return;
+    }
+    if (lseek(mempressure_fd, 0, SEEK_SET) < 0) {
+        return;
+    }
+    char buf[512];
+    ssize_t n = read(mempressure_fd, buf, sizeof(buf) - 1);
+    if (n <= 0) {
+        return;
+    }
+    buf[n] = '\0';
+
+    int level_num = 0;
+    long avail_kb = 0;
+    long total_kb = 0;
+    char *line = buf;
+    while (line && *line) {
+        char *next = strchr(line, '\n');
+        if (next) {
+            *next++ = '\0';
+        }
+        if (strncmp(line, "level_num=", 10) == 0) {
+            level_num = atoi(line + 10);
+        } else if (strncmp(line, "avail_kb=", 9) == 0) {
+            avail_kb = strtol(line + 9, NULL, 10);
+        } else if (strncmp(line, "total_kb=", 9) == 0) {
+            total_kb = strtol(line + 9, NULL, 10);
+        }
+        line = next;
+    }
+    if (level_num <= 0) {
+        last_pressure_level = 0;
+        return;
+    }
+    uint64_t now = monotonic_ms();
+    bool escalate = (level_num > last_pressure_level);
+    bool repeat_crit = (level_num >= 2 && now >= last_pressure_notify_ms + 10000ULL);
+    if (!escalate && !repeat_crit) {
+        return;
+    }
+    last_pressure_level = level_num;
+    last_pressure_notify_ms = now;
+
+    if (opt_no_display || !display_connect()) {
+        return;
+    }
+    int32_t top_pid = 0;
+    int32_t top_rss_kb = 0;
+    char top_comm[32];
+    find_top_app(&top_pid, &top_rss_kb, top_comm);
+
+    struct msg_buf m;
+    msg_init(&m, PROTO_DISPLAY_OBJ, DP_MEMORY_PRESSURE);
+    msg_i32(&m, level_num);
+    msg_i32(&m, (int32_t)(avail_kb > 0x7fffffffL ? 0x7fffffffL : avail_kb));
+    msg_i32(&m, (int32_t)(total_kb > 0x7fffffffL ? 0x7fffffffL : total_kb));
+    msg_i32(&m, top_pid);
+    msg_i32(&m, top_rss_kb);
+    msg_str(&m, top_comm);
+    (void)msg_send(display_fd, &m);
 }
 
 static void display_send_session_op(uint16_t op, int32_t uid)
@@ -1041,6 +1203,47 @@ static void handle_request(struct client *c, const uint8_t *buf, size_t size)
         msg_send(c->fd, &m);
         break;
     }
+    case SESS_KILL_APP: {
+        if (off + 4 > size) {
+            send_error(c->fd, 1, "bad KILL_APP arguments");
+            return;
+        }
+        int32_t target_pid = 0;
+        memcpy(&target_pid, buf + off, 4);
+        if (target_pid <= 1) {
+            send_error(c->fd, 2, "invalid target pid");
+            return;
+        }
+        if (c->uid != 0 && (int32_t)c->uid != active_uid) {
+            send_error(c->fd, 2, "permission denied");
+            return;
+        }
+        char comm[32];
+        long rss_kb = 0;
+        uid_t target_uid = (uid_t)-1;
+        if (!read_proc_status_info((pid_t)target_pid, comm, &rss_kb, &target_uid)) {
+            send_error(c->fd, 3, "process not found");
+            return;
+        }
+        if (is_protected_comm(comm)) {
+            send_error(c->fd, 2, "protected system process");
+            return;
+        }
+        if (c->uid != 0 && target_uid != c->uid) {
+            send_error(c->fd, 2, "permission denied");
+            return;
+        }
+        if (kill((pid_t)target_pid, SIGTERM) != 0) {
+            send_error(c->fd, 3, "failed to terminate process");
+            return;
+        }
+        struct msg_buf m;
+        msg_init(&m, PROTO_DISPLAY_OBJ, EV_OP_OK);
+        msg_i32(&m, target_pid);
+        msg_str(&m, "process signaled");
+        msg_send(c->fd, &m);
+        break;
+    }
     default:
         send_error(c->fd, 1, "unknown opcode");
         break;
@@ -1149,6 +1352,7 @@ int main(int argc, char **argv)
     if (!opt_no_display) {
         display_connect();
     }
+    mempressure_fd = open("/proc/vos/mempressure", O_RDONLY | O_CLOEXEC);
 
     if (opt_autologin) {
         const struct passwd *pw = getpwnam(opt_autologin);
@@ -1173,8 +1377,8 @@ int main(int argc, char **argv)
             child_exited = 0;
             reap_children();
         }
-        struct pollfd fds[MAX_CLIENTS + 2];
-        int map[MAX_CLIENTS + 2];
+        struct pollfd fds[MAX_CLIENTS + 3];
+        int map[MAX_CLIENTS + 3];
         nfds_t nfds = 0;
 
         fds[nfds].fd = listen_fd;
@@ -1185,6 +1389,11 @@ int main(int argc, char **argv)
             fds[nfds].fd = display_fd;
             fds[nfds].events = POLLIN;
             map[nfds++] = -2;
+        }
+        if (mempressure_fd >= 0) {
+            fds[nfds].fd = mempressure_fd;
+            fds[nfds].events = POLLIN | POLLPRI;
+            map[nfds++] = -3;
         }
         for (int i = 0; i < MAX_CLIENTS; i++) {
             if (clients[i].fd >= 0) {
@@ -1212,6 +1421,8 @@ int main(int argc, char **argv)
                 accept_client();
             } else if (map[i] == -2) {
                 display_drain();
+            } else if (map[i] == -3) {
+                handle_mempressure();
             } else {
                 struct client *c = &clients[map[i]];
                 uint8_t buf[PROTO_MAX_MESSAGE];
@@ -1228,6 +1439,9 @@ int main(int argc, char **argv)
         }
     }
 
+    if (mempressure_fd >= 0) {
+        close(mempressure_fd);
+    }
     display_disconnect();
     for (int i = 0; i < MAX_CLIENTS; i++) {
         close_client(&clients[i]);

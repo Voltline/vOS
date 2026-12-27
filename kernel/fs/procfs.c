@@ -4,6 +4,7 @@
 #include "blk.h"
 #include "kernel.h"
 #include "mm.h"
+#include "swap.h"
 #include "proc_internal.h"
 #include "sanitizer.h"
 #include "smp.h"
@@ -84,7 +85,16 @@ static void show_meminfo(struct text *t)
     put_field(t, "MemAvailable:   ", mm_mem_available_pages() * (PAGE_SIZE / 1024), " kB\n");
     put_field(t, "Buffers:        0 kB\nCached:         ", cached, " kB\n");
     put_field(t, "Shmem:          ", tmpfs_used_pages() * (PAGE_SIZE / 1024), " kB\n");
-    put_str(t, "SwapTotal:      0 kB\nSwapFree:       0 kB\nSReclaimable:   0 kB\n");
+    struct swap_stats ss;
+    swap_get_stats(&ss);
+    uint64_t swap_total_kb = ss.disk_total_pages * (PAGE_SIZE / 1024);
+    uint64_t swap_free_kb = (ss.disk_total_pages >= ss.disk_used_pages
+                                 ? ss.disk_total_pages - ss.disk_used_pages
+                                 : 0) *
+                            (PAGE_SIZE / 1024);
+    put_field(t, "SwapTotal:      ", swap_total_kb, " kB\n");
+    put_field(t, "SwapFree:       ", swap_free_kb, " kB\n");
+    put_str(t, "SReclaimable:   0 kB\n");
 }
 
 static void show_uptime(struct text *t)
@@ -367,7 +377,7 @@ static const struct proc_file vos_files[] = {
     {"asid", S_IFREG | 0644, NULL, NULL},
     {"blk", S_IFREG | 0444, NULL, NULL},
     {"fs", S_IFREG | 0444, NULL, NULL},
-    {"mm", S_IFREG | 0444, NULL, NULL},
+    {"mm", S_IFREG | 0644, NULL, NULL},
     {"mempressure", S_IFREG | 0444, NULL, NULL},
 };
 
@@ -755,6 +765,12 @@ static ssize_t proc_write(struct vnode *vn, size_t offset, const void *buf, size
             return -EPERM;
         }
         return vmm_asid_proc_command((const char *)buf, len);
+    }
+    if (n->pid == 0 && n->file == FILE_VOS0 + 4) {
+        if (proc_current()->group->euid != 0) {
+            return -EPERM;
+        }
+        return mm_proc_control((const char *)buf, len);
     }
     if (n->pid != 0 || n->file != FILE_NET0 + 4) { // Only vos_loss
         return -EACCES;

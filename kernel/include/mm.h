@@ -89,12 +89,46 @@ struct file;
 #define MAP_ANONYMOUS       0x20
 #define MAP_FIXED_NOREPLACE 0x100000
 
+// Arch-neutral swap/compressed PTE encoding: bit 0 (PTE_V/DESC_VALID) is 0 and bit 58 is 1.
+// Neither RISC-V Sv39 nor AArch64 VA39 sets bit 58 on valid or resident PROT_NONE entries.
+#define PTE_SWAP_MARKER     (1UL << 58)
+#define PTE_SWAP_TYPE_ZPOOL 1U
+#define PTE_SWAP_TYPE_DISK  2U
+
+static inline bool pte_is_swap(uint64_t pte)
+{
+    return (pte & 1UL) == 0 && (pte & PTE_SWAP_MARKER) != 0;
+}
+
+static inline uint64_t pte_make_swap(unsigned type, uint32_t slot)
+{
+    return PTE_SWAP_MARKER | ((uint64_t)(type & 3U) << 56) | ((uint64_t)slot << 12);
+}
+
+static inline unsigned pte_swap_type(uint64_t pte)
+{
+    return (unsigned)((pte >> 56) & 3U);
+}
+
+static inline uint32_t pte_swap_slot(uint64_t pte)
+{
+    return (uint32_t)((pte >> 12) & 0xffffffffUL);
+}
+
+static inline bool pte_is_resident(uint64_t pte)
+{
+    return pte != 0 && !pte_is_swap(pte);
+}
+
 struct mm *mm_create(void);          // NULL when out of memory
 struct mm *mm_fork(struct mm *mm);   // Copy-on-write duplicate; NULL when out of memory
 void mm_destroy(struct mm *mm);     // Drops a reference
 // Take down the read-only mappings of `vn`'s clean cached pages in every address space whose
 // lock is free, up to `max` pages, so that reclaim can free them; caller holds vn->lock.
 size_t mm_unmap_file_pages(struct vnode *vn, size_t max);
+size_t mm_reclaim_anon(size_t goal_pages, bool prefer_disk);
+int mm_swapoff_disk(void);
+ssize_t mm_proc_control(const char *buf, size_t len);
 void mm_get(struct mm *mm);
 long mm_access(struct mm *mm, vaddr_t va, void *buf, size_t len, bool write);
 size_t mm_maps(struct mm *mm, char *buf, size_t size, const char *exe);

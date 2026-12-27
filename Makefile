@@ -87,6 +87,7 @@ USER_KCOV_TEST_ELF  := $(BUILD_DIR)/user_kcov_test.elf
 USER_ASID_TEST_ELF  := $(BUILD_DIR)/user_asid_test.elf
 USER_HUGE_TEST_ELF  := $(BUILD_DIR)/user_huge_test.elf
 USER_OOM_TEST_ELF   := $(BUILD_DIR)/user_oom_test.elf
+USER_SWAP_TEST_ELF  := $(BUILD_DIR)/user_swap_test.elf
 USER_CAP_TEST_ELF   := $(BUILD_DIR)/user_cap_test.elf
 USER_PORT_TEST_ELF  := $(BUILD_DIR)/user_port_test.elf
 USER_LAUNCHD_ELF    := $(BUILD_DIR)/user_launchd.elf
@@ -231,6 +232,7 @@ KERNEL_C_SRCS := \
 	$(KERNEL_DIR)/mm/vmm.c \
 	$(KERNEL_DIR)/mm/asid.c \
 	$(KERNEL_DIR)/mm/vma.c \
+	$(KERNEL_DIR)/mm/swap.c \
 	$(KERNEL_DIR)/mm/kheap.c \
 	$(KERNEL_DIR)/mm/kfence.c \
 	$(KERNEL_DIR)/mm/ubsan.c \
@@ -328,6 +330,7 @@ USER_ELFS := \
 	$(USER_ASID_TEST_ELF) \
 	$(USER_HUGE_TEST_ELF) \
 	$(USER_OOM_TEST_ELF) \
+	$(USER_SWAP_TEST_ELF) \
 	$(USER_CAP_TEST_ELF) \
 	$(USER_PORT_TEST_ELF) \
 	$(USER_LAUNCHD_ELF) \
@@ -586,6 +589,10 @@ $(USER_HUGE_TEST_ELF): $(USER_DIR)/apps/huge_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -o $@
 
 $(USER_OOM_TEST_ELF): $(USER_DIR)/apps/oom_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -o $@
+
+$(USER_SWAP_TEST_ELF): $(USER_DIR)/apps/swap_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -o $@
 
@@ -1026,6 +1033,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /usr/vos/bin/asid_test=$(USER_ASID_TEST_ELF) \
 		--file /usr/vos/bin/huge_test=$(USER_HUGE_TEST_ELF) \
 		--file /usr/vos/bin/oom_test=$(USER_OOM_TEST_ELF) \
+		--file /usr/vos/bin/swap_test=$(USER_SWAP_TEST_ELF) \
 		--file /usr/vos/bin/cap_test=$(USER_CAP_TEST_ELF) \
 		--file /usr/vos/bin/port_test=$(USER_PORT_TEST_ELF) \
 		--file /usr/vos/bin/launchd_test=$(USER_LAUNCHD_TEST_ELF) \

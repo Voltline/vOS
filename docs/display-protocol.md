@@ -291,6 +291,9 @@ Translation rules:
 | 5 | `RESTART` | | active session user or root / greeter |
 | 6 | `SHUT_DOWN` | | active session user or root / greeter |
 | 7 | `GREETER_HELLO` | | root only (registers greeter; replies `SHOW_LOGIN` or `SHOW_LOCK`) |
+| 8 | `CHANGE_PASSWORD` | old, new | logged-in user (replies `OP_OK` or `SESSION_ERROR`) |
+| 9 | `ADD_USER` | name, full_name, password | root only (replies `OP_OK` or `SESSION_ERROR`) |
+| 10 | `KILL_APP` | pid | active session user (own non-protected PIDs) or root (replies `OP_OK` or `SESSION_ERROR`) |
 
 ### Events (`vsession` -> client)
 
@@ -303,6 +306,7 @@ Translation rules:
 | 4 | `SHOW_LOCK` | uid, name |
 | 5 | `USERS_DONE` | |
 | 6 | `SESSION_ERROR` | code, message |
+| 7 | `OP_OK` | uid, message |
 
 ### The window server's side
 
@@ -312,6 +316,7 @@ Translation rules:
 - A client sees only its own user's windows: `WATCH_WINDOWS`, `TOPLEVEL`, `ACTIVATE`, and `MENU_ACTION` leave out other users' windows. Each user has a clipboard of their own.
 - Windows of a desk that is not shown keep running; their frame callbacks come at a tenth of the rate.
 - `END_SESSION(uid)` disconnects the user's clients. For root it leaves out the client that asked (`vsession`) and clients with a greeter window.
+- `MEMORY_PRESSURE` (display request `17`, root only: `level`, `avail_kb`, `total_kb`, `top_pid`, `top_rss_kb`, `top_comm`): sent by `vsession` when `/proc/vos/mempressure` reports low (`1`) or critical (`2`) pressure (edge-triggered with a 10 s cooldown while critical). `vdisplay` may display a "Close an app" prompt and send `KILL_APP` (`10`) back to `/run/vos-session`.
 
 Each desk shows its user's wallpaper: the `wallpaper` key of `~/.config/vos/desktop.conf` over `/etc/vos/desktop.conf` (a P6 PPM or BMP, scaled to cover the screen; the painted gradient if it cannot be read). The login screen and a desktop without sessions use the system's. The `scale` key (`auto`, `1`, or `2`) of the system's file sets the screen's scale unless `--scale` does. `vshell` reads the Dock's items from the file the `dock` key names.
 

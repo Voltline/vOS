@@ -12,6 +12,9 @@ struct vfs_mutex {
     volatile int locked;
     uint32_t reclaim_want; // A vnode's lock: pages reclaim asks the holder to free at unlock
 };
+
+void vfs_mutex_lock(struct vfs_mutex *m);
+void vfs_mutex_unlock(struct vfs_mutex *m);
 #include "arch_impl.h"
 
 // Open flags (Linux asm-generic/fcntl.h)

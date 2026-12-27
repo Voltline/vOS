@@ -48,8 +48,21 @@ static long read_kv_kb(const char *path, const char *key)
 
 static void touch_pages(uint8_t *p, size_t len)
 {
+    static uint64_t tmpl[4096 / sizeof(uint64_t)];
+    static int inited = 0;
+    if (!inited) {
+        uint64_t s = 0x9e3779b97f4a7c15ULL;
+        for (size_t j = 0; j < 4096 / sizeof(uint64_t); j++) {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            tmpl[j] = s;
+        }
+        inited = 1;
+    }
     for (size_t i = 0; i < len; i += 4096) {
-        p[i] = (uint8_t)(i >> 12);
+        memcpy(p + i, tmpl, 4096);
+        ((uint64_t *)(void *)(p + i))[0] ^= i;
     }
 }
 
