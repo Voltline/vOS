@@ -68,6 +68,7 @@ USER_VCLOCK_ELF     := $(BUILD_DIR)/user_vclock.elf
 USER_VLENS_ELF      := $(BUILD_DIR)/user_vlens.elf
 USER_VOPEN_ELF      := $(BUILD_DIR)/user_vopen.elf
 VISOR_SRC           := $(wildcard $(USER_DIR)/visor/visor/*.vl)
+PREFS_SRC           := $(wildcard $(USER_DIR)/apps/prefs/*.vl)
 USER_VISOR_TEST_ELF := $(BUILD_DIR)/user_visor_test.elf
 USER_VISOR_HELLO_ELF := $(BUILD_DIR)/user_visor_hello.elf
 USER_KIT_TEST_ELF   := $(BUILD_DIR)/user_kit_test.elf
@@ -775,9 +776,9 @@ $(USER_VFILES_ELF): $(USER_DIR)/apps/vfiles.vl $(VOS_CAP_FFI_OBJ) $(DISPLAY_SRC)
 	@mkdir -p $(dir $@)
 	$(VLANG_VOS) -I $(USER_DIR)/display $(USER_DIR)/apps/vfiles.vl -o $@ $(VOS_CAP_FFI_OBJ) -lvosdisplay -lfreetype
 
-$(USER_VPREFS_ELF): $(USER_DIR)/apps/vprefs.vl $(VISOR_SRC) $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
+$(USER_VPREFS_ELF): $(USER_DIR)/apps/vprefs.vl $(PREFS_SRC) $(VISOR_SRC) $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
-	$(VLANG_VOS) -I $(USER_DIR)/visor -I $(USER_DIR)/display $(USER_DIR)/apps/vprefs.vl -o $@ -lvosdisplay -lfreetype
+	$(VLANG_VOS) -I $(USER_DIR)/apps/prefs -I $(USER_DIR)/visor -I $(USER_DIR)/display $(USER_DIR)/apps/vprefs.vl -o $@ -lvosdisplay -lfreetype
 
 $(USER_PREFS_BACKEND_TEST_ELF): $(USER_DIR)/apps/prefs_backend_test.vl $(USER_DIR)/apps/prefs/backend.vl $(USER_DIR)/display/proto.vl $(USER_DIR)/display/settings.vl $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)

@@ -1,0 +1,121 @@
+// Appearance: light, dark or automatic, the accent colour, the glass material
+
+import visor.kit as kit;
+import visor.ui as ui;
+import theme;
+import rows;
+
+func modes() -> vector<string> { return ["light", "dark", "auto"]; }
+
+// A glass or wallpaper choice: a gradient card with a name, framed when chosen
+pub class Swatch extends kit.View {
+    let label: string;
+    let top: u32;
+    let bot: u32;
+    let accent: u32;
+    let glass: bool;
+    let chosen: func() -> bool;
+    let choose: func();
+
+    override func draw(p: kit.Painter) {
+        let t = p.theme;
+        let w = this.frame.w;
+        let h = this.frame.h - 20;
+        let on = this.chosen();
+        if (on) { p.round_rect(0, 0, w, h, 11.0, t.accent, 255); }
+        p.shaded(3, 3, w - 6, h - 6, 8.0, this.top, this.bot, 255);
+        if (this.accent != u32(0)) { p.disc(f64(w) * 0.72, f64(h) * 0.34, f64(h) * 0.12, this.accent, 210); }
+        if (this.glass) { p.round_rect(10, h / 2, w - 20, h / 3, 6.0, u32(0xffffff), 120); }
+        let f = this.font(12, on);
+        let tw = this.text_width(f, this.label);
+        let fg = t.secondary;
+        if (on) { fg = t.text; }
+        p.text(f, (w - tw) / 2, h + 4, fg, this.label);
+    }
+
+    override func pointer_down(button: int, x: int, y: int) -> bool { return button == 1; }
+
+    override func pointer_up(button: int, x: int, y: int) {
+        if (x >= 0 && y >= 0 && x < this.frame.w && y < this.frame.h) { this.choose(); this.invalidate(); }
+    }
+}
+
+pub class AppearancePane extends rows.Pane {
+    let mode: ui.State<int>;
+    let accent: ui.State<int>;
+    let glass: ui.State<string>;
+    let accents: vector<string>;
+
+    override func id() -> string { return "appearance"; }
+    override func title() -> string { return "Appearance"; }
+    override func symbol() -> string { return "palette"; }
+    override func tint() -> u32 { return u32(0x1d1d1f); }
+    override func keywords() -> string { return "dark light mode accent colour color glass transparency theme"; }
+
+    override func setup() {
+        this.mode = ui.state(this.ctx.cx, 0);
+        this.accent = ui.state(this.ctx.cx, 0);
+        this.glass = ui.state(this.ctx.cx, "");
+        this.accents = theme.ACCENTS.split(" ");
+    }
+
+    override func shown() {
+        let c = this.ctx;
+        let m = c.setting("appearance");
+        this.mode.set(0);
+        for (let i = 0; i < modes().len(); i += 1) { if (modes()[i] == m) { this.mode.set(i); } }
+        let a = c.setting("accent");
+        this.accent.set(0);
+        for (let i = 0; i < this.accents.len(); i += 1) { if (this.accents[i] == a) { this.accent.set(i); } }
+        this.glass.set(c.setting("glass_level"));
+    }
+
+    func names() -> vector<string> {
+        let out = vector<string>();
+        for a in this.accents { out.push(a.substr(0, 1).to_upper() + a.substr(1, a.len() - 1)); }
+        return out;
+    }
+
+    override func body() -> ui.Node {
+        let c = this.ctx;
+        let me = this;
+        let glass_names = ["Solid", "Frosted", "Liquid Lite", "Liquid"];
+        let glass_values = ["solid", "frosted", "liquid_lite", "liquid"];
+        let tops: vector<u32> = [0xd8dce4, 0xdce6f5, 0xbfd8ff, 0x7cb9ff];
+        let bots: vector<u32> = [0xc2c7d1, 0xe8edf5, 0xe2d4ff, 0xa8e0ff];
+        let swatches = vector<ui.Node>();
+        for (let i = 0; i < 4; i += 1) {
+            let name = glass_names[i];
+            let value = glass_values[i];
+            let top = tops[i];
+            let bot = bots[i];
+            let sheen = i >= 2;
+            swatches.push(ui.view(func() -> kit.View {
+                let s = new Swatch();
+                s.label = name;
+                s.top = top;
+                s.bot = bot;
+                s.glass = sheen;
+                s.chosen = func() -> bool { return me.glass.peek() == value; };
+                s.choose = func() {
+                    if (c.save("glass_level", value, f"Glass set to {name}")) { me.glass.set(value); }
+                };
+                return s;
+            }).id(f"glass {value}").frame(height: 84).grow());
+        }
+        let _ = this.glass.get();
+        return ui.vstack([
+            c.header(this, "How windows, menus and controls look"),
+            c.group([
+                c.segmented_row("Appearance", ["Light", "Dark", "Auto"], this.mode, func() {
+                    if (c.save("appearance", modes()[me.mode.peek()], "")) { c.refresh_palette(); }
+                }, detail: "Auto is dark from 19:00 to 07:00"),
+                c.popup_row("Accent Colour", this.names(), this.accent, func() {
+                    if (c.save("accent", me.accents[me.accent.peek()], "")) { c.refresh_palette(); }
+                }),
+            ]),
+            c.group([ui.hstack(swatches, spacing: 12, padding: 10, align: kit.FILL)],
+                title: "Glass Material", footer: "Used by the menu bar, the Dock, menus and Visor controls."),
+        ], spacing: 16);
+    }
+}

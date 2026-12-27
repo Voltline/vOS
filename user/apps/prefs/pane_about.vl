@@ -1,0 +1,62 @@
+// About: what this computer is (name, system, processor, memory, disk)
+
+import os;
+import std;
+import visor.ui as ui;
+import rows;
+import backend;
+
+pub class AboutPane extends rows.Pane {
+    let host: string;
+    let cpus: int;
+    let mem_kb: i64;
+
+    override func id() -> string { return "about"; }
+    override func title() -> string { return "About"; }
+    override func symbol() -> string { return "info"; }
+    override func tint() -> u32 { return u32(0x8e8e93); }
+    override func keywords() -> string { return "version system computer name hostname memory processor cpu serial"; }
+
+    override func shown() {
+        let h, err = backend.hostname_get();
+        if (err == nil) { this.host = h; }
+        this.cpus = 0;
+        let stat, serr = os.read_file("/proc/stat");
+        if (serr == nil) {
+            for line in stat.split("\n") {
+                if (line.find("cpu") == 0 && line.len() > 3 && line[3] != byte(32)) { this.cpus += 1; }
+            }
+        }
+        let mem, merr = os.read_file("/proc/meminfo");
+        if (merr == nil) {
+            for line in mem.split("\n") {
+                let parts = line.split(":");
+                if (parts.len() >= 2 && parts[0].trim() == "MemTotal") {
+                    let n, _ = parse_int(parts[1].trim().split(" ")[0]);
+                    this.mem_kb = n;
+                }
+            }
+        }
+    }
+
+    override func body() -> ui.Node {
+        let c = this.ctx;
+        let name = this.host;
+        if (name == "") { name = "vOS"; }
+        let cores = "Unknown";
+        if (this.cpus == 1) { cores = "1 core"; } else if (this.cpus > 1) { cores = f"{this.cpus} cores"; }
+        let mem = "Unknown";
+        if (this.mem_kb > 0) { mem = f"{(this.mem_kb + 512) / 1024} MB"; }
+        let k = c.app.conn.scale;
+        return ui.vstack([
+            c.header(this, "vOS"),
+            c.group([
+                c.value_row("Name", name),
+                c.value_row("System", "vOS"),
+                c.value_row("Processor", cores),
+                c.value_row("Memory", mem),
+                c.value_row("Display", f"{c.app.conn.width} × {c.app.conn.height} ({k}x)"),
+            ]),
+        ], spacing: 16);
+    }
+}

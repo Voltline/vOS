@@ -1,0 +1,23 @@
+// Lock Screen & Login: automatic login, password after sleep, the login window (Track E8, Gemini)
+
+import visor.ui as ui;
+import rows;
+
+pub class LockScreenPane extends rows.Pane {
+    override func id() -> string { return "lockscreen"; }
+    override func title() -> string { return "Lock Screen & Login"; }
+    override func symbol() -> string { return "lock"; }
+    override func tint() -> u32 { return u32(0x1d1d1f); }
+    override func keywords() -> string { return "login password lock sleep automatic autologin greeter"; }
+
+    override func body() -> ui.Node {
+        let c = this.ctx;
+        return ui.vstack([
+            c.header(this, "How the screen locks and who logs in"),
+            c.group([
+                c.unavailable("Automatic Login", "This pane is still being built"),
+                c.unavailable("Lock Screen After", "This pane is still being built"),
+            ]),
+        ], spacing: 16);
+    }
+}

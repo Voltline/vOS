@@ -1,0 +1,464 @@
+// rows - what System Settings' panes are made of: the context they share (settings, the status
+// line, colours), the Pane base class, and the rows of a grouped inset list (switches, sliders,
+// segmented choices, pop-up menus, buttons) in the style of the desktop (theme.vl).
+//
+// A pane is a class extending Pane, in a file of its own (prefs/pane_<id>.vl), listed in
+// vprefs.vl. Its body() returns a Visor description built from header(), group() and the rows;
+// a row whose backend is missing is drawn with unavailable() instead of a control.
+
+import os;
+import std;
+import sys;
+import menu;
+import settings;
+import theme;
+import vicon;
+import vector;
+import visor.core as vc;
+import visor.kit as kit;
+import visor.ui as ui;
+
+extern "C" func waitpid(pid: i32, status: rawptr<i32>, options: i32) -> i32;
+
+// Runs a program and waits; true when it exits with 0
+pub func run_cmd(cmd: vector<string>) -> bool {
+    let pid, err = os.start(cmd, nil, nil);
+    if (err != nil) { return false; }
+    let st: i32 = 0;
+    unsafe { let _ = waitpid(i32(pid), addr_of(st), 0); }
+    return ((st >> 8) & 0xff) == 0 && (st & 0x7f) == 0;
+}
+
+// ---- the shared context ----
+
+pub class Ctx {
+    let app: vc.App;
+    let cx: ui.Context;
+    let home: string;
+    let is_root: bool;
+    let status: ui.State<string>;
+    let status_err: ui.State<bool>;
+    let look: ui.State<int>;        // bumped when the appearance changes: the window is drawn again
+    let pal: theme.Palette;
+    let icons: vicon.Cache;
+    let host: kit.Host;
+
+    // A line under the pane: what the last change did
+    func say(msg: string, err: bool) {
+        this.status.set(msg);
+        this.status_err.set(err);
+    }
+
+    // The desktop's settings (the user's desktop.conf over the system's)
+    func conf() -> map<string, string> { return settings.load(this.home); }
+
+    func setting(key: string) -> string {
+        let c = this.conf();
+        if (c.contains(key)) { return c[key].trim(); }
+        return "";
+    }
+
+    // Has the window server and the desktop read the settings again
+    func reload() { let _ = this.app.conn.reload_settings(); }
+
+    // Saves one setting with vsettings, has the desktop reload it, and says `done`
+    func save(key: string, value: string, done: string) -> bool {
+        if (!run_cmd(["vsettings", "set", key, value])) {
+            this.say(f"Could not save {key}", true);
+            return false;
+        }
+        this.reload();
+        if (done != "") { this.say(done, false); }
+        return true;
+    }
+
+    func save_bool(key: string, on: bool, done: string) -> bool {
+        let v = "false";
+        if (on) { v = "true"; }
+        return this.save(key, v, done);
+    }
+
+    // The colours of the appearance the settings ask for
+    func refresh_palette() {
+        let c = this.conf();
+        let hour, err = parse_int(std.format_time(std.time(), "%H"));
+        if (err != nil) { hour = 12; }
+        let a = "light";
+        if (c.contains("appearance")) { a = c["appearance"]; }
+        let acc = "blue";
+        if (c.contains("accent")) { acc = c["accent"]; }
+        let pal = theme.palette(theme.is_dark(a, int(hour)), acc);
+        this.pal = pal;
+        if (this.host != nil) { this.host.set_theme(kit.from_palette(pal)); }
+        if (this.look != nil) { this.look.set(this.look.peek() + 1); }
+    }
+
+    // ---- building blocks ----
+
+    // The pane's title with its icon, and a line about it
+    func header(p: Pane, subtitle: string) -> ui.Node {
+        let me = this;
+        let sym = p.symbol();
+        let tint = p.tint();
+        let parts = vector<ui.Node>();
+        parts.push(ui.title(p.title(), size: 20));
+        if (subtitle != "") { parts.push(ui.text(subtitle, size: 12, secondary: true)); }
+        return ui.hstack([
+            ui.view(func() -> kit.View { return new Tile(me, sym, tint); }).id(f"tile {sym} {tint}").frame(width: 44, height: 44),
+            ui.vstack(parts, spacing: 2, align: kit.START).grow(),
+        ], spacing: 12);
+    }
+
+    // A group of rows on one rounded card, with an optional heading above and note below
+    func group(rows: vector<ui.Node>, title: string = "", footer: string = "") -> ui.Node {
+        let parts = vector<ui.Node>();
+        if (title != "") { parts.push(ui.text(title, size: 12, bold: true, secondary: true)); }
+        let inner = vector<ui.Node>();
+        for (let i = 0; i < rows.len(); i += 1) {
+            if (i > 0) { inner.push(ui.separator()); }
+            inner.push(rows[i]);
+        }
+        parts.push(ui.vstack(inner, spacing: 0, padding: 4).background(this.pal.content, radius: 10.0));
+        if (footer != "") { parts.push(ui.text(footer, size: 11, secondary: true)); }
+        return ui.vstack(parts, spacing: 6);
+    }
+
+    // A label (and a smaller line under it) with a control at the end
+    func row(label: string, trailing: ui.Node, detail: string = "") -> ui.Node {
+        let left = vector<ui.Node>();
+        left.push(ui.text(label));
+        if (detail != "") { left.push(ui.text(detail, size: 11, secondary: true)); }
+        let parts = vector<ui.Node>();
+        parts.push(ui.vstack(left, spacing: 2, align: kit.START).grow());
+        if (trailing != nil) { parts.push(trailing); }
+        return ui.hstack(parts, spacing: 12, padding: 8).frame(height: 0);
+    }
+
+    // A row that only shows a value
+    func value_row(label: string, value: string) -> ui.Node {
+        return this.row(label, ui.text(value, secondary: true));
+    }
+
+    // A switch
+    func switch_row(label: string, on: ui.State<bool>, changed: func() = nil, detail: string = "") -> ui.Node {
+        let state = on;
+        let _ = on.get();                   // rebuilt when it changes
+        let sw = ui.view(func() -> kit.View {
+            let v = new Switch();
+            v.is_on = func() -> bool { return state.peek(); };
+            v.flip = func() {
+                state.set(!state.peek());
+                if (changed != nil) { changed(); }
+            };
+            return v;
+        }).id(f"switch {label}").frame(width: 38, height: 22);
+        return this.row(label, sw, detail: detail);
+    }
+
+    // A slider between two words
+    func slider_row(label: string, value: ui.State<f64>, changed: func() = nil, low: string = "", high: string = "") -> ui.Node {
+        let parts = vector<ui.Node>();
+        if (low != "") { parts.push(ui.text(low, size: 11, secondary: true)); }
+        parts.push(ui.slider(value, changed).frame(width: 170));
+        if (high != "") { parts.push(ui.text(high, size: 11, secondary: true)); }
+        return this.row(label, ui.hstack(parts, spacing: 8));
+    }
+
+    // Two to five choices side by side
+    func segmented_row(label: string, names: vector<string>, chosen: ui.State<int>, changed: func() = nil, detail: string = "") -> ui.Node {
+        let state = chosen;
+        let _ = chosen.get();
+        let n = names.len();
+        let seg = ui.view(func() -> kit.View {
+            let v = new Segmented();
+            v.names = names;
+            v.chosen = func() -> int { return state.peek(); };
+            v.choose = func(i: int) {
+                state.set(i);
+                if (changed != nil) { changed(); }
+            };
+            return v;
+        }).id(f"segments {label}").frame(width: 76 * n, height: 24);
+        return this.row(label, seg, detail: detail);
+    }
+
+    // A button showing the choice, opening a menu of all of them
+    func popup_row(label: string, names: vector<string>, chosen: ui.State<int>, changed: func() = nil, detail: string = "") -> ui.Node {
+        let state = chosen;
+        let _ = chosen.get();
+        let pop = ui.view(func() -> kit.View {
+            let v = new PopUp();
+            v.names = names;
+            v.chosen = func() -> int { return state.peek(); };
+            v.choose = func(i: int) {
+                state.set(i);
+                if (changed != nil) { changed(); }
+            };
+            return v;
+        }).id(f"popup {label}").frame(width: 180, height: 24);
+        return this.row(label, pop, detail: detail);
+    }
+
+    func button_row(label: string, title: string, action: func(), detail: string = "", primary: bool = false) -> ui.Node {
+        return this.row(label, ui.button(title, primary: primary, action: action), detail: detail);
+    }
+
+    // A row for a setting this system cannot change yet: greyed, with why
+    func unavailable(label: string, why: string) -> ui.Node {
+        return this.row(label, ui.text("Not available", size: 11, secondary: true), detail: why);
+    }
+
+    // A small line of explanation between groups
+    func note(s: string) -> ui.Node { return ui.text(s, size: 11, secondary: true); }
+}
+
+// ---- panes ----
+
+// One page of System Settings. Subclasses override what they need.
+pub class Pane {
+    let ctx: Ctx;
+
+    func id() -> string { return ""; }           // for --pane and searching
+    func title() -> string { return ""; }
+    func symbol() -> string { return "gear"; }   // a name in /usr/share/vos/icons/symbols
+    func tint() -> u32 { return u32(0x8e8e93); } // the colour of its sidebar tile
+    func keywords() -> string { return ""; }     // words that find it in the search field
+    func setup() { }                             // once, with ctx set: make its states
+    func shown() { }                             // each time it is chosen
+    func tick() { }                              // every second while it is shown
+    func body() -> ui.Node { return ui.text(""); }
+
+    // Whether the search text finds this pane
+    func matches(q: string) -> bool {
+        let s = q.trim().to_lower();
+        if (s == "") { return true; }
+        let hay = (this.title() + " " + this.keywords() + " " + this.id()).to_lower();
+        return hay.find(s) >= 0;
+    }
+}
+
+// ---- views ----
+
+// A coloured rounded tile with a white symbol: the sidebar's and the header's pane icons
+pub class Tile extends kit.View {
+    let ctx: Ctx;
+    let sym: string;
+    let tint: u32;
+
+    Tile(ctx: Ctx, sym: string, tint: u32) {
+        this.ctx = ctx;
+        this.sym = sym;
+        this.tint = tint;
+    }
+
+    override func draw(p: kit.Painter) {
+        let s = imin(this.frame.w, this.frame.h);
+        let r = f64(s) * 0.26;
+        p.shaded(0, 0, s, s, r, lighten(this.tint, 28), this.tint, 255);
+        let k = p.c.scale;
+        let g = s * 64 / 100;
+        let px = this.ctx.icons.symbol(this.sym, g * k, u32(0xffffffff));
+        if (px.len() > 0) {
+            vector.compose(p.c.px, p.c.w, p.c.h, px, g * k, g * k, (p.ox + (s - g) / 2) * k, (p.oy + (s - g) / 2) * k, 256);
+        }
+    }
+}
+
+// An on/off switch: a pill with a knob
+pub class Switch extends kit.View {
+    let is_on: func() -> bool;
+    let flip: func();
+    let pressed: bool;
+
+    override func draw(p: kit.Painter) {
+        let t = p.theme;
+        let w = this.frame.w;
+        let h = this.frame.h;
+        let on = this.is_on();
+        if (on) { p.round_rect(0, 0, w, h, f64(h) / 2.0, t.accent, 255); }
+        else { p.round_rect(0, 0, w, h, f64(h) / 2.0, t.border, 255); }
+        let kx = 2 + h / 2 - 1;
+        if (on) { kx = w - h / 2 - 1; }
+        p.disc(f64(kx), f64(h) / 2.0 + 0.6, f64(h) / 2.0 - 2.0, u32(0x000000), 40);
+        p.disc(f64(kx), f64(h) / 2.0, f64(h) / 2.0 - 2.0, u32(0xffffff), 255);
+    }
+
+    override func pointer_down(button: int, x: int, y: int) -> bool {
+        if (button != 1) { return false; }
+        this.pressed = true;
+        return true;
+    }
+
+    override func pointer_up(button: int, x: int, y: int) {
+        let inside = x >= 0 && y >= 0 && x < this.frame.w && y < this.frame.h;
+        if (this.pressed && inside) { this.flip(); this.invalidate(); }
+        this.pressed = false;
+    }
+
+    override func focusable() -> bool { return true; }
+    override func focus_on_click() -> bool { return false; }
+
+    override func key_down(code: int, ch: int, mods: int) -> bool {
+        if (code == kit.KEY_SPACE || code == kit.KEY_ENTER) { this.flip(); this.invalidate(); return true; }
+        return false;
+    }
+}
+
+// A row of segments, one chosen
+pub class Segmented extends kit.View {
+    let names: vector<string>;
+    let chosen: func() -> int;
+    let choose: func(int);
+    let down: int;
+
+    override func draw(p: kit.Painter) {
+        let t = p.theme;
+        let w = this.frame.w;
+        let h = this.frame.h;
+        let n = imax(1, this.names.len());
+        p.round_rect(0, 0, w, h, 7.0, t.control_pressed, 255);
+        let sel = this.chosen();
+        let f = this.font(12, false);
+        for (let i = 0; i < n; i += 1) {
+            let x0 = i * w / n;
+            let x1 = (i + 1) * w / n;
+            if (i == sel) {
+                p.round_rect(x0 + 2, 2, x1 - x0 - 4, h - 4, 6.0, t.control, 255);
+                p.round_rect(x0 + 2, h - 3, x1 - x0 - 4, 1, 0.5, u32(0x000000), 18);
+            } else if (i > 0 && i - 1 != sel) {
+                p.fill(x0, 6, 1, h - 12, t.separator);
+            }
+            let s = this.names[i];
+            let tw = this.text_width(f, s);
+            let fg = t.secondary;
+            if (i == sel) { fg = t.text; }
+            p.text(f, x0 + (x1 - x0 - tw) / 2, (h - this.line_height(f)) / 2, fg, s);
+        }
+    }
+
+    func at(x: int) -> int {
+        let n = imax(1, this.names.len());
+        return imax(0, imin(n - 1, x * n / imax(1, this.frame.w)));
+    }
+
+    override func pointer_down(button: int, x: int, y: int) -> bool {
+        if (button != 1) { return false; }
+        this.down = this.at(x);
+        return true;
+    }
+
+    override func pointer_up(button: int, x: int, y: int) {
+        let inside = x >= 0 && y >= 0 && x < this.frame.w && y < this.frame.h;
+        if (inside && this.at(x) == this.down && this.down != this.chosen()) {
+            this.choose(this.down);
+            this.invalidate();
+        }
+    }
+}
+
+// A pop-up button: the chosen name and two chevrons; a click opens a menu of the names
+pub class PopUp extends kit.View {
+    let names: vector<string>;
+    let chosen: func() -> int;
+    let choose: func(int);
+
+    override func draw(p: kit.Painter) {
+        let t = p.theme;
+        let w = this.frame.w;
+        let h = this.frame.h;
+        p.bordered(0, 0, w, h, 6.0, t.control, t.border);
+        let f = this.font(12, false);
+        let i = this.chosen();
+        let s = "—";
+        if (i >= 0 && i < this.names.len()) { s = this.names[i]; }
+        while (s.len() > 1 && this.text_width(f, s) > w - 34) { s = s.substr(0, s.len() - 2); }
+        p.text(f, 9, (h - this.line_height(f)) / 2, t.text, s);
+        let cx = f64(w - 13);
+        let cy = f64(h) / 2.0;
+        p.line(cx - 3.5, cy - 2.0, cx, cy - 5.0, 1.4, t.secondary, 255);
+        p.line(cx, cy - 5.0, cx + 3.5, cy - 2.0, 1.4, t.secondary, 255);
+        p.line(cx - 3.5, cy + 2.0, cx, cy + 5.0, 1.4, t.secondary, 255);
+        p.line(cx, cy + 5.0, cx + 3.5, cy + 2.0, 1.4, t.secondary, 255);
+    }
+
+    override func pointer_down(button: int, x: int, y: int) -> bool {
+        if (button != 1) { return false; }
+        let h = this.host.get();
+        if (h == nil || h.app == nil || h.win == nil) { return true; }
+        let items = vector<menu.MenuItem>();
+        let cur = this.chosen();
+        for (let i = 0; i < this.names.len(); i += 1) {
+            let label = this.names[i];
+            if (i == cur) { label = "✓ " + label; }
+            items.push(menu.item(label, i));
+        }
+        let ox, oy, _ = this.origin();
+        let me = this;
+        let _ = h.app.context_menu(h.win, ox, oy + this.frame.h + 2, items, func(id: int) {
+            if (id >= 0 && id != me.chosen()) { me.choose(id); }
+            me.invalidate();
+        });
+        return true;
+    }
+
+    override func context_items(x: int, y: int) -> vector<menu.MenuItem> { return []; }
+}
+
+// A sidebar row: the pane's tile and title, highlighted when chosen
+pub class SidebarRow extends kit.View {
+    let ctx: Ctx;
+    let pane: Pane;
+    let chosen: func() -> bool;
+    let choose: func();
+    let pressed: bool;
+
+    override func draw(p: kit.Painter) {
+        let t = p.theme;
+        let w = this.frame.w;
+        let h = this.frame.h;
+        let on = this.chosen();
+        if (on) { p.round_rect(0, 0, w, h, 6.0, t.accent, 255); }
+        let s = 20;
+        let tile = new Tile(this.ctx, this.pane.symbol(), this.pane.tint());
+        tile.frame = vc.rect(0, 0, s, s);
+        let saved_x = p.ox;
+        let saved_y = p.oy;
+        p.ox += 6;
+        p.oy += (h - s) / 2;
+        tile.draw(p);
+        p.ox = saved_x;
+        p.oy = saved_y;
+        let f = this.font(13, false);
+        let fg = t.text;
+        if (on) { fg = u32(0xffffff); }
+        p.text(f, 6 + s + 8, (h - this.line_height(f)) / 2, fg, this.pane.title());
+    }
+
+    override func pointer_down(button: int, x: int, y: int) -> bool {
+        if (button != 1) { return false; }
+        this.pressed = true;
+        return true;
+    }
+
+    override func pointer_up(button: int, x: int, y: int) {
+        let inside = x >= 0 && y >= 0 && x < this.frame.w && y < this.frame.h;
+        if (this.pressed && inside) { this.choose(); }
+        this.pressed = false;
+    }
+}
+
+// ---- small helpers ----
+
+pub func imin(a: int, b: int) -> int { if (a < b) { return a; } return b; }
+pub func imax(a: int, b: int) -> int { if (a > b) { return a; } return b; }
+
+// A colour `k` (0..255) of the way to white
+pub func lighten(c: u32, k: int) -> u32 {
+    let r = int((c >> 16) & 0xff);
+    let g = int((c >> 8) & 0xff);
+    let b = int(c & 0xff);
+    r = r + (255 - r) * k / 255;
+    g = g + (255 - g) * k / 255;
+    b = b + (255 - b) * k / 255;
+    return (u32(r) << 16) | (u32(g) << 8) | u32(b);
+}

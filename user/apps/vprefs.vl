@@ -1,573 +1,125 @@
-// vprefs - System Settings for vOS, a Visor program. A sidebar of panes: Wallpaper, Date & Time,
-// Users, Display, Appearance, Pointer. Settings are saved with vsettings and the window server
-// is asked to reload them; users are listed and changed through vsession.
-// Usage: vprefs [--seconds N] [--pane wallpaper|time|users|display|appearance|pointer] [--test]
-//   --test: describes every pane, types a password into the Users pane, prints what it saw, quits
+// vprefs - System Settings: a sidebar of panes in groups, a search field over them, and the
+// chosen pane on the right. Each pane is a class in prefs/pane_<id>.vl built from the rows in
+// prefs/rows.vl; this file lists them and runs the window.
+//
+// Usage: vprefs [--seconds N] [--pane <id>] [--test]
+//   ids: network sound appearance accessibility desktop displays lockscreen users keyboard
+//        pointer time storage about (and wallpaper, display: the old names)
 
 import os;
-import sys;
 import std;
 import proto;
-import settings;
+import theme;
+import vicon;
 import visor.core as vc;
 import visor.kit as kit;
 import visor.ui as ui;
+import rows;
+import pane_network;
+import pane_sound;
+import pane_appearance;
+import pane_accessibility;
+import pane_desktop;
+import pane_displays;
+import pane_lockscreen;
+import pane_users;
+import pane_keyboard;
+import pane_pointer;
+import pane_time;
+import pane_storage;
+import pane_about;
 
-extern "C" func waitpid(pid: i32, status: rawptr<i32>, options: i32) -> i32;
 extern "C" func geteuid() -> u32;
 
-const DEFAULT_W = 680;
-const DEFAULT_H = 460;
-const MIN_W = 480;
-const MIN_H = 340;
-const SIDEBAR_W = 170;
-
-// vsession opcodes (user/apps/vsession.c)
-const SESS_LIST_USERS      = 0;
-const SESS_CHANGE_PASSWORD = 8;
-const SESS_ADD_USER        = 9;
-const EV_USER              = 0;
-const EV_USERS_DONE        = 5;
-const EV_SESSION_ERROR     = 6;
-const EV_OP_OK             = 7;
-
-const PANE_WALLPAPER  = 0;
-const PANE_TIME       = 1;
-const PANE_USERS      = 2;
-const PANE_DISPLAY    = 3;
-const PANE_APPEARANCE = 4;
-const PANE_POINTER    = 5;
-
-const COL_SIDEBAR: u32 = 0xeceef2;
-const COL_CONTENT: u32 = 0xf6f7fa;
-const COL_CARD: u32    = 0xffffff;
-const COL_BORDER: u32  = 0xd8dbe2;
-const COL_TEXT: u32    = 0x1d1d1f;
-const COL_ACCENT: u32  = 0x0a6eff;
-const COL_OK: u32      = 0x1f8a4c;
-const COL_ERR: u32     = 0xc93b32;
-
-func imin(a: int, b: int) -> int { if (a < b) { return a; } return b; }
-func imax(a: int, b: int) -> int { if (a > b) { return a; } return b; }
-
-func run_cmd(cmd: vector<string>) -> bool {
-    let pid, err = os.start(cmd, nil, nil);
-    if (err != nil) { return false; }
-    let st: i32 = 0;
-    unsafe { let _ = waitpid(i32(pid), addr_of(st), 0); }
-    return ((st >> 8) & 0xff) == 0 && (st & 0x7f) == 0;
-}
-
-class Wallpaper {
-    let name: string;
-    let path: string;
-    let top: u32;
-    let bot: u32;
-    let accent: u32;
-
-    Wallpaper(name: string, path: string, top: u32, bot: u32, accent: u32) {
-        this.name = name;
-        this.path = path;
-        this.top = top;
-        this.bot = bot;
-        this.accent = accent;
-    }
-}
-
-class UserInfo {
-    let uid: int;
-    let name: string;
-    let full_name: string;
-    let logged_in: bool;
-}
-
-// A picture to choose (a wallpaper, a glass material): drawn by itself, chosen with a click
-class Swatch extends kit.View {
-    let label: string;
-    let top: u32;
-    let bot: u32;
-    let accent: u32;            // 0: no disc
-    let glass: bool;            // the sheen of the liquid materials
-    let chosen: func() -> bool;
-    let choose: func();
-    let pressed: bool;
-
-    override func draw(p: kit.Painter) {
-        let w = this.frame.w;
-        let h = this.frame.h;
-        let on = this.chosen();
-        if (on) { p.round_rect(0, 0, w, h, 12.0, COL_ACCENT, 255); }
-        else { p.round_rect(0, 0, w, h, 12.0, COL_BORDER, 255); }
-        p.round_rect(2, 2, w - 4, h - 4, 10.0, COL_CARD, 255);
-        p.shaded(8, 8, w - 16, h - 36, 7.0, this.top, this.bot, 255);
-        if (this.glass) { p.round_rect(14, 14, w - 28, 20, 6.0, u32(0xffffff), 115); }
-        if (this.accent != u32(0)) { p.disc(f64(w - 34), 32.0, 12.0, this.accent, 210); }
-        let f = this.font(12, false);
-        let tag = this.label;
-        let fg = COL_TEXT;
-        if (on) { fg = COL_ACCENT; }
-        let _ = p.text(f, 12, h - 22, fg, tag);
-    }
-
-    override func pointer_down(button: int, x: int, y: int) -> bool {
-        if (button != 1) { return false; }
-        this.pressed = true;
-        return true;
-    }
-
-    override func pointer_up(button: int, x: int, y: int) {
-        let inside = x >= 0 && y >= 0 && x < this.frame.w && y < this.frame.h;
-        if (this.pressed && inside) { this.choose(); }
-        this.pressed = false;
-    }
-}
+const DEFAULT_W = 780;
+const DEFAULT_H = 540;
+const MIN_W = 600;
+const MIN_H = 380;
+const SIDEBAR_W = 216;
+const ROW_H = 28;
 
 class Prefs {
-    let app: vc.App;
-    let cx: ui.Context;
-    let home: string;
-    let is_root: bool;
-    let wallpapers: vector<Wallpaper>;
-    let zones: vector<string>;
-    let glass_names: vector<string>;
-    let glass_values: vector<string>;
-
+    let ctx: rows.Ctx;
+    let panes: vector<rows.Pane>;
+    let groups: vector<int>;        // where each sidebar group starts, in panes
+    let users: pane_users.UsersPane;
     let pane: ui.State<int>;
-    let status: ui.State<string>;
-    let status_err: ui.State<bool>;
-    let wallpaper: ui.State<string>;
-    let glass: ui.State<string>;
-    let reduce_motion: ui.State<bool>;
-    let gpu: ui.State<bool>;
-    let natural: ui.State<bool>;
-    let dock: ui.State<int>;
-    let scale: ui.State<string>;
-    let pending_scale: ui.State<string>;
-    let zone: ui.State<int>;            // index in zones (-1: another zone)
-    let zone_name: ui.State<string>;
-    let clock: ui.State<string>;
-    let users: ui.State<vector<UserInfo>>;
-    let old_pw: ui.State<string>;
-    let new_pw: ui.State<string>;
-    let add_name: ui.State<string>;
-    let add_full: ui.State<string>;
-    let add_pw: ui.State<string>;
+    let search: ui.State<string>;
+    let look: ui.State<int>;        // bumped when the appearance changes
 
-    let sess: int;
-    let sess_watch: int;
-    let incoming: vector<UserInfo>;
-
-    func say(msg: string, err: bool) {
-        this.status.set(msg);
-        this.status_err.set(err);
+    // Every pane, in sidebar order; a new group starts at each group() call
+    func add(p: rows.Pane) {
+        p.ctx = this.ctx;
+        p.setup();
+        this.panes.push(p);
     }
 
-    func reload() { let _ = this.app.conn.reload_settings(); }
+    func group() { this.groups.push(this.panes.len()); }
 
-    // Save one setting with vsettings and have the desktop reload it
-    func save(key: string, value: string, done: string) -> bool {
-        if (!run_cmd(["vsettings", "set", key, value])) {
-            this.say(f"Failed to save {key}", true);
-            return false;
-        }
-        this.reload();
-        this.say(done, false);
-        return true;
-    }
-
-    func zone_index(z: string) -> int {
-        for (let i = 0; i < this.zones.len(); i += 1) { if (this.zones[i] == z) { return i; } }
+    func index_of(id: string) -> int {
+        let want = id;
+        if (want == "wallpaper") { want = "desktop"; }
+        if (want == "display") { want = "displays"; }
+        for (let i = 0; i < this.panes.len(); i += 1) { if (this.panes[i].id() == want) { return i; } }
         return -1;
     }
 
-    func load_conf() {
-        let conf = settings.load(this.home);
-        this.wallpaper.set(conf["wallpaper"]);
-        this.scale.set(conf["scale"]);
-        this.glass.set(conf["glass_level"]);
-        this.reduce_motion.set(settings.parse_bool(conf["reduce_motion"], false));
-        this.gpu.set(conf["compositor"].trim() != "cpu");
-        this.natural.set(settings.parse_bool(conf["scroll_natural"], true));
-        this.dock.set(settings.parse_dock_size(conf["dock_size"]));
-        this.check_zone();
+    func select(i: int) {
+        if (i < 0 || i >= this.panes.len()) { return; }
+        this.ctx.say("", false);
+        this.panes[i].shown();
+        this.pane.set(i);
     }
 
-    // The time zone, which another program may change
-    func check_zone() {
-        let tz = settings.current_timezone(this.home);
-        if (tz == this.zone_name.peek()) { return; }
-        settings.apply_timezone(tz);
-        this.zone_name.set(tz);
-        this.zone.set(this.zone_index(tz));
-    }
-
-    // ---- vsession ----
-
-    func connect_session() {
-        if (this.sess >= 0) { return; }
-        let fd, err = sys.unix_connect("/run/vos-session", sys.SOCK_SEQPACKET);
-        if (err != nil) {
-            this.say("Session daemon unavailable", true);
-            return;
-        }
-        this.sess = fd;
+    func sidebar() -> ui.Node {
         let me = this;
-        this.sess_watch = this.app.watch(fd, sys.POLLIN, func(ev: int) { me.read_session(); });
-        this.request_users();
-    }
-
-    func drop_session(why: string) {
-        if (this.sess < 0) { return; }
-        this.app.cancel(this.sess_watch);
-        let _ = sys.close(this.sess);
-        this.sess = -1;
-        if (why != "") { this.say(why, true); }
-    }
-
-    func send_sess(m: proto.Message) {
-        if (this.sess < 0) { this.connect_session(); }
-        if (this.sess < 0) { return; }
-        if (m.send(this.sess) != nil) { this.drop_session("Session connection closed"); }
-    }
-
-    func request_users() {
-        this.incoming = [];
-        this.send_sess(new proto.Message(proto.DISPLAY, SESS_LIST_USERS));
-    }
-
-    // One message from vsession (the socket is readable)
-    func read_session() {
-        let buf = vector<byte>(proto.MAX_MESSAGE, byte(0));
-        let fdb = vector<int>(4, -1);
-        let n, fc, err = sys.recv_fds(this.sess, buf.span(), fdb.span());
-        for (let i = 0; i < fc; i += 1) { let _ = sys.close(fdb[i]); }
-        if (err != nil || n <= 0) {
-            this.drop_session("");
-            return;
-        }
-        let r = new proto.Reader(buf, n);
-        if (r.bad) { return; }
-        if (r.opcode == EV_USER) {
-            let u = new UserInfo();
-            u.uid = r.next_int();
-            u.logged_in = r.next_int() != 0;
-            u.name = r.next_text();
-            u.full_name = r.next_text();
-            this.incoming.push(u);
-        } else if (r.opcode == EV_USERS_DONE) {
-            this.users.set(this.incoming);
-            this.incoming = [];
-        } else if (r.opcode == EV_OP_OK) {
-            let _ = r.next_int();
-            this.say(r.next_text(), false);
-            this.old_pw.set("");
-            this.new_pw.set("");
-            this.add_name.set("");
-            this.add_full.set("");
-            this.add_pw.set("");
-            this.request_users();
-        } else if (r.opcode == EV_SESSION_ERROR) {
-            let _ = r.next_int();
-            this.say(r.next_text(), true);
-        }
-    }
-
-    func submit_password() {
-        if (this.old_pw.peek() == "" || this.new_pw.peek() == "") {
-            this.say("Enter current and new password", true);
-            return;
-        }
-        this.send_sess(new proto.Message(proto.DISPLAY, SESS_CHANGE_PASSWORD).text(this.old_pw.peek()).text(this.new_pw.peek()));
-    }
-
-    func submit_add_user() {
-        if (this.add_name.peek() == "" || this.add_pw.peek() == "") {
-            this.say("Username and password required", true);
-            return;
-        }
-        this.send_sess(new proto.Message(proto.DISPLAY, SESS_ADD_USER)
-            .text(this.add_name.peek()).text(this.add_full.peek()).text(this.add_pw.peek()));
-    }
-
-    // ---- actions ----
-
-    func set_dock(size: int) {
-        let v = imax(settings.MIN_DOCK_SIZE, imin(settings.MAX_DOCK_SIZE, size));
-        if (this.save("dock_size", f"{v}", f"Dock size set to {v} pt")) { this.dock.set(v); }
-    }
-
-    func scale_label(v: string) -> string {
-        if (v == "1") { return "1x"; }
-        if (v == "2") { return "2x"; }
-        return "Auto";
-    }
-
-    func apply_scale(now: bool) {
-        let target = this.pending_scale.peek();
-        this.pending_scale.set("");
-        if (target == "") { return; }
-        if (!run_cmd(["vsettings", "set", "scale", target])) {
-            this.say("Failed to save scale preference", true);
-            return;
-        }
-        this.scale.set(target);
-        if (now) {
-            this.reload();
-            this.say(f"Display scale applied: {this.scale_label(target)}", false);
-        } else {
-            this.say(f"Scale saved ({this.scale_label(target)}). Will apply on next reload.", false);
-        }
-    }
-
-    func set_zone() {
-        let i = this.zone.peek();
-        if (i < 0 || i >= this.zones.len()) { return; }
-        let z = this.zones[i];
-        if (run_cmd(["vsettings", "tz", z])) {
-            settings.apply_timezone(z);
-            this.zone_name.set(z);
-            this.reload();
-            this.say(f"Timezone set to {z}", false);
-            this.tick();
-        } else {
-            this.say("Failed to set timezone", true);
-        }
-    }
-
-    func tick() {
-        let c = std.format_time(std.time(), "%A, %B %e  %H:%M:%S");
-        if (c != this.clock.peek()) { this.clock.set(c); }
-    }
-
-    // ---- descriptions ----
-
-    func card(children: vector<ui.Node>) -> ui.Node {
-        return ui.vstack(children, spacing: 8, padding: 14).background(COL_CARD, radius: 10.0);
-    }
-
-    func heading(s: string) -> ui.Node { return ui.text(s, bold: true); }
-
-    func note(s: string) -> ui.Node { return ui.text(s, size: 11, secondary: true); }
-
-    func wallpaper_pane() -> ui.Node {
-        let rows = vector<ui.Node>();
-        let me = this;
-        for (let i = 0; i < this.wallpapers.len(); i += 2) {
-            let row = vector<ui.Node>();
-            for (let j = i; j < i + 2 && j < this.wallpapers.len(); j += 1) {
-                let wp = this.wallpapers[j];
-                row.push(ui.view(func() -> kit.View {
-                    let s = new Swatch();
-                    s.label = wp.name;
-                    s.top = wp.top;
-                    s.bot = wp.bot;
-                    s.accent = wp.accent;
-                    s.chosen = func() -> bool { return me.wallpaper.peek() == wp.path; };
-                    s.choose = func() {
-                        if (me.save("wallpaper", wp.path, f"Wallpaper set to {wp.name}")) { me.wallpaper.set(wp.path); }
-                    };
-                    return s;
-                }).id(f"wallpaper {wp.path}").frame(height: 128).grow());
+        let c = this.ctx;
+        let q = this.search.get();
+        let _ = this.pane.get();
+        let items = vector<ui.Node>();
+        items.push(ui.field(this.search, placeholder: "Search"));
+        items.push(ui.space(height: 4));
+        let g = 0;
+        let shown_any = false;
+        for (let i = 0; i < this.panes.len(); i += 1) {
+            if (g < this.groups.len() && this.groups[g] == i) {
+                if (shown_any && q.trim() == "") { items.push(ui.space(height: 10)); }
+                g += 1;
             }
-            rows.push(ui.hstack(row, spacing: 18, align: kit.FILL));
+            let p = this.panes[i];
+            if (!p.matches(q)) { continue; }
+            shown_any = true;
+            let idx = i;
+            items.push(ui.view(func() -> kit.View {
+                let r = new rows.SidebarRow();
+                r.ctx = c;
+                r.pane = p;
+                r.chosen = func() -> bool { return me.pane.peek() == idx; };
+                r.choose = func() { me.select(idx); };
+                return r;
+            }).id(f"pane {p.id()}").frame(height: ROW_H));
         }
-        let _ = this.wallpaper.get();       // draw the frame around the chosen one again
-        return ui.vstack([
-            ui.title("Wallpaper", size: 20),
-            this.note("Click a wallpaper to apply it to your desktop immediately."),
-            ui.vstack(rows, spacing: 16),
-        ], spacing: 10);
-    }
-
-    func time_pane() -> ui.Node {
-        let me = this;
-        return ui.vstack([
-            ui.title("Date & Time", size: 20),
-            this.card([
-                this.heading(this.clock.get()),
-                this.note(f"Current timezone: {this.zone_name.get()}"),
-            ]),
-            ui.list(this.zones, this.zone) func() { me.set_zone(); }.grow(),
-        ], spacing: 12);
-    }
-
-    func users_pane() -> ui.Node {
-        let me = this;
-        let rows = vector<ui.Node>();
-        let list = this.users.get();
-        if (list.len() == 0) { rows.push(this.note("No users loaded from vsession.")); }
-        for (let i = 0; i < list.len() && i < 3; i += 1) {
-            let u = list[i];
-            let badge = "";
-            if (u.logged_in) { badge = "  (logged in)"; }
-            let label = f"{u.name}  uid={u.uid}{badge}";
-            if (u.full_name != "") { label = f"{u.full_name} ({u.name}, uid={u.uid}){badge}"; }
-            rows.push(ui.text(label));
-        }
-        let parts = [
-            ui.title("Users", size: 20),
-            this.card(rows),
-            this.card([
-                this.heading("Change My Password"),
-                ui.hstack([
-                    ui.field(this.old_pw, placeholder: "Current password", secure: true).grow(),
-                    ui.field(this.new_pw, placeholder: "New password", secure: true) func(s: string) { me.submit_password(); }.grow(),
-                ], spacing: 12),
-                ui.hstack([ui.button("Update Password", primary: true) func() { me.submit_password(); }, ui.spacer()]),
-            ]),
-        ];
-        if (this.is_root) {
-            parts.push(this.card([
-                this.heading("Add User (Admin)"),
-                ui.hstack([
-                    ui.field(this.add_name, placeholder: "username").grow(),
-                    ui.field(this.add_full, placeholder: "Full Name").grow(),
-                    ui.field(this.add_pw, placeholder: "Password", secure: true) func(s: string) { me.submit_add_user(); }.grow(),
-                ], spacing: 12),
-                ui.hstack([ui.button("Add User", primary: true) func() { me.submit_add_user(); }, ui.spacer()]),
-            ]));
-        }
-        return ui.vstack(parts, spacing: 12);
-    }
-
-    func display_pane() -> ui.Node {
-        let me = this;
-        let conn = this.app.conn;
-        let buttons = vector<ui.Node>();
-        let names = ["Auto", "1x", "2x"];
-        let values = ["auto", "1", "2"];
-        let current = this.scale.get();
-        for (let i = 0; i < 3; i += 1) {
-            let v = values[i];
-            buttons.push(ui.button(names[i], primary: current == v) func() { me.pending_scale.set(v); });
-        }
-        buttons.push(ui.spacer());
-        let scale_card = [
-            this.heading("Interface Scale"),
-            this.note("Choose a scale factor. You can reload the desktop UI now or apply it later."),
-            ui.hstack(buttons, spacing: 12),
-        ];
-        let pending = this.pending_scale.get();
-        if (pending != "") {
-            scale_card.push(ui.separator());
-            scale_card.push(ui.text(f"Change interface scale to {this.scale_label(pending)} and reload the desktop UI now?"));
-            scale_card.push(ui.hstack([
-                ui.spacer(),
-                ui.button("Cancel") func() { me.pending_scale.set(""); },
-                ui.button("Later") func() { me.apply_scale(false); },
-                ui.button("Reload Now", primary: true) func() { me.apply_scale(true); },
-            ], spacing: 10));
-        }
-        return ui.vstack([
-            ui.title("Display", size: 20),
-            this.card([
-                this.heading("Current Resolution"),
-                ui.text(f"{conn.width} x {conn.height} px  (active scale: {conn.scale}x)", secondary: true),
-            ]),
-            this.card(scale_card),
-            this.card([
-                ui.toggle("GPU Compositing", this.gpu) func() {
-                    let v = "cpu";
-                    if (me.gpu.peek()) { v = "auto"; }
-                    let _ = me.save("compositor", v, f"Compositor set to {v}");
-                },
-                this.note("Draws windows and glass on the graphics card when it has 3D (VirtIO-GPU)."),
-            ]),
-        ], spacing: 12);
-    }
-
-    func appearance_pane() -> ui.Node {
-        let me = this;
-        let tops: vector<u32> = [0xd8dce4, 0xdce6f5, 0xbfd8ff, 0x7cb9ff];
-        let bots: vector<u32> = [0xc2c7d1, 0xe8edf5, 0xe2d4ff, 0xa8e0ff];
-        let swatches = vector<ui.Node>();
-        for (let i = 0; i < 4; i += 1) {
-            let name = this.glass_names[i];
-            let value = this.glass_values[i];
-            let top = tops[i];
-            let bot = bots[i];
-            let sheen = i >= 2;
-            swatches.push(ui.view(func() -> kit.View {
-                let s = new Swatch();
-                s.label = name;
-                s.top = top;
-                s.bot = bot;
-                s.glass = sheen;
-                s.chosen = func() -> bool { return me.glass.peek() == value; };
-                s.choose = func() {
-                    if (me.save("glass_level", value, f"Glass level set to {value}")) { me.glass.set(value); }
-                };
-                return s;
-            }).id(f"glass {value}").frame(height: 84).grow());
-        }
-        let _ = this.glass.get();
-        let size = this.dock.get();
-        return ui.vstack([
-            ui.title("Appearance", size: 20),
-            this.card([
-                this.heading("Glass Material"),
-                this.note("Applies to menu bar, Dock, menus, and Visor controls."),
-                ui.hstack(swatches, spacing: 12, align: kit.FILL),
-            ]),
-            this.card([
-                ui.toggle("Reduce Motion", this.reduce_motion) func() {
-                    let v = "false";
-                    if (me.reduce_motion.peek()) { v = "true"; }
-                    let _ = me.save("reduce_motion", v, f"Reduce motion set to {v}");
-                },
-                this.note("Replaces springs and zooms with instant transitions."),
-            ]),
-            this.card([
-                this.heading("Dock Size"),
-                this.note("Scales icons and Dock together (or drag the Dock's top edge, or scroll)."),
-                ui.hstack([
-                    ui.button("-") func() { me.set_dock(me.dock.peek() - 4); },
-                    ui.text(f"{size} pt").colored(COL_ACCENT),
-                    ui.button("+") func() { me.set_dock(me.dock.peek() + 4); },
-                    ui.spacer(),
-                ], spacing: 12),
-            ]),
-        ], spacing: 12);
-    }
-
-    func pointer_pane() -> ui.Node {
-        let me = this;
-        return ui.vstack([
-            ui.title("Pointer & Scroll", size: 20),
-            this.card([
-                ui.toggle("Natural Scrolling", this.natural) func() {
-                    let v = "false";
-                    if (me.natural.peek()) { v = "true"; }
-                    let _ = me.save("scroll_natural", v, f"Natural scrolling set to {v}");
-                },
-                this.note("Content tracks finger movement (recommended for trackpads)."),
-                this.note("Turn off for the traditional mouse-wheel scroll direction."),
-            ]),
-        ], spacing: 12);
+        if (!shown_any) { items.push(ui.text("No Results", size: 12, secondary: true, align: kit.CENTER)); }
+        items.push(ui.spacer());
+        return ui.vstack(items, spacing: 1, padding: 10).frame(width: SIDEBAR_W).background(c.pal.sidebar);
     }
 
     func body() -> ui.Node {
-        let me = this;
-        let p = this.pane.get();
-        let content: ui.Node = nil;
-        if (p == PANE_WALLPAPER) { content = this.wallpaper_pane(); }
-        else if (p == PANE_TIME) { content = this.time_pane(); }
-        else if (p == PANE_USERS) { content = this.users_pane(); }
-        else if (p == PANE_APPEARANCE) { content = this.appearance_pane(); }
-        else if (p == PANE_POINTER) { content = this.pointer_pane(); }
-        else { content = this.display_pane(); }
-        let status = ui.text(this.status.get(), size: 11);
-        if (this.status_err.get()) { status = status.colored(COL_ERR); }
-        else { status = status.colored(COL_OK); }
-        let panes = ["Wallpaper", "Date & Time", "Users", "Display", "Appearance", "Pointer"];
+        let c = this.ctx;
+        let _ = c.look.get();
+        let p = this.panes[this.pane.get()];
+        let parts = vector<ui.Node>();
+        parts.push(p.body());
+        let msg = c.status.get();
+        if (msg != "") {
+            let s = ui.text(msg, size: 11);
+            if (c.status_err.get()) { s = s.colored(c.pal.red); } else { s = s.colored(c.pal.green); }
+            parts.push(s);
+        }
+        let content = ui.vstack(parts, spacing: 14, padding: 22);
         return ui.hstack([
-            ui.vstack([
-                ui.text("SETTINGS", size: 11, secondary: true),
-                ui.list(panes, this.pane, plain: true) func() {
-                    if (me.pane.peek() == PANE_USERS) { me.connect_session(); }
-                }.grow(),
-            ], spacing: 8, padding: 12).frame(width: SIDEBAR_W).background(COL_SIDEBAR),
-            ui.vstack([content.grow(), status], spacing: 8, padding: 24).grow().background(COL_CONTENT),
+            this.sidebar(),
+            ui.scroll(content).grow().background(c.pal.window),
         ], spacing: 0, align: kit.FILL);
     }
 }
@@ -575,9 +127,8 @@ class Prefs {
 func start() -> error {
     let limit: i64 = -1;
     let testing = false;
-    let first = PANE_WALLPAPER;
+    let first = "appearance";
     let args = os.args();
-    let names = ["wallpaper", "time", "users", "display", "appearance", "pointer"];
     for (let i = 1; i < args.len(); i += 1) {
         if (args[i] == "--seconds" && i + 1 < args.len()) {
             let n, _ = parse_int(args[i + 1]);
@@ -586,94 +137,96 @@ func start() -> error {
         } else if (args[i] == "--test") {
             testing = true;
         } else if (args[i] == "--pane" && i + 1 < args.len()) {
-            for (let k = 0; k < names.len(); k += 1) { if (names[k] == args[i + 1]) { first = k; } }
+            first = args[i + 1];
             i += 1;
         }
     }
     let app = try vc.open();
-    let p = new Prefs();
-    p.app = app;
-    p.cx = ui.context();
-    let cx = p.cx;
-    p.home = os.env("HOME");
-    if (p.home == "") { p.home = "/root"; }
+    let c = new rows.Ctx();
+    c.app = app;
+    c.cx = ui.context();
+    c.home = os.env("HOME");
+    if (c.home == "") { c.home = "/root"; }
     let euid: u32 = 1;
     unsafe { euid = geteuid(); }
-    p.is_root = euid == u32(0);
-    p.sess = -1;
-    p.wallpapers = [
-        new Wallpaper("Dusk", "/usr/share/vos/wallpapers/dusk.ppm", u32(0x1f254f), u32(0xe28d6b), u32(0xffd5a0)),
-        new Wallpaper("Aurora", "/usr/share/vos/wallpapers/aurora.ppm", u32(0x0b1a2e), u32(0x28b88a), u32(0x9fffe0)),
-        new Wallpaper("Ocean", "/usr/share/vos/wallpapers/ocean.ppm", u32(0x0e2a47), u32(0x2980b9), u32(0x80d8ff)),
-        new Wallpaper("Dawn", "/usr/share/vos/wallpapers/dawn.ppm", u32(0x52345e), u32(0xf6b98d), u32(0xfff1c1)),
-    ];
-    p.zones = [
-        "UTC", "Asia/Shanghai", "Asia/Tokyo", "Asia/Seoul", "Asia/Singapore",
-        "Asia/Hong_Kong", "Asia/Kolkata", "Asia/Dubai", "Europe/London", "Europe/Berlin",
-        "Europe/Paris", "Europe/Moscow", "America/New_York", "America/Chicago",
-        "America/Denver", "America/Los_Angeles", "America/Sao_Paulo",
-        "Australia/Sydney", "Pacific/Auckland", "Etc/UTC",
-    ];
-    p.glass_names = ["Solid", "Frosted", "Liquid Lite", "Liquid"];
-    p.glass_values = ["solid", "frosted", "liquid_lite", "liquid"];
-    p.pane = ui.state(cx, first);
-    p.status = ui.state(cx, "");
-    p.status_err = ui.state(cx, false);
-    p.wallpaper = ui.state(cx, "");
-    p.glass = ui.state(cx, "");
-    p.reduce_motion = ui.state(cx, false);
-    p.gpu = ui.state(cx, true);
-    p.natural = ui.state(cx, true);
-    p.dock = ui.state(cx, 0);
-    p.scale = ui.state(cx, "");
-    p.pending_scale = ui.state(cx, "");
-    p.zone = ui.state(cx, -1);
-    p.zone_name = ui.state(cx, "");
-    p.clock = ui.state(cx, "");
-    p.users = ui.state(cx, vector<UserInfo>());
-    p.old_pw = ui.state(cx, "");
-    p.new_pw = ui.state(cx, "");
-    p.add_name = ui.state(cx, "");
-    p.add_full = ui.state(cx, "");
-    p.add_pw = ui.state(cx, "");
-    p.incoming = [];
-    p.load_conf();
-    p.tick();
+    c.is_root = euid == u32(0);
+    c.status = ui.state(c.cx, "");
+    c.status_err = ui.state(c.cx, false);
+    c.look = ui.state(c.cx, 0);
+    c.icons = new vicon.Cache();
+    c.refresh_palette();
+
+    let p = new Prefs();
+    p.ctx = c;
+    p.panes = [];
+    p.groups = [];
+    p.users = new pane_users.UsersPane();
+    p.group();
+    p.add(new pane_network.NetworkPane());
+    p.add(new pane_sound.SoundPane());
+    p.group();
+    p.add(new pane_appearance.AppearancePane());
+    p.add(new pane_accessibility.AccessibilityPane());
+    p.add(new pane_desktop.DesktopPane());
+    p.add(new pane_displays.DisplaysPane());
+    p.group();
+    p.add(new pane_lockscreen.LockScreenPane());
+    p.add(p.users);
+    p.group();
+    p.add(new pane_keyboard.KeyboardPane());
+    p.add(new pane_pointer.PointerPane());
+    p.group();
+    p.add(new pane_time.TimePane());
+    p.add(new pane_storage.StoragePane());
+    p.add(new pane_about.AboutPane());
+
+    let at = p.index_of(first);
+    if (at < 0) { at = p.index_of("appearance"); }
+    p.pane = ui.state(c.cx, at);
+    p.search = ui.state(c.cx, "");
+    p.panes[at].shown();
+
     let k = app.conn.scale;
-    let w = imin(DEFAULT_W, imax(MIN_W, app.conn.width / k - 80));
-    let h = imin(DEFAULT_H, imax(MIN_H, app.conn.height / k - 120));
-    let root = try ui.window(cx, app, w, h, "System Settings") func() -> ui.Node { return p.body(); };
+    let w = rows.imin(DEFAULT_W, rows.imax(MIN_W, app.conn.width / k - 80));
+    let h = rows.imin(DEFAULT_H, rows.imax(MIN_H, app.conn.height / k - 120));
+    let root = try ui.window(c.cx, app, w, h, "System Settings") func() -> ui.Node { return p.body(); };
     let host = root.host.get();
     host.win.set_min_size(MIN_W, MIN_H);
-    if (first == PANE_USERS) { p.connect_session(); }
-    app.every(1000, func() {
-        if (p.pane.peek() == PANE_TIME) { p.tick(); }
-    });
-    app.every(2000, func() { p.check_zone(); });
+    c.host = host;
+    c.refresh_palette();
+    app.every(1000, func() { p.panes[p.pane.peek()].tick(); });
     if (limit >= 0) { app.after(int(limit) * 1000, func() { app.quit(); }); }
     if (testing) {
         app.after(600, func() {
             let builds = root.builds;
-            for (let i = 0; i < 6; i += 1) {
-                p.pane.set(i);
+            for (let i = 0; i < p.panes.len(); i += 1) {
+                p.select(i);
                 host.prepare();
             }
-            p.pane.set(PANE_USERS);
+            let all_built = root.builds - builds >= p.panes.len();
+            p.search.set("scroll");
             host.prepare();
-            // Tab to the first text field (the current password)
-            for (let i = 0; i < 12; i += 1) {
+            let found = 0;
+            for (let i = 0; i < p.panes.len(); i += 1) { if (p.panes[i].matches("scroll")) { found += 1; } }
+            p.search.set("");
+            p.select(p.index_of("users"));
+            host.prepare();
+            // From nothing focused, tab past the search field to the next text field (the current password)
+            host.set_focus(nil);
+            let fields = 0;
+            for (let i = 0; i < 40 && fields < 2; i += 1) {
                 host.focus_next(false);
-                if (host.focus != nil && host.focus.cursor() == proto.CURSOR_TEXT) { break; }
+                if (host.focus != nil && host.focus.cursor() == proto.CURSOR_TEXT) { fields += 1; }
             }
             for ch in "abc" { let _ = host.handle(vc.Event.KeyDown(code: 0, ch: int(ch), mods: 0)); }
-            println(f"vprefs: {root.builds - builds} descriptions, current password '{p.old_pw.peek()}'");
-            p.pane.set(PANE_APPEARANCE);
+            println(f"vprefs: {p.panes.len()} panes, built {all_built}, 'scroll' finds {found}, current password '{p.users.old_pw.peek()}'");
+            p.select(p.index_of("appearance"));
         });
         app.after(4000, func() { app.quit(); });
     }
     println("vprefs: ready");
     let err = app.run();
-    p.drop_session("");
+    p.users.drop_session("");
     return err;
 }
 

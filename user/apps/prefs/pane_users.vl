@@ -1,0 +1,164 @@
+// Users & Groups: the accounts, your password, adding users (Track E8, Gemini: pictures,
+// full names, deleting, automatic login)
+
+import sys;
+import proto;
+import visor.ui as ui;
+import rows;
+import backend;
+
+pub class UsersPane extends rows.Pane {
+    let users: ui.State<vector<backend.UserInfo>>;
+    let old_pw: ui.State<string>;
+    let new_pw: ui.State<string>;
+    let add_name: ui.State<string>;
+    let add_full: ui.State<string>;
+    let add_pw: ui.State<string>;
+    let sess: int;
+    let sess_watch: int;
+    let incoming: vector<backend.UserInfo>;
+
+    override func id() -> string { return "users"; }
+    override func title() -> string { return "Users & Groups"; }
+    override func symbol() -> string { return "users"; }
+    override func tint() -> u32 { return u32(0x0a84ff); }
+    override func keywords() -> string { return "user account password login name picture admin"; }
+
+    override func setup() {
+        let cx = this.ctx.cx;
+        this.users = ui.state(cx, vector<backend.UserInfo>());
+        this.old_pw = ui.state(cx, "");
+        this.new_pw = ui.state(cx, "");
+        this.add_name = ui.state(cx, "");
+        this.add_full = ui.state(cx, "");
+        this.add_pw = ui.state(cx, "");
+        this.sess = -1;
+        this.incoming = [];
+    }
+
+    override func shown() { this.connect_session(); }
+
+    func connect_session() {
+        if (this.sess >= 0) { return; }
+        let fd, err = sys.unix_connect(backend.DEFAULT_SESSION_SOCK, sys.SOCK_SEQPACKET);
+        if (err != nil) {
+            this.ctx.say("Session daemon unavailable", true);
+            return;
+        }
+        this.sess = fd;
+        let me = this;
+        this.sess_watch = this.ctx.app.watch(fd, sys.POLLIN, func(ev: int) { me.read_session(); });
+        this.request_users();
+    }
+
+    func drop_session(why: string) {
+        if (this.sess < 0) { return; }
+        this.ctx.app.cancel(this.sess_watch);
+        let _ = sys.close(this.sess);
+        this.sess = -1;
+        if (why != "") { this.ctx.say(why, true); }
+    }
+
+    func send_sess(m: proto.Message) {
+        if (this.sess < 0) { this.connect_session(); }
+        if (this.sess < 0) { return; }
+        if (m.send(this.sess) != nil) { this.drop_session("Session connection closed"); }
+    }
+
+    func request_users() {
+        this.incoming = [];
+        this.send_sess(new proto.Message(proto.DISPLAY, backend.SESS_LIST_USERS));
+    }
+
+    // One message from vsession (the socket is readable)
+    func read_session() {
+        let buf = vector<byte>(proto.MAX_MESSAGE, byte(0));
+        let fdb = vector<int>(4, -1);
+        let n, fc, err = sys.recv_fds(this.sess, buf.span(), fdb.span());
+        for (let i = 0; i < fc; i += 1) { let _ = sys.close(fdb[i]); }
+        if (err != nil || n <= 0) {
+            this.drop_session("");
+            return;
+        }
+        let r = new proto.Reader(buf, n);
+        if (r.bad) { return; }
+        if (r.opcode == backend.EV_USER) {
+            let uid = r.next_int();
+            let on = r.next_int() != 0;
+            let name = r.next_text();
+            let full = r.next_text();
+            this.incoming.push(new backend.UserInfo(uid, name, full, on));
+        } else if (r.opcode == backend.EV_USERS_DONE) {
+            this.users.set(this.incoming);
+            this.incoming = [];
+        } else if (r.opcode == backend.EV_OP_OK) {
+            let _ = r.next_int();
+            this.ctx.say(r.next_text(), false);
+            this.old_pw.set("");
+            this.new_pw.set("");
+            this.add_name.set("");
+            this.add_full.set("");
+            this.add_pw.set("");
+            this.request_users();
+        } else if (r.opcode == backend.EV_SESSION_ERROR) {
+            let _ = r.next_int();
+            this.ctx.say(r.next_text(), true);
+        }
+    }
+
+    func submit_password() {
+        if (this.old_pw.peek() == "" || this.new_pw.peek() == "") {
+            this.ctx.say("Enter the current and the new password", true);
+            return;
+        }
+        this.send_sess(new proto.Message(proto.DISPLAY, backend.SESS_CHANGE_PASSWORD).text(this.old_pw.peek()).text(this.new_pw.peek()));
+    }
+
+    func submit_add_user() {
+        if (this.add_name.peek() == "" || this.add_pw.peek() == "") {
+            this.ctx.say("A user name and a password are needed", true);
+            return;
+        }
+        this.send_sess(new proto.Message(proto.DISPLAY, backend.SESS_ADD_USER)
+            .text(this.add_name.peek()).text(this.add_full.peek()).text(this.add_pw.peek()));
+    }
+
+    override func body() -> ui.Node {
+        let c = this.ctx;
+        let me = this;
+        let rows_ = vector<ui.Node>();
+        let list = this.users.get();
+        if (list.len() == 0) { rows_.push(c.value_row("Users", "Loading…")); }
+        for (let i = 0; i < list.len(); i += 1) {
+            let u = list[i];
+            let label = u.name;
+            if (u.full_name != "") { label = u.full_name; }
+            let what = f"{u.name}, uid {u.uid}";
+            let badge = "";
+            if (u.logged_in) { badge = "Logged in"; }
+            rows_.push(c.row(label, ui.text(badge, size: 11, secondary: true), detail: what));
+        }
+        let parts = [
+            c.header(this, "The people who use this computer"),
+            c.group(rows_),
+            c.group([
+                ui.hstack([
+                    ui.field(this.old_pw, placeholder: "Current password", secure: true).grow(),
+                    ui.field(this.new_pw, placeholder: "New password", secure: true) func(s: string) { me.submit_password(); }.grow(),
+                    ui.button("Change", primary: true) func() { me.submit_password(); },
+                ], spacing: 10, padding: 8),
+            ], title: "Change My Password"),
+        ];
+        if (c.is_root) {
+            parts.push(c.group([
+                ui.hstack([
+                    ui.field(this.add_name, placeholder: "user name").grow(),
+                    ui.field(this.add_full, placeholder: "Full name").grow(),
+                    ui.field(this.add_pw, placeholder: "Password", secure: true) func(s: string) { me.submit_add_user(); }.grow(),
+                    ui.button("Add", primary: true) func() { me.submit_add_user(); },
+                ], spacing: 10, padding: 8),
+            ], title: "Add User"));
+        }
+        return ui.vstack(parts, spacing: 16);
+    }
+}

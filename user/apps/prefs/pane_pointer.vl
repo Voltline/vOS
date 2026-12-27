@@ -1,0 +1,47 @@
+// Mouse & Trackpad: scroll direction for each, pointer speed (with D4b)
+
+import visor.ui as ui;
+import settings;
+import rows;
+
+pub class PointerPane extends rows.Pane {
+    let mouse: ui.State<bool>;
+    let pad: ui.State<bool>;
+
+    override func id() -> string { return "pointer"; }
+    override func title() -> string { return "Mouse & Trackpad"; }
+    override func symbol() -> string { return "mouse"; }
+    override func tint() -> u32 { return u32(0x8e8e93); }
+    override func keywords() -> string { return "mouse trackpad scroll natural direction pointer speed tracking"; }
+
+    override func setup() {
+        this.mouse = ui.state(this.ctx.cx, true);
+        this.pad = ui.state(this.ctx.cx, true);
+    }
+
+    override func shown() {
+        let conf = this.ctx.conf();
+        let base = settings.parse_bool(conf["scroll_natural"], true);
+        this.mouse.set(settings.parse_bool(conf["scroll_natural_mouse"], base));
+        this.pad.set(settings.parse_bool(conf["scroll_natural_trackpad"], base));
+    }
+
+    override func body() -> ui.Node {
+        let c = this.ctx;
+        let me = this;
+        return ui.vstack([
+            c.header(this, "Pointing devices"),
+            c.group([
+                c.switch_row("Natural Scrolling", this.mouse, func() {
+                    let _ = c.save_bool("scroll_natural_mouse", me.mouse.peek(), "");
+                }, detail: "Content moves the way the wheel turns"),
+                c.unavailable("Tracking Speed", "Coming with the window server's input settings"),
+            ], title: "Mouse"),
+            c.group([
+                c.switch_row("Natural Scrolling", this.pad, func() {
+                    let _ = c.save_bool("scroll_natural_trackpad", me.pad.peek(), "");
+                }, detail: "Content tracks your fingers"),
+            ], title: "Trackpad"),
+        ], spacing: 16);
+    }
+}

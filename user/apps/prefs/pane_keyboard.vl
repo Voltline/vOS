@@ -1,0 +1,26 @@
+// Keyboard: key repeat and shortcuts (the settings come with D4b)
+
+import visor.ui as ui;
+import rows;
+
+pub class KeyboardPane extends rows.Pane {
+    override func id() -> string { return "keyboard"; }
+    override func title() -> string { return "Keyboard"; }
+    override func symbol() -> string { return "keyboard"; }
+    override func tint() -> u32 { return u32(0x8e8e93); }
+    override func keywords() -> string { return "key repeat delay shortcuts typing layout"; }
+
+    override func body() -> ui.Node {
+        let c = this.ctx;
+        return ui.vstack([
+            c.header(this, "Typing and keyboard shortcuts"),
+            c.group([
+                c.unavailable("Key Repeat Rate", "Coming with the window server's input settings"),
+                c.unavailable("Delay Until Repeat", "Coming with the window server's input settings"),
+            ]),
+            c.group([
+                c.value_row("Switch Windows", "Alt Tab"),
+            ], title: "Shortcuts"),
+        ], spacing: 16);
+    }
+}

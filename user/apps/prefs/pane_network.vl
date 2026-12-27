@@ -1,0 +1,23 @@
+// Network: interfaces, DHCP or manual addresses, DNS (Track E8, Gemini)
+
+import visor.ui as ui;
+import rows;
+
+pub class NetworkPane extends rows.Pane {
+    override func id() -> string { return "network"; }
+    override func title() -> string { return "Network"; }
+    override func symbol() -> string { return "globe"; }
+    override func tint() -> u32 { return u32(0x0a84ff); }
+    override func keywords() -> string { return "ethernet ip address dhcp dns router internet wifi"; }
+
+    override func body() -> ui.Node {
+        let c = this.ctx;
+        return ui.vstack([
+            c.header(this, "Network interfaces and addresses"),
+            c.group([
+                c.unavailable("Ethernet", "This pane is still being built"),
+                c.unavailable("DNS Servers", "This pane is still being built"),
+            ]),
+        ], spacing: 16);
+    }
+}

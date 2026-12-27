@@ -1,0 +1,91 @@
+// Desktop & Dock: the wallpaper, the Dock's size
+
+import visor.kit as kit;
+import visor.ui as ui;
+import settings;
+import rows;
+import pane_appearance;
+
+pub class Wallpaper {
+    let name: string;
+    let path: string;
+    let top: u32;
+    let bot: u32;
+    let accent: u32;
+
+    Wallpaper(name: string, path: string, top: u32, bot: u32, accent: u32) {
+        this.name = name;
+        this.path = path;
+        this.top = top;
+        this.bot = bot;
+        this.accent = accent;
+    }
+}
+
+pub class DesktopPane extends rows.Pane {
+    let wallpapers: vector<Wallpaper>;
+    let wallpaper: ui.State<string>;
+    let dock: ui.State<f64>;
+
+    override func id() -> string { return "desktop"; }
+    override func title() -> string { return "Desktop & Dock"; }
+    override func symbol() -> string { return "dock"; }
+    override func tint() -> u32 { return u32(0x5856d6); }
+    override func keywords() -> string { return "wallpaper background picture dock size icons"; }
+
+    override func setup() {
+        this.wallpapers = [
+            new Wallpaper("Dusk", "/usr/share/vos/wallpapers/dusk.ppm", u32(0x1f254f), u32(0xe28d6b), u32(0xffd5a0)),
+            new Wallpaper("Aurora", "/usr/share/vos/wallpapers/aurora.ppm", u32(0x0b1a2e), u32(0x28b88a), u32(0x9fffe0)),
+            new Wallpaper("Ocean", "/usr/share/vos/wallpapers/ocean.ppm", u32(0x0e2a47), u32(0x2980b9), u32(0x80d8ff)),
+            new Wallpaper("Dawn", "/usr/share/vos/wallpapers/dawn.ppm", u32(0x52345e), u32(0xf6b98d), u32(0xfff1c1)),
+        ];
+        this.wallpaper = ui.state(this.ctx.cx, "");
+        this.dock = ui.state(this.ctx.cx, f64(0.0));
+    }
+
+    override func shown() {
+        let conf = this.ctx.conf();
+        this.wallpaper.set(conf["wallpaper"]);
+        let size = settings.parse_dock_size(conf["dock_size"]);
+        this.dock.set(f64(size - settings.MIN_DOCK_SIZE) / f64(settings.MAX_DOCK_SIZE - settings.MIN_DOCK_SIZE));
+    }
+
+    func dock_points() -> int {
+        let span = settings.MAX_DOCK_SIZE - settings.MIN_DOCK_SIZE;
+        let v = settings.MIN_DOCK_SIZE + int(this.dock.peek() * f64(span) + 0.5);
+        return rows.imax(settings.MIN_DOCK_SIZE, rows.imin(settings.MAX_DOCK_SIZE, v));
+    }
+
+    override func body() -> ui.Node {
+        let c = this.ctx;
+        let me = this;
+        let cards = vector<ui.Node>();
+        for (let i = 0; i < this.wallpapers.len(); i += 1) {
+            let wp = this.wallpapers[i];
+            cards.push(ui.view(func() -> kit.View {
+                let s = new pane_appearance.Swatch();
+                s.label = wp.name;
+                s.top = wp.top;
+                s.bot = wp.bot;
+                s.accent = wp.accent;
+                s.chosen = func() -> bool { return me.wallpaper.peek() == wp.path; };
+                s.choose = func() {
+                    if (c.save("wallpaper", wp.path, f"Wallpaper set to {wp.name}")) { me.wallpaper.set(wp.path); }
+                };
+                return s;
+            }).id(f"wallpaper {wp.path}").frame(height: 96).grow());
+        }
+        let _ = this.wallpaper.get();
+        return ui.vstack([
+            c.header(this, "The picture behind your windows and the Dock below them"),
+            c.group([ui.hstack(cards, spacing: 12, padding: 10, align: kit.FILL)], title: "Wallpaper"),
+            c.group([
+                c.slider_row("Size", this.dock, func() {
+                    let v = me.dock_points();
+                    let _ = c.save("dock_size", f"{v}", f"Dock size set to {v} pt");
+                }, low: "Small", high: "Large"),
+            ], title: "Dock", footer: "You can also drag the Dock's top edge, or scroll over it."),
+        ], spacing: 16);
+    }
+}

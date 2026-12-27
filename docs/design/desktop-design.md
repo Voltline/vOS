@@ -87,6 +87,8 @@ A new `vprefs` on Visor: a sidebar with coloured symbol chips and a search field
 
 Every program reads settings through one module and reloads on `RELOAD_SETTINGS`, the greeter included (it follows time zone, accent, dark mode and Reduce Motion).
 
+**Status (2026-12-27): D4a part 1 done.** `vprefs.vl` is now the shell: a sidebar of 13 panes in five groups, each with a coloured tile and a white symbol, a search field over titles and keywords, and the chosen pane on a scrolling right side in the theme's colours (it follows light, dark and the accent at once). Panes are classes extending `rows.Pane` (`id`, `title`, `symbol`, `tint`, `keywords`, `setup`, `shown`, `tick`, `body`), one per file in `user/apps/prefs/pane_<id>.vl`. `prefs/rows.vl` has the shared context (`save`, `say`, `conf`, the palette) and the rows: grouped inset cards, label rows, switches, sliders, segmented controls, pop-up menus, buttons and greyed "not available" rows. Working now: Appearance (light/dark/auto, accent, glass), Accessibility (reduce motion, reduce transparency), Desktop & Dock (wallpaper, Dock size), Displays (resolution, modes, scale, GPU), Mouse & Trackpad (natural scrolling per device), Date & Time and Users (moved over from the old pages), About. Sound, Network, Storage & Services and Lock Screen & Login are placeholders for the Track E8 panes; Keyboard and pointer speed wait for D4b.
+
 ## D5. Further desktop work (each to be confirmed before it starts)
 
 - **Control Centre** from the menu bar: volume, dark mode, Reduce Motion, network, a few switches; status items for sound and network.

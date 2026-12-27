@@ -779,15 +779,15 @@ def todo_shot(_port: int) -> str:
 
 def prefs_shot(_port: int) -> str:
     """vprefs on Visor, once its test has gone through the panes and left the Appearance pane:
-    the sidebar grey and the content background. With VOS_SMOKE_SHOTS set, kept as prefs.ppm."""
+    the sidebar grey and the window background. With VOS_SMOKE_SHOTS set, kept as prefs.ppm."""
     def has(at, color):
         return any(at(x, y) == color for x in range(0, 1280, 4) for y in range(0, 800, 4))
     time.sleep(1.5)
-    at = _screen_until(lambda at: has(at, "eceef2") and has(at, "f6f7fa"))
+    at = _screen_until(lambda at: has(at, "e8e8ed") and has(at, "f5f5f7"))
     keep = os.environ.get("VOS_SMOKE_SHOTS")
     if keep:
         shutil.copy(os.path.join(os.path.dirname(QMP_PATH), "ws.ppm"), os.path.join(keep, "prefs.ppm"))
-    ok = "ok" if has(at, "eceef2") and has(at, "f6f7fa") else "missing"
+    ok = "ok" if has(at, "e8e8ed") and has(at, "f5f5f7") else "missing"
     return f"echo PREFSSHOT={ok}\n"
 
 
@@ -1277,7 +1277,7 @@ GUI_REQUIRED = ["DISPLAY_TRACED", "[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[T
                 "SDL driver=vosdisplay window=400x300 display=1280x800", "SDLWIN=42",
                 "INFO: Video driver: vosdisplay", "GREETER=2vos", "vshell: ready", "vclock: ready", "DOCK=minimized,restored", "MENU=opened,closed",
                 "vshell: memory alert 2 sleep", "MEMALERT=closed,gone",
-                "visor_hello: ready", "VISOR=42", "visor_kitdemo: vos, Wi-Fi off, volume 60%, saved 0", "KITSHOT=ok", "visor_todo: 2 items (milk, eggs), 1 done, draft ''", "TODOSHOT=ok", "vprefs: 7 descriptions, current password 'abc'", "PREFSSHOT=ok", "vview: Sample 480x320 (cap)", "vview: actual size",
+                "visor_hello: ready", "VISOR=42", "visor_kitdemo: vos, Wi-Fi off, volume 60%, saved 0", "KITSHOT=ok", "visor_todo: 2 items (milk, eggs), 1 done, draft ''", "TODOSHOT=ok", "vprefs: 13 panes, built true, 'scroll' finds 1, current password 'abc'", "PREFSSHOT=ok", "vview: Sample 480x320 (cap)", "vview: actual size",
                 "WSEND"]
 GUI_GROUPS = {"gui"}
 

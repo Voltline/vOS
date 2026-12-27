@@ -1,0 +1,45 @@
+// Accessibility: motion and transparency
+
+import visor.ui as ui;
+import settings;
+import rows;
+
+pub class AccessibilityPane extends rows.Pane {
+    let motion: ui.State<bool>;
+    let solid: ui.State<bool>;
+
+    override func id() -> string { return "accessibility"; }
+    override func title() -> string { return "Accessibility"; }
+    override func symbol() -> string { return "accessibility"; }
+    override func tint() -> u32 { return u32(0x0a84ff); }
+    override func keywords() -> string { return "reduce motion animation transparency contrast vision"; }
+
+    override func setup() {
+        this.motion = ui.state(this.ctx.cx, false);
+        this.solid = ui.state(this.ctx.cx, false);
+    }
+
+    override func shown() {
+        let c = this.ctx;
+        this.motion.set(settings.parse_bool(c.setting("reduce_motion"), false));
+        this.solid.set(c.setting("glass_level") == "solid");
+    }
+
+    override func body() -> ui.Node {
+        let c = this.ctx;
+        let me = this;
+        return ui.vstack([
+            c.header(this, "Make the desktop easier to see and use"),
+            c.group([
+                c.switch_row("Reduce Motion", this.motion, func() {
+                    let _ = c.save_bool("reduce_motion", me.motion.peek(), "");
+                }, detail: "Fades instead of zooms and springs"),
+                c.switch_row("Reduce Transparency", this.solid, func() {
+                    let v = "frosted";
+                    if (me.solid.peek()) { v = "solid"; }
+                    let _ = c.save("glass_level", v, "");
+                }, detail: "Solid menus, Dock and menu bar"),
+            ], title: "Display"),
+        ], spacing: 16);
+    }
+}

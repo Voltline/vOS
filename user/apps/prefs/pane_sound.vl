@@ -1,0 +1,23 @@
+// Sound: output volume, mute, alert sound (Track E8, Gemini)
+
+import visor.ui as ui;
+import rows;
+
+pub class SoundPane extends rows.Pane {
+    override func id() -> string { return "sound"; }
+    override func title() -> string { return "Sound"; }
+    override func symbol() -> string { return "volume"; }
+    override func tint() -> u32 { return u32(0xff2d55); }
+    override func keywords() -> string { return "volume mute speaker alert output audio"; }
+
+    override func body() -> ui.Node {
+        let c = this.ctx;
+        return ui.vstack([
+            c.header(this, "Output volume and alert sounds"),
+            c.group([
+                c.unavailable("Output Volume", "This pane is still being built"),
+                c.unavailable("Alert Sound", "This pane is still being built"),
+            ], title: "Output"),
+        ], spacing: 16);
+    }
+}

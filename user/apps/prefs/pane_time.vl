@@ -1,0 +1,79 @@
+// Date & Time: the clock and the time zone (Track E8, Gemini: date, NTP, a zone search)
+
+import std;
+import settings;
+import visor.ui as ui;
+import rows;
+
+pub class TimePane extends rows.Pane {
+    let zones: vector<string>;
+    let zone: ui.State<int>;
+    let zone_name: ui.State<string>;
+    let clock: ui.State<string>;
+
+    override func id() -> string { return "time"; }
+    override func title() -> string { return "Date & Time"; }
+    override func symbol() -> string { return "clock"; }
+    override func tint() -> u32 { return u32(0x0a84ff); }
+    override func keywords() -> string { return "date time clock zone timezone ntp"; }
+
+    override func setup() {
+        this.zones = [
+            "UTC", "Asia/Shanghai", "Asia/Tokyo", "Asia/Seoul", "Asia/Singapore",
+            "Asia/Hong_Kong", "Asia/Kolkata", "Asia/Dubai", "Europe/London", "Europe/Berlin",
+            "Europe/Paris", "Europe/Moscow", "America/New_York", "America/Chicago",
+            "America/Denver", "America/Los_Angeles", "America/Sao_Paulo",
+            "Australia/Sydney", "Pacific/Auckland", "Etc/UTC",
+        ];
+        this.zone = ui.state(this.ctx.cx, -1);
+        this.zone_name = ui.state(this.ctx.cx, "");
+        this.clock = ui.state(this.ctx.cx, "");
+        this.check_zone();
+    }
+
+    func zone_index(z: string) -> int {
+        for (let i = 0; i < this.zones.len(); i += 1) { if (this.zones[i] == z) { return i; } }
+        return -1;
+    }
+
+    // The time zone, which another program may change
+    func check_zone() {
+        let tz = settings.current_timezone(this.ctx.home);
+        if (tz == this.zone_name.peek()) { return; }
+        settings.apply_timezone(tz);
+        this.zone_name.set(tz);
+        this.zone.set(this.zone_index(tz));
+    }
+
+    override func shown() { this.check_zone(); this.tick(); }
+
+    override func tick() {
+        let c = std.format_time(std.time(), "%A, %B %e  %H:%M:%S");
+        if (c != this.clock.peek()) { this.clock.set(c); }
+    }
+
+    func set_zone() {
+        let i = this.zone.peek();
+        if (i < 0 || i >= this.zones.len()) { return; }
+        let z = this.zones[i];
+        if (rows.run_cmd(["vsettings", "tz", z])) {
+            settings.apply_timezone(z);
+            this.zone_name.set(z);
+            this.ctx.reload();
+            this.ctx.say(f"Time zone set to {z}", false);
+            this.tick();
+        } else {
+            this.ctx.say("Could not set the time zone", true);
+        }
+    }
+
+    override func body() -> ui.Node {
+        let c = this.ctx;
+        let me = this;
+        return ui.vstack([
+            c.header(this, this.clock.get()),
+            c.group([c.value_row("Time Zone", this.zone_name.get())]),
+            ui.list(this.zones, this.zone) func() { me.set_zone(); }.frame(height: 260),
+        ], spacing: 16);
+    }
+}
