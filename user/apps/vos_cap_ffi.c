@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "vos_cap.h"
@@ -89,6 +90,50 @@ int32_t vos_cap_openat_dir(int32_t dirfd, const char *name)
         return -1;
     }
     return (int32_t)fd;
+}
+
+int32_t vos_cap_openat_file_ro(int32_t dirfd, const char *name)
+{
+    if (dirfd < 0 || !name) {
+        return -1;
+    }
+    int fd = openat((int)dirfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        return -1;
+    }
+    if (vos_cap_rights_limit(fd, CAP_FILE_RO) != 0) {
+        close(fd);
+        return -1;
+    }
+    return (int32_t)fd;
+}
+
+int64_t vos_cap_stat_mtime_at(int32_t dirfd, const char *name)
+{
+    if (dirfd < 0 || !name) {
+        return 0;
+    }
+    struct stat st;
+    if (fstatat((int)dirfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        return 0;
+    }
+    return (int64_t)st.st_mtime;
+}
+
+int32_t vos_fmt_time(int64_t epoch, char *buf, int32_t cap)
+{
+    if (!buf || cap <= 0) {
+        return 0;
+    }
+    if (epoch <= 0) {
+        return snprintf(buf, (size_t)cap, "--");
+    }
+    time_t t = (time_t)epoch;
+    struct tm tm;
+    if (!localtime_r(&t, &tm)) {
+        return snprintf(buf, (size_t)cap, "--");
+    }
+    return (int32_t)strftime(buf, (size_t)cap, "%Y-%m-%d %H:%M", &tm);
 }
 
 int64_t vos_cap_fd_size(int32_t fd)

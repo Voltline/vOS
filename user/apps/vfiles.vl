@@ -13,6 +13,8 @@ import paint;
 import anim;
 import menu;
 import vicon;
+import vector;
+import image;
 
 const CTX_OPEN      = 1;
 const CTX_OPEN_EDIT = 2;
@@ -30,10 +32,15 @@ extern "C" func vos_cap_limit_dir_ro(fd: i32) -> i32;
 extern "C" func vos_cap_limit_socket_rw(fd: i32) -> i32;
 extern "C" func vos_cap_open_dir_ro(path: string) -> i32;
 extern "C" func vos_cap_openat_dir(dirfd: i32, name: string) -> i32;
+extern "C" func vos_cap_openat_file_ro(dirfd: i32, name: string) -> i32;
+extern "C" func vos_cap_fd_size(fd: i32) -> i64;
+extern "C" func vos_cap_fd_read(fd: i32, buf: rawptr<byte>, len: i64) -> i64;
 extern "C" func vos_cap_fd_close(fd: i32) -> i32;
 extern "C" func vos_cap_list_dir(dirfd: i32, buf: rawptr<byte>, cap: i32) -> i32;
 extern "C" func vos_cap_stat_at(dirfd: i32, name: string, kind_out: rawptr<i32>, size_out: rawptr<i64>) -> i32;
+extern "C" func vos_cap_stat_mtime_at(dirfd: i32, name: string) -> i64;
 extern "C" func vos_cap_spawn_vview_fd(path: string, title: string) -> i32;
+extern "C" func vos_fmt_time(epoch: i64, buf: rawptr<byte>, cap: i32) -> i32;
 
 const DEFAULT_W = 760;
 const DEFAULT_H = 500;
@@ -41,6 +48,7 @@ const MIN_W = 420;
 const MIN_H = 300;
 const SIDEBAR_W = 160;
 const TOOLBAR_H = 40;
+const PATHBAR_H = 26;
 const STATUS_H = 26;
 const LIST_HDR_H = 24;
 const ROW_H = 26;
@@ -49,8 +57,12 @@ const ICON_CELL_H = 88;
 const DBLCLICK_MS: i64 = 450;
 
 // Evdev key codes
+const KEY_ESC = 1;
 const KEY_BACKSPACE = 14;
 const KEY_ENTER = 28;
+const KEY_F = 33;
+const KEY_SLASH = 53;
+const KEY_SPACE = 57;
 const KEY_UP = 103;
 const KEY_LEFT = 105;
 const KEY_RIGHT = 106;
@@ -120,7 +132,50 @@ func base_name(path: string) -> string {
 
 func is_image_name(name: string) -> bool {
     let low = name.to_lower();
-    return ends_with(low, ".ppm") || ends_with(low, ".bmp");
+    return ends_with(low, ".png") || ends_with(low, ".ppm") || ends_with(low, ".bmp");
+}
+
+func file_kind_label(name: string, is_dir: bool, is_link: bool, is_exec: bool) -> string {
+    if (is_dir) { return "Folder"; }
+    if (is_link) { return "Link"; }
+    let low = name.to_lower();
+    if (ends_with(low, ".png") || ends_with(low, ".ppm") || ends_with(low, ".bmp")) { return "Image"; }
+    if (ends_with(low, ".vicon")) { return "Icon"; }
+    if (ends_with(low, ".vl")) { return "vLang"; }
+    if (ends_with(low, ".vsl")) { return "Shader"; }
+    if (ends_with(low, ".c") || ends_with(low, ".h")) { return "C Source"; }
+    if (ends_with(low, ".sh")) { return "Script"; }
+    if (ends_with(low, ".md") || ends_with(low, ".txt")) { return "Text"; }
+    if (ends_with(low, ".tar.gz") || ends_with(low, ".tgz") || ends_with(low, ".tar") ||
+        ends_with(low, ".gz") || ends_with(low, ".zip")) { return "Archive"; }
+    if (is_exec) { return "Program"; }
+    return "File";
+}
+
+func fmt_mtime(epoch: i64) -> string {
+    if (epoch <= 0) { return "--"; }
+    let cap: i32 = 32;
+    let buf: rawptr<byte> = nil;
+    let n: i32 = 0;
+    let out = "--";
+    unsafe {
+        buf = malloc(u64(cap));
+        n = vos_fmt_time(epoch, buf, cap);
+        if (n > 0) { out = string(buf.as_span(int(n))); }
+        free(buf);
+    }
+    return out;
+}
+
+func contains_ci(hay: string, needle: string) -> bool {
+    if (needle.len() == 0) { return true; }
+    let h = hay.to_lower();
+    let n = needle.to_lower();
+    if (n.len() > h.len()) { return false; }
+    for (let i = 0; i <= h.len() - n.len(); i += 1) {
+        if (h.substr(i, n.len()) == n) { return true; }
+    }
+    return false;
 }
 
 func fmt_size(sz: i64) -> string {
@@ -225,18 +280,50 @@ class Entry {
     let is_link: bool;
     let is_exec: bool;
     let size: i64;
+    let mtime: i64;
     let kind: string;
 }
 
-func entry_before(a: Entry, b: Entry) -> bool {
-    if (a.is_dir != b.is_dir) { return a.is_dir; }
-    let al = a.name.to_lower();
-    let bl = b.name.to_lower();
-    if (al != bl) { return al < bl; }
-    return a.name < b.name;
+class PathSeg {
+    let label: string;
+    let path: string;
+    let rect: Rect;
+
+    PathSeg(label: string, path: string, rect: Rect) {
+        this.label = label;
+        this.path = path;
+        this.rect = rect;
+    }
 }
 
-func sort_entries(list: vector<Entry>) -> vector<Entry> {
+func entry_before_col(a: Entry, b: Entry, col: int, asc: bool) -> bool {
+    if (a.is_dir != b.is_dir) { return a.is_dir; }
+    let cmp = 0;
+    if (col == 1) {
+        if (a.size < b.size) { cmp = -1; }
+        else if (a.size > b.size) { cmp = 1; }
+    } else if (col == 2) {
+        let ak = a.kind.to_lower();
+        let bk = b.kind.to_lower();
+        if (ak < bk) { cmp = -1; }
+        else if (ak > bk) { cmp = 1; }
+    } else if (col == 3) {
+        if (a.mtime < b.mtime) { cmp = -1; }
+        else if (a.mtime > b.mtime) { cmp = 1; }
+    }
+    if (cmp == 0) {
+        let al = a.name.to_lower();
+        let bl = b.name.to_lower();
+        if (al < bl) { cmp = -1; }
+        else if (al > bl) { cmp = 1; }
+        else if (a.name < b.name) { cmp = -1; }
+        else if (a.name > b.name) { cmp = 1; }
+    }
+    if (asc) { return cmp < 0; }
+    return cmp > 0;
+}
+
+func sort_entries_col(list: vector<Entry>, col: int, asc: bool) -> vector<Entry> {
     if (list.len() < 2) { return list; }
     let left: vector<Entry> = [];
     let right: vector<Entry> = [];
@@ -244,13 +331,13 @@ func sort_entries(list: vector<Entry>) -> vector<Entry> {
     for (let i = 0; i < list.len(); i += 1) {
         if (i < mid) { left.push(list[i]); } else { right.push(list[i]); }
     }
-    left = sort_entries(left);
-    right = sort_entries(right);
+    left = sort_entries_col(left, col, asc);
+    right = sort_entries_col(right, col, asc);
     let out: vector<Entry> = [];
     let i = 0;
     let j = 0;
     while (i < left.len() || j < right.len()) {
-        if (j == right.len() || (i < left.len() && entry_before(left[i], right[j]))) {
+        if (j == right.len() || (i < left.len() && entry_before_col(left[i], right[j], col, asc))) {
             out.push(left[i]);
             i += 1;
         } else {
@@ -289,24 +376,51 @@ class FileManager {
     let medium: text.Font;
     let bold: text.Font;
     let small: text.Font;
+    let mono: text.Font;
     let favorites: vector<Favorite>;
     let cwd: string;
     let history: vector<string>;
+    let fwd_history: vector<string>;
     let cap_mode: bool;
     let cur_dir_fd: int;
     let dir_fds: vector<int>;
+    let fwd_dir_fds: vector<int>;
+    let all_entries: vector<Entry>;
     let entries: vector<Entry>;
     let selected: int;
     let scroll: int;
     let icon_view: bool;
     let show_hidden: bool;
+    let search_active: bool;
+    let search_query: string;
+    let sort_col: int;
+    let sort_asc: bool;
     let status_note: string;
     let last_click_idx: int;
     let last_click_ms: i64;
     let btn_back: Rect;
+    let btn_fwd: Rect;
     let btn_up: Rect;
     let btn_view: Rect;
     let btn_hidden: Rect;
+    let btn_search: Rect;
+    let hdr_name: Rect;
+    let hdr_size: Rect;
+    let hdr_kind: Rect;
+    let hdr_date: Rect;
+    let path_segs: vector<PathSeg>;
+    // Quick Look preview state
+    let ql_open: bool;
+    let ql_title: string;
+    let ql_meta: string;
+    let ql_is_image: bool;
+    let ql_img_w: int;
+    let ql_img_h: int;
+    let ql_img_px: vector<u32>;
+    let ql_lines: vector<string>;
+    let ql_scroll: int;
+    let ql_card_rect: Rect;
+    let ql_close_rect: Rect;
     // Drag and drop
     let pressing: bool;         // the left button is down on an item, which a drag may start from
     let press_idx: int;
@@ -320,9 +434,9 @@ class FileManager {
     func win_w() -> int { return this.win.width / this.conn.scale; }
     func win_h() -> int { return this.win.height / this.conn.scale; }
     func content_x() -> int { return SIDEBAR_W; }
-    func content_y() -> int { return TOOLBAR_H; }
+    func content_y() -> int { return TOOLBAR_H + PATHBAR_H; }
     func content_w() -> int { return imax(1, this.win_w() - SIDEBAR_W); }
-    func content_h() -> int { return imax(1, this.win_h() - TOOLBAR_H - STATUS_H); }
+    func content_h() -> int { return imax(1, this.win_h() - TOOLBAR_H - PATHBAR_H - STATUS_H); }
 
     func cols_in_icon_view() -> int {
         return imax(1, (this.content_w() - 24) / ICON_CELL_W);
@@ -364,6 +478,38 @@ class FileManager {
         this.clamp_scroll();
     }
 
+    func apply_filter_and_sort(keep_name: string) {
+        let filtered: vector<Entry> = [];
+        for e in this.all_entries {
+            if (contains_ci(e.name, this.search_query)) { filtered.push(e); }
+        }
+        this.entries = sort_entries_col(filtered, this.sort_col, this.sort_asc);
+        if (keep_name.len() > 0) {
+            this.selected = -1;
+            for (let i = 0; i < this.entries.len(); i += 1) {
+                if (this.entries[i].name == keep_name) { this.selected = i; break; }
+            }
+        }
+        if (this.entries.len() == 0) {
+            this.selected = -1;
+        } else if (this.selected < 0 || this.selected >= this.entries.len()) {
+            this.selected = 0;
+        }
+        this.clamp_scroll();
+    }
+
+    func toggle_sort(col: int) {
+        let keep = "";
+        if (this.selected >= 0 && this.selected < this.entries.len()) { keep = this.entries[this.selected].name; }
+        if (this.sort_col == col) {
+            this.sort_asc = !this.sort_asc;
+        } else {
+            this.sort_col = col;
+            this.sort_asc = true;
+        }
+        this.apply_filter_and_sort(keep);
+    }
+
     func load_dir(path: string, push_hist: bool) {
         let target = path;
         if (target.len() == 0) { target = "/"; }
@@ -375,12 +521,14 @@ class FileManager {
         }
         if (push_hist && this.cwd.len() > 0 && this.cwd != target) {
             this.history.push(this.cwd);
+            this.fwd_history = [];
         }
         this.cwd = target;
         this.scroll = 0;
         this.selected = -1;
         this.last_click_idx = -1;
         this.status_note = "";
+        this.ql_open = false;
         let list: vector<Entry> = [];
         for name in names {
             if (name == "." || name == "..") { continue; }
@@ -404,15 +552,12 @@ class FileManager {
             e.is_link = link;
             e.is_exec = st.is_file() && (st.mode & 73) != 0;
             e.size = st.size;
-            if (e.is_dir) { e.kind = "Folder"; }
-            else if (e.is_img) { e.kind = "Image"; }
-            else if (link) { e.kind = "Link"; }
-            else if (st.is_file()) { e.kind = "File"; }
-            else { e.kind = "Special"; }
+            e.mtime = st.mtime;
+            e.kind = file_kind_label(name, e.is_dir, link, e.is_exec);
             list.push(e);
         }
-        this.entries = sort_entries(list);
-        if (this.entries.len() > 0) { this.selected = 0; }
+        this.all_entries = list;
+        this.apply_filter_and_sort("");
         let title = base_name(target);
         if (title == "/") { title = "Files - /"; } else { title = f"Files - {title}"; }
         let _ = this.win.set_title(title);
@@ -439,6 +584,11 @@ class FileManager {
         if (push_hist && this.cur_dir_fd >= 0 && this.cur_dir_fd != dir_fd) {
             this.history.push(this.cwd);
             this.dir_fds.push(this.cur_dir_fd);
+            this.fwd_history = [];
+            for f in this.fwd_dir_fds {
+                unsafe { let _ = vos_cap_fd_close(i32(f)); }
+            }
+            this.fwd_dir_fds = [];
         }
         this.cur_dir_fd = dir_fd;
         this.cwd = label;
@@ -446,6 +596,7 @@ class FileManager {
         this.selected = -1;
         this.last_click_idx = -1;
         this.status_note = "Sandboxed";
+        this.ql_open = false;
         let names = text_out.split("\n");
         let list: vector<Entry> = [];
         for name in names {
@@ -454,7 +605,11 @@ class FileManager {
             let kind_i: i32 = 0;
             let sz: i64 = 0;
             let rc: i32 = 0;
-            unsafe { rc = vos_cap_stat_at(i32(dir_fd), name, addr_of(kind_i), addr_of(sz)); }
+            let mt: i64 = 0;
+            unsafe {
+                rc = vos_cap_stat_at(i32(dir_fd), name, addr_of(kind_i), addr_of(sz));
+                mt = vos_cap_stat_mtime_at(i32(dir_fd), name);
+            }
             if (rc != 0) { continue; }
             let e = new Entry();
             e.name = name;
@@ -462,16 +617,14 @@ class FileManager {
             e.is_dir = kind_i == 100; // 'd'
             e.is_img = !e.is_dir && is_image_name(name);
             e.is_link = kind_i == 108; // 'l'
+            e.is_exec = false;
             e.size = sz;
-            if (e.is_dir) { e.kind = "Folder"; }
-            else if (e.is_img) { e.kind = "Image"; }
-            else if (e.is_link) { e.kind = "Link"; }
-            else if (kind_i == 102) { e.kind = "File"; } // 'f'
-            else { e.kind = "Special"; }
+            e.mtime = mt;
+            e.kind = file_kind_label(name, e.is_dir, e.is_link, false);
             list.push(e);
         }
-        this.entries = sort_entries(list);
-        if (this.entries.len() > 0) { this.selected = 0; }
+        this.all_entries = list;
+        this.apply_filter_and_sort("");
         let title = base_name(label);
         if (title == "/") { title = "Files - /"; } else { title = f"Files - {title}"; }
         let _ = this.win.set_title(title);
@@ -536,14 +689,160 @@ class FileManager {
             let prev_fd = this.dir_fds[this.dir_fds.len() - 1];
             this.history.pop();
             this.dir_fds.pop();
-            let old_fd = this.cur_dir_fd;
+            this.fwd_history.push(this.cwd);
+            this.fwd_dir_fds.push(this.cur_dir_fd);
             this.load_cap_dir(prev_fd, prev_name, false);
-            unsafe { let _ = vos_cap_fd_close(i32(old_fd)); }
             return;
         }
         let prev = this.history[this.history.len() - 1];
         this.history.pop();
+        this.fwd_history.push(this.cwd);
         this.load_dir(prev, false);
+    }
+
+    func go_forward() {
+        if (this.fwd_history.len() == 0) { return; }
+        if (this.cap_mode) {
+            let next_name = this.fwd_history[this.fwd_history.len() - 1];
+            let next_fd = this.fwd_dir_fds[this.fwd_dir_fds.len() - 1];
+            this.fwd_history.pop();
+            this.fwd_dir_fds.pop();
+            this.history.push(this.cwd);
+            this.dir_fds.push(this.cur_dir_fd);
+            this.load_cap_dir(next_fd, next_name, false);
+            return;
+        }
+        let next = this.fwd_history[this.fwd_history.len() - 1];
+        this.fwd_history.pop();
+        this.history.push(this.cwd);
+        this.load_dir(next, false);
+    }
+
+    func read_entry_bytes(e: Entry, max_bytes: i64) -> (vector<byte>, error) {
+        if (this.cap_mode) {
+            let fd = -1;
+            unsafe { fd = int(vos_cap_openat_file_ro(i32(this.cur_dir_fd), e.name)); }
+            if (fd < 0) { return vector<byte>(), error("cannot open file"); }
+            let sz: i64 = 0;
+            unsafe { sz = vos_cap_fd_size(i32(fd)); }
+            if (sz < 0) { sz = 0; }
+            if (sz > max_bytes) { sz = max_bytes; }
+            let out = vector<byte>();
+            if (sz > 0) {
+                let buf: rawptr<byte> = nil;
+                let got: i64 = 0;
+                unsafe {
+                    buf = malloc(u64(sz));
+                    got = vos_cap_fd_read(i32(fd), buf, sz);
+                    if (got > 0) {
+                        let sp = buf.as_span(int(got));
+                        for (let i = 0; i < int(got); i += 1) { out.push(sp[i]); }
+                    }
+                    free(buf);
+                }
+            }
+            unsafe { let _ = vos_cap_fd_close(i32(fd)); }
+            return out, nil;
+        }
+        let st, serr = os.stat(e.path);
+        if (serr != nil) { return vector<byte>(), serr; }
+        let lim = st.size;
+        if (lim < 0) { lim = 0; }
+        if (lim > max_bytes) { lim = max_bytes; }
+        let f, ferr = os.open(e.path, "r");
+        if (ferr != nil) { return vector<byte>(), ferr; }
+        let out = vector<byte>(int(lim), byte(0));
+        let off = 0;
+        while (off < out.len()) {
+            let n, rerr = f.read_into(out.span(off, out.len() - off));
+            if (rerr != nil || n <= 0) { break; }
+            off += n;
+        }
+        f.close();
+        return out, nil;
+    }
+
+    func open_quick_look(idx: int) {
+        if (idx < 0 || idx >= this.entries.len()) { return; }
+        let e = this.entries[idx];
+        this.ql_open = true;
+        this.ql_title = e.name;
+        this.ql_is_image = false;
+        this.ql_img_w = 0;
+        this.ql_img_h = 0;
+        this.ql_img_px = vector<u32>();
+        this.ql_lines = vector<string>();
+        this.ql_scroll = 0;
+        if (e.is_dir) {
+            this.ql_meta = f"Folder  |  {fmt_mtime(e.mtime)}";
+            return;
+        }
+        this.ql_meta = f"{e.kind}  |  {fmt_size(e.size)}  |  {fmt_mtime(e.mtime)}";
+        if (e.is_img) {
+            let bytes, berr = this.read_entry_bytes(e, 16 * 1024 * 1024);
+            if (berr == nil && bytes.len() > 0) {
+                let img, ierr = image.load_bytes(bytes);
+                if (ierr == nil && img.w > 0 && img.h > 0) {
+                    this.ql_is_image = true;
+                    this.ql_img_w = img.w;
+                    this.ql_img_h = img.h;
+                    this.ql_img_px = img.px;
+                    this.ql_meta = f"{img.w}x{img.h}  |  {fmt_size(e.size)}  |  {fmt_mtime(e.mtime)}";
+                    return;
+                }
+            }
+            this.ql_lines.push("(Unable to decode image preview)");
+            return;
+        }
+        let bytes, berr = this.read_entry_bytes(e, 65536);
+        if (berr != nil) {
+            this.ql_lines.push(f"(Cannot read file: {berr})");
+            return;
+        }
+        let probe = imin(512, bytes.len());
+        let is_bin = false;
+        for (let i = 0; i < probe; i += 1) {
+            if (int(bytes[i]) == 0) { is_bin = true; break; }
+        }
+        if (is_bin) {
+            this.ql_lines.push("(Binary file — no text preview)");
+            return;
+        }
+        let txt = string(bytes.span());
+        let raw_lines = txt.split("\n");
+        let max_lines = imin(400, raw_lines.len());
+        for (let i = 0; i < max_lines; i += 1) {
+            let ln = raw_lines[i];
+            if (ln.len() > 0 && ln.substr(ln.len() - 1, 1) == "\r") {
+                ln = ln.substr(0, ln.len() - 1);
+            }
+            this.ql_lines.push(ln);
+        }
+    }
+
+    func close_quick_look() {
+        this.ql_open = false;
+        this.ql_img_px = vector<u32>();
+        this.ql_lines = vector<string>();
+        this.ql_scroll = 0;
+    }
+
+    func preload_symbols() {
+        let k = this.conn.scale;
+        let names = ["back", "forward", "up", "grid", "list", "search", "eye", "eye-off",
+                     "close", "chevron-up", "chevron-down", "folder", "home", "desktop",
+                     "disk", "picture", "doc"];
+        for n in names {
+            let _ = this.vicons.symbol(n, 16 * k, COL_TEXT);
+        }
+    }
+
+    func draw_sym(c: paint.Canvas, name: string, x: int, y: int, size: int, color: u32) -> bool {
+        let k = c.scale;
+        let px = this.vicons.symbol(name, size * k, color);
+        if (px.len() == 0) { return false; }
+        vector.compose(c.px, c.w, c.h, px, size * k, size * k, x * k, y * k, 256);
+        return true;
     }
 
     func go_up() {
@@ -600,7 +899,7 @@ class FileManager {
             }
             return "", -2, -1;
         }
-        if (py < TOOLBAR_H || py >= this.win_h() - STATUS_H) { return "", -2, -1; }
+        if (py < TOOLBAR_H + PATHBAR_H || py >= this.win_h() - STATUS_H) { return "", -2, -1; }
         let idx = this.hit_item(px, py);
         if (idx >= 0 && this.entries[idx].is_dir && this.entries[idx].path != this.dragging_path) {
             return this.entries[idx].path, idx, -1;
@@ -720,20 +1019,25 @@ class FileManager {
     func layout_buttons() {
         let w = this.win_w();
         this.btn_back = new Rect(SIDEBAR_W + 10, 8, 28, 24);
-        this.btn_up = new Rect(SIDEBAR_W + 44, 8, 28, 24);
-        this.btn_hidden = new Rect(w - 50, 8, 38, 24);
-        this.btn_view = new Rect(w - 108, 8, 52, 24);
+        this.btn_fwd = new Rect(SIDEBAR_W + 40, 8, 28, 24);
+        this.btn_up = new Rect(SIDEBAR_W + 74, 8, 28, 24);
+        this.btn_search = new Rect(w - 40, 8, 28, 24);
+        this.btn_hidden = new Rect(w - 72, 8, 28, 24);
+        this.btn_view = new Rect(w - 104, 8, 28, 24);
     }
 
-    func draw_button(c: paint.Canvas, rc: Rect, label: string, active: bool, enabled: bool) {
+    func draw_sym_button(c: paint.Canvas, rc: Rect, sym: string, fallback: string, active: bool, enabled: bool) {
         let bg = COL_BTN;
         let fg = COL_TEXT;
         if (active) { bg = COL_BTN_ON; fg = COL_ACCENT; }
         if (!enabled) { fg = u32(0xa5aab4); }
         c.round_rect(rc.x, rc.y, rc.w, rc.h, 6.0, bg, 255);
-        let tx = rc.x + (rc.w - c.text_width(this.medium, label)) / 2;
-        let ty = rc.y + (rc.h - c.line_height(this.medium)) / 2;
-        let _ = c.text(this.medium, tx, ty, fg, 255, label);
+        let argb = u32(0xff000000) | fg;
+        if (!this.draw_sym(c, sym, rc.x + (rc.w - 15) / 2, rc.y + (rc.h - 15) / 2, 15, argb)) {
+            let tx = rc.x + (rc.w - c.text_width(this.medium, fallback)) / 2;
+            let ty = rc.y + (rc.h - c.line_height(this.medium)) / 2;
+            let _ = c.text(this.medium, tx, ty, fg, 255, fallback);
+        }
     }
 
     func draw_sidebar(c: paint.Canvas, h: int) {
@@ -753,7 +1057,14 @@ class FileManager {
             let fg = COL_TEXT;
             let dot = COL_MUTED;
             if (active) { fg = COL_ACCENT; dot = COL_ACCENT; }
-            c.round_rect(16, y + 8, 10, 10, 2.5, dot, 220);
+            let sym = "folder";
+            if (fav.label == "Home") { sym = "home"; }
+            else if (fav.label == "Root") { sym = "disk"; }
+            else if (fav.label == "Wallpapers") { sym = "picture"; }
+            else if (fav.label == "Config") { sym = "doc"; }
+            if (!this.draw_sym(c, sym, 14, y + 6, 14, u32(0xff000000) | dot)) {
+                c.round_rect(16, y + 8, 10, 10, 2.5, dot, 220);
+            }
             let ty = y + (26 - c.line_height(this.sans)) / 2;
             let lbl = trunc_text(c, this.sans, fav.label, SIDEBAR_W - 44);
             let _ = c.text(this.sans, 32, ty, fg, 255, lbl);
@@ -765,17 +1076,81 @@ class FileManager {
         this.layout_buttons();
         c.round_rect(SIDEBAR_W, 0, w - SIDEBAR_W, TOOLBAR_H, 0.0, COL_TOOLBAR, 255);
         c.round_rect(SIDEBAR_W, TOOLBAR_H - 1, w - SIDEBAR_W, 1, 0.0, COL_BORDER, 255);
-        this.draw_button(c, this.btn_back, "<", false, this.history.len() > 0);
-        this.draw_button(c, this.btn_up, "^", false, this.cwd != "/");
-        let path_x = SIDEBAR_W + 84;
-        let path_max = imax(40, this.btn_view.x - path_x - 10);
-        let ptxt = trunc_text(c, this.bold, this.cwd, path_max);
-        let ty = (TOOLBAR_H - c.line_height(this.bold)) / 2;
-        let _ = c.text(this.bold, path_x, ty, COL_TEXT, 255, ptxt);
-        let view_lbl = "Icon";
-        if (this.icon_view) { view_lbl = "List"; }
-        this.draw_button(c, this.btn_view, view_lbl, this.icon_view, true);
-        this.draw_button(c, this.btn_hidden, ".*", this.show_hidden, true);
+        this.draw_sym_button(c, this.btn_back, "back", "<", false, this.history.len() > 0);
+        this.draw_sym_button(c, this.btn_fwd, "forward", ">", false, this.fwd_history.len() > 0);
+        this.draw_sym_button(c, this.btn_up, "up", "^", false, this.cwd != "/");
+
+        let mid_x = SIDEBAR_W + 112;
+        let mid_max = imax(40, this.btn_view.x - mid_x - 10);
+        if (this.search_active) {
+            let box_w = imax(60, mid_max);
+            c.round_rect(mid_x, 8, box_w, 24, 6.0, u32(0xffffff), 255);
+            c.round_rect(mid_x, 8, box_w, 1, 0.0, COL_ACCENT, 180);
+            c.round_rect(mid_x, 31, box_w, 1, 0.0, COL_ACCENT, 180);
+            let _ = this.draw_sym(c, "search", mid_x + 6, 13, 13, u32(0xff6e737c));
+            let sshow = this.search_query;
+            let sfg = COL_TEXT;
+            if (sshow.len() == 0) { sshow = "Search..."; sfg = COL_MUTED; }
+            let ty = 8 + (24 - c.line_height(this.small)) / 2;
+            let _ = c.text(this.small, mid_x + 24, ty, sfg, 255, trunc_text(c, this.small, sshow, box_w - 30));
+        } else {
+            let title = base_name(this.cwd);
+            if (title == "/") { title = "/"; }
+            let ty = (TOOLBAR_H - c.line_height(this.bold)) / 2;
+            let _ = c.text(this.bold, mid_x, ty, COL_TEXT, 255, trunc_text(c, this.bold, title, mid_max));
+        }
+
+        let view_sym = "grid";
+        let view_fb = "Icon";
+        if (this.icon_view) { view_sym = "list"; view_fb = "List"; }
+        this.draw_sym_button(c, this.btn_view, view_sym, view_fb, false, true);
+        let hid_sym = "eye-off";
+        if (this.show_hidden) { hid_sym = "eye"; }
+        this.draw_sym_button(c, this.btn_hidden, hid_sym, ".*", this.show_hidden, true);
+        this.draw_sym_button(c, this.btn_search, "search", "/", this.search_active, true);
+    }
+
+    func draw_pathbar(c: paint.Canvas, w: int) {
+        let py = TOOLBAR_H;
+        c.round_rect(SIDEBAR_W, py, w - SIDEBAR_W, PATHBAR_H, 0.0, u32(0xf2f3f6), 255);
+        c.round_rect(SIDEBAR_W, py + PATHBAR_H - 1, w - SIDEBAR_W, 1, 0.0, COL_BORDER, 255);
+        this.path_segs = [];
+
+        let parts = this.cwd.split("/");
+        let segs_label: vector<string> = ["/"];
+        let segs_path: vector<string> = ["/"];
+        let acc = "";
+        for part in parts {
+            if (part.len() == 0) { continue; }
+            acc = acc + "/" + part;
+            segs_label.push(part);
+            segs_path.push(acc);
+        }
+
+        let x = SIDEBAR_W + 10;
+        let max_x = w - 12;
+        let ty = py + (PATHBAR_H - c.line_height(this.small)) / 2;
+        for (let i = 0; i < segs_label.len(); i += 1) {
+            if (i > 0) {
+                let sep_w = c.text_width(this.small, "/");
+                if (x + sep_w + 8 >= max_x) { break; }
+                let _ = c.text(this.small, x + 2, ty, COL_MUTED, 180, "/");
+                x += sep_w + 6;
+            }
+            let lbl = segs_label[i];
+            let lw = c.text_width(this.small, lbl) + 8;
+            if (x + lw > max_x) { break; }
+            let is_last = (i == segs_label.len() - 1);
+            let fg = COL_MUTED;
+            if (is_last) { fg = COL_TEXT; }
+            let rc = new Rect(x, py + 3, lw, PATHBAR_H - 6);
+            if (is_last) {
+                c.round_rect(rc.x, rc.y, rc.w, rc.h, 4.0, u32(0xffffff), 220);
+            }
+            let _ = c.text(this.small, x + 4, ty, fg, 255, lbl);
+            this.path_segs.push(new PathSeg(lbl, segs_path[i], rc));
+            x += lw + 2;
+        }
     }
 
     func draw_list_view(c: paint.Canvas) {
@@ -783,8 +1158,17 @@ class FileManager {
         let cy = this.content_y();
         let cw = this.content_w();
         let ch = this.content_h();
-        let size_x = cx + cw - 150;
-        let type_x = cx + cw - 76;
+        let date_w = 114;
+        let kind_w = 66;
+        let size_w = 64;
+        let date_x = cx + cw - date_w - 8;
+        let kind_x = date_x - kind_w - 8;
+        let size_x = kind_x - size_w - 8;
+
+        this.hdr_name = new Rect(cx, cy, imax(40, size_x - cx), LIST_HDR_H);
+        this.hdr_size = new Rect(size_x - 4, cy, size_w + 8, LIST_HDR_H);
+        this.hdr_kind = new Rect(kind_x - 4, cy, kind_w + 8, LIST_HDR_H);
+        this.hdr_date = new Rect(date_x - 4, cy, date_w + 8, LIST_HDR_H);
 
         // Rows first, clipped below the header
         let start_y = cy + LIST_HDR_H;
@@ -815,7 +1199,8 @@ class FileManager {
                 let sz_txt = "--";
                 if (!e.is_dir) { sz_txt = fmt_size(e.size); }
                 let _ = c.text(this.sans, size_x, ty, mg, 255, sz_txt);
-                let _ = c.text(this.sans, type_x, ty, mg, 255, e.kind);
+                let _ = c.text(this.sans, kind_x, ty, mg, 255, e.kind);
+                let _ = c.text(this.sans, date_x, ty, mg, 255, fmt_mtime(e.mtime));
             }
             row_y += ROW_H;
         }
@@ -824,9 +1209,19 @@ class FileManager {
         c.round_rect(cx, cy, cw, LIST_HDR_H, 0.0, u32(0xfafbfc), 255);
         c.round_rect(cx, cy + LIST_HDR_H - 1, cw, 1, 0.0, COL_BORDER, 255);
         let hy = cy + (LIST_HDR_H - c.line_height(this.small)) / 2;
-        let _ = c.text(this.small, cx + 38, hy, COL_MUTED, 255, "Name");
-        let _ = c.text(this.small, size_x, hy, COL_MUTED, 255, "Size");
-        let _ = c.text(this.small, type_x, hy, COL_MUTED, 255, "Type");
+        let chev = "chevron-down";
+        if (this.sort_asc) { chev = "chevron-up"; }
+        let hcol = [cx + 38, size_x, kind_x, date_x];
+        let hlbl = ["Name", "Size", "Kind", "Date Modified"];
+        for (let col = 0; col < 4; col += 1) {
+            let fg = COL_MUTED;
+            if (this.sort_col == col) { fg = COL_TEXT; }
+            let _ = c.text(this.small, hcol[col], hy, fg, 255, hlbl[col]);
+            if (this.sort_col == col) {
+                let ix = hcol[col] + c.text_width(this.small, hlbl[col]) + 3;
+                let _ = this.draw_sym(c, chev, ix, cy + (LIST_HDR_H - 11) / 2, 11, u32(0xff6e737c));
+            }
+        }
     }
 
     func draw_icon_view(c: paint.Canvas) {
@@ -885,6 +1280,76 @@ class FileManager {
         let _ = c.text(this.small, SIDEBAR_W + 12, ty, COL_MUTED, 255, trunc_text(c, this.small, msg, max_w));
     }
 
+    func draw_quick_look(c: paint.Canvas, w: int, h: int) {
+        c.round_rect(0, 0, w, h, 0.0, u32(0x000000), 110);
+        let cw = imin(w - 64, 580);
+        let ch = imin(h - 64, 420);
+        let cx = (w - cw) / 2;
+        let cy = (h - ch) / 2;
+        this.ql_card_rect = new Rect(cx, cy, cw, ch);
+        this.ql_close_rect = new Rect(cx + cw - 34, cy + 10, 24, 24);
+
+        c.round_rect(cx, cy, cw, ch, 12.0, u32(0xffffff), 255);
+        c.round_rect(cx, cy + 44, cw, 1, 0.0, COL_BORDER, 255);
+        let t_ty = cy + (44 - c.line_height(this.bold)) / 2;
+        let _ = c.text(this.bold, cx + 16, t_ty, COL_TEXT, 255, trunc_text(c, this.bold, this.ql_title, cw - 64));
+        c.round_rect(this.ql_close_rect.x, this.ql_close_rect.y, 24, 24, 6.0, COL_BTN, 255);
+        if (!this.draw_sym(c, "close", this.ql_close_rect.x + 5, this.ql_close_rect.y + 5, 14, u32(0xff1d1d1f))) {
+            let _ = c.text(this.medium, this.ql_close_rect.x + 7, this.ql_close_rect.y + 4, COL_TEXT, 255, "X");
+        }
+
+        let body_x = cx + 16;
+        let body_y = cy + 54;
+        let body_w = cw - 32;
+        let body_h = ch - 84;
+        let k = c.scale;
+
+        if (this.ql_is_image && this.ql_img_w > 0 && this.ql_img_h > 0 && this.ql_img_px.len() > 0) {
+            let max_pw = body_w * k;
+            let max_ph = body_h * k;
+            let dw = max_pw;
+            let dh = (this.ql_img_h * dw) / this.ql_img_w;
+            if (dh > max_ph) {
+                dh = max_ph;
+                dw = (this.ql_img_w * dh) / this.ql_img_h;
+            }
+            if (dw < 1) { dw = 1; }
+            if (dh < 1) { dh = 1; }
+            let ox = body_x * k + (max_pw - dw) / 2;
+            let oy = body_y * k + (max_ph - dh) / 2;
+            for (let y = 0; y < dh; y += 1) {
+                let sy = (y * this.ql_img_h) / dh;
+                let dst_y = oy + y;
+                if (dst_y < 0 || dst_y >= c.h) { continue; }
+                for (let x = 0; x < dw; x += 1) {
+                    let sx = (x * this.ql_img_w) / dw;
+                    let dst_x = ox + x;
+                    if (dst_x < 0 || dst_x >= c.w) { continue; }
+                    c.px[dst_y * c.w + dst_x] = u32(0xff000000) | this.ql_img_px[sy * this.ql_img_w + sx];
+                }
+            }
+        } else if (this.ql_lines.len() > 0) {
+            let lh = c.line_height(this.mono) + 2;
+            let max_vis = imax(1, body_h / imax(1, lh));
+            let y = body_y;
+            for (let i = 0; i < max_vis && this.ql_scroll + i < this.ql_lines.len(); i += 1) {
+                let ln = trunc_text(c, this.mono, this.ql_lines[this.ql_scroll + i], body_w);
+                let _ = c.text(this.mono, body_x, y, COL_TEXT, 255, ln);
+                y += lh;
+            }
+        } else if (this.selected >= 0 && this.selected < this.entries.len()) {
+            let e = this.entries[this.selected];
+            this.draw_entry_icon(c, e, cx + (cw - 88) / 2, body_y + (body_h - 88) / 2 - 12, 88, 76, 10.0);
+            let nm = trunc_text(c, this.bold, e.name, body_w);
+            let nw = c.text_width(this.bold, nm);
+            let _ = c.text(this.bold, cx + (cw - nw) / 2, body_y + (body_h - 88) / 2 + 80, COL_TEXT, 255, nm);
+        }
+
+        c.round_rect(cx, cy + ch - 26, cw, 1, 0.0, COL_BORDER, 255);
+        let my = cy + ch - 26 + (26 - c.line_height(this.small)) / 2;
+        let _ = c.text(this.small, cx + 16, my, COL_MUTED, 255, trunc_text(c, this.small, this.ql_meta, cw - 32));
+    }
+
     func draw() -> error {
         let k = this.conn.scale;
         let w = this.win_w();
@@ -906,8 +1371,10 @@ class FileManager {
             c.round_rect(cx + cw - 5, cy + 2, 3, ch - 4, 1.5, COL_ACCENT, 255);
         }
         this.draw_toolbar(c, w);
+        this.draw_pathbar(c, w);
         this.draw_status(c, w, h);
         this.draw_sidebar(c, h);
+        if (this.ql_open) { this.draw_quick_look(c, w, h); }
         if (!c.borrowed) { this.win.pixels().span().copy_from(c.px.span()); }
         return this.win.present();
     }
@@ -941,6 +1408,12 @@ class FileManager {
     }
 
     func handle_click(px: int, py: int) -> bool {
+        if (this.ql_open) {
+            if (this.ql_close_rect.hit(px, py) || !this.ql_card_rect.hit(px, py)) {
+                this.close_quick_look();
+            }
+            return true;
+        }
         // Sidebar favorites
         if (px < SIDEBAR_W) {
             if (this.cap_mode) { return false; }
@@ -957,6 +1430,7 @@ class FileManager {
         // Toolbar buttons
         if (py < TOOLBAR_H) {
             if (this.btn_back.hit(px, py)) { this.go_back(); return true; }
+            if (this.btn_fwd.hit(px, py)) { this.go_forward(); return true; }
             if (this.btn_up.hit(px, py)) { this.go_up(); return true; }
             if (this.btn_view.hit(px, py)) {
                 this.icon_view = !this.icon_view;
@@ -970,6 +1444,34 @@ class FileManager {
                 else { this.load_dir(this.cwd, false); }
                 return true;
             }
+            if (this.btn_search.hit(px, py)) {
+                this.search_active = !this.search_active;
+                if (!this.search_active && this.search_query.len() > 0) {
+                    this.search_query = "";
+                    this.apply_filter_and_sort("");
+                }
+                return true;
+            }
+            return false;
+        }
+        // Path bar segments
+        if (py < TOOLBAR_H + PATHBAR_H) {
+            if (!this.cap_mode) {
+                for seg in this.path_segs {
+                    if (seg.rect.hit(px, py)) {
+                        if (seg.path != this.cwd) { this.load_dir(seg.path, true); }
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        // List view column sort headers
+        if (!this.icon_view && py < this.content_y() + LIST_HDR_H) {
+            if (this.hdr_name.hit(px, py)) { this.toggle_sort(0); return true; }
+            if (this.hdr_size.hit(px, py)) { this.toggle_sort(1); return true; }
+            if (this.hdr_kind.hit(px, py)) { this.toggle_sort(2); return true; }
+            if (this.hdr_date.hit(px, py)) { this.toggle_sort(3); return true; }
             return false;
         }
         // Content items
@@ -991,7 +1493,68 @@ class FileManager {
         return true;
     }
 
-    func handle_key(code: int) -> bool {
+    func handle_key(code: int, ch: i64, mods: int) -> bool {
+        if (this.ql_open) {
+            if (code == KEY_ESC || code == KEY_SPACE) { this.close_quick_look(); return true; }
+            if (code == KEY_DOWN) {
+                if (this.ql_scroll + 1 < this.ql_lines.len()) { this.ql_scroll += 1; }
+                return true;
+            }
+            if (code == KEY_UP) {
+                if (this.ql_scroll > 0) { this.ql_scroll -= 1; }
+                return true;
+            }
+            if (code == KEY_RIGHT && this.selected + 1 < this.entries.len()) {
+                this.selected += 1;
+                this.ensure_selected_visible();
+                this.open_quick_look(this.selected);
+                return true;
+            }
+            if (code == KEY_LEFT && this.selected > 0) {
+                this.selected -= 1;
+                this.ensure_selected_visible();
+                this.open_quick_look(this.selected);
+                return true;
+            }
+            return false;
+        }
+        if (this.search_active) {
+            if (code == KEY_ESC) {
+                this.search_active = false;
+                if (this.search_query.len() > 0) {
+                    this.search_query = "";
+                    this.apply_filter_and_sort("");
+                }
+                return true;
+            }
+            if (code == KEY_BACKSPACE) {
+                if (this.search_query.len() > 0) {
+                    this.search_query = this.search_query.substr(0, this.search_query.len() - 1);
+                    this.apply_filter_and_sort("");
+                }
+                return true;
+            }
+            if (code == KEY_ENTER) {
+                this.search_active = false;
+                return true;
+            }
+            if (ch >= 32 && ch < 127 && (mods & proto.MOD_CTRL) == 0) {
+                let cb = vector<byte>();
+                cb.push(byte(ch));
+                this.search_query = this.search_query + string(cb.span());
+                this.apply_filter_and_sort("");
+                return true;
+            }
+            return false;
+        }
+        if (code == KEY_SLASH || (code == KEY_F && (mods & proto.MOD_CTRL) != 0)) {
+            this.search_active = true;
+            return true;
+        }
+        if (code == KEY_SPACE && this.selected >= 0 && this.selected < this.entries.len()) {
+            this.open_quick_look(this.selected);
+            return true;
+        }
         if (code == KEY_BACKSPACE) { this.go_up(); return true; }
         if (code == KEY_ENTER) {
             if (this.selected >= 0) { this.open_entry(this.selected); return true; }
@@ -1080,6 +1643,7 @@ func start() -> error {
     fm.medium = try text.open(text.SANS_MEDIUM, 12 * k);
     fm.bold = try text.open(text.SANS_BOLD, 13 * k);
     fm.small = try text.open(text.SANS, 11 * k);
+    fm.mono = try text.open(text.MONO, 12 * k);
     fm.favorites = [
         new Favorite("Home", home),
         new Favorite("Root", "/"),
@@ -1089,21 +1653,39 @@ func start() -> error {
     ];
     fm.cwd = "";
     fm.history = [];
+    fm.fwd_history = [];
     fm.cap_mode = false;
     fm.cur_dir_fd = -1;
     fm.dir_fds = [];
+    fm.fwd_dir_fds = [];
+    fm.all_entries = [];
     fm.entries = [];
     fm.selected = -1;
     fm.scroll = 0;
     fm.icon_view = icon_view;
     fm.show_hidden = false;
+    fm.search_active = false;
+    fm.search_query = "";
+    fm.sort_col = 0;
+    fm.sort_asc = true;
     fm.status_note = "";
     fm.last_click_idx = -1;
     fm.last_click_ms = 0;
+    fm.path_segs = [];
+    fm.hdr_name = new Rect(0, 0, 0, 0);
+    fm.hdr_size = new Rect(0, 0, 0, 0);
+    fm.hdr_kind = new Rect(0, 0, 0, 0);
+    fm.hdr_date = new Rect(0, 0, 0, 0);
+    fm.ql_open = false;
+    fm.ql_img_px = [];
+    fm.ql_lines = [];
+    fm.ql_card_rect = new Rect(0, 0, 0, 0);
+    fm.ql_close_rect = new Rect(0, 0, 0, 0);
     fm.press_idx = -1;
     fm.drop_idx = -2;
     fm.drop_fav = -1;
     fm.layout_buttons();
+    fm.preload_symbols();
 
     if (sandbox) {
         if (dir_fd >= 0) {
@@ -1269,13 +1851,21 @@ func start() -> error {
                     }
                 }
                 case Scroll(_, _, dy) {
+                    if (fm.ql_open) {
+                        fm.ql_scroll = imax(0, fm.ql_scroll - dy * 3);
+                        if (fm.ql_scroll >= fm.ql_lines.len()) {
+                            fm.ql_scroll = imax(0, fm.ql_lines.len() - 1);
+                        }
+                        dirty = true;
+                        continue;
+                    }
                     let target = scroll_anim.target - f64(dy * 56);
                     let ms = f64(fm.max_scroll());
                     if (target < 0.0) { target = 0.0; }
                     if (target > ms) { target = ms; }
                     scroll_anim.set_target(target);
                 }
-                case Key(w, code, pressed, _, _) {
+                case Key(w, code, pressed, ch, mods) {
                     if (ctx.owns(w)) {
                         let cid = ctx.on_key(code, pressed);
                         if (cid == CTX_OPEN && fm.selected >= 0) { fm.open_entry(fm.selected); dirty = true; }
@@ -1285,7 +1875,7 @@ func start() -> error {
                         continue;
                     }
                     if (pressed) {
-                        if (fm.handle_key(code)) {
+                        if (fm.handle_key(code, ch, mods)) {
                             scroll_anim.snap(f64(fm.scroll));
                             dirty = true;
                         }
