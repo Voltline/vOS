@@ -886,10 +886,23 @@ vitra_result vt_virgl_run_pass(vitra_device *dev, vt_pass *p)
         emit(g, pd->clear_stencil);
     }
 
-    // Draws. A run of draws with the same pipeline or viewport binds it once
+    // Draws. State is emitted only when it differs from the last draw's in this pass: a run of
+    // draws with the same pipeline, viewport, scissor, buffers or textures binds them once
     struct vt_virgl_pipe *bound = NULL;
     float bound_vp[6] = {0};
     bool vp_bound = false;
+    struct {
+        bool valid;
+        int scissor[4];
+        uint32_t stencil_ref;
+        float blend[4];
+    } fixed = {0};
+    uint32_t vb_words[VITRA_MAX_VERTEX_BUFFERS * 3];
+    uint32_t vb_count = UINT32_MAX;
+    uint32_t ib_words[3];
+    bool ib_valid = false;
+    uint32_t tex_sv[VITRA_MAX_TEXTURES], tex_ss[VITRA_MAX_TEXTURES];
+    uint32_t tex_count = UINT32_MAX;
     for (uint32_t i = 0; i < p->ndraws; i++) {
         const vt_draw *dr = &p->draws[i];
         struct vt_virgl_pipe *gp = ensure_pipe(g, dr->pipeline);
@@ -932,18 +945,28 @@ vitra_result vt_virgl_run_pass(vitra_device *dev, vt_pass *p)
         }
 
         // Scissor & stencil ref & blend constant
-        if (!cmd_reserve(g, 11)) return VITRA_ERROR_DEVICE_LOST;
-        emit(g, VIRGL_CMD0(VIRGL_CCMD_SET_SCISSOR_STATE, 0, 3));
-        emit(g, 0u);
-        emit(g, ((uint32_t)dr->scissor[0] & 0xffffu) | (((uint32_t)dr->scissor[1] & 0xffffu) << 16));
-        emit(g, ((uint32_t)dr->scissor[2] & 0xffffu) | (((uint32_t)dr->scissor[3] & 0xffffu) << 16));
-        emit(g, VIRGL_CMD0(VIRGL_CCMD_SET_STENCIL_REF, 0, 1));
-        emit(g, (dr->stencil_ref & 0xffu) | ((dr->stencil_ref & 0xffu) << 8));
-        emit(g, VIRGL_CMD0(VIRGL_CCMD_SET_BLEND_COLOR, 0, 4));
-        emit(g, f2u(dr->pipeline->d.blend_constant[0]));
-        emit(g, f2u(dr->pipeline->d.blend_constant[1]));
-        emit(g, f2u(dr->pipeline->d.blend_constant[2]));
-        emit(g, f2u(dr->pipeline->d.blend_constant[3]));
+        const float *bc = dr->pipeline->d.blend_constant;
+        if (!fixed.valid || memcmp(fixed.scissor, dr->scissor, sizeof(fixed.scissor)) != 0) {
+            if (!cmd_reserve(g, 4)) return VITRA_ERROR_DEVICE_LOST;
+            emit(g, VIRGL_CMD0(VIRGL_CCMD_SET_SCISSOR_STATE, 0, 3));
+            emit(g, 0u);
+            emit(g, ((uint32_t)dr->scissor[0] & 0xffffu) | (((uint32_t)dr->scissor[1] & 0xffffu) << 16));
+            emit(g, ((uint32_t)dr->scissor[2] & 0xffffu) | (((uint32_t)dr->scissor[3] & 0xffffu) << 16));
+            memcpy(fixed.scissor, dr->scissor, sizeof(fixed.scissor));
+        }
+        if (!fixed.valid || fixed.stencil_ref != dr->stencil_ref) {
+            if (!cmd_reserve(g, 2)) return VITRA_ERROR_DEVICE_LOST;
+            emit(g, VIRGL_CMD0(VIRGL_CCMD_SET_STENCIL_REF, 0, 1));
+            emit(g, (dr->stencil_ref & 0xffu) | ((dr->stencil_ref & 0xffu) << 8));
+            fixed.stencil_ref = dr->stencil_ref;
+        }
+        if (!fixed.valid || memcmp(fixed.blend, bc, sizeof(fixed.blend)) != 0) {
+            if (!cmd_reserve(g, 5)) return VITRA_ERROR_DEVICE_LOST;
+            emit(g, VIRGL_CMD0(VIRGL_CCMD_SET_BLEND_COLOR, 0, 4));
+            for (int k = 0; k < 4; k++) emit(g, f2u(bc[k]));
+            memcpy(fixed.blend, bc, sizeof(fixed.blend));
+        }
+        fixed.valid = true;
 
         // Vertex buffers
         uint32_t nvb = 0;
@@ -954,17 +977,21 @@ vitra_result vt_virgl_run_pass(vitra_device *dev, vt_pass *p)
             for (uint32_t s = 0; s < nvb; s++) {
                 if (dr->vb[s] && !sync_buffer(g, dr->vb[s])) return VITRA_ERROR_DEVICE_LOST;
             }
-            if (!cmd_reserve(g, 1u + nvb * 3u)) return VITRA_ERROR_DEVICE_LOST;
-            emit(g, VIRGL_CMD0(VIRGL_CCMD_SET_VERTEX_BUFFERS, 0, nvb * 3u));
+            uint32_t words[VITRA_MAX_VERTEX_BUFFERS * 3] = {0};
             for (uint32_t s = 0; s < nvb; s++) {
                 if (dr->vb[s]) {
                     const struct vt_virgl_buf *gb = dr->vb[s]->gpu;
-                    emit(g, dr->pipeline->d.buffers[s].stride);
-                    emit(g, (uint32_t)dr->vb_offset[s]);
-                    emit(g, gb->res_id);
-                } else {
-                    emit(g, 0u); emit(g, 0u); emit(g, 0u);
+                    words[s * 3] = dr->pipeline->d.buffers[s].stride;
+                    words[s * 3 + 1] = (uint32_t)dr->vb_offset[s];
+                    words[s * 3 + 2] = gb->res_id;
                 }
+            }
+            if (nvb != vb_count || memcmp(words, vb_words, nvb * 3u * 4u) != 0) {
+                if (!cmd_reserve(g, 1u + nvb * 3u)) return VITRA_ERROR_DEVICE_LOST;
+                emit(g, VIRGL_CMD0(VIRGL_CCMD_SET_VERTEX_BUFFERS, 0, nvb * 3u));
+                for (uint32_t w = 0; w < nvb * 3u; w++) emit(g, words[w]);
+                memcpy(vb_words, words, nvb * 3u * 4u);
+                vb_count = nvb;
             }
         }
 
@@ -972,11 +999,14 @@ vitra_result vt_virgl_run_pass(vitra_device *dev, vt_pass *p)
         if (dr->call.indexed && dr->ib) {
             if (!sync_buffer(g, dr->ib)) return VITRA_ERROR_DEVICE_LOST;
             const struct vt_virgl_buf *gb = dr->ib->gpu;
-            if (!cmd_reserve(g, 4)) return VITRA_ERROR_DEVICE_LOST;
-            emit(g, VIRGL_CMD0(VIRGL_CCMD_SET_INDEX_BUFFER, 0, 3));
-            emit(g, gb->res_id);
-            emit(g, dr->index_type == VITRA_INDEX_U16 ? 2u : 4u);
-            emit(g, (uint32_t)dr->ib_offset);
+            uint32_t words[3] = {gb->res_id, dr->index_type == VITRA_INDEX_U16 ? 2u : 4u, (uint32_t)dr->ib_offset};
+            if (!ib_valid || memcmp(words, ib_words, sizeof(words)) != 0) {
+                if (!cmd_reserve(g, 4)) return VITRA_ERROR_DEVICE_LOST;
+                emit(g, VIRGL_CMD0(VIRGL_CCMD_SET_INDEX_BUFFER, 0, 3));
+                for (int w = 0; w < 3; w++) emit(g, words[w]);
+                memcpy(ib_words, words, sizeof(words));
+                ib_valid = true;
+            }
         }
 
         // Constant buffers (both VS and FS), padded to 16-byte (4-dword) boundary
@@ -1015,15 +1045,20 @@ vitra_result vt_virgl_run_pass(vitra_device *dev, vt_pass *p)
                     ss[slot] = ensure_sampler_state(g, dr->bindings.smp[slot]);
                 }
             }
-            if (!cmd_reserve(g, 3u + ntex + 3u + ntex)) return VITRA_ERROR_DEVICE_LOST;
-            emit(g, VIRGL_CMD0(VIRGL_CCMD_SET_SAMPLER_VIEWS, 0, 2u + ntex));
-            emit(g, PIPE_SHADER_FRAGMENT);
-            emit(g, 0u);
-            for (uint32_t slot = 0; slot < ntex; slot++) emit(g, sv[slot]);
-            emit(g, VIRGL_CMD0(VIRGL_CCMD_BIND_SAMPLER_STATES, 0, 2u + ntex));
-            emit(g, PIPE_SHADER_FRAGMENT);
-            emit(g, 0u);
-            for (uint32_t slot = 0; slot < ntex; slot++) emit(g, ss[slot]);
+            if (ntex != tex_count || memcmp(sv, tex_sv, ntex * 4u) != 0 || memcmp(ss, tex_ss, ntex * 4u) != 0) {
+                if (!cmd_reserve(g, 3u + ntex + 3u + ntex)) return VITRA_ERROR_DEVICE_LOST;
+                emit(g, VIRGL_CMD0(VIRGL_CCMD_SET_SAMPLER_VIEWS, 0, 2u + ntex));
+                emit(g, PIPE_SHADER_FRAGMENT);
+                emit(g, 0u);
+                for (uint32_t slot = 0; slot < ntex; slot++) emit(g, sv[slot]);
+                emit(g, VIRGL_CMD0(VIRGL_CCMD_BIND_SAMPLER_STATES, 0, 2u + ntex));
+                emit(g, PIPE_SHADER_FRAGMENT);
+                emit(g, 0u);
+                for (uint32_t slot = 0; slot < ntex; slot++) emit(g, ss[slot]);
+                memcpy(tex_sv, sv, ntex * 4u);
+                memcpy(tex_ss, ss, ntex * 4u);
+                tex_count = ntex;
+            }
         }
 
         // Draw
