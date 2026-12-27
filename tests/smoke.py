@@ -1097,7 +1097,7 @@ GUI_COMMANDS = [
     ("WS CONFIGURE 420x250", ws_close),
     ("WS CLOSE", ws_gone),
     ("WSGONE", "wsdemo --dnd source --color cc5500 --size 300x220 --seconds 60 & sleep 1; "
-               "wsdemo --dnd target --color 00aa55 --size 300x220 --seconds 60 & sleep 3; echo DNDREADY\n"),
+               "wsdemo --dnd target --color 00aa55 --size 300x220 --seconds 60 & sleep 3; echo DND\"\"READY\n"),
     ("DNDREADY\r\n", dnd_check),
     ("DNDDONE\r\n", "vitra_obj /usr/share/vitra/models/knot.glb --seconds 1; vitra_showcase --seconds 1; vitra_tunnel --seconds 1; vitra_cube_vl --msaa --seconds 5 & sleep 2; echo CUBEREADY\n"),
     ("CUBEREADY\r\n", cube_check),
