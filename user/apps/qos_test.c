@@ -383,7 +383,87 @@ static void test_interface(void)
     printf("  interface: qos_set/qos_get, inheritance, per-thread nice, sched_setattr, /proc checked\n");
 }
 
-// With no argument, all checks; else the named ones: interface, bands, crossing, nice, rt, latency
+#define FUTEX_LOCK_PI 6
+#define FUTEX_UNLOCK_PI 7
+#define FUTEX_TID_MASK 0x3fffffffU
+
+// A thread waiting for a PI futex lends the owner its class until the owner unlocks it
+static volatile uint32_t pi_word;
+static volatile int pi_waiting, pi_got;
+
+static void *pi_waiter(void *arg)
+{
+    (void)arg;
+    pin(0);
+    qos_set(0, QOS_USER_INTERACTIVE);
+    pi_waiting = 1;
+    long r = syscall(SYS_futex, &pi_word, FUTEX_LOCK_PI, 0, NULL, NULL, 0);
+    pi_got = r == 0 && (pi_word & FUTEX_TID_MASK) == (uint32_t)gettid_();
+    syscall(SYS_futex, &pi_word, FUTEX_UNLOCK_PI, 0, NULL, NULL, 0);
+    return NULL;
+}
+
+static void test_pi_qos(void)
+{
+    qos_set(0, QOS_BACKGROUND);
+    pi_word = (uint32_t)gettid_(); // Taken, the way user space takes an uncontended PI lock
+    pi_waiting = pi_got = 0;
+    pthread_t t;
+    pthread_create(&t, NULL, pi_waiter, NULL);
+    bool lent = false;
+    for (uint64_t t0 = now_ns(); now_ns() - t0 < 2000000000ULL;) {
+        if (pi_waiting && qos_get(0, QOS_GET_EFFECTIVE) == QOS_USER_INTERACTIVE) {
+            lent = true;
+            break;
+        }
+        sleep_ns(1000000);
+    }
+    CHECK(lent, "owner effective %d while a user-interactive thread waits", qos_get(0, QOS_GET_EFFECTIVE));
+    CHECK(syscall(SYS_futex, &pi_word, FUTEX_UNLOCK_PI, 0, NULL, NULL, 0) == 0, "unlock_pi errno %d", errno);
+    CHECK(qos_get(0, QOS_GET_EFFECTIVE) == QOS_BACKGROUND, "owner effective %d after unlocking",
+          qos_get(0, QOS_GET_EFFECTIVE));
+    pthread_join(t, NULL);
+    CHECK(pi_got, "waiter did not get the lock");
+    qos_set(0, QOS_UNSPECIFIED);
+    printf("  pi: a PI futex owner runs at its waiter's class until it unlocks\n");
+}
+
+// A thread spinning on sched_yield() alone on its hart no longer starves the other harts of
+// proc_lock: a thread on another hart still sleeps and wakes promptly
+static volatile int yield_stop;
+
+static void *yielder(void *arg)
+{
+    (void)arg;
+    pin(0);
+    while (!yield_stop) {
+        sched_yield();
+    }
+    return NULL;
+}
+
+static void test_yield(void)
+{
+    yield_stop = 0;
+    pthread_t t;
+    pthread_create(&t, NULL, yielder, NULL);
+    sleep_ns(20000000);
+    uint64_t worst = 0;
+    for (int i = 0; i < 100; i++) {
+        uint64_t t0 = now_ns();
+        sleep_ns(1000000);
+        uint64_t d = now_ns() - t0;
+        worst = d > worst ? d : worst;
+    }
+    yield_stop = 1;
+    pthread_join(t, NULL);
+    CHECK(worst < 200000000ULL, "1 ms sleep took up to %llu us beside a yielding thread",
+          (unsigned long long)(worst / 1000));
+    printf("  yield: worst 1 ms sleep beside a sched_yield() loop %llu us\n", (unsigned long long)(worst / 1000));
+}
+
+// With no argument, all checks; else the named ones: interface, pi, yield, bands, crossing, nice,
+// rt, latency
 static bool wanted(int argc, char **argv, const char *name)
 {
     if (argc < 2) {
@@ -402,6 +482,12 @@ int main(int argc, char **argv)
     pin(1); // Out of the way of the workers on hart 0
     if (wanted(argc, argv, "interface") || wanted(argc, argv, "quick")) {
         test_interface();
+    }
+    if (wanted(argc, argv, "pi") || wanted(argc, argv, "quick")) {
+        test_pi_qos();
+    }
+    if (wanted(argc, argv, "yield") || wanted(argc, argv, "quick")) {
+        test_yield();
     }
     if (wanted(argc, argv, "bands")) {
         test_bands();

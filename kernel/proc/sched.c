@@ -948,19 +948,34 @@ int sched_handoff_locked(uint64_t chan)
     return 0;
 }
 
+// sched_yield() with nothing else in this hart's queue changes nothing, so it returns without
+// proc_lock: a thread yielding in a tight loop would otherwise hold the lock so often that other
+// harts wait on it for seconds (the lock is not fair, and under QEMU the hart that just released
+// it nearly always takes it again). Every 64th such yield still goes through the scheduler,
+// which may steal a thread from a busier hart.
+static uint8_t yield_skips[SMP_MAX_HARTS];
+
 void proc_sched_yield(void)
 {
+    uint64_t h = smp_hartid();
+    if (__atomic_load_n(&runqs[h].nr, __ATOMIC_RELAXED) == 0 && ++yield_skips[h] != 0 &&
+        (yield_skips[h] & 63) != 0) {
+        return;
+    }
     spin_lock(&proc_lock);
     proc_current()->yielded = true;
     sched_switch_locked();
     spin_unlock(&proc_lock);
 }
 
-void sched_wakeup_locked(uint64_t chan)
+int sched_wakeup_locked(uint64_t chan)
 {
+    int n = 0;
     for_each_waiter(q, next, chan) {
         sched_wake_locked(q, 0);
+        n++;
     }
+    return n;
 }
 
 int sched_sleep_locked(uint64_t chan, uint64_t deadline, bool intr)
@@ -1529,6 +1544,35 @@ static void pi_boost_owner_locked(uint32_t owner_tid, int prio)
     }
 }
 
+// The QoS side of the same: a waiter lends the owner its effective class while it waits, so a
+// user-interactive thread waiting for a lock held by a background one does not wait at the
+// background band's share of the hart
+static void pi_lend_qos_locked(struct process *waiter, uint32_t owner_tid)
+{
+    int qos = waiter->qos_eff;
+    struct process *o = proc_find_task_locked((int)owner_tid);
+    if (!o || o == waiter || qos <= o->qos_eff) {
+        return;
+    }
+    sched_qos_override_add_locked(o, qos);
+    waiter->pi_qos_owner = o;
+    waiter->pi_qos_tid = o->pid;
+    waiter->pi_qos = (uint8_t)qos;
+}
+
+static void pi_return_qos_locked(struct process *waiter)
+{
+    if (waiter->pi_qos == 0) {
+        return;
+    }
+    struct process *o = proc_find_task_locked(waiter->pi_qos_tid);
+    if (o == waiter->pi_qos_owner) { // Unless it exited (its overrides went with it)
+        sched_qos_override_remove_locked(o, waiter->pi_qos);
+    }
+    waiter->pi_qos = 0;
+    waiter->pi_qos_owner = NULL;
+}
+
 // The futex word is changed only by compare-and-exchange: user space takes and releases an
 // uncontended PI lock with its own CAS at any moment, so a read-modify-write would lose its
 // update (the lock then looks owned by a thread that released it, and everyone sleeps).
@@ -1556,6 +1600,12 @@ long proc_futex_lock_pi(vaddr_t uaddr, uint64_t deadline, bool trylock)
                 }
                 err = user_cmpxchg_u32(p->root_pt, uaddr, &val, nval);
                 if (err == 0) {
+                    for_each_waiter(q, next, key) { // They now wait for this thread
+                        (void)next;
+                        if (q->pi_qos == 0) {
+                            pi_lend_qos_locked(q, (uint32_t)p->pid);
+                        }
+                    }
                     spin_unlock(&proc_lock);
                     return 0;
                 }
@@ -1572,8 +1622,10 @@ long proc_futex_lock_pi(vaddr_t uaddr, uint64_t deadline, bool trylock)
                 }
             }
             pi_boost_owner_locked(owner, p->rt_priority);
+            pi_lend_qos_locked(p, owner);
             // The owner clears the word in unlock_pi(), under proc_lock, and wakes one waiter.
             long ret = sched_sleep_locked(key, deadline, true);
+            pi_return_qos_locked(p);
             spin_unlock(&proc_lock);
             if (ret != 0) {
                 return ret;
@@ -1609,6 +1661,12 @@ long proc_futex_unlock_pi(vaddr_t uaddr)
             err = user_cmpxchg_u32(p->root_pt, uaddr, &val, 0);
         }
         if (err == 0) {
+            for_each_waiter(q, next, key) { // No longer this thread's to wait for
+                (void)next;
+                if (q->pi_qos_owner == p) {
+                    pi_return_qos_locked(q);
+                }
+            }
             for_each_waiter(q, next, key) {
                 (void)next;
                 sched_wake_locked(q, 0);

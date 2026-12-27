@@ -270,6 +270,10 @@ struct process {
     int rt_priority; // Effective: the larger of rt_base and pi_boost
     int rt_base;     // As set by sched_setscheduler()
     int pi_boost;    // Inherited from waiters on a PI futex this thread owns (0: none)
+    // While this thread waits for a PI futex, the QoS class it lends the owner (0: none)
+    struct process *pi_qos_owner;
+    int pi_qos_tid;
+    uint8_t pi_qos;
     // QoS (kernel/include/qos.h): the class asked for with qos_set(), the class it runs in (the
     // larger of that and the strongest override in force; 0 only until first set, which counts
     // as QOS_DEFAULT), and the overrides in force per class. The nice value (-20 to 19) weighs it within its band; like

@@ -314,8 +314,13 @@ static int test_call_qos(void)
                     _exit(3);
                 }
             }
+            // Answered or dropped: back to its own class, unless the next request is already
+            // queued and lends it its class (test_queued_qos)
             if (qos_get(0, QOS_GET_EFFECTIVE) != QOS_BACKGROUND) {
-                _exit(4); // Answered or dropped: back to its own class
+                struct pollfd pf = {.fd = rx, .events = POLLIN};
+                if (poll(&pf, 1, 0) != 1) {
+                    _exit(4);
+                }
             }
         }
     }
@@ -346,6 +351,59 @@ static int test_call_qos(void)
     // Each call hands the server the hart and the answer hands it back, unless the other side
     // was not yet waiting
     CHECK(handoffs >= (uint64_t)rounds);
+    return 0;
+}
+
+// 3c. A request that waits in the queue while the server is busy lends the thread that took
+// the last message its class, until a receiver takes the next message
+static int test_queued_qos(void)
+{
+    int rx = port_create(0);
+    int tx = port_send_right(rx, 0);
+    CHECK(rx >= 0 && tx >= 0);
+    uint64_t lends = ports_stat("lends");
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        close(tx);
+        qos_set(0, QOS_BACKGROUND);
+        struct port_msg r = port_msg_init(0, NULL, 0);
+        if (port_recv(rx, &r, 0, 0) != 0) {
+            _exit(2);
+        }
+        // Busy with the first message: the request queued meanwhile lends its class
+        int32_t lent = 0;
+        for (uint64_t t0 = now_ns(); now_ns() - t0 < 2000000000ULL;) {
+            if (qos_get(0, QOS_GET_EFFECTIVE) == QOS_USER_INTERACTIVE) {
+                lent = 1;
+                break;
+            }
+        }
+        if (port_recv(rx, &r, 0, 0) != 0) {
+            _exit(3);
+        }
+        struct port_msg a = port_msg_init(r.id, &lent, sizeof(lent));
+        if (port_send(r.reply, &a, 0, 0) != 0) {
+            _exit(4);
+        }
+        _exit(qos_get(0, QOS_GET_EFFECTIVE) == QOS_BACKGROUND ? 0 : 5);
+    }
+    close(rx);
+    struct port_msg first = port_msg_init(1, NULL, 0);
+    CHECK(port_send(tx, &first, 0, 0) == 0);
+    struct timespec ts = {0, 50000000};
+    nanosleep(&ts, NULL); // The server has taken it and is busy
+    int32_t lent = -1;
+    struct port_msg req = port_msg_init(2, NULL, 0);
+    struct port_msg ans = port_msg_init(0, &lent, 0);
+    ans.capacity = sizeof(lent);
+    CHECK(qos_set(0, QOS_USER_INTERACTIVE) == 0);
+    CHECK(port_call(tx, &req, &ans, 0) == 0);
+    CHECK(qos_set(0, QOS_UNSPECIFIED) == 0);
+    close(tx);
+    CHECK(wait_child(pid) == 0);
+    CHECK(lent == 1);
+    CHECK(ports_stat("lends") > lends);
     return 0;
 }
 
@@ -465,7 +523,7 @@ static int test_names(void)
 
 int main(void)
 {
-    if (test_basic() || test_short() || test_round_trips() || test_call() || test_call_qos() || test_region() || test_names()) {
+    if (test_basic() || test_short() || test_round_trips() || test_call() || test_call_qos() || test_queued_qos() || test_region() || test_names()) {
         return 1;
     }
     printf("[TEST] port_test: PASS (messages, rights, short, calls, QoS, handoff, regions, names)\n");

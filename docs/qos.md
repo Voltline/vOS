@@ -106,16 +106,18 @@ telnetd). A name or leading a session no longer protects a process: `prctl(PR_SE
 
 ## Not done
 
-- QoS inheritance through futexes (PI or not); ports have it.
+- QoS inheritance through plain (non-PI) futexes: the kernel does not know who will wake a
+  plain futex waiter.
 - Throttling or I/O priority by class (macOS also throttles background I/O).
 - `SCHED_IDLE` still runs as `SCHED_OTHER`.
 
-## Known issue found while testing
+## sched_yield() and proc_lock
 
-A thread calling `sched_yield()` in a tight loop takes `proc_lock` so often that the other hart
-can wait on the lock for seconds under QEMU (seen with a `SCHED_FIFO` thread spinning on
-`sched_yield()` on hart 0: threads on hart 1 stopped making progress; the same happens without
-this change). `qos_test` spins without yielding.
+A thread calling `sched_yield()` in a tight loop used to take `proc_lock` so often that the
+other hart waited on the lock for seconds under QEMU. `sched_yield()` now returns without the
+lock when its hart's run queue is empty (nothing to yield to), going through the scheduler only
+every 64th time so that it may still steal work from a busier hart. `qos_test yield` checks that
+a 1 ms sleep on another hart stays prompt beside such a loop.
 
 ## Tests
 
@@ -123,3 +125,14 @@ this change). `qos_test` spins without yielding.
 bands, `SCHED_FIFO` beside ordinary threads, wake-up latency of a user-interactive thread among
 default-band hogs, and the interfaces (inheritance, per-thread nice, `sched_setattr()`, `/proc`,
 permissions). Arguments run parts: `interface`, `bands`, `crossing`, `nice`, `rt`, `latency`.
+
+## Inheritance through PI futexes and queued requests (Phase 28)
+
+- A thread waiting in `FUTEX_LOCK_PI` lends the lock's owner its effective class while it
+  waits; the loan ends when the waiter wakes (lock taken, signal, timeout) or the owner
+  unlocks. A thread that takes a lock others already wait for gets their loans. This is the QoS
+  side of the real-time priority inheritance that PI futexes already had (`qos_test pi`).
+- A port request queued while no receiver waits lends its class to the thread that took the
+  port's last message, which is most likely busy with it and will take this one next, until a
+  receiver takes the next message; then the request's own loan (above) applies. Counted as
+  `lends` in `/proc/vos/ports` (`port_test`).

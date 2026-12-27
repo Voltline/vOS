@@ -47,6 +47,13 @@ struct port {
     struct kmsg *head, *tail;
     struct vnode *name;      // Published node, referenced; protected by names_lock
     struct port *next_named; // names list
+    // The thread that last took a message (under lock), and the QoS class that queued requests
+    // lend it until a receiver takes the next message (under proc_lock)
+    struct process *last_rx;
+    int last_rx_tid;
+    struct process *lend_to;
+    int lend_tid;
+    uint8_t lend_qos;
 };
 
 enum right_kind { RIGHT_RECEIVE, RIGHT_SEND, RIGHT_ONCE };
@@ -64,7 +71,7 @@ struct right {
 };
 
 // For /proc/vos/ports
-static uint64_t stat_calls, stat_handoffs, stat_boosts;
+static uint64_t stat_calls, stat_handoffs, stat_boosts, stat_lends;
 
 static struct spinlock names_lock = SPINLOCK_INIT("port_names");
 static struct port *named;
@@ -81,18 +88,23 @@ static const void *recv_chan(const struct port *port)
 // Something a receiver waits for happened: a message, the last sender gone, the port destroyed.
 // With `handoff`, the sender is about to give up its hart (it waits for the answer, or it has
 // just answered), so a waiting receiver is handed it directly (sched_handoff_locked).
-static void wake_receivers(struct port *port, bool handoff)
+// Returns whether a receiver was waiting.
+static bool wake_receivers(struct port *port, bool handoff)
 {
+    bool woke = false;
     spin_lock(&proc_lock);
     if (handoff) {
-        if (sched_handoff_locked((uint64_t)(uintptr_t)recv_chan(port)) == 2) {
+        int h = sched_handoff_locked((uint64_t)(uintptr_t)recv_chan(port));
+        woke = h != 0;
+        if (h == 2) {
             __atomic_add_fetch(&stat_handoffs, 1, __ATOMIC_RELAXED);
         }
     } else {
-        sched_wakeup_locked((uint64_t)(uintptr_t)recv_chan(port));
+        woke = sched_wakeup_locked((uint64_t)(uintptr_t)recv_chan(port)) > 0;
     }
     sched_wakeup_io_locked(port);
     spin_unlock(&proc_lock);
+    return woke;
 }
 
 // The request a send-once right answers lends the receiving thread its QoS class, until the
@@ -130,6 +142,50 @@ static void unboost(struct right *once)
 }
 
 // ===== Objects =====
+
+// The loan of queued requests ends (proc_lock held)
+static void unlend_locked(struct port *port)
+{
+    if (port->lend_qos != 0) {
+        struct process *t = proc_find_task_locked(port->lend_tid);
+        if (t == port->lend_to) {
+            sched_qos_override_remove_locked(t, port->lend_qos);
+        }
+        port->lend_qos = 0;
+        port->lend_to = NULL;
+    }
+}
+
+// A request waits in the queue: the thread that took the last message, which will most likely
+// take this one when it is done with what it is doing, runs at least at the request's class
+// until a receiver takes the next message (port->lock held)
+static void lend(struct port *port, int qos)
+{
+    if (qos <= QOS_UNSPECIFIED || qos <= port->lend_qos || !port->last_rx) {
+        return;
+    }
+    spin_lock(&proc_lock);
+    struct process *t = proc_find_task_locked(port->last_rx_tid);
+    if (t == port->last_rx) {
+        unlend_locked(port);
+        sched_qos_override_add_locked(t, qos);
+        port->lend_to = t;
+        port->lend_tid = t->pid;
+        port->lend_qos = (uint8_t)qos;
+        __atomic_add_fetch(&stat_lends, 1, __ATOMIC_RELAXED);
+    }
+    spin_unlock(&proc_lock);
+}
+
+static void unlend(struct port *port)
+{
+    if (__atomic_load_n(&port->lend_qos, __ATOMIC_RELAXED) == 0) {
+        return;
+    }
+    spin_lock(&proc_lock);
+    unlend_locked(port);
+    spin_unlock(&proc_lock);
+}
 
 static void kmsg_free(struct kmsg *m)
 {
@@ -206,6 +262,7 @@ static void port_destroy(struct port *port)
     }
     port->head = port->tail = NULL;
     port->count = 0;
+    unlend(port);
     wake_receivers(port, false);
     spin_unlock(&port->lock);
     kmsg_free_list(queued);
@@ -429,7 +486,12 @@ static int enqueue(struct right *r, struct kmsg *m, int flags, uint64_t deadline
         if (r->kind == RIGHT_ONCE) {
             unboost(r); // Answered: the receiver goes back to its own class
         }
-        wake_receivers(port, call || r->kind == RIGHT_ONCE);
+        uint8_t qos = m->qos;
+        bool request = m->reply != NULL;
+        // With no receiver waiting, the request waits for one that is busy
+        if (!wake_receivers(port, call || r->kind == RIGHT_ONCE) && request) {
+            lend(port, qos);
+        }
     }
     spin_unlock(&port->lock);
     return err;
@@ -546,6 +608,9 @@ static int dequeue(struct port *port, const struct port_msg *um, bool want_short
                 port->tail = NULL;
             }
             port->count--;
+            port->last_rx = proc_current();
+            port->last_rx_tid = port->last_rx->pid;
+            unlend(port); // The receiver serves this one at its own class (deliver())
             proc_wakeup_io(port); // Room for a waiting sender
             if (m->post) {
                 struct kmsg *copy = spare;
@@ -1009,5 +1074,6 @@ size_t port_proc_status(char *buf, size_t cap)
     put_stat(buf, cap, &len, "calls ", __atomic_load_n(&stat_calls, __ATOMIC_RELAXED));
     put_stat(buf, cap, &len, "handoffs ", __atomic_load_n(&stat_handoffs, __ATOMIC_RELAXED));
     put_stat(buf, cap, &len, "boosts ", __atomic_load_n(&stat_boosts, __ATOMIC_RELAXED));
+    put_stat(buf, cap, &len, "lends ", __atomic_load_n(&stat_lends, __ATOMIC_RELAXED));
     return len;
 }
