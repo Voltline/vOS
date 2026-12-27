@@ -111,6 +111,7 @@ CORE_COMMANDS = [
     "/usr/vos/bin/anim_test",
     "/usr/vos/bin/vector_test",
     "/usr/vos/bin/sysctl_test",
+    "/usr/vos/bin/prefs_backend_test",
     "vlang_tool hello-vlang",
     "vlang_hello",
     "exit",
@@ -124,6 +125,7 @@ CORE_REQUIRED = [
     "[TEST] anim_test: PASS",
     "[TEST] vector_test: PASS",
     "[TEST] sysctl_test: PASS",
+    "[TEST] prefs_backend_test: PASS",
     "[TEST] visor_test: PASS",
     "[TEST] kit_test: PASS",
     "[TEST] ui_test: PASS",
@@ -1333,6 +1335,7 @@ SSH_REBOOT_REQUIRED = ["SSH_PERSIST=ok"]
 SOUND_COMMANDS = [
     (PROMPT, "test -c /dev/dsp && test -c /dev/mixer && echo DSP_DEV=ok\n"),
     (PROMPT, "/usr/vos/bin/sound_test\n"),
+    (PROMPT, "/usr/vos/bin/prefs_backend_test\n"),
     (PROMPT, "vsettings set volume 75 && vsettings get volume && vsettings set mute true && vsettings get mute && "
              "vsettings set mute false && vsettings set volume 100 && "
              "vplay /usr/share/vos/sounds/alert.wav && vplay /usr/share/vos/sounds/login.wav && echo SOUNDS_OK=1\n"),
@@ -1341,6 +1344,7 @@ SOUND_COMMANDS = [
     (PROMPT, "exit\n"),
 ]
 SOUND_REQUIRED = ["[INIT] VirtIO-snd ready:", "DSP_DEV=ok", "[TEST] sound_test: PASS",
+                  "[TEST] prefs_backend_test: PASS",
                   "SOUNDS_OK=1", "VPLAY_OK=1", "[TEST] sdl_audio: PASS (driver=vosdsp)"]
 
 # Kernel tracepoints (Phase 24, step 2): vtrace records a command and writes Chrome trace JSON.

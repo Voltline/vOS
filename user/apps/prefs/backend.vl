@@ -1,0 +1,697 @@
+// backend - vLang library wrapping Phase 30 Track E interfaces for System Settings panes.
+// Keeps UI threads responsive by returning (value, error) cleanly, never running interactive
+// prompts (non-root callers get an immediate error for root-only commands), and using short
+// per-request vsession connections.
+
+import os;
+import sys;
+import std;
+import proto;
+import settings;
+
+// /dev/mixer & /dev/dsp volume ioctls (user/include/vos_dsp.h)
+pub const VOSDSP_GET_VOLUME: u64 = 0x5624;
+pub const VOSDSP_SET_VOLUME: u64 = 0x5625;
+
+// /dev/fb0 display modes ioctl (user/include/vos_fb.h)
+pub const VOSFB_GET_MODES: u64 = 0x5614;
+pub const VOSFB_MAX_MODES: int = 16;
+pub const VOSFB_MODE_PREFERRED: u32 = 1;
+pub const VOSFB_MODE_CURRENT: u32 = 2;
+
+// Shared asset directories and control paths
+pub const SOUNDS_DIR = "/usr/share/vos/sounds";
+pub const PICTURES_DIR = "/usr/share/vos/pictures";
+pub const USER_PICTURES_DIR = "/var/lib/vos/users";
+pub const DEFAULT_SESSION_SOCK = "/run/vos-session";
+
+// vsession opcodes (docs/display-protocol.md)
+pub const SESS_LIST_USERS = 0;
+pub const SESS_CHANGE_PASSWORD = 8;
+pub const SESS_ADD_USER = 9;
+pub const SESS_DELETE_USER = 11;
+pub const SESS_SET_FULL_NAME = 12;
+pub const SESS_SET_USER_PICTURE = 13;
+
+pub const EV_USER = 0;
+pub const EV_SHOW_LOGIN = 3;
+pub const EV_USERS_DONE = 5;
+pub const EV_SESSION_ERROR = 6;
+pub const EV_OP_OK = 7;
+
+
+
+extern "C" func malloc(n: u64) -> rawptr<byte>;
+extern "C" func free(p: rawptr<byte>) -> void;
+
+struct DspVolume {
+    let volume: u32;
+    let mute: u32;
+}
+
+// ---- common helpers ----
+
+pub func is_root() -> bool {
+    return os.uid() == 0;
+}
+
+func require_root_cmd(action: string) -> error {
+    if (os.uid() != 0) { return error(f"{action}: requires root"); }
+    return nil;
+}
+
+func ends_with(s: string, suffix: string) -> bool {
+    if (s.len() < suffix.len()) { return false; }
+    return s.substr(s.len() - suffix.len(), suffix.len()) == suffix;
+}
+
+func parse_bool_str(s: string, fallback: bool) -> bool {
+    let low = s.trim().to_lower();
+    if (low == "true" || low == "1" || low == "yes" || low == "on") { return true; }
+    if (low == "false" || low == "0" || low == "no" || low == "off") { return false; }
+    return fallback;
+}
+
+func parse_int_or(s: string, fallback: int) -> int {
+    let t = s.trim();
+    if (t.len() == 0) { return fallback; }
+    let v, err = parse_int(t);
+    if (err != nil) { return fallback; }
+    return int(v);
+}
+
+func parse_i64_or(s: string, fallback: i64) -> i64 {
+    let t = s.trim();
+    if (t.len() == 0) { return fallback; }
+    let v, err = parse_int(t);
+    if (err != nil) { return fallback; }
+    return v;
+}
+
+func sort_strings(list: vector<string>) -> vector<string> {
+    if (list.len() < 2) { return list; }
+    let left: vector<string> = [];
+    let right: vector<string> = [];
+    let mid = list.len() / 2;
+    for (let i = 0; i < list.len(); i += 1) {
+        if (i < mid) { left.push(list[i]); } else { right.push(list[i]); }
+    }
+    left = sort_strings(left);
+    right = sort_strings(right);
+    let out: vector<string> = [];
+    let i = 0;
+    let j = 0;
+    while (i < left.len() || j < right.len()) {
+        if (j == right.len() || (i < left.len() && left[i] < right[j])) {
+            out.push(left[i]);
+            i += 1;
+        } else {
+            out.push(right[j]);
+            j += 1;
+        }
+    }
+    return out;
+}
+
+// Parses newline-delimited "key=value" output (vsysctl, desktop.conf)
+pub func parse_kv(text: string) -> map<string, string> {
+    let out = map<string, string>();
+    for line in text.split("\n") {
+        let l = line.trim();
+        if (l.len() == 0 || l.substr(0, 1) == "#") { continue; }
+        let parts = l.split("=");
+        if (parts.len() < 2) { continue; }
+        let key = parts[0].trim();
+        let val = l.substr(parts[0].len() + 1, l.len() - parts[0].len() - 1).trim();
+        if (key.len() > 0) { out[key] = val; }
+    }
+    return out;
+}
+
+// Parses space-separated "key=value" tokens on a single line (launchctl list --kv)
+pub func parse_kv_line(line: string) -> map<string, string> {
+    let out = map<string, string>();
+    for tok in line.trim().split(" ") {
+        let t = tok.trim();
+        if (t.len() == 0) { continue; }
+        let parts = t.split("=");
+        if (parts.len() < 2) { continue; }
+        let key = parts[0].trim();
+        let val = t.substr(parts[0].len() + 1, t.len() - parts[0].len() - 1).trim();
+        if (key.len() > 0) { out[key] = val; }
+    }
+    return out;
+}
+
+func run_output(cmd: vector<string>) -> (string, error) {
+    return os.output(cmd);
+}
+
+func map_get(m: map<string, string>, key: string, fallback: string) -> string {
+    if (m.contains(key)) { return m[key]; }
+    return fallback;
+}
+
+// ---- Sound (/dev/mixer, vsettings, /usr/share/vos/sounds) ----
+
+pub class SoundState {
+    let volume: int;
+    let mute: bool;
+    let available: bool;
+
+    SoundState(volume: int, mute: bool, available: bool) {
+        this.volume = volume;
+        this.mute = mute;
+        this.available = available;
+    }
+}
+
+func open_mixer() -> (os.File, error) {
+    let f, err = os.open("/dev/mixer", "r+");
+    if (err == nil) { return f, nil; }
+    return os.open("/dev/dsp", "r+");
+}
+
+pub func sound_get() -> (SoundState, error) {
+    let f, err = open_mixer();
+    if (err == nil) {
+        let v = DspVolume(volume: u32(100), mute: u32(0));
+        let ierr: error = nil;
+        unsafe {
+            let _, e = sys.ioctl(f.fd(), VOSDSP_GET_VOLUME, addr_of(v).addr());
+            ierr = e;
+        }
+        f.close();
+        if (ierr == nil) {
+            return new SoundState(int(v.volume), v.mute != u32(0), true), nil;
+        }
+    }
+    let conf = settings.load(os.env("HOME"));
+    let vol = parse_int_or(map_get(conf, "volume", "100"), 100);
+    if (vol < 0) { vol = 0; }
+    if (vol > 100) { vol = 100; }
+    let mute = parse_bool_str(map_get(conf, "mute", "false"), false);
+    return new SoundState(vol, mute, false), nil;
+}
+
+pub func sound_set(volume: int, mute: bool) -> (SoundState, error) {
+    if (volume < 0 || volume > 100) {
+        return nil, error(f"invalid volume {volume} (expected 0..100)");
+    }
+    let mute_str = "false";
+    if (mute) { mute_str = "true"; }
+    let _, e1 = run_output(["/usr/bin/vsettings", "set", "volume", f"{volume}"]);
+    if (e1 != nil) { return nil, e1; }
+    let _, e2 = run_output(["/usr/bin/vsettings", "set", "mute", mute_str]);
+    if (e2 != nil) { return nil, e2; }
+    let f, ferr = open_mixer();
+    if (ferr == nil) {
+        let m_u32: u32 = 0;
+        if (mute) { m_u32 = 1; }
+        let v = DspVolume(volume: u32(volume), mute: m_u32);
+        unsafe { let _, _ = sys.ioctl(f.fd(), VOSDSP_SET_VOLUME, addr_of(v).addr()); }
+        f.close();
+        return new SoundState(volume, mute, true), nil;
+    }
+    return new SoundState(volume, mute, false), nil;
+}
+
+pub func list_sounds() -> (vector<string>, error) {
+    let names = try os.list_dir(SOUNDS_DIR);
+    let out: vector<string> = [];
+    for n in names {
+        if (ends_with(n.to_lower(), ".wav")) { out.push(n); }
+    }
+    return sort_strings(out), nil;
+}
+
+pub func play_sound(name_or_path: string) -> error {
+    if (name_or_path.len() == 0) { return error("empty sound name"); }
+    let path = name_or_path;
+    if (path.substr(0, 1) != "/") {
+        if (!ends_with(path.to_lower(), ".wav")) { path = f"{path}.wav"; }
+        path = f"{SOUNDS_DIR}/{path}";
+    }
+    let _, err = os.start(["/usr/bin/vplay", path], nil, nil);
+    return err;
+}
+
+// ---- Display modes (/dev/fb0 VOSFB_GET_MODES) ----
+
+pub class DisplayMode {
+    let width: int;
+    let height: int;
+    let preferred: bool;
+    let current: bool;
+
+    DisplayMode(width: int, height: int, preferred: bool, current: bool) {
+        this.width = width;
+        this.height = height;
+        this.preferred = preferred;
+        this.current = current;
+    }
+}
+
+pub func display_modes() -> (vector<DisplayMode>, error) {
+    let f = try os.open("/dev/fb0", "r");
+    defer f.close();
+    // struct vosfb_modes: u32 count, u32 reserved, struct vosfb_mode modes[16] (3 * u32 each) = 200 bytes
+    let ptr: rawptr<byte> = nil;
+    let err: error = nil;
+    let out: vector<DisplayMode> = [];
+    unsafe {
+        ptr = malloc(u64(200));
+        let sp = ptr.as_span(200);
+        for (let i = 0; i < 200; i += 1) { sp[i] = byte(0); }
+        let _, e = sys.ioctl(f.fd(), VOSFB_GET_MODES, ptr.addr());
+        err = e;
+        if (err == nil) {
+            let count = int(sp.read_u32(0));
+            if (count < 0) { count = 0; }
+            if (count > VOSFB_MAX_MODES) { count = VOSFB_MAX_MODES; }
+            for (let i = 0; i < count; i += 1) {
+                let base = 8 + i * 12;
+                let w = int(sp.read_u32(base));
+                let h = int(sp.read_u32(base + 4));
+                let flags = sp.read_u32(base + 8);
+                out.push(new DisplayMode(w, h, (flags & VOSFB_MODE_PREFERRED) != u32(0), (flags & VOSFB_MODE_CURRENT) != u32(0)));
+            }
+        }
+        free(ptr);
+    }
+    if (err != nil) { return vector<DisplayMode>(), err; }
+    return out, nil;
+}
+
+// ---- Date, Hostname, Timezone, NTP ----
+
+pub class DateInfo {
+    let epoch: i64;
+    let iso: string;
+
+    DateInfo(epoch: i64, iso: string) {
+        this.epoch = epoch;
+        this.iso = iso;
+    }
+}
+
+pub func date_get() -> (DateInfo, error) {
+    let out = try run_output(["/usr/bin/vsysctl", "date"]);
+    let kv = parse_kv(out);
+    return new DateInfo(parse_i64_or(map_get(kv, "epoch", "0"), 0), map_get(kv, "iso", "")), nil;
+}
+
+pub func date_set(spec: string) -> (DateInfo, error) {
+    try require_root_cmd("date set");
+    let out = try run_output(["/usr/bin/vsysctl", "date", "set", spec]);
+    let kv = parse_kv(out);
+    return new DateInfo(parse_i64_or(map_get(kv, "epoch", "0"), 0), map_get(kv, "iso", "")), nil;
+}
+
+pub func hostname_get() -> (string, error) {
+    let out = try run_output(["/usr/bin/vsysctl", "hostname"]);
+    let kv = parse_kv(out);
+    return map_get(kv, "hostname", ""), nil;
+}
+
+pub func hostname_set(name: string) -> (string, error) {
+    try require_root_cmd("hostname set");
+    let out = try run_output(["/usr/bin/vsysctl", "hostname", "set", name]);
+    let kv = parse_kv(out);
+    return map_get(kv, "hostname", name), nil;
+}
+
+pub func timezone_get() -> (string, error) {
+    let out = try run_output(["/usr/bin/vsettings", "tz"]);
+    return out.trim(), nil;
+}
+
+pub func timezone_set(zone: string) -> (string, error) {
+    let _, err = run_output(["/usr/bin/vsettings", "tz", zone]);
+    if (err != nil) { return "", err; }
+    return timezone_get();
+}
+
+pub class NtpState {
+    let enabled: bool;
+    let server: string;
+    let state: string;
+    let last_sync: i64;
+
+    NtpState(enabled: bool, server: string, state: string, last_sync: i64) {
+        this.enabled = enabled;
+        this.server = server;
+        this.state = state;
+        this.last_sync = last_sync;
+    }
+}
+
+pub func ntp_get() -> (NtpState, error) {
+    let out = try run_output(["/usr/bin/vsysctl", "ntp"]);
+    let kv = parse_kv(out);
+    return new NtpState(
+        parse_bool_str(map_get(kv, "enabled", "false"), false),
+        map_get(kv, "server", "pool.ntp.org"),
+        map_get(kv, "state", "unknown"),
+        parse_i64_or(map_get(kv, "last_sync", "0"), 0)
+    ), nil;
+}
+
+pub func ntp_set(enabled: bool, server: string) -> (NtpState, error) {
+    try require_root_cmd("ntp set");
+    let cmd = ["/usr/bin/vsysctl", "ntp", "off"];
+    if (enabled) {
+        if (server.trim().len() > 0) {
+            cmd = ["/usr/bin/vsysctl", "ntp", "on", server.trim()];
+        } else {
+            cmd = ["/usr/bin/vsysctl", "ntp", "on"];
+        }
+    }
+    let _ = try run_output(cmd);
+    return ntp_get();
+}
+
+// ---- Network ----
+
+pub class NetInfo {
+    let iface: string;
+    let up: bool;
+    let mode: string;
+    let addr: string;
+    let netmask: string;
+    let prefix: int;
+    let gateway: string;
+    let mac: string;
+    let mtu: int;
+    let lo_up: bool;
+    let lo_addr: string;
+    let lo_prefix: int;
+    let dns: vector<string>;
+}
+
+func net_from_kv(kv: map<string, string>) -> NetInfo {
+    let n = new NetInfo();
+    n.iface = map_get(kv, "iface", "eth0");
+    n.up = parse_bool_str(map_get(kv, "eth0.up", "false"), false);
+    n.mode = map_get(kv, "eth0.mode", "dhcp");
+    n.addr = map_get(kv, "eth0.addr", "");
+    n.netmask = map_get(kv, "eth0.netmask", "");
+    n.prefix = parse_int_or(map_get(kv, "eth0.prefix", "0"), 0);
+    n.gateway = map_get(kv, "eth0.gateway", "");
+    n.mac = map_get(kv, "eth0.mac", "");
+    n.mtu = parse_int_or(map_get(kv, "eth0.mtu", "0"), 0);
+    n.lo_up = parse_bool_str(map_get(kv, "lo.up", "false"), false);
+    n.lo_addr = map_get(kv, "lo.addr", "127.0.0.1");
+    n.lo_prefix = parse_int_or(map_get(kv, "lo.prefix", "8"), 8);
+    n.dns = [];
+    let dns_raw = map_get(kv, "dns", "").trim();
+    if (dns_raw.len() > 0) {
+        for part in dns_raw.split(",") {
+            let s = part.trim();
+            if (s.len() > 0) { n.dns.push(s); }
+        }
+    }
+    return n;
+}
+
+pub func net_show() -> (NetInfo, error) {
+    let out = try run_output(["/usr/bin/vsysctl", "net", "show"]);
+    return net_from_kv(parse_kv(out)), nil;
+}
+
+pub func net_dhcp(iface: string) -> (NetInfo, error) {
+    try require_root_cmd("net dhcp");
+    let out = try run_output(["/usr/bin/vsysctl", "net", "dhcp", iface]);
+    return net_from_kv(parse_kv(out)), nil;
+}
+
+pub func net_static(iface: string, cidr: string, gw: string) -> (NetInfo, error) {
+    try require_root_cmd("net static");
+    let cmd = ["/usr/bin/vsysctl", "net", "static", iface, cidr];
+    if (gw.trim().len() > 0) { cmd.push(gw.trim()); }
+    let out = try run_output(cmd);
+    return net_from_kv(parse_kv(out)), nil;
+}
+
+pub func net_dns(servers: vector<string>) -> (vector<string>, error) {
+    try require_root_cmd("net dns");
+    if (servers.len() == 0) { return vector<string>(), error("at least one DNS server required"); }
+    let cmd = ["/usr/bin/vsysctl", "net", "dns"];
+    for s in servers {
+        let t = s.trim();
+        if (t.len() > 0) { cmd.push(t); }
+    }
+    let out = try run_output(cmd);
+    let kv = parse_kv(out);
+    let res: vector<string> = [];
+    let raw = map_get(kv, "dns", "").trim();
+    if (raw.len() > 0) {
+        for part in raw.split(",") {
+            let s = part.trim();
+            if (s.len() > 0) { res.push(s); }
+        }
+    }
+    return res, nil;
+}
+
+// ---- Storage (vsysctl storage) ----
+
+pub class MountInfo {
+    let target: string;
+    let device: string;
+    let fstype: string;
+    let total_kb: i64;
+    let used_kb: i64;
+    let avail_kb: i64;
+    let files: i64;
+    let files_free: i64;
+}
+
+pub func storage_list() -> (vector<MountInfo>, error) {
+    let out = try run_output(["/usr/bin/vsysctl", "storage"]);
+    let kv = parse_kv(out);
+    let count = parse_int_or(map_get(kv, "mount.count", "0"), 0);
+    let list: vector<MountInfo> = [];
+    for (let i = 0; i < count; i += 1) {
+        let p = f"mount.{i}.";
+        let m = new MountInfo();
+        m.target = map_get(kv, p + "target", "");
+        m.device = map_get(kv, p + "device", "");
+        m.fstype = map_get(kv, p + "fstype", "");
+        m.total_kb = parse_i64_or(map_get(kv, p + "total_kb", "0"), 0);
+        m.used_kb = parse_i64_or(map_get(kv, p + "used_kb", "0"), 0);
+        m.avail_kb = parse_i64_or(map_get(kv, p + "avail_kb", "0"), 0);
+        m.files = parse_i64_or(map_get(kv, p + "files", "0"), 0);
+        m.files_free = parse_i64_or(map_get(kv, p + "files_free", "0"), 0);
+        list.push(m);
+    }
+    return list, nil;
+}
+
+// ---- Services (launchctl) ----
+
+pub class ServiceInfo {
+    let name: string;
+    let state: string;
+    let pid: int;
+    let restarts: int;
+    let mode: string;
+    let enabled: bool;
+}
+
+pub func services_list() -> (vector<ServiceInfo>, error) {
+    let out = try run_output(["/usr/bin/launchctl", "list", "--kv"]);
+    let list: vector<ServiceInfo> = [];
+    for line in out.split("\n") {
+        let l = line.trim();
+        if (l.len() == 0) { continue; }
+        let kv = parse_kv_line(l);
+        if (!kv.contains("name")) { continue; }
+        let s = new ServiceInfo();
+        s.name = map_get(kv, "name", "");
+        s.state = map_get(kv, "state", "unknown");
+        s.pid = parse_int_or(map_get(kv, "pid", "0"), 0);
+        s.restarts = parse_int_or(map_get(kv, "restarts", "0"), 0);
+        s.mode = map_get(kv, "mode", "");
+        s.enabled = parse_bool_str(map_get(kv, "enabled", "false"), false);
+        list.push(s);
+    }
+    return list, nil;
+}
+
+pub func service_start(name: string) -> (string, error) {
+    try require_root_cmd("service start");
+    return run_output(["/usr/bin/launchctl", "start", name]);
+}
+
+pub func service_stop(name: string) -> (string, error) {
+    try require_root_cmd("service stop");
+    return run_output(["/usr/bin/launchctl", "stop", name]);
+}
+
+// ---- Users & Autologin (vsession + vsettings) ----
+
+pub class UserInfo {
+    let uid: int;
+    let name: string;
+    let full_name: string;
+    let logged_in: bool;
+
+    UserInfo(uid: int, name: string, full_name: string, logged_in: bool) {
+        this.uid = uid;
+        this.name = name;
+        this.full_name = full_name;
+        this.logged_in = logged_in;
+    }
+}
+
+pub class SessionClient {
+    let sock_path: string;
+
+    SessionClient(sock_path: string) {
+        if (sock_path.len() == 0) { this.sock_path = DEFAULT_SESSION_SOCK; }
+        else { this.sock_path = sock_path; }
+    }
+
+    func connect() -> (int, error) {
+        return sys.unix_connect(this.sock_path, sys.SOCK_SEQPACKET);
+    }
+
+    func recv_msg(fd: int, timeout_ms: int) -> (proto.Reader, error) {
+        let fds: vector<sys.PollFd> = [sys.PollFd(fd: fd, events: sys.POLLIN, revents: 0)];
+        let ready, perr = sys.poll(fds.span(), timeout_ms);
+        if (perr != nil) { return nil, perr; }
+        if (ready <= 0) { return nil, error("vsession: timed out waiting for reply"); }
+        let buf = vector<byte>(proto.MAX_MESSAGE, byte(0));
+        let n, rerr = sys.read(fd, buf.span());
+        if (rerr != nil) { return nil, rerr; }
+        if (n < proto.HEADER) { return nil, error("vsession: short reply"); }
+        let rd = new proto.Reader(buf, int(n));
+        if (rd.bad) { return nil, error("vsession: malformed reply"); }
+        return rd, nil;
+    }
+
+    func request_op(m: proto.Message) -> (int, error) {
+        let fd = try this.connect();
+        defer { let _ = sys.close(fd); }
+        try m.send(fd);
+        for (let tries = 0; tries < 8; tries += 1) {
+            let rd = try this.recv_msg(fd, 2500);
+            if (rd.opcode == EV_SHOW_LOGIN) { continue; }
+            if (rd.opcode == EV_OP_OK) {
+                let uid = rd.next_int();
+                return uid, nil;
+            }
+            if (rd.opcode == EV_SESSION_ERROR) {
+                let code = rd.next_int();
+                let msg = rd.next_text();
+                return 0, error(f"vsession error {code}: {msg}");
+            }
+        }
+        return 0, error("vsession: unexpected reply sequence");
+    }
+
+    func list_users() -> (vector<UserInfo>, error) {
+        let fd = try this.connect();
+        defer { let _ = sys.close(fd); }
+        let m = new proto.Message(1, SESS_LIST_USERS);
+        try m.send(fd);
+        let users: vector<UserInfo> = [];
+        for (let i = 0; i < 128; i += 1) {
+            let rd = try this.recv_msg(fd, 2500);
+            if (rd.opcode == EV_USERS_DONE) { return users, nil; }
+            if (rd.opcode == EV_USER) {
+                let uid = rd.next_int();
+                let logged = rd.next_int() != 0;
+                let name = rd.next_text();
+                let full = rd.next_text();
+                if (!rd.bad) { users.push(new UserInfo(uid, name, full, logged)); }
+            } else if (rd.opcode == EV_SESSION_ERROR) {
+                let code = rd.next_int();
+                let msg = rd.next_text();
+                return users, error(f"vsession error {code}: {msg}");
+            }
+        }
+        return users, error("vsession: too many user entries");
+    }
+
+    func add_user(name: string, full_name: string, password: string) -> (int, error) {
+        let m = new proto.Message(1, SESS_ADD_USER).text(name).text(full_name).text(password);
+        return this.request_op(m);
+    }
+
+    func delete_user(name: string, remove_home: bool) -> (int, error) {
+        let rh = 0;
+        if (remove_home) { rh = 1; }
+        let m = new proto.Message(1, SESS_DELETE_USER).text(name).arg(rh);
+        return this.request_op(m);
+    }
+
+    func set_full_name(name: string, full_name: string) -> (int, error) {
+        let m = new proto.Message(1, SESS_SET_FULL_NAME).text(name).text(full_name);
+        return this.request_op(m);
+    }
+
+    func set_picture(name: string, src_path: string) -> (int, error) {
+        let m = new proto.Message(1, SESS_SET_USER_PICTURE).text(name).text(src_path);
+        return this.request_op(m);
+    }
+
+    func change_password(old_pw: string, new_pw: string) -> (int, error) {
+        let m = new proto.Message(1, SESS_CHANGE_PASSWORD).text(old_pw).text(new_pw);
+        return this.request_op(m);
+    }
+}
+
+pub func users_list() -> (vector<UserInfo>, error) {
+    let c = new SessionClient(DEFAULT_SESSION_SOCK);
+    return c.list_users();
+}
+
+pub func user_add(name: string, full_name: string, password: string) -> (int, error) {
+    let c = new SessionClient(DEFAULT_SESSION_SOCK);
+    return c.add_user(name, full_name, password);
+}
+
+pub func user_delete(name: string, remove_home: bool) -> (int, error) {
+    let c = new SessionClient(DEFAULT_SESSION_SOCK);
+    return c.delete_user(name, remove_home);
+}
+
+pub func user_set_full_name(name: string, full_name: string) -> (int, error) {
+    let c = new SessionClient(DEFAULT_SESSION_SOCK);
+    return c.set_full_name(name, full_name);
+}
+
+pub func user_set_picture(name: string, src_path: string) -> (int, error) {
+    let c = new SessionClient(DEFAULT_SESSION_SOCK);
+    return c.set_picture(name, src_path);
+}
+
+pub func user_change_password(old_pw: string, new_pw: string) -> (int, error) {
+    let c = new SessionClient(DEFAULT_SESSION_SOCK);
+    return c.change_password(old_pw, new_pw);
+}
+
+pub func list_pictures() -> (vector<string>, error) {
+    let names = try os.list_dir(PICTURES_DIR);
+    let out: vector<string> = [];
+    for n in names {
+        if (ends_with(n.to_lower(), ".vicon")) { out.push(n); }
+    }
+    return sort_strings(out), nil;
+}
+
+pub func autologin_get() -> (string, error) {
+    let text, err = os.read_file("/etc/vos/desktop.conf");
+    if (err != nil) { return "", err; }
+    let kv = parse_kv(text);
+    return map_get(kv, "autologin", "").trim(), nil;
+}
+
+pub func autologin_set(user: string) -> (string, error) {
+    try require_root_cmd("autologin set");
+    let _, err = run_output(["/usr/bin/vsettings", "set", "--system", "autologin", user.trim()]);
+    if (err != nil) { return "", err; }
+    return autologin_get();
+}

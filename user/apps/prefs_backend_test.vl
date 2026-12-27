@@ -1,0 +1,182 @@
+// prefs_backend_test - exercises user/apps/prefs/backend.vl across sound, display modes,
+// vsysctl (date/hostname/ntp/net/storage), launchctl, vsession users, pictures, and autologin.
+
+import os;
+import std;
+import backend;
+
+func fail(msg: string) -> int {
+    eprintln("prefs_backend_test: FAIL:", msg);
+    return 1;
+}
+
+func run() -> error {
+    // 1. Key=value parsers
+    let kv = backend.parse_kv("# comment\nalpha=1\nbeta=hello=world\n\n");
+    if (kv["alpha"] != "1" || kv["beta"] != "hello=world") {
+        return error("parse_kv mismatch");
+    }
+    let kl = backend.parse_kv_line("name=telnetd state=running pid=12 restarts=0 mode=keepalive enabled=true");
+    if (kl["name"] != "telnetd" || kl["state"] != "running" || kl["enabled"] != "true") {
+        return error("parse_kv_line mismatch");
+    }
+
+    // 2. Sound state, round-trip, and asset listing
+    let s0 = try backend.sound_get();
+    if (s0.volume < 0 || s0.volume > 100) {
+        return error(f"sound volume out of range: {s0.volume}");
+    }
+    let s1 = try backend.sound_set(80, false);
+    if (s1.volume != 80 || s1.mute) {
+        return error("sound_set(80, false) mismatch");
+    }
+    let s2 = try backend.sound_get();
+    if (s2.volume != 80 || s2.mute) {
+        return error("sound_get after set mismatch");
+    }
+    let _ = try backend.sound_set(100, false);
+    let sounds = try backend.list_sounds();
+    let saw_alert = false;
+    let saw_login = false;
+    for sn in sounds {
+        if (sn == "alert.wav") { saw_alert = true; }
+        if (sn == "login.wav") { saw_login = true; }
+    }
+    if (!saw_alert || !saw_login) {
+        return error("missing alert.wav or login.wav in /usr/share/vos/sounds");
+    }
+
+    // 3. Display modes (when /dev/fb0 is attached)
+    let modes, merr = backend.display_modes();
+    if (merr == nil) {
+        if (modes.len() < 2) { return error("expected >= 2 display modes"); }
+        if (!modes[0].preferred) { return error("modes[0] must be preferred"); }
+        let cur = 0;
+        for m in modes {
+            if (m.current) { cur += 1; }
+        }
+        if (cur != 1) { return error(f"expected 1 current display mode, got {cur}"); }
+    }
+
+    // 4. Date, hostname, timezone, NTP, network, storage
+    let d = try backend.date_get();
+    if (d.iso.len() == 0) { return error("empty date iso"); }
+    let hn = try backend.hostname_get();
+    if (hn.len() == 0) { return error("empty hostname"); }
+    let tz = try backend.timezone_get();
+    if (tz.len() == 0) { return error("empty timezone"); }
+    let ntp = try backend.ntp_get();
+    if (ntp.server.len() == 0) { return error("empty ntp server"); }
+    let net = try backend.net_show();
+    if (net.lo_addr != "127.0.0.1" || net.iface != "eth0") {
+        return error(f"unexpected net_show: iface={net.iface} lo={net.lo_addr}");
+    }
+    let mounts = try backend.storage_list();
+    let saw_root = false;
+    for m in mounts {
+        if (m.target == "/" && m.total_kb > 0) { saw_root = true; }
+    }
+    if (!saw_root) { return error("root mount missing or zero size"); }
+
+    // 5. Services (launchctl list --kv, stop/start)
+    let svcs = try backend.services_list();
+    let saw_telnetd = false;
+    for sv in svcs {
+        if (sv.name == "telnetd") { saw_telnetd = true; }
+    }
+    if (!saw_telnetd) { return error("telnetd missing from services_list()"); }
+    let _ = try backend.service_stop("telnetd");
+    let _ = try backend.service_start("telnetd");
+
+    // 6. SessionClient against a temporary vsession daemon
+    let sock = "/tmp/prefs-be-test.sock";
+    let _ = os.remove(sock);
+    let proc = try os.start(["/usr/sbin/vsession", "--socket", sock, "--no-display", "--no-spawn"], nil, nil);
+    let ready = false;
+    for (let i = 0; i < 60; i += 1) {
+        if (os.exists(sock)) { ready = true; break; }
+        std.sleep_ms(25);
+    }
+    if (!ready) {
+        let _ = proc.kill(15);
+        let _, _ = proc.wait();
+        return error("temp vsession socket did not appear");
+    }
+    let sc = new backend.SessionClient(sock);
+    let users, uerr = sc.list_users();
+    if (uerr != nil || users.len() < 2) {
+        let _ = proc.kill(15);
+        let _, _ = proc.wait();
+        let _ = os.remove(sock);
+        return error("list_users failed");
+    }
+    let uid, aerr = sc.add_user("pbetest", "Backend Test", "pw1234");
+    if (aerr != nil || uid < 1001) {
+        let _ = proc.kill(15);
+        let _, _ = proc.wait();
+        let _ = os.remove(sock);
+        return error(f"add_user failed: {aerr}");
+    }
+    let _, ferr = sc.set_full_name("pbetest", "Backend Renamed");
+    if (ferr != nil) {
+        let _ = proc.kill(15);
+        let _, _ = proc.wait();
+        let _ = os.remove(sock);
+        return error(f"set_full_name failed: {ferr}");
+    }
+    let users2, u2err = sc.list_users();
+    let saw_renamed = false;
+    if (u2err == nil) {
+        for u in users2 {
+            if (u.name == "pbetest" && u.full_name == "Backend Renamed") { saw_renamed = true; }
+        }
+    }
+    if (!saw_renamed) {
+        let _ = proc.kill(15);
+        let _, _ = proc.wait();
+        let _ = os.remove(sock);
+        return error("full name update not reflected in list_users");
+    }
+    let _, perr = sc.set_picture("pbetest", "/usr/share/vos/pictures/planet.vicon");
+    if (perr != nil || !os.exists("/var/lib/vos/users/pbetest.vicon")) {
+        let _ = proc.kill(15);
+        let _, _ = proc.wait();
+        let _ = os.remove(sock);
+        return error(f"set_picture failed: {perr}");
+    }
+    let _, cerr = sc.set_picture("pbetest", "");
+    if (cerr != nil || os.exists("/var/lib/vos/users/pbetest.vicon")) {
+        let _ = proc.kill(15);
+        let _, _ = proc.wait();
+        let _ = os.remove(sock);
+        return error(f"clear picture failed: {cerr}");
+    }
+    let _, derr = sc.delete_user("pbetest", true);
+    if (derr != nil || os.exists("/home/pbetest")) {
+        let _ = proc.kill(15);
+        let _, _ = proc.wait();
+        let _ = os.remove(sock);
+        return error(f"delete_user failed: {derr}");
+    }
+    let _ = proc.kill(15);
+    let _, _ = proc.wait();
+    let _ = os.remove(sock);
+
+    // 7. Built-in pictures & autologin round-trip
+    let pics = try backend.list_pictures();
+    if (pics.len() < 8) { return error(f"expected >= 8 pictures, got {pics.len()}"); }
+    let orig_auto = try backend.autologin_get();
+    let a1 = try backend.autologin_set("vos");
+    if (a1 != "vos") { return error(f"autologin_set failed: {a1}"); }
+    let a2 = try backend.autologin_set(orig_auto);
+    if (a2 != orig_auto) { return error("autologin restore failed"); }
+
+    return nil;
+}
+
+func main() -> int {
+    let err = run();
+    if (err != nil) { return fail(f"{err}"); }
+    println("[TEST] prefs_backend_test: PASS");
+    return 0;
+}

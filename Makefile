@@ -126,6 +126,7 @@ USER_VSNTPD_ELF     := $(BUILD_DIR)/user_vsntpd.elf
 USER_SYSCTL_TEST_ELF := $(BUILD_DIR)/user_sysctl_test.elf
 USER_VFILES_ELF     := $(BUILD_DIR)/user_vfiles.elf
 USER_VPREFS_ELF     := $(BUILD_DIR)/user_vprefs.elf
+USER_PREFS_BACKEND_TEST_ELF := $(BUILD_DIR)/user_prefs_backend_test.elf
 USER_ANIM_TEST_ELF  := $(BUILD_DIR)/user_anim_test.elf
 USER_VECTOR_TEST_ELF := $(BUILD_DIR)/user_vector_test.elf
 USER_VEDIT_ELF      := $(BUILD_DIR)/user_vedit.elf
@@ -390,6 +391,7 @@ USER_ELFS := \
 	$(USER_SYSCTL_TEST_ELF) \
 	$(USER_VFILES_ELF) \
 	$(USER_VPREFS_ELF) \
+	$(USER_PREFS_BACKEND_TEST_ELF) \
 	$(USER_ANIM_TEST_ELF) \
 	$(USER_VECTOR_TEST_ELF) \
 	$(USER_VEDIT_ELF) \
@@ -776,6 +778,10 @@ $(USER_VFILES_ELF): $(USER_DIR)/apps/vfiles.vl $(VOS_CAP_FFI_OBJ) $(DISPLAY_SRC)
 $(USER_VPREFS_ELF): $(USER_DIR)/apps/vprefs.vl $(VISOR_SRC) $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
 	$(VLANG_VOS) -I $(USER_DIR)/visor -I $(USER_DIR)/display $(USER_DIR)/apps/vprefs.vl -o $@ -lvosdisplay -lfreetype
+
+$(USER_PREFS_BACKEND_TEST_ELF): $(USER_DIR)/apps/prefs_backend_test.vl $(USER_DIR)/apps/prefs/backend.vl $(USER_DIR)/display/proto.vl $(USER_DIR)/display/settings.vl $(VLANGRT_LIB) $(VLANGC)
+	@mkdir -p $(dir $@)
+	$(VLANG_VOS) -I $(USER_DIR)/apps/prefs -I $(USER_DIR)/display $(USER_DIR)/apps/prefs_backend_test.vl -o $@
 
 $(USER_VECTOR_TEST_ELF): $(USER_DIR)/apps/vector_test.vl $(DISPLAY_SRC) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
@@ -1223,6 +1229,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) $(USER_DIR)/bundles/Lens.app/Info toolchai
 		--file /usr/vos/bin/sysctl_test=$(USER_SYSCTL_TEST_ELF) \
 		--file /usr/bin/vfiles=$(USER_VFILES_ELF) \
 		--file /usr/bin/vprefs=$(USER_VPREFS_ELF) \
+		--file /usr/vos/bin/prefs_backend_test=$(USER_PREFS_BACKEND_TEST_ELF) \
 		--file /usr/vos/bin/anim_test=$(USER_ANIM_TEST_ELF) \
 		--file /usr/vos/bin/vector_test=$(USER_VECTOR_TEST_ELF) \
 		--file /usr/include/vos_anim.h=$(USER_DIR)/include/vos_anim.h \
