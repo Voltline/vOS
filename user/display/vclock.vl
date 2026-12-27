@@ -1,79 +1,104 @@
 // vclock - an analog clock in a window: a white face with hour marks, hands, and a red second
-// hand, with the date below. Usage: vclock [--seconds N] (quit after N seconds, for tests)
+// hand, with the date below. A Visor program: the face is a view that draws itself, the date a
+// text bound to state. Usage: vclock [--seconds N] (quit after N seconds, for tests)
 
 import os;
 import std;
-import display;
-import proto;
-import text;
-import paint;
 import settings;
+import visor.core as vc;
+import visor.kit as kit;
+import visor.ui as ui;
 
 extern "C" func sin(x: f64) -> f64;
 extern "C" func cos(x: f64) -> f64;
 
 const SIZE = 220;
 const DATE_H = 30;
+const INK = 0x2b2c30;
 
-func hand(c: paint.Canvas, cx: f64, cy: f64, turn: f64, length: f64, tail: f64, width: f64, color: u32) {
-    let a = turn * 6.283185307;
+func turn(a: f64) -> (f64, f64) {
     let s: f64 = 0.0;
     let k: f64 = 0.0;
     unsafe { s = sin(a); k = cos(a); }
-    c.line(cx - s * tail, cy + k * tail, cx + s * length, cy - k * length, width, color, 255);
+    return s, k;
 }
 
-// Draws in points, at the screen's scale, into `c` (the window's size)
-func draw(win: display.Window, c: paint.Canvas, numbers: text.Font, small: text.Font) -> error {
-    let k = win.conn.scale;
-    let w = win.width / k;
-    let h = win.height / k;
-    c.clear(u32(0xfff3f3f5));
-    let r = f64(min(w, h - DATE_H)) / 2.0 - 12.0;
-    let cx = f64(w) / 2.0;
-    let cy = f64(h - DATE_H) / 2.0 + 4.0;
-    c.disc(cx, cy + 2.0, r + 4.0, u32(0x000000), 30);
-    c.disc(cx, cy, r + 3.0, u32(0x2b2c30), 255);
-    c.disc(cx, cy, r, u32(0xffffff), 255);
-    for (let i = 0; i < 60; i += 1) {
-        let a = f64(i) * 0.104719755;
-        let s: f64 = 0.0;
-        let k: f64 = 0.0;
-        unsafe { s = sin(a); k = cos(a); }
-        let inner = r - 6.0;
-        let width = 1.0;
-        if (i % 5 == 0) { inner = r - 12.0; width = 2.4; }
-        c.line(cx + s * inner, cy - k * inner, cx + s * (r - 3.0), cy - k * (r - 3.0), width, u32(0x2b2c30), 255);
+// The dial and the hands, at the time it is drawn
+class Face extends kit.View {
+    func hand(p: kit.Painter, cx: f64, cy: f64, t: f64, length: f64, tail: f64, width: f64, color: u32) {
+        let s, k = turn(t * 6.283185307);
+        p.line(cx - s * tail, cy + k * tail, cx + s * length, cy - k * length, width, color, 255);
     }
-    for (let i = 1; i <= 12; i += 1) {
-        let a = f64(i) * 0.523598776;
-        let s: f64 = 0.0;
-        let k: f64 = 0.0;
-        unsafe { s = sin(a); k = cos(a); }
-        let label = f"{i}";
-        let tx = int(cx + s * (r - 24.0)) - c.text_width(numbers, label) / 2;
-        let ty = int(cy - k * (r - 24.0)) - c.line_height(numbers) / 2;
-        let _ = c.text(numbers, tx, ty, u32(0x2b2c30), 255, label);
+
+    override func draw(p: kit.Painter) {
+        let w = this.frame.w;
+        let h = this.frame.h;
+        let r = f64(min(w, h)) / 2.0 - 12.0;
+        if (r < 10.0) { return; }
+        let cx = f64(w) / 2.0;
+        let cy = f64(h) / 2.0 + 4.0;
+        p.disc(cx, cy + 2.0, r + 4.0, u32(0x000000), 30);
+        p.disc(cx, cy, r + 3.0, u32(INK), 255);
+        p.disc(cx, cy, r, u32(0xffffff), 255);
+        for (let i = 0; i < 60; i += 1) {
+            let s, k = turn(f64(i) * 0.104719755);
+            let inner = r - 6.0;
+            let width = 1.0;
+            if (i % 5 == 0) { inner = r - 12.0; width = 2.4; }
+            p.line(cx + s * inner, cy - k * inner, cx + s * (r - 3.0), cy - k * (r - 3.0), width, u32(INK), 255);
+        }
+        let numbers = this.font(15, false);
+        for (let i = 1; i <= 12; i += 1) {
+            let s, k = turn(f64(i) * 0.523598776);
+            let label = f"{i}";
+            let tx = int(cx + s * (r - 24.0)) - this.text_width(numbers, label) / 2;
+            let ty = int(cy - k * (r - 24.0)) - this.line_height(numbers) / 2;
+            let _ = p.text(numbers, tx, ty, u32(INK), label);
+        }
+        let now = std.time();
+        let hh, _ = parse_int(std.format_time(now, "%H"));
+        let mm, _ = parse_int(std.format_time(now, "%M"));
+        let ss, _ = parse_int(std.format_time(now, "%S"));
+        let sec = f64(ss);
+        let mins = f64(mm) + sec / 60.0;
+        let hours = f64(hh % 12) + mins / 60.0;
+        this.hand(p, cx, cy, hours / 12.0, r * 0.52, 10.0, 5.0, u32(0x1d1d1f));
+        this.hand(p, cx, cy, mins / 60.0, r * 0.78, 12.0, 3.6, u32(0x1d1d1f));
+        this.hand(p, cx, cy, sec / 60.0, r * 0.86, 18.0, 1.4, u32(0xf05138));
+        p.disc(cx, cy, 4.0, u32(0xf05138), 255);
+        p.disc(cx, cy, 1.6, u32(0xffffff), 255);
     }
-    let now = std.time();
-    let hh, _ = parse_int(std.format_time(now, "%H"));
-    let mm, _ = parse_int(std.format_time(now, "%M"));
-    let ss, _ = parse_int(std.format_time(now, "%S"));
-    let sec = f64(ss);
-    let mins = f64(mm) + sec / 60.0;
-    let hours = f64(hh % 12) + mins / 60.0;
-    hand(c, cx, cy, hours / 12.0, r * 0.52, 10.0, 5.0, u32(0x1d1d1f));
-    hand(c, cx, cy, mins / 60.0, r * 0.78, 12.0, 3.6, u32(0x1d1d1f));
-    hand(c, cx, cy, sec / 60.0, r * 0.86, 18.0, 1.4, u32(0xf05138));
-    c.disc(cx, cy, 4.0, u32(0xf05138), 255);
-    c.disc(cx, cy, 1.6, u32(0xffffff), 255);
-    let date = std.format_time(now, "%A, %B %e");
-    let _ = c.text(small, (w - c.text_width(small, date)) / 2, h - DATE_H + 4, u32(0x55575c), 255, date);
-    win.pixels().span().copy_from(c.px.span());
-    return win.present();
 }
 
 func min(a: int, b: int) -> int { if (a < b) { return a; } return b; }
+
+// What changes with the second: the face to draw again, the date, the time zone
+class Clock {
+    let face: Face;
+    let date: ui.State<string>;
+    let home: string;
+    let zone: string;
+    let shown: i64;
+    let zone_checked: i64;
+
+    func tick() {
+        let now = std.time();
+        if (now - this.zone_checked >= 2) {
+            this.zone_checked = now;
+            let tz = settings.current_timezone(this.home);
+            if (tz != this.zone) {
+                this.zone = tz;
+                settings.apply_timezone(tz);
+                this.shown = -1;
+            }
+        }
+        if (now == this.shown) { return; }
+        this.shown = now;
+        if (this.face != nil) { this.face.invalidate(); }
+        let d = std.format_time(now, "%A, %B %e");
+        if (d != this.date.peek()) { this.date.set(d); }
+    }
+}
 
 func start() -> error {
     let limit: i64 = -1;
@@ -85,80 +110,30 @@ func start() -> error {
             i += 1;
         }
     }
-    let conn = try display.connect();
-    let k = conn.scale;
-    let home = os.env("HOME");
-    let cur_tz = settings.current_timezone(home);
-    settings.apply_timezone(cur_tz);
-    let numbers = try text.open(text.SANS, 15 * k);
-    let small = try text.open(text.SANS, 13 * k);
-    let win = try conn.create_window(SIZE * k, (SIZE + DATE_H) * k, "Clock");
-    try win.set_scale(k);
-    let began = std.time();
-    // One canvas for the window's life, replaced only when the window changes size
-    let c = new paint.Canvas(win.width, win.height);
-    c.scale = k;
-    try draw(win, c, numbers, small);
-    let drawn = std.time();
-    let tz_check = drawn;
+    let app = try vc.open();
+    let cx = ui.context();
+    let clock = new Clock();
+    clock.home = os.env("HOME");
+    clock.zone = settings.current_timezone(clock.home);
+    settings.apply_timezone(clock.zone);
+    clock.zone_checked = std.time();
+    clock.date = ui.state(cx, std.format_time(std.time(), "%A, %B %e"));
+    let root = try ui.window(cx, app, SIZE, SIZE + DATE_H, "Clock") func() -> ui.Node {
+        return ui.vstack([
+            ui.view(func() -> kit.View {
+                clock.face = new Face();
+                return clock.face;
+            }).grow(),
+            ui.text(clock.date.get(), align: kit.CENTER).colored(u32(0x55575c)).frame(height: DATE_H),
+        ], spacing: 0).background(u32(0xf3f3f5));
+    };
+    let host = root.host.get();
+    host.win.set_min_size(120, 140);
+    app.every(250, func() { clock.tick(); });
+    if (limit >= 0) { app.after(int(limit) * 1000, func() { app.quit(); }); }
     println("vclock: ready");
-    while (limit < 0 || std.time() - began < limit) {
-        let events = try conn.events(1000 - int(std.clock_ms()) % 1000);
-        let resized = false;
-        let tz_changed = false;
-        for ev in events {
-            match ev {
-                case Close(_) { return nil; }
-                case Configure(_, w, h) {
-                    try win.resize(max(120 * k, w), max(140 * k, h));
-                    resized = true;
-                }
-                case Screen(_, _) {
-                    let tz = settings.current_timezone(home);
-                    if (tz != cur_tz) {
-                        cur_tz = tz;
-                        settings.apply_timezone(tz);
-                        tz_changed = true;
-                    }
-                    if (conn.scale != k) {
-                        let pw = win.width / k;
-                        let ph = win.height / k;
-                        k = conn.scale;
-                        numbers = try text.open(text.SANS, 15 * k);
-                        small = try text.open(text.SANS, 13 * k);
-                        try win.set_scale(k);
-                        try win.resize(max(120 * k, pw * k), max(140 * k, ph * k));
-                        resized = true;
-                    }
-                }
-                default { }
-            }
-        }
-        let now_s = std.time();
-        if (now_s - tz_check >= 2) {
-            tz_check = now_s;
-            let tz = settings.current_timezone(home);
-            if (tz != cur_tz) {
-                cur_tz = tz;
-                settings.apply_timezone(tz);
-                tz_changed = true;
-            }
-        }
-        // Other events (frame callbacks, focus, the pointer) change nothing on the face: redraw
-        // when the second turns or the size changes, not after every event
-        if (resized) {
-            c = new paint.Canvas(win.width, win.height);
-            c.scale = k;
-        }
-        if (resized || tz_changed || now_s != drawn) {
-            try draw(win, c, numbers, small);
-            drawn = now_s;
-        }
-    }
-    return nil;
+    return app.run();
 }
-
-func max(a: int, b: int) -> int { if (a > b) { return a; } return b; }
 
 func main() -> int {
     let err = start();

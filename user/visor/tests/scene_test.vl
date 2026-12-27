@@ -1,0 +1,71 @@
+// Tests of visor.scene without a window server: Vitra renders into a view among others.
+
+import os;
+import paint;
+import vitra;
+import visor.kit as kit;
+import visor.scene as scene;
+
+func fail(what: string) {
+    eprintln(f"scene_test: FAIL {what}");
+    os.exit(1);
+}
+
+func check(ok: bool, what: string) { if (!ok) { fail(what); } }
+
+// One triangle around the middle, from the vertex number alone
+func vs(b: rawptr<void>, attrs: rawptr<rawptr<f32>>, vertex: u32, instance: u32, pos: rawptr<f32>, out: rawptr<f32>) {
+    let x: f32 = 0.0;
+    let y: f32 = 0.5;
+    if (vertex == u32(1)) { x = -0.5; y = -0.5; }
+    if (vertex == u32(2)) { x = 0.5; y = -0.5; }
+    vitra.write(pos, 0, x);
+    vitra.write(pos, 1, y);
+    vitra.write(pos, 2, 0.5);
+    vitra.write(pos, 3, 1.0);
+}
+
+func fs(b: rawptr<void>, q: rawptr<f32>, out: rawptr<f32>) {
+    for (let l = 0; l < 4; l += 1) { vitra.set_color(out, l, 1.0, 0.0, 0.0, 1.0); }
+}
+
+class Pipe {
+    let p: vitra.Pipeline;
+}
+
+func main() {
+    let pipe = new Pipe();
+    let s = scene.scene(func(f: scene.Frame) {
+        if (pipe.p == nil) {
+            let p, err = f.device.pipeline(vs, fs, 0).raster(vitra.TRIANGLES, vitra.CULL_NONE).build();
+            if (err != nil) { fail(f"pipeline: {err}"); }
+            pipe.p = p;
+        }
+        f.list.begin_pass(f.target, 0.0, 0.0, 1.0, f.depth);
+        f.list.pipeline(pipe.p);
+        f.list.draw(3, 1);
+        f.list.end_pass();
+    });
+    let host = kit.headless(200, 140, 2);
+    let col = kit.vstack(0);
+    col.add(kit.title("Scene", 16));
+    col.add(s);
+    host.set_root(col);
+    let c = new paint.Canvas(400, 280);
+    c.scale = 2;
+    host.render(c);
+    check(s.failure == "", f"rendered: {s.failure}");
+    check(s.frames == 1 && s.pw == s.frame.w * 2 && s.ph == s.frame.h * 2, f"one frame at the window's scale: {s.frames} {s.pw}x{s.ph}");
+    let cx = s.pw / 2;
+    let cy = s.ph / 2;
+    check((s.pixel(cx, cy) & u32(0xffffff)) == u32(0xff0000), f"the triangle in the middle {s.pixel(cx, cy):x}");
+    check((s.pixel(2, 2) & u32(0xffffff)) == u32(0x0000ff), f"the clear colour in the corner {s.pixel(2, 2):x}");
+    // On the canvas, under the title, at the scene's place
+    let px = c.px[(s.frame.y * 2 + cy) * 400 + s.frame.x * 2 + cx];
+    check((px & u32(0xffffff)) == u32(0xff0000), f"shown in the window {px:x}");
+    // Drawn again when invalidated
+    s.invalidate();
+    host.render(c);
+    check(s.frames == 2, f"invalidate renders again: {s.frames}");
+    println(f"[TEST] scene_test: PASS ({s.device.renderer()}, {s.pw}x{s.ph})");
+}

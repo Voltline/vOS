@@ -1,0 +1,105 @@
+// visor.scene: a view drawn by Vitra, vOS's 3D renderer, among Visor's other views.
+//
+// The view renders into pixels of its own at the window's scale whenever it is drawn, with the
+// commands its `render` function records, then shows them in its frame. Animate it by changing
+// what `render` reads and calling invalidate() (each frame of a kit.Animation, say).
+//
+//     let s = scene.scene(func(f: scene.Frame) {
+//         f.list.begin_pass(f.target, 0.1, 0.1, 0.12, f.depth);
+//         ...
+//         f.list.end_pass();
+//     });
+//
+// Programs that use it link with -lvitra (and import with -I user/vitra/vlang).
+
+import visor.kit as kit;
+import vitra;
+
+// What render() gets: the device, a command list to record into (submitted after it returns),
+// the colour target and a depth buffer of width x height pixels, and the frame's number
+pub class Frame {
+    let device: vitra.Device;
+    let list: vitra.CmdList;
+    let target: vitra.Texture;
+    let depth: vitra.Texture;
+    let width: int;
+    let height: int;
+    let number: int;
+}
+
+pub class Scene extends kit.View {
+    let render: func(Frame);
+    let device: vitra.Device;
+    let list: vitra.CmdList;
+    let pixels: vector<u32>;
+    let target: vitra.Texture;
+    let depth: vitra.Texture;
+    let pw: int;
+    let ph: int;
+    let frames: int;        // rendered so far
+    let failure: string;    // why it could not render ("" while it can)
+
+    // The device and the buffers for a w x h pixel frame
+    func prepare(w: int, h: int) -> error {
+        if (this.device == nil) {
+            this.device = try vitra.device();
+            this.list = try this.device.commands();
+        }
+        if (this.target == nil || this.pw != w || this.ph != h) {
+            this.pixels = vector<u32>(w * h, u32(0));
+            this.target = try this.device.wrap(this.pixels, w, h);
+            this.depth = try this.device.texture_msaa(vitra.D32F, w, h, 1, 1, vitra.DEPTH);
+            this.pw = w;
+            this.ph = h;
+        }
+        return nil;
+    }
+
+    // Render a frame into the view's pixels
+    func render_frame(w: int, h: int) -> error {
+        try this.prepare(w, h);
+        let f = new Frame();
+        f.device = this.device;
+        f.list = this.list;
+        f.target = this.target;
+        f.depth = this.depth;
+        f.width = w;
+        f.height = h;
+        f.number = this.frames;
+        this.list.reset();
+        let r = this.render;
+        if (r != nil) { r(f); }
+        try this.device.submit(this.list);
+        this.frames += 1;
+        return nil;
+    }
+
+    override func draw(p: kit.Painter) {
+        let h = this.host.get();
+        if (h == nil || this.frame.w <= 0 || this.frame.h <= 0) { return; }
+        let k = h.scale;
+        let w = this.frame.w * k;
+        let ht = this.frame.h * k;
+        let err = this.render_frame(w, ht);
+        if (err != nil) {
+            this.failure = f"{err}";
+            p.fill(0, 0, this.frame.w, this.frame.h, p.theme.control);
+            return;
+        }
+        this.failure = "";
+        p.pixels(this.pixels, w, ht, 0, 0);
+    }
+
+    // The pixel at x, y of the last frame (tests)
+    func pixel(x: int, y: int) -> u32 {
+        if (x < 0 || y < 0 || x >= this.pw || y >= this.ph) { return u32(0); }
+        return this.pixels[y * this.pw + x];
+    }
+}
+
+pub func scene(render: func(Frame)) -> Scene {
+    let s = new Scene();
+    s.render = render;
+    s.flex = 1;
+    return s;
+}

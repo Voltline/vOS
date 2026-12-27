@@ -8,7 +8,7 @@ layers, and each layer is usable alone:
 | V1 | `visor.core` | Windows, the run loop, events, drawing only what changed | done |
 | V2 | `visor.kit` | A view tree, layout, focus, and the core controls | done |
 | V3 | `visor.ui` | Declarative views over the same tree: state, bindings, reconciliation | done |
-| V4 | | A Vitra backend, animations, the desktop's programs moved over | planned |
+| V4 | `visor.scene` | Animations, selection and the clipboard, a dark theme, Vitra views, `vclock` moved over | done |
 
 Visor talks to `vdisplay` over its socket protocol ([display-protocol.md](display-protocol.md)) through
 the `display` module, and draws with `paint` and `text`.
@@ -167,7 +167,34 @@ plain:)`; `hstack` and `vstack` (`spacing`, `padding`, `align`), `scroll`, `spac
 
 `visor_todo` is a to-do list written this way; `ui_test` checks it without a window server.
 
+## V4: animation, editing, themes, Vitra
+
+**Animation.** A `kit.Animator` steps running animations once a frame (16 ms) on the application's
+loop, and only while some run; without a window server its clock moves with `advance(ms)`, which
+tests use. `host.animate(ms, curve, step)` calls `step` with the eased progress, 0 to 1
+(`kit.LINEAR`, `EASE_OUT`, `EASE_IN_OUT`, `DECELERATE`); the returned `Animation` can be cancelled
+and has a `done` callback. In the declarative layer `ui.animate(state, to, ms:, curve:)` moves a
+`State<f64>` there, so whatever reads it is described again each frame; a new animation of the same
+state, or a `set()`, stops the running one where it is.
+
+**Text fields** select with Shift and the arrows, Home and End, a drag, or Ctrl+A; typing, Backspace
+and Delete replace the selection; Ctrl+C, Ctrl+X and Ctrl+V use the clipboard all programs share
+(`app.copy(text)`, `app.paste(f)`: the text arrives later, as the window server answers).
+
+**Themes.** `kit.light()` and `kit.dark()`; `host.set_theme(t)` redraws the window. The window is
+filled with the theme's window colour under the views, so a view without a background shows it.
+
+**Vitra.** `visor.scene` is a view that Vitra renders into, at the window's scale, whenever it is
+drawn: `scene.scene(func(f: scene.Frame) { ... })` records commands into `f.list` for `f.target`
+and `f.depth`; the view submits them and shows the pixels among the other views (link with
+`-lvitra`). `scene_test` draws a triangle under a title and checks the pixels.
+
+**Custom views in descriptions.** `ui.view(func() -> kit.View { ... })` puts a view of one's own in a
+description: made the first time, then kept while a node of this kind stays at its place.
+
+**vclock** is now a Visor program: the face is a view that draws itself, the date a `ui.text` bound
+to a `State<string>` that changes once a day.
+
 ## What comes next
 
-V4 adds a Vitra backend, animations, and the desktop's programs moved over, together with text
-selection and the clipboard in text fields and a dark theme.
+Phase 28 moves `vview`, `vprefs`, and vshell's windows over.

@@ -71,6 +71,7 @@ USER_VISOR_TEST_ELF := $(BUILD_DIR)/user_visor_test.elf
 USER_VISOR_HELLO_ELF := $(BUILD_DIR)/user_visor_hello.elf
 USER_KIT_TEST_ELF   := $(BUILD_DIR)/user_kit_test.elf
 USER_UI_TEST_ELF    := $(BUILD_DIR)/user_ui_test.elf
+USER_SCENE_TEST_ELF := $(BUILD_DIR)/user_scene_test.elf
 USER_TODO_ELF       := $(BUILD_DIR)/user_visor_todo.elf
 USER_KITDEMO_ELF    := $(BUILD_DIR)/user_visor_kitdemo.elf
 USER_VGREETER_ELF   := $(BUILD_DIR)/user_vgreeter.elf
@@ -339,6 +340,7 @@ USER_ELFS := \
 	$(USER_VISOR_TEST_ELF) \
 	$(USER_KIT_TEST_ELF) \
 	$(USER_UI_TEST_ELF) \
+	$(USER_SCENE_TEST_ELF) \
 	$(USER_TODO_ELF) \
 	$(USER_KITDEMO_ELF) \
 	$(USER_VISOR_HELLO_ELF) \
@@ -810,12 +812,16 @@ $(USER_VTERM_ELF): $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	$(VLANG_VOS) $(USER_DIR)/display/vterm.vl -o $@ -lvosdisplay -lfreetype
 
 # The desktop: the menu bar and Dock, a clock, an image viewer, and the login screen
-$(BUILD_DIR)/user_vshell.elf $(BUILD_DIR)/user_vclock.elf $(BUILD_DIR)/user_vlens.elf $(BUILD_DIR)/user_vgreeter.elf $(BUILD_DIR)/user_vopen.elf: \
+$(BUILD_DIR)/user_vshell.elf $(BUILD_DIR)/user_vlens.elf $(BUILD_DIR)/user_vgreeter.elf $(BUILD_DIR)/user_vopen.elf: \
 		$(BUILD_DIR)/user_%.elf: $(USER_DIR)/display/%.vl $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
 	$(VLANG_VOS) $< -o $@ -lvosdisplay -lfreetype
 
 # Visor, the UI framework (docs/visor.md): its tests and examples
+$(USER_VCLOCK_ELF): $(USER_DIR)/display/vclock.vl $(VISOR_SRC) $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
+	@mkdir -p $(dir $@)
+	$(VLANG_VOS) -I $(USER_DIR)/visor -I $(USER_DIR)/display $< -o $@ -lvosdisplay -lfreetype
+
 $(USER_VISOR_TEST_ELF): $(USER_DIR)/visor/tests/visor_test.vl $(VISOR_SRC) $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
 	$(VLANG_VOS) -I $(USER_DIR)/visor -I $(USER_DIR)/display $< -o $@ -lvosdisplay -lfreetype
@@ -827,6 +833,11 @@ $(USER_KIT_TEST_ELF): $(USER_DIR)/visor/tests/kit_test.vl $(VISOR_SRC) $(DISPLAY
 $(USER_TODO_ELF): $(USER_DIR)/visor/examples/todo.vl $(VISOR_SRC) $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
 	$(VLANG_VOS) -I $(USER_DIR)/visor -I $(USER_DIR)/display $< -o $@ -lvosdisplay -lfreetype
+
+$(USER_SCENE_TEST_ELF): $(USER_DIR)/visor/tests/scene_test.vl $(VISOR_SRC) $(DISPLAY_SRC) $(USER_DIR)/vitra/vlang/vitra.vl \
+		$(VITRA_LIB) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
+	@mkdir -p $(dir $@)
+	$(VLANG_VOS) -I $(USER_DIR)/visor -I $(USER_DIR)/display -I $(USER_DIR)/vitra/vlang $< -o $@ -lvitra -lvosdisplay -lfreetype -lm
 
 $(USER_UI_TEST_ELF): $(USER_DIR)/visor/tests/ui_test.vl $(VISOR_SRC) $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
@@ -1075,6 +1086,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /usr/vos/bin/visor_test=$(USER_VISOR_TEST_ELF) \
 		--file /usr/vos/bin/kit_test=$(USER_KIT_TEST_ELF) \
 		--file /usr/vos/bin/ui_test=$(USER_UI_TEST_ELF) \
+		--file /usr/vos/bin/scene_test=$(USER_SCENE_TEST_ELF) \
 		--file /usr/bin/visor_hello=$(USER_VISOR_HELLO_ELF) \
 		--file /usr/bin/visor_kitdemo=$(USER_KITDEMO_ELF) \
 		--file /usr/bin/visor_todo=$(USER_TODO_ELF) \

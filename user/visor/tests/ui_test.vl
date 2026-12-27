@@ -146,10 +146,37 @@ func test_nodes() {
     check(sp.width == 0 && sp.height == 12, "space");
 }
 
+// animate() moves a state a frame at a time; what reads it is described each frame
+func test_animate() {
+    let cx = ui.context();
+    let width = ui.state(cx, f64(20.0));
+    let host, root = ui.headless(cx, 300, 100) func() -> ui.Node {
+        return ui.hstack([ui.space(width: int(width.get()), height: 10), ui.text("x"), ui.spacer()], spacing: 0);
+    };
+    host.prepare();
+    let builds = root.builds;
+    let a = ui.animate(width, f64(220.0), ms: 200, curve: kit.LINEAR);
+    cx.advance(100);
+    check(width.peek() > 119.0 && width.peek() < 121.0, f"half way: {width.peek()}");
+    host.prepare();
+    check(root.builds > builds, "described again during the animation");
+    let mid = at(host, 125, 5);
+    check(mid != nil, "the space has grown past the middle");
+    cx.advance(150);
+    check(width.peek() == 220.0 && a.finished, f"arrived: {width.peek()}");
+    // A set() stops a running animation
+    let _ = ui.animate(width, f64(0.0), ms: 200);
+    cx.advance(50);
+    width.set(f64(7.0));
+    cx.advance(200);
+    check(width.peek() == 7.0, f"set() wins over the animation: {width.peek()}");
+}
+
 func main() {
     test_nodes();
     test_counter();
     test_bindings();
     test_structure();
-    println("[TEST] ui_test: PASS (state, descriptions, kept views, bindings, structure)");
+    test_animate();
+    println("[TEST] ui_test: PASS (state, descriptions, kept views, bindings, structure, animation)");
 }

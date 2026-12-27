@@ -17,6 +17,7 @@
 // parent's coordinates, in points.
 
 import text as tx;
+import anim;
 import paint;
 import proto;
 import visor.core as vc;
@@ -47,6 +48,10 @@ pub const KEY_END = 107;
 pub const KEY_DOWN = 108;
 pub const KEY_PAGE_DOWN = 109;
 pub const KEY_DELETE = 111;
+pub const KEY_A = 30;
+pub const KEY_C = 46;
+pub const KEY_V = 47;
+pub const KEY_X = 45;
 
 pub struct Size {
     let w: int;
@@ -67,6 +72,7 @@ pub class Theme {
     let border: u32;
     let separator: u32;
     let selection: u32;
+    let scrollbar: u32;
     let font_size: int;
 }
 
@@ -82,9 +88,124 @@ pub func light() -> Theme {
     t.border = u32(0xc7c7cc);
     t.separator = u32(0xd8d8dc);
     t.selection = u32(0xd4e6ff);
+    t.scrollbar = u32(0x000000);
     t.font_size = 13;
     return t;
 }
+
+// The same controls on a dark window
+pub func dark() -> Theme {
+    let t = new Theme();
+    t.window = u32(0x1e1e1e);
+    t.text = u32(0xf5f5f7);
+    t.secondary = u32(0x98989d);
+    t.accent = u32(0x0a84ff);
+    t.accent_pressed = u32(0x409cff);
+    t.control = u32(0x3a3a3c);
+    t.control_pressed = u32(0x48484a);
+    t.border = u32(0x545458);
+    t.separator = u32(0x38383a);
+    t.selection = u32(0x1f4f8f);
+    t.scrollbar = u32(0xffffff);
+    t.font_size = 13;
+    return t;
+}
+
+// ---- animation ----
+
+// Timing curves
+pub const LINEAR = 0;
+pub const EASE_OUT = 1;
+pub const EASE_IN_OUT = 2;
+pub const DECELERATE = 3;   // fast, then a long settle
+
+// Progress t (0 to 1) along `curve`
+pub func ease(curve: int, t: f64) -> f64 {
+    if (t <= 0.0) { return 0.0; }
+    if (t >= 1.0) { return 1.0; }
+    if (curve == EASE_OUT) { return anim.bezier_eval(anim.ease_out(), t); }
+    if (curve == EASE_IN_OUT) { return anim.bezier_eval(anim.ease_in_out(), t); }
+    if (curve == DECELERATE) { return anim.bezier_eval(anim.decelerate(), t); }
+    return t;
+}
+
+// One running animation: `step` gets the eased progress, 0 to 1, once a frame
+pub class Animation {
+    let start: f64;         // ms on the animator's clock
+    let duration: f64;
+    let curve: int;
+    let step: func(f64);
+    let done: func();
+    let finished: bool;
+
+    // Stops where it is: no more steps, and `done` is not called
+    func cancel() { this.finished = true; }
+}
+
+// Runs animations a frame (16 ms) at a time on an application's loop, only while some run. Without
+// an application (tests) its clock moves only with advance().
+pub class Animator {
+    let app: vc.App;
+    let running: vector<Animation>;
+    let timer: int;
+    let clock: f64;
+
+    func now() -> f64 {
+        if (this.app == nil) { return this.clock; }
+        return anim.now_sec() * 1000.0;
+    }
+
+    func start(ms: int, curve: int, step: func(f64)) -> Animation {
+        let a = new Animation();
+        a.start = this.now();
+        a.duration = f64(max(1, ms));
+        a.curve = curve;
+        a.step = step;
+        this.running.push(a);
+        step(0.0);
+        if (this.app != nil && this.timer == 0) {
+            let me = this;
+            this.timer = this.app.every(16, func() { me.tick(); });
+        }
+        return a;
+    }
+
+    func tick() {
+        let t = this.now();
+        let live = vector<Animation>();
+        for a in this.running {
+            if (a.finished) { continue; }
+            let x = (t - a.start) / a.duration;
+            if (x > 1.0) { x = 1.0; }
+            a.step(ease(a.curve, x));
+            if (x >= 1.0) {
+                a.finished = true;
+                let d = a.done;
+                if (d != nil) { d(); }
+            } else {
+                live.push(a);
+            }
+        }
+        this.running = live;
+        if (live.len() == 0 && this.timer != 0 && this.app != nil) {
+            this.app.cancel(this.timer);
+            this.timer = 0;
+        }
+    }
+
+    // Move the clock `ms` on and step what runs (without an application)
+    func advance(ms: int) {
+        this.clock += f64(ms);
+        this.tick();
+    }
+
+    func active() -> bool {
+        for a in this.running { if (!a.finished) { return true; } }
+        return false;
+    }
+}
+
+pub func animator() -> Animator { return new Animator(); }
 
 // Draws in one view's coordinates: Host moves the origin to the view and clips to it
 pub class Painter {
@@ -119,6 +240,12 @@ pub class Painter {
 
     func ring(cx: f64, cy: f64, r: f64, thick: f64, color: u32, alpha: int) {
         this.c.ring(f64(this.ox) + cx, f64(this.oy) + cy, r, thick, color, alpha);
+    }
+
+    // A block of pixels (sw x sh, row by row) with its top left corner at x, y (points)
+    func pixels(src: vector<u32>, sw: int, sh: int, x: int, y: int) {
+        let k = this.c.scale;
+        this.c.blit(src, sw, sh, (this.ox + x) * k, (this.oy + y) * k);
     }
 
     // Returns the x just after the text
@@ -359,6 +486,29 @@ pub class Host implements vc.Content {
     let shape: int;             // the pointer shape last set
     let on_menu: func(int);     // a menu item was chosen
     let on_close: func() -> bool;   // the close button: true keeps the window open
+    let animator: Animator;
+    let clipboard: string;      // without a window server (tests)
+
+    // Animate over `ms`: `step` gets the eased progress, 0 to 1, each frame
+    func animate(ms: int, curve: int, step: func(f64)) -> Animation { return this.animator.start(ms, curve, step); }
+
+    // Draw everything with `t` from now on
+    func set_theme(t: Theme) {
+        this.theme = t;
+        this.invalidate(vc.rect(0, 0, this.width, this.height));
+    }
+
+    // Put text on the clipboard all programs share
+    func copy(s: string) {
+        this.clipboard = s;
+        if (this.app != nil) { let _ = this.app.copy(s); }
+    }
+
+    // The clipboard's text, given to `f` when it arrives
+    func paste(f: func(string)) {
+        if (this.app != nil) { this.app.paste(f); }
+        else { f(this.clipboard); }
+    }
 
     func invalidate(r: vc.Rect) {
         if (this.win != nil) { this.win.invalidate(r); }
@@ -429,6 +579,12 @@ pub class Host implements vc.Content {
         }
         this.painter.c = c;
         this.painter.theme = this.theme;
+        // The window's own colour under every view
+        let k = this.scale;
+        c.set_clip(dirty.x * k, dirty.y * k, dirty.w * k, dirty.h * k);
+        this.painter.ox = 0;
+        this.painter.oy = 0;
+        this.painter.fill(dirty.x, dirty.y, dirty.w, dirty.h, this.theme.window);
         this.draw_view(this.root, c, 0, 0, dirty);
     }
 
@@ -649,6 +805,7 @@ func new_host(scale: int, w: int, h: int) -> Host {
     host.height = h;
     host.pending = new vc.Region();
     host.window_focused = true;
+    host.animator = animator();
     return host;
 }
 
@@ -656,6 +813,7 @@ func new_host(scale: int, w: int, h: int) -> Host {
 pub func window(app: vc.App, w: int, h: int, title: string, style: int, root: View) -> (Host, error) {
     let host = new_host(app.conn.scale, w, h);
     host.app = app;
+    host.animator.app = app;
     host.window_focused = false;
     host.win = try app.window(w, h, title, style, host);
     host.set_root(root);
@@ -1127,6 +1285,7 @@ pub class TextField extends View {
     let text: string;
     let placeholder: string;
     let caret: int;         // a byte offset
+    let anchor: int;        // the other end of the selection (the caret's offset: none)
     let scroll_x: int;      // points of text scrolled out on the left
     let on_change: func(string);
     let on_submit: func(string);
@@ -1134,6 +1293,7 @@ pub class TextField extends View {
     func set_text(s: string) {
         this.text = s;
         this.caret = s.len();
+        this.anchor = this.caret;
         this.invalidate();
     }
 
@@ -1141,6 +1301,33 @@ pub class TextField extends View {
         this.invalidate();
         let f = this.on_change;
         if (f != nil) { f(this.text); }
+    }
+
+    func has_selection() -> bool { return this.anchor != this.caret; }
+    func sel_from() -> int { return min(this.anchor, this.caret); }
+    func sel_to() -> int { return max(this.anchor, this.caret); }
+    func selected() -> string { return this.text.substr(this.sel_from(), this.sel_to() - this.sel_from()); }
+
+    func select_all() {
+        this.anchor = 0;
+        this.caret = this.text.len();
+        this.invalidate();
+    }
+
+    // The caret to `at`; with `extend` the selection grows or shrinks with it
+    func move(at: int, extend: bool) {
+        this.caret = at;
+        if (!extend) { this.anchor = at; }
+        this.invalidate();
+    }
+
+    // `s` in place of the selection, or at the caret
+    func insert(s: string) {
+        let from = this.sel_from();
+        this.text = this.text.substr(0, from) + s + this.text.substr(this.sel_to(), -1);
+        this.caret = from + s.len();
+        this.anchor = this.caret;
+        this.changed();
     }
 
     override func measure() -> Size { return Size(w: 200, h: 28); }
@@ -1169,24 +1356,32 @@ pub class TextField extends View {
         if (focused) { p.round_rect(0, 0, w, h, 6.0, t.accent, 40); p.round_rect(2, 2, w - 4, h - 4, 4.0, t.control, 255); }
         let f = this.font(0, false);
         this.follow(f);
-        let ty = (h - this.line_height(f)) / 2;
+        let lh = this.line_height(f);
+        let ty = (h - lh) / 2;
         if (this.text == "" && !focused) {
             p.text(f, 8, ty, t.secondary, this.placeholder);
-        } else {
-            p.text(f, 8 - this.scroll_x, ty, t.text, this.text);
+            return;
         }
-        if (focused) {
+        if (focused && this.has_selection()) {
+            let x0 = 8 + this.text_width(f, this.text.substr(0, this.sel_from())) - this.scroll_x;
+            let x1 = 8 + this.text_width(f, this.text.substr(0, this.sel_to())) - this.scroll_x;
+            p.fill(x0, ty, x1 - x0, lh, t.selection);
+        }
+        p.text(f, 8 - this.scroll_x, ty, t.text, this.text);
+        if (focused && !this.has_selection()) {
             let cx = 8 + this.caret_x(f) - this.scroll_x;
-            p.fill(cx, ty, 1, this.line_height(f), t.accent);
+            p.fill(cx, ty, 1, lh, t.accent);
         }
     }
 
     override func pointer_down(button: int, x: int, y: int) -> bool {
         if (button != 1) { return false; }
         this.place_caret(x);
+        this.anchor = this.caret;
         return true;
     }
 
+    // Dragging selects from where the press was
     override func pointer_drag(x: int, y: int) { this.place_caret(x); }
 
     // The caret goes to the character boundary nearest x
@@ -1211,27 +1406,57 @@ pub class TextField extends View {
 
     override func key_down(code: int, ch: int, mods: int) -> bool {
         let s = this.text;
-        if (code == KEY_LEFT) { this.caret = step_back(s, this.caret); this.invalidate(); return true; }
-        if (code == KEY_RIGHT) {
-            if (this.caret < s.len()) { this.caret = step_forward(s, this.caret); }
-            this.invalidate();
+        let shift = (mods & vc.MOD_SHIFT) != 0;
+        let ctrl = (mods & vc.MOD_CTRL) != 0;
+        if (ctrl) {
+            let h = this.host.get();
+            if (code == KEY_A) { this.select_all(); return true; }
+            if (code == KEY_C || code == KEY_X) {
+                if (this.has_selection() && h != nil) {
+                    h.copy(this.selected());
+                    if (code == KEY_X) { this.insert(""); }
+                }
+                return true;
+            }
+            if (code == KEY_V) {
+                if (h != nil) {
+                    let field = this;
+                    h.paste(func(text: string) {
+                        let line = text;
+                        let nl = line.find("\n");
+                        if (nl >= 0) { line = line.substr(0, nl); }
+                        if (line != "") { field.insert(line); }
+                    });
+                }
+                return true;
+            }
+        }
+        if (code == KEY_LEFT) {
+            if (this.has_selection() && !shift) { this.move(this.sel_from(), false); }
+            else { this.move(step_back(s, this.caret), shift); }
             return true;
         }
-        if (code == KEY_HOME) { this.caret = 0; this.invalidate(); return true; }
-        if (code == KEY_END) { this.caret = s.len(); this.invalidate(); return true; }
+        if (code == KEY_RIGHT) {
+            if (this.has_selection() && !shift) { this.move(this.sel_to(), false); }
+            else if (this.caret < s.len()) { this.move(step_forward(s, this.caret), shift); }
+            else { this.move(this.caret, shift); }
+            return true;
+        }
+        if (code == KEY_HOME) { this.move(0, shift); return true; }
+        if (code == KEY_END) { this.move(s.len(), shift); return true; }
         if (code == KEY_BACKSPACE) {
-            if (this.caret > 0) {
-                let from = step_back(s, this.caret);
-                this.text = cut(s, from, this.caret);
-                this.caret = from;
-                this.changed();
+            if (this.has_selection()) { this.insert(""); }
+            else if (this.caret > 0) {
+                this.anchor = step_back(s, this.caret);
+                this.insert("");
             }
             return true;
         }
         if (code == KEY_DELETE) {
-            if (this.caret < s.len()) {
-                this.text = cut(s, this.caret, step_forward(s, this.caret));
-                this.changed();
+            if (this.has_selection()) { this.insert(""); }
+            else if (this.caret < s.len()) {
+                this.anchor = step_forward(s, this.caret);
+                this.insert("");
             }
             return true;
         }
@@ -1240,11 +1465,8 @@ pub class TextField extends View {
             if (f != nil) { f(this.text); }
             return true;
         }
-        if (ch >= 32 && ch != 127 && (mods & vc.MOD_CTRL) == 0 && (mods & vc.MOD_ALT) == 0) {
-            let add = utf8(ch);
-            this.text = s.substr(0, this.caret) + add + s.substr(this.caret, -1);
-            this.caret += add.len();
-            this.changed();
+        if (ch >= 32 && ch != 127 && !ctrl && (mods & vc.MOD_ALT) == 0) {
+            this.insert(utf8(ch));
             return true;
         }
         return false;
@@ -1306,7 +1528,7 @@ pub class ScrollView extends View {
         if (total <= this.frame.h) { return; }
         let h = max(24, this.frame.h * this.frame.h / total);
         let y = (this.frame.h - h) * this.offset / max(1, total - this.frame.h);
-        p.round_rect(this.frame.w - 7, y + 2, 4, h - 4, 2.0, u32(0x000000), 90);
+        p.round_rect(this.frame.w - 7, y + 2, 4, h - 4, 2.0, p.theme.scrollbar, 90);
     }
 }
 

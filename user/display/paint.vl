@@ -139,6 +139,24 @@ pub class Canvas {
         for (let py = y0; py < y1; py += 1) { this.px.span(py * this.w + x0, x1 - x0).fill(pixel); }
     }
 
+    // Copies an sw x sh block of pixels (row by row) to pixel x, y, as it is, inside the clip
+    func blit(src: vector<u32>, sw: int, sh: int, x: int, y: int) {
+        let x0 = imax(0, x);
+        let y0 = imax(0, y);
+        let x1 = imin(this.w, x + sw);
+        let y1 = imin(this.h, y + sh);
+        if (this.clipped) {
+            x0 = imax(x0, this.cx0);
+            y0 = imax(y0, this.cy0);
+            x1 = imin(x1, this.cx1);
+            y1 = imin(y1, this.cy1);
+        }
+        if (x1 <= x0 || src.len() < sw * sh) { return; }
+        for (let py = y0; py < y1; py += 1) {
+            this.px.span(py * this.w + x0, x1 - x0).copy_from(src.span((py - y) * sw + (x0 - x), x1 - x0));
+        }
+    }
+
     // Lays color at alpha * cover (0..1) over one pixel
     func blend(x: int, y: int, color: u32, alpha: int, cover: f64) {
         if (x < 0 || y < 0 || x >= this.w || y >= this.h || cover <= 0.0) { return; }

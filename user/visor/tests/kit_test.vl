@@ -228,10 +228,75 @@ func test_drawing() {
     check(host.pending.empty(), "dirty cleared");
 }
 
+func keys(host: kit.Host, text: string) {
+    for ch in text { let _ = host.handle(vc.Event.KeyDown(code: 0, ch: int(ch), mods: 0)); }
+}
+
+func chord(host: kit.Host, code: int, mods: int) {
+    let _ = host.handle(vc.Event.KeyDown(code: code, ch: 0, mods: mods));
+}
+
+// Selection, the clipboard, a dark theme, animations
+func test_v4() {
+    let host = kit.headless(300, 100, 1);
+    let tf = kit.text_field("", nil);
+    host.set_root(tf);
+    host.prepare();
+    tf.focus();
+    keys(host, "hello world");
+    chord(host, kit.KEY_HOME, vc.MOD_SHIFT);
+    check(tf.selected() == "hello world", f"shift+Home selects: '{tf.selected()}'");
+    chord(host, kit.KEY_C, vc.MOD_CTRL);
+    check(host.clipboard == "hello world", "ctrl+C copies");
+    chord(host, kit.KEY_A, vc.MOD_CTRL);
+    keys(host, "x");
+    check(tf.text == "x" && !tf.has_selection(), f"typing replaces the selection: '{tf.text}'");
+    chord(host, kit.KEY_V, vc.MOD_CTRL);
+    check(tf.text == "xhello world", f"ctrl+V pastes: '{tf.text}'");
+    for (let i = 0; i < 5; i += 1) { chord(host, kit.KEY_LEFT, vc.MOD_SHIFT); }
+    chord(host, kit.KEY_X, vc.MOD_CTRL);
+    check(host.clipboard == "world" && tf.text == "xhello ", f"ctrl+X cuts: '{host.clipboard}' '{tf.text}'");
+    chord(host, kit.KEY_LEFT, vc.MOD_SHIFT);
+    chord(host, kit.KEY_LEFT, 0);
+    check(!tf.has_selection() && tf.caret == 6, f"Left collapses the selection: {tf.caret}");
+    // Dragging selects
+    let _ = host.handle(vc.Event.PointerDown(button: 1, x: 9, y: 10));
+    let _ = host.handle(vc.Event.PointerMove(x: 290, y: 10));
+    let _ = host.handle(vc.Event.PointerUp(button: 1, x: 290, y: 10));
+    check(tf.selected() == "xhello ", f"a drag selects: '{tf.selected()}'");
+
+    // The window takes the theme's colour under the views
+    let dark = kit.headless(100, 60, 1);
+    let col = kit.vstack(0);
+    dark.set_root(col);
+    dark.set_theme(kit.dark());
+    let c = new paint.Canvas(100, 60);
+    c.scale = 1;
+    dark.render(c);
+    check((c.px[30 * 100 + 50] & u32(0xffffff)) == kit.dark().window, f"dark window {c.px[30 * 100 + 50]:x}");
+
+    // Animations step with the clock, eased, and finish
+    let seen = new State();
+    let a = host.animate(100, kit.LINEAR, func(t: f64) { seen.value = t; });
+    a.done = func() { seen.clicks += 1; };
+    check(seen.value == 0.0, "an animation starts at 0");
+    host.animator.advance(50);
+    check(seen.value > 0.49 && seen.value < 0.51, f"half way: {seen.value}");
+    host.animator.advance(60);
+    check(seen.value == 1.0 && seen.clicks == 1 && !host.animator.active(), "finished, once");
+    let b = host.animate(100, kit.EASE_IN_OUT, func(t: f64) { seen.value = t; });
+    host.animator.advance(25);
+    check(seen.value < 0.25, f"eased start is slow: {seen.value}");
+    b.cancel();
+    host.animator.advance(100);
+    check(seen.value < 0.25 && !host.animator.active(), "a cancelled animation stops");
+}
+
 func main() {
     test_stacks();
     test_controls();
     test_list_and_scroll();
     test_drawing();
-    println("[TEST] kit_test: PASS (stacks, controls, focus, text, lists, scrolling, drawing)");
+    test_v4();
+    println("[TEST] kit_test: PASS (stacks, controls, focus, text, lists, scrolling, drawing, selection, clipboard, theme, animation)");
 }

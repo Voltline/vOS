@@ -419,6 +419,20 @@ pub class App {
     let loop: Loop;
     let windows: vector<Window>;
     let fonts: map<string, text.Font>;
+    let pastes: vector<func(string)>;  // waiting for the clipboard's text, in order
+
+    // Put text on the clipboard that all programs share
+    func copy(s: string) -> error { return this.conn.set_clipboard(s); }
+
+    // Ask for the clipboard's text: `f` gets it when it arrives
+    func paste(f: func(string)) {
+        this.pastes.push(f);
+        let err = this.conn.request_clipboard();
+        if (err != nil) {
+            this.pastes.erase(this.pastes.len() - 1);
+            f("");
+        }
+    }
 
     // Open a window of w x h points showing `content`. style: 0 or FULL_CONTENT.
     func window(w: int, h: int, title: string, style: int, content: Content) -> (Window, error) {
@@ -483,6 +497,14 @@ pub class App {
             case Menu(w, _) { id = w; }
             case Screen(_, _) {
                 for w in this.windows { try w.rescale(this.conn.scale); }
+                return nil;
+            }
+            case Clipboard(text) {
+                if (this.pastes.len() > 0) {
+                    let f = this.pastes[0];
+                    this.pastes.erase(0);
+                    f(text);
+                }
                 return nil;
             }
             default { return nil; }   // Frame: display.Window tracks it; the flush below draws
