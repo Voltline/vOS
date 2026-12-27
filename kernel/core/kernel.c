@@ -178,6 +178,7 @@ void kernel_main(uint64_t boot_hartid, const uint8_t *dtb)
     arch_irq_init_cpu(boot_hartid);
     timer_init();
     virtio_blk_irq_ready();
+    virtio_gpu_irq_ready();
     smp_start_secondary_harts(smp_boot_hartid());
     printf("[INIT] SMP ready: %d hart(s) online (boot hart=%lu)\n",
            smp_online_count(), smp_boot_hartid());

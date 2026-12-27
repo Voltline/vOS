@@ -68,6 +68,7 @@ bool virtio_mmio_dispatch(uint32_t irq); // From trap_device_irq(); false if no 
 
 // Drivers built on this transport
 void virtio_gpu_init(void);
+void virtio_gpu_irq_ready(void);
 void virtio_gpu_tick(void); // From the timer interrupt: push the framebuffer to the display
 bool virtio_gpu_present(void);
 bool virtio_gpu_has_3d(void);

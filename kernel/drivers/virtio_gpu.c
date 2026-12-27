@@ -1,8 +1,10 @@
 // FILE: kernel/drivers/virtio_gpu.c
 // VirtIO-GPU in 2D mode behind /dev/fb0 (Linux fbdev). The framebuffer is guest memory that
-// backs a host resource; programs map it and draw, and the driver copies it to the display
-// (TRANSFER_TO_HOST_2D, then RESOURCE_FLUSH) about 30 times a second while /dev/fb0 is in use,
-// and at once on FBIOPAN_DISPLAY. A 64x64 hardware cursor goes over the cursor queue.
+// backs a host resource; programs map it and draw, and the driver copies damaged rectangles to
+// the display (TRANSFER_TO_HOST_2D, then RESOURCE_FLUSH) either on demand via VOSFB_FLUSH or
+// about 30 times a second while /dev/fb0 is in use. Control and cursor queues are interrupt-
+// driven after virtio_gpu_irq_ready(); VRAM is sized to the active mode and reallocated on
+// mode changes. A 64x64 hardware cursor goes over the cursor queue.
 
 #include "virtio_mmio.h"
 #include "kernel.h"
@@ -13,33 +15,33 @@
 #include "trap.h"
 #include "vfs.h"
 
-#define CMD_GET_DISPLAY_INFO     0x0100U
-#define CMD_RESOURCE_CREATE_2D   0x0101U
-#define CMD_RESOURCE_UNREF       0x0102U
-#define CMD_SET_SCANOUT          0x0103U
-#define CMD_RESOURCE_FLUSH       0x0104U
-#define CMD_TRANSFER_TO_HOST_2D  0x0105U
+#define CMD_GET_DISPLAY_INFO        0x0100U
+#define CMD_RESOURCE_CREATE_2D      0x0101U
+#define CMD_RESOURCE_UNREF          0x0102U
+#define CMD_SET_SCANOUT             0x0103U
+#define CMD_RESOURCE_FLUSH          0x0104U
+#define CMD_TRANSFER_TO_HOST_2D     0x0105U
 #define CMD_RESOURCE_ATTACH_BACKING 0x0106U
-#define CMD_UPDATE_CURSOR        0x0300U
-#define CMD_MOVE_CURSOR          0x0301U
-#define RESP_OK_NODATA           0x1100U
-#define RESP_OK_DISPLAY_INFO     0x1101U
+#define CMD_UPDATE_CURSOR           0x0300U
+#define CMD_MOVE_CURSOR             0x0301U
+#define RESP_OK_NODATA              0x1100U
+#define RESP_OK_DISPLAY_INFO        0x1101U
 
 #define FORMAT_B8G8R8A8 1U // Bytes B, G, R, A: 0xAARRGGBB as a little-endian word
 #define FORMAT_B8G8R8X8 2U
 
-#define EVENT_DISPLAY 1U
-#define CFG_EVENTS_READ  0
-#define CFG_EVENTS_CLEAR 4
-#define CFG_NUM_CAPSETS  12
+#define EVENT_DISPLAY      1U
+#define CFG_EVENTS_READ    0
+#define CFG_EVENTS_CLEAR   4
+#define CFG_NUM_CAPSETS    12
 #define VIRTIO_GPU_F_VIRGL (1U << 0)
 
 #define FB_RESOURCE     1U
 #define CURSOR_RESOURCE 2U
 #define CURSOR_SIZE     64U
 
-// The framebuffer is sized for the largest mode the display may switch to: room for a HiDPI
-// desktop at twice the points of a large Retina window (37 MiB).
+// Maximum mode accepted by FBIOPUT_VSCREENINFO (room for a HiDPI desktop).
+// Actual backing VRAM is allocated only for the active mode and resized on demand.
 #define FB_MAX_W 3840U
 #define FB_MAX_H 2400U
 
@@ -99,6 +101,17 @@ struct cmd_attach_backing {
     uint32_t resource_id, nr_entries;
     uint64_t addr;
     uint32_t length, padding;
+};
+
+struct cmd_attach_backing_hdr {
+    struct gpu_hdr hdr;
+    uint32_t resource_id, nr_entries;
+};
+
+struct gpu_mem_entry {
+    uint64_t addr;
+    uint32_t length;
+    uint32_t padding;
 };
 
 struct cmd_cursor {
@@ -161,88 +174,133 @@ struct vosfb_cursor_pos {
     uint32_t visible;
 };
 
-// Control queue descriptors: 0-1 a synchronous command, 2-5 the periodic transfer and flush,
-// 6-8 a 3-descriptor synchronous 3D command chain (header + payload + response).
-#define CTRL_SYNC  0
-#define CTRL_XFER  2
-#define CTRL_FLUSH 4
-#define CTRL_3D    6
+// Control queue (size 64) descriptor layout:
+//   0..11:  GPU_SYNC_SLOTS (4) x 3 descriptors per synchronous command (req1 + [req2] + resp)
+//   16..47: GPU_FLUSH_SLOTS (8) x 4 descriptors per async frame flush (xfer + resp, flush + resp)
+#define GPU_SYNC_SLOTS      4U
+#define GPU_SYNC_DESC_BASE  0U
+#define GPU_SYNC_DESCS      3U
+#define GPU_SYNC_STRIDE     640U // 128 B req + 512 B resp (fits 408 B resp_display_info)
+#define GPU_SYNC_REQ_MAX    128U
+#define GPU_SYNC_RESP_OFF   128U
+#define GPU_SYNC_RESP_MAX   512U
+
+#define GPU_FLUSH_SLOTS     8U
+#define GPU_FLUSH_DESC_BASE 16U
+#define GPU_FLUSH_DESCS     4U
+#define GPU_FLUSH_STRIDE    256U // xfer(0) + xfer_resp(64) + flush(128) + flush_resp(192)
+
+struct gpu_sync_slot {
+    bool in_use;
+    bool done;
+    uint16_t head;
+};
+
+struct gpu_flush_slot {
+    uint32_t seq;
+    uint8_t remaining;
+    bool done;
+};
+
+struct gpu_wakes {
+    uint32_t sync_mask;
+    bool sync_slot;
+    bool flush_seq;
+    bool flush_slot;
+    bool cursor;
+    bool display;
+};
+
+struct fb_backing {
+    bool contig;
+    paddr_t contig_pa;
+    paddr_t *pages;
+    size_t nr_pages;
+};
 
 static struct virtio_dev gpu;
 static struct virtq ctrlq;
 static struct virtq cursorq;
 static bool gpu_ready;
 static bool gpu_has_virgl;
-static struct spinlock gpu_lock = SPINLOCK_INIT("virtio_gpu");
+static bool gpu_irq_enabled;
 
-static paddr_t fb_mem;
-static size_t fb_pages;
+// Locking order: gpu_mutex -> gpu_q_lock.
+// gpu_mutex serializes process-context ioctls/reads/writes/mode switches and never runs in IRQ
+// context or virtio_gpu_tick() or fb_get_page().
+// gpu_q_lock is a leaf spinlock covering rings, slot tables, mode metadata, and cursor state.
+static struct mutex gpu_mutex = MUTEX_INIT("virtio_gpu_io");
+static struct spinlock gpu_q_lock = SPINLOCK_INIT("virtio_gpu");
+
+static struct gpu_sync_slot sync_slots[GPU_SYNC_SLOTS];
+static struct gpu_flush_slot flush_slots[GPU_FLUSH_SLOTS];
+static int sync_slot_wait;
+static int flush_slot_wait;
+static int cursor_wait;
+
+static uint8_t *sync_cmd_page;
+static uint8_t *flush_cmd_page;
+
+static struct fb_backing fb_back;
 static uint32_t fb_w, fb_h;
+static bool mode_changing;
 static paddr_t cursor_mem;
 
-static uint32_t scanout_res = 1;  // what scanout 0 shows: FB_RESOURCE, or a 3D resource of /dev/vosgpu
-static bool sync_done;
-static int flush_inflight;
+static uint32_t scanout_res = FB_RESOURCE; // FB_RESOURCE, or a 3D resource of /dev/vosgpu
+static uint32_t flush_head;
+static uint32_t flush_tail;
 static uint32_t flush_seq;
 static uint32_t flush_completed_seq;
-static bool explicit_flush;    // Caller drives flushes via VOSFB_FLUSH; skip 30 Hz full-screen tick
-static uint16_t cursor_next;   // Next cursor queue descriptor
+static bool explicit_flush; // Caller drives flushes via VOSFB_FLUSH; skip 30 Hz full-screen tick
+static uint16_t cursor_next;
 static int cursor_inflight;
-static bool display_changed;   // The host asked for another size
+static uint32_t cursor_hot_x, cursor_hot_y;
+static bool cursor_shown;
+static bool cursor_stale; // New image since last shown: MOVE_CURSOR would keep the old one
+static bool display_changed; // Host asked for another size
 static uint32_t want_w, want_h;
 static uint64_t last_flush_tick;
-static bool fb_dirty;          // Written by write(); push it even if nobody keeps it open
+static bool fb_dirty; // Written by write(); push it even if nobody keeps /dev/fb0 open
 static struct vnode *fb_node;
-static int fb_idle_refs;       // References that devfs itself holds
+static int fb_idle_refs; // References that devfs itself holds
 
-// Requests and responses live in one page, separate for each descriptor slot.
-static uint8_t *cmd_page;
-#define SLOT(i) (cmd_page + (i) * 256)
-
-static struct gpu_hdr *sync_resp(void)
+static bool can_sleep_locked(void)
 {
-    return (struct gpu_hdr *)SLOT(1);
+    struct cpu *c = smp_cpu();
+    struct process *p = proc_current();
+    return gpu_irq_enabled && c->intena && c->noff == 1 && !c->in_irq &&
+           p != NULL && p != c->idle;
 }
 
-static void reap_locked(void)
+static bool any_wakes(const struct gpu_wakes *w)
 {
-    uint32_t id;
-    while (virtq_pop(&ctrlq, &id, NULL)) {
-        if (id == CTRL_SYNC || id == CTRL_3D) {
-            sync_done = true;
-        } else {
-            flush_inflight--;
-            if (id == CTRL_FLUSH) {
-                flush_completed_seq = flush_seq;
-                proc_wakeup_io(&flush_completed_seq);
+    return w->sync_mask || w->sync_slot || w->flush_seq || w->flush_slot || w->cursor || w->display;
+}
+
+static void deliver_wakes(const struct gpu_wakes *w)
+{
+    if (w->sync_mask) {
+        for (uint32_t i = 0; i < GPU_SYNC_SLOTS; i++) {
+            if (w->sync_mask & (1U << i)) {
+                proc_wakeup(&sync_slots[i]);
             }
         }
     }
-    while (virtq_pop(&cursorq, &id, NULL)) {
-        cursor_inflight--;
+    if (w->sync_slot) {
+        proc_wakeup(&sync_slot_wait);
     }
-}
-
-static void chain(uint16_t head, void *req, uint32_t req_len, void *resp, uint32_t resp_len)
-{
-    ctrlq.desc[head] = (struct vring_desc){(uint64_t)(uintptr_t)req, req_len, VRING_DESC_F_NEXT,
-                                           (uint16_t)(head + 1)};
-    ctrlq.desc[head + 1] = (struct vring_desc){(uint64_t)(uintptr_t)resp, resp_len, VRING_DESC_F_WRITE, 0};
-    virtq_push(&ctrlq, head);
-}
-
-// Run one command and wait for its response; the lock is held.
-static uint32_t command_locked(const void *req, uint32_t req_len, uint32_t resp_len)
-{
-    memcpy(SLOT(0), req, req_len);
-    memset(SLOT(1), 0, resp_len);
-    sync_done = false;
-    chain(CTRL_SYNC, SLOT(0), req_len, SLOT(1), resp_len);
-    virtio_mmio_notify(&gpu, 0);
-    while (!sync_done) {
-        reap_locked();
+    if (w->flush_seq) {
+        proc_wakeup(&flush_completed_seq);
     }
-    return sync_resp()->type;
+    if (w->flush_slot) {
+        proc_wakeup(&flush_slot_wait);
+    }
+    if (w->cursor) {
+        proc_wakeup(&cursor_wait);
+    }
+    if (w->display) {
+        proc_wakeup_io(&display_changed);
+    }
 }
 
 static void hdr(void *cmd, uint32_t type)
@@ -252,8 +310,254 @@ static void hdr(void *cmd, uint32_t type)
     h->type = type;
 }
 
-// Queue a transfer of a clipped rectangle and a flush, without waiting.
-static uint32_t push_rect_locked(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+static void reap_locked(struct gpu_wakes *wakes)
+{
+    uint32_t id;
+    while (virtq_pop(&ctrlq, &id, NULL)) {
+        if (id < GPU_SYNC_DESC_BASE + GPU_SYNC_SLOTS * GPU_SYNC_DESCS) {
+            uint32_t s = (id - GPU_SYNC_DESC_BASE) / GPU_SYNC_DESCS;
+            sync_slots[s].done = true;
+            wakes->sync_mask |= (1U << s);
+        } else if (id >= GPU_FLUSH_DESC_BASE &&
+                   id < GPU_FLUSH_DESC_BASE + GPU_FLUSH_SLOTS * GPU_FLUSH_DESCS) {
+            uint32_t s = (id - GPU_FLUSH_DESC_BASE) / GPU_FLUSH_DESCS;
+            if (flush_slots[s].remaining > 0) {
+                flush_slots[s].remaining--;
+            }
+            if (flush_slots[s].remaining == 0) {
+                flush_slots[s].done = true;
+            }
+        }
+    }
+    while (flush_head != flush_tail) {
+        uint32_t s = flush_head % GPU_FLUSH_SLOTS;
+        if (!flush_slots[s].done) {
+            break;
+        }
+        flush_slots[s].done = false;
+        __atomic_store_n(&flush_completed_seq, flush_slots[s].seq, __ATOMIC_RELEASE);
+        flush_head++;
+        wakes->flush_seq = true;
+        wakes->flush_slot = true;
+    }
+    while (virtq_pop(&cursorq, &id, NULL)) {
+        if (cursor_inflight > 0) {
+            cursor_inflight--;
+        }
+        wakes->cursor = true;
+    }
+}
+
+static void gpu_irq_handler(void *arg)
+{
+    (void)arg;
+    struct gpu_wakes wakes = {0};
+
+    spin_lock(&gpu_q_lock);
+    uint32_t isr = virtio_mmio_ack(&gpu);
+    if (!isr) {
+        spin_unlock(&gpu_q_lock);
+        return;
+    }
+    if (isr & 2U) {
+        uint32_t events = virtio_cfg_read32(&gpu, CFG_EVENTS_READ);
+        if (events) {
+            virtio_cfg_write32(&gpu, CFG_EVENTS_CLEAR, events);
+            if (events & EVENT_DISPLAY) {
+                display_changed = true;
+                wakes.display = true;
+            }
+        }
+    }
+    reap_locked(&wakes);
+    spin_unlock(&gpu_q_lock);
+
+    if (any_wakes(&wakes)) {
+        deliver_wakes(&wakes);
+    }
+}
+
+static void chain2(uint16_t head, paddr_t req_pa, uint32_t req_len, paddr_t resp_pa, uint32_t resp_len)
+{
+    ctrlq.desc[head] = (struct vring_desc){(uint64_t)req_pa, req_len, VRING_DESC_F_NEXT,
+                                           (uint16_t)(head + 1)};
+    ctrlq.desc[head + 1] = (struct vring_desc){(uint64_t)resp_pa, resp_len, VRING_DESC_F_WRITE, 0};
+    virtq_push(&ctrlq, head);
+}
+
+static void chain3(uint16_t head, paddr_t req1_pa, uint32_t req1_len,
+                   paddr_t req2_pa, uint32_t req2_len, paddr_t resp_pa, uint32_t resp_len)
+{
+    ctrlq.desc[head] = (struct vring_desc){(uint64_t)req1_pa, req1_len, VRING_DESC_F_NEXT,
+                                           (uint16_t)(head + 1)};
+    ctrlq.desc[head + 1] = (struct vring_desc){(uint64_t)req2_pa, req2_len, VRING_DESC_F_NEXT,
+                                               (uint16_t)(head + 2)};
+    ctrlq.desc[head + 2] = (struct vring_desc){(uint64_t)resp_pa, resp_len, VRING_DESC_F_WRITE, 0};
+    virtq_push(&ctrlq, head);
+}
+
+static int acquire_sync_slot_locked(struct gpu_wakes *wakes)
+{
+    for (;;) {
+        for (uint32_t i = 0; i < GPU_SYNC_SLOTS; i++) {
+            if (!sync_slots[i].in_use) {
+                sync_slots[i].in_use = true;
+                sync_slots[i].done = false;
+                return (int)i;
+            }
+        }
+        reap_locked(wakes);
+        if (any_wakes(wakes)) {
+            struct gpu_wakes pending = *wakes;
+            memset(wakes, 0, sizeof(*wakes));
+            spin_unlock(&gpu_q_lock);
+            deliver_wakes(&pending);
+            spin_lock(&gpu_q_lock);
+            continue;
+        }
+        if (can_sleep_locked()) {
+            proc_sleep(&sync_slot_wait, &gpu_q_lock, 0, false);
+        } else {
+            spin_unlock(&gpu_q_lock);
+            __asm__ __volatile__("" ::: "memory");
+            spin_lock(&gpu_q_lock);
+        }
+    }
+}
+
+static void wait_sync_slot(int s)
+{
+    struct gpu_wakes wakes = {0};
+    spin_lock(&gpu_q_lock);
+    while (!sync_slots[s].done) {
+        reap_locked(&wakes);
+        if (sync_slots[s].done) {
+            break;
+        }
+        if (any_wakes(&wakes)) {
+            struct gpu_wakes pending = wakes;
+            memset(&wakes, 0, sizeof(wakes));
+            spin_unlock(&gpu_q_lock);
+            deliver_wakes(&pending);
+            spin_lock(&gpu_q_lock);
+            continue;
+        }
+        if (can_sleep_locked()) {
+            proc_sleep(&sync_slots[s], &gpu_q_lock, 0, false);
+        } else {
+            spin_unlock(&gpu_q_lock);
+            __asm__ __volatile__("" ::: "memory");
+            spin_lock(&gpu_q_lock);
+        }
+    }
+    sync_slots[s].in_use = false;
+    wakes.sync_slot = true;
+    spin_unlock(&gpu_q_lock);
+    deliver_wakes(&wakes);
+}
+
+static uint32_t submit_sync_pa(paddr_t req1_pa, uint32_t req1_len,
+                               paddr_t req2_pa, uint32_t req2_len,
+                               paddr_t resp_pa, uint32_t resp_len)
+{
+    struct gpu_wakes wakes = {0};
+    spin_lock(&gpu_q_lock);
+    int s = acquire_sync_slot_locked(&wakes);
+    uint16_t head = sync_slots[s].head;
+    if (req2_len > 0) {
+        chain3(head, req1_pa, req1_len, req2_pa, req2_len, resp_pa, resp_len);
+    } else {
+        chain2(head, req1_pa, req1_len, resp_pa, resp_len);
+    }
+    spin_unlock(&gpu_q_lock);
+    if (any_wakes(&wakes)) {
+        deliver_wakes(&wakes);
+    }
+    virtio_mmio_notify(&gpu, 0);
+    wait_sync_slot(s);
+    return ((const struct gpu_hdr *)(uintptr_t)resp_pa)->type;
+}
+
+static uint32_t command_sync_buf(const void *req, uint32_t req_len,
+                                 paddr_t req2_pa, uint32_t req2_len,
+                                 void *resp_out, uint32_t resp_len)
+{
+    if (req_len > GPU_SYNC_REQ_MAX || resp_len > GPU_SYNC_RESP_MAX) {
+        return 0;
+    }
+    struct gpu_wakes wakes = {0};
+    spin_lock(&gpu_q_lock);
+    int s = acquire_sync_slot_locked(&wakes);
+    uint8_t *slot_base = sync_cmd_page + (size_t)s * GPU_SYNC_STRIDE;
+    uint8_t *req_buf = slot_base;
+    uint8_t *resp_buf = slot_base + GPU_SYNC_RESP_OFF;
+    uint16_t head = sync_slots[s].head;
+    memcpy(req_buf, req, req_len);
+    memset(resp_buf, 0, resp_len);
+    if (req2_len > 0) {
+        chain3(head, (paddr_t)(uintptr_t)req_buf, req_len,
+               req2_pa, req2_len,
+               (paddr_t)(uintptr_t)resp_buf, resp_len);
+    } else {
+        chain2(head, (paddr_t)(uintptr_t)req_buf, req_len,
+               (paddr_t)(uintptr_t)resp_buf, resp_len);
+    }
+    spin_unlock(&gpu_q_lock);
+    if (any_wakes(&wakes)) {
+        deliver_wakes(&wakes);
+    }
+    virtio_mmio_notify(&gpu, 0);
+
+    // Wait while holding slot ownership so resp_buf stays private until we copy it out.
+    struct gpu_wakes done_wakes = {0};
+    spin_lock(&gpu_q_lock);
+    while (!sync_slots[s].done) {
+        reap_locked(&done_wakes);
+        if (sync_slots[s].done) {
+            break;
+        }
+        if (any_wakes(&done_wakes)) {
+            struct gpu_wakes pending = done_wakes;
+            memset(&done_wakes, 0, sizeof(done_wakes));
+            spin_unlock(&gpu_q_lock);
+            deliver_wakes(&pending);
+            spin_lock(&gpu_q_lock);
+            continue;
+        }
+        if (can_sleep_locked()) {
+            proc_sleep(&sync_slots[s], &gpu_q_lock, 0, false);
+        } else {
+            spin_unlock(&gpu_q_lock);
+            __asm__ __volatile__("" ::: "memory");
+            spin_lock(&gpu_q_lock);
+        }
+    }
+    spin_unlock(&gpu_q_lock);
+    if (any_wakes(&done_wakes)) {
+        deliver_wakes(&done_wakes);
+    }
+
+    uint32_t type = ((const struct gpu_hdr *)resp_buf)->type;
+    if (resp_out) {
+        memcpy(resp_out, resp_buf, resp_len);
+    }
+
+    struct gpu_wakes rel_wakes = {0};
+    spin_lock(&gpu_q_lock);
+    sync_slots[s].in_use = false;
+    rel_wakes.sync_slot = true;
+    spin_unlock(&gpu_q_lock);
+    deliver_wakes(&rel_wakes);
+    return type;
+}
+
+static uint32_t command_sync(const void *req, uint32_t req_len, uint32_t resp_len)
+{
+    return command_sync_buf(req, req_len, 0, 0, NULL, resp_len);
+}
+
+static bool fill_and_push_flush_locked(uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                                       uint32_t *seq_out)
 {
     if (w == 0 || h == 0) {
         x = 0;
@@ -262,7 +566,10 @@ static uint32_t push_rect_locked(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
         h = fb_h;
     } else {
         if (x >= fb_w || y >= fb_h) {
-            return flush_seq;
+            if (seq_out) {
+                *seq_out = flush_seq;
+            }
+            return false;
         }
         if (w > fb_w - x) {
             w = fb_w - x;
@@ -271,56 +578,236 @@ static uint32_t push_rect_locked(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
             h = fb_h - y;
         }
     }
-    struct cmd_transfer_2d *t = (struct cmd_transfer_2d *)SLOT(CTRL_XFER);
+    uint32_t s = flush_tail % GPU_FLUSH_SLOTS;
+    uint32_t seq = ++flush_seq;
+    flush_slots[s].seq = seq;
+    flush_slots[s].remaining = 2;
+    flush_slots[s].done = false;
+    flush_tail++;
+
+    uint8_t *base = flush_cmd_page + (size_t)s * GPU_FLUSH_STRIDE;
+    struct cmd_transfer_2d *t = (struct cmd_transfer_2d *)base;
+    struct gpu_hdr *tresp = (struct gpu_hdr *)(base + 64);
+    struct cmd_flush *f = (struct cmd_flush *)(base + 128);
+    struct gpu_hdr *fresp = (struct gpu_hdr *)(base + 192);
+
     hdr(t, CMD_TRANSFER_TO_HOST_2D);
     t->r = (struct gpu_rect){x, y, w, h};
     t->offset = ((uint64_t)y * fb_w + x) * 4ULL;
     t->resource_id = FB_RESOURCE;
     t->padding = 0;
-    struct cmd_flush *f = (struct cmd_flush *)SLOT(CTRL_FLUSH);
+    memset(tresp, 0, sizeof(*tresp));
+
     hdr(f, CMD_RESOURCE_FLUSH);
     f->r = (struct gpu_rect){x, y, w, h};
     f->resource_id = FB_RESOURCE;
     f->padding = 0;
-    flush_seq++;
-    flush_inflight += 2;
-    chain(CTRL_XFER, t, sizeof(*t), SLOT(CTRL_XFER + 1), sizeof(struct gpu_hdr));
-    chain(CTRL_FLUSH, f, sizeof(*f), SLOT(CTRL_FLUSH + 1), sizeof(struct gpu_hdr));
-    virtio_mmio_notify(&gpu, 0);
-    return flush_seq;
-}
+    memset(fresp, 0, sizeof(*fresp));
 
-// Queue a transfer of the whole framebuffer and a flush, without waiting.
-static void push_frame_locked(void)
-{
-    (void)push_rect_locked(0, 0, fb_w, fb_h);
-}
-
-static void wait_frames_locked(void)
-{
-    while (flush_inflight > 0) {
-        reap_locked();
+    uint16_t head = (uint16_t)(GPU_FLUSH_DESC_BASE + s * GPU_FLUSH_DESCS);
+    chain2(head, (paddr_t)(uintptr_t)t, sizeof(*t), (paddr_t)(uintptr_t)tresp, sizeof(*tresp));
+    chain2((uint16_t)(head + 2), (paddr_t)(uintptr_t)f, sizeof(*f),
+           (paddr_t)(uintptr_t)fresp, sizeof(*fresp));
+    if (seq_out) {
+        *seq_out = seq;
     }
-}
-
-static bool query_display_locked(uint32_t *w, uint32_t *h)
-{
-    struct gpu_hdr req;
-    hdr(&req, CMD_GET_DISPLAY_INFO);
-    if (command_locked(&req, sizeof(req), sizeof(struct resp_display_info)) != RESP_OK_DISPLAY_INFO) {
-        return false;
-    }
-    struct resp_display_info *info = (struct resp_display_info *)SLOT(1);
-    if (!info->pmodes[0].enabled || info->pmodes[0].r.w == 0 || info->pmodes[0].r.h == 0) {
-        return false;
-    }
-    *w = info->pmodes[0].r.w;
-    *h = info->pmodes[0].r.h;
     return true;
 }
 
-// Create the framebuffer resource at `w` x `h` over the preallocated pages and show it.
-static bool set_mode_locked(uint32_t w, uint32_t h, bool replace)
+static bool queue_flush_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t *seq_out)
+{
+    struct gpu_wakes wakes = {0};
+    spin_lock(&gpu_q_lock);
+    while (flush_tail - flush_head >= GPU_FLUSH_SLOTS) {
+        reap_locked(&wakes);
+        if (flush_tail - flush_head < GPU_FLUSH_SLOTS) {
+            break;
+        }
+        if (any_wakes(&wakes)) {
+            struct gpu_wakes pending = wakes;
+            memset(&wakes, 0, sizeof(wakes));
+            spin_unlock(&gpu_q_lock);
+            deliver_wakes(&pending);
+            spin_lock(&gpu_q_lock);
+            continue;
+        }
+        if (can_sleep_locked()) {
+            proc_sleep(&flush_slot_wait, &gpu_q_lock, 0, false);
+        } else {
+            spin_unlock(&gpu_q_lock);
+            __asm__ __volatile__("" ::: "memory");
+            spin_lock(&gpu_q_lock);
+        }
+    }
+    bool queued = fill_and_push_flush_locked(x, y, w, h, seq_out);
+    spin_unlock(&gpu_q_lock);
+    if (any_wakes(&wakes)) {
+        deliver_wakes(&wakes);
+    }
+    if (queued) {
+        virtio_mmio_notify(&gpu, 0);
+    }
+    return queued;
+}
+
+static void wait_flush_seq(uint32_t target_seq)
+{
+    struct gpu_wakes wakes = {0};
+    spin_lock(&gpu_q_lock);
+    while ((int32_t)(flush_completed_seq - target_seq) < 0) {
+        reap_locked(&wakes);
+        if ((int32_t)(flush_completed_seq - target_seq) >= 0) {
+            break;
+        }
+        if (any_wakes(&wakes)) {
+            struct gpu_wakes pending = wakes;
+            memset(&wakes, 0, sizeof(wakes));
+            spin_unlock(&gpu_q_lock);
+            deliver_wakes(&pending);
+            spin_lock(&gpu_q_lock);
+            continue;
+        }
+        if (can_sleep_locked()) {
+            proc_sleep(&flush_completed_seq, &gpu_q_lock, 0, false);
+        } else {
+            spin_unlock(&gpu_q_lock);
+            __asm__ __volatile__("" ::: "memory");
+            spin_lock(&gpu_q_lock);
+        }
+    }
+    spin_unlock(&gpu_q_lock);
+    if (any_wakes(&wakes)) {
+        deliver_wakes(&wakes);
+    }
+}
+
+static void wait_all_flushes(void)
+{
+    struct gpu_wakes wakes = {0};
+    spin_lock(&gpu_q_lock);
+    while (flush_head != flush_tail) {
+        reap_locked(&wakes);
+        if (flush_head == flush_tail) {
+            break;
+        }
+        if (any_wakes(&wakes)) {
+            struct gpu_wakes pending = wakes;
+            memset(&wakes, 0, sizeof(wakes));
+            spin_unlock(&gpu_q_lock);
+            deliver_wakes(&pending);
+            spin_lock(&gpu_q_lock);
+            continue;
+        }
+        if (can_sleep_locked()) {
+            proc_sleep(&flush_completed_seq, &gpu_q_lock, 0, false);
+        } else {
+            spin_unlock(&gpu_q_lock);
+            __asm__ __volatile__("" ::: "memory");
+            spin_lock(&gpu_q_lock);
+        }
+    }
+    spin_unlock(&gpu_q_lock);
+    if (any_wakes(&wakes)) {
+        deliver_wakes(&wakes);
+    }
+}
+
+static bool query_display(uint32_t *w, uint32_t *h)
+{
+    struct gpu_hdr req;
+    struct resp_display_info info;
+    hdr(&req, CMD_GET_DISPLAY_INFO);
+    if (command_sync_buf(&req, sizeof(req), 0, 0, &info, sizeof(info)) != RESP_OK_DISPLAY_INFO) {
+        return false;
+    }
+    if (!info.pmodes[0].enabled || info.pmodes[0].r.w == 0 || info.pmodes[0].r.h == 0) {
+        return false;
+    }
+    *w = info.pmodes[0].r.w;
+    *h = info.pmodes[0].r.h;
+    return true;
+}
+
+static void fb_free_backing(struct fb_backing *b)
+{
+    if (b->contig && b->contig_pa) {
+        free_pages(b->contig_pa, b->nr_pages);
+    } else if (b->pages) {
+        for (size_t i = 0; i < b->nr_pages; i++) {
+            if (b->pages[i]) {
+                free_page(b->pages[i]);
+            }
+        }
+        kfree(b->pages);
+    }
+    memset(b, 0, sizeof(*b));
+}
+
+// Allocate zeroed backing pages for a mode. Called outside all locks.
+static bool fb_alloc_backing(size_t nr_pages, struct fb_backing *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->nr_pages = nr_pages;
+    // Prefer 2 MiB-aligned contiguous memory so /dev/fb0 can map with huge pages.
+    out->contig_pa = alloc_pages_aligned_try(nr_pages, HUGE_PAGE_SIZE);
+    if (!out->contig_pa) {
+        out->contig_pa = alloc_pages_try(nr_pages);
+    }
+    if (out->contig_pa) {
+        out->contig = true;
+        return true;
+    }
+    out->pages = (paddr_t *)kzalloc(nr_pages * sizeof(paddr_t));
+    if (!out->pages) {
+        memset(out, 0, sizeof(*out));
+        return false;
+    }
+    for (size_t i = 0; i < nr_pages; i++) {
+        out->pages[i] = alloc_pages_try(1);
+        if (!out->pages[i]) {
+            fb_free_backing(out);
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool attach_backing_for(uint32_t res_id, const struct fb_backing *b, uint32_t byte_len)
+{
+    if (b->contig) {
+        struct cmd_attach_backing a;
+        hdr(&a, CMD_RESOURCE_ATTACH_BACKING);
+        a.resource_id = res_id;
+        a.nr_entries = 1;
+        a.addr = b->contig_pa;
+        a.length = byte_len;
+        a.padding = 0;
+        return command_sync(&a, sizeof(a), sizeof(struct gpu_hdr)) == RESP_OK_NODATA;
+    }
+    size_t entries_bytes = b->nr_pages * sizeof(struct gpu_mem_entry);
+    size_t entry_pages = align_up(entries_bytes, PAGE_SIZE) / PAGE_SIZE;
+    paddr_t entries_pa = alloc_pages_try(entry_pages);
+    if (!entries_pa) {
+        return false;
+    }
+    struct gpu_mem_entry *ents = (struct gpu_mem_entry *)(uintptr_t)entries_pa;
+    for (size_t i = 0; i < b->nr_pages; i++) {
+        ents[i].addr = (uint64_t)b->pages[i];
+        ents[i].length = (uint32_t)PAGE_SIZE;
+        ents[i].padding = 0;
+    }
+    struct cmd_attach_backing_hdr ah;
+    hdr(&ah, CMD_RESOURCE_ATTACH_BACKING);
+    ah.resource_id = res_id;
+    ah.nr_entries = (uint32_t)b->nr_pages;
+    uint32_t r = command_sync_buf(&ah, sizeof(ah), entries_pa, (uint32_t)entries_bytes,
+                                  NULL, sizeof(struct gpu_hdr));
+    free_pages(entries_pa, entry_pages);
+    return r == RESP_OK_NODATA;
+}
+
+// Create the framebuffer resource at `w` x `h` over `b` and show it on scanout 0.
+static bool set_mode_on_host(uint32_t w, uint32_t h, const struct fb_backing *b, bool replace)
 {
     if (replace) {
         struct cmd_set_scanout off;
@@ -328,12 +815,12 @@ static bool set_mode_locked(uint32_t w, uint32_t h, bool replace)
         off.r = (struct gpu_rect){0, 0, 0, 0};
         off.scanout_id = 0;
         off.resource_id = 0;
-        command_locked(&off, sizeof(off), sizeof(struct gpu_hdr));
+        command_sync(&off, sizeof(off), sizeof(struct gpu_hdr));
         struct cmd_unref u;
         hdr(&u, CMD_RESOURCE_UNREF);
         u.resource_id = FB_RESOURCE;
         u.padding = 0;
-        command_locked(&u, sizeof(u), sizeof(struct gpu_hdr));
+        command_sync(&u, sizeof(u), sizeof(struct gpu_hdr));
     }
     struct cmd_create_2d c;
     hdr(&c, CMD_RESOURCE_CREATE_2D);
@@ -341,17 +828,10 @@ static bool set_mode_locked(uint32_t w, uint32_t h, bool replace)
     c.format = FORMAT_B8G8R8X8;
     c.width = w;
     c.height = h;
-    if (command_locked(&c, sizeof(c), sizeof(struct gpu_hdr)) != RESP_OK_NODATA) {
+    if (command_sync(&c, sizeof(c), sizeof(struct gpu_hdr)) != RESP_OK_NODATA) {
         return false;
     }
-    struct cmd_attach_backing a;
-    hdr(&a, CMD_RESOURCE_ATTACH_BACKING);
-    a.resource_id = FB_RESOURCE;
-    a.nr_entries = 1;
-    a.addr = fb_mem;
-    a.length = w * h * 4;
-    a.padding = 0;
-    if (command_locked(&a, sizeof(a), sizeof(struct gpu_hdr)) != RESP_OK_NODATA) {
+    if (!attach_backing_for(FB_RESOURCE, b, w * h * 4U)) {
         return false;
     }
     struct cmd_set_scanout s;
@@ -359,16 +839,14 @@ static bool set_mode_locked(uint32_t w, uint32_t h, bool replace)
     s.r = (struct gpu_rect){0, 0, w, h};
     s.scanout_id = 0;
     s.resource_id = FB_RESOURCE;
-    if (command_locked(&s, sizeof(s), sizeof(struct gpu_hdr)) != RESP_OK_NODATA) {
+    if (command_sync(&s, sizeof(s), sizeof(struct gpu_hdr)) != RESP_OK_NODATA) {
         return false;
     }
-    scanout_res = FB_RESOURCE;
-    fb_w = w;
-    fb_h = h;
+    __atomic_store_n(&scanout_res, FB_RESOURCE, __ATOMIC_RELEASE);
     return true;
 }
 
-static bool cursor_init_locked(void)
+static bool cursor_init(void)
 {
     cursor_mem = alloc_pages(CURSOR_SIZE * CURSOR_SIZE * 4 / PAGE_SIZE);
     struct cmd_create_2d c;
@@ -377,7 +855,7 @@ static bool cursor_init_locked(void)
     c.format = FORMAT_B8G8R8A8;
     c.width = CURSOR_SIZE;
     c.height = CURSOR_SIZE;
-    if (command_locked(&c, sizeof(c), sizeof(struct gpu_hdr)) != RESP_OK_NODATA) {
+    if (command_sync(&c, sizeof(c), sizeof(struct gpu_hdr)) != RESP_OK_NODATA) {
         return false;
     }
     struct cmd_attach_backing a;
@@ -387,7 +865,7 @@ static bool cursor_init_locked(void)
     a.addr = cursor_mem;
     a.length = CURSOR_SIZE * CURSOR_SIZE * 4;
     a.padding = 0;
-    return command_locked(&a, sizeof(a), sizeof(struct gpu_hdr)) == RESP_OK_NODATA;
+    return command_sync(&a, sizeof(a), sizeof(struct gpu_hdr)) == RESP_OK_NODATA;
 }
 
 void virtio_gpu_init(void)
@@ -397,38 +875,88 @@ void virtio_gpu_init(void)
         !virtio_mmio_queue(&gpu, 0, 64, &ctrlq) || !virtio_mmio_queue(&gpu, 1, 16, &cursorq)) {
         return;
     }
+    if (ctrlq.size < GPU_FLUSH_DESC_BASE + GPU_FLUSH_SLOTS * GPU_FLUSH_DESCS) {
+        return;
+    }
     gpu_has_virgl = (virtio_mmio_device_features(&gpu) & VIRTIO_GPU_F_VIRGL) != 0;
-    // The device needs no interrupts: completions are reaped from the timer tick.
+    // Start with notifications suppressed until arch_irq_init_cpu() runs; virtio_gpu_irq_ready()
+    // switches both queues to interrupt-driven mode.
     ctrlq.avail[0] = 1; // VRING_AVAIL_F_NO_INTERRUPT
     cursorq.avail[0] = 1;
     virtio_mmio_ready(&gpu);
-    cmd_page = (uint8_t *)(uintptr_t)alloc_page();
 
-    spin_lock(&gpu_lock);
+    sync_cmd_page = (uint8_t *)(uintptr_t)alloc_page();
+    flush_cmd_page = (uint8_t *)(uintptr_t)alloc_page();
+    for (uint32_t i = 0; i < GPU_SYNC_SLOTS; i++) {
+        sync_slots[i].in_use = false;
+        sync_slots[i].done = false;
+        sync_slots[i].head = (uint16_t)(GPU_SYNC_DESC_BASE + i * GPU_SYNC_DESCS);
+    }
+
     uint32_t w = 1280;
     uint32_t h = 800;
-    query_display_locked(&w, &h);
+    query_display(&w, &h);
     w = w > FB_MAX_W ? FB_MAX_W : w;
     h = h > FB_MAX_H ? FB_MAX_H : h;
-    fb_pages = align_up((size_t)FB_MAX_W * FB_MAX_H * 4, PAGE_SIZE) / PAGE_SIZE;
-    fb_mem = alloc_pages_aligned_try(fb_pages, HUGE_PAGE_SIZE);
-    if (!fb_mem) {
-        fb_mem = alloc_pages_try(fb_pages);
-    }
-    bool ok = fb_mem && set_mode_locked(w, h, false) && cursor_init_locked();
+
+    size_t nr_pages = align_up((size_t)w * h * 4, PAGE_SIZE) / PAGE_SIZE;
+    struct fb_backing b;
+    bool ok = fb_alloc_backing(nr_pages, &b);
     if (ok) {
-        push_frame_locked(); // Show a black screen instead of QEMU's "not initialized" text
-        wait_frames_locked();
+        ok = set_mode_on_host(w, h, &b, false) && cursor_init();
+        if (!ok) {
+            fb_free_backing(&b);
+        }
     }
-    spin_unlock(&gpu_lock);
     if (!ok) {
         printf("[INIT] VirtIO-GPU: setup failed\n");
         return;
     }
+
+    spin_lock(&gpu_q_lock);
+    fb_back = b;
+    fb_w = w;
+    fb_h = h;
+    spin_unlock(&gpu_q_lock);
+
+    uint32_t seq = 0;
+    if (queue_flush_rect(0, 0, w, h, &seq)) {
+        wait_flush_seq(seq); // Show a black screen instead of QEMU's "not initialized" text
+    }
+
     gpu_ready = true;
     printf("[INIT] VirtIO-GPU ready: %ux%u framebuffer on /dev/fb0\n", fb_w, fb_h);
     if (gpu_has_virgl) {
         virtio_gpu_3d_init();
+    }
+}
+
+void virtio_gpu_irq_ready(void)
+{
+    if (!gpu_ready || gpu_irq_enabled) {
+        return;
+    }
+    virtio_mmio_set_irq(&gpu, gpu_irq_handler, NULL);
+
+    struct gpu_wakes wakes = {0};
+    spin_lock(&gpu_q_lock);
+    ctrlq.avail[0] = 0;
+    cursorq.avail[0] = 0;
+    arch_io_mb();
+    gpu_irq_enabled = true;
+    uint32_t events = virtio_cfg_read32(&gpu, CFG_EVENTS_READ);
+    if (events) {
+        virtio_cfg_write32(&gpu, CFG_EVENTS_CLEAR, events);
+        if (events & EVENT_DISPLAY) {
+            display_changed = true;
+            wakes.display = true;
+        }
+    }
+    reap_locked(&wakes);
+    spin_unlock(&gpu_q_lock);
+
+    if (any_wakes(&wakes)) {
+        deliver_wakes(&wakes);
     }
 }
 
@@ -444,36 +972,13 @@ uint32_t virtio_gpu_num_capsets(void)
 
 uint32_t virtio_gpu_3d_cmd(paddr_t req_pa, uint32_t req_len, paddr_t resp_pa, uint32_t resp_len)
 {
-    spin_lock(&gpu_lock);
-    sync_done = false;
-    ctrlq.desc[CTRL_3D] = (struct vring_desc){(uint64_t)req_pa, req_len, VRING_DESC_F_NEXT, CTRL_3D + 1};
-    ctrlq.desc[CTRL_3D + 1] = (struct vring_desc){(uint64_t)resp_pa, resp_len, VRING_DESC_F_WRITE, 0};
-    virtq_push(&ctrlq, CTRL_3D);
-    virtio_mmio_notify(&gpu, 0);
-    while (!sync_done) {
-        reap_locked();
-    }
-    uint32_t type = ((const struct gpu_hdr *)(uintptr_t)resp_pa)->type;
-    spin_unlock(&gpu_lock);
-    return type;
+    return submit_sync_pa(req_pa, req_len, 0, 0, resp_pa, resp_len);
 }
 
 uint32_t virtio_gpu_3d_cmd2(paddr_t req1_pa, uint32_t req1_len, paddr_t req2_pa, uint32_t req2_len,
                             paddr_t resp_pa, uint32_t resp_len)
 {
-    spin_lock(&gpu_lock);
-    sync_done = false;
-    ctrlq.desc[CTRL_3D] = (struct vring_desc){(uint64_t)req1_pa, req1_len, VRING_DESC_F_NEXT, CTRL_3D + 1};
-    ctrlq.desc[CTRL_3D + 1] = (struct vring_desc){(uint64_t)req2_pa, req2_len, VRING_DESC_F_NEXT, CTRL_3D + 2};
-    ctrlq.desc[CTRL_3D + 2] = (struct vring_desc){(uint64_t)resp_pa, resp_len, VRING_DESC_F_WRITE, 0};
-    virtq_push(&ctrlq, CTRL_3D);
-    virtio_mmio_notify(&gpu, 0);
-    while (!sync_done) {
-        reap_locked();
-    }
-    uint32_t type = ((const struct gpu_hdr *)(uintptr_t)resp_pa)->type;
-    spin_unlock(&gpu_lock);
-    return type;
+    return submit_sync_pa(req1_pa, req1_len, req2_pa, req2_len, resp_pa, resp_len);
 }
 
 // A GPU compositor renders into a 3D resource and shows it directly, without copying it
@@ -483,26 +988,31 @@ int virtio_gpu_scanout_3d(uint32_t res_id, uint32_t w, uint32_t h)
     if (!gpu_ready || !gpu_has_virgl) {
         return -ENODEV;
     }
-    spin_lock(&gpu_lock);
-    wait_frames_locked();
+    mutex_lock(&gpu_mutex);
+    wait_all_flushes();
     struct cmd_set_scanout s;
     hdr(&s, CMD_SET_SCANOUT);
     s.scanout_id = 0;
     if (res_id == 0) {
-        s.r = (struct gpu_rect){0, 0, fb_w, fb_h};
+        spin_lock(&gpu_q_lock);
+        uint32_t cw = fb_w;
+        uint32_t ch = fb_h;
+        spin_unlock(&gpu_q_lock);
+        s.r = (struct gpu_rect){0, 0, cw, ch};
         s.resource_id = FB_RESOURCE;
     } else {
         s.r = (struct gpu_rect){0, 0, w, h};
         s.resource_id = res_id;
     }
-    uint32_t r = command_locked(&s, sizeof(s), sizeof(struct gpu_hdr));
+    uint32_t r = command_sync(&s, sizeof(s), sizeof(struct gpu_hdr));
     if (r == RESP_OK_NODATA) {
-        scanout_res = s.resource_id;
+        __atomic_store_n(&scanout_res, s.resource_id, __ATOMIC_RELEASE);
         if (res_id == 0) {
-            push_frame_locked();    // what the framebuffer holds now
+            uint32_t seq = 0;
+            queue_flush_rect(0, 0, s.r.w, s.r.h, &seq); // what the framebuffer holds now
         }
     }
-    spin_unlock(&gpu_lock);
+    mutex_unlock(&gpu_mutex);
     return r == RESP_OK_NODATA ? 0 : -EIO;
 }
 
@@ -511,9 +1021,9 @@ int virtio_gpu_flush_3d(uint32_t res_id, uint32_t x, uint32_t y, uint32_t w, uin
     if (!gpu_ready || !gpu_has_virgl) {
         return -ENODEV;
     }
-    spin_lock(&gpu_lock);
-    if (scanout_res != res_id) {
-        spin_unlock(&gpu_lock);
+    mutex_lock(&gpu_mutex);
+    if (__atomic_load_n(&scanout_res, __ATOMIC_ACQUIRE) != res_id) {
+        mutex_unlock(&gpu_mutex);
         return -EINVAL;
     }
     struct cmd_flush f;
@@ -521,14 +1031,14 @@ int virtio_gpu_flush_3d(uint32_t res_id, uint32_t x, uint32_t y, uint32_t w, uin
     f.r = (struct gpu_rect){x, y, w, h};
     f.resource_id = res_id;
     f.padding = 0;
-    uint32_t r = command_locked(&f, sizeof(f), sizeof(struct gpu_hdr));
-    spin_unlock(&gpu_lock);
+    uint32_t r = command_sync(&f, sizeof(f), sizeof(struct gpu_hdr));
+    mutex_unlock(&gpu_mutex);
     return r == RESP_OK_NODATA ? 0 : -EIO;
 }
 
 uint32_t virtio_gpu_scanout_resource(void)
 {
-    return __atomic_load_n(&scanout_res, __ATOMIC_RELAXED);
+    return __atomic_load_n(&scanout_res, __ATOMIC_ACQUIRE);
 }
 
 bool virtio_gpu_present(void)
@@ -553,56 +1063,56 @@ void virtio_gpu_tick(void)
                                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
         return;
     }
-    if (!spin_trylock(&gpu_lock)) {
-        return; // A system call is talking to the device; try again on the next tick
+    if (!spin_trylock(&gpu_q_lock)) {
+        return; // Queue lock is busy; try again on the next tick
     }
-    reap_locked();
+    struct gpu_wakes wakes = {0};
+    reap_locked(&wakes);
     uint32_t events = virtio_cfg_read32(&gpu, CFG_EVENTS_READ);
     if (events) {
         virtio_cfg_write32(&gpu, CFG_EVENTS_CLEAR, events);
         if (events & EVENT_DISPLAY) {
             display_changed = true;
-            proc_wakeup_io(&display_changed);
+            wakes.display = true;
         }
     }
     bool in_use = fb_node && __atomic_load_n(&fb_node->refcount, __ATOMIC_RELAXED) > fb_idle_refs;
     if (!in_use) {
         explicit_flush = false;
     }
+    bool need_notify = false;
     // A 3D resource on the screen (a GPU compositor) makes the framebuffer's frames pointless
-    if ((fb_dirty || (in_use && !explicit_flush)) && flush_inflight == 0 && scanout_res == FB_RESOURCE) {
+    if ((fb_dirty || (in_use && !explicit_flush)) && !mode_changing &&
+        flush_head == flush_tail && scanout_res == FB_RESOURCE) {
         fb_dirty = false;
-        push_frame_locked();
+        need_notify = fill_and_push_flush_locked(0, 0, fb_w, fb_h, NULL);
     }
-    spin_unlock(&gpu_lock);
-}
+    spin_unlock(&gpu_q_lock);
 
-// Apply a size change the host asked for; the lock is held.
-static void refresh_display_locked(void)
-{
-    if (!display_changed) {
-        return;
+    if (need_notify) {
+        virtio_mmio_notify(&gpu, 0);
     }
-    display_changed = false;
-    uint32_t w, h;
-    if (query_display_locked(&w, &h)) {
-        want_w = w;
-        want_h = h;
+    if (any_wakes(&wakes)) {
+        deliver_wakes(&wakes);
     }
 }
 
 static int fb_get_page(struct vnode *vn, size_t index, paddr_t *out)
 {
     (void)vn;
-    if (index >= fb_pages) {
+    spin_lock(&gpu_q_lock);
+    if (index >= fb_back.nr_pages) {
+        spin_unlock(&gpu_q_lock);
         return -ENXIO;
     }
-    *out = fb_mem + index * PAGE_SIZE;
-    page_get(*out);
+    paddr_t pa = fb_back.contig ? fb_back.contig_pa + index * PAGE_SIZE : fb_back.pages[index];
+    page_get(pa);
+    spin_unlock(&gpu_q_lock);
+    *out = pa;
     return 0;
 }
 
-static size_t fb_bytes(void)
+static size_t fb_bytes_locked(void)
 {
     return (size_t)fb_w * fb_h * 4;
 }
@@ -611,12 +1121,31 @@ static ssize_t fb_read(struct vnode *vn, size_t offset, void *buf, size_t len, i
 {
     (void)vn;
     (void)flags;
-    size_t size = fb_bytes();
+    mutex_lock(&gpu_mutex);
+    size_t size = fb_bytes_locked();
     if (offset >= size) {
+        mutex_unlock(&gpu_mutex);
         return 0;
     }
     len = len < size - offset ? len : size - offset;
-    memcpy(buf, (const uint8_t *)(uintptr_t)fb_mem + offset, len);
+    if (fb_back.contig) {
+        memcpy(buf, (const uint8_t *)(uintptr_t)fb_back.contig_pa + offset, len);
+    } else {
+        uint8_t *dst = (uint8_t *)buf;
+        size_t done = 0;
+        while (done < len) {
+            size_t pos = offset + done;
+            size_t pg = pos / PAGE_SIZE;
+            size_t off = pos % PAGE_SIZE;
+            size_t chunk = PAGE_SIZE - off;
+            if (chunk > len - done) {
+                chunk = len - done;
+            }
+            memcpy(dst + done, (const uint8_t *)(uintptr_t)fb_back.pages[pg] + off, chunk);
+            done += chunk;
+        }
+    }
+    mutex_unlock(&gpu_mutex);
     return (ssize_t)len;
 }
 
@@ -624,21 +1153,40 @@ static ssize_t fb_write(struct vnode *vn, size_t offset, const void *buf, size_t
 {
     (void)vn;
     (void)flags;
-    size_t size = fb_bytes();
+    mutex_lock(&gpu_mutex);
+    size_t size = fb_bytes_locked();
     if (offset >= size) {
+        mutex_unlock(&gpu_mutex);
         return len ? -ENOSPC : 0;
     }
     len = len < size - offset ? len : size - offset;
-    memcpy((uint8_t *)(uintptr_t)fb_mem + offset, buf, len);
-    fb_dirty = true;
+    if (fb_back.contig) {
+        memcpy((uint8_t *)(uintptr_t)fb_back.contig_pa + offset, buf, len);
+    } else {
+        const uint8_t *src = (const uint8_t *)buf;
+        size_t done = 0;
+        while (done < len) {
+            size_t pos = offset + done;
+            size_t pg = pos / PAGE_SIZE;
+            size_t off = pos % PAGE_SIZE;
+            size_t chunk = PAGE_SIZE - off;
+            if (chunk > len - done) {
+                chunk = len - done;
+            }
+            memcpy((uint8_t *)(uintptr_t)fb_back.pages[pg] + off, src + done, chunk);
+            done += chunk;
+        }
+    }
+    __atomic_store_n(&fb_dirty, true, __ATOMIC_RELEASE);
+    mutex_unlock(&gpu_mutex);
     return (ssize_t)len;
 }
 
-static void fill_var(struct fb_var_screeninfo *v)
+static void fill_var(struct fb_var_screeninfo *v, uint32_t w, uint32_t h)
 {
     memset(v, 0, sizeof(*v));
-    v->xres = v->xres_virtual = fb_w;
-    v->yres = v->yres_virtual = fb_h;
+    v->xres = v->xres_virtual = w;
+    v->yres = v->yres_virtual = h;
     v->bits_per_pixel = 32;
     v->red = (struct fb_bitfield){16, 8, 0};
     v->green = (struct fb_bitfield){8, 8, 0};
@@ -654,11 +1202,31 @@ static bool mode_fits(uint32_t w, uint32_t h)
     return w > 0 && h > 0 && w <= FB_MAX_W && h <= FB_MAX_H;
 }
 
-static void cursor_send_locked(uint32_t type, const struct vosfb_cursor_pos *pos, uint32_t resource,
-                               uint32_t hot_x, uint32_t hot_y)
+static void cursor_send(uint32_t type, const struct vosfb_cursor_pos *pos, uint32_t resource,
+                        uint32_t hot_x, uint32_t hot_y)
 {
+    struct gpu_wakes wakes = {0};
+    spin_lock(&gpu_q_lock);
     while (cursor_inflight >= (int)cursorq.size) {
-        reap_locked();
+        reap_locked(&wakes);
+        if (cursor_inflight < (int)cursorq.size) {
+            break;
+        }
+        if (any_wakes(&wakes)) {
+            struct gpu_wakes pending = wakes;
+            memset(&wakes, 0, sizeof(wakes));
+            spin_unlock(&gpu_q_lock);
+            deliver_wakes(&pending);
+            spin_lock(&gpu_q_lock);
+            continue;
+        }
+        if (can_sleep_locked()) {
+            proc_sleep(&cursor_wait, &gpu_q_lock, 0, false);
+        } else {
+            spin_unlock(&gpu_q_lock);
+            __asm__ __volatile__("" ::: "memory");
+            spin_lock(&gpu_q_lock);
+        }
     }
     uint16_t d = cursor_next;
     cursor_next = (uint16_t)((cursor_next + 1) % cursorq.size);
@@ -676,12 +1244,13 @@ static void cursor_send_locked(uint32_t type, const struct vosfb_cursor_pos *pos
     cursorq.desc[d] = (struct vring_desc){(uint64_t)(uintptr_t)cmd, sizeof(*cmd), 0, 0};
     cursor_inflight++;
     virtq_push(&cursorq, d);
+    spin_unlock(&gpu_q_lock);
+
+    if (any_wakes(&wakes)) {
+        deliver_wakes(&wakes);
+    }
     virtio_mmio_notify(&gpu, 1);
 }
-
-static uint32_t cursor_hot_x, cursor_hot_y;
-static bool cursor_shown;
-static bool cursor_stale; // a new image since the cursor was last shown: MOVE_CURSOR would keep the old one
 
 static int fb_ioctl(struct vnode *vn, unsigned long req, vaddr_t arg)
 {
@@ -689,8 +1258,11 @@ static int fb_ioctl(struct vnode *vn, unsigned long req, vaddr_t arg)
     struct process *p = proc_current();
     switch (req) {
     case FBIOGET_VSCREENINFO: {
+        spin_lock(&gpu_q_lock);
+        uint32_t w = fb_w, h = fb_h;
+        spin_unlock(&gpu_q_lock);
         struct fb_var_screeninfo v;
-        fill_var(&v);
+        fill_var(&v, w, h);
         return copy_to_user(p->root_pt, arg, &v, sizeof(v)) ? 0 : -EFAULT;
     }
     case FBIOPUT_VSCREENINFO: {
@@ -699,42 +1271,84 @@ static int fb_ioctl(struct vnode *vn, unsigned long req, vaddr_t arg)
             return -EFAULT;
         }
         int err = 0;
-        if ((v.xres != fb_w || v.yres != fb_h) && v.bits_per_pixel == 32) {
+        uint32_t cur_w, cur_h;
+        spin_lock(&gpu_q_lock);
+        cur_w = fb_w;
+        cur_h = fb_h;
+        spin_unlock(&gpu_q_lock);
+
+        if ((v.xres != cur_w || v.yres != cur_h) && v.bits_per_pixel == 32) {
             if (!mode_fits(v.xres, v.yres)) {
                 err = -EINVAL;
             } else {
-                spin_lock(&gpu_lock);
-                wait_frames_locked();
-                memset((void *)(uintptr_t)fb_mem, 0, fb_pages * PAGE_SIZE);
-                err = set_mode_locked(v.xres, v.yres, true) ? 0 : -EINVAL;
-                spin_unlock(&gpu_lock);
+                size_t new_pages = align_up((size_t)v.xres * v.yres * 4, PAGE_SIZE) / PAGE_SIZE;
+                struct fb_backing new_b;
+                // Allocate and zero outside both locks.
+                if (!fb_alloc_backing(new_pages, &new_b)) {
+                    err = -ENOMEM;
+                } else {
+                    mutex_lock(&gpu_mutex);
+                    spin_lock(&gpu_q_lock);
+                    mode_changing = true;
+                    spin_unlock(&gpu_q_lock);
+
+                    wait_all_flushes();
+                    bool ok = set_mode_on_host(v.xres, v.yres, &new_b, true);
+
+                    struct fb_backing old_b = {0};
+                    spin_lock(&gpu_q_lock);
+                    if (ok) {
+                        old_b = fb_back;
+                        fb_back = new_b;
+                        fb_w = v.xres;
+                        fb_h = v.yres;
+                        cur_w = fb_w;
+                        cur_h = fb_h;
+                    }
+                    mode_changing = false;
+                    spin_unlock(&gpu_q_lock);
+                    mutex_unlock(&gpu_mutex);
+
+                    if (ok) {
+                        fb_free_backing(&old_b);
+                    } else {
+                        fb_free_backing(&new_b);
+                        err = -EINVAL;
+                    }
+                }
             }
         }
-        fill_var(&v); // Report the mode in effect, as fbdev drivers do
+        fill_var(&v, cur_w, cur_h); // Report the mode in effect, as fbdev drivers do
         return copy_to_user(p->root_pt, arg, &v, sizeof(v)) ? err : -EFAULT;
     }
     case FBIOGET_FSCREENINFO: {
+        spin_lock(&gpu_q_lock);
+        uint32_t w = fb_w, h = fb_h;
+        spin_unlock(&gpu_q_lock);
         struct fb_fix_screeninfo f;
         memset(&f, 0, sizeof(f));
         memcpy(f.id, "virtio-gpu", 11);
         f.smem_start = 0; // Not exposed: map /dev/fb0 instead
-        f.smem_len = (uint32_t)fb_bytes();
+        f.smem_len = w * h * 4;
         f.type = 0;   // FB_TYPE_PACKED_PIXELS
         f.visual = 2; // FB_VISUAL_TRUECOLOR
-        f.line_length = fb_w * 4;
+        f.line_length = w * 4;
         return copy_to_user(p->root_pt, arg, &f, sizeof(f)) ? 0 : -EFAULT;
     }
     case FBIOPAN_DISPLAY:
-    case FBIO_WAITFORVSYNC:
+    case FBIO_WAITFORVSYNC: {
         // Push the frame now and wait until the host has it, which is as close to a vertical
         // blank as this device gets.
-        spin_lock(&gpu_lock);
-        wait_frames_locked();
-        push_frame_locked();
-        wait_frames_locked();
-        fb_dirty = false;
-        spin_unlock(&gpu_lock);
+        mutex_lock(&gpu_mutex);
+        uint32_t seq = 0;
+        bool queued = queue_flush_rect(0, 0, 0, 0, &seq);
+        __atomic_store_n(&fb_dirty, false, __ATOMIC_RELEASE);
+        mutex_unlock(&gpu_mutex);
+        if (queued) {
+            wait_flush_seq(seq);
+        }
         return 0;
+    }
     case FBIOBLANK:
         return 0;
     case VOSFB_CURSOR_IMAGE: {
@@ -746,19 +1360,21 @@ static int fb_ioctl(struct vnode *vn, unsigned long req, vaddr_t arg)
             kfree(img);
             return -EFAULT;
         }
-        spin_lock(&gpu_lock);
+        mutex_lock(&gpu_mutex);
         memcpy((void *)(uintptr_t)cursor_mem, img->pixels, sizeof(img->pixels));
+        spin_lock(&gpu_q_lock);
         cursor_hot_x = img->hot_x < CURSOR_SIZE ? img->hot_x : 0;
         cursor_hot_y = img->hot_y < CURSOR_SIZE ? img->hot_y : 0;
         cursor_stale = true;
+        spin_unlock(&gpu_q_lock);
         struct cmd_transfer_2d t;
         hdr(&t, CMD_TRANSFER_TO_HOST_2D);
         t.r = (struct gpu_rect){0, 0, CURSOR_SIZE, CURSOR_SIZE};
         t.offset = 0;
         t.resource_id = CURSOR_RESOURCE;
         t.padding = 0;
-        uint32_t resp = command_locked(&t, sizeof(t), sizeof(struct gpu_hdr));
-        spin_unlock(&gpu_lock);
+        uint32_t resp = command_sync(&t, sizeof(t), sizeof(struct gpu_hdr));
+        mutex_unlock(&gpu_mutex);
         kfree(img);
         return resp == RESP_OK_NODATA ? 0 : -EIO;
     }
@@ -767,25 +1383,50 @@ static int fb_ioctl(struct vnode *vn, unsigned long req, vaddr_t arg)
         if (!copy_from_user(p->root_pt, &pos, arg, sizeof(pos))) {
             return -EFAULT;
         }
-        spin_lock(&gpu_lock);
+        bool send = false;
+        uint32_t type = 0, res = 0, hx = 0, hy = 0;
+        spin_lock(&gpu_q_lock);
         bool show = pos.visible != 0;
         if (show != cursor_shown || show) {
             // UPDATE_CURSOR also moves it; it is needed to show, hide, or change the image.
-            uint32_t type = show && cursor_shown && !cursor_stale ? CMD_MOVE_CURSOR : CMD_UPDATE_CURSOR;
-            cursor_send_locked(type, &pos, show ? CURSOR_RESOURCE : 0, cursor_hot_x, cursor_hot_y);
+            type = show && cursor_shown && !cursor_stale ? CMD_MOVE_CURSOR : CMD_UPDATE_CURSOR;
+            res = show ? CURSOR_RESOURCE : 0;
+            hx = cursor_hot_x;
+            hy = cursor_hot_y;
             cursor_shown = show;
             if (show) {
                 cursor_stale = false;
             }
+            send = true;
         }
-        spin_unlock(&gpu_lock);
+        spin_unlock(&gpu_q_lock);
+        if (send) {
+            cursor_send(type, &pos, res, hx, hy);
+        }
         return 0;
     }
     case VOSFB_DISPLAY_SIZE: {
-        spin_lock(&gpu_lock);
-        refresh_display_locked();
+        mutex_lock(&gpu_mutex);
+        bool changed = false;
+        spin_lock(&gpu_q_lock);
+        if (display_changed) {
+            display_changed = false;
+            changed = true;
+        }
+        spin_unlock(&gpu_q_lock);
+        if (changed) {
+            uint32_t w, h;
+            if (query_display(&w, &h)) {
+                spin_lock(&gpu_q_lock);
+                want_w = w;
+                want_h = h;
+                spin_unlock(&gpu_q_lock);
+            }
+        }
+        spin_lock(&gpu_q_lock);
         uint32_t size[2] = {want_w ? want_w : fb_w, want_h ? want_h : fb_h};
-        spin_unlock(&gpu_lock);
+        spin_unlock(&gpu_q_lock);
+        mutex_unlock(&gpu_mutex);
         return copy_to_user(p->root_pt, arg, size, sizeof(size)) ? 0 : -EFAULT;
     }
     case VOSFB_FLUSH: {
@@ -793,19 +1434,28 @@ static int fb_ioctl(struct vnode *vn, unsigned long req, vaddr_t arg)
         if (!copy_from_user(p->root_pt, &fl, arg, sizeof(fl))) {
             return -EFAULT;
         }
-        spin_lock(&gpu_lock);
+        mutex_lock(&gpu_mutex);
+        spin_lock(&gpu_q_lock);
         explicit_flush = true;
-        reap_locked();
-        wait_frames_locked();
-        fl.seq = push_rect_locked(fl.x, fl.y, fl.w, fl.h);
+        spin_unlock(&gpu_q_lock);
+        __atomic_store_n(&fb_dirty, false, __ATOMIC_RELEASE);
+        bool queued = queue_flush_rect(fl.x, fl.y, fl.w, fl.h, &fl.seq);
+        mutex_unlock(&gpu_mutex);
+
         if (!(fl.flags & VOSFB_FLUSH_ASYNC)) {
-            wait_frames_locked();
+            if (queued) {
+                wait_flush_seq(fl.seq);
+            }
         } else {
-            reap_locked();
+            struct gpu_wakes wakes = {0};
+            spin_lock(&gpu_q_lock);
+            reap_locked(&wakes);
+            spin_unlock(&gpu_q_lock);
+            if (any_wakes(&wakes)) {
+                deliver_wakes(&wakes);
+            }
         }
-        fl.completed_seq = flush_completed_seq;
-        fb_dirty = false;
-        spin_unlock(&gpu_lock);
+        fl.completed_seq = __atomic_load_n(&flush_completed_seq, __ATOMIC_ACQUIRE);
         return copy_to_user(p->root_pt, arg, &fl, sizeof(fl)) ? 0 : -EFAULT;
     }
     default:
