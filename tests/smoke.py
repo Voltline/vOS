@@ -760,6 +760,20 @@ def todo_shot(_port: int) -> str:
     return f"echo TODOSHOT={'ok' if has(at, '0a84ff') else 'missing'}\n"
 
 
+def prefs_shot(_port: int) -> str:
+    """vprefs on Visor, once its test has gone through the panes and left the Appearance pane:
+    the sidebar grey and the content background. With VOS_SMOKE_SHOTS set, kept as prefs.ppm."""
+    def has(at, color):
+        return any(at(x, y) == color for x in range(0, 1280, 4) for y in range(0, 800, 4))
+    time.sleep(1.5)
+    at = _screen_until(lambda at: has(at, "eceef2") and has(at, "f6f7fa"))
+    keep = os.environ.get("VOS_SMOKE_SHOTS")
+    if keep:
+        shutil.copy(os.path.join(os.path.dirname(QMP_PATH), "ws.ppm"), os.path.join(keep, "prefs.ppm"))
+    ok = "ok" if has(at, "eceef2") and has(at, "f6f7fa") else "missing"
+    return f"echo PREFSSHOT={ok}\n"
+
+
 def kit_shot(_port: int) -> str:
     """visor_kitdemo's window: its sidebar grey and the accent of the selected row and Save button.
     With VOS_SMOKE_SHOTS set to a directory, the screen is kept there as kitdemo.ppm."""
@@ -1164,9 +1178,10 @@ GUI_COMMANDS = [
     ("vshell: ready", dock_check),
     ("WS MEMORY-LOW sent", memory_alert),
     # dock_check stopped the window server: a fresh one for Visor's example
-    (PROMPT, "vdisplay & sleep 2; visor_hello --test; echo VISOR=$((42+$?)); visor_kitdemo --test; visor_todo --test; kill %1; wait\n"),
+    (PROMPT, "vdisplay & sleep 2; visor_hello --test; echo VISOR=$((42+$?)); visor_kitdemo --test; visor_todo --test; vprefs --test; kill %1; wait\n"),
     ("visor_kitdemo: ready", kit_shot),
     ("visor_todo: ready", todo_shot),
+    ("vprefs: ready", prefs_shot),
     (PROMPT, "exit\n"),
 ]
 GUI_REQUIRED = ["[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[TEST] fbtest draw: PASS", "SHOT=42",
@@ -1186,7 +1201,7 @@ GUI_REQUIRED = ["[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[TEST] fbtest draw: 
                 "SDL driver=vosdisplay window=400x300 display=1280x800", "SDLWIN=42",
                 "INFO: Video driver: vosdisplay", "GREETER=2vos", "vshell: ready", "vclock: ready", "DOCK=minimized,restored", "MENU=opened,closed",
                 "vshell: memory alert 2 sleep", "MEMALERT=closed,gone",
-                "visor_hello: ready", "VISOR=42", "visor_kitdemo: vos, Wi-Fi off, volume 60%, saved 0", "KITSHOT=ok", "visor_todo: 2 items (milk, eggs), 1 done, draft ''", "TODOSHOT=ok",
+                "visor_hello: ready", "VISOR=42", "visor_kitdemo: vos, Wi-Fi off, volume 60%, saved 0", "KITSHOT=ok", "visor_todo: 2 items (milk, eggs), 1 done, draft ''", "TODOSHOT=ok", "vprefs: 7 descriptions, current password 'abc'", "PREFSSHOT=ok",
                 "WSEND"]
 GUI_GROUPS = {"gui"}
 

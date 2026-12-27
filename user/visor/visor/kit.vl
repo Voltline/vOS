@@ -222,6 +222,11 @@ pub class Painter {
         this.c.round_rect(this.ox + x, this.oy + y, w, h, radius, color, alpha);
     }
 
+    // A rounded rectangle shaded from `top` to `bottom`
+    func shaded(x: int, y: int, w: int, h: int, radius: f64, top: u32, bottom: u32, alpha: int) {
+        this.c.round_rect_shaded(this.ox + x, this.oy + y, w, h, radius, top, bottom, alpha);
+    }
+
     // A rounded rectangle with a one-point border
     func bordered(x: int, y: int, w: int, h: int, radius: f64, fill: u32, border: u32) {
         this.round_rect(x, y, w, h, radius, border, 255);
@@ -1325,6 +1330,15 @@ pub class TextField extends View {
     let scroll_x: int;      // points of text scrolled out on the left
     let on_change: func(string);
     let on_submit: func(string);
+    let secure: bool;       // a password: shown as one * per byte, not copied
+
+    // What is drawn and measured: the text, or as many *s as it has bytes (so offsets match)
+    func shown() -> string {
+        if (!this.secure) { return this.text; }
+        let out = "";
+        for (let i = 0; i < this.text.len(); i += 1) { out += "*"; }
+        return out;
+    }
 
     func set_text(s: string) {
         this.text = s;
@@ -1371,7 +1385,7 @@ pub class TextField extends View {
     override func first_focus() -> bool { return true; }
     override func cursor() -> int { return proto.CURSOR_TEXT; }
 
-    func caret_x(f: tx.Font) -> int { return this.text_width(f, this.text.substr(0, this.caret)); }
+    func caret_x(f: tx.Font) -> int { return this.text_width(f, this.shown().substr(0, this.caret)); }
 
     // Keep the caret inside the field
     func follow(f: tx.Font) {
@@ -1400,11 +1414,11 @@ pub class TextField extends View {
             return;
         }
         if (focused && this.has_selection()) {
-            let x0 = 8 + this.text_width(f, this.text.substr(0, this.sel_from())) - this.scroll_x;
-            let x1 = 8 + this.text_width(f, this.text.substr(0, this.sel_to())) - this.scroll_x;
+            let x0 = 8 + this.text_width(f, this.shown().substr(0, this.sel_from())) - this.scroll_x;
+            let x1 = 8 + this.text_width(f, this.shown().substr(0, this.sel_to())) - this.scroll_x;
             p.fill(x0, ty, x1 - x0, lh, t.selection);
         }
-        p.text(f, 8 - this.scroll_x, ty, t.text, this.text);
+        p.text(f, 8 - this.scroll_x, ty, t.text, this.shown());
         if (focused && !this.has_selection()) {
             let cx = 8 + this.caret_x(f) - this.scroll_x;
             p.fill(cx, ty, 1, lh, t.accent);
@@ -1429,7 +1443,7 @@ pub class TextField extends View {
         let best_d = 1 << 30;
         let i = 0;
         while (true) {
-            let d = this.text_width(f, this.text.substr(0, i)) - want;
+            let d = this.text_width(f, this.shown().substr(0, i)) - want;
             if (d < 0) { d = -d; }
             if (d < best_d) { best_d = d; best = i; }
             if (i >= this.text.len()) { break; }
@@ -1449,7 +1463,7 @@ pub class TextField extends View {
             let h = this.host.get();
             if (code == KEY_A) { this.select_all(); return true; }
             if (code == KEY_C || code == KEY_X) {
-                if (this.has_selection() && h != nil) {
+                if (this.has_selection() && h != nil && !this.secure) {
                     h.copy(this.selected());
                     if (code == KEY_X) { this.insert(""); }
                 }

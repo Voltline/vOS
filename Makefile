@@ -722,9 +722,9 @@ $(USER_VFILES_ELF): $(USER_DIR)/apps/vfiles.vl $(VOS_CAP_FFI_OBJ) $(DISPLAY_SRC)
 	@mkdir -p $(dir $@)
 	$(VLANG_VOS) -I $(USER_DIR)/display $(USER_DIR)/apps/vfiles.vl -o $@ $(VOS_CAP_FFI_OBJ) -lvosdisplay -lfreetype
 
-$(USER_VPREFS_ELF): $(USER_DIR)/apps/vprefs.vl $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
+$(USER_VPREFS_ELF): $(USER_DIR)/apps/vprefs.vl $(VISOR_SRC) $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
-	$(VLANG_VOS) -I $(USER_DIR)/display $(USER_DIR)/apps/vprefs.vl -o $@ -lvosdisplay -lfreetype
+	$(VLANG_VOS) -I $(USER_DIR)/visor -I $(USER_DIR)/display $(USER_DIR)/apps/vprefs.vl -o $@ -lvosdisplay -lfreetype
 
 $(USER_ANIM_TEST_ELF): $(USER_DIR)/apps/anim_test.vl $(USER_DIR)/display/anim.vl $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)

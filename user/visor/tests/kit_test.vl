@@ -311,6 +311,14 @@ func test_focus() {
     check(clicks.clicks == 1 && tf.is_focused(), "a button click keeps the focus in the field");
     keys(host, "lk");
     check(tf.text == "milk", f"typing goes on: '{tf.text}'");
+    tf.secure = true;
+    check(tf.shown() == "****", f"a secure field shows *s: '{tf.shown()}'");
+    chord(host, kit.KEY_A, vc.MOD_CTRL);
+    host.clipboard = "";
+    chord(host, kit.KEY_C, vc.MOD_CTRL);
+    check(host.clipboard == "", "a secure field is not copied");
+    tf.secure = false;
+    tf.move(tf.text.len(), false);
     // A slider ignores an up-and-down wheel
     let sl = kit.slider(0.5, nil);
     col.add(sl);

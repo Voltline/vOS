@@ -152,6 +152,8 @@ pub class Node {
     let line: State<string>;
     let index: State<int>;
     let make: func() -> kit.View;
+    let secure: bool;
+    let changed: func();
     let key: string;        // id(): what it is matched by among its stack's children
 
     // Who it is among its stack's children: a node with an id is matched with the view of the
@@ -225,36 +227,42 @@ pub func button(s: string, primary: bool = false, action: func()) -> Node {
     return n;
 }
 
-// A checkbox showing `on`, and setting it
-pub func toggle(s: string, on: State<bool>) -> Node {
+// A checkbox showing `on`, and setting it. `changed` (optional) runs after the user changed it,
+// with the state already set: toggle, slider and list take one, for what a change should do
+pub func toggle(s: string, on: State<bool>, changed: func() = nil) -> Node {
     let n = node(TOGGLE);
     n.text = s;
     n.flag = on;
+    n.changed = changed;
     let _ = on.get();
     return n;
 }
 
 // A slider over 0 to 1
-pub func slider(value: State<f64>) -> Node {
+pub func slider(value: State<f64>, changed: func() = nil) -> Node {
     let n = node(SLIDER);
     n.number = value;
+    n.changed = changed;
     let _ = value.get();
     return n;
 }
 
 // One line of text to edit; Return calls submit
-pub func field(value: State<string>, placeholder: string = "", submit: func(string) = nil) -> Node {
+// secure: a password, shown as *s
+pub func field(value: State<string>, placeholder: string = "", secure: bool = false, submit: func(string) = nil) -> Node {
     let n = node(FIELD);
     n.line = value;
     n.text = placeholder;
+    n.secure = secure;
     n.submit = submit;
     let _ = value.get();
     return n;
 }
 
 // Rows of text; `selection` is the chosen row (-1: none). plain: no background of its own
-pub func list(items: vector<string>, selection: State<int>, plain: bool = false) -> Node {
+pub func list(items: vector<string>, selection: State<int>, plain: bool = false, changed: func() = nil) -> Node {
     let n = node(LIST);
+    n.changed = changed;
     n.items = items;
     n.index = selection;
     n.plain = plain;
@@ -418,19 +426,28 @@ func update(m: Mounted, n: Node) {
         c.on_change = nil;      // syncing the value must not reach the state bound last time
         c.set_checked(n.flag.peek());
         let st = n.flag;
-        c.on_change = func(on: bool) { st.set(on); };
+        let then = n.changed;
+        c.on_change = func(on: bool) {
+            st.set(on);
+            if (then != nil) { then(); }
+        };
     } else if (n.kind == SLIDER) {
         m.slider.on_change = nil;
         m.slider.set_value(n.number.peek());
         let st = n.number;
-        m.slider.on_change = func(x: f64) { st.set(x); };
+        let then = n.changed;
+        m.slider.on_change = func(x: f64) {
+            st.set(x);
+            if (then != nil) { then(); }
+        };
     } else if (n.kind == FIELD) {
         let f = m.field;
         // Only a change from elsewhere moves the caret: typing has already put the text there
         f.on_change = nil;
         if (f.text != n.line.peek()) { f.set_text(n.line.peek()); }
-        if (f.placeholder != n.text) {
+        if (f.placeholder != n.text || f.secure != n.secure) {
             f.placeholder = n.text;
+            f.secure = n.secure;
             f.invalidate();
         }
         let st = n.line;
@@ -448,7 +465,12 @@ func update(m: Mounted, n: Node) {
         if (want < 0) { l.deselect(); }
         else if (l.selected != want) { l.select(want); }
         let st = n.index;
-        l.on_select = func(i: int) { st.set(i); };
+        let then = n.changed;
+        l.on_select = func(i: int) {
+            if (st.peek() == i) { return; }     // pressing the chosen row again changes nothing
+            st.set(i);
+            if (then != nil) { then(); }
+        };
     } else if (n.kind == STACK) {
         let s = m.stack;
         if (s.axis != n.axis || s.spacing != n.spacing || s.padding != n.padding || s.align != n.align) {
