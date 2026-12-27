@@ -25,7 +25,6 @@ extern "C" func vos_cap_open_file_ro(path: string) -> i32;
 extern "C" func vos_cap_fd_size(fd: i32) -> i64;
 extern "C" func vos_cap_fd_close(fd: i32) -> i32;
 extern "C" func fork() -> i32;
-extern "C" func waitpid(pid: i32, status: rawptr<i32>, options: i32) -> i32;
 
 const MODE_FIT = 0;         // scaled down to fit the window, never up
 const MODE_ACTUAL = 1;      // one image pixel per screen pixel, panned with the scroll wheel
@@ -83,11 +82,8 @@ func base_name(path: string) -> string {
 
 // Runs a command and waits; true if it exited with 0
 func run_cmd(cmd: vector<string>) -> bool {
-    let pid, err = os.start(cmd, nil, nil);
-    if (err != nil) { return false; }
-    let st: i32 = 0;
-    unsafe { let _ = waitpid(i32(pid), addr_of(st), 0); }
-    return ((st >> 8) & 0xff) == 0 && (st & 0x7f) == 0;
+    let code, err = os.run(cmd);
+    return err == nil && code == 0;
 }
 
 // The wallpaper helper, forked before the sandbox closes: vview in capability mode can neither

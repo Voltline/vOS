@@ -59,10 +59,7 @@ func sf(v: f64, icon: int) -> f64 { return v * f64(icon) / 48.0; }
 func iabs(v: int) -> int { if (v < 0) { return -v; } return v; }
 func fclamp(v: f64, lo: f64, hi: f64) -> f64 { if (v < lo) { return lo; } if (v > hi) { return hi; } return v; }
 func run_vsettings(args: vector<string>) {
-    let pid, err = os.start(args, nil, nil);
-    if (err != nil) { return; }
-    let st: i32 = 0;
-    unsafe { let _ = waitpid(i32(pid), addr_of(st), 0); }
+    let _, _ = os.run(args);
 }
 
 const INK: u32 = 0x1d1d1f;

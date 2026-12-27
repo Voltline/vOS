@@ -11,7 +11,6 @@ import text;
 import paint;
 import menu;
 
-extern "C" func waitpid(pid: i32, status: rawptr<i32>, options: i32) -> i32;
 
 const SIZE = 220;
 const CORNER_R = 36.0;
@@ -25,10 +24,7 @@ const MENU_SOLID = 4;
 const MENU_CLOSE = 5;
 
 func run_cmd(cmd: vector<string>) {
-    let pid, err = os.start(cmd, nil, nil);
-    if (err != nil) { return; }
-    let st: i32 = 0;
-    unsafe { let _ = waitpid(i32(pid), addr_of(st), 0); }
+    let _, _ = os.run(cmd);
 }
 
 func draw_lens(win: display.Window, k: int) -> error {

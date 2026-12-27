@@ -18,15 +18,11 @@ import visor.core as vc;
 import visor.kit as kit;
 import visor.ui as ui;
 
-extern "C" func waitpid(pid: i32, status: rawptr<i32>, options: i32) -> i32;
 
 // Runs a program and waits; true when it exits with 0
 pub func run_cmd(cmd: vector<string>) -> bool {
-    let pid, err = os.start(cmd, nil, nil);
-    if (err != nil) { return false; }
-    let st: i32 = 0;
-    unsafe { let _ = waitpid(i32(pid), addr_of(st), 0); }
-    return ((st >> 8) & 0xff) == 0 && (st & 0x7f) == 0;
+    let code, err = os.run(cmd);
+    return err == nil && code == 0;
 }
 
 // ---- the shared context ----
@@ -87,9 +83,8 @@ pub class Ctx {
         if (c.contains("appearance")) { a = c["appearance"]; }
         let acc = "blue";
         if (c.contains("accent")) { acc = c["accent"]; }
-        let pal = theme.palette(theme.is_dark(a, int(hour)), acc);
-        this.pal = pal;
-        if (this.host != nil) { this.host.set_theme(kit.from_palette(pal)); }
+        this.pal = theme.palette(theme.is_dark(a, int(hour)), acc);
+        if (this.host != nil) { this.host.set_theme(kit.from_palette(this.pal)); }
         if (this.look != nil) { this.look.set(this.look.peek() + 1); }
     }
 
