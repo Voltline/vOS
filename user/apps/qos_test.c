@@ -213,7 +213,6 @@ static void test_rt_cap(void)
 
 // A user-interactive thread that sleeps 4 ms at a time among default-band hogs on its hart
 // runs again soon after it wakes: its band's deadline comes before theirs.
-static struct worker *lat_hogs;
 static double lat_avg_us, lat_max_us;
 
 static void *lat_sleeper(void *arg)
@@ -240,7 +239,6 @@ static void *lat_sleeper(void *arg)
 static void test_latency(void)
 {
     struct worker w[2] = {{.qos = QOS_DEFAULT}, {.qos = QOS_DEFAULT}};
-    lat_hogs = w;
     stop_flag = 0;
     go_flag = 1;
     for (int i = 0; i < 2; i++) {
