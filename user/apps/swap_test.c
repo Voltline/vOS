@@ -127,6 +127,44 @@ static uint64_t checksum_page(const uint8_t *pg)
     return sum;
 }
 
+// Zero pages need independent writable mappings after fork even though
+// every swapped PTE carries the same payload-free marker.
+static int test_zero_pages(void)
+{
+    const size_t pages = 1024;
+    size_t bytes = pages * PAGE_SZ;
+    volatile uint8_t *buf = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(buf != MAP_FAILED);
+    for (size_t i = 0; i < pages; i++) buf[i * PAGE_SZ] = 0;
+    buf[bytes - 1] = 87;
+    long stored = read_kv("/proc/vos/mm", "zpool_zero_stores");
+    long loaded = read_kv("/proc/vos/mm", "zpool_zero_loads");
+    CHECK(stored >= 0 && loaded >= 0);
+    CHECK(write_cmd("reclaim 2048\n") == 0);
+    long delta = read_kv("/proc/vos/mm", "zpool_zero_stores") - stored;
+    CHECK(delta >= 512);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        for (size_t i = 0; i < pages; i++) {
+            if (buf[i * PAGE_SZ] != 0) _exit(2);
+            buf[i * PAGE_SZ] = 9;
+        }
+        _exit(buf[bytes - 1] == 87 ? 0 : 3);
+    }
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+    CHECK(mprotect((void *)buf, bytes, PROT_READ) == 0);
+    for (size_t i = 0; i < bytes - 1; i++) CHECK(buf[i] == 0);
+    CHECK(buf[bytes - 1] == 87);
+    CHECK(munmap((void *)buf, bytes) == 0);
+    long loads = read_kv("/proc/vos/mm", "zpool_zero_loads") - loaded;
+    CHECK(loads >= 1024);
+    printf("swap_test: zero stores=%ld loads=%ld\n", delta, loads);
+    return 0;
+}
+
 static int test_zpool_basic(void)
 {
     const size_t npages = 1024;
@@ -304,7 +342,7 @@ static int test_huge_split_reclaim(void)
 
 int main(void)
 {
-    if (test_zpool_basic() != 0) {
+    if (test_zero_pages() != 0 || test_zpool_basic() != 0) {
         return 1;
     }
     if (test_fork_mprotect_munmap() != 0) {

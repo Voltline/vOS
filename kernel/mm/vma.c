@@ -2236,6 +2236,12 @@ size_t mm_proc_status(char *buf, size_t cap)
     put_u(buf, cap, &len, ss.zpool_stored_pages, 10, 1);
     put_s(buf, cap, &len, "\nzpool_backing_kb ");
     put_u(buf, cap, &len, ss.zpool_backing_pages * (PAGE_SIZE / 1024), 10, 1);
+    put_s(buf, cap, &len, "\nzpool_dir_kb ");
+    put_u(buf, cap, &len, ss.zpool_dir_pages * (PAGE_SIZE / 1024), 10, 1);
+    put_s(buf, cap, &len, "\nzpool_zero_stores ");
+    put_u(buf, cap, &len, ss.zpool_zero_stores, 10, 1);
+    put_s(buf, cap, &len, "\nzpool_zero_loads ");
+    put_u(buf, cap, &len, ss.zpool_zero_loads, 10, 1);
     put_s(buf, cap, &len, "\nzpool_compresses ");
     put_u(buf, cap, &len, ss.zpool_compresses, 10, 1);
     put_s(buf, cap, &len, "\nzpool_decompresses ");

@@ -270,7 +270,10 @@ _Static_assert(sizeof(struct zpage) == ZPOOL_HEADER_SIZE, "zpage header must be 
 
 struct zslot {
     struct zpage *zp;
-    uint16_t comp_len;
+    union {
+        uint16_t comp_len;
+        uint16_t next_free; // only while this slot has no references
+    };
     uint16_t refs;
     uint8_t chunk;
     uint8_t pad[3];
@@ -279,8 +282,20 @@ _Static_assert(sizeof(struct zslot) == 16, "zslot must be 16 bytes");
 
 static struct mutex zpool_lock = MUTEX_INIT("zpool");
 static struct zpage *zclass_partial[ZPOOL_CLASSES];
-static struct zslot *zslot_dir[ZPOOL_SLOT_DIRS];
-static uint32_t zslot_cursor;
+// A zero page needs neither a slot nor a backing chunk. This value is
+// outside the slot range and round-trips through the 32-bit swap PTE field.
+#define ZPOOL_ZERO_SLOT 0xffffffffU
+#define ZDIR_WORDS (ZPOOL_SLOT_DIRS / 64U)
+_Static_assert(ZPOOL_SLOT_DIRS % 64U == 0, "whole directory bitmap words");
+struct zdir {
+    struct zslot *slots;
+    uint16_t used;
+    uint16_t first_free;
+    uint16_t next_new;
+};
+static struct zdir zslot_dir[ZPOOL_SLOT_DIRS];
+static uint64_t zdir_present[ZDIR_WORDS], zdir_partial[ZDIR_WORDS];
+static uint64_t zpool_dir_pages, zpool_zero_stores, zpool_zero_loads;
 
 static uint64_t zpool_stored_pages;
 static uint64_t zpool_backing_pages;
@@ -293,7 +308,7 @@ static inline struct zslot *zpool_slot_ptr(uint32_t slot)
     if (slot >= ZPOOL_MAX_SLOTS) {
         return NULL;
     }
-    struct zslot *page = zslot_dir[slot / ZPOOL_SLOTS_PER_DIR];
+    struct zslot *page = zslot_dir[slot / ZPOOL_SLOTS_PER_DIR].slots;
     return page ? &page[slot % ZPOOL_SLOTS_PER_DIR] : NULL;
 }
 
@@ -336,27 +351,61 @@ static inline uint8_t *zpage_chunk_ptr(struct zpage *zp, uint8_t chunk)
     return (uint8_t *)zp + ZPOOL_HEADER_SIZE + (size_t)chunk * zclass_size[zp->cls];
 }
 
+// Fill existing directories first. Free slots form an intrusive list, so
+// even a nearly full pool needs at most two small bitmap searches.
 static int zpool_alloc_slot_locked(uint32_t *out_slot)
 {
-    for (uint32_t i = 0; i < ZPOOL_MAX_SLOTS; i++) {
-        uint32_t s = (zslot_cursor + i) % ZPOOL_MAX_SLOTS;
-        uint32_t dir = s / ZPOOL_SLOTS_PER_DIR;
-        if (!zslot_dir[dir]) {
-            paddr_t pa = alloc_pages_try(1);
-            if (pa == 0) {
-                return -ENOMEM;
-            }
-            memset((void *)(uintptr_t)pa, 0, PAGE_SIZE);
-            zslot_dir[dir] = (struct zslot *)(uintptr_t)pa;
-        }
-        struct zslot *zs = &zslot_dir[dir][s % ZPOOL_SLOTS_PER_DIR];
-        if (zs->refs == 0 && zs->zp == NULL) {
-            zslot_cursor = (s + 1) % ZPOOL_MAX_SLOTS;
-            *out_slot = s;
-            return 0;
-        }
+    unsigned word = 0;
+    while (word < ZDIR_WORDS && !zdir_partial[word]) word++;
+    unsigned dir;
+    if (word < ZDIR_WORDS) {
+        dir = word * 64U + __builtin_ctzll(zdir_partial[word]);
+    } else {
+        word = 0;
+        while (word < ZDIR_WORDS && !~zdir_present[word]) word++;
+        if (word == ZDIR_WORDS) return -ENOMEM;
+        paddr_t pa = alloc_pages_try(1);
+        if (!pa) return -ENOMEM;
+        dir = word * 64U + __builtin_ctzll(~zdir_present[word]);
+        memset((void *)(uintptr_t)pa, 0, PAGE_SIZE);
+        zslot_dir[dir] = (struct zdir){.slots = (struct zslot *)(uintptr_t)pa,
+                                      .first_free = ZPOOL_SLOTS_PER_DIR};
+        zdir_present[word] |= 1ULL << (dir % 64U);
+        zdir_partial[word] |= 1ULL << (dir % 64U);
+        zpool_dir_pages++;
     }
-    return -ENOMEM;
+    struct zdir *d = &zslot_dir[dir];
+    unsigned index = d->first_free;
+    if (index == ZPOOL_SLOTS_PER_DIR) {
+        index = d->next_new++;
+    } else {
+        d->first_free = d->slots[index].next_free;
+    }
+    if (++d->used == ZPOOL_SLOTS_PER_DIR) {
+        zdir_partial[word] &= ~(1ULL << (dir % 64U));
+    }
+    *out_slot = dir * ZPOOL_SLOTS_PER_DIR + index;
+    return 0;
+}
+
+static void zpool_free_slot_locked(uint32_t slot)
+{
+    unsigned dir = slot / ZPOOL_SLOTS_PER_DIR;
+    unsigned index = slot % ZPOOL_SLOTS_PER_DIR;
+    unsigned word = dir / 64U;
+    uint64_t bit = 1ULL << (dir % 64U);
+    struct zdir *d = &zslot_dir[dir];
+    if (--d->used == 0) {
+        zdir_present[word] &= ~bit;
+        zdir_partial[word] &= ~bit;
+        free_page((paddr_t)(uintptr_t)d->slots);
+        d->slots = NULL;
+        zpool_dir_pages--;
+    } else {
+        d->slots[index] = (struct zslot){.next_free = d->first_free};
+        d->first_free = (uint16_t)index;
+        zdir_partial[word] |= bit;
+    }
 }
 
 static struct zpage *zpool_alloc_chunk_locked(unsigned cls, uint8_t *out_chunk)
@@ -423,6 +472,13 @@ int swap_zpool_store(paddr_t pa, uint32_t *out_slot)
         mutex_unlock(&zpool_lock);
         return -E2BIG;
     }
+    if (comp_len == 1 && zcomp_scratch[0] == 0) {
+        *out_slot = ZPOOL_ZERO_SLOT;
+        zpool_zero_stores++;
+        zpool_compresses++;
+        mutex_unlock(&zpool_lock);
+        return 0;
+    }
     unsigned cls = zpool_pick_class(comp_len);
     if (cls >= ZPOOL_CLASSES) {
         zpool_rejected++;
@@ -438,6 +494,7 @@ int swap_zpool_store(paddr_t pa, uint32_t *out_slot)
     uint8_t chunk = 0;
     struct zpage *zp = zpool_alloc_chunk_locked(cls, &chunk);
     if (!zp) {
+        zpool_free_slot_locked(slot);
         mutex_unlock(&zpool_lock);
         return -ENOMEM;
     }
@@ -457,6 +514,13 @@ int swap_zpool_store(paddr_t pa, uint32_t *out_slot)
 int swap_zpool_load(uint32_t slot, paddr_t dst_pa)
 {
     mutex_lock(&zpool_lock);
+    if (slot == ZPOOL_ZERO_SLOT) {
+        zpool_zero_loads++;
+        zpool_decompresses++;
+        mutex_unlock(&zpool_lock);
+        memset((void *)(uintptr_t)dst_pa, 0, PAGE_SIZE);
+        return 0;
+    }
     struct zslot *zs = zpool_slot_ptr(slot);
     if (!zs || !zs->zp || zs->refs == 0) {
         mutex_unlock(&zpool_lock);
@@ -586,6 +650,7 @@ int swap_disk_load(uint32_t slot, paddr_t dst_pa)
 void swap_get(unsigned type, uint32_t slot)
 {
     if (type == PTE_SWAP_TYPE_ZPOOL) {
+        if (slot == ZPOOL_ZERO_SLOT) return;
         mutex_lock(&zpool_lock);
         struct zslot *zs = zpool_slot_ptr(slot);
         if (zs && zs->refs > 0 && zs->refs < 0xffffU) {
@@ -605,6 +670,7 @@ void swap_get(unsigned type, uint32_t slot)
 void swap_put(unsigned type, uint32_t slot)
 {
     if (type == PTE_SWAP_TYPE_ZPOOL) {
+        if (slot == ZPOOL_ZERO_SLOT) return;
         mutex_lock(&zpool_lock);
         struct zslot *zs = zpool_slot_ptr(slot);
         if (zs && zs->refs > 0) {
@@ -612,9 +678,7 @@ void swap_put(unsigned type, uint32_t slot)
             if (zs->refs == 0 && zs->zp) {
                 struct zpage *zp = zs->zp;
                 uint8_t chunk = zs->chunk;
-                zs->zp = NULL;
-                zs->comp_len = 0;
-                zs->chunk = 0;
+                zpool_free_slot_locked(slot);
                 zpool_stored_pages--;
                 zpool_free_chunk_locked(zp, chunk);
             }
@@ -645,6 +709,9 @@ void swap_get_stats(struct swap_stats *out)
     out->zpool_compresses = zpool_compresses;
     out->zpool_decompresses = zpool_decompresses;
     out->zpool_rejected = zpool_rejected;
+    out->zpool_dir_pages = zpool_dir_pages;
+    out->zpool_zero_stores = zpool_zero_stores;
+    out->zpool_zero_loads = zpool_zero_loads;
     mutex_unlock(&zpool_lock);
 
     mutex_lock(&swap_disk_lock);
