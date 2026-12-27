@@ -861,8 +861,9 @@ def ws_move(_port: int) -> str:
 
 
 def ws_resize(_port: int) -> str:
-    """Drag the resize grip in the bottom right corner by (100, 50)."""
-    _drag((570, 464), (670, 514))
+    """Drag the bottom right corner by (100, 50), from just inside its visible curve (the frame
+    ends at (572, 462) with 22-point corners), which only a shape-following resize band takes."""
+    _drag((566, 456), (666, 506))
     return ""
 
 

@@ -76,7 +76,10 @@ const EVENT_SIZE = 24;
 // and the title in the middle, rounded corners, and a hairline edge (no drop shadow)
 const TITLE = 28;
 const RADIUS = 22;          // how far the frame's corner curve reaches along each edge
-const RESIZE = 5;           // the invisible band around a frame that resizes it
+const RESIZE = 5;           // how far outside the visible edge the resize band reaches
+const RESIZE_IN = 2;        // and how far inside it, along the straight edges
+const RESIZE_CORNER_IN = 8; // and how far inside the curve at a corner
+const RESIZE_CORNER_OUT = 10; // and outside it, so the empty square corner still grabs
 const CORNER = 18;          // how far along the band from a corner both edges move
 const BUTTON = 12;          // diameter of the title bar buttons
 const BUTTON_X = 14;        // centre of the first button, from the frame's left edge
@@ -279,6 +282,9 @@ class Metrics {
     let title: int;
     let radius: int;
     let resize: int;
+    let resize_in: int;
+    let resize_corner_in: int;
+    let resize_corner_out: int;
     let corner: int;
     let button: int;
     let button_x: int;
@@ -291,6 +297,9 @@ class Metrics {
         this.title = TITLE * scale;
         this.radius = RADIUS * scale;
         this.resize = RESIZE * scale;
+        this.resize_in = RESIZE_IN * scale;
+        this.resize_corner_in = RESIZE_CORNER_IN * scale;
+        this.resize_corner_out = RESIZE_CORNER_OUT * scale;
         this.corner = CORNER * scale;
         this.button = BUTTON * scale;
         this.button_x = BUTTON_X * scale;
@@ -394,15 +403,42 @@ class Window {
         return Rect(x: this.x, y: this.y, w: this.width, h: this.m.title);
     }
 
+    // How far inside the frame's visible, rounded shape a point is (negative outside)
+    func shape_dist(px: int, py: int) -> f64 {
+        let o = this.outer();
+        let d: f64 = 0.0;
+        let _nx: f64 = 0.0;
+        let _ny: f64 = 0.0;
+        d, _nx, _ny = superellipse_dist(f64(px) + 0.5, f64(py) + 0.5, f64(o.x), f64(o.y),
+                                        f64(o.x + o.w), f64(o.y + o.h), f64(this.m.radius));
+        return d;
+    }
+
+    // Whether a point is near a corner of the frame: within CORNER of two edges
+    func in_corner(px: int, py: int) -> bool {
+        let o = this.outer();
+        let c = this.m.corner;
+        let h = px < o.x + c || px >= o.x + o.w - c;
+        let v = py < o.y + c || py >= o.y + o.h - c;
+        return h && v;
+    }
+
     func area(px: int, py: int) -> int {
         let o = this.outer();
         if (!this.normal()) {
             if (o.contains(px, py)) { return AREA_CONTENT; }
             return AREA_NONE;
         }
+        // The resize band follows the visible shape, corners included: a few points outside
+        // the edge and a little inside it, deeper inside at the corners where there is room
         let band = Rect(x: o.x - this.m.resize, y: o.y - this.m.resize, w: o.w + 2 * this.m.resize, h: o.h + 2 * this.m.resize);
         if (!band.contains(px, py)) { return AREA_NONE; }
-        if (!o.contains(px, py)) { return AREA_EDGE; }
+        let d = this.shape_dist(px, py);
+        let inner = this.m.resize_in;
+        let outer = this.m.resize;
+        if (this.in_corner(px, py)) { inner = this.m.resize_corner_in; outer = this.m.resize_corner_out; }
+        if (d < -f64(outer)) { return AREA_NONE; }
+        if (d < f64(inner)) { return AREA_EDGE; }
         if (!this.full && this.content().contains(px, py)) { return AREA_CONTENT; }
         let r = this.m.button / 2 + 2;
         for (let i = 0; i < 3; i += 1) {
@@ -414,22 +450,26 @@ class Window {
         return AREA_TITLE;
     }
 
-    // The edges a press in the resize band moves; near a corner, both
+    // The edges a press in the resize band moves: both near a corner, else the nearest one
     func edges(px: int, py: int) -> int {
         let o = this.outer();
-        let e = 0;
-        if (px < o.x) { e |= EDGE_LEFT; }
-        if (px >= o.x + o.w) { e |= EDGE_RIGHT; }
-        if (py < o.y) { e |= EDGE_TOP; }
-        if (py >= o.y + o.h) { e |= EDGE_BOTTOM; }
-        if ((e & (EDGE_LEFT | EDGE_RIGHT)) != 0) {
-            if (py < o.y + this.m.corner) { e |= EDGE_TOP; }
-            if (py >= o.y + o.h - this.m.corner) { e |= EDGE_BOTTOM; }
+        let mid_x = o.x + o.w / 2;
+        let mid_y = o.y + o.h / 2;
+        if (this.in_corner(px, py)) {
+            let e = 0;
+            if (px < mid_x) { e |= EDGE_LEFT; } else { e |= EDGE_RIGHT; }
+            if (py < mid_y) { e |= EDGE_TOP; } else { e |= EDGE_BOTTOM; }
+            return e;
         }
-        if ((e & (EDGE_TOP | EDGE_BOTTOM)) != 0) {
-            if (px < o.x + this.m.corner) { e |= EDGE_LEFT; }
-            if (px >= o.x + o.w - this.m.corner) { e |= EDGE_RIGHT; }
-        }
+        let d_l = px - o.x;
+        let d_r = o.x + o.w - 1 - px;
+        let d_t = py - o.y;
+        let d_b = o.y + o.h - 1 - py;
+        let m = d_l;
+        let e = EDGE_LEFT;
+        if (d_r < m) { m = d_r; e = EDGE_RIGHT; }
+        if (d_t < m) { m = d_t; e = EDGE_TOP; }
+        if (d_b < m) { m = d_b; e = EDGE_BOTTOM; }
         return e;
     }
 }
@@ -3141,39 +3181,7 @@ class Server {
     // Distance inside (>= 0 inside, < 0 outside) and unit outward normal for a rounded rectangle
     // whose corners are G2 cubic superellipses (|u|^3 + |v|^3 = 1), matching paint.vl exactly.
     func superellipse_sdf(px: f64, py: f64, x0: f64, y0: f64, x1: f64, y1: f64, r: f64) -> (f64, f64, f64) {
-        let dx = 0.0;
-        let sx = 0.0;
-        if (px < x0 + r) { dx = x0 + r - px; sx = -1.0; }
-        else if (px > x1 - r) { dx = px - (x1 - r); sx = 1.0; }
-        let dy = 0.0;
-        let sy = 0.0;
-        if (py < y0 + r) { dy = y0 + r - py; sy = -1.0; }
-        else if (py > y1 - r) { dy = py - (y1 - r); sy = 1.0; }
-        if (dx > 0.0 && dy > 0.0 && r > 0.0) {
-            let u = dx / r;
-            let v = dy / r;
-            let f = u * u * u + v * v * v;
-            if (f <= 1e-12) { return r, 0.0, 0.0; }
-            let c: f64 = 0.0;
-            let g: f64 = 0.0;
-            unsafe {
-                c = cbrt(f);
-                g = sqrt(u * u * u * u + v * v * v * v);
-            }
-            let dist_in = r * (1.0 - c) * c * c / g;
-            return dist_in, (u * u / g) * sx, (v * v / g) * sy;
-        }
-        let d_l = px - x0;
-        let d_r = x1 - px;
-        let d_t = py - y0;
-        let d_b = y1 - py;
-        let m = d_l;
-        let nx = -1.0;
-        let ny = 0.0;
-        if (d_r < m) { m = d_r; nx = 1.0; ny = 0.0; }
-        if (d_t < m) { m = d_t; nx = 0.0; ny = -1.0; }
-        if (d_b < m) { m = d_b; nx = 0.0; ny = 1.0; }
-        return m, nx, ny;
+        return superellipse_dist(px, py, x0, y0, x1, y1, r);
     }
 
     // 4-tier Liquid Glass backdrop material for translucent panels (menu bar, Dock, menus, lenses):
@@ -3899,6 +3907,44 @@ class Server {
 // ---- drag and drop drawing ----
 
 // Sorts pairs [a0, b0, a1, b1, ...] by start and merges overlapping ones, in place
+// Distance inside (>= 0 inside, < 0 outside) and unit outward normal for a rounded rectangle
+// whose corners are G2 cubic superellipses (|u|^3 + |v|^3 = 1), matching paint.vl exactly.
+func superellipse_dist(px: f64, py: f64, x0: f64, y0: f64, x1: f64, y1: f64, r: f64) -> (f64, f64, f64) {
+    let dx = 0.0;
+    let sx = 0.0;
+    if (px < x0 + r) { dx = x0 + r - px; sx = -1.0; }
+    else if (px > x1 - r) { dx = px - (x1 - r); sx = 1.0; }
+    let dy = 0.0;
+    let sy = 0.0;
+    if (py < y0 + r) { dy = y0 + r - py; sy = -1.0; }
+    else if (py > y1 - r) { dy = py - (y1 - r); sy = 1.0; }
+    if (dx > 0.0 && dy > 0.0 && r > 0.0) {
+        let u = dx / r;
+        let v = dy / r;
+        let f = u * u * u + v * v * v;
+        if (f <= 1e-12) { return r, 0.0, 0.0; }
+        let c: f64 = 0.0;
+        let g: f64 = 0.0;
+        unsafe {
+            c = cbrt(f);
+            g = sqrt(u * u * u * u + v * v * v * v);
+        }
+        let dist_in = r * (1.0 - c) * c * c / g;
+        return dist_in, (u * u / g) * sx, (v * v / g) * sy;
+    }
+    let d_l = px - x0;
+    let d_r = x1 - px;
+    let d_t = py - y0;
+    let d_b = y1 - py;
+    let m = d_l;
+    let nx = -1.0;
+    let ny = 0.0;
+    if (d_r < m) { m = d_r; nx = 1.0; ny = 0.0; }
+    if (d_t < m) { m = d_t; nx = 0.0; ny = -1.0; }
+    if (d_b < m) { m = d_b; nx = 0.0; ny = 1.0; }
+    return m, nx, ny;
+}
+
 func merge_spans(s: vector<int>) {
     let n = s.len() / 2;
     for (let i = 1; i < n; i += 1) {
@@ -4215,23 +4261,45 @@ func over(src: u32, dst: u32) -> u32 {
     return (rb | g) + (src & 0xffffff);
 }
 
-// The symbols the title bar buttons show under the pointer: a cross, a bar, and a plus
+// The symbols the title bar buttons show under the pointer: a cross, a bar, and a plus, as
+// anti-aliased strokes with round caps centred on (cx, cy)
 func draw_mark(canvas: vector<u32>, cw: int, cx: int, cy: int, which: int, color: u32, scale: int) {
-    let n = 3 * scale;
-    for (let i = -n; i < n; i += 1) {
-        for (let t = 0; t < scale; t += 1) {
-            if (which == 0) {
-                canvas[(cy + i) * cw + cx + i + t] = color;
-                canvas[(cy + i) * cw + cx - 1 - i - t] = color;
-            } else if (which == 1) {
-                canvas[(cy + t) * cw + cx + i] = color;
-                canvas[(cy - 1 - t) * cw + cx + i] = mix(color, canvas[(cy - 1 - t) * cw + cx + i], 96);
-            } else {
-                canvas[(cy + t) * cw + cx + i] = color;
-                canvas[(cy - 1 - t) * cw + cx + i] = color;
-                canvas[(cy + i) * cw + cx + t] = color;
-                canvas[(cy + i) * cw + cx - 1 - t] = color;
+    let s = f64(scale);
+    let half = 0.65 * s;                // half the stroke width
+    let a = 2.6 * s;                    // half the bar's length
+    let c = 2.1 * s;                    // half the cross's reach along each axis
+    // Up to two segments (x0, y0, x1, y1), relative to the centre
+    let segs: vector<f64> = [];
+    if (which == 0) { segs = [-c, -c, c, c, -c, c, c, -c]; }
+    else if (which == 1) { segs = [-a, 0.0, a, 0.0]; }
+    else { segs = [-a, 0.0, a, 0.0, 0.0, -a, 0.0, a]; }
+    let reach = int(a + half) + 2;
+    for (let y = cy - reach; y <= cy + reach; y += 1) {
+        for (let x = cx - reach; x <= cx + reach; x += 1) {
+            let px = f64(x) + 0.5 - f64(cx);
+            let py = f64(y) + 0.5 - f64(cy);
+            let best = 1e9;
+            for (let k = 0; k + 3 < segs.len(); k += 4) {
+                let ax = segs[k];
+                let ay = segs[k + 1];
+                let dx = segs[k + 2] - ax;
+                let dy = segs[k + 3] - ay;
+                let t = ((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy);
+                if (t < 0.0) { t = 0.0; }
+                if (t > 1.0) { t = 1.0; }
+                let ex = px - (ax + t * dx);
+                let ey = py - (ay + t * dy);
+                let d2 = ex * ex + ey * ey;
+                if (d2 < best) { best = d2; }
             }
+            let d: f64 = 0.0;
+            unsafe { d = sqrt(best); }
+            let cover = half + 0.5 - d;
+            if (cover <= 0.0) { continue; }
+            let k = 256;
+            if (cover < 1.0) { k = int(cover * 256.0); }
+            let at = y * cw + x;
+            canvas[at] = mix(color, canvas[at], k);
         }
     }
 }
