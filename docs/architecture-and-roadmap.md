@@ -835,12 +835,23 @@ Also: the window server keeps drawing title bars, but a window may extend its co
 **Who does what.** Claude: vLang preemption, full-size content and `.app` (stage 1), ports (stage 2), the handoff path, QoS inheritance and `spawn` on the pool (stage 3), user-space drivers (stage 4), and Visor V1–V4 alongside. Gemini: low-memory victim choice and vFS v5 (stage 1), launchd (stage 2), the workqueue and compression/swap/dialog (stage 3), extents and reflinks (stage 4).
 
 
-### Phase 28: Speed and Maturity (Planned)
+### Phase 28: Speed and Maturity
 
 What Phase 27 and the Next Horizons below leave open, in two tracks of about equal size (planned 2026-12-27). fish 4, which needs a Rust target, stays later.
 
 - **Claude:** vLang small-object allocation and compile-time hotspots (`bench/trees.vl` is now 330 ms against 240 for C and 150 for Go); vLang SIMD vector types and `parallel_for` on the system pool (syntax proposed first); `vview`, `vprefs`, and vshell's windows moved to Visor, with the remaining desktop double-buffer and state-cache items; QoS lent by queued port requests and through futexes, and the `sched_yield()` lock contention noted in [qos.md](qos.md).
 - **Gemini:** a per-hart page cache, fault-around, and targeted TLB shootdowns; an opt-in thread-caching allocator (mimalloc); clang at `-O2` with ThinLTO, precompiled libc++ headers, and a terminfo database; vLang `cp`, `mv`, `rm`, `sort`, `find`; `sudo` or OpenDoas, DNS from DHCP, I/O throttling for background QoS, and a real `SCHED_IDLE`.
+
+Status (2026-12-27): done except SIMD and `parallel_for`, whose syntax waits for a decision.
+
+- The per-hart page cache, fault-around, and targeted TLB shootdowns.
+- mimalloc as an opt-in allocator (`VOS_MALLOC=mimalloc`, `-lmimalloc`, or `LD_PRELOAD`), linked into the native `vlangc` by default ([mimalloc.md](mimalloc.md)). clang at `-O2` with ThinLTO, precompiled headers, and terminfo were already done in Phase 22.
+- vLang `cp`, `sort`, and `find` in `/bin` in place of BusyBox's (`mv` and `rm` were already).
+- I/O throttling for the background band, and `SCHED_IDLE` as its own weight that never preempts ([qos.md](qos.md)). `doas` and DNS from DHCP were Phase 22.
+- vLang small objects from per-thread slabs: `bench/trees.vl` 340 to 210 ms (C 240, Go 150).
+- QoS lent by queued port requests and through PI futexes, and `sched_yield()` without `proc_lock` when nothing else is runnable.
+- `vprefs` and `vview` on Visor, with drag and drop and context menus in Visor.
+- Double-buffered windows in `display.vl`, and Virgl state emitted only when it changes.
 ---
 
 ## 7. Next Horizons (Post-Phase 21)
@@ -866,7 +877,7 @@ The target is the mandatory part of **POSIX.1-2024** plus threads, `mmap`, and j
    - *Finer-grained VM locking and fault batching:* decouple concurrent anonymous page faults from coarse address-space locks where safe, explore small fault-around / `MAP_POPULATE` batch mapping, and reduce unnecessary cross-hart TLB shootdown IPIs on `munmap`.
    - *User-space allocator:* evaluate a thread-caching allocator (such as `mimalloc`) that retains large-block caches for heavy workloads (`clang`, `vlangc`, renderers), alongside explicit frame-arena reuse in engines like Vitra.
 
-In parallel, first-party vLang tools keep replacing BusyBox applets, next `cp`, `mv`, `rm`, `sort`, and `find`.
+In parallel, first-party vLang tools keep replacing BusyBox applets: `cat`, `cp`, `df`, `du`, `find`, `grep`, `head`, `ls`, `ln`, `mkdir`, `mv`, `rm`, `sort`, `tail`, `tee`, `tree`, `uniq`, and `wc` are vLang now.
 
 Known simplifications that remain: telnet sends passwords in the clear (it is forwarded only from the host's loopback address), and the `*_ALARM` clocks do not wake a suspended system (vOS does not suspend).
 
@@ -876,4 +887,4 @@ Known simplifications that remain: telnet sends passwords in the clear (it is fo
 - **Phase 24 (Kernel Under Load):** Steps 0, 1a/1b (`kernel-san`, `kernel-kasan`, `kcov`), 2 (`vtrace` + record/replay), 3 (async `virtio-blk`), 5 (hardware ASIDs), 6a/6b (`vFS v4` journal + lock split + `dcache`), 7 (`io_uring`), 8 (Capsicum), 9 (2 MiB huge pages), plus `G-a..G-e` stress/fuzz fixes and `C-b`/`C-e` (`proc_lock` trim + mapped page-cache reclaim) are complete.
 - **Phase 25 (Desktop Motion, Interaction & Liquid Glass):** Milestone A (`fea09ad`), AA/timezone/live scale reload fixes (`f76adce`), macOS-proportioned resizable Dock + `vlens` (`2494b73`), crystal-clear bilinear Liquid Glass (`482b736`), and `vmon` Activity Monitor are complete; Milestone B/C (Claude): context menus, window motion, Dock magnification and drag and drop (`ace0b6d`), and the GPU compositor (U7: `vdisplay` on Vitra/Virgl with direct scanout, see [vitra.md](vitra.md)) are done.
 - **Phase 26 (Performance and hardening, from [perf-audit.md](perf-audit.md)):** desktop side done: no window drop shadow, reused compositor buffers, in-place canvases, per-rectangle flushes, message draining, cheaper glyph blending, Virgl fences and state binds only when needed, vslc bounds fixes (`3516eeb`, `82f7503`, `91a6b03`); vLang borrow analysis for field chains and for-in elements, inlined `vector[i]`, static capture-less lambdas (`bench/trees.vl` 1.43 s to about 0.33 s). Kernel, driver, vFS and runtime items run in parallel.
-- **Phase 27 (vOS native design):** in progress; see Phase 27 above. Done: vLang runtime preemption; low-memory victim choice, compressed pool and swap, with the shell's "close a program" alert; vFS v5 (feature bits, metadata checksums), then extents with 64-bit block numbers, block reference counts and `FICLONE`; Mach-style ports ([ports.md](ports.md)); launchd, on-demand start, then launchd as PID 1; the kernel workqueue ([workqueue.md](workqueue.md)); full-size content windows and `.app` bundles ([bundles.md](bundles.md)); user-space drivers with `vrngd` ([drivers.md](drivers.md)); per-thread QoS bands and per-thread nice ([qos.md](qos.md)); Visor V1, V2, and V3 (`visor.ui`, on vLang's new named and default arguments and trailing closures) ([visor.md](visor.md)). The direct handoff for port calls, QoS inheritance through port requests, and vLang `spawn` on the kernel workqueue with per-task QoS. Visor V4: animations, text selection and the clipboard, a dark theme, Vitra views among Visor's, and `vclock` moved to Visor. Phase 27 is done; Phase 28 is planned.
+- **Phase 27 (vOS native design):** in progress; see Phase 27 above. Done: vLang runtime preemption; low-memory victim choice, compressed pool and swap, with the shell's "close a program" alert; vFS v5 (feature bits, metadata checksums), then extents with 64-bit block numbers, block reference counts and `FICLONE`; Mach-style ports ([ports.md](ports.md)); launchd, on-demand start, then launchd as PID 1; the kernel workqueue ([workqueue.md](workqueue.md)); full-size content windows and `.app` bundles ([bundles.md](bundles.md)); user-space drivers with `vrngd` ([drivers.md](drivers.md)); per-thread QoS bands and per-thread nice ([qos.md](qos.md)); Visor V1, V2, and V3 (`visor.ui`, on vLang's new named and default arguments and trailing closures) ([visor.md](visor.md)). The direct handoff for port calls, QoS inheritance through port requests, and vLang `spawn` on the kernel workqueue with per-task QoS. Visor V4: animations, text selection and the clipboard, a dark theme, Vitra views among Visor's, and `vclock` moved to Visor. Phase 27 is done; for Phase 28 see its status above.
