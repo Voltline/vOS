@@ -227,9 +227,9 @@ PERSIST_REQUIRED = [
     "[TEST] kernel: PASS",
 ]
 
-KERNEL_COMMANDS = ["kernel_test", "simd_test", "cap_test", "port_test", "launchd_test", "wq_test", "uring_test", "regress_test", "exit"]
+KERNEL_COMMANDS = ["kernel_test", "simd_test", "cap_test", "port_test", "drv_test service", "drv_test device", "launchd_test", "wq_test", "uring_test", "regress_test", "exit"]
 KERNEL_REQUIRED = ["[TEST] kernel_test: PASS", "[TEST] simd_test: PASS", "[TEST] cap_test: PASS",
-                   "[TEST] port_test: PASS", "[TEST] launchd_test: PASS", "[TEST] wq_test: PASS",
+                   "[TEST] port_test: PASS", "[TEST] drv_test service: PASS", "[TEST] drv_test device: PASS", "[TEST] launchd_test: PASS", "[TEST] wq_test: PASS",
                    "[TEST] uring_test: PASS", "io_uring:", "[TEST] regress_test: PASS"]
 
 # Vitra, the software 3D renderer (docs/vitra-plan.md): its unit tests with the default worker
@@ -1496,6 +1496,7 @@ def run_boot(kernel_elf: str, disk_img: str, commands: list, timeouts: tuple = (
         # 10.0.2.100:7 echoes what a connection sends: QEMU runs cat for each one.
         "-netdev", f"user,id=net0,guestfwd=tcp:10.0.2.100:7-cmd:cat,hostfwd=tcp:127.0.0.1:{telnet_port}-:23,hostfwd=tcp:127.0.0.1:{ssh_port}-:22",
         "-device", "virtio-net-device,netdev=net0",
+        "-device", "virtio-rng-device",  # For vrngd, a user-space driver
         "-kernel", os.path.abspath(kernel_elf),
     ] + extra
     if record:
@@ -1600,6 +1601,7 @@ def run_boot_and_kill(kernel_elf: str, disk_img: str, commands: list, marker: st
         "-device", "virtio-blk-device,drive=hd0",
         "-netdev", f"user,id=net0,guestfwd=tcp:10.0.2.100:7-cmd:cat,hostfwd=tcp:127.0.0.1:{telnet_port}-:23,hostfwd=tcp:127.0.0.1:{ssh_port}-:22",
         "-device", "virtio-net-device,netdev=net0",
+        "-device", "virtio-rng-device",  # For vrngd, a user-space driver
         "-kernel", os.path.abspath(kernel_elf),
     ]
     proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)

@@ -18,7 +18,8 @@ struct mm;
 
 void arch_trap_init(void);              // Install this CPU's trap vector
 void arch_irq_init_cpu(uint64_t cpu);   // Route device interrupts and IPIs to this CPU
-void arch_irq_enable_line(uint32_t irq); // A device interrupt; call before arch_irq_init_cpu()
+void arch_irq_enable_line(uint32_t irq); // A device interrupt; any time for a VirtIO slot's line
+void arch_irq_disable_line(uint32_t irq);
 void arch_timer_init(void);             // Start this CPU's timer interrupt
 void arch_timer_set(uint64_t at);       // Interrupt this CPU when arch_time() reaches `at`
 // Start `cpu` on `stack_top`; it calls secondary_main(cpu). False if it does not exist.

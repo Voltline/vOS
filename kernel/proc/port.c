@@ -23,7 +23,16 @@ struct kmsg {
     paddr_t *pages;
     size_t npages;
     int32_t pid, uid, gid;
+    struct port_post *post; // A post's own message: never freed by the queue
     uint8_t data[];
+};
+
+// A message that kernel code (a driver's interrupt) posts again and again: preallocated, so that
+// posting needs no memory, and queued at most once, with what happened since folded into it
+struct port_post {
+    struct port *port;
+    struct kmsg *msg;
+    bool queued; // Under port->lock
 };
 
 struct port {
@@ -116,7 +125,16 @@ static void port_destroy(struct port *port)
     unname(port);
     spin_lock(&port->lock);
     port->dead = true;
-    struct kmsg *queued = port->head;
+    struct kmsg *queued = NULL;
+    for (struct kmsg *m = port->head, *next; m; m = next) {
+        next = m->next;
+        if (m->post) {
+            m->post->queued = false; // Its owner frees it
+        } else {
+            m->next = queued;
+            queued = m;
+        }
+    }
     port->head = port->tail = NULL;
     port->count = 0;
     proc_wakeup_io(port);
@@ -429,6 +447,7 @@ static int dequeue(struct port *port, const struct port_msg *um, bool want_short
                    struct kmsg **out, uint32_t need[2])
 {
     int err = 0;
+    struct kmsg *spare = NULL; // For a copy of a post's message, which stays with its owner
     spin_lock(&port->lock);
     for (;;) {
         struct kmsg *m = port->head;
@@ -439,12 +458,29 @@ static int dequeue(struct port *port, const struct port_msg *um, bool want_short
                 err = -EMSGSIZE;
                 break;
             }
+            if (m->post && !spare) {
+                spin_unlock(&port->lock);
+                spare = (struct kmsg *)kzalloc(sizeof(*spare) + PORT_SHORT_SIZE);
+                spin_lock(&port->lock);
+                continue; // The queue may have changed meanwhile
+            }
             port->head = m->next;
             if (!port->head) {
                 port->tail = NULL;
             }
             port->count--;
             proc_wakeup_io(port); // Room for a waiting sender
+            if (m->post) {
+                struct kmsg *copy = spare;
+                spare = NULL;
+                copy->id = m->id;
+                copy->flags = m->flags;
+                copy->size = m->size;
+                memcpy(copy->data, m->data, m->size);
+                memset(m->data, 0, m->size);
+                m->post->queued = false;
+                m = copy;
+            }
             *out = m;
             break;
         }
@@ -463,6 +499,7 @@ static int dequeue(struct port *port, const struct port_msg *um, bool want_short
         }
     }
     spin_unlock(&port->lock);
+    kfree(spare);
     return err;
 }
 
@@ -726,6 +763,92 @@ static long port_lookup(vaddr_t path_va, int flags)
 }
 
 // ===== System calls =====
+
+// ===== Posts =====
+
+struct port_post *port_post_new(int fd, uint32_t id, int *err)
+{
+    struct right *r = get_right(fd, 1u << RIGHT_SEND, CAP_WRITE, NULL);
+    if (!r) {
+        *err = -EBADF;
+        return NULL;
+    }
+    if (id > 0x7fffffffU) {
+        *err = -EINVAL;
+        return NULL;
+    }
+    struct port_post *pp = (struct port_post *)kzalloc(sizeof(*pp));
+    struct kmsg *m = (struct kmsg *)kzalloc(sizeof(*m) + PORT_SHORT_SIZE);
+    m->id = id;
+    m->flags = PORT_MSG_SHORT;
+    m->size = PORT_SHORT_SIZE;
+    m->post = pp;
+    pp->msg = m;
+    pp->port = r->port;
+    __atomic_add_fetch(&r->port->refs, 1, __ATOMIC_ACQ_REL);
+    spin_lock(&r->port->lock);
+    r->port->senders++; // A sender for as long as the post exists
+    spin_unlock(&r->port->lock);
+    return pp;
+}
+
+void port_post_fire(struct port_post *pp, uint64_t bits)
+{
+    struct port *port = pp->port;
+    spin_lock(&port->lock);
+    uint64_t w[4];
+    memcpy(w, pp->msg->data, sizeof(w));
+    w[0] |= bits;
+    w[1]++;
+    memcpy(pp->msg->data, w, sizeof(w));
+    if (!port->dead && !pp->queued) {
+        struct kmsg *m = pp->msg;
+        m->next = NULL;
+        if (port->tail) {
+            port->tail->next = m;
+        } else {
+            port->head = m;
+        }
+        port->tail = m;
+        port->count++;
+        pp->queued = true;
+        proc_wakeup_io(port);
+    }
+    spin_unlock(&port->lock);
+}
+
+void port_post_free(struct port_post *pp)
+{
+    if (!pp) {
+        return;
+    }
+    struct port *port = pp->port;
+    spin_lock(&port->lock);
+    if (pp->queued) {
+        struct kmsg *prev = NULL;
+        for (struct kmsg *m = port->head; m; prev = m, m = m->next) {
+            if (m == pp->msg) {
+                if (prev) {
+                    prev->next = m->next;
+                } else {
+                    port->head = m->next;
+                }
+                if (port->tail == m) {
+                    port->tail = prev;
+                }
+                port->count--;
+                break;
+            }
+        }
+        pp->queued = false;
+    }
+    port->senders--;
+    proc_wakeup_io(port);
+    spin_unlock(&port->lock);
+    kfree(pp->msg);
+    kfree(pp);
+    port_put(port);
+}
 
 long sys_port(long nr, const uint64_t a[6], struct trap_frame *frame)
 {

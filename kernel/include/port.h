@@ -42,3 +42,11 @@ struct file;
 struct trap_frame;
 bool port_is_receive_right(const struct file *f);
 long sys_port(long nr, const uint64_t a[6], struct trap_frame *frame);
+
+// Posts: a short message that kernel code, an interrupt handler included, sends again and again
+// to the port of send right `fd` (docs/drivers.md). Firing queues it once; until it is received,
+// later firings OR their bits into word 0 and count in word 1. Received, both start again at 0.
+struct port_post;
+struct port_post *port_post_new(int fd, uint32_t id, int *err);
+void port_post_fire(struct port_post *pp, uint64_t bits); // Interrupt context is fine
+void port_post_free(struct port_post *pp);

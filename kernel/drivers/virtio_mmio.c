@@ -49,6 +49,35 @@ static inline void wr(const struct virtio_dev *d, uint32_t off, uint32_t v)
     *(volatile uint32_t *)(d->base + off) = v;
 }
 
+static bool claimed[PLAT_VIRTIO_SLOTS]; // Slots a kernel driver found
+
+void virtio_mmio_claim(int slot)
+{
+    if (slot >= 0 && slot < PLAT_VIRTIO_SLOTS) {
+        claimed[slot] = true;
+    }
+}
+
+bool virtio_mmio_claimed(int slot)
+{
+    return slot >= 0 && slot < PLAT_VIRTIO_SLOTS && claimed[slot];
+}
+
+bool virtio_mmio_probe(int slot, struct virtio_dev *out, uint32_t *device_id)
+{
+    struct virtio_dev d = {MMIO_VA(PLAT_VIRTIO_BASE) + (uintptr_t)slot * PLAT_VIRTIO_STRIDE, 0, slot};
+    if (slot < 0 || slot >= PLAT_VIRTIO_SLOTS || rd(&d, REG_MAGIC_VALUE) != VIRTIO_MMIO_MAGIC) {
+        return false;
+    }
+    d.version = rd(&d, REG_VERSION);
+    *device_id = rd(&d, REG_DEVICE_ID);
+    if (*device_id == 0 || (d.version != 1 && d.version != 2)) {
+        return false;
+    }
+    *out = d;
+    return true;
+}
+
 bool virtio_mmio_find(uint32_t device_id, int *slot, struct virtio_dev *out)
 {
     for (int i = *slot; i < PLAT_VIRTIO_SLOTS; i++) {
@@ -60,6 +89,7 @@ bool virtio_mmio_find(uint32_t device_id, int *slot, struct virtio_dev *out)
         if (d.version != 1 && d.version != 2) {
             continue;
         }
+        claimed[i] = true;
         *out = d;
         *slot = i + 1;
         return true;
@@ -206,6 +236,12 @@ void virtio_mmio_set_irq(struct virtio_dev *d, void (*handler)(void *arg), void 
     irq_handlers[d->slot].arg = arg;
     __atomic_store_n(&irq_handlers[d->slot].handler, handler, __ATOMIC_RELEASE);
     arch_irq_enable_line(IRQ_VIRTIO0 + (uint32_t)d->slot);
+}
+
+void virtio_mmio_clear_irq(struct virtio_dev *d)
+{
+    arch_irq_disable_line(IRQ_VIRTIO0 + (uint32_t)d->slot);
+    __atomic_store_n(&irq_handlers[d->slot].handler, NULL, __ATOMIC_RELEASE);
 }
 
 bool virtio_mmio_dispatch(uint32_t irq)

@@ -9,6 +9,7 @@
 #include "smp.h"
 #include "syscall.h"
 #include "tty.h"
+#include "udrv.h"
 #include "vfs.h"
 #include "virtio_mmio.h"
 #include "trace.h"
@@ -263,6 +264,15 @@ struct vnode *devfs_create_root(void)
             name[5] = (char)('0' + i);
             struct vnode *ev = add_device(input, name, MKDEV(13, 64 + i), 0660, virtio_input_ops());
             ev->gid = 105;
+        }
+    }
+    // Devices for user-space drivers (docs/drivers.md): root only, one driver at a time
+    if (udrv_count() > 0) {
+        struct vnode *drv = root->ops->alloc(root, S_IFDIR | 0755);
+        drv->nlink = 2;
+        root->ops->add(root, "drv", drv);
+        for (int i = 0; i < udrv_count(); i++) {
+            add_device(drv, udrv_name(i), MKDEV(240, i), 0600, udrv_ops());
         }
     }
     if (virtio_snd_present()) {

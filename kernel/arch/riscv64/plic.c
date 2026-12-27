@@ -14,12 +14,19 @@
 #define PLIC_THRESHOLD(ctx)    PLIC_REG(0x200000UL + (ctx) * 0x1000UL)
 #define PLIC_CLAIM(ctx)        PLIC_REG(0x200004UL + (ctx) * 0x1000UL)
 
-static uint32_t enabled_irqs = 0;
+// Every hart enables the VirtIO slots' lines from the start, with priority 0 (masked) until a
+// driver enables one: a priority is one register for all harts, so lines go on and off any time.
+static uint32_t enabled_irqs = ((1U << PLAT_VIRTIO_SLOTS) - 1U) << IRQ_VIRTIO0;
 
 void arch_irq_enable_line(uint32_t irq)
 {
     PLIC_PRIORITY(irq) = 1;
     enabled_irqs |= 1U << irq;
+}
+
+void arch_irq_disable_line(uint32_t irq)
+{
+    PLIC_PRIORITY(irq) = 0;
 }
 
 void arch_irq_init_cpu(uint64_t hartid)

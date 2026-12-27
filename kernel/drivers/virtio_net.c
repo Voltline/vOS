@@ -2,6 +2,7 @@
 // VirtIO-net MMIO driver supporting Modern (v2) and Legacy (v1) transports
 
 #include "virtio_net.h"
+#include "virtio_mmio.h"
 #include "kernel.h"
 #include "mm.h"
 #include "smp.h"
@@ -173,6 +174,7 @@ bool virtio_net_init(void)
         if (dev_id != VIRTIO_DEV_NET || (version != 1 && version != 2)) {
             continue;
         }
+        virtio_mmio_claim(i);
 
         mmio_write32(base, REG_STATUS, 0);
         mb();

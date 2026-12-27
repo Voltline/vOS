@@ -14,6 +14,7 @@
 #define GICD_CTLR       0x0000
 #define GICD_IGROUPR    0x0080
 #define GICD_ISENABLER  0x0100
+#define GICD_ICENABLER  0x0180
 #define GICD_IPRIORITYR 0x0400
 #define GICD_CTLR_RWP   (1U << 31)
 #define GICR_WAKER      0x0014
@@ -53,6 +54,11 @@ void arch_irq_enable_line(uint32_t irq)
     prio[irq] = IRQ_PRIORITY;
     GICD_ROUTER(irq) = boot_mpidr_route;
     GICD(GICD_ISENABLER + 4 * (irq / 32)) = 1U << (irq % 32);
+}
+
+void arch_irq_disable_line(uint32_t irq)
+{
+    GICD(GICD_ICENABLER + 4 * (irq / 32)) = 1U << (irq % 32);
 }
 
 void arch_irq_init_cpu(uint64_t cpu)

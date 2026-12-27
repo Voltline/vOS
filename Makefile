@@ -96,6 +96,8 @@ USER_OOM_TEST_ELF   := $(BUILD_DIR)/user_oom_test.elf
 USER_SWAP_TEST_ELF  := $(BUILD_DIR)/user_swap_test.elf
 USER_CAP_TEST_ELF   := $(BUILD_DIR)/user_cap_test.elf
 USER_PORT_TEST_ELF  := $(BUILD_DIR)/user_port_test.elf
+USER_VRNGD_ELF      := $(BUILD_DIR)/user_vrngd.elf
+USER_DRV_TEST_ELF   := $(BUILD_DIR)/user_drv_test.elf
 USER_LAUNCHD_ELF    := $(BUILD_DIR)/user_launchd.elf
 USER_LAUNCHD_TEST_ELF := $(BUILD_DIR)/user_launchd_test.elf
 USER_WQ_TEST_ELF    := $(BUILD_DIR)/user_wq_test.elf
@@ -274,6 +276,7 @@ KERNEL_C_SRCS := \
 	$(KERNEL_DIR)/drivers/blk.c \
 	$(KERNEL_DIR)/drivers/virtio_net.c \
 	$(KERNEL_DIR)/drivers/virtio_mmio.c \
+	$(KERNEL_DIR)/drivers/udrv.c \
 	$(KERNEL_DIR)/drivers/virtio_gpu.c \
 	$(KERNEL_DIR)/drivers/virtio_gpu_3d.c \
 	$(KERNEL_DIR)/drivers/virtio_input.c \
@@ -346,6 +349,8 @@ USER_ELFS := \
 	$(USER_SWAP_TEST_ELF) \
 	$(USER_CAP_TEST_ELF) \
 	$(USER_PORT_TEST_ELF) \
+	$(USER_VRNGD_ELF) \
+	$(USER_DRV_TEST_ELF) \
 	$(USER_LAUNCHD_ELF) \
 	$(USER_LAUNCHD_TEST_ELF) \
 	$(USER_WQ_TEST_ELF) \
@@ -399,7 +404,8 @@ MEM ?= 512M
 QEMU_DEVICES := -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
                 -device virtio-blk-device,drive=hd0 \
                 -netdev user,id=net0,hostfwd=tcp:127.0.0.1:$(TELNET_PORT)-:23,hostfwd=tcp:127.0.0.1:$(SSH_PORT)-:22 \
-                -device virtio-net-device,netdev=net0
+                -device virtio-net-device,netdev=net0 \
+                -device virtio-rng-device
 ifeq ($(ARCH),aarch64)
 # On an Apple Silicon host, run at native speed under the Hypervisor framework.
 ACCEL ?= $(shell [ "$$(uname -sm)" = "Darwin arm64" ] && echo hvf || echo tcg)
@@ -615,6 +621,15 @@ $(USER_CAP_TEST_ELF): $(USER_DIR)/apps/cap_test.c $(USER_DIR)/include/vos_cap.h 
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I$(USER_DIR)/include $< -o $@
 
 $(USER_PORT_TEST_ELF): $(USER_DIR)/apps/port_test.c $(USER_DIR)/include/vos_port.h $(MUSL_LIBC) $(BUILTINS_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I$(USER_DIR)/include $< -o $@
+
+# User-space drivers (docs/drivers.md)
+$(USER_VRNGD_ELF): $(USER_DIR)/apps/vrngd.c $(USER_DIR)/include/vos_drv.h $(USER_DIR)/include/vos_port.h $(MUSL_LIBC) $(BUILTINS_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I$(USER_DIR)/include $< -o $@
+
+$(USER_DRV_TEST_ELF): $(USER_DIR)/apps/drv_test.c $(USER_DIR)/include/vos_drv.h $(USER_DIR)/include/vos_port.h $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I$(USER_DIR)/include $< -o $@
 
@@ -1077,6 +1092,8 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /usr/vos/bin/swap_test=$(USER_SWAP_TEST_ELF) \
 		--file /usr/vos/bin/cap_test=$(USER_CAP_TEST_ELF) \
 		--file /usr/vos/bin/port_test=$(USER_PORT_TEST_ELF) \
+		--file /usr/sbin/vrngd=$(USER_VRNGD_ELF) \
+		--file /usr/vos/bin/drv_test=$(USER_DRV_TEST_ELF) \
 		--file /usr/vos/bin/launchd_test=$(USER_LAUNCHD_TEST_ELF) \
 		--file /usr/vos/bin/wq_test=$(USER_WQ_TEST_ELF) \
 		--file /usr/vos/bin/gpu3d_test=$(USER_GPU3D_TEST_ELF) \

@@ -62,6 +62,13 @@ void virtio_cfg_write32(struct virtio_dev *d, uint32_t off, uint32_t v);
 void virtq_push(struct virtq *q, uint16_t head); // Offer a descriptor chain to the device
 bool virtq_pop(struct virtq *q, uint32_t *id, uint32_t *len);
 
+// Slots: virtio_mmio_find() claims the slot it returns; virtio_mmio_claim() marks one a driver
+// probed itself. virtio_mmio_probe() reads any slot: false if it holds no device.
+void virtio_mmio_claim(int slot);
+bool virtio_mmio_claimed(int slot);
+bool virtio_mmio_probe(int slot, struct virtio_dev *out, uint32_t *device_id);
+void virtio_mmio_clear_irq(struct virtio_dev *d); // Turn the line off and drop its handler
+
 // Route the device's interrupt line to `handler`, which runs in interrupt context.
 void virtio_mmio_set_irq(struct virtio_dev *d, void (*handler)(void *arg), void *arg);
 bool virtio_mmio_dispatch(uint32_t irq); // From trap_device_irq(); false if no handler
