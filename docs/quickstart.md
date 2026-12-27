@@ -125,3 +125,23 @@ sampling. `anon_freed` and `reclaim_ns` cover explicit anonymous reclaim, includ
 sweeps. In `/proc/vos/fs`, `journal_bios` counts descriptor and payload writes. Compare it
 with the sum of `tx_commits` and `tx_blocks` for successful transactions. Commit records,
 flushes and checkpoints are separate.
+
+### Reclaim after a swap-in
+
+Run `swap_test refault` in vsh to restore 128 pages, request another 256 evictions and
+read the original 128 pages again. The `reread` value is the change in the system-wide
+decompression counter during that last read. Other processes can affect the result.
+
+In `/proc/vos/mm`, `anon_refaults` counts successful demand restores from compressed
+memory or disk. `anon_skipped` counts probes that found a recently restored page,
+including repeated visits. `anon_fallbacks` counts reclaim requests that needed a
+full sweep. Each address space tracks 16 regions of 64 pages for up to 250 ms.
+Short probes can inspect up to 512 extra entries to find alternatives. Full sweeps
+and explicit disk reclaim ignore protection.
+
+### Experimental object placement
+
+With a matching vLang compiler and runtime, build a program with
+`toolchain/vlang-vos --lifetime-placement app.vl -o app`. The native compiler
+accepts the same option. Compare against a build without the flag before enabling
+it for a workload. The hint can increase slack when object lifetimes are similar.
