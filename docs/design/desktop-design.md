@@ -48,6 +48,8 @@ This needs more drawing work than A or C, so D2 is the largest step and its icon
 - **Cursors:** arrow, I-beam, hand, resize in eight directions, move, busy (animated), not-allowed, crosshair.
 - **Greeter:** user pictures (chosen from a set or an image), falling back to an initial on the user's colour.
 
+**Status (2026-12-27): D2 done** (`672ae16`, `c0b9eb1`). Dock app icons; 18 file icons (`vicon.file_kind()` picks one, Files draws them); 84 symbols in `/usr/share/vos/icons/symbols` on a 24 grid, drawn in any colour with `Cache.symbol(name, size, argb)`; 8 user pictures in `/usr/share/vos/pictures`, the greeter showing `/var/lib/vos/users/<name>.png` or `.vicon` when a user has set one; app icons in the Alt+Tab switcher. The cursors were done in D1.
+
 ## D3. Motion
 
 Motion table (shared through the theme): *quick* 120 ms, *standard* 240 ms, *emphasized* 400 ms, springs from `anim.vl` for anything the pointer drags.
