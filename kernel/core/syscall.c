@@ -648,6 +648,72 @@ static long sys_sched_getparam(int tid, vaddr_t param_va, bool want_policy)
     return copy_to_user(proc_current()->root_pt, param_va, &prio, sizeof(prio)) ? 0 : -EFAULT;
 }
 
+// Linux's struct sched_attr: version 0 is 48 bytes, version 1 (with the util clamps) 56
+#define SCHED_ATTR_SIZE_VER0 48U
+#define SCHED_ATTR_SIZE_VER1 56U
+struct sched_attr_abi {
+    uint32_t size;
+    uint32_t sched_policy;
+    uint64_t sched_flags;
+    int32_t sched_nice;
+    uint32_t sched_priority;
+    uint64_t sched_runtime, sched_deadline, sched_period;
+    uint32_t sched_util_min, sched_util_max;
+};
+
+static long sys_sched_setattr(int tid, vaddr_t attr_va, unsigned flags)
+{
+    struct process *cur = proc_current();
+    uint32_t size = 0;
+    if (!attr_va || tid < 0 || flags != 0) {
+        return -EINVAL;
+    }
+    if (!copy_from_user(cur->root_pt, &size, attr_va, sizeof(size))) {
+        return -EFAULT;
+    }
+    size = size == 0 ? SCHED_ATTR_SIZE_VER0 : size;
+    if (size < SCHED_ATTR_SIZE_VER0 || size > 4096) {
+        uint32_t want = SCHED_ATTR_SIZE_VER1;
+        copy_to_user(cur->root_pt, attr_va, &want, sizeof(want));
+        return -E2BIG;
+    }
+    struct sched_attr_abi attr = {0};
+    size_t n = size < sizeof(attr) ? size : sizeof(attr);
+    if (!copy_from_user(cur->root_pt, &attr, attr_va, n)) {
+        return -EFAULT;
+    }
+    for (size_t off = sizeof(attr); off < size; off++) { // A newer caller's fields must be unused
+        uint8_t byte = 0;
+        if (!copy_from_user(cur->root_pt, &byte, attr_va + off, 1)) {
+            return -EFAULT;
+        }
+        if (byte) {
+            uint32_t want = SCHED_ATTR_SIZE_VER1;
+            copy_to_user(cur->root_pt, attr_va, &want, sizeof(want));
+            return -E2BIG;
+        }
+    }
+    int nice = attr.sched_nice < -20 ? -20 : attr.sched_nice > 19 ? 19 : attr.sched_nice;
+    return proc_sched_setattr(tid, attr.sched_policy, attr.sched_flags, nice, attr.sched_priority);
+}
+
+static long sys_sched_getattr(int tid, vaddr_t attr_va, unsigned usize, unsigned flags)
+{
+    if (!attr_va || tid < 0 || flags != 0 || usize < SCHED_ATTR_SIZE_VER0 || usize > 4096) {
+        return -EINVAL;
+    }
+    struct sched_attr_abi attr = {0};
+    int nice = 0;
+    long err = proc_sched_getattr(tid, &attr.sched_policy, &nice, &attr.sched_priority);
+    if (err) {
+        return err;
+    }
+    attr.sched_nice = nice;
+    attr.sched_util_max = 1024; // No clamping
+    attr.size = usize < sizeof(attr) ? usize : (uint32_t)sizeof(attr);
+    return copy_to_user(proc_current()->root_pt, attr_va, &attr, attr.size) ? 0 : -EFAULT;
+}
+
 static long sys_sched_rr_get_interval(int tid, vaddr_t ts_va)
 {
     int policy, prio;
@@ -2931,6 +2997,18 @@ void syscall_dispatch(struct trap_frame *f)
         break;
     case SYS_sched_rr_get_interval:
         ret = sys_sched_rr_get_interval((int)a0, (vaddr_t)a1);
+        break;
+    case SYS_sched_setattr:
+        ret = sys_sched_setattr((int)a0, (vaddr_t)a1, (unsigned)a2);
+        break;
+    case SYS_sched_getattr:
+        ret = sys_sched_getattr((int)a0, (vaddr_t)a1, (unsigned)a2, (unsigned)a3);
+        break;
+    case SYS_qos_set:
+        ret = proc_qos_set((int)a0, (int)a1);
+        break;
+    case SYS_qos_get:
+        ret = proc_qos_get((int)a0, (int)a1);
         break;
     case SYS_sched_yield:
         proc_sched_yield();

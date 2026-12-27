@@ -30,9 +30,18 @@ static uint64_t next_deadline = NO_DEADLINE; // Earliest deadline of all sleeper
 // and the eligible thread with the earliest deadline runs. A thread that leaves a queue keeps
 // its lag (V - vruntime), so sleeping neither earns nor loses time, and a thread woken with
 // time owed gets an early deadline and preempts the running one.
+//
+// QoS (kernel/include/qos.h) adds a level above that: each hart's ordinary threads are grouped
+// in bands by QoS class, and the bands are scheduled by EEVDF too, as entities with a fixed
+// weight and slice of their own. A hart picks the band first (the eligible one with the
+// earliest band deadline), then the thread within it as above, with the averages taken over
+// that band's threads only. So a band's share of a busy hart depends on the bands present, not
+// on the nice values inside them, and nice cannot carry a thread past another band. When only
+// one band is present (every thread unspecified, as with Linux programs), the band level always
+// picks it and scheduling is what it was without QoS.
 
 #define NICE0_WEIGHT  1024
-#define SLICE_NS      3000000ULL  // One slice of virtual time for a nice-0 thread
+#define SLICE_NS      3000000ULL  // One slice of virtual time for a nice-0 default-band thread
 #define LAG_LIMIT_NS  10000000ULL // Lag is kept within one scheduler tick either way
 #define RR_QUANTUM_NS 10000000ULL // sched_rr_get_interval() reports the same
 #define MIN_RUN_NS    1000000ULL  // A woken thread preempts an ordinary one only after this
@@ -45,11 +54,27 @@ static const uint32_t nice_weight[40] = {
     110,   87,    70,    56,    45,    36,    29,    23,    18,    15,
 };
 
+// The bands, background to user-interactive: their weights against the default band's 1024
+// (which they share a hart by, whatever the nice values inside them), and the slice of a
+// nice-0 thread in each, which sets how soon a thread woken in that band runs (shorter in the
+// bands the user waits on, longer for throughput in the others).
+static const uint32_t band_weight[QOS_BANDS] = {32, 256, NICE0_WEIGHT, 3072, 8192};
+static const uint64_t band_slice[QOS_BANDS] = {
+    12000000ULL, 6000000ULL, SLICE_NS, 2000000ULL, 1000000ULL,
+};
+
 struct runq {
     struct process *head, *tail; // In arrival order (which real-time threads go by)
     int nr;
     int nr_rt; // Of them real-time, for the tick's look without proc_lock
-    uint64_t min_vruntime; // Rises with the queue's least vruntime: the base of its averages
+    // Per band: rises with the least vruntime of the band's threads, the base of its averages
+    uint64_t min_vruntime[QOS_BANDS];
+    // The bands as EEVDF entities: virtual runtime (real time scaled by NICE0_WEIGHT / the
+    // band's weight), the lag a band keeps while it has no thread here, and the base of the
+    // bands' average (rising with the least virtual runtime of the bands present)
+    uint64_t band_vruntime[QOS_BANDS];
+    int64_t band_lag[QOS_BANDS];
+    uint64_t band_base;
 };
 
 static struct runq runqs[SMP_MAX_HARTS];
@@ -87,7 +112,7 @@ static bool may_run_here(const struct process *p)
 
 static uint64_t weight_of(const struct process *p)
 {
-    int nice = p->group ? p->group->nice : 0;
+    int nice = p->nice;
     nice = nice < -20 ? -20 : nice > 19 ? 19 : nice;
     return nice_weight[nice + 20];
 }
@@ -100,6 +125,23 @@ static uint64_t scaled(uint64_t ns, const struct process *p)
 static bool fair(const struct process *p)
 {
     return p->rt_priority == 0;
+}
+
+static int band_of(const struct process *p)
+{
+    return qos_band(p->qos_eff);
+}
+
+// A slice of `p`'s band, in `p`'s virtual time
+static uint64_t slice_of(const struct process *p)
+{
+    return scaled(band_slice[band_of(p)], p);
+}
+
+// A slice of band `b`, in the band's virtual time
+static uint64_t band_slice_scaled(int b)
+{
+    return band_slice[b] * NICE0_WEIGHT / band_weight[b];
 }
 
 static int64_t vdiff(uint64_t a, uint64_t b) // a - b, for virtual times that may wrap
@@ -116,11 +158,56 @@ static struct process *fair_current(uint64_t h)
     return cur && cur != c->idle && cur->rq_hart == 0 && fair(cur) ? cur : NULL;
 }
 
-// The weighted average vruntime V of hart `h`'s ordinary threads, the running one included
-static uint64_t avg_vruntime(uint64_t h)
+// The bands with an ordinary thread on hart `h` (waiting or running), but `skip`, as a mask
+static unsigned bands_present(uint64_t h, const struct process *skip)
+{
+    unsigned mask = 0;
+    struct process *cur = fair_current(h);
+    if (cur && cur != skip) {
+        mask |= 1U << band_of(cur);
+    }
+    for (struct process *q = runqs[h].head; q; q = q->rq_next) {
+        if (q != skip && fair(q)) {
+            mask |= 1U << band_of(q);
+        }
+    }
+    return mask;
+}
+
+// The weighted average virtual runtime of hart `h`'s bands in `mask`
+static uint64_t avg_band_vruntime(uint64_t h, unsigned mask)
 {
     struct runq *rq = &runqs[h];
-    uint64_t base = rq->min_vruntime;
+    if (!mask) {
+        return rq->band_base;
+    }
+    uint64_t base = rq->band_base;
+    int64_t sum = 0;
+    uint64_t total = 0;
+    bool any = false;
+    uint64_t least = 0;
+    for (int b = 0; b < QOS_BANDS; b++) {
+        if (mask & (1U << b)) {
+            sum += vdiff(rq->band_vruntime[b], base) * (int64_t)band_weight[b];
+            total += band_weight[b];
+            if (!any || vdiff(rq->band_vruntime[b], least) < 0) {
+                least = rq->band_vruntime[b];
+            }
+            any = true;
+        }
+    }
+    if (vdiff(least, rq->band_base) > 0) {
+        rq->band_base = least;
+    }
+    return base + (uint64_t)(sum / (int64_t)total);
+}
+
+// The weighted average vruntime V of band `b`'s ordinary threads on hart `h`, the running one
+// included, but `skip` (a thread being placed, which may be the running one)
+static uint64_t avg_vruntime(uint64_t h, int b, const struct process *skip)
+{
+    struct runq *rq = &runqs[h];
+    uint64_t base = rq->min_vruntime[b];
     int64_t sum = 0;
     uint64_t total = 0;
     bool any = false;
@@ -131,7 +218,7 @@ static uint64_t avg_vruntime(uint64_t h)
         if (!e) {
             break;
         }
-        if (fair(e)) {
+        if (e != skip && fair(e) && band_of(e) == b) {
             uint64_t w = weight_of(e);
             sum += vdiff(e->vruntime, base) * (int64_t)w;
             total += w;
@@ -147,8 +234,8 @@ static uint64_t avg_vruntime(uint64_t h)
     if (!any) {
         return base;
     }
-    if (vdiff(least, rq->min_vruntime) > 0) {
-        rq->min_vruntime = least;
+    if (vdiff(least, rq->min_vruntime[b]) > 0) {
+        rq->min_vruntime[b] = least;
     }
     return base + (uint64_t)(sum / (int64_t)total);
 }
@@ -204,25 +291,44 @@ static void rq_remove(struct process *p)
 }
 
 // Remember how far `p` is from hart `h`'s average as it leaves (to sleep or for another hart).
+// If `p` is the last thread of its band on the hart, the band keeps its lag as well.
 static void save_lag(struct process *p, uint64_t h)
 {
     if (!fair(p)) {
         return;
     }
-    int64_t lag = vdiff(avg_vruntime(h), p->vruntime);
+    int b = band_of(p);
+    int64_t lag = vdiff(avg_vruntime(h, b, NULL), p->vruntime);
     int64_t limit = (int64_t)scaled(LAG_LIMIT_NS, p);
     p->lag = lag > limit ? limit : lag < -limit ? -limit : lag;
+    if (!(bands_present(h, p) & (1U << b))) {
+        struct runq *rq = &runqs[h];
+        int64_t blag = vdiff(avg_band_vruntime(h, bands_present(h, NULL)), rq->band_vruntime[b]);
+        int64_t blimit = (int64_t)(LAG_LIMIT_NS * NICE0_WEIGHT / band_weight[b]);
+        rq->band_lag[b] = blag > blimit ? blimit : blag < -blimit ? -blimit : blag;
+    }
 }
 
-// Give `p` a vruntime in hart `h`'s queue: its kept lag behind the average (none if new).
+// Give `p` a vruntime in hart `h`'s queue: its kept lag behind its band's average (none if
+// new). If its band has no other thread there, place the band first, by the band's kept lag
+// behind the bands' average.
 static void place(struct process *p, uint64_t h)
 {
     if (!fair(p)) {
         return;
     }
+    int b = band_of(p);
+    unsigned others = bands_present(h, p);
+    if (!(others & (1U << b))) {
+        struct runq *rq = &runqs[h];
+        rq->band_vruntime[b] = avg_band_vruntime(h, others) - (uint64_t)(others ? rq->band_lag[b] : 0);
+        if (!others) {
+            rq->band_base = rq->band_vruntime[b];
+        }
+    }
     int64_t lag = p->placed ? p->lag : 0;
-    p->vruntime = avg_vruntime(h) - (uint64_t)lag;
-    p->vdeadline = p->vruntime + scaled(SLICE_NS, p);
+    p->vruntime = avg_vruntime(h, b, p) - (uint64_t)lag;
+    p->vdeadline = p->vruntime + slice_of(p);
     p->placed = true;
 }
 
@@ -238,8 +344,10 @@ static void update_curr(struct process *p)
         return;
     }
     p->vruntime += scaled(ran, p);
+    int b = band_of(p);
+    runqs[smp_hartid()].band_vruntime[b] += ran * NICE0_WEIGHT / band_weight[b];
     if (vdiff(p->vruntime, p->vdeadline) >= 0) {
-        p->vdeadline = p->vruntime + scaled(SLICE_NS, p); // A new slice
+        p->vdeadline = p->vruntime + slice_of(p); // A new slice
     }
 }
 
@@ -270,10 +378,39 @@ static struct process *pick_locked(uint64_t h)
     if (best || !rq->head) {
         return best;
     }
-    uint64_t v = avg_vruntime(h);
+    // The band: of those with a thread that may run here now, the eligible one (its virtual
+    // runtime at most the bands' average) with the earliest band deadline
+    unsigned pickable_bands = 0;
+    for (struct process *q = rq->head; q; q = q->rq_next) {
+        if (pickable(q, h) && fair(q)) {
+            pickable_bands |= 1U << band_of(q);
+        }
+    }
+    if (!pickable_bands) {
+        return NULL;
+    }
+    uint64_t bv = avg_band_vruntime(h, bands_present(h, NULL));
+    int band = -1;
+    int least_band = -1;
+    for (int b = QOS_BANDS - 1; b >= 0; b--) { // Ties go to the more important band
+        if (!(pickable_bands & (1U << b))) {
+            continue;
+        }
+        uint64_t vr = rq->band_vruntime[b];
+        if (vdiff(vr, bv) <= 0 &&
+            (band < 0 || vdiff(vr + band_slice_scaled(b),
+                               rq->band_vruntime[band] + band_slice_scaled(band)) < 0)) {
+            band = b;
+        }
+        if (least_band < 0 || vdiff(vr, rq->band_vruntime[least_band]) < 0) {
+            least_band = b;
+        }
+    }
+    band = band >= 0 ? band : least_band;
+    uint64_t v = avg_vruntime(h, band, NULL);
     struct process *least = NULL;
     for (struct process *q = rq->head; q; q = q->rq_next) {
-        if (!pickable(q, h) || !fair(q)) {
+        if (!pickable(q, h) || !fair(q) || band_of(q) != band) {
             continue; // Real-time threads are here only when throttled: not this time
         }
         if (vdiff(q->vruntime, v) <= 0 && (!best || vdiff(q->vdeadline, best->vdeadline) < 0)) {
@@ -353,8 +490,15 @@ static void kick_locked(struct process *p, uint64_t h)
     if (!cur || cur == c->idle) {
         return; // Its idle loop is about to look at the queue
     }
-    bool preempt = p->rt_priority > cur->rt_priority ||
-                   (fair(p) && fair(cur) && vdiff(p->vdeadline, cur->vdeadline) < 0);
+    bool preempt = p->rt_priority > cur->rt_priority;
+    if (fair(p) && fair(cur)) {
+        int bp = band_of(p);
+        int bc = band_of(cur);
+        const struct runq *rq = &runqs[h];
+        preempt = bp == bc ? vdiff(p->vdeadline, cur->vdeadline) < 0
+                           : vdiff(rq->band_vruntime[bp] + band_slice_scaled(bp),
+                                   rq->band_vruntime[bc] + band_slice_scaled(bc)) < 0;
+    }
     if (preempt) {
         c->resched = true;
         if (remote) {
@@ -555,10 +699,11 @@ void sched_switch_locked(void)
                     front = true; // A preempted real-time thread keeps its place
                 }
             } else if (prev->yielded) {
-                prev->vdeadline = prev->vruntime + scaled(SLICE_NS, prev);
-                if (vdiff(prev->vruntime, avg_vruntime(h)) < 0) {
-                    prev->vruntime = avg_vruntime(h); // Give up what it is owed
-                    prev->vdeadline = prev->vruntime + scaled(SLICE_NS, prev);
+                prev->vdeadline = prev->vruntime + slice_of(prev);
+                uint64_t v = avg_vruntime(h, band_of(prev), NULL);
+                if (vdiff(prev->vruntime, v) < 0) {
+                    prev->vruntime = v; // Give up what it is owed
+                    prev->vdeadline = prev->vruntime + slice_of(prev);
                 }
             }
             prev->yielded = false;
@@ -1441,4 +1586,207 @@ long proc_futex_unlock_pi(vaddr_t uaddr)
             return err == -EINVAL ? -EINVAL : -EFAULT;
         }
     }
+}
+
+// ===== QoS classes and nice values (Phase 27 decision 2, docs/qos.md) =====
+
+const char *qos_name(int qos)
+{
+    static const char *const names[QOS_CLASSES] = {
+        "unspecified", "background", "utility", "default", "user-initiated", "user-interactive",
+    };
+    return qos >= 0 && qos < QOS_CLASSES ? names[qos] : "?";
+}
+
+// `p`'s band changes: its vruntime belongs to the old band, so it leaves the old band's
+// average the way a thread leaving the hart does and joins the new one with the lag it kept.
+static void change_band_locked(struct process *p, int qos_eff)
+{
+    if (!fair(p) || !p->placed) {
+        p->qos_eff = (uint8_t)qos_eff; // Placed in its band when it next joins a queue
+        return;
+    }
+    if (p->rq_hart) {
+        uint64_t h = (uint64_t)p->rq_hart - 1;
+        save_lag(p, h);
+        rq_remove(p);
+        p->qos_eff = (uint8_t)qos_eff;
+        place(p, h);
+        rq_add(p, h, false);
+        kick_locked(p, h);
+    } else if (on_hart(p)) {
+        uint64_t h = (uint64_t)p->last_hart - 1;
+        save_lag(p, h);
+        p->qos_eff = (uint8_t)qos_eff;
+        place(p, h);
+        struct cpu *c = smp_cpu_by_id(h);
+        c->resched = true; // Let the hart pick again, by the new band
+        if (h != smp_hartid()) {
+            smp_send_ipi(1UL << h);
+        }
+    } else {
+        p->qos_eff = (uint8_t)qos_eff; // Asleep: placed in the new band with its lag on waking
+    }
+}
+
+static void update_qos_locked(struct process *p)
+{
+    int eff = p->qos;
+    for (int q = QOS_CLASSES - 1; q > eff; q--) {
+        if (p->qos_override[q]) {
+            eff = q;
+            break;
+        }
+    }
+    eff = eff == QOS_UNSPECIFIED ? QOS_DEFAULT : eff;
+    int old = p->qos_eff == QOS_UNSPECIFIED ? QOS_DEFAULT : p->qos_eff;
+    if (eff == old) {
+        p->qos_eff = (uint8_t)eff;
+    } else {
+        change_band_locked(p, eff);
+    }
+}
+
+void sched_set_qos_locked(struct process *p, int qos)
+{
+    if (qos < 0 || qos >= QOS_CLASSES) {
+        return;
+    }
+    p->qos = (uint8_t)qos;
+    update_qos_locked(p);
+}
+
+int sched_qos_effective(const struct process *p)
+{
+    int eff = __atomic_load_n(&p->qos_eff, __ATOMIC_RELAXED);
+    return eff == QOS_UNSPECIFIED ? QOS_DEFAULT : eff;
+}
+
+void sched_qos_override_add_locked(struct process *p, int qos)
+{
+    if (qos <= QOS_UNSPECIFIED || qos >= QOS_CLASSES || p->qos_override[qos] == 0xffff) {
+        return;
+    }
+    p->qos_override[qos]++;
+    update_qos_locked(p);
+}
+
+void sched_qos_override_remove_locked(struct process *p, int qos)
+{
+    if (qos <= QOS_UNSPECIFIED || qos >= QOS_CLASSES || p->qos_override[qos] == 0) {
+        return;
+    }
+    p->qos_override[qos]--;
+    update_qos_locked(p);
+}
+
+void sched_qos_override_add(struct process *p, int qos)
+{
+    spin_lock(&proc_lock);
+    sched_qos_override_add_locked(p, qos);
+    spin_unlock(&proc_lock);
+}
+
+void sched_qos_override_remove(struct process *p, int qos)
+{
+    spin_lock(&proc_lock);
+    sched_qos_override_remove_locked(p, qos);
+    spin_unlock(&proc_lock);
+}
+
+// A new weight applies to the vruntime it gains from now on; its place in the band's average
+// moves with the weight, which the next pick takes into account.
+void sched_set_nice_locked(struct process *p, int nice)
+{
+    p->nice = (int8_t)(nice < -20 ? -20 : nice > 19 ? 19 : nice);
+}
+
+long proc_qos_set(int tid, int qos)
+{
+    if (qos < 0 || qos >= QOS_CLASSES) {
+        return -EINVAL;
+    }
+    long err;
+    spin_lock(&proc_lock);
+    struct process *p = sched_target_locked(tid, true, &err);
+    if (p) {
+        sched_set_qos_locked(p, qos);
+    }
+    spin_unlock(&proc_lock);
+    return err;
+}
+
+long proc_qos_get(int tid, int which)
+{
+    if (which != QOS_GET_REQUESTED && which != QOS_GET_EFFECTIVE) {
+        return -EINVAL;
+    }
+    long err;
+    spin_lock(&proc_lock);
+    struct process *p = sched_target_locked(tid, false, &err);
+    if (p) {
+        err = which == QOS_GET_REQUESTED ? p->qos : sched_qos_effective(p);
+    }
+    spin_unlock(&proc_lock);
+    return err;
+}
+
+// sched_setattr(): the policy (unless SCHED_FLAG_KEEP_POLICY) and, unless
+// SCHED_FLAG_KEEP_PARAMS, the real-time priority or, for the ordinary policies, the nice value.
+long proc_sched_setattr(int tid, uint32_t policy, uint64_t flags, int nice, uint32_t priority)
+{
+    const uint64_t known = SCHED_FLAG_RESET_ON_FORK | SCHED_FLAG_KEEP_POLICY | SCHED_FLAG_KEEP_PARAMS;
+    if (flags & (SCHED_FLAG_UTIL_CLAMP_MIN | SCHED_FLAG_UTIL_CLAMP_MAX)) {
+        return -EOPNOTSUPP;
+    }
+    if (flags & ~known) {
+        return -EINVAL;
+    }
+    long err;
+    spin_lock(&proc_lock);
+    struct process *p = sched_target_locked(tid, true, &err);
+    if (!p) {
+        spin_unlock(&proc_lock);
+        return err;
+    }
+    int pol = flags & SCHED_FLAG_KEEP_POLICY ? p->policy : (int)policy;
+    bool rt = pol == SCHED_FIFO || pol == SCHED_RR;
+    bool keep = flags & SCHED_FLAG_KEEP_PARAMS;
+    int prio = keep ? p->rt_base : (int)priority;
+    bool root = proc_current()->group->euid == 0;
+    if (pol != SCHED_OTHER && pol != SCHED_BATCH && pol != SCHED_IDLE && !rt) {
+        err = -EINVAL; // SCHED_DEADLINE is not supported
+    } else if (rt ? prio < 1 || prio > 99 : prio != 0) {
+        err = -EINVAL;
+    } else if (!root && (rt || p->rt_priority > 0)) {
+        err = -EPERM;
+    } else if (!rt && !keep && !root && nice < p->nice) {
+        err = -EPERM; // Lowering the nice value is for root (Linux: CAP_SYS_NICE)
+    } else {
+        p->policy = rt ? pol : SCHED_OTHER;
+        p->rt_base = rt ? prio : 0;
+        update_rt_priority_locked(p);
+        if (!rt && !keep) {
+            sched_set_nice_locked(p, nice);
+        }
+    }
+    spin_unlock(&proc_lock);
+    if (err == 0) {
+        proc_yield();
+    }
+    return err;
+}
+
+long proc_sched_getattr(int tid, uint32_t *policy, int *nice, uint32_t *priority)
+{
+    long err;
+    spin_lock(&proc_lock);
+    struct process *p = sched_target_locked(tid, false, &err);
+    if (p) {
+        *policy = (uint32_t)p->policy;
+        *nice = p->nice;
+        *priority = (uint32_t)p->rt_base;
+    }
+    spin_unlock(&proc_lock);
+    return err;
 }

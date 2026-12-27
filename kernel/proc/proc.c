@@ -746,7 +746,6 @@ static void inherit_identity(struct proc_group *child, struct proc_group *parent
     child->cwd = parent->cwd ? vnode_get(parent->cwd) : NULL;
     child->root = parent->root ? vnode_get(parent->root) : NULL;
     child->umask = parent->umask;
-    child->nice = parent->nice;
     child->uid = parent->uid;
     child->euid = parent->euid;
     child->suid = parent->suid;
@@ -914,6 +913,8 @@ int proc_spawn_path_env(const char *path, int argc, const char *const *argv,
     p->group = g;
     p->root_pt = mm_root(g->mm);
     p->kstack = kstack;
+    p->nice = cur->nice; // A spawned program starts at its parent's nice value and QoS class
+    p->qos = p->qos_eff = cur->qos;
     g->tgid = p->tgid;
     g->pgid = (cur->group && cur->group->pgid > 0) ? cur->group->pgid : p->tgid;
     g->sid = (cur->group && cur->group->sid > 0) ? cur->group->sid : p->tgid;
@@ -1018,6 +1019,8 @@ static int proc_fork_impl(struct trap_frame *parent_tf, uint64_t flags, vaddr_t 
     child->cpu_mask = parent->cpu_mask;
     child->policy = parent->policy;
     child->rt_priority = child->rt_base = parent->rt_base; // Not a boost
+    child->nice = parent->nice;
+    child->qos = child->qos_eff = parent->qos; // Not the overrides
     child->altstack_sp = parent->altstack_sp;
     child->altstack_size = parent->altstack_size;
     cg->tgid = child->tgid;
@@ -1102,6 +1105,8 @@ int proc_clone(struct trap_frame *parent_tf, uint64_t flags, vaddr_t child_stack
     child->cpu_mask = parent->cpu_mask;
     child->policy = parent->policy;
     child->rt_priority = child->rt_base = parent->rt_base; // Not a boost
+    child->nice = parent->nice;
+    child->qos = child->qos_eff = parent->qos; // Not the overrides
     if (flags & CLONE_CHILD_CLEARTID) {
         child->clear_child_tid = ctid_va;
     }
@@ -1515,7 +1520,9 @@ int proc_setsid(void)
     return sid;
 }
 
-// getpriority() and setpriority(). The scheduler does not use nice values yet.
+// getpriority() and setpriority(). As on Linux, the nice value belongs to each thread:
+// PRIO_PROCESS names one thread (0: the caller), PRIO_PGRP and PRIO_USER every thread of the
+// processes they match. getpriority() reports the strongest (lowest) nice value among them.
 long proc_priority(int which, int who, bool set, int nice)
 {
     struct process *cur = proc_current();
@@ -1527,22 +1534,23 @@ long proc_priority(int which, int who, bool set, int nice)
     spin_lock(&proc_lock);
     for_each_proc(p) {
         struct proc_group *g = p->group;
-        if (p->state == PROC_UNUSED || p->is_thread || !g || g->dead) {
+        if (p->state == PROC_UNUSED || p->state == PROC_EXITED || p->state == PROC_ZOMBIE_THREAD ||
+            !g || g->dead) {
             continue;
         }
-        bool match = which == 0 ? p->tgid == (who ? who : cur->tgid)
+        bool match = which == 0 ? p->pid == (who ? who : cur->pid)
                    : which == 1 ? g->pgid == (who ? who : cur->group->pgid)
                                 : g->uid == (who ? (uint32_t)who : cur->group->uid);
         if (!match) {
             continue;
         }
         if (!set) {
-            long prio = 20 - g->nice; // Biased so that valid results are positive
+            long prio = 20 - p->nice; // Biased so that valid results are positive
             ret = prio > ret ? prio : ret;
-        } else if (cur->group->euid != 0 && (cur->group->euid != g->uid || nice < g->nice)) {
+        } else if (cur->group->euid != 0 && (cur->group->euid != g->uid || nice < p->nice)) {
             ret = cur->group->euid != g->uid ? -EPERM : -EACCES;
         } else {
-            g->nice = nice;
+            sched_set_nice_locked(p, nice);
             ret = ret == -ESRCH ? 0 : ret;
         }
     }

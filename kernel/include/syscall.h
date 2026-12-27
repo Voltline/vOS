@@ -139,6 +139,8 @@ struct trap_frame;
 #define SYS_sched_get_priority_min 126
 #define SYS_sched_rr_get_interval 127
 #define SYS_sched_yield     124
+#define SYS_sched_setattr   274
+#define SYS_sched_getattr   275
 #define SYS_kill            129
 #define SYS_tkill           130
 #define SYS_tgkill          131
@@ -232,6 +234,8 @@ struct trap_frame;
 #define SYS_wq_create        509 // Workqueue (docs/workqueue.md)
 #define SYS_wq_ctl           510
 #define SYS_wq_wait          511
+#define SYS_qos_set          512 // Per-thread QoS (docs/qos.md)
+#define SYS_qos_get          513
 #define SYS_cap_enter        410
 #define SYS_cap_getmode      411
 #define SYS_cap_rights_limit 412

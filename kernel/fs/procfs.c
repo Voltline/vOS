@@ -239,8 +239,8 @@ static void show_pid_stat(struct text *t, struct process *p)
     put_field(t, "", to_ticks(g->stime), " ");
     put_field(t, "", to_ticks(g->cutime), " ");
     put_field(t, "", to_ticks(g->cstime), " ");
-    put_field(t, "", (uint64_t)(20 + g->nice), g->nice < 0 ? " -" : " ");
-    put_field(t, "", (uint64_t)(g->nice < 0 ? -g->nice : g->nice), " ");
+    put_field(t, "", (uint64_t)(20 + p->nice), p->nice < 0 ? " -" : " ");
+    put_field(t, "", (uint64_t)(p->nice < 0 ? -p->nice : p->nice), " ");
     put_field(t, "", (uint64_t)g->live, " 0 ");
     put_field(t, "", g->start_tick, " ");
     size_t mapped;
@@ -279,6 +279,13 @@ static void show_pid_status(struct text *t, struct process *p)
     put_field(t, "VmSize:\t", mapped * (PAGE_SIZE / 1024), " kB\n");
     put_field(t, "VmRSS:\t", resident * (PAGE_SIZE / 1024), " kB\n");
     put_field(t, "Threads:\t", (uint64_t)g->live, "\n");
+    // This thread's (the main thread's under /proc/PID): see docs/qos.md
+    put_str(t, "Qos:\t");
+    put_str(t, qos_name(sched_qos_effective(p)));
+    put_str(t, "\nQosRequested:\t");
+    put_str(t, qos_name(p->qos));
+    put_str(t, p->nice < 0 ? "\nNice:\t-" : "\nNice:\t");
+    put_field(t, "", (uint64_t)(p->nice < 0 ? -p->nice : p->nice), "\n");
 }
 
 static void show_pid_statm(struct text *t, struct process *p)

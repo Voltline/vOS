@@ -7,6 +7,7 @@
 #include "smp.h"
 #include "timer.h"
 #include "trap.h"
+#include "qos.h"
 #include "vfs.h"
 
 #define PROC_MAX          4096 // Processes and threads, a guard against fork bombs
@@ -221,7 +222,6 @@ struct proc_group {
     uint64_t minflt, maxrss_pages, nvcsw, nivcsw;
     uint64_t cminflt, cmaxrss_pages, cnvcsw, cnivcsw;
     uint64_t start_tick;
-    int nice;
     char comm[16];   // Program name
     char *cmdline;   // NUL-separated arguments, truncated to PROC_CMDLINE_MAX
     size_t cmdline_len;
@@ -267,9 +267,18 @@ struct process {
     int rt_priority; // Effective: the larger of rt_base and pi_boost
     int rt_base;     // As set by sched_setscheduler()
     int pi_boost;    // Inherited from waiters on a PI futex this thread owns (0: none)
+    // QoS (kernel/include/qos.h): the class asked for with qos_set(), the class it runs in (the
+    // larger of that and the strongest override in force; 0 only until first set, which counts
+    // as QOS_DEFAULT), and the overrides in force per class. The nice value (-20 to 19) weighs it within its band; like
+    // Linux, it belongs to the thread, not the process. All protected by proc_lock.
+    int8_t nice;
+    uint8_t qos;
+    uint8_t qos_eff;
+    uint16_t qos_override[QOS_CLASSES];
     // EEVDF (Phase 24): virtual runtime and virtual deadline, in nanoseconds weighted by nice
-    // (a nice-0 thread's advance at the rate of real time); the lag kept while the thread is
-    // in no run queue; links in a hart's run queue. All protected by proc_lock.
+    // (a nice-0 thread's advance at the rate of real time) and measured within its QoS band on
+    // its hart; the lag kept while the thread is in no run queue; links in a hart's run queue.
+    // All protected by proc_lock.
     uint64_t vruntime, vdeadline;
     int64_t lag;
     uint64_t exec_start; // When it last started running or was last charged (monotonic ns)
@@ -385,6 +394,14 @@ void ipc_exit(struct proc_group *g);
 long proc_sched_getaffinity(int tid, uint64_t *mask);
 long proc_sched_set(int tid, int policy, int priority);
 long proc_sched_get(int tid, int *policy, int *priority);
+// sched_setattr() and sched_getattr() (Linux struct sched_attr; no SCHED_DEADLINE, no util clamps)
+#define SCHED_FLAG_RESET_ON_FORK  0x01
+#define SCHED_FLAG_KEEP_POLICY    0x08
+#define SCHED_FLAG_KEEP_PARAMS    0x10
+#define SCHED_FLAG_UTIL_CLAMP_MIN 0x20
+#define SCHED_FLAG_UTIL_CLAMP_MAX 0x40
+long proc_sched_setattr(int tid, uint32_t policy, uint64_t flags, int nice, uint32_t priority);
+long proc_sched_getattr(int tid, uint32_t *policy, int *nice, uint32_t *priority);
 long proc_futex_wait(vaddr_t uaddr, uint32_t expected, uint64_t deadline);
 long proc_futex_wake(vaddr_t uaddr, int max_wake);
 long proc_futex_requeue(vaddr_t uaddr, vaddr_t uaddr2, int max_wake, int max_requeue);
