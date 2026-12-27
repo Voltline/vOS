@@ -47,7 +47,7 @@
 #define VIRTQ_DESC_F_NEXT  1U
 #define VIRTQ_DESC_F_WRITE 2U
 
-#define NET_VQ_SIZE  16U
+#define NET_VQ_SIZE  64U
 #define NET_BUF_SIZE 2048U
 
 struct virtq_desc {
@@ -102,7 +102,11 @@ static struct spinlock net_dev_lock = SPINLOCK_INIT("virtio_net");
 static struct net_vq rx_vq;
 static struct net_vq tx_vq;
 static uint8_t *rx_bufs[NET_VQ_SIZE];
-static uint8_t tx_bounce[NET_BUF_SIZE] __attribute__((aligned(16)));
+static uint8_t tx_bufs[NET_VQ_SIZE][NET_BUF_SIZE] __attribute__((aligned(16)));
+static bool tx_in_flight[NET_VQ_SIZE];
+static uint16_t tx_inflight_count = 0;
+static uint16_t tx_next_slot = 0;
+static uint16_t rx_pending_notify = 0;
 
 static inline uint32_t mmio_read32(uintptr_t base, uint32_t off)
 {
@@ -255,25 +259,62 @@ int virtio_net_send(const void *eth_frame, size_t len)
     }
 
     spin_lock(&net_dev_lock);
-    memset(tx_bounce, 0, net_hdr_len);
-    memcpy(tx_bounce + net_hdr_len, eth_frame, len);
-
-    tx_vq.desc[0].addr = (uint64_t)(uintptr_t)tx_bounce;
-    tx_vq.desc[0].len = (uint32_t)(net_hdr_len + len);
-    tx_vq.desc[0].flags = 0;
-    tx_vq.desc[0].next = 0;
-
-    tx_vq.avail->ring[tx_vq.avail->idx % NET_VQ_SIZE] = 0;
-    mb();
-    tx_vq.avail->idx++;
-    mb();
-
-    mmio_write32(net_base, REG_QUEUE_NOTIFY, 1);
-
-    while (tx_vq.used->idx == tx_vq.last_used_idx) {
-        mb();
+    // Reap any completed TX descriptors first.
+    arch_mb();
+    while (tx_vq.used->idx != tx_vq.last_used_idx) {
+        uint16_t uslot = tx_vq.last_used_idx % NET_VQ_SIZE;
+        uint32_t did = tx_vq.used->ring[uslot].id;
+        tx_vq.last_used_idx++;
+        if (did < NET_VQ_SIZE && tx_in_flight[did]) {
+            tx_in_flight[did] = false;
+            tx_inflight_count--;
+        }
     }
-    tx_vq.last_used_idx++;
+
+    // If every slot is still in flight, wait briefly for the device to finish one.
+    while (tx_inflight_count >= NET_VQ_SIZE) {
+        arch_mb();
+        while (tx_vq.used->idx != tx_vq.last_used_idx) {
+            uint16_t uslot = tx_vq.last_used_idx % NET_VQ_SIZE;
+            uint32_t did = tx_vq.used->ring[uslot].id;
+            tx_vq.last_used_idx++;
+            if (did < NET_VQ_SIZE && tx_in_flight[did]) {
+                tx_in_flight[did] = false;
+                tx_inflight_count--;
+            }
+        }
+        if (tx_inflight_count >= NET_VQ_SIZE) {
+            __asm__ __volatile__("" ::: "memory");
+        }
+    }
+
+    uint16_t slot = tx_next_slot;
+    for (uint16_t i = 0; i < NET_VQ_SIZE; i++) {
+        uint16_t cand = (uint16_t)((tx_next_slot + i) % NET_VQ_SIZE);
+        if (!tx_in_flight[cand]) {
+            slot = cand;
+            break;
+        }
+    }
+    tx_next_slot = (uint16_t)((slot + 1) % NET_VQ_SIZE);
+
+    uint8_t *buf = tx_bufs[slot];
+    memset(buf, 0, net_hdr_len);
+    memcpy(buf + net_hdr_len, eth_frame, len);
+
+    tx_vq.desc[slot].addr = (uint64_t)(uintptr_t)buf;
+    tx_vq.desc[slot].len = (uint32_t)(net_hdr_len + len);
+    tx_vq.desc[slot].flags = 0;
+    tx_vq.desc[slot].next = 0;
+
+    tx_vq.avail->ring[tx_vq.avail->idx % NET_VQ_SIZE] = slot;
+    arch_mb();
+    tx_vq.avail->idx++;
+    arch_io_mb();
+
+    tx_in_flight[slot] = true;
+    tx_inflight_count++;
+    mmio_write32(net_base, REG_QUEUE_NOTIFY, 1);
 
     spin_unlock(&net_dev_lock);
     return (int)len;
@@ -286,8 +327,13 @@ int virtio_net_recv(void *out_frame, size_t max_len)
     }
 
     spin_lock(&net_dev_lock);
-    mb();
+    arch_mb();
     if (rx_vq.used->idx == rx_vq.last_used_idx) {
+        if (rx_pending_notify > 0) {
+            arch_io_mb();
+            mmio_write32(net_base, REG_QUEUE_NOTIFY, 0);
+            rx_pending_notify = 0;
+        }
         spin_unlock(&net_dev_lock);
         return 0;
     }
@@ -307,13 +353,17 @@ int virtio_net_recv(void *out_frame, size_t max_len)
         copied = (int)payload_len;
     }
 
-    // Recycle descriptor back to RX avail ring.
+    // Recycle descriptor back to RX avail ring, batching doorbell notifications.
     if (desc_id < NET_VQ_SIZE) {
         rx_vq.avail->ring[rx_vq.avail->idx % NET_VQ_SIZE] = (uint16_t)desc_id;
-        mb();
+        arch_mb();
         rx_vq.avail->idx++;
-        mb();
-        mmio_write32(net_base, REG_QUEUE_NOTIFY, 0);
+        rx_pending_notify++;
+        if (rx_pending_notify >= 8) {
+            arch_io_mb();
+            mmio_write32(net_base, REG_QUEUE_NOTIFY, 0);
+            rx_pending_notify = 0;
+        }
     }
 
     spin_unlock(&net_dev_lock);

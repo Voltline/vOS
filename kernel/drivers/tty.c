@@ -75,6 +75,20 @@ static void out_bytes(struct tty *t, const char *s, size_t len)
     uint32_t mode = t->termios.c_oflag;
     if (!t->is_pty) {
         spin_lock(&uart_lock);
+    } else if (!(mode & TERMIOS_OPOST)) {
+        size_t avail = TTY_OUT_SIZE - t->out_count;
+        size_t n = len < avail ? len : avail;
+        size_t pos = (t->out_head + t->out_count) % TTY_OUT_SIZE;
+        size_t first = TTY_OUT_SIZE - pos;
+        if (first > n) {
+            first = n;
+        }
+        memcpy(t->out + pos, s, first);
+        if (n > first) {
+            memcpy(t->out, s + first, n - first);
+        }
+        t->out_count += n;
+        return;
     }
     for (size_t i = 0; i < len; i++) {
         char ch = s[i];
@@ -581,8 +595,11 @@ static ssize_t tty_write(struct vnode *vn, size_t offset, const void *buf, size_
             err = -EIO;
             break;
         }
-        // A newline may take two bytes.
-        size_t room = t->is_pty ? (TTY_OUT_SIZE - t->out_count) / 2 : len;
+        // Only halve the available space when OPOST + ONLCR can expand '\n' to "\r\n".
+        uint32_t oflag = t->termios.c_oflag;
+        bool expand_nl = (oflag & (TERMIOS_OPOST | TERMIOS_ONLCR)) == (TERMIOS_OPOST | TERMIOS_ONLCR);
+        size_t avail = TTY_OUT_SIZE - t->out_count;
+        size_t room = t->is_pty ? (expand_nl ? avail / 2 : avail) : len;
         if (room == 0 || t->stopped) {
             if (t->is_pty && n > 0) {
                 proc_wakeup_io(&t->out);
@@ -599,7 +616,7 @@ static ssize_t tty_write(struct vnode *vn, size_t offset, const void *buf, size_
             out_bytes(t, s + n, chunk);
         } else {
             spin_unlock(&t->lock); // The UART is slow; keep accepting input meanwhile
-            out_bytes(t, s, chunk);
+            out_bytes(t, s + n, chunk);
             spin_lock(&t->lock);
         }
         n += chunk;

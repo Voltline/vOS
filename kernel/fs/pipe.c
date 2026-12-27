@@ -8,7 +8,8 @@
 #include "syscall.h"
 #include "vfs.h"
 
-#define PIPE_SIZE 4096U // Also PIPE_BUF: writes up to this size are atomic
+#define PIPE_SIZE       16384U
+#define PIPE_BUF_ATOMIC 4096U // POSIX PIPE_BUF: writes up to this size are atomic
 
 struct pipe_buf {
     struct spinlock lock;
@@ -167,7 +168,7 @@ ssize_t pipe_write(struct vnode *vn, size_t offset, const void *buf, size_t len,
 {
     (void)offset;
     struct pipe_buf *pb = vn->pipe;
-    size_t need = len <= PIPE_SIZE ? len : 1;
+    size_t need = len <= PIPE_BUF_ATOMIC ? len : 1;
     size_t written = 0;
     ssize_t err = 0;
     spin_lock(&pb->lock);
@@ -182,6 +183,9 @@ ssize_t pipe_write(struct vnode *vn, size_t offset, const void *buf, size_t len,
                 err = -EAGAIN;
                 break;
             }
+            if (written > 0) {
+                proc_wakeup_io(pb);
+            }
             if (proc_sleep(pb, &pb->lock, 0, true) != 0) {
                 err = -ERESTARTSYS;
                 break;
@@ -195,6 +199,8 @@ ssize_t pipe_write(struct vnode *vn, size_t offset, const void *buf, size_t len,
         memcpy(pb->data, (const uint8_t *)buf + written + first, n - first);
         pb->count += n;
         written += n;
+    }
+    if (written > 0) {
         proc_wakeup_io(pb);
     }
     spin_unlock(&pb->lock);

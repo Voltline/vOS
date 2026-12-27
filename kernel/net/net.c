@@ -282,49 +282,56 @@ static const struct socket_ops net_ops;
 static struct spinlock net_lock = SPINLOCK_INIT("net");
 static uint16_t next_ephemeral_port = 49152;
 
-static uint16_t inet_checksum(const void *data, size_t len)
+static uint64_t sum_be_bytes(uint64_t sum, const void *data, size_t len)
 {
     const uint8_t *p = (const uint8_t *)data;
-    uint32_t sum = 0;
+    while (len >= 8) {
+        uint64_t v = ((uint64_t)p[0] << 56) | ((uint64_t)p[1] << 48) |
+                     ((uint64_t)p[2] << 40) | ((uint64_t)p[3] << 32) |
+                     ((uint64_t)p[4] << 24) | ((uint64_t)p[5] << 16) |
+                     ((uint64_t)p[6] << 8)  | (uint64_t)p[7];
+        sum += (v >> 48) & 0xffffU;
+        sum += (v >> 32) & 0xffffU;
+        sum += (v >> 16) & 0xffffU;
+        sum += v & 0xffffU;
+        p += 8;
+        len -= 8;
+    }
     while (len > 1) {
-        sum += ((uint32_t)p[0] << 8) | p[1];
+        sum += ((uint64_t)p[0] << 8) | p[1];
         p += 2;
         len -= 2;
     }
     if (len == 1) {
-        sum += (uint32_t)p[0] << 8;
+        sum += (uint64_t)p[0] << 8;
     }
+    return sum;
+}
+
+static uint16_t fold_checksum(uint64_t sum)
+{
     while (sum >> 16) {
         sum = (sum & 0xffffU) + (sum >> 16);
     }
     return (uint16_t)(~sum);
 }
 
+static uint16_t inet_checksum(const void *data, size_t len)
+{
+    return fold_checksum(sum_be_bytes(0, data, len));
+}
+
 static uint16_t tcp_udp_checksum(uint32_t src_ip_h, uint32_t dst_ip_h, uint8_t proto,
                                  const void *seg, size_t seg_len)
 {
-    uint32_t sum = 0;
+    uint64_t sum = 0;
     sum += (src_ip_h >> 16) & 0xffffU;
     sum += src_ip_h & 0xffffU;
     sum += (dst_ip_h >> 16) & 0xffffU;
     sum += dst_ip_h & 0xffffU;
     sum += proto;
-    sum += (uint32_t)seg_len;
-
-    const uint8_t *p = (const uint8_t *)seg;
-    size_t len = seg_len;
-    while (len > 1) {
-        sum += ((uint32_t)p[0] << 8) | p[1];
-        p += 2;
-        len -= 2;
-    }
-    if (len == 1) {
-        sum += (uint32_t)p[0] << 8;
-    }
-    while (sum >> 16) {
-        sum = (sum & 0xffffU) + (sum >> 16);
-    }
-    return (uint16_t)(~sum);
+    sum += (uint64_t)seg_len;
+    return fold_checksum(sum_be_bytes(sum, seg, seg_len));
 }
 
 static bool is_local_ip(uint32_t ip_h)

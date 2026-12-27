@@ -5,6 +5,7 @@
 #include "kernel.h"
 #include "mm.h"
 #include "proc.h"
+#include "smp.h"
 #include "syscall.h"
 #include "vfs.h"
 
@@ -59,7 +60,7 @@ struct vos_dsp_params {
 #define VSND_Q_TX    2U
 #define VSND_Q_RX    3U
 
-#define TX_SLOTS      4
+#define TX_SLOTS      8
 #define MAX_PERIOD    4096U
 #define MAX_STREAMS   8
 
@@ -127,6 +128,7 @@ static struct spinlock snd_lock = SPINLOCK_INIT("virtio_snd");
 // Control DMA page
 static uint8_t *ctrl_page;
 static bool ctrl_done;
+static bool ctrl_busy;
 
 // Playback state (protected by snd_lock)
 static bool dsp_opened;
@@ -175,8 +177,13 @@ static void reset_defaults_locked(void)
 static void reap_ctrl_locked(void)
 {
     uint32_t id;
+    bool woke = false;
     while (virtq_pop(&ctrlq, &id, NULL)) {
         ctrl_done = true;
+        woke = true;
+    }
+    if (woke) {
+        proc_wakeup_io(&ctrl_done);
     }
 }
 
@@ -209,6 +216,14 @@ static void snd_irq(void *arg)
 
 static uint32_t ctrl_cmd_locked(const void *req, uint32_t req_len, void *extra, uint32_t extra_len)
 {
+    while (ctrl_busy) {
+        if (snd_ready && smp_cpu()->noff == 1) {
+            (void)proc_sleep(&ctrl_busy, &snd_lock, 0, false);
+        } else {
+            __asm__ __volatile__("" ::: "memory");
+        }
+    }
+    ctrl_busy = true;
     uint8_t *req_buf = ctrl_page;
     uint8_t *resp_buf = ctrl_page + 256;
     uint8_t *extra_buf = ctrl_page + 512;
@@ -232,11 +247,22 @@ static uint32_t ctrl_cmd_locked(const void *req, uint32_t req_len, void *extra, 
     virtio_mmio_notify(&snd, VSND_Q_CTRL);
     while (!ctrl_done) {
         reap_ctrl_locked();
+        if (ctrl_done) {
+            break;
+        }
+        if (snd_ready && smp_cpu()->noff == 1) {
+            (void)proc_sleep(&ctrl_done, &snd_lock, 0, false);
+        } else {
+            __asm__ __volatile__("" ::: "memory");
+        }
     }
     if (extra && extra_len > 0) {
         memcpy(extra, extra_buf, extra_len);
     }
-    return ((struct vsnd_hdr *)resp_buf)->code;
+    uint32_t code = ((struct vsnd_hdr *)resp_buf)->code;
+    ctrl_busy = false;
+    proc_wakeup_io(&ctrl_busy);
+    return code;
 }
 
 static uint32_t pcm_simple_cmd_locked(uint32_t code)

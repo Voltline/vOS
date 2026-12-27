@@ -51,13 +51,18 @@ static ssize_t ptm_read(struct vnode *vn, size_t offset, void *buf, size_t len, 
             : flags & O_NONBLOCK ? -EAGAIN
             : proc_sleep(&t->out, &t->lock, 0, true);
     }
-    size_t n = 0;
-    while (n < len && t->out_count > 0) {
-        ((uint8_t *)buf)[n++] = t->out[t->out_head];
-        t->out_head = (t->out_head + 1) % TTY_OUT_SIZE;
-        t->out_count--;
-    }
+    size_t n = len < t->out_count ? len : t->out_count;
     if (n > 0) {
+        size_t first = TTY_OUT_SIZE - t->out_head;
+        if (first > n) {
+            first = n;
+        }
+        memcpy(buf, t->out + t->out_head, first);
+        if (n > first) {
+            memcpy((uint8_t *)buf + first, t->out, n - first);
+        }
+        t->out_head = (t->out_head + n) % TTY_OUT_SIZE;
+        t->out_count -= n;
         proc_wakeup_io(&t->out_count);
     }
     spin_unlock(&t->lock);
@@ -76,7 +81,9 @@ static ssize_t ptm_write(struct vnode *vn, size_t offset, const void *buf, size_
             tty_input(t, ((const uint8_t *)buf)[n++]);
             continue;
         }
-        proc_wakeup_io(&t->in_queue);
+        if (n > 0) {
+            proc_wakeup_io(&t->in_queue);
+        }
         err = slave_gone(t) ? -EIO
             : flags & O_NONBLOCK ? -EAGAIN
             : proc_sleep(&t->in_count, &t->lock, 0, true);
@@ -84,7 +91,9 @@ static ssize_t ptm_write(struct vnode *vn, size_t offset, const void *buf, size_
             break;
         }
     }
-    proc_wakeup_io(&t->in_queue);
+    if (n > 0) {
+        proc_wakeup_io(&t->in_queue);
+    }
     if (t->out_count > 0) {
         proc_wakeup_io(&t->out); // Echo
     }
