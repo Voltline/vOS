@@ -867,6 +867,10 @@ Everything Phase 28 and the Next Horizons leave open, all on Claude's side (plan
 6. **Measurements before defaults.** The refault protection window under longer mixed workloads, and `--lifetime-placement` on real programs (`vlangc`, `vdisplay`, `vterm`), before either becomes the default.
 7. **Conformance.** Rerun musl `libc-test` and the Open POSIX Test Suite against POSIX.1-2024 and fix what fails.
 8. **Small items.** Parameter names for built-in std/net/os functions in completion and signature help, and telnet left only as a loopback convenience now that SSH exists.
+### Phase 30: Desktop Design (In Progress)
+
+A designed look and feel for the desktop, ahead of Phase 29: the resize band and cursor fixes, vector painting with a `.vicon` icon format, PNG and theme tokens, a full icon set in a soft-depth style, motion for login, lock, user switching and boot, and a System Settings with thirteen panes. Plan: [design/desktop-design.md](design/desktop-design.md).
+
 ---
 
 ## 7. Next Horizons (Post-Phase 21)

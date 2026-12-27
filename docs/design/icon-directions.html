@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="zh"><head><meta charset="utf-8"><title>vOS icon directions</title>
+<style>
+body{margin:0;font-family:-apple-system,"PingFang SC",sans-serif;color:#eef;background:linear-gradient(160deg,#1d2a5c,#4b2f6e 55%,#b4607a);min-height:100vh;padding:28px 36px}
+h1{font-weight:600;font-size:22px;margin:0 0 4px}p.sub{margin:0 0 22px;opacity:.75;font-size:14px}
+.row{background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.14);border-radius:18px;padding:18px 22px;margin-bottom:18px;backdrop-filter:blur(20px)}
+.row h2{font-size:17px;margin:0 0 2px;font-weight:600}.row .d{font-size:13px;opacity:.75;margin:0 0 14px}
+.icons{display:flex;gap:26px;align-items:flex-end}.icons figure{margin:0;text-align:center;font-size:12px;opacity:.95}
+.icons svg{width:96px;height:96px;display:block;margin-bottom:6px}
+.small svg{width:40px;height:40px}
+.light{background:#ececf0;color:#223;border-color:#ccd}
+</style></head><body>
+<h1>vOS 图标风格样稿</h1>
+<p class="sub">同一组五个程序（终端、文件、设置、时钟、看图），三种方向。每行右侧是 Dock 实际大小（约 40pt）。</p>
+
+<!-- ============ A ============ -->
+<div class="row"><h2>A · 玻璃层叠（推荐）</h2><p class="d">深色渐变底 + 半透明"玻璃"前景符号，顶部高光描边。和现在的毛玻璃菜单栏、Dock 同一种材质语言；支持深色/着色变体。</p>
+<div class="icons" id="A"></div></div>
+
+<!-- ============ B ============ -->
+<div class="row light"><h2>B · 柔和立体</h2><p class="d">亮色底、写实一点的物件造型、柔和投影，接近 macOS Big Sur 以来的风格，辨识度高但需要更多插画工作量。</p>
+<div class="icons" id="B"></div></div>
+
+<!-- ============ C ============ -->
+<div class="row"><h2>C · 极简扁平</h2><p class="d">纯色或双色底 + 粗白色线性符号，接近 GNOME / Material 的思路，最容易保持统一，但个性最弱。</p>
+<div class="icons" id="C"></div></div>
+
+<script>
+const names=["终端","文件","设置","时钟","看图"];
+const SQ='M50,0 C88,0 100,12 100,50 C100,88 88,100 50,100 C12,100 0,88 0,50 C0,12 12,0 50,0Z';
+function sq(id,a,b){return `<defs><linearGradient id="${id}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${a}"/><stop offset="1" stop-color="${b}"/></linearGradient></defs><path d="${SQ}" fill="url(#${id})"/>`}
+function glass(id){return `<defs><linearGradient id="g${id}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".85"/><stop offset="1" stop-color="#fff" stop-opacity=".35"/></linearGradient><linearGradient id="r${id}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".95"/><stop offset=".5" stop-color="#fff" stop-opacity=".1"/></linearGradient></defs>`}
+const rim='<path d="'+SQ+'" fill="none" stroke="rgba(255,255,255,.35)" stroke-width="1.5"/>';
+function gear(cx,cy,r,teeth,fill,stroke){let p='';for(let i=0;i<teeth*2;i++){const a=i*Math.PI/teeth;const rr=i%2?r:r*1.22;p+=(i?'L':'M')+(cx+rr*Math.cos(a)).toFixed(1)+','+(cy+rr*Math.sin(a)).toFixed(1)}return `<path d="${p}Z" fill="${fill}" ${stroke||''}/>`}
+function hands(c){return `<line x1="50" y1="50" x2="50" y2="27" stroke="${c}" stroke-width="5" stroke-linecap="round"/><line x1="50" y1="50" x2="66" y2="58" stroke="${c}" stroke-width="5" stroke-linecap="round"/>`}
+const A=[
+ i=>sq('a'+i,'#2c3550','#0d1120')+glass(i)+`<rect x="18" y="24" width="64" height="52" rx="10" fill="url(#g${i})" opacity=".22"/><rect x="18" y="24" width="64" height="52" rx="10" fill="none" stroke="url(#r${i})" stroke-width="1.5"/><path d="M30 42 L42 50 L30 58" fill="none" stroke="#9ff0b8" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/><rect x="48" y="55" width="20" height="5" rx="2.5" fill="#e8f0ff"/>`+rim,
+ i=>sq('a'+i,'#3d8cff','#1347b8')+glass(i)+`<path d="M18 34 Q18 28 24 28 L40 28 L46 34 L76 34 Q82 34 82 40 L82 72 Q82 78 76 78 L24 78 Q18 78 18 72Z" fill="url(#g${i})"/><path d="M18 44 L82 44" stroke="rgba(255,255,255,.7)" stroke-width="1.5"/>`+rim,
+ i=>sq('a'+i,'#6a7286','#2a2f3c')+glass(i)+gear(50,50,24,10,`url(#g${i})`)+`<circle cx="50" cy="50" r="9" fill="#2a2f3c"/><circle cx="50" cy="50" r="9" fill="none" stroke="rgba(255,255,255,.8)" stroke-width="1.5"/>`+rim,
+ i=>sq('a'+i,'#ff8a5c','#d1365a')+glass(i)+`<circle cx="50" cy="50" r="30" fill="url(#g${i})"/>`+hands('#7a1c33')+`<circle cx="50" cy="50" r="3.5" fill="#7a1c33"/>`+rim,
+ i=>sq('a'+i,'#28c9b4','#0f6e8c')+glass(i)+`<rect x="20" y="26" width="60" height="48" rx="9" fill="url(#g${i})"/><circle cx="64" cy="40" r="6" fill="#fff6c4"/><path d="M24 70 L42 50 L56 64 L64 56 L76 70Z" fill="#0f6e8c" opacity=".75"/>`+rim];
+const B=[
+ i=>sq('b'+i,'#4a4f5c','#1b1d23')+`<rect x="10" y="10" width="80" height="12" rx="4" fill="#5a606e"/><circle cx="18" cy="16" r="2.5" fill="#ff5f57"/><circle cx="26" cy="16" r="2.5" fill="#febc2e"/><circle cx="34" cy="16" r="2.5" fill="#28c840"/><path d="M22 40 L34 48 L22 56" fill="none" stroke="#e6e6e6" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/><rect x="40" y="53" width="18" height="5" rx="2" fill="#e6e6e6"/>`,
+ i=>sq('b'+i,'#fdfdfd','#dfe3ea')+`<path d="M14 30 Q14 24 20 24 L38 24 L44 30 L80 30 Q86 30 86 36 L86 74 Q86 80 80 80 L20 80 Q14 80 14 74Z" fill="#1e88f0"/><path d="M14 40 Q14 36 20 36 L80 36 Q86 36 86 42 L86 74 Q86 80 80 80 L20 80 Q14 80 14 74Z" fill="#5cb2ff"/>`,
+ i=>sq('b'+i,'#e9ebef','#b9bec8')+gear(50,50,27,12,'#8a909c','stroke="#5f6470" stroke-width="2"')+gear(50,50,15,8,'#c9cdd4')+`<circle cx="50" cy="50" r="6" fill="#5f6470"/>`,
+ i=>sq('b'+i,'#2a2d33','#0f1013')+`<circle cx="50" cy="50" r="36" fill="#fbfbfb"/>`+[...Array(12)].map((_,k)=>{const a=k*Math.PI/6;return `<line x1="${50+30*Math.cos(a)}" y1="${50+30*Math.sin(a)}" x2="${50+33*Math.cos(a)}" y2="${50+33*Math.sin(a)}" stroke="#333" stroke-width="2"/>`}).join('')+hands('#222')+`<line x1="50" y1="56" x2="50" y2="22" stroke="#f05138" stroke-width="1.5"/><circle cx="50" cy="50" r="3" fill="#f05138"/>`,
+ i=>sq('b'+i,'#ffffff','#e4e7ec')+`<rect x="18" y="22" width="64" height="56" rx="6" fill="#fff" stroke="#c8ccd4"/><rect x="23" y="27" width="54" height="40" fill="#8fd0ff"/><circle cx="62" cy="38" r="6" fill="#ffd34d"/><path d="M23 67 L40 46 L52 60 L60 52 L77 67Z" fill="#3aa35a"/>`];
+const C=[
+ i=>`<path d="${SQ}" fill="#20242c"/><path d="M28 38 L44 50 L28 62" fill="none" stroke="#fff" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/><path d="M50 64 L72 64" stroke="#fff" stroke-width="7" stroke-linecap="round"/>`,
+ i=>`<path d="${SQ}" fill="#2f7cf6"/><path d="M22 34 Q22 28 28 28 L42 28 L48 34 L72 34 Q78 34 78 40 L78 68 Q78 74 72 74 L28 74 Q22 74 22 68Z" fill="none" stroke="#fff" stroke-width="6" stroke-linejoin="round"/>`,
+ i=>`<path d="${SQ}" fill="#5c6270"/>`+gear(50,50,22,8,'none','stroke="#fff" stroke-width="6" stroke-linejoin="round"')+`<circle cx="50" cy="50" r="7" fill="none" stroke="#fff" stroke-width="6"/>`,
+ i=>`<path d="${SQ}" fill="#f2545b"/><circle cx="50" cy="50" r="28" fill="none" stroke="#fff" stroke-width="6"/>`+hands('#fff'),
+ i=>`<path d="${SQ}" fill="#17b890"/><rect x="22" y="26" width="56" height="48" rx="8" fill="none" stroke="#fff" stroke-width="6"/><path d="M28 68 L44 50 L56 62 L72 46" fill="none" stroke="#fff" stroke-width="6" stroke-linejoin="round" stroke-linecap="round"/>`];
+let n=0;
+for(const [id,set] of [['A',A],['B',B],['C',C]]){
+  const el=document.getElementById(id);
+  set.forEach((f,k)=>{el.insertAdjacentHTML('beforeend',`<figure><svg viewBox="-4 -4 108 108">${f(n++)}</svg>${names[k]}</figure>`)});
+  const s=document.createElement('figure');s.className='small';
+  s.innerHTML='<div style="display:flex;gap:6px">'+set.map(f=>`<svg viewBox="-4 -4 108 108">${f(n++)}</svg>`).join('')+'</div>Dock 尺寸';
+  el.appendChild(s);
+}
+</script></body></html>
