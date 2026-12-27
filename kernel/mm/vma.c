@@ -61,6 +61,7 @@ struct mm {
 static uint64_t committed_pages;
 static uint32_t next_mm_id;
 static paddr_t sigtramp_page;
+static uint64_t stat_anon_scanned, stat_anon_aged, stat_anon_freed, stat_reclaim_ns;
 static uint64_t stat_reclaim_unmapped; // File pages unmapped so that reclaim could free them
 static uint64_t stat_anon_batch_faults;
 static uint64_t stat_anon_batch_pages;
@@ -2108,6 +2109,8 @@ int mm_mempressure_level(void)
     return 0;
 }
 
+static size_t reclaim_anon_one_mm(struct mm *, size_t, bool, size_t, bool);
+
 void mm_mempressure_check(void)
 {
     size_t free = pmm_free_pages();
@@ -2123,6 +2126,16 @@ void mm_mempressure_check(void)
         return;
     }
     uint32_t lvl = (uint32_t)mm_mempressure_level();
+    // Age a small window ahead of acute pressure. Only the faulting
+    // address space, no waiting on a busy lock, at most once per 256 faults.
+    struct process *cur = proc_current();
+    if (lvl == 1 && free >= 2 * USER_RESERVE_PAGES && cur && cur->group && cur->group->mm) {
+        struct mm *mm = cur->group->mm;
+        if (mutex_trylock(&mm->lock)) {
+            reclaim_anon_one_mm(mm, 1, false, 64, true);
+            mutex_unlock(&mm->lock);
+        }
+    }
     uint32_t prev = __atomic_load_n(&mempressure_level, __ATOMIC_RELAXED);
     if (lvl != prev) {
         __atomic_store_n(&mempressure_level, lvl, __ATOMIC_RELEASE);
@@ -2209,6 +2222,14 @@ size_t mm_proc_status(char *buf, size_t cap)
     put_u(buf, cap, &len, __atomic_load_n(&stat_huge_splits, __ATOMIC_RELAXED), 10, 1);
     put_s(buf, cap, &len, "\nreclaim_unmapped ");
     put_u(buf, cap, &len, __atomic_load_n(&stat_reclaim_unmapped, __ATOMIC_RELAXED), 10, 1);
+    put_s(buf, cap, &len, "\nanon_scanned ");
+    put_u(buf, cap, &len, __atomic_load_n(&stat_anon_scanned, __ATOMIC_RELAXED), 10, 1);
+    put_s(buf, cap, &len, "\nanon_aged ");
+    put_u(buf, cap, &len, __atomic_load_n(&stat_anon_aged, __ATOMIC_RELAXED), 10, 1);
+    put_s(buf, cap, &len, "\nanon_freed ");
+    put_u(buf, cap, &len, __atomic_load_n(&stat_anon_freed, __ATOMIC_RELAXED), 10, 1);
+    put_s(buf, cap, &len, "\nreclaim_ns ");
+    put_u(buf, cap, &len, __atomic_load_n(&stat_reclaim_ns, __ATOMIC_RELAXED), 10, 1);
     struct swap_stats ss;
     swap_get_stats(&ss);
     put_s(buf, cap, &len, "\nzpool_stored_pages ");
@@ -2249,39 +2270,55 @@ size_t mm_proc_status(char *buf, size_t cap)
     return len;
 }
 
-static size_t reclaim_anon_one_mm(struct mm *mm, size_t max, bool prefer_disk)
+// Limit page-table probes separately from successful evictions. A hot or
+// sparse mapping should not consume an entire fault's latency budget. The
+// pressure sampler only ages entries, never writes to the swap device.
+static size_t reclaim_anon_one_mm(struct mm *mm, size_t max, bool prefer_disk,
+                                  size_t budget, bool age_only)
 {
     paddr_t batch[64];
     size_t n = 0;
     size_t done = 0;
     size_t failed = 0;
     bool need_flush = false;
+    size_t scanned = 0, aged = 0;
+    vaddr_t cursor = budget ? mm->reclaim_cursor : 0;
+    vaddr_t resume = 0;
 
     for (struct vma *v = mm->vmas; v && done + n < max && failed < max; v = v->next) {
         if (v->vn || v->shared || v->prot == PROT_NONE || v->start == USER_SIGTRAMP_VA) {
             continue;
         }
-        vaddr_t va = v->start;
+        if (v->end <= cursor) continue;
+        vaddr_t va = cursor > v->start ? cursor : v->start;
         while (va < v->end && done + n < max && failed < max) {
+            if (budget && scanned >= budget) {
+                resume = va;
+                goto finish;
+            }
             vaddr_t hbase = va & ~(HUGE_PAGE_SIZE - 1);
             vaddr_t hend = hbase + HUGE_PAGE_SIZE;
             uint64_t *l1e = pte_l1_walk(mm->root_pt, va, false);
             if (!l1e || *l1e == 0) {
+                scanned++;
                 va = hend;
                 continue;
             }
             if (l1_is_huge(*l1e)) {
+                scanned++;
                 if (!pte_valid(*l1e)) {
                     va = hend;
                     continue;
                 }
                 uint64_t hf = pte_flags(*l1e);
                 if (hf & PTE_A) {
+                    aged++;
                     *l1e = pte_make_huge(pte_pa(*l1e), hf & ~PTE_A);
                     need_flush = true;
                     va = hend;
                     continue;
                 }
+                if (age_only) { va = hend; continue; }
                 if (!split_huge_pte(mm, l1e, true)) {
                     va = hend;
                     continue;
@@ -2290,6 +2327,11 @@ static size_t reclaim_anon_one_mm(struct mm *mm, size_t max, bool prefer_disk)
             uint64_t *l0 = (uint64_t *)(uintptr_t)pte_pa(*l1e);
             vaddr_t chunk_end = hend < v->end ? hend : v->end;
             for (; va < chunk_end && done + n < max && failed < max; va += PAGE_SIZE) {
+                if (budget && scanned >= budget) {
+                    resume = va;
+                    goto finish;
+                }
+                scanned++;
                 uint64_t *pte = &l0[vpn(va, 0)];
                 if (!pte_valid(*pte)) {
                     continue;
@@ -2300,10 +2342,12 @@ static size_t reclaim_anon_one_mm(struct mm *mm, size_t max, bool prefer_disk)
                 }
                 uint64_t pf = pte_flags(*pte);
                 if (pf & PTE_A) {
+                    aged++;
                     *pte = pte_make(pa, pf & ~PTE_A);
                     need_flush = true;
                     continue;
                 }
+                if (age_only) continue;
                 unsigned stype = 0;
                 uint32_t sslot = 0;
                 int err = -ENOSPC;
@@ -2326,6 +2370,7 @@ static size_t reclaim_anon_one_mm(struct mm *mm, size_t max, bool prefer_disk)
                 mm->resident_pages--;
                 need_flush = true;
                 batch[n++] = pa;
+                if (done + n == max) resume = va + PAGE_SIZE;
                 if (n == 64) {
                     drop_unmapped(mm, batch, &n, &done);
                     need_flush = false;
@@ -2333,6 +2378,10 @@ static size_t reclaim_anon_one_mm(struct mm *mm, size_t max, bool prefer_disk)
             }
         }
     }
+finish:
+    if (budget) mm->reclaim_cursor = resume;
+    __atomic_add_fetch(&stat_anon_scanned, scanned, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&stat_anon_aged, aged, __ATOMIC_RELAXED);
     if (n > 0) {
         drop_unmapped(mm, batch, &n, &done);
     } else if (need_flush) {
@@ -2343,15 +2392,25 @@ static size_t reclaim_anon_one_mm(struct mm *mm, size_t max, bool prefer_disk)
 
 size_t mm_reclaim_anon(size_t goal_pages, bool prefer_disk)
 {
+    uint64_t start = monotonic_ns();
     size_t freed = 0;
-    for (int pass = 0; pass < 2 && freed < goal_pages; pass++) {
+    // Probe a short window across address spaces before revisiting young
+    // pages. Keep two full sweeps as a fallback for sparse or shared VMAs.
+    for (int pass = 0; pass < 4 && freed < goal_pages; pass++) {
         uint32_t after = 0;
         struct mm *mm;
         while (freed < goal_pages && (mm = next_unlocked_mm(&after)) != NULL) {
-            freed += reclaim_anon_one_mm(mm, goal_pages - freed, prefer_disk);
+            size_t want = goal_pages - freed;
+            size_t budget = pass < 2 ? (want < 256 ? 512 : want * 2) : 0;
+            vaddr_t start_va = mm->reclaim_cursor;
+            size_t n = reclaim_anon_one_mm(mm, want, prefer_disk, budget, false);
+            if (!pass && !n) mm->reclaim_cursor = start_va;
+            freed += n;
             mutex_unlock(&mm->lock);
         }
     }
+    __atomic_add_fetch(&stat_anon_freed, freed, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&stat_reclaim_ns, monotonic_ns() - start, __ATOMIC_RELAXED);
     return freed;
 }
 
