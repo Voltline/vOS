@@ -270,9 +270,35 @@ void free_page(paddr_t paddr)
 
 void free_pages(paddr_t paddr, size_t count)
 {
-    for (size_t i = 0; i < count; i++) {
-        free_page(paddr + i * PAGE_SIZE);
+    if (count == 0) {
+        return;
     }
+    if (count == 1) {
+        free_page(paddr);
+        return;
+    }
+    size_t freed = 0;
+    size_t min_idx = total_pages;
+    size_t first_idx = page_index(paddr);
+    spin_lock(&pmm_lock);
+    for (size_t i = 0; i < count; i++) {
+        size_t idx = first_idx + i;
+        if (idx >= total_pages || !bitmap_test(idx)) {
+            PANIC("pmm: %lx is not an allocated page", paddr + i * PAGE_SIZE);
+        }
+        if (__atomic_sub_fetch(&page_ref[idx], 1, __ATOMIC_ACQ_REL) == 0) {
+            bitmap_clear(idx);
+            freed++;
+            if (idx < min_idx) {
+                min_idx = idx;
+            }
+        }
+    }
+    free_pages_count += freed;
+    if (min_idx < next_free) {
+        next_free = min_idx;
+    }
+    spin_unlock(&pmm_lock);
 }
 
 size_t pmm_total_pages(void)

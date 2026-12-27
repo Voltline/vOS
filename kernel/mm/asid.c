@@ -248,6 +248,12 @@ void vmm_asid_switch(paddr_t root_pt)
 void vmm_asid_flush(paddr_t root_pt)
 {
     if (!asid_enabled) {
+#ifdef __aarch64__
+        if (smp_online_count() > 1) {
+            smp_tlb_shootdown();
+            return;
+        }
+#endif
         arch_tlb_flush_all();
         if (smp_online_count() > 1) {
             smp_tlb_shootdown();
@@ -265,10 +271,37 @@ void vmm_asid_flush(paddr_t root_pt)
     spin_unlock(&asid_lock);
 
     if (asid != 0) {
+#ifdef __aarch64__
+        if (smp_online_count() > 1) {
+            smp_tlb_shootdown_asid(asid);
+            return;
+        }
+#endif
         arch_tlb_flush_asid(asid);
         if (smp_online_count() > 1) {
             smp_tlb_shootdown_asid(asid);
         }
+    }
+}
+
+void vmm_asid_flush_local(paddr_t root_pt)
+{
+    if (!asid_enabled) {
+        arch_tlb_flush_all();
+        return;
+    }
+
+    uint16_t asid = 0;
+    spin_lock(&asid_lock);
+    struct asid_entry *e = map_find_locked(root_pt);
+    if (e && e->gen == cur_gen) {
+        asid = e->asid;
+        stat_asid_flushes++;
+    }
+    spin_unlock(&asid_lock);
+
+    if (asid != 0) {
+        arch_tlb_flush_asid(asid);
     }
 }
 

@@ -30,10 +30,17 @@ uint64_t monotonic_ns(void)
 
 static uint64_t realtime_base(void)
 {
-    if (realtime_offset == 0) {
-        realtime_offset = arch_rtc_ns() - monotonic_ns();
+    uint64_t off = __atomic_load_n(&realtime_offset, __ATOMIC_ACQUIRE);
+    if (off == 0) {
+        uint64_t expected = 0;
+        uint64_t init = arch_rtc_ns() - monotonic_ns();
+        if (__atomic_compare_exchange_n(&realtime_offset, &expected, init, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return init;
+        }
+        return expected;
     }
-    return realtime_offset;
+    return off;
 }
 
 uint64_t realtime_ns(void)
@@ -191,6 +198,10 @@ long sys_clock_gettime(int id, vaddr_t tp_va)
     if (err != 0) {
         return err;
     }
+    if (clock >= 0) {
+        ns = clock == CLOCK_REALTIME ? realtime_ns() : monotonic_ns();
+        return write_timespec(tp_va, ns);
+    }
     spin_lock(&proc_lock);
     bool ok = clock_read_locked(clock, &ns);
     spin_unlock(&proc_lock);
@@ -211,7 +222,7 @@ long sys_clock_settime(int id, vaddr_t tp_va)
         return -EPERM;
     }
     spin_lock(&proc_lock);
-    realtime_offset = ns - monotonic_ns();
+    __atomic_store_n(&realtime_offset, ns - monotonic_ns(), __ATOMIC_RELEASE);
     // Absolute timers and sleeps follow the clock: recompute their deadlines.
     sched_wakeup_locked((uint64_t)(uintptr_t)&realtime_offset);
     for_each_proc(p) {

@@ -56,6 +56,7 @@ void vmm_switch(paddr_t root_pt);
 void vmm_asid_init(void);
 void vmm_asid_switch(paddr_t root_pt);
 void vmm_asid_flush(paddr_t root_pt);
+void vmm_asid_flush_local(paddr_t root_pt);
 void vmm_asid_free(paddr_t root_pt);
 size_t vmm_asid_proc_status(char *buf, size_t cap);
 ssize_t vmm_asid_proc_command(const char *cmd, size_t len);
@@ -65,6 +66,7 @@ ssize_t vmm_asid_proc_command(const char *cmd, size_t len);
 bool copy_from_user(paddr_t root_pt, void *dst, vaddr_t src_va, size_t len);
 bool copy_to_user(paddr_t root_pt, vaddr_t dst_va, const void *src, size_t len);
 bool copy_str_from_user(paddr_t root_pt, char *dst, vaddr_t src_va, size_t max_len);
+ssize_t copy_strn_from_user(paddr_t root_pt, char *dst, vaddr_t src_va, size_t max_len);
 // Compare-and-exchange on a user word (futexes): 0 if it held *expected and now holds `desired`;
 // -EAGAIN with the word's value in *expected; -EFAULT if not writable (or not resident under a
 // spinlock: then fault it in with user_fault_in_writable() once no lock is held); -EINVAL if

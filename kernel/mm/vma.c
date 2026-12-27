@@ -270,7 +270,7 @@ static bool promote_huge_pte(struct mm *mm, struct vma *v, uint64_t *l1e)
         }
         populated++;
     }
-    if (populated < 64) {
+    if (populated < 384) {
         return false;
     }
     paddr_t hpa = alloc_user_huge_page();
@@ -575,20 +575,33 @@ static int make_writable(struct mm *mm, struct vma *v, vaddr_t va, uint64_t *pte
     return 0;
 }
 
-static void set_pte(struct mm *mm, uint64_t *pte, uint64_t value)
+static void set_pte_nosync(struct mm *mm, uint64_t *pte, uint64_t value, bool *wrote_exec)
 {
+    bool was_valid = pte_valid(*pte);
+    bool is_exec = (pte_flags(value) & PTE_X) != 0;
+    if (is_exec) {
+        arch_code_written(pte_pa(value), PAGE_SIZE);
+    }
+    arch_mb();
     *pte = value;
+    arch_mb();
     mm->resident_pages++;
     mm->minflt++;
     mm->peak_resident = mm->resident_pages > mm->peak_resident ? mm->resident_pages : mm->peak_resident;
-    if (pte_flags(value) & PTE_X) {
-        arch_code_written(pte_pa(value), PAGE_SIZE);
+    if (is_exec && wrote_exec) {
+        *wrote_exec = true;
     }
-    if (is_current(mm)) {
+    if (was_valid && is_current(mm)) {
         vmm_asid_flush(mm->root_pt);
-        if (pte_flags(value) & PTE_X) {
-            smp_sync_instructions();
-        }
+    }
+}
+
+static void set_pte(struct mm *mm, uint64_t *pte, uint64_t value)
+{
+    bool wrote_exec = false;
+    set_pte_nosync(mm, pte, value, &wrote_exec);
+    if (wrote_exec && is_current(mm)) {
+        smp_sync_instructions();
     }
 }
 
@@ -634,6 +647,7 @@ static int fault_file(struct mm *mm, struct vma *v, vaddr_t va, bool write, int 
         // Beyond the end of the file, or unreadable
         ret = err == -ENOMEM ? fail(code, SIGKILL, SI_KERNEL) : fail(code, SIGBUS, BUS_ADRERR);
     }
+    bool wrote_exec = false;
     for (size_t i = 0; i < count; i++) {
         if (pages[i] == 0) {
             continue;
@@ -647,7 +661,10 @@ static int fault_file(struct mm *mm, struct vma *v, vaddr_t va, bool write, int 
             }
             continue;
         }
-        set_pte(mm, pte, make_pte(pages[i], v->prot, false));
+        set_pte_nosync(mm, pte, make_pte(pages[i], v->prot, false), &wrote_exec);
+    }
+    if (wrote_exec && is_current(mm)) {
+        smp_sync_instructions();
     }
     return ret;
 }
@@ -674,20 +691,19 @@ static int fault_locked(struct mm *mm, vaddr_t va, int access, int *code)
             paddr_t hpa = alloc_user_huge_page();
             if (hpa != 0) {
                 uint64_t val = make_huge_pte(hpa, v->prot, true);
+                if (pte_flags(val) & PTE_X) {
+                    arch_code_written(hpa, HUGE_PAGE_SIZE);
+                }
+                arch_mb();
                 *l1e = val;
+                arch_mb();
                 mm->resident_pages += HUGE_PAGE_PAGES;
                 mm->minflt++;
                 mm->peak_resident = mm->resident_pages > mm->peak_resident ? mm->resident_pages : mm->peak_resident;
                 __atomic_add_fetch(&stat_huge_active, 1, __ATOMIC_RELAXED);
                 __atomic_add_fetch(&stat_huge_anon_faults, 1, __ATOMIC_RELAXED);
-                if (pte_flags(val) & PTE_X) {
-                    arch_code_written(hpa, HUGE_PAGE_SIZE);
-                }
-                if (is_current(mm)) {
-                    vmm_asid_flush(mm->root_pt);
-                    if (pte_flags(val) & PTE_X) {
-                        smp_sync_instructions();
-                    }
+                if (is_current(mm) && (pte_flags(val) & PTE_X)) {
+                    smp_sync_instructions();
                 }
                 return 0;
             }
@@ -731,15 +747,14 @@ static int fault_locked(struct mm *mm, vaddr_t va, int access, int *code)
                 }
                 if (contig && got == HUGE_PAGE_PAGES) {
                     bool writable = v->shared && (v->prot & PROT_WRITE);
+                    arch_mb();
                     *l1e = make_huge_pte(first_pa, v->prot, writable);
+                    arch_mb();
                     mm->resident_pages += HUGE_PAGE_PAGES;
                     mm->minflt++;
                     mm->peak_resident = mm->resident_pages > mm->peak_resident ? mm->resident_pages : mm->peak_resident;
                     __atomic_add_fetch(&stat_huge_active, 1, __ATOMIC_RELAXED);
                     __atomic_add_fetch(&stat_huge_dev_faults, 1, __ATOMIC_RELAXED);
-                    if (is_current(mm)) {
-                        vmm_asid_flush(mm->root_pt);
-                    }
                     return 0;
                 }
                 free_pages(first_pa, got);
@@ -762,7 +777,7 @@ static int fault_locked(struct mm *mm, vaddr_t va, int access, int *code)
             }
         } else {
             if (is_current(mm)) {
-                vmm_asid_flush(mm->root_pt);
+                vmm_asid_flush_local(mm->root_pt);
             }
             return 0;
         }
@@ -797,7 +812,7 @@ static int fault_locked(struct mm *mm, vaddr_t va, int access, int *code)
         return make_writable(mm, v, va, pte, code);
     }
     if (is_current(mm)) {
-        vmm_asid_flush(mm->root_pt); // Another thread may have resolved it
+        vmm_asid_flush_local(mm->root_pt); // Another thread may have resolved it
     }
     return 0;
 }

@@ -1823,14 +1823,18 @@ static int copy_strings(struct exec_args *a, vaddr_t array_va, const char **out,
             return -E2BIG;
         }
         char *dst = a->strings + a->used;
-        do {
-            if (a->used == PROC_ARG_MAX) {
-                return -E2BIG;
-            }
-            if (!copy_from_user(pt, a->strings + a->used, str_va++, 1)) {
-                return -EFAULT;
-            }
-        } while (a->strings[a->used++] != '\0');
+        size_t rem = PROC_ARG_MAX - a->used;
+        if (rem == 0) {
+            return -E2BIG;
+        }
+        ssize_t n = copy_strn_from_user(pt, dst, str_va, rem);
+        if (n == -ENAMETOOLONG) {
+            return -E2BIG;
+        }
+        if (n < 0) {
+            return (int)n;
+        }
+        a->used += (size_t)n;
         out[*count] = dst;
     }
     return 0;

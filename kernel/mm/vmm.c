@@ -266,23 +266,37 @@ bool copy_to_user(paddr_t root_pt, vaddr_t dst_va, const void *src, size_t len)
     return copy_user(root_pt, dst_va, (uint8_t *)(uintptr_t)src, len, true);
 }
 
-bool copy_str_from_user(paddr_t root_pt, char *dst, vaddr_t src_va, size_t max_len)
+ssize_t copy_strn_from_user(paddr_t root_pt, char *dst, vaddr_t src_va, size_t max_len)
 {
     if (max_len == 0) {
-        return false;
+        return -ENAMETOOLONG;
     }
-    for (size_t i = 0; i < max_len; i++) {
-        char ch = 0;
-        if (!copy_from_user(root_pt, &ch, src_va + i, 1)) {
-            return false;
+    size_t copied = 0;
+    while (copied < max_len) {
+        paddr_t pa = 0;
+        if (!user_page(root_pt, src_va, false, &pa)) {
+            return -EFAULT;
         }
-        dst[i] = ch;
-        if (ch == '\0') {
-            return true;
+        size_t room = PAGE_SIZE - (src_va % PAGE_SIZE);
+        size_t rem = max_len - copied;
+        size_t chunk = room < rem ? room : rem;
+        const char *src = (const char *)(uintptr_t)pa;
+        for (size_t i = 0; i < chunk; i++) {
+            char ch = src[i];
+            dst[copied++] = ch;
+            if (ch == '\0') {
+                return (ssize_t)copied;
+            }
         }
+        src_va += chunk;
     }
     dst[max_len - 1] = '\0';
-    return false;
+    return -ENAMETOOLONG;
+}
+
+bool copy_str_from_user(paddr_t root_pt, char *dst, vaddr_t src_va, size_t max_len)
+{
+    return copy_strn_from_user(root_pt, dst, src_va, max_len) > 0;
 }
 
 void vmm_init(void)
