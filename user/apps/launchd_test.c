@@ -202,6 +202,19 @@ int main(int argc, char **argv)
     char buf[4096];
     uint32_t code = 0;
 
+    // 0. Verify launchd is PID 1.
+    char comm[64] = {0};
+    FILE *cf = fopen("/proc/1/comm", "r");
+    CHECK(cf != NULL);
+    CHECK(fgets(comm, sizeof(comm), cf) != NULL);
+    fclose(cf);
+    CHECK(strncmp(comm, "launchd", 7) == 0);
+    char exe[128] = {0};
+    ssize_t elen = readlink("/proc/1/exe", exe, sizeof(exe) - 1);
+    CHECK(elen > 0);
+    exe[elen] = '\0';
+    CHECK(strcmp(exe, "/sbin/launchd") == 0);
+
     // 1. Verify launchd control port and boot services.
     CHECK(access(CTRL_PORT, F_OK) == 0);
     CHECK(ctrl_call(CMD_LIST, "", &code, buf, sizeof(buf)) == 0 && code == 0);

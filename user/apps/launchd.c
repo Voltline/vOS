@@ -10,15 +10,21 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <poll.h>
+#include <pwd.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/reboot.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -96,7 +102,16 @@ static bool opt_foreground = false;
 static int sig_pipe[2] = {-1, -1};
 static int ctrl_fd = -1;
 static volatile sig_atomic_t shutting_down = 0;
+static volatile sig_atomic_t shutdown_how = RB_POWER_OFF;
 static volatile sig_atomic_t reload_flag = 0;
+static bool is_pid1 = false;
+static bool console_enabled = false;
+static bool console_inited = false;
+static bool console_have_mode = false;
+static struct termios console_tty_mode;
+static pid_t console_pid = -1;
+static uint64_t console_started_ms = 0;
+static uint64_t console_next_start_ms = 0;
 static bool ready_written = false;
 static uint64_t launchd_start_ms = 0;
 
@@ -148,9 +163,156 @@ static void on_chld(int sig)
 
 static void on_term(int sig)
 {
-    (void)sig;
+    if (is_pid1) {
+        if (sig == SIGINT) {
+            return;
+        }
+        shutdown_how = (sig == SIGTERM) ? RB_AUTOBOOT : RB_POWER_OFF;
+    }
     shutting_down = 1;
     write_sig_byte();
+}
+
+static void set_hostname(void)
+{
+    char name[65];
+    FILE *f = fopen("/etc/hostname", "r");
+    if (f && fgets(name, sizeof(name), f)) {
+        name[strcspn(name, "\n")] = '\0';
+        sethostname(name, strlen(name));
+    }
+    if (f) {
+        fclose(f);
+    }
+}
+
+static void detect_window_size(void)
+{
+    struct termios old, raw;
+    if (tcgetattr(0, &old) != 0) {
+        return;
+    }
+    raw = old;
+    cfmakeraw(&raw);
+    tcsetattr(0, TCSANOW, &raw);
+    const char query[] = "\0337\033[999;999H\033[6n\0338";
+    (void)!write(1, query, sizeof(query) - 1);
+
+    char reply[32];
+    size_t len = 0;
+    struct pollfd pf = {.fd = 0, .events = POLLIN};
+    while (len + 1 < sizeof(reply) && poll(&pf, 1, 100) > 0 && read(0, &reply[len], 1) == 1) {
+        if (reply[len++] == 'R') {
+            break;
+        }
+    }
+    reply[len] = '\0';
+    int rows, cols;
+    if (sscanf(reply, "\033[%d;%dR", &rows, &cols) == 2 && rows > 0 && cols > 0) {
+        struct winsize ws = {.ws_row = (unsigned short)rows, .ws_col = (unsigned short)cols};
+        ioctl(0, TIOCSWINSZ, &ws);
+    }
+    tcsetattr(0, TCSANOW, &old);
+}
+
+static void run_rc(void)
+{
+    if (access("/etc/rc", R_OK) != 0) {
+        return;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        signal(SIGCHLD, SIG_DFL);
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        signal(SIGHUP, SIG_DFL);
+        signal(SIGUSR1, SIG_DFL);
+        signal(SIGUSR2, SIG_DFL);
+        signal(SIGPIPE, SIG_DFL);
+        setenv("PATH", "/bin:/sbin:/usr/bin:/usr/vos/bin", 1);
+        execl("/bin/sh", "sh", "/etc/rc", (char *)NULL);
+        _exit(127);
+    }
+    while (pid > 0 && waitpid(pid, NULL, 0) < 0 && errno == EINTR) {
+    }
+}
+
+static void print_issue(void)
+{
+    int fd = open("/etc/issue", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return;
+    }
+    char text[4096];
+    ssize_t len = read(fd, text, sizeof(text));
+    close(fd);
+    struct utsname u;
+    if (len <= 0 || uname(&u) < 0) {
+        return;
+    }
+    for (ssize_t i = 0; i < len; i++) {
+        const char *field = NULL;
+        if (text[i] == '\\' && i + 1 < len) {
+            switch (text[i + 1]) {
+            case 's': field = u.sysname; break;
+            case 'n': field = u.nodename; break;
+            case 'r': field = u.release; break;
+            case 'm': field = u.machine; break;
+            case '\\': field = "\\"; break;
+            }
+        }
+        if (field) {
+            (void)!write(1, field, strlen(field));
+            i++;
+        } else {
+            (void)!write(1, &text[i], 1);
+        }
+    }
+}
+
+static pid_t start_console_session(const struct termios *tty_mode)
+{
+    pid_t pid = fork();
+    if (pid != 0) {
+        return pid;
+    }
+    signal(SIGCHLD, SIG_DFL);
+    signal(SIGTERM, SIG_DFL);
+    signal(SIGINT, SIG_DFL);
+    signal(SIGHUP, SIG_DFL);
+    signal(SIGUSR1, SIG_DFL);
+    signal(SIGUSR2, SIG_DFL);
+    signal(SIGPIPE, SIG_DFL);
+    setsid();
+    ioctl(0, TIOCSCTTY, 1);
+    if (tty_mode) {
+        tcsetattr(0, TCSANOW, tty_mode);
+    }
+    setenv("TERM", "xterm", 1);
+    setenv("PATH", "/bin:/sbin:/usr/bin:/usr/vos/bin", 1);
+    if (access("/bin/login", X_OK) == 0) {
+        print_issue();
+        execl("/bin/login", "login", (char *)NULL);
+    }
+
+    const struct passwd *pw = getpwuid(0);
+    const char *shell = pw && pw->pw_shell[0] ? pw->pw_shell : "/bin/sh";
+    setenv("HOME", pw ? pw->pw_dir : "/", 1);
+    setenv("USER", "root", 1);
+    setenv("LOGNAME", "root", 1);
+    setenv("SHELL", shell, 1);
+    setenv("TERM", "xterm", 1);
+    setenv("PATH", "/bin:/sbin:/usr/bin:/usr/vos/bin", 1);
+    if (chdir(getenv("HOME")) != 0) {
+        (void)!chdir("/");
+    }
+    const char *name = strrchr(shell, '/');
+    char argv0[64];
+    snprintf(argv0, sizeof(argv0), "-%s", name ? name + 1 : shell);
+    execl(shell, argv0, (char *)NULL);
+    execl("/bin/vsh", "vsh", (char *)NULL);
+    perror("launchd: cannot start a shell");
+    _exit(1);
 }
 
 static void on_hup(int sig)
@@ -739,6 +901,14 @@ static void reap_children(void)
     uint64_t t = now_ms();
 
     while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
+        if (is_pid1 && pid == console_pid) {
+            console_pid = -1;
+            if (!shutting_down) {
+                uint64_t ran_ms = t >= console_started_ms ? t - console_started_ms : 0;
+                console_next_start_ms = (ran_ms < 1000ULL) ? t + 1000ULL : t;
+            }
+            continue;
+        }
         for (int i = 0; i < MAX_SERVICES; i++) {
             struct service *svc = &services[i];
             if (!svc->used || svc->pid != pid) {
@@ -789,9 +959,28 @@ static void reap_children(void)
     }
 }
 
+static void maybe_start_console(void)
+{
+    if (!is_pid1 || !console_enabled || !ready_written || shutting_down || console_pid > 0) {
+        return;
+    }
+    uint64_t t = now_ms();
+    if (!console_inited) {
+        detect_window_size();
+        console_have_mode = (tcgetattr(0, &console_tty_mode) == 0);
+        console_inited = true;
+    }
+    if (t < console_next_start_ms) {
+        return;
+    }
+    console_started_ms = t;
+    console_pid = start_console_session(console_have_mode ? &console_tty_mode : NULL);
+}
+
 static void tick_timers(void)
 {
     uint64_t t = now_ms();
+    maybe_start_console();
     for (int i = 0; i < MAX_SERVICES; i++) {
         struct service *svc = &services[i];
         if (!svc->used) {
@@ -824,6 +1013,13 @@ static int compute_poll_timeout(void)
 
     if (!ready_written) {
         uint64_t rem = (launchd_start_ms + 3000ULL > t) ? (launchd_start_ms + 3000ULL - t) : 0;
+        if (rem < best) {
+            best = rem;
+        }
+        has_deadline = true;
+    }
+    if (is_pid1 && console_enabled && ready_written && console_pid <= 0 && !shutting_down) {
+        uint64_t rem = console_next_start_ms > t ? console_next_start_ms - t : 0;
         if (rem < best) {
             best = rem;
         }
@@ -986,23 +1182,36 @@ static void shutdown_all(void)
             services[i].state = SVC_STOPPING;
         }
     }
-    uint64_t deadline = now_ms() + 1500ULL;
-    while (now_ms() < deadline) {
-        int alive = 0;
-        int status = 0;
-        while (waitpid(-1, &status, WNOHANG) > 0) {
+    if (is_pid1) {
+        signal(SIGTERM, SIG_IGN);
+        if (console_pid > 0) {
+            kill(-console_pid, SIGTERM);
         }
-        for (int i = 0; i < MAX_SERVICES; i++) {
-            if (services[i].used && services[i].pid > 0 && kill(services[i].pid, 0) == 0) {
-                alive++;
-            } else if (services[i].used) {
-                services[i].pid = -1;
+        kill(-1, SIGCONT);
+        kill(-1, SIGTERM);
+        for (int i = 0; i < 20 && waitpid(-1, NULL, WNOHANG) >= 0; i++) {
+            usleep(50000);
+        }
+        kill(-1, SIGKILL);
+    } else {
+        uint64_t deadline = now_ms() + 1500ULL;
+        while (now_ms() < deadline) {
+            int alive = 0;
+            int status = 0;
+            while (waitpid(-1, &status, WNOHANG) > 0) {
             }
+            for (int i = 0; i < MAX_SERVICES; i++) {
+                if (services[i].used && services[i].pid > 0 && kill(services[i].pid, 0) == 0) {
+                    alive++;
+                } else if (services[i].used) {
+                    services[i].pid = -1;
+                }
+            }
+            if (alive == 0) {
+                break;
+            }
+            usleep(50000);
         }
-        if (alive == 0) {
-            break;
-        }
-        usleep(50000);
     }
     for (int i = 0; i < MAX_SERVICES; i++) {
         if (services[i].used && services[i].pid > 0) {
@@ -1022,6 +1231,12 @@ static void shutdown_all(void)
     }
     if (sig_pipe[0] >= 0) close(sig_pipe[0]);
     if (sig_pipe[1] >= 0) close(sig_pipe[1]);
+    if (is_pid1) {
+        sync();
+        if (shutdown_how != RB_POWER_OFF) {
+            reboot((int)shutdown_how);
+        }
+    }
 }
 
 static int run_daemon(int argc, char **argv)
@@ -1042,8 +1257,11 @@ static int run_daemon(int argc, char **argv)
     }
 
     (void)opt_foreground;
+    is_pid1 = (getpid() == 1);
     mkdir("/run", 0755);
-    (void)setpgid(0, 0);
+    if (!is_pid1) {
+        (void)setpgid(0, 0);
+    }
     signal(SIGPIPE, SIG_IGN);
 
     for (int i = 0; i < MAX_SERVICES; i++) {
@@ -1065,6 +1283,15 @@ static int run_daemon(int argc, char **argv)
     sa.sa_flags = 0;
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
+    if (is_pid1) {
+        sigaction(SIGUSR1, &sa, NULL);
+        sigaction(SIGUSR2, &sa, NULL);
+        set_hostname();
+        run_rc();
+        console_enabled = !(access("/dev/fb0", F_OK) == 0 &&
+                            access("/etc/vos/no-desktop", F_OK) != 0 &&
+                            access("/etc/vos/no-console", F_OK) == 0);
+    }
     sa.sa_handler = on_hup;
     sigaction(SIGHUP, &sa, NULL);
 
@@ -1083,6 +1310,7 @@ static int run_daemon(int argc, char **argv)
     launchd_start_ms = now_ms();
     load_configs(false);
     maybe_write_ready();
+    maybe_start_console();
 
     while (!shutting_down) {
         struct pollfd fds[MAX_SERVICES + 2];
@@ -1140,6 +1368,7 @@ static int run_daemon(int argc, char **argv)
         }
         tick_timers();
         maybe_write_ready();
+        maybe_start_console();
     }
 
     shutdown_all();

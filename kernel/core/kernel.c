@@ -188,9 +188,12 @@ void kernel_main(uint64_t boot_hartid, const uint8_t *dtb)
     }
 
     size_t pages_before_init = pmm_free_pages();
-    int init_pid = proc_spawn_path("/sbin/init", 0, NULL);
+    int init_pid = proc_spawn_path("/sbin/launchd", 0, NULL);
     if (init_pid <= 0) {
-        PANIC("kernel_main: failed to spawn /sbin/init from disk (err=%d)", init_pid);
+        init_pid = proc_spawn_path("/sbin/init", 0, NULL);
+    }
+    if (init_pid <= 0) {
+        PANIC("kernel_main: failed to spawn /sbin/launchd or /sbin/init from disk (err=%d)", init_pid);
     }
 
     int init_status = 0;

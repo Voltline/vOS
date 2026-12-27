@@ -523,9 +523,9 @@ EXTRAS_COMMANDS = [
     # htop: the version, then its screen in a tmux pane, which must list processes from /proc.
     (PROMPT, "htop --version | grep -q '^htop 3.3.0' && echo X6=ver\"\"sion\n"),
     (PROMPT, "tmux new-session -d -s h -x 100 -y 30 htop && "
-             "for i in 1 2 3 4 5 6 7 8 9 10; do tmux capture-pane -p -t h > /tmp/h.txt; grep -q /sbin/init /tmp/h.txt && break; sleep 1; done; "
+             "for i in 1 2 3 4 5 6 7 8 9 10; do tmux capture-pane -p -t h > /tmp/h.txt; grep -q /sbin/launchd /tmp/h.txt && break; sleep 1; done; "
              "tmux has-session -t h && grep -q 'PID USER' /tmp/h.txt && grep -q 'Tasks: [1-9]' /tmp/h.txt && "
-             "grep -q /sbin/init /tmp/h.txt && echo X7=ht\"\"op; tmux kill-server\n"),
+             "grep -q /sbin/launchd /tmp/h.txt && echo X7=ht\"\"op; tmux kill-server\n"),
     # htop on the console itself; it ends on SIGTERM without crashing.
     (PROMPT, "timeout 2 htop; echo X8=rc$?\n"),
     # tmux attached to the console: split the window, detach, attach again, and close both panes.
