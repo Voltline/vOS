@@ -378,6 +378,7 @@ bool vfs_emit_dirent(void *buf, size_t len, size_t *used, uint64_t ino, int64_t 
 // kernel/fs/tmpfs.c, devfs.c, procfs.c
 struct vnode *tmpfs_create_root(uint32_t mode);
 struct vnode *tmpfs_create_anonymous(size_t size); // Unnamed file behind shared memory
+size_t tmpfs_used_pages(void);
 
 // Seals of memfd_create() files (fcntl F_ADD_SEALS, F_GET_SEALS)
 #define F_SEAL_SEAL         0x0001U

@@ -824,7 +824,7 @@ size_t vfs_page_cache_reclaimable(void)
     spin_lock(&page_cache_lock);
     for (struct page_cache *c = caches; c; c = c->next) {
         for (size_t i = 0; i < c->slots; i++) {
-            n += reclaimable(c, i);
+            n += (reclaimable(c, i) || unmappable(c, i));
         }
     }
     spin_unlock(&page_cache_lock);

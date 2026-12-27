@@ -19,6 +19,8 @@
 #define USER_RESERVE_PAGES 1024UL
 // Pages mapped around a fault on a file mapping
 #define FAULT_AROUND 16UL
+// Internal fault return value indicating physical memory exhaustion (triggers victim selection).
+#define FAULT_OOM (-1)
 
 struct vma {
     struct vma *next; // Sorted by address
@@ -69,6 +71,17 @@ static uint64_t stat_huge_active;
 static uint64_t stat_huge_anon_faults;
 static uint64_t stat_huge_dev_faults;
 static uint64_t stat_huge_splits;
+
+// Memory pressure & OOM accounting (/proc/vos/mempressure)
+static int mempressure_chan;
+static struct spinlock oom_wait_lock = SPINLOCK_INIT("oom_wait");
+static int oom_wait_chan;
+static uint32_t mempressure_level;
+static uint64_t mempressure_events;
+static uint64_t stat_oom_kills;
+static int last_oom_pid;
+static size_t last_oom_rss_pages;
+static char last_oom_comm[16];
 
 // ===== Pages =====
 
@@ -554,6 +567,7 @@ static int fail(int *code, int sig, int why)
 // with anyone else.
 static int make_writable(struct mm *mm, struct vma *v, vaddr_t va, uint64_t *pte, int *code)
 {
+    (void)code;
     paddr_t pa = pte_pa(*pte);
     if (v->shared) {
         if (v->vn) {
@@ -562,7 +576,7 @@ static int make_writable(struct mm *mm, struct vma *v, vaddr_t va, uint64_t *pte
     } else if (page_refs(pa) > 1) {
         paddr_t copy = alloc_user_page();
         if (copy == 0) {
-            return fail(code, SIGKILL, SI_KERNEL);
+            return FAULT_OOM;
         }
         memcpy((void *)(uintptr_t)copy, (const void *)(uintptr_t)pa, PAGE_SIZE);
         *pte = make_pte(copy, v->prot, true);
@@ -621,7 +635,7 @@ static int fault_file(struct mm *mm, struct vma *v, vaddr_t va, bool write, int 
             if (src) {
                 free_page(src);
             }
-            return err == 0 || err == -ENOMEM ? fail(code, SIGKILL, SI_KERNEL) : fail(code, SIGBUS, BUS_ADRERR);
+            return err == 0 || err == -ENOMEM ? FAULT_OOM : fail(code, SIGBUS, BUS_ADRERR);
         }
         memcpy((void *)(uintptr_t)copy, (const void *)(uintptr_t)src, v->file_end - va);
         free_page(src);
@@ -645,7 +659,7 @@ static int fault_file(struct mm *mm, struct vma *v, vaddr_t va, bool write, int 
     int ret = 0;
     if (pages[(va - first) / PAGE_SIZE] == 0) {
         // Beyond the end of the file, or unreadable
-        ret = err == -ENOMEM ? fail(code, SIGKILL, SI_KERNEL) : fail(code, SIGBUS, BUS_ADRERR);
+        ret = err == -ENOMEM ? FAULT_OOM : fail(code, SIGBUS, BUS_ADRERR);
     }
     bool wrote_exec = false;
     for (size_t i = 0; i < count; i++) {
@@ -657,7 +671,7 @@ static int fault_file(struct mm *mm, struct vma *v, vaddr_t va, bool write, int 
         if (!pte || *pte != 0) {
             free_page(pages[i]);
             if (!pte && ret == 0) {
-                ret = fail(code, SIGKILL, SI_KERNEL);
+                ret = FAULT_OOM;
             }
             continue;
         }
@@ -682,7 +696,7 @@ static int fault_locked(struct mm *mm, vaddr_t va, int access, int *code)
     bool write = (access & PROT_WRITE) != 0;
     uint64_t *l1e = pte_l1_walk(mm->root_pt, va, true);
     if (!l1e) {
-        return fail(code, SIGKILL, SI_KERNEL);
+        return FAULT_OOM;
     }
 
     vaddr_t hbase = va & ~(HUGE_PAGE_SIZE - 1);
@@ -773,7 +787,7 @@ static int fault_locked(struct mm *mm, vaddr_t va, int access, int *code)
                 return 0;
             }
             if (!split_huge_pte(mm, l1e, true)) {
-                return fail(code, SIGKILL, SI_KERNEL);
+                return FAULT_OOM;
             }
         } else {
             if (is_current(mm)) {
@@ -785,7 +799,7 @@ static int fault_locked(struct mm *mm, vaddr_t va, int access, int *code)
 
     uint64_t *pte = pte_walk(mm->root_pt, va, true);
     if (!pte) {
-        return fail(code, SIGKILL, SI_KERNEL);
+        return FAULT_OOM;
     }
     if (*pte == 0) {
         if (v->vn) {
@@ -796,7 +810,7 @@ static int fault_locked(struct mm *mm, vaddr_t va, int access, int *code)
         } else {
             paddr_t pa = alloc_user_page();
             if (pa == 0) {
-                return fail(code, SIGKILL, SI_KERNEL);
+                return FAULT_OOM;
             }
             set_pte(mm, pte, make_pte(pa, v->prot, true));
             if (!v->vn && !v->shared && v->end != USER_STACK_TOP && v->hugepage == 0 &&
@@ -819,17 +833,47 @@ static int fault_locked(struct mm *mm, vaddr_t va, int access, int *code)
 
 int mm_fault(struct mm *mm, vaddr_t va, int access, int *code)
 {
-    // Reclaim before taking the lock: under it, this address space's own file mappings could
-    // not be taken down, and a process that maps a large file would be killed for lack of room.
-    for (int i = 0; i < 4 && pmm_free_pages() < 2 * USER_RESERVE_PAGES + 256; i++) {
-        if (vfs_shrink_page_cache(256) == 0) {
-            break;
+    for (int round = 0; round < 3; round++) {
+        // Reclaim before taking the lock: under it, this address space's own file mappings could
+        // not be taken down, and a process that maps a large file would be killed for lack of room.
+        for (int i = 0; i < 4 && pmm_free_pages() < 2 * USER_RESERVE_PAGES + 256; i++) {
+            if (vfs_shrink_page_cache(256) == 0) {
+                break;
+            }
         }
+        mutex_lock(&mm->lock);
+        int sig = fault_locked(mm, va, access, code);
+        mutex_unlock(&mm->lock);
+        if (sig != FAULT_OOM) {
+            mm_mempressure_check();
+            return sig;
+        }
+        size_t freed = vfs_shrink_page_cache(512);
+        if (freed >= 16) {
+            continue;
+        }
+        size_t free_before = pmm_free_pages();
+        int vpid = 0;
+        size_t vrss = 0;
+        char vcomm[16] = {0};
+        int res = proc_oom_kill(mm, &vpid, vcomm, &vrss);
+        if (res > 0) {
+            mm_mempressure_record_oom(vpid, vcomm, vrss);
+        }
+        if (res == 2) {
+            // A different, larger process was killed; wait briefly for its pages to be freed.
+            for (int w = 0; w < 30 && pmm_free_pages() < free_before + 256; w++) {
+                spin_lock(&oom_wait_lock);
+                (void)proc_sleep(&oom_wait_chan, &oom_wait_lock, monotonic_ns() + 10 * NSEC_PER_MSEC, false);
+                spin_unlock(&oom_wait_lock);
+            }
+            continue;
+        }
+        *code = SI_KERNEL;
+        return SIGKILL;
     }
-    mutex_lock(&mm->lock);
-    int sig = fault_locked(mm, va, access, code);
-    mutex_unlock(&mm->lock);
-    return sig;
+    *code = SI_KERNEL;
+    return SIGKILL;
 }
 
 bool mm_write(struct mm *mm, vaddr_t va, const void *buf, size_t len)
@@ -1745,6 +1789,120 @@ long mm_madvise(struct mm *mm, vaddr_t addr, size_t len, int advice)
     }
     mutex_unlock(&mm->lock);
     return ret;
+}
+
+size_t mm_user_reserve_pages(void)
+{
+    return USER_RESERVE_PAGES;
+}
+
+size_t mm_mem_available_pages(void)
+{
+    size_t total = pmm_total_pages();
+    size_t free = pmm_free_pages();
+    size_t usable = free > USER_RESERVE_PAGES ? free - USER_RESERVE_PAGES : 0;
+    size_t avail = usable + vfs_page_cache_reclaimable();
+    return avail < total ? avail : total;
+}
+
+int mm_mempressure_level(void)
+{
+    size_t total = pmm_total_pages();
+    size_t free = pmm_free_pages();
+    size_t avail = mm_mem_available_pages();
+    if (avail <= total / 32 || free < 2 * USER_RESERVE_PAGES) {
+        return 2;
+    }
+    if (avail <= total / 8) {
+        return 1;
+    }
+    return 0;
+}
+
+void mm_mempressure_check(void)
+{
+    size_t free = pmm_free_pages();
+    size_t total = pmm_total_pages();
+    if (free > total / 8 && free >= 4 * USER_RESERVE_PAGES) {
+        if (__atomic_load_n(&mempressure_level, __ATOMIC_RELAXED) != 0) {
+            __atomic_store_n(&mempressure_level, 0, __ATOMIC_RELEASE);
+        }
+        return;
+    }
+    static uint32_t check_tick;
+    if (free >= 2 * USER_RESERVE_PAGES && (__atomic_fetch_add(&check_tick, 1, __ATOMIC_RELAXED) & 255U) != 0) {
+        return;
+    }
+    uint32_t lvl = (uint32_t)mm_mempressure_level();
+    uint32_t prev = __atomic_load_n(&mempressure_level, __ATOMIC_RELAXED);
+    if (lvl != prev) {
+        __atomic_store_n(&mempressure_level, lvl, __ATOMIC_RELEASE);
+        if (lvl > prev) {
+            __atomic_fetch_add(&mempressure_events, 1, __ATOMIC_RELAXED);
+            proc_wakeup_io(&mempressure_chan);
+        }
+    }
+}
+
+void mm_mempressure_record_oom(int pid, const char *comm, size_t rss_pages)
+{
+    __atomic_fetch_add(&stat_oom_kills, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&mempressure_events, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&mempressure_level, 2, __ATOMIC_RELEASE);
+    __atomic_store_n(&last_oom_pid, pid, __ATOMIC_RELAXED);
+    __atomic_store_n(&last_oom_rss_pages, rss_pages, __ATOMIC_RELAXED);
+    if (comm) {
+        for (int i = 0; i < 15; i++) {
+            last_oom_comm[i] = comm[i];
+            if (!comm[i]) {
+                break;
+            }
+        }
+        last_oom_comm[15] = '\0';
+    }
+    proc_wakeup_io(&mempressure_chan);
+}
+
+short mm_mempressure_poll(short events)
+{
+    poll_register(&mempressure_chan);
+    if (mm_mempressure_level() >= 1) {
+        return (short)(events & (POLLIN | POLLPRI));
+    }
+    return 0;
+}
+
+size_t mm_mempressure_status(char *buf, size_t cap)
+{
+    int lvl = mm_mempressure_level();
+    const char *lname = lvl == 2 ? "critical" : lvl == 1 ? "low" : "none";
+    size_t len = 0;
+    put_s(buf, cap, &len, "level=");
+    put_s(buf, cap, &len, lname);
+    put_s(buf, cap, &len, "\nlevel_num=");
+    put_u(buf, cap, &len, (uint64_t)lvl, 10, 1);
+    put_s(buf, cap, &len, "\navail_kb=");
+    put_u(buf, cap, &len, mm_mem_available_pages() * (PAGE_SIZE / 1024), 10, 1);
+    put_s(buf, cap, &len, "\nfree_kb=");
+    put_u(buf, cap, &len, pmm_free_pages() * (PAGE_SIZE / 1024), 10, 1);
+    put_s(buf, cap, &len, "\nreclaimable_kb=");
+    put_u(buf, cap, &len, vfs_page_cache_reclaimable() * (PAGE_SIZE / 1024), 10, 1);
+    put_s(buf, cap, &len, "\ntotal_kb=");
+    put_u(buf, cap, &len, pmm_total_pages() * (PAGE_SIZE / 1024), 10, 1);
+    put_s(buf, cap, &len, "\nshmem_kb=");
+    put_u(buf, cap, &len, tmpfs_used_pages() * (PAGE_SIZE / 1024), 10, 1);
+    put_s(buf, cap, &len, "\nevents=");
+    put_u(buf, cap, &len, __atomic_load_n(&mempressure_events, __ATOMIC_RELAXED), 10, 1);
+    put_s(buf, cap, &len, "\noom_kills=");
+    put_u(buf, cap, &len, __atomic_load_n(&stat_oom_kills, __ATOMIC_RELAXED), 10, 1);
+    put_s(buf, cap, &len, "\nlast_victim_pid=");
+    put_u(buf, cap, &len, (uint64_t)__atomic_load_n(&last_oom_pid, __ATOMIC_RELAXED), 10, 1);
+    put_s(buf, cap, &len, "\nlast_victim_rss_kb=");
+    put_u(buf, cap, &len, __atomic_load_n(&last_oom_rss_pages, __ATOMIC_RELAXED) * (PAGE_SIZE / 1024), 10, 1);
+    put_s(buf, cap, &len, "\nlast_victim_comm=");
+    put_s(buf, cap, &len, last_oom_comm[0] ? last_oom_comm : "-");
+    put_c(buf, cap, &len, '\n');
+    return len;
 }
 
 size_t mm_proc_status(char *buf, size_t cap)

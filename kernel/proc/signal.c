@@ -322,6 +322,91 @@ int proc_send_pgrp_signal(int pgid, int sig)
     return pgid > 0 ? send_matching(0, pgid, sig, &info, true) : -EINVAL;
 }
 
+static bool comm_is(const char *comm, const char *name)
+{
+    return strcmp(comm, name) == 0;
+}
+
+static bool is_oom_protected(const struct proc_group *g)
+{
+    if (g->tgid <= 1) {
+        return true;
+    }
+    const char *c = g->comm;
+    if (comm_is(c, "init") || comm_is(c, "login") ||
+        comm_is(c, "vdisplay") || comm_is(c, "vsession") ||
+        comm_is(c, "vgreeter") || comm_is(c, "vshell") ||
+        comm_is(c, "launchd") || comm_is(c, "dropbear") ||
+        comm_is(c, "telnetd")) {
+        return true;
+    }
+    if (comm_is(c, "vsh") || comm_is(c, "bash") || comm_is(c, "fish") ||
+        comm_is(c, "sh") || comm_is(c, "ash")) {
+        return true;
+    }
+    if (g->tgid == g->sid) {
+        return true; // Login session leader
+    }
+    return false;
+}
+
+int proc_oom_kill(struct mm *faulting_mm, int *killed_pid, char killed_comm[16], size_t *killed_rss_pages)
+{
+    struct ksiginfo info = {.code = SI_KERNEL};
+    struct proc_group *best = NULL;
+    size_t best_rss = 0;
+    size_t best_mapped = 0;
+    int best_tgid = 0;
+
+    spin_lock(&proc_lock);
+    for_each_proc(p) {
+        if (p->state == PROC_UNUSED || p->is_thread || !p->group) {
+            continue;
+        }
+        struct proc_group *g = p->group;
+        if (g->dead || g->exiting || !g->mm || is_oom_protected(g)) {
+            continue;
+        }
+        size_t mapped = 0, resident = 0;
+        mm_usage(g->mm, &mapped, &resident);
+        if (resident == 0 && mapped == 0) {
+            continue;
+        }
+        bool better = !best ||
+                      resident > best_rss ||
+                      (resident == best_rss && mapped > best_mapped) ||
+                      (resident == best_rss && mapped == best_mapped && g->tgid > best_tgid);
+        if (better) {
+            best = g;
+            best_rss = resident;
+            best_mapped = mapped;
+            best_tgid = g->tgid;
+        }
+    }
+    int ret = 0;
+    if (best) {
+        signal_send_group_locked(best, SIGKILL, &info);
+        if (killed_pid) {
+            *killed_pid = best->tgid;
+        }
+        if (killed_comm) {
+            for (int i = 0; i < 15; i++) {
+                killed_comm[i] = best->comm[i];
+                if (!best->comm[i]) {
+                    break;
+                }
+            }
+            killed_comm[15] = '\0';
+        }
+        if (killed_rss_pages) {
+            *killed_rss_pages = best_rss;
+        }
+        ret = (best->mm == faulting_mm) ? 1 : 2;
+    }
+    spin_unlock(&proc_lock);
+    return ret;
+}
+
 void proc_signal_hangup(int sid, int pgid)
 {
     struct ksiginfo info = {.code = SI_KERNEL};

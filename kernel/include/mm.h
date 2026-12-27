@@ -101,6 +101,13 @@ size_t mm_maps(struct mm *mm, char *buf, size_t size, const char *exe);
 paddr_t mm_root(const struct mm *mm);
 void mm_usage(const struct mm *mm, size_t *mapped, size_t *resident); // In pages
 size_t mm_proc_status(char *buf, size_t cap);
+size_t mm_user_reserve_pages(void);
+size_t mm_mem_available_pages(void);
+int mm_mempressure_level(void);
+void mm_mempressure_check(void);
+void mm_mempressure_record_oom(int pid, const char *comm, size_t rss_pages);
+short mm_mempressure_poll(short events);
+size_t mm_mempressure_status(char *buf, size_t cap);
 void mm_set_brk(struct mm *mm, vaddr_t base);
 void mm_fault_stats(const struct mm *mm, uint64_t *minflt, uint64_t *peak_pages);
 void mm_set_mmap_base(struct mm *mm, vaddr_t base);

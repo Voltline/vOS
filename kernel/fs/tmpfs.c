@@ -28,6 +28,12 @@ struct tmpfs_node {
 static const struct vnode_ops tmpfs_file_ops;
 static const struct vnode_ops tmpfs_dir_ops;
 static uint64_t next_ino = 1;
+static size_t tmpfs_pages_used = 0;
+
+size_t tmpfs_used_pages(void)
+{
+    return __atomic_load_n(&tmpfs_pages_used, __ATOMIC_RELAXED);
+}
 
 static size_t name_length(const char *s)
 {
@@ -88,6 +94,7 @@ static void free_pages_from(struct tmpfs_node *tn, size_t first)
         if (tn->pages[i]) {
             free_page((paddr_t)(uintptr_t)tn->pages[i]);
             tn->pages[i] = NULL;
+            __atomic_sub_fetch(&tmpfs_pages_used, 1, __ATOMIC_RELAXED);
         }
     }
 }
@@ -166,6 +173,9 @@ static bool populate_page(struct tmpfs_node *tn, size_t idx)
             return false;
         }
         tn->pages[idx] = (uint8_t *)(uintptr_t)alloc_pages_try(1);
+        if (tn->pages[idx]) {
+            __atomic_fetch_add(&tmpfs_pages_used, 1, __ATOMIC_RELAXED);
+        }
     }
     return tn->pages[idx] != NULL;
 }

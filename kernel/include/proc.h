@@ -518,6 +518,9 @@ void mutex_unlock(struct mutex *m);
 int proc_send_signal(int target_pid, int sig);
 int proc_send_thread_signal(int tgid, int tid, int sig);
 int proc_send_pgrp_signal(int pgid, int sig);
+// Select and kill the highest-RSS unprotected process on OOM.
+// Returns 0 if no victim exists, 1 if the faulting mm was killed, 2 if another process was killed.
+int proc_oom_kill(struct mm *faulting_mm, int *killed_pid, char killed_comm[16], size_t *killed_rss_pages);
 int proc_sigqueue(int tgid, int tid, int sig, const struct ksiginfo *info); // tid 0: any thread
 void signal_force(int sig, int code, vaddr_t addr);
 void signal_deliver(struct trap_frame *f);

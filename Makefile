@@ -86,6 +86,7 @@ USER_VPROF_ELF      := $(BUILD_DIR)/user_vprof.elf
 USER_KCOV_TEST_ELF  := $(BUILD_DIR)/user_kcov_test.elf
 USER_ASID_TEST_ELF  := $(BUILD_DIR)/user_asid_test.elf
 USER_HUGE_TEST_ELF  := $(BUILD_DIR)/user_huge_test.elf
+USER_OOM_TEST_ELF   := $(BUILD_DIR)/user_oom_test.elf
 USER_CAP_TEST_ELF   := $(BUILD_DIR)/user_cap_test.elf
 USER_GPU3D_TEST_ELF := $(BUILD_DIR)/user_gpu3d_test.elf
 VOS_CAP_FFI_OBJ     := $(BUILD_DIR)/vos_cap_ffi.o
@@ -322,6 +323,7 @@ USER_ELFS := \
 	$(USER_KCOV_TEST_ELF) \
 	$(USER_ASID_TEST_ELF) \
 	$(USER_HUGE_TEST_ELF) \
+	$(USER_OOM_TEST_ELF) \
 	$(USER_CAP_TEST_ELF) \
 	$(USER_GPU3D_TEST_ELF) \
 	$(USER_BLK_TEST_ELF) \
@@ -573,6 +575,10 @@ $(USER_ASID_TEST_ELF): $(USER_DIR)/apps/asid_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -o $@
 
 $(USER_HUGE_TEST_ELF): $(USER_DIR)/apps/huge_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -o $@
+
+$(USER_OOM_TEST_ELF): $(USER_DIR)/apps/oom_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -o $@
 
@@ -998,6 +1004,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /usr/vos/bin/kcov_test=$(USER_KCOV_TEST_ELF) \
 		--file /usr/vos/bin/asid_test=$(USER_ASID_TEST_ELF) \
 		--file /usr/vos/bin/huge_test=$(USER_HUGE_TEST_ELF) \
+		--file /usr/vos/bin/oom_test=$(USER_OOM_TEST_ELF) \
 		--file /usr/vos/bin/cap_test=$(USER_CAP_TEST_ELF) \
 		--file /usr/vos/bin/gpu3d_test=$(USER_GPU3D_TEST_ELF) \
 		--file /usr/vos/bin/blk_test=$(USER_BLK_TEST_ELF) \

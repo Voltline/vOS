@@ -81,11 +81,10 @@ static void show_meminfo(struct text *t)
     put_field(t, "MemTotal:       ", total, " kB\n");
     put_field(t, "MemFree:        ", avail, " kB\n");
     uint64_t cached = vfs_page_cache_size() * (PAGE_SIZE / 1024);
-    // Only cache that reclaim can free: clean pages that nobody maps
-    put_field(t, "MemAvailable:   ", avail + vfs_page_cache_reclaimable() * (PAGE_SIZE / 1024), " kB\n");
+    put_field(t, "MemAvailable:   ", mm_mem_available_pages() * (PAGE_SIZE / 1024), " kB\n");
     put_field(t, "Buffers:        0 kB\nCached:         ", cached, " kB\n");
-    put_str(t, "Shmem:          0 kB\n"
-               "SwapTotal:      0 kB\nSwapFree:       0 kB\nSReclaimable:   0 kB\n");
+    put_field(t, "Shmem:          ", tmpfs_used_pages() * (PAGE_SIZE / 1024), " kB\n");
+    put_str(t, "SwapTotal:      0 kB\nSwapFree:       0 kB\nSReclaimable:   0 kB\n");
 }
 
 static void show_uptime(struct text *t)
@@ -369,6 +368,7 @@ static const struct proc_file vos_files[] = {
     {"blk", S_IFREG | 0444, NULL, NULL},
     {"fs", S_IFREG | 0444, NULL, NULL},
     {"mm", S_IFREG | 0444, NULL, NULL},
+    {"mempressure", S_IFREG | 0444, NULL, NULL},
 };
 
 // A node is identified by its process (0 for system files) and file. Nodes come from a pool and
@@ -538,6 +538,8 @@ static ssize_t proc_read(struct vnode *vn, size_t offset, void *buf, size_t len,
         t.len = vfs_disk_proc_status(t.buf, TEXT_MAX);
     } else if (n->pid == 0 && n->file == FILE_VOS0 + 4) {
         t.len = mm_proc_status(t.buf, TEXT_MAX);
+    } else if (n->pid == 0 && n->file == FILE_VOS0 + 5) {
+        t.len = mm_mempressure_status(t.buf, TEXT_MAX);
     } else if (n->pid == 0 && n->file >= FILE_NET0 && n->file < FILE_FD0) {
         ssize_t got = net_proc_show(net_files[n->file - FILE_NET0].name, t.buf, TEXT_MAX);
         if (got < 0) {
@@ -941,7 +943,17 @@ static bool root_name_of(struct vnode *dir, const struct vnode *child, char name
     return true;
 }
 
-static const struct vnode_ops proc_file_ops = {.read = proc_read, .write = proc_write};
+static short proc_poll(struct vnode *vn, int flags, short events)
+{
+    (void)flags;
+    const struct proc_node *n = node_of(vn);
+    if (n->pid == 0 && n->file == FILE_VOS0 + 5) {
+        return mm_mempressure_poll(events);
+    }
+    return (short)(events & (POLLIN | POLLOUT));
+}
+
+static const struct vnode_ops proc_file_ops = {.read = proc_read, .write = proc_write, .poll = proc_poll};
 static const struct vnode_ops proc_net_ops = {.lookup = net_lookup, .getdents64 = net_getdents64};
 static const struct vnode_ops proc_vos_ops = {.lookup = vos_lookup, .getdents64 = vos_getdents64};
 static const struct vnode_ops proc_pid_ops = {.lookup = pid_lookup, .getdents64 = pid_getdents64};
