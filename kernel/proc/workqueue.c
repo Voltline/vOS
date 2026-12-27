@@ -41,6 +41,7 @@ struct workqueue {
 };
 
 struct wq_worker {
+    struct wq_worker *next;
     int tid;
     uint8_t state;
     struct workqueue *wq;
@@ -50,13 +51,14 @@ uint32_t wq_active_workers = 0;
 
 static struct wq_worker wq_workers[WQ_MAX_WORKERS];
 
-// Called with proc_lock held.
+// Every sleep/wake looks here when any worker exists, including sleeps
+// of unrelated processes. Only registration needs to search for a free slot.
+static struct wq_worker *by_tid[WQ_MAX_WORKERS];
+
 static struct wq_worker *wq_find_worker_locked(int tid)
 {
-    for (uint32_t i = 0; i < WQ_MAX_WORKERS; i++) {
-        if (wq_workers[i].state != WQW_UNUSED && wq_workers[i].tid == tid) {
-            return &wq_workers[i];
-        }
+    for (struct wq_worker *w = by_tid[(uint32_t)tid % WQ_MAX_WORKERS]; w; w = w->next) {
+        if (w->tid == tid) return w;
     }
     return NULL;
 }
@@ -105,6 +107,10 @@ static void wq_unregister_locked(struct wq_worker *w)
     if (wq->registered > 0) {
         wq->registered--;
     }
+    struct wq_worker **link = &by_tid[(uint32_t)w->tid % WQ_MAX_WORKERS];
+    while (*link != w) link = &(*link)->next;
+    *link = w->next;
+    w->next = NULL;
     w->tid = 0;
     w->state = WQW_UNUSED;
     w->wq = NULL;
@@ -131,7 +137,7 @@ void wq_on_block_locked(struct process *p, uint64_t chan)
     wq->pending_events |= WQ_EV_BLOCK;
     if (!wq->closing && wq->running < wq->target && wq->parked > 0) {
         wq->concurrency_wakes++;
-        sched_wakeup_locked((uint64_t)(uintptr_t)&wq->park_chan);
+        sched_wakeup_n_locked((uint64_t)(uintptr_t)&wq->park_chan, 1);
     }
     sched_wakeup_io_locked(&wq->ev_chan);
 }
@@ -166,7 +172,7 @@ void wq_task_exit(struct process *p)
         wq_unregister_locked(w);
         if (!wq->closing && wq->running < wq->target && wq->parked > 0) {
             wq->concurrency_wakes++;
-            sched_wakeup_locked((uint64_t)(uintptr_t)&wq->park_chan);
+            sched_wakeup_n_locked((uint64_t)(uintptr_t)&wq->park_chan, 1);
         }
         sched_wakeup_io_locked(&wq->ev_chan);
     }
@@ -326,6 +332,9 @@ static long sys_wq_ctl_impl(int fd, int op, uint64_t arg)
                 break;
             }
         }
+        struct wq_worker **head = &by_tid[(uint32_t)tid % WQ_MAX_WORKERS];
+        w->next = *head;
+        *head = w;
         w->tid = tid;
         w->state = WQW_RUNNING;
         w->wq = wq;
@@ -356,7 +365,7 @@ static long sys_wq_ctl_impl(int fd, int op, uint64_t arg)
                 need = wq->parked;
             }
             wq->concurrency_wakes += need;
-            sched_wakeup_locked((uint64_t)(uintptr_t)&wq->park_chan);
+            sched_wakeup_n_locked((uint64_t)(uintptr_t)&wq->park_chan, need);
         }
         break;
     }
@@ -365,8 +374,9 @@ static long sys_wq_ctl_impl(int fd, int op, uint64_t arg)
         if (n == 0) {
             n = 1;
         }
+        if (n > ~0U - wq->work_credits) n = ~0U - wq->work_credits;
         wq->work_credits += n;
-        sched_wakeup_locked((uint64_t)(uintptr_t)&wq->park_chan);
+        sched_wakeup_n_locked((uint64_t)(uintptr_t)&wq->park_chan, n);
         break;
     }
     default:

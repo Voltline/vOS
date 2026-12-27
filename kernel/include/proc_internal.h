@@ -15,6 +15,7 @@ extern int proc_last_pid;
 
 void sched_switch_locked(void);
 void sched_wake_locked(struct process *p, int reason);
+int sched_wakeup_n_locked(uint64_t chan, uint32_t limit);
 int sched_wakeup_locked(uint64_t chan); // Returns how many it woke
 // Wake the first waiter on `chan` to run next on this hart (port calls): 0 if none waited, 1 if
 // it was woken as usual, 2 if it was handed this hart
