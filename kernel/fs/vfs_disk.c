@@ -128,7 +128,7 @@ static uint32_t crc32_update(uint32_t crc, const void *buf, size_t len)
 // ===== Block cache =====
 
 #define CACHE_SETS 256U
-#define CACHE_WAYS 8U
+#define CACHE_WAYS 16U
 
 struct cache_entry {
     uint32_t block; // 0 = empty (block 0 is never cached)
@@ -223,7 +223,7 @@ static struct cache_entry *pick_victim(struct cache_entry *set)
                 journal_checkpoint();
                 continue;
             }
-            if (pass == 2 && tx_depth == 0) {
+            if (pass == 2) {
                 vfs_disk_sync_all();
                 continue;
             }
@@ -237,7 +237,8 @@ static struct cache_entry *pick_victim(struct cache_entry *set)
 // the caller will overwrite the whole block. Returns NULL on an I/O error.
 static struct cache_entry *cache_get_entry(uint32_t block, bool load)
 {
-    struct cache_entry *set = cache[block % CACHE_SETS];
+    uint32_t set_idx = (block * 2654435761U) >> 24;
+    struct cache_entry *set = cache[set_idx];
     for (uint32_t i = 0; i < CACHE_WAYS; i++) {
         if (set[i].block == block) {
             set[i].last_used = ++cache_clock;
@@ -405,8 +406,17 @@ static int journal_checkpoint(void)
     return 0;
 }
 
+enum meta_kind { META_BITMAP = 1, META_INODE = 2, META_CACHE = 3 };
+
+struct meta_ref {
+    enum meta_kind kind;
+    uint32_t idx;
+    struct cache_entry *ce;
+};
+
 static uint32_t meta_targets[VFS_J_MAX_BLOCKS];
 static uint8_t *meta_ptrs[VFS_J_MAX_BLOCKS];
+static struct meta_ref meta_refs[VFS_J_MAX_BLOCKS];
 
 int vfs_disk_commit(void)
 {
@@ -429,138 +439,150 @@ int vfs_disk_commit(void)
         return err;
     }
 
-    uint32_t count = 0;
-    for (uint32_t i = 0; i < sb.bitmap_blocks && count < VFS_J_MAX_BLOCKS; i++) {
-        if (bitmap_dirty[i]) {
-            meta_targets[count] = sb.bitmap_start + i;
-            meta_ptrs[count] = bitmap + (size_t)i * BLOCK_SIZE;
-            count++;
-        }
+    uint32_t max_batch = VFS_J_MAX_BLOCKS;
+    if (j_ring_blocks <= 2) {
+        disk_lock_release();
+        return -EIO;
     }
-    for (uint32_t i = 0; i < sb.inode_blocks && count < VFS_J_MAX_BLOCKS; i++) {
-        if (inode_dirty[i]) {
-            meta_targets[count] = sb.inode_start + i;
-            meta_ptrs[count] = (uint8_t *)inode_table + (size_t)i * BLOCK_SIZE;
-            count++;
-        }
+    if (max_batch > j_ring_blocks - 2) {
+        max_batch = j_ring_blocks - 2;
     }
-    for (uint32_t s = 0; s < CACHE_SETS && count < VFS_J_MAX_BLOCKS; s++) {
-        for (uint32_t w = 0; w < CACHE_WAYS && count < VFS_J_MAX_BLOCKS; w++) {
-            struct cache_entry *e = &cache[s][w];
-            if (e->block != 0 && e->dirty_meta) {
-                meta_targets[count] = e->block;
-                meta_ptrs[count] = e->data;
+
+    for (;;) {
+        uint32_t count = 0;
+        for (uint32_t i = 0; i < sb.bitmap_blocks && count < max_batch; i++) {
+            if (bitmap_dirty[i]) {
+                meta_targets[count] = sb.bitmap_start + i;
+                meta_ptrs[count] = bitmap + (size_t)i * BLOCK_SIZE;
+                meta_refs[count] = (struct meta_ref){META_BITMAP, i, NULL};
                 count++;
             }
         }
-    }
-
-    if (count == 0) {
-        first_dirty_tick = 0;
-        disk_lock_release();
-        return 0;
-    }
-
-    // Make room in the journal ring if needed.
-    if (j_ring_used + count + 2 > j_ring_blocks) {
-        err = journal_checkpoint();
-        if (err != 0) {
-            disk_lock_release();
-            return err;
-        }
-    }
-    if (count + 2 > j_ring_blocks) {
-        disk_lock_release();
-        return -EIO;
-    }
-
-    memset(j_desc_buf, 0, BLOCK_SIZE);
-    struct vfs_j_desc *jd = (struct vfs_j_desc *)(void *)j_desc_buf;
-    jd->magic = VFS_J_HDR_MAGIC;
-    jd->count = count;
-    jd->seq = j_seq;
-    jd->crc32 = 0;
-    jd->reserved = 0;
-    for (uint32_t i = 0; i < count; i++) {
-        jd->target_blocks[i] = meta_targets[i];
-    }
-
-    uint32_t crc = crc32_update(0, j_desc_buf, BLOCK_SIZE);
-    for (uint32_t i = 0; i < count; i++) {
-        crc = crc32_update(crc, meta_ptrs[i], BLOCK_SIZE);
-    }
-    jd->crc32 = crc;
-
-    // 1. Write descriptor + payload blocks to the journal ring.
-    if (blk_write_block(j_ring_base + (j_tail % j_ring_blocks), j_desc_buf) != 0) {
-        disk_lock_release();
-        return -EIO;
-    }
-    for (uint32_t i = 0; i < count; i++) {
-        uint32_t slot = (j_tail + 1 + i) % j_ring_blocks;
-        if (blk_write_block(j_ring_base + slot, meta_ptrs[i]) != 0) {
-            disk_lock_release();
-            return -EIO;
-        }
-    }
-    err = blk_flush();
-    if (err != 0) {
-        disk_lock_release();
-        return err;
-    }
-
-    // 2. Write commit block only after descriptor + payloads are durable.
-    memset(j_commit_buf, 0, BLOCK_SIZE);
-    struct vfs_j_commit *jc = (struct vfs_j_commit *)(void *)j_commit_buf;
-    jc->magic = VFS_J_CMT_MAGIC;
-    jc->count = count;
-    jc->seq = j_seq;
-    jc->data_crc32 = crc;
-    jc->crc32 = crc32_update(0, j_commit_buf, 20);
-    uint32_t c_slot = (j_tail + 1 + count) % j_ring_blocks;
-    if (blk_write_block(j_ring_base + c_slot, j_commit_buf) != 0) {
-        disk_lock_release();
-        return -EIO;
-    }
-    err = blk_flush();
-    if (err != 0) {
-        disk_lock_release();
-        return err;
-    }
-
-    // 3. Move dirty metadata state to checkpoint-pending.
-    for (uint32_t i = 0; i < sb.bitmap_blocks; i++) {
-        if (bitmap_dirty[i]) {
-            bitmap_dirty[i] = false;
-            checkpoint_bitmap_dirty[i] = true;
-        }
-    }
-    for (uint32_t i = 0; i < sb.inode_blocks; i++) {
-        if (inode_dirty[i]) {
-            inode_dirty[i] = false;
-            checkpoint_inode_dirty[i] = true;
-        }
-    }
-    for (uint32_t s = 0; s < CACHE_SETS; s++) {
-        for (uint32_t w = 0; w < CACHE_WAYS; w++) {
-            struct cache_entry *e = &cache[s][w];
-            if (e->block != 0 && e->dirty_meta) {
-                e->dirty_meta = false;
-                e->checkpoint_dirty = true;
+        for (uint32_t i = 0; i < sb.inode_blocks && count < max_batch; i++) {
+            if (inode_dirty[i]) {
+                meta_targets[count] = sb.inode_start + i;
+                meta_ptrs[count] = (uint8_t *)inode_table + (size_t)i * BLOCK_SIZE;
+                meta_refs[count] = (struct meta_ref){META_INODE, i, NULL};
+                count++;
             }
         }
-    }
+        for (uint32_t s = 0; s < CACHE_SETS && count < max_batch; s++) {
+            for (uint32_t w = 0; w < CACHE_WAYS && count < max_batch; w++) {
+                struct cache_entry *e = &cache[s][w];
+                if (e->block != 0 && e->dirty_meta) {
+                    meta_targets[count] = e->block;
+                    meta_ptrs[count] = e->data;
+                    meta_refs[count] = (struct meta_ref){META_CACHE, 0, e};
+                    count++;
+                }
+            }
+        }
 
-    j_tail = (j_tail + count + 2) % j_ring_blocks;
-    j_ring_used += count + 2;
-    j_seq++;
-    first_dirty_tick = 0;
-    stat_tx_commits++;
-    stat_tx_blocks += count;
+        if (count == 0) {
+            first_dirty_tick = 0;
+            break;
+        }
 
-    // Eagerly checkpoint when the ring is at least half full.
-    if (j_ring_used >= j_ring_blocks / 2) {
-        err = journal_checkpoint();
+        // Make room in the journal ring if needed.
+        if (j_ring_used + count + 2 > j_ring_blocks) {
+            err = journal_checkpoint();
+            if (err != 0) {
+                break;
+            }
+        }
+
+        memset(j_desc_buf, 0, BLOCK_SIZE);
+        struct vfs_j_desc *jd = (struct vfs_j_desc *)(void *)j_desc_buf;
+        jd->magic = VFS_J_HDR_MAGIC;
+        jd->count = count;
+        jd->seq = j_seq;
+        jd->crc32 = 0;
+        jd->reserved = 0;
+        for (uint32_t i = 0; i < count; i++) {
+            jd->target_blocks[i] = meta_targets[i];
+        }
+
+        uint32_t crc = crc32_update(0, j_desc_buf, BLOCK_SIZE);
+        for (uint32_t i = 0; i < count; i++) {
+            crc = crc32_update(crc, meta_ptrs[i], BLOCK_SIZE);
+        }
+        jd->crc32 = crc;
+
+        // 1. Write descriptor + payload blocks to the journal ring.
+        if (blk_write_block(j_ring_base + (j_tail % j_ring_blocks), j_desc_buf) != 0) {
+            j_seq++;
+            err = -EIO;
+            break;
+        }
+        for (uint32_t i = 0; i < count; i++) {
+            uint32_t slot = (j_tail + 1 + i) % j_ring_blocks;
+            if (blk_write_block(j_ring_base + slot, meta_ptrs[i]) != 0) {
+                j_seq++;
+                err = -EIO;
+                break;
+            }
+        }
+        if (err != 0) {
+            break;
+        }
+        err = blk_flush();
+        if (err != 0) {
+            j_seq++;
+            break;
+        }
+
+        // 2. Write commit block only after descriptor + payloads are durable.
+        memset(j_commit_buf, 0, BLOCK_SIZE);
+        struct vfs_j_commit *jc = (struct vfs_j_commit *)(void *)j_commit_buf;
+        jc->magic = VFS_J_CMT_MAGIC;
+        jc->count = count;
+        jc->seq = j_seq;
+        jc->data_crc32 = crc;
+        jc->crc32 = crc32_update(0, j_commit_buf, 20);
+        uint32_t c_slot = (j_tail + 1 + count) % j_ring_blocks;
+        if (blk_write_block(j_ring_base + c_slot, j_commit_buf) != 0) {
+            j_seq++;
+            err = -EIO;
+            break;
+        }
+        err = blk_flush();
+        if (err != 0) {
+            j_seq++;
+            break;
+        }
+
+        // 3. Move ONLY committed metadata items to checkpoint-pending.
+        for (uint32_t i = 0; i < count; i++) {
+            struct meta_ref *mr = &meta_refs[i];
+            if (mr->kind == META_BITMAP) {
+                bitmap_dirty[mr->idx] = false;
+                checkpoint_bitmap_dirty[mr->idx] = true;
+            } else if (mr->kind == META_INODE) {
+                inode_dirty[mr->idx] = false;
+                checkpoint_inode_dirty[mr->idx] = true;
+            } else {
+                mr->ce->dirty_meta = false;
+                mr->ce->checkpoint_dirty = true;
+            }
+        }
+
+        j_tail = (j_tail + count + 2) % j_ring_blocks;
+        j_ring_used += count + 2;
+        j_seq++;
+        stat_tx_commits++;
+        stat_tx_blocks += count;
+
+        // Eagerly checkpoint when the ring is at least half full.
+        if (j_ring_used >= j_ring_blocks / 2) {
+            err = journal_checkpoint();
+            if (err != 0) {
+                break;
+            }
+        }
+        if (count < max_batch) {
+            first_dirty_tick = 0;
+            break;
+        }
     }
     disk_lock_release();
     return err;
@@ -688,6 +710,8 @@ static uint32_t table_entry(struct vfs_disk_inode *di, uint32_t *table, uint32_t
         }
         uint8_t *t = cache_get(*table, false);
         if (!t) {
+            free_block(di, *table);
+            *table = 0;
             return 0;
         }
         memset(t, 0, BLOCK_SIZE);
@@ -749,6 +773,9 @@ static uint32_t free_table(struct vfs_disk_inode *di, uint32_t table, uint64_t f
         return table;
     }
     uint8_t *copy = (uint8_t *)kmalloc(BLOCK_SIZE); // Recursion reuses the cache
+    if (!copy) {
+        return table;
+    }
     uint8_t *cached = cache_get(table, true);
     if (!cached) {
         kfree(copy);
@@ -803,7 +830,7 @@ static void disk_sync(struct vnode *vn)
     disk_lock_acquire();
     struct vfs_disk_inode *di = inode_of(vn);
     di->mode = (uint16_t)vn->mode;
-    di->nlink = (uint16_t)vn->nlink;
+    di->nlink = vn->nlink > 0xffffU ? 0xffffU : (uint16_t)vn->nlink;
     di->uid = vn->uid;
     di->gid = vn->gid;
     di->size = vn->size;
@@ -825,6 +852,9 @@ static struct vnode *get_vnode(uint32_t ino)
     }
     const struct vfs_disk_inode *di = &inode_table[ino];
     struct vnode *vn = (struct vnode *)kzalloc(sizeof(struct vnode));
+    if (!vn) {
+        return NULL;
+    }
     vnode_init(vn, di->mode);
     vn->dev = DEV_DISK;
     vn->ino = ino;
@@ -858,6 +888,11 @@ static struct vnode *disk_alloc(struct vnode *dir, uint32_t mode)
             inode_table[ino].mode = (uint16_t)mode;
             flush_inode(ino);
             vn = get_vnode(ino);
+            if (!vn) {
+                inode_table[ino].mode = 0;
+                flush_inode(ino);
+                break;
+            }
             vn->atime = vn->mtime = vn->ctime = realtime_ns();
             break;
         }
@@ -1106,6 +1141,10 @@ static int disk_add(struct vnode *dir, const char *name, struct vnode *vn)
     }
 
     uint8_t *data = (uint8_t *)kzalloc(BLOCK_SIZE);
+    if (!data) {
+        disk_lock_release();
+        return -ENOMEM;
+    }
     struct vfs_disk_dirent *de = (struct vfs_disk_dirent *)(void *)data;
     de->rec_len = BLOCK_SIZE;
     fill_entry(de, (uint32_t)vn->ino, name, len);
@@ -1342,7 +1381,7 @@ static bool journal_replay_on_mount(void)
         // Validate targets and replay payload blocks to home locations.
         bool targets_ok = true;
         for (uint32_t i = 0; i < count; i++) {
-            if (jd->target_blocks[i] >= sb.total_blocks) {
+            if (jd->target_blocks[i] < sb.bitmap_start || jd->target_blocks[i] >= sb.total_blocks) {
                 targets_ok = false;
                 break;
             }
@@ -1391,6 +1430,9 @@ static uint8_t *read_blocks(uint32_t start, uint32_t count)
 struct vnode *vfs_disk_mount(void)
 {
     uint8_t *blk0 = (uint8_t *)kmalloc(BLOCK_SIZE);
+    if (!blk0) {
+        return NULL;
+    }
     int rerr = blk_read_block(0, blk0);
     bool ok = rerr == 0;
     memcpy(&sb, blk0, sizeof(sb));
@@ -1440,6 +1482,9 @@ struct vnode *vfs_disk_mount(void)
         checkpoint_bitmap_dirty = (bool *)kzalloc(sb.bitmap_blocks * sizeof(bool));
         inode_dirty = (bool *)kzalloc(sb.inode_blocks * sizeof(bool));
         checkpoint_inode_dirty = (bool *)kzalloc(sb.inode_blocks * sizeof(bool));
+        if (!bitmap_dirty || !checkpoint_bitmap_dirty || !inode_dirty || !checkpoint_inode_dirty) {
+            return NULL;
+        }
     }
 
     size_t table_bytes = align_up(sb.inode_count * sizeof(struct vnode *), PAGE_SIZE);

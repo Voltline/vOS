@@ -29,7 +29,7 @@ static void rwsem_read_lock(struct vfs_rwsem *rw)
 {
     spin_lock(&rw->guard);
     while (rw->writer || rw->waiters > 0) {
-        proc_sleep(rw, &rw->guard, 0, false);
+        proc_sleep(&rw->readers, &rw->guard, 0, false);
     }
     rw->readers++;
     spin_unlock(&rw->guard);
@@ -41,7 +41,7 @@ static void rwsem_read_unlock(struct vfs_rwsem *rw)
     bool wake = (--rw->readers == 0 && rw->waiters > 0);
     spin_unlock(&rw->guard);
     if (wake) {
-        proc_wakeup(rw);
+        proc_wakeup(&rw->waiters);
     }
 }
 
@@ -50,7 +50,7 @@ static void rwsem_write_lock(struct vfs_rwsem *rw)
     spin_lock(&rw->guard);
     rw->waiters++;
     while (rw->writer || rw->readers > 0) {
-        proc_sleep(rw, &rw->guard, 0, false);
+        proc_sleep(&rw->waiters, &rw->guard, 0, false);
     }
     rw->waiters--;
     rw->writer = 1;
@@ -61,8 +61,9 @@ static void rwsem_write_unlock(struct vfs_rwsem *rw)
 {
     spin_lock(&rw->guard);
     rw->writer = 0;
+    bool wake_writers = rw->waiters > 0;
     spin_unlock(&rw->guard);
-    proc_wakeup(rw);
+    proc_wakeup(wake_writers ? (const void *)&rw->waiters : (const void *)&rw->readers);
 }
 
 static void vfs_mutex_init(struct vfs_mutex *m)
@@ -188,12 +189,21 @@ struct dcache_entry {
 static struct spinlock dcache_lock = SPINLOCK_INIT("vfs_dcache");
 static struct dcache_entry dcache_pool[DCACHE_SIZE];
 static int32_t dcache_buckets[DCACHE_BUCKETS];
+static int32_t dcache_free_head = -1;
+static uint32_t dcache_evict_hand = 0;
 static bool dcache_inited = false;
 static uint32_t dcache_clock = 0;
 static uint64_t dcache_hits = 0;
 static uint64_t dcache_misses = 0;
 static uint64_t dcache_entries = 0;
 static uint64_t dcache_invalidations = 0;
+
+static void dcache_push_free_locked(int32_t idx)
+{
+    dcache_pool[idx].valid = false;
+    dcache_pool[idx].next = dcache_free_head;
+    dcache_free_head = idx;
+}
 
 static void dcache_init_locked(void)
 {
@@ -203,10 +213,11 @@ static void dcache_init_locked(void)
     for (uint32_t i = 0; i < DCACHE_BUCKETS; i++) {
         dcache_buckets[i] = -1;
     }
-    for (uint32_t i = 0; i < DCACHE_SIZE; i++) {
-        dcache_pool[i].valid = false;
-        dcache_pool[i].next = -1;
+    dcache_free_head = -1;
+    for (int32_t i = (int32_t)DCACHE_SIZE - 1; i >= 0; i--) {
+        dcache_push_free_locked(i);
     }
+    dcache_evict_hand = 0;
     dcache_inited = true;
 }
 
@@ -275,26 +286,30 @@ static void dcache_insert(struct vnode *dir, const char *name, size_t len, struc
             return;
         }
     }
-    // Find a free slot or LRU victim.
+    // Pop a free slot in O(1), or pick the oldest slot in a 16-entry clock window.
     int32_t victim = 0;
-    uint32_t oldest = 0xffffffffU;
-    for (int32_t i = 0; i < (int32_t)DCACHE_SIZE; i++) {
-        if (!dcache_pool[i].valid) {
-            victim = i;
-            break;
+    if (dcache_free_head >= 0) {
+        victim = dcache_free_head;
+        dcache_free_head = dcache_pool[victim].next;
+        dcache_pool[victim].next = -1;
+        dcache_entries++;
+    } else {
+        uint32_t start = dcache_evict_hand;
+        victim = (int32_t)start;
+        uint32_t oldest = dcache_pool[start].last_used;
+        for (uint32_t k = 1; k < 16U; k++) {
+            uint32_t idx = (start + k) % DCACHE_SIZE;
+            if ((int32_t)(dcache_pool[idx].last_used - oldest) < 0) {
+                oldest = dcache_pool[idx].last_used;
+                victim = (int32_t)idx;
+            }
         }
-        if (dcache_pool[i].last_used <= oldest) {
-            oldest = dcache_pool[i].last_used;
-            victim = i;
-        }
+        dcache_evict_hand = (start + 16U) % DCACHE_SIZE;
+        uint32_t old_b = dcache_hash(dcache_pool[victim].dir, dcache_pool[victim].name,
+                                     dcache_pool[victim].name_len);
+        dcache_unlink_locked(old_b, victim);
     }
     struct dcache_entry *e = &dcache_pool[victim];
-    if (e->valid) {
-        uint32_t old_b = dcache_hash(e->dir, e->name, e->name_len);
-        dcache_unlink_locked(old_b, victim);
-    } else {
-        dcache_entries++;
-    }
     e->dir = dir;
     e->vn = vn;
     e->dev = vn->dev;
@@ -323,8 +338,7 @@ static void dcache_invalidate(struct vnode *dir, const char *name)
         struct dcache_entry *e = &dcache_pool[idx];
         if (e->valid && e->dir == dir && e->name_len == len && strcmp(e->name, name) == 0) {
             *pp = e->next;
-            e->valid = false;
-            e->next = -1;
+            dcache_push_free_locked(idx);
             dcache_entries--;
             dcache_invalidations++;
             break;
@@ -348,8 +362,7 @@ static void dcache_invalidate_vnode(const struct vnode *vn)
             struct dcache_entry *e = &dcache_pool[idx];
             if (e->valid && (e->dir == vn || e->vn == vn)) {
                 *pp = e->next;
-                e->valid = false;
-                e->next = -1;
+                dcache_push_free_locked(idx);
                 dcache_entries--;
                 dcache_invalidations++;
             } else {
@@ -371,8 +384,7 @@ static void dcache_invalidate_fs(uint32_t dev, uint32_t fsid)
             struct dcache_entry *e = &dcache_pool[idx];
             if (e->valid && e->dev == dev && e->fsid == fsid) {
                 *pp = e->next;
-                e->valid = false;
-                e->next = -1;
+                dcache_push_free_locked(idx);
                 dcache_entries--;
                 dcache_invalidations++;
             } else {
@@ -496,37 +508,56 @@ bool vfs_cache_page_clean_locked(const struct vnode *vn, size_t index, paddr_t p
            !c->dirty[index];
 }
 
+static bool vnode_try_get(struct vnode *vn)
+{
+    int cur = __atomic_load_n(&vn->refcount, __ATOMIC_RELAXED);
+    while (cur > 0) {
+        if (__atomic_compare_exchange_n(&vn->refcount, &cur, cur + 1, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Least recently used file, other than those in `skip`, with a page that `want` accepts; it is
 // returned referenced.
 static struct vnode *reclaim_candidate(bool (*want)(const struct page_cache *, size_t), const struct vnode *self,
                                        const struct vnode *const *skip, int nskip)
 {
-    struct vnode *cand = NULL;
-    uint64_t best_lru = 0xffffffffffffffffULL;
-    spin_lock(&page_cache_lock);
-    for (struct page_cache *c = caches; c; c = c->next) {
-        if (!c->vn || c->vn == self || c->used == 0 || c->last_used >= best_lru ||
-            __atomic_load_n(&c->vn->refcount, __ATOMIC_RELAXED) <= 0) {
-            continue;
+    for (;;) {
+        struct vnode *cand = NULL;
+        uint64_t best_lru = 0xffffffffffffffffULL;
+        spin_lock(&page_cache_lock);
+        for (struct page_cache *c = caches; c; c = c->next) {
+            if (!c->vn || c->vn == self || c->used == 0 || c->last_used >= best_lru ||
+                __atomic_load_n(&c->vn->refcount, __ATOMIC_RELAXED) <= 0) {
+                continue;
+            }
+            bool skipped = false;
+            for (int k = 0; k < nskip && !skipped; k++) {
+                skipped = skip[k] == c->vn;
+            }
+            bool has = false;
+            for (size_t i = 0; !skipped && i < c->slots && !has; i++) {
+                has = want(c, i);
+            }
+            if (has) {
+                best_lru = c->last_used;
+                cand = c->vn;
+            }
         }
-        bool skipped = false;
-        for (int k = 0; k < nskip && !skipped; k++) {
-            skipped = skip[k] == c->vn;
+        if (!cand) {
+            spin_unlock(&page_cache_lock);
+            return NULL;
         }
-        bool has = false;
-        for (size_t i = 0; !skipped && i < c->slots && !has; i++) {
-            has = want(c, i);
+        if (vnode_try_get(cand)) {
+            spin_unlock(&page_cache_lock);
+            return cand;
         }
-        if (has) {
-            best_lru = c->last_used;
-            cand = c->vn;
-        }
+        // cand dropped to zero concurrently; retry the scan.
+        spin_unlock(&page_cache_lock);
     }
-    if (cand) {
-        vnode_get(cand);
-    }
-    spin_unlock(&page_cache_lock);
-    return cand;
 }
 
 // Pages a file being read keeps around where it reads: reclaiming its own cache, the caller
@@ -1397,6 +1428,11 @@ static int rename_locked(struct walk *from, struct walk *to, bool no_replace)
     }
     err = from->dir->ops->remove(from->dir, from->last);
     if (err != 0) {
+        if (dst) {
+            (void)to->dir->ops->replace(to->dir, to->last, dst);
+        } else if (to->dir->ops->remove) {
+            (void)to->dir->ops->remove(to->dir, to->last);
+        }
         return err;
     }
     dcache_invalidate(from->dir, from->last);
