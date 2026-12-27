@@ -886,40 +886,50 @@ vitra_result vt_virgl_run_pass(vitra_device *dev, vt_pass *p)
         emit(g, pd->clear_stencil);
     }
 
-    // Draws
+    // Draws. A run of draws with the same pipeline or viewport binds it once
+    struct vt_virgl_pipe *bound = NULL;
+    float bound_vp[6] = {0};
+    bool vp_bound = false;
     for (uint32_t i = 0; i < p->ndraws; i++) {
         const vt_draw *dr = &p->draws[i];
         struct vt_virgl_pipe *gp = ensure_pipe(g, dr->pipeline);
         if (!gp) return VITRA_ERROR_DEVICE_LOST;
 
         // Bind pipeline objects
-        if (!cmd_reserve(g, 18)) return VITRA_ERROR_DEVICE_LOST;
-        emit(g, VIRGL_CMD0(VIRGL_CCMD_BIND_OBJECT, VIRGL_OBJECT_BLEND, 1));
-        emit(g, gp->blend_h);
-        emit(g, VIRGL_CMD0(VIRGL_CCMD_BIND_OBJECT, VIRGL_OBJECT_RASTERIZER, 1));
-        emit(g, gp->rs_h);
-        emit(g, VIRGL_CMD0(VIRGL_CCMD_BIND_OBJECT, VIRGL_OBJECT_DSA, 1));
-        emit(g, gp->dsa_h);
-        emit(g, VIRGL_CMD0(VIRGL_CCMD_BIND_OBJECT, VIRGL_OBJECT_VERTEX_ELEMENTS, 1));
-        emit(g, gp->ve_h);
-        emit(g, VIRGL_CMD0(VIRGL_CCMD_BIND_SHADER, 0, 2));
-        emit(g, gp->vs_h);
-        emit(g, PIPE_SHADER_VERTEX);
-        emit(g, VIRGL_CMD0(VIRGL_CCMD_BIND_SHADER, 0, 2));
-        emit(g, gp->fs_h);
-        emit(g, PIPE_SHADER_FRAGMENT);
+        if (gp != bound) {
+            bound = gp;
+            if (!cmd_reserve(g, 18)) return VITRA_ERROR_DEVICE_LOST;
+            emit(g, VIRGL_CMD0(VIRGL_CCMD_BIND_OBJECT, VIRGL_OBJECT_BLEND, 1));
+            emit(g, gp->blend_h);
+            emit(g, VIRGL_CMD0(VIRGL_CCMD_BIND_OBJECT, VIRGL_OBJECT_RASTERIZER, 1));
+            emit(g, gp->rs_h);
+            emit(g, VIRGL_CMD0(VIRGL_CCMD_BIND_OBJECT, VIRGL_OBJECT_DSA, 1));
+            emit(g, gp->dsa_h);
+            emit(g, VIRGL_CMD0(VIRGL_CCMD_BIND_OBJECT, VIRGL_OBJECT_VERTEX_ELEMENTS, 1));
+            emit(g, gp->ve_h);
+            emit(g, VIRGL_CMD0(VIRGL_CCMD_BIND_SHADER, 0, 2));
+            emit(g, gp->vs_h);
+            emit(g, PIPE_SHADER_VERTEX);
+            emit(g, VIRGL_CMD0(VIRGL_CCMD_BIND_SHADER, 0, 2));
+            emit(g, gp->fs_h);
+            emit(g, PIPE_SHADER_FRAGMENT);
+        }
 
         // Viewport (matches clip.c: Y flipped down, depth [zmin, zmax])
         const float *vp = dr->viewport;
-        if (!cmd_reserve(g, 8)) return VITRA_ERROR_DEVICE_LOST;
-        emit(g, VIRGL_CMD0(VIRGL_CCMD_SET_VIEWPORT_STATE, 0, 7));
-        emit(g, 0u);
-        emit(g, f2u(vp[2] * 0.5f));
-        emit(g, f2u(-vp[3] * 0.5f));
-        emit(g, f2u(vp[5] - vp[4]));
-        emit(g, f2u(vp[0] + vp[2] * 0.5f));
-        emit(g, f2u(vp[1] + vp[3] * 0.5f));
-        emit(g, f2u(vp[4]));
+        if (!vp_bound || memcmp(bound_vp, vp, sizeof(bound_vp)) != 0) {
+            vp_bound = true;
+            memcpy(bound_vp, vp, sizeof(bound_vp));
+            if (!cmd_reserve(g, 8)) return VITRA_ERROR_DEVICE_LOST;
+            emit(g, VIRGL_CMD0(VIRGL_CCMD_SET_VIEWPORT_STATE, 0, 7));
+            emit(g, 0u);
+            emit(g, f2u(vp[2] * 0.5f));
+            emit(g, f2u(-vp[3] * 0.5f));
+            emit(g, f2u(vp[5] - vp[4]));
+            emit(g, f2u(vp[0] + vp[2] * 0.5f));
+            emit(g, f2u(vp[1] + vp[3] * 0.5f));
+            emit(g, f2u(vp[4]));
+        }
 
         // Scissor & stencil ref & blend constant
         if (!cmd_reserve(g, 11)) return VITRA_ERROR_DEVICE_LOST;
