@@ -4,6 +4,7 @@
 #include "socket.h"
 #include "kernel.h"
 #include "mm.h"
+#include "port.h"
 #include "proc.h"
 #include "syscall.h"
 #include "trap.h"
@@ -436,6 +437,10 @@ static int add_files(struct socket_msg *m, const int32_t *fds, size_t count)
         struct file *f = proc_fd_ref(fds[i]);
         if (!f) {
             return -EBADF;
+        }
+        if (port_is_receive_right(f)) {
+            vfs_close(f);
+            return -EINVAL; // Receive rights move only by fork and exec (docs/ports.md)
         }
         m->files[m->nfiles++] = f;
     }

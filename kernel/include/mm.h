@@ -127,6 +127,9 @@ long mm_mremap(struct mm *mm, vaddr_t addr, size_t old_len, size_t new_len, int 
 long mm_msync(struct mm *mm, vaddr_t addr, size_t len);
 long mm_madvise(struct mm *mm, vaddr_t addr, size_t len, int advice);
 vaddr_t mm_brk(struct mm *mm, vaddr_t new_brk);
+// Port messages (kernel/proc/port.c): take private anonymous pages copy-on-write, and map them
+int mm_take_pages(struct mm *mm, vaddr_t va, size_t len, paddr_t *pages, bool unmap);
+int mm_give_pages(struct mm *mm, const paddr_t *pages, size_t n, vaddr_t *out);
 
 // Kernel Heap Allocator
 void kheap_init(void);

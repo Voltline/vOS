@@ -128,6 +128,8 @@ static inline uint64_t arch_syscall_arg(const struct trap_frame *f, int n)
     return ((const uint64_t *)(const void *)&f->a0)[n];
 }
 static inline void arch_syscall_set_arg0(struct trap_frame *f, uint64_t v) { f->a0 = v; }
+// Argument register `n` (0..5) as the caller sees it after the call: port_recv_short() returns words there
+static inline void arch_syscall_set_arg(struct trap_frame *f, int n, uint64_t v) { ((uint64_t *)(void *)&f->a0)[n] = v; }
 static inline uint64_t arch_syscall_ret(const struct trap_frame *f) { return f->a0; }
 static inline void arch_syscall_set_ret(struct trap_frame *f, uint64_t v) { f->a0 = v; }
 

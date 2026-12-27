@@ -1923,3 +1923,102 @@ size_t mm_proc_status(char *buf, size_t cap)
     put_c(buf, cap, &len, '\n');
     return len;
 }
+
+// ===== Pages carried by port messages =====
+
+// Take the pages of [va, va + len) for a message: the range must be private anonymous memory.
+// Each page is faulted in, made read-only (so that whichever side writes first copies it), and
+// referenced into `pages`. With `unmap` the range is then unmapped from this address space.
+int mm_take_pages(struct mm *mm, vaddr_t va, size_t len, paddr_t *pages, bool unmap)
+{
+    if (len == 0 || va % PAGE_SIZE != 0 || len % PAGE_SIZE != 0 || !user_range_ok(va, len)) {
+        return -EINVAL;
+    }
+    size_t n = len / PAGE_SIZE, got = 0;
+    int err = 0;
+    mutex_lock(&mm->lock);
+    for (; got < n; got++) {
+        vaddr_t a = va + got * PAGE_SIZE;
+        struct vma *v = find_vma(mm, a);
+        if (!v || v->vn || v->shared || !(v->prot & PROT_READ) || v->start == USER_SIGTRAMP_VA) {
+            err = -EINVAL;
+            break;
+        }
+        uint64_t *pte = NULL;
+        for (int tries = 0; tries < 2 && !pte; tries++) {
+            uint64_t *l1e = pte_l1_walk(mm->root_pt, a, false);
+            if (l1e && l1_is_huge(*l1e) && !split_huge_pte(mm, l1e, true)) {
+                break;
+            }
+            pte = pte_walk(mm->root_pt, a, false);
+            if (!pte || *pte == 0) {
+                pte = NULL;
+                int code = 0;
+                if (tries == 1 || fault_locked(mm, a, PROT_READ, &code) != 0) {
+                    break;
+                }
+            }
+        }
+        if (!pte) {
+            err = -ENOMEM;
+            break;
+        }
+        paddr_t pa = pte_pa(*pte);
+        if (pte_flags(*pte) & PTE_W) {
+            *pte = pte_make(pa, pte_flags(*pte) & ~(PTE_W | PTE_D));
+        }
+        page_get(pa);
+        pages[got] = pa;
+    }
+    flush_tlb(mm);
+    if (err == 0 && unmap) {
+        unmap_locked(mm, va, va + len);
+    }
+    mutex_unlock(&mm->lock);
+    if (err != 0) {
+        while (got > 0) {
+            free_page(pages[--got]);
+        }
+    }
+    return err;
+}
+
+// Map `n` pages taken by mm_take_pages() at a free address, private and read-write, copy-on-write
+// while another holder shares them. The references in `pages` pass to the mapping, or are dropped
+// on failure.
+int mm_give_pages(struct mm *mm, const paddr_t *pages, size_t n, vaddr_t *out)
+{
+    int err = 0;
+    size_t mapped = 0;
+    mutex_lock(&mm->lock);
+    vaddr_t va = as_limit_ok(mm, n) ? find_gap(mm, n * PAGE_SIZE) : 0;
+    if (va == 0) {
+        err = -ENOMEM;
+    } else {
+        struct vma t = {.start = va, .end = va + n * PAGE_SIZE, .prot = PROT_READ | PROT_WRITE, .may_write = true};
+        t.file_end = t.end;
+        err = map_locked(mm, &t);
+    }
+    for (; err == 0 && mapped < n; mapped++) {
+        uint64_t *pte = pte_walk(mm->root_pt, va + mapped * PAGE_SIZE, true);
+        if (!pte) {
+            unmap_locked(mm, va, va + n * PAGE_SIZE); // Drops the pages mapped so far
+            err = -ENOMEM;
+            break;
+        }
+        set_pte(mm, pte, make_pte(pages[mapped], PROT_READ | PROT_WRITE, false));
+        mm->resident_pages++;
+    }
+    if (mm->resident_pages > mm->peak_resident) {
+        mm->peak_resident = mm->resident_pages;
+    }
+    mutex_unlock(&mm->lock);
+    if (err != 0) {
+        for (size_t i = mapped; i < n; i++) {
+            free_page(pages[i]);
+        }
+        return err;
+    }
+    *out = va;
+    return 0;
+}

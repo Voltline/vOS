@@ -218,6 +218,15 @@ struct trap_frame;
 #define SYS_vos_spawn_ex    401
 
 // vOS Capsicum capability descriptors (Phase 24 step 8)
+#define SYS_port_create      500 // Ports (docs/ports.md)
+#define SYS_port_send_right  501
+#define SYS_port_send        502
+#define SYS_port_recv        503
+#define SYS_port_call        504
+#define SYS_port_send_short  505
+#define SYS_port_recv_short  506
+#define SYS_port_publish     507
+#define SYS_port_lookup      508
 #define SYS_cap_enter        410
 #define SYS_cap_getmode      411
 #define SYS_cap_rights_limit 412

@@ -3,6 +3,7 @@
 
 #include "epoll.h"
 #include "io_uring.h"
+#include "port.h"
 #include "syscall.h"
 #include "smp.h"
 #include "kernel.h"
@@ -3225,6 +3226,19 @@ void syscall_dispatch(struct trap_frame *f)
     case SYS_vos_spawn_ex:
         ret = sys_vos_spawn_common((vaddr_t)a0, (vaddr_t)a1, (vaddr_t)a2);
         break;
+    case SYS_port_create:
+    case SYS_port_send_right:
+    case SYS_port_send:
+    case SYS_port_recv:
+    case SYS_port_call:
+    case SYS_port_send_short:
+    case SYS_port_recv_short:
+    case SYS_port_publish:
+    case SYS_port_lookup: {
+        const uint64_t args[6] = {a0, a1, a2, a3, a4, a5};
+        ret = sys_port(sysno, args, f);
+        break;
+    }
     case SYS_cap_enter:
         ret = sys_cap_enter();
         break;

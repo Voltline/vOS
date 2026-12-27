@@ -74,6 +74,7 @@ static inline void arch_context_init(struct cpu_context *c, void (*entry)(void),
 static inline long arch_syscall_nr(const struct trap_frame *f) { return (long)f->x[8]; }
 static inline uint64_t arch_syscall_arg(const struct trap_frame *f, int n) { return f->x[n]; }
 static inline void arch_syscall_set_arg0(struct trap_frame *f, uint64_t v) { f->x[0] = v; }
+static inline void arch_syscall_set_arg(struct trap_frame *f, int n, uint64_t v) { f->x[n] = v; }
 static inline uint64_t arch_syscall_ret(const struct trap_frame *f) { return f->x[0]; }
 static inline void arch_syscall_set_ret(struct trap_frame *f, uint64_t v) { f->x[0] = v; }
 

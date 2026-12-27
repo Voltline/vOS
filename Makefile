@@ -88,6 +88,7 @@ USER_ASID_TEST_ELF  := $(BUILD_DIR)/user_asid_test.elf
 USER_HUGE_TEST_ELF  := $(BUILD_DIR)/user_huge_test.elf
 USER_OOM_TEST_ELF   := $(BUILD_DIR)/user_oom_test.elf
 USER_CAP_TEST_ELF   := $(BUILD_DIR)/user_cap_test.elf
+USER_PORT_TEST_ELF  := $(BUILD_DIR)/user_port_test.elf
 USER_GPU3D_TEST_ELF := $(BUILD_DIR)/user_gpu3d_test.elf
 VOS_CAP_FFI_OBJ     := $(BUILD_DIR)/vos_cap_ffi.o
 USER_BLK_TEST_ELF   := $(BUILD_DIR)/user_blk_test.elf
@@ -241,6 +242,7 @@ KERNEL_C_SRCS := \
 	$(KERNEL_DIR)/proc/ptrace.c \
 	$(KERNEL_DIR)/proc/ipc.c \
 	$(KERNEL_DIR)/proc/timer.c \
+	$(KERNEL_DIR)/proc/port.c \
 	$(KERNEL_DIR)/proc/elf.c \
 	$(KERNEL_DIR)/fs/vfs.c \
 	$(KERNEL_DIR)/fs/vfs_disk.c \
@@ -325,6 +327,7 @@ USER_ELFS := \
 	$(USER_HUGE_TEST_ELF) \
 	$(USER_OOM_TEST_ELF) \
 	$(USER_CAP_TEST_ELF) \
+	$(USER_PORT_TEST_ELF) \
 	$(USER_GPU3D_TEST_ELF) \
 	$(USER_BLK_TEST_ELF) \
 	$(USER_JOURNAL_TEST_ELF) \
@@ -583,6 +586,10 @@ $(USER_OOM_TEST_ELF): $(USER_DIR)/apps/oom_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -o $@
 
 $(USER_CAP_TEST_ELF): $(USER_DIR)/apps/cap_test.c $(USER_DIR)/include/vos_cap.h $(MUSL_LIBC) $(BUILTINS_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I$(USER_DIR)/include $< -o $@
+
+$(USER_PORT_TEST_ELF): $(USER_DIR)/apps/port_test.c $(USER_DIR)/include/vos_port.h $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I$(USER_DIR)/include $< -o $@
 
@@ -1006,6 +1013,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /usr/vos/bin/huge_test=$(USER_HUGE_TEST_ELF) \
 		--file /usr/vos/bin/oom_test=$(USER_OOM_TEST_ELF) \
 		--file /usr/vos/bin/cap_test=$(USER_CAP_TEST_ELF) \
+		--file /usr/vos/bin/port_test=$(USER_PORT_TEST_ELF) \
 		--file /usr/vos/bin/gpu3d_test=$(USER_GPU3D_TEST_ELF) \
 		--file /usr/vos/bin/blk_test=$(USER_BLK_TEST_ELF) \
 		--file /usr/vos/bin/journal_test=$(USER_JOURNAL_TEST_ELF) \
