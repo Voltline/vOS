@@ -51,7 +51,8 @@ echo "==> Cross-compiling ${#SRCS[@]} vLang runtime modules for vOS RV64"
 OBJS=()
 for src in "${SRCS[@]}"; do
     obj="${OBJ_DIR}/${src%.c}.o"
-    "${VOS_CC}" -O2 -D_POSIX_C_SOURCE=200809L -I"${RUNTIME_DIR}" -c "${RUNTIME_DIR}/${src}" -o "${obj}"
+    # VLANG_VOS: the spawn pool uses the kernel workqueue and per-task QoS (docs/workqueue.md)
+    "${VOS_CC}" -O2 -D_POSIX_C_SOURCE=200809L -DVLANG_VOS -I"${RUNTIME_DIR}" -c "${RUNTIME_DIR}/${src}" -o "${obj}"
     OBJS+=("${obj}")
 done
 

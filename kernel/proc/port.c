@@ -6,6 +6,8 @@
 #include "mm.h"
 #include "port.h"
 #include "proc.h"
+#include "proc_internal.h"
+#include "qos.h"
 #include "syscall.h"
 #include "trap.h"
 #include "vfs.h"
@@ -23,6 +25,7 @@ struct kmsg {
     paddr_t *pages;
     size_t npages;
     int32_t pid, uid, gid;
+    uint8_t qos; // The sender's effective QoS class, which a request lends its receiver
     struct port_post *post; // A post's own message: never freed by the queue
     uint8_t data[];
 };
@@ -53,12 +56,78 @@ struct right {
     enum right_kind kind;
     struct port *port;
     bool spent; // Send-once: used
+    // Send-once: the thread that received the request this right answers, which runs at least at
+    // the requester's QoS class until the right is used or closed. Under proc_lock.
+    struct process *boosted;
+    int boosted_tid;
+    uint8_t boost_qos;
 };
+
+// For /proc/vos/ports
+static uint64_t stat_calls, stat_handoffs, stat_boosts;
 
 static struct spinlock names_lock = SPINLOCK_INIT("port_names");
 static struct port *named;
 
 static const struct vnode_ops receive_ops, send_ops;
+
+// Receivers wait on a channel of their own, so that a send wakes a receiver and not a sender
+// waiting for room (which waits on the port itself, as pollers do)
+static const void *recv_chan(const struct port *port)
+{
+    return &port->head;
+}
+
+// Something a receiver waits for happened: a message, the last sender gone, the port destroyed.
+// With `handoff`, the sender is about to give up its hart (it waits for the answer, or it has
+// just answered), so a waiting receiver is handed it directly (sched_handoff_locked).
+static void wake_receivers(struct port *port, bool handoff)
+{
+    spin_lock(&proc_lock);
+    if (handoff) {
+        if (sched_handoff_locked((uint64_t)(uintptr_t)recv_chan(port)) == 2) {
+            __atomic_add_fetch(&stat_handoffs, 1, __ATOMIC_RELAXED);
+        }
+    } else {
+        sched_wakeup_locked((uint64_t)(uintptr_t)recv_chan(port));
+    }
+    sched_wakeup_io_locked(port);
+    spin_unlock(&proc_lock);
+}
+
+// The request a send-once right answers lends the receiving thread its QoS class, until the
+// right is used or closed
+static void boost(struct right *once, int qos)
+{
+    if (qos <= QOS_UNSPECIFIED) {
+        return;
+    }
+    struct process *p = proc_current();
+    spin_lock(&proc_lock);
+    if (once->boost_qos == 0) {
+        once->boosted = p;
+        once->boosted_tid = p->pid;
+        once->boost_qos = (uint8_t)qos;
+        sched_qos_override_add_locked(p, qos);
+        __atomic_add_fetch(&stat_boosts, 1, __ATOMIC_RELAXED);
+    }
+    spin_unlock(&proc_lock);
+}
+
+static void unboost(struct right *once)
+{
+    spin_lock(&proc_lock);
+    if (once->boost_qos != 0) {
+        // Unless the thread has exited (its overrides went with it) and its slot was reused
+        struct process *p = proc_find_task_locked(once->boosted_tid);
+        if (p == once->boosted) {
+            sched_qos_override_remove_locked(p, once->boost_qos);
+        }
+        once->boost_qos = 0;
+        once->boosted = NULL;
+    }
+    spin_unlock(&proc_lock);
+}
 
 // ===== Objects =====
 
@@ -137,7 +206,7 @@ static void port_destroy(struct port *port)
     }
     port->head = port->tail = NULL;
     port->count = 0;
-    proc_wakeup_io(port);
+    wake_receivers(port, false);
     spin_unlock(&port->lock);
     kmsg_free_list(queued);
     port_put(port);
@@ -170,9 +239,12 @@ static void right_release(struct vnode *vn)
     if (r->kind == RIGHT_RECEIVE) {
         port_destroy(r->port);
     } else {
+        if (r->kind == RIGHT_ONCE) {
+            unboost(r);
+        }
         spin_lock(&r->port->lock);
         r->port->senders--;
-        proc_wakeup_io(r->port); // The receiver may now see no senders
+        wake_receivers(r->port, false); // The receiver may now see no senders
         spin_unlock(&r->port->lock);
         port_put(r->port);
     }
@@ -273,6 +345,7 @@ static void stamp(struct kmsg *m)
     m->pid = p->tgid;
     m->uid = (int32_t)p->group->euid;
     m->gid = (int32_t)p->group->egid;
+    m->qos = (uint8_t)sched_qos_effective(p);
 }
 
 // Build a message from a user's port_msg. `reply_va` of a port_call() is not read here.
@@ -323,8 +396,9 @@ static int build(const struct port_msg *um, struct kmsg **out)
     return 0;
 }
 
-// Queue `m` on the port of `r`, waiting for room. On failure the caller still owns `m`.
-static int enqueue(struct right *r, struct kmsg *m, int flags, uint64_t deadline)
+// Queue `m` on the port of `r`, waiting for room. On failure the caller still owns `m`. An answer
+// (through a send-once right) and the request of a port_call() hand a waiting receiver the hart.
+static int enqueue(struct right *r, struct kmsg *m, int flags, uint64_t deadline, bool call)
 {
     struct port *port = r->port;
     int err = 0;
@@ -352,7 +426,10 @@ static int enqueue(struct right *r, struct kmsg *m, int flags, uint64_t deadline
         }
         port->tail = m;
         port->count++;
-        proc_wakeup_io(port);
+        if (r->kind == RIGHT_ONCE) {
+            unboost(r); // Answered: the receiver goes back to its own class
+        }
+        wake_receivers(port, call || r->kind == RIGHT_ONCE);
     }
     spin_unlock(&port->lock);
     return err;
@@ -393,7 +470,7 @@ static long port_send(int fd, vaddr_t msg_va, int flags, uint64_t timeout_ns)
     struct kmsg *m = NULL;
     int err = build(&um, &m);
     if (err == 0 && (err = take_reply(um.reply, m)) == 0) {
-        err = enqueue(r, m, flags | file_flags(f), deadline_of(timeout_ns));
+        err = enqueue(r, m, flags | file_flags(f), deadline_of(timeout_ns), false);
     }
     if (err != 0) {
         if (m) {
@@ -429,7 +506,7 @@ static long port_send_short(int fd, uint32_t id, const uint64_t w[4])
     m->size = PORT_SHORT_SIZE;
     memcpy(m->data, w, PORT_SHORT_SIZE);
     stamp(m);
-    int err = enqueue(r, m, file_flags(f), 0);
+    int err = enqueue(r, m, file_flags(f), 0, false);
     if (err != 0) {
         kmsg_free(m);
         return err;
@@ -492,7 +569,7 @@ static int dequeue(struct port *port, const struct port_msg *um, bool want_short
             err = -EAGAIN;
             break;
         }
-        int e = proc_sleep(port, &port->lock, deadline, true);
+        int e = proc_sleep(recv_chan(port), &port->lock, deadline, true);
         if (e != 0) {
             err = e == -ETIMEDOUT ? -ETIMEDOUT : deadline != 0 ? -EINTR : -ERESTARTSYS;
             break;
@@ -508,6 +585,9 @@ static int deliver(struct kmsg *m, struct port_msg *um, vaddr_t msg_va, int flag
 {
     struct process *p = proc_current();
     uint8_t fd_flags = (flags & PORT_RECV_CLOEXEC) ? FD_CLOEXEC : 0;
+    if (m->reply) {
+        boost(right_of(m->reply), m->qos); // A request: serve it at the requester's class
+    }
     int err = to_user(um->data, m->data, m->size) ? 0 : -EFAULT;
     int32_t fds[PORT_FDS_MAX];
     int installed = 0;
@@ -644,7 +724,8 @@ static long port_call(int fd, vaddr_t req_va, vaddr_t reply_va, uint64_t timeout
     __atomic_add_fetch(&rp->refs, 1, __ATOMIC_RELAXED); // For the send-once right
     struct right *once = right_new(rp, RIGHT_ONCE);
     m->reply = vfs_file_from_vnode(&once->vn, O_RDWR);
-    err = enqueue(r, m, file_flags(f), deadline);
+    __atomic_add_fetch(&stat_calls, 1, __ATOMIC_RELAXED);
+    err = enqueue(r, m, file_flags(f), deadline, true);
     if (err != 0) {
         kmsg_free(m); // Drops the send-once right
         port_destroy(rp);
@@ -812,7 +893,7 @@ void port_post_fire(struct port_post *pp, uint64_t bits)
         port->tail = m;
         port->count++;
         pp->queued = true;
-        proc_wakeup_io(port);
+        wake_receivers(port, false);
     }
     spin_unlock(&port->lock);
 }
@@ -843,7 +924,7 @@ void port_post_free(struct port_post *pp)
         pp->queued = false;
     }
     port->senders--;
-    proc_wakeup_io(port);
+    wake_receivers(port, false);
     spin_unlock(&port->lock);
     kfree(pp->msg);
     kfree(pp);
@@ -899,4 +980,34 @@ long sys_port(long nr, const uint64_t a[6], struct trap_frame *frame)
     default:
         return -ENOSYS;
     }
+}
+
+static void put_stat(char *buf, size_t cap, size_t *len, const char *name, uint64_t v)
+{
+    char digits[21];
+    int n = 0;
+    do {
+        digits[n++] = (char)('0' + v % 10);
+        v /= 10;
+    } while (v);
+    for (const char *c = name; *c && *len + 1 < cap; c++) {
+        buf[(*len)++] = *c;
+    }
+    while (n > 0 && *len + 1 < cap) {
+        buf[(*len)++] = digits[--n];
+    }
+    if (*len + 1 < cap) {
+        buf[(*len)++] = '\n';
+    }
+}
+
+// Calls made, requests whose receiver was handed the caller's hart (and answers handed back),
+// and requests that lent their receiver a QoS class
+size_t port_proc_status(char *buf, size_t cap)
+{
+    size_t len = 0;
+    put_stat(buf, cap, &len, "calls ", __atomic_load_n(&stat_calls, __ATOMIC_RELAXED));
+    put_stat(buf, cap, &len, "handoffs ", __atomic_load_n(&stat_handoffs, __ATOMIC_RELAXED));
+    put_stat(buf, cap, &len, "boosts ", __atomic_load_n(&stat_boosts, __ATOMIC_RELAXED));
+    return len;
 }

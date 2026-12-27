@@ -16,6 +16,9 @@ extern int proc_last_pid;
 void sched_switch_locked(void);
 void sched_wake_locked(struct process *p, int reason);
 void sched_wakeup_locked(uint64_t chan);
+// Wake the first waiter on `chan` to run next on this hart (port calls): 0 if none waited, 1 if
+// it was woken as usual, 2 if it was handed this hart
+int sched_handoff_locked(uint64_t chan);
 void sched_wakeup_io_locked(const void *chan);
 void sched_deadline_locked(uint64_t deadline); // Interrupt at `deadline` at the latest
 int sched_sleep_locked(uint64_t chan, uint64_t deadline, bool intr);

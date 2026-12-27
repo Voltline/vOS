@@ -87,10 +87,25 @@ without limit. `flags` may hold `PORT_NONBLOCK` and, on receipt, `PORT_RECV_CLOE
 - Errors: `EBADF` (not a right of the needed kind), `EPIPE`, `EAGAIN`, `ETIMEDOUT`, `EINTR`,
   `EMSGSIZE`, `EINVAL`, `EFAULT`, `ENOMEM`.
 
+## Scheduling
+
+- **QoS inheritance.** Every message carries its sender's effective QoS class
+  ([qos.md](qos.md)). A request (a message with a reply right, as `port_call()` sends) lends it to
+  the thread that receives it: that thread runs at least at the requester's class until the reply
+  right is used or closed, then goes back to its own. So a background server answering an
+  interactive client works in the interactive band meanwhile. A request still queued lends
+  nothing yet.
+- **Direct handoff.** `port_call()` gives up its hart as soon as it has sent the request, and a
+  server thread waiting in `port_recv()` is handed it: woken into the caller's hart queue and run
+  next there, with no other hart woken and no inter-processor interrupt. The answer, sent through
+  the send-once right while the caller waits, hands the hart back the same way. This applies when
+  both threads are ordinary (not real-time) and the woken one may run on that hart; otherwise it
+  is woken as usual. A call round trip went from about 4.9 to 1.8 microseconds (AArch64 under
+  HVF, `port_test`).
+- `/proc/vos/ports` counts `calls`, `handoffs`, and `boosts` (requests that lent a class).
+
 ## Later
 
-- The **direct handoff** fast path for `port_call()` (switch straight to the receiving thread and
-  back, Phase 27 stage 3) and QoS inheritance for requests, after per-thread QoS lands.
 - Moving receive rights in messages, if a use appears, with a collector for cycles.
 
 User space: `<vos/port.h>` declares the calls and the structure; `user/apps/port_test.c` tests them.

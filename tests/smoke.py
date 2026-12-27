@@ -229,9 +229,9 @@ PERSIST_REQUIRED = [
     "[TEST] kernel: PASS",
 ]
 
-KERNEL_COMMANDS = ["kernel_test", "simd_test", "cap_test", "port_test", "drv_test service", "drv_test device", "launchd_test", "wq_test", "uring_test", "regress_test", "exit"]
+KERNEL_COMMANDS = ["kernel_test", "simd_test", "cap_test", "port_test", "drv_test service", "drv_test device", "launchd_test", "wq_test", "pool_test", "uring_test", "regress_test", "exit"]
 KERNEL_REQUIRED = ["[TEST] kernel_test: PASS", "[TEST] simd_test: PASS", "[TEST] cap_test: PASS",
-                   "[TEST] port_test: PASS", "[TEST] drv_test service: PASS", "[TEST] drv_test device: PASS", "[TEST] launchd_test: PASS", "[TEST] wq_test: PASS",
+                   "[TEST] port_test: PASS", "[TEST] drv_test service: PASS", "[TEST] drv_test device: PASS", "[TEST] launchd_test: PASS", "[TEST] wq_test: PASS", "[TEST] pool_test: PASS",
                    "[TEST] uring_test: PASS", "io_uring:", "[TEST] regress_test: PASS"]
 
 # Vitra, the software 3D renderer (docs/vitra-plan.md): its unit tests with the default worker

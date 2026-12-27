@@ -42,6 +42,7 @@ struct file;
 struct trap_frame;
 bool port_is_receive_right(const struct file *f);
 long sys_port(long nr, const uint64_t a[6], struct trap_frame *frame);
+size_t port_proc_status(char *buf, size_t len); // /proc/vos/ports
 
 // Posts: a short message that kernel code, an interrupt handler included, sends again and again
 // to the port of send right `fd` (docs/drivers.md). Firing queues it once; until it is received,

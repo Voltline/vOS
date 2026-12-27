@@ -721,7 +721,17 @@ void sched_switch_locked(void)
             prev->yielded = false;
         }
     }
-    struct process *next = pick_locked(h);
+    // A thread handed this hart (sched_handoff_locked) runs first, if it still waits here and
+    // no real-time thread does
+    struct process *next = c->handoff;
+    c->handoff = NULL;
+    if (next && (next->rq_hart != (int)h + 1 || next->state != PROC_RUNNABLE || !fair(next) ||
+                 !pickable(next, h) || runqs[h].nr_rt != 0)) {
+        next = NULL;
+    }
+    if (!next) {
+        next = pick_locked(h);
+    }
     if (!next && steal_locked(h, 1)) {
         next = pick_locked(h);
     }
@@ -889,7 +899,7 @@ bool proc_run_one(void)
 
 // Make a process runnable and put it in a hart's queue; that hart switches to it at once if
 // it is parked or runs something that should wait.
-void sched_wake_locked(struct process *p, int reason)
+static void wake_prepare_locked(struct process *p, int reason)
 {
     waitq_remove(p);
     timed_remove(p);
@@ -901,9 +911,41 @@ void sched_wake_locked(struct process *p, int reason)
         wq_on_wake_locked(p);
     }
     TRACE(TRACE_WAKE, p->pid, p->tgid, reason);
+}
+
+void sched_wake_locked(struct process *p, int reason)
+{
+    wake_prepare_locked(p, reason);
     if (p->rq_hart == 0 && !on_hart(p)) {
         enqueue_locked(p); // A thread still on its hart goes back in a queue as it switches
     }
+}
+
+// Wake the first thread waiting on `chan`, to run next on this hart, which the caller is about to
+// give up (it sleeps waiting for an answer, or has just answered). The woken thread goes in this
+// hart's queue, no other hart is woken, and the next switch here picks it before the others, as
+// long as both are ordinary threads and it may run here; otherwise it is woken as usual. This is
+// the direct handoff of port calls (docs/ports.md).
+int sched_handoff_locked(uint64_t chan)
+{
+    struct process *cur = proc_current();
+    for_each_waiter(q, next, chan) {
+        (void)next;
+        wake_prepare_locked(q, 0);
+        if (q->rq_hart != 0 || on_hart(q)) {
+            return 1;
+        }
+        if (!fair(q) || !fair(cur) || !may_run_here(q)) {
+            enqueue_locked(q);
+            return 1;
+        }
+        uint64_t h = smp_hartid();
+        place(q, h);
+        rq_add(q, h, false);
+        smp_cpu()->handoff = q;
+        return 2;
+    }
+    return 0;
 }
 
 void proc_sched_yield(void)

@@ -28,4 +28,13 @@ Numbers are in vOS's native range (same on RISC-V and AArch64):
 When a registered worker thread exits without unregistering, the kernel automatically removes it and
 rebalances concurrency if `running < target`.
 
-User space: `user/include/vos_wq.h`; tests: `user/apps/wq_test.c`.
+## vLang's spawn pool
+
+vLang's runtime, built for vOS (`-DVLANG_VOS` in `toolchain/build_vlangrt.sh`), runs `spawn` tasks on
+a workqueue with the CPU count as target. Its workers register and park on it when idle, and
+`spawn` wakes one with `WQ_CTL_WAKE`. A worker that blocks in any system call (a read, a port,
+a futex) brings a parked one in its place; while tasks are queued the runtime's monitor waits for
+`WQ_EV_BLOCK` and adds a worker at once when none is parked. Each task also runs at the QoS class
+its spawner requested ([qos.md](qos.md)). `pool_test` checks both.
+
+User space: `user/include/vos_wq.h`; tests: `user/apps/wq_test.c`, `user/apps/pool_test.c`.

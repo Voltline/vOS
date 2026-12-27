@@ -42,8 +42,9 @@ it and scheduling is exactly the old single-level EEVDF; Linux programs see no c
 unchanged: they get at most 950 ms of each second while an ordinary thread waits on the hart.
 The 50 ms left is shared by the bands present by their weights. PI futexes still raise only
 the real-time priority (`pi_boost`) of the owner, from real-time waiters; an ordinary waiter
-does not raise the owner's QoS. The override interface below is what QoS inheritance (for port
-requests, and later futexes) is meant to use.
+does not raise the owner's QoS. Port requests do lend their class: the thread that receives a
+request runs at least at the requester's effective class until it answers or drops the reply
+right ([ports.md](ports.md)). Futexes do not yet.
 
 Order of precedence: real-time priority (the larger of `rt_base` and `pi_boost`), then band
 (the larger of the requested class and the strongest override), then nice.
@@ -91,7 +92,7 @@ queue, which requeues it.
 
 ## Not done
 
-- QoS inheritance itself (ports, PI futexes): only the override interface.
+- QoS inheritance through futexes (PI or not); ports have it.
 - Throttling or I/O priority by class (macOS also throttles background I/O).
 - `SCHED_IDLE` still runs as `SCHED_OTHER`.
 

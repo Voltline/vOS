@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #include "vos_port.h"
+#include "vos_qos.h"
 
 #define CHECK(expr) do {                                                        \
     if (!(expr)) {                                                              \
@@ -267,6 +268,87 @@ static int test_call(void)
     return 0;
 }
 
+static uint64_t ports_stat(const char *name)
+{
+    FILE *f = fopen("/proc/vos/ports", "r");
+    char key[32];
+    unsigned long long v;
+    uint64_t found = 0;
+    while (f && fscanf(f, "%31s %llu", key, &v) == 2) {
+        if (strcmp(key, name) == 0) {
+            found = v;
+        }
+    }
+    if (f) {
+        fclose(f);
+    }
+    return found;
+}
+
+// 3b. A request lends its QoS class to the thread serving it until it is answered or dropped,
+// and a call hands the waiting server the caller's hart and back (docs/ports.md)
+static int test_call_qos(void)
+{
+    int rx = port_create(0);
+    int tx = port_send_right(rx, 0);
+    CHECK(rx >= 0 && tx >= 0);
+    const int rounds = 2000;
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        close(tx);
+        qos_set(0, QOS_BACKGROUND);
+        for (int i = 0;; i++) {
+            int32_t buf[1];
+            struct port_msg r = port_msg_init(0, buf, 0);
+            r.capacity = sizeof(buf);
+            if (port_recv(rx, &r, 0, 0) != 0) {
+                _exit(i >= 3 + rounds ? 0 : 2);
+            }
+            int32_t eff = qos_get(0, QOS_GET_EFFECTIVE);
+            if (r.id == 2) {
+                close(r.reply); // Dropped: the loan ends too
+            } else {
+                struct port_msg a = port_msg_init(r.id, &eff, sizeof(eff));
+                if (port_send(r.reply, &a, 0, 0) != 0) {
+                    _exit(3);
+                }
+            }
+            if (qos_get(0, QOS_GET_EFFECTIVE) != QOS_BACKGROUND) {
+                _exit(4); // Answered or dropped: back to its own class
+            }
+        }
+    }
+    close(rx);
+    int32_t got = -1;
+    struct port_msg req = port_msg_init(1, NULL, 0);
+    struct port_msg ans = port_msg_init(0, &got, 0);
+    ans.capacity = sizeof(got);
+    CHECK(qos_set(0, QOS_USER_INTERACTIVE) == 0);
+    CHECK(port_call(tx, &req, &ans, 0) == 0 && got == QOS_USER_INTERACTIVE);
+    CHECK(qos_set(0, QOS_UTILITY) == 0);
+    CHECK(port_call(tx, &req, &ans, 0) == 0 && got == QOS_UTILITY);
+    req.id = 2;
+    CHECK_ERR(port_call(tx, &req, &ans, 0), EPIPE);
+    CHECK(qos_set(0, QOS_UNSPECIFIED) == 0);
+    req.id = 1;
+    uint64_t handoffs = ports_stat("handoffs");
+    uint64_t t0 = now_ns();
+    for (int i = 0; i < rounds; i++) {
+        CHECK(port_call(tx, &req, &ans, 0) == 0 && got == QOS_DEFAULT);
+    }
+    uint64_t per = (now_ns() - t0) / rounds;
+    handoffs = ports_stat("handoffs") - handoffs;
+    close(tx);
+    CHECK(wait_child(pid) == 0);
+    printf("port_test: call round trip %llu ns, %llu handoffs in %d calls\n", (unsigned long long)per,
+           (unsigned long long)handoffs, rounds);
+    // Each call hands the server the hart and the answer hands it back, unless the other side
+    // was not yet waiting
+    CHECK(handoffs >= (uint64_t)rounds);
+    return 0;
+}
+
 // 4. Memory regions: copy-on-write, and moved
 static int test_region(void)
 {
@@ -383,9 +465,9 @@ static int test_names(void)
 
 int main(void)
 {
-    if (test_basic() || test_short() || test_round_trips() || test_call() || test_region() || test_names()) {
+    if (test_basic() || test_short() || test_round_trips() || test_call() || test_call_qos() || test_region() || test_names()) {
         return 1;
     }
-    printf("[TEST] port_test: PASS (messages, rights, short, calls, regions, names)\n");
+    printf("[TEST] port_test: PASS (messages, rights, short, calls, QoS, handoff, regions, names)\n");
     return 0;
 }
