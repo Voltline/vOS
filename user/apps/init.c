@@ -107,6 +107,46 @@ static void run_rc(void)
     }
 }
 
+// Starts /sbin/launchd as a child of init and waits briefly for /run/launchd.ready.
+static pid_t start_launchd(void)
+{
+    if (access("/sbin/launchd", X_OK) != 0) {
+        return -1;
+    }
+    unlink("/run/launchd.ready");
+    pid_t pid = fork();
+    if (pid == 0) {
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGUSR1, SIG_DFL);
+        signal(SIGUSR2, SIG_DFL);
+        int fd = open("/dev/null", O_RDWR);
+        if (fd >= 0) {
+            dup2(fd, 0);
+            dup2(fd, 1);
+            dup2(fd, 2);
+            if (fd > 2) {
+                close(fd);
+            }
+        }
+        setenv("PATH", "/bin:/sbin:/usr/bin:/usr/vos/bin", 1);
+        execl("/sbin/launchd", "launchd", (char *)NULL);
+        _exit(127);
+    }
+    if (pid < 0) {
+        return -1;
+    }
+    for (int i = 0; i < 150; i++) {
+        if (access("/run/launchd.ready", F_OK) == 0) {
+            break;
+        }
+        if (waitpid(pid, NULL, WNOHANG) == pid) {
+            return -1;
+        }
+        usleep(20000);
+    }
+    return pid;
+}
+
 // Copies /etc/issue to the console, as getty does before the login prompt, with getty's escapes
 // for the system: \s (name), \n (host name), \r (release), and \m (machine).
 static void print_issue(void)
@@ -197,13 +237,25 @@ int main(void)
 
     set_hostname();
     run_rc();
+    struct timespec launchd_started = {0, 0};
+    clock_gettime(CLOCK_MONOTONIC, &launchd_started);
+    pid_t launchd_pid = start_launchd();
     // When the desktop runs and /etc/vos/no-console is present, leave the serial console idle.
     bool console_enabled = !(access("/dev/fb0", F_OK) == 0 &&
                              access("/etc/vos/no-desktop", F_OK) != 0 &&
                              access("/etc/vos/no-console", F_OK) == 0);
     if (!console_enabled) {
         while (!shutdown_signal) {
-            if (waitpid(-1, NULL, 0) < 0 && errno == ECHILD) {
+            pid_t pid = waitpid(-1, NULL, 0);
+            if (pid == launchd_pid && !shutdown_signal) {
+                struct timespec now;
+                clock_gettime(CLOCK_MONOTONIC, &now);
+                if (now.tv_sec - launchd_started.tv_sec < 1) {
+                    sleep(1);
+                }
+                clock_gettime(CLOCK_MONOTONIC, &launchd_started);
+                launchd_pid = start_launchd();
+            } else if (pid < 0 && errno == ECHILD) {
                 pause();
             }
         }
@@ -219,6 +271,16 @@ int main(void)
         pid_t session = start_session(have_mode ? &tty_mode : NULL);
         while (!shutdown_signal) {
             pid_t pid = waitpid(-1, NULL, 0);
+            if (pid == launchd_pid && !shutdown_signal) {
+                struct timespec now;
+                clock_gettime(CLOCK_MONOTONIC, &now);
+                if (now.tv_sec - launchd_started.tv_sec < 1) {
+                    sleep(1);
+                }
+                clock_gettime(CLOCK_MONOTONIC, &launchd_started);
+                launchd_pid = start_launchd();
+                continue;
+            }
             if (pid == session || (pid < 0 && errno == ECHILD)) {
                 break;
             }

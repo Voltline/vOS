@@ -89,6 +89,8 @@ USER_HUGE_TEST_ELF  := $(BUILD_DIR)/user_huge_test.elf
 USER_OOM_TEST_ELF   := $(BUILD_DIR)/user_oom_test.elf
 USER_CAP_TEST_ELF   := $(BUILD_DIR)/user_cap_test.elf
 USER_PORT_TEST_ELF  := $(BUILD_DIR)/user_port_test.elf
+USER_LAUNCHD_ELF    := $(BUILD_DIR)/user_launchd.elf
+USER_LAUNCHD_TEST_ELF := $(BUILD_DIR)/user_launchd_test.elf
 USER_GPU3D_TEST_ELF := $(BUILD_DIR)/user_gpu3d_test.elf
 VOS_CAP_FFI_OBJ     := $(BUILD_DIR)/vos_cap_ffi.o
 USER_BLK_TEST_ELF   := $(BUILD_DIR)/user_blk_test.elf
@@ -328,6 +330,8 @@ USER_ELFS := \
 	$(USER_OOM_TEST_ELF) \
 	$(USER_CAP_TEST_ELF) \
 	$(USER_PORT_TEST_ELF) \
+	$(USER_LAUNCHD_ELF) \
+	$(USER_LAUNCHD_TEST_ELF) \
 	$(USER_GPU3D_TEST_ELF) \
 	$(USER_BLK_TEST_ELF) \
 	$(USER_JOURNAL_TEST_ELF) \
@@ -590,6 +594,14 @@ $(USER_CAP_TEST_ELF): $(USER_DIR)/apps/cap_test.c $(USER_DIR)/include/vos_cap.h 
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I$(USER_DIR)/include $< -o $@
 
 $(USER_PORT_TEST_ELF): $(USER_DIR)/apps/port_test.c $(USER_DIR)/include/vos_port.h $(MUSL_LIBC) $(BUILTINS_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I$(USER_DIR)/include $< -o $@
+
+$(USER_LAUNCHD_ELF): $(USER_DIR)/apps/launchd.c $(USER_DIR)/include/vos_port.h $(MUSL_LIBC) $(BUILTINS_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I$(USER_DIR)/include $< -o $@
+
+$(USER_LAUNCHD_TEST_ELF): $(USER_DIR)/apps/launchd_test.c $(USER_DIR)/include/vos_port.h $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I$(USER_DIR)/include $< -o $@
 
@@ -906,6 +918,8 @@ $(USER_VLANGC_ELF): $(LLVM_CORE_LIB) $(VLANG_COMPILER_SRC)
 $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 	python3 toolchain/mkvfs.py -o $@ --size-mb 512 \
 		--file /sbin/init=$(USER_INIT_ELF) \
+		--file /sbin/launchd=$(USER_LAUNCHD_ELF) \
+		--symlink /usr/bin/launchctl=/sbin/launchd \
 		--file /bin/bash=$(USER_BASH_ELF) \
 		--symlink /bin/sh=bash \
 		--file /bin/fish=$(USER_FISH_ELF) \
@@ -1014,6 +1028,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /usr/vos/bin/oom_test=$(USER_OOM_TEST_ELF) \
 		--file /usr/vos/bin/cap_test=$(USER_CAP_TEST_ELF) \
 		--file /usr/vos/bin/port_test=$(USER_PORT_TEST_ELF) \
+		--file /usr/vos/bin/launchd_test=$(USER_LAUNCHD_TEST_ELF) \
 		--file /usr/vos/bin/gpu3d_test=$(USER_GPU3D_TEST_ELF) \
 		--file /usr/vos/bin/blk_test=$(USER_BLK_TEST_ELF) \
 		--file /usr/vos/bin/journal_test=$(USER_JOURNAL_TEST_ELF) \

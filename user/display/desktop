@@ -9,6 +9,11 @@ start)
         echo "desktop: no display (/dev/fb0)" >&2
         exit 1
     fi
+    if [ -S /run/launchd.port ] && [ -x /usr/bin/launchctl ]; then
+        launchctl start vdisplay > /dev/null 2>&1
+        launchctl start vsession > /dev/null 2>&1
+        exit 0
+    fi
     vdisplay > /tmp/vdisplay.log 2>&1 &
     i=0
     while [ "$i" -lt 20 ] && [ ! -S /run/vos-display ]; do
@@ -18,7 +23,12 @@ start)
     vsession > /tmp/vsession.log 2>&1 &
     ;;
 stop)
+    if [ -S /run/launchd.port ] && [ -x /usr/bin/launchctl ]; then
+        launchctl stop vsession > /dev/null 2>&1
+        launchctl stop vdisplay > /dev/null 2>&1
+    fi
     killall vgreeter vshell vsession vdisplay 2> /dev/null
+    rm -f /run/vos-display
     sleep 1
     ;;
 *)
