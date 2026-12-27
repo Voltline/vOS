@@ -229,6 +229,9 @@ struct trap_frame;
 #define SYS_port_recv_short  506
 #define SYS_port_publish     507
 #define SYS_port_lookup      508
+#define SYS_wq_create        509 // Workqueue (docs/workqueue.md)
+#define SYS_wq_ctl           510
+#define SYS_wq_wait          511
 #define SYS_cap_enter        410
 #define SYS_cap_getmode      411
 #define SYS_cap_rights_limit 412

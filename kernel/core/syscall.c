@@ -9,6 +9,7 @@
 #include "kernel.h"
 #include "mm.h"
 #include "swap.h"
+#include "workqueue.h"
 #include "proc.h"
 #include "random.h"
 #include "socket.h"
@@ -3244,6 +3245,13 @@ void syscall_dispatch(struct trap_frame *f)
     case SYS_port_lookup: {
         const uint64_t args[6] = {a0, a1, a2, a3, a4, a5};
         ret = sys_port(sysno, args, f);
+        break;
+    }
+    case SYS_wq_create:
+    case SYS_wq_ctl:
+    case SYS_wq_wait: {
+        const uint64_t args[6] = {a0, a1, a2, a3, a4, a5};
+        ret = sys_wq(sysno, args);
         break;
     }
     case SYS_cap_enter:

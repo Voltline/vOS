@@ -11,6 +11,7 @@
 #include "syscall.h"
 #include "tty.h"
 #include "trace.h"
+#include "workqueue.h"
 
 struct process *proc_list;
 static struct process *proc_list_tail;
@@ -1645,6 +1646,7 @@ void proc_exit_thread(int wstatus)
 
     exit_robust_list(p);
     kcov_task_exit(p);
+    wq_task_exit(p);
 
     if (p->clear_child_tid != 0) {
         int zero = 0;

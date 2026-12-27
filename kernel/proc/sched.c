@@ -7,6 +7,7 @@
 #include "syscall.h"
 #include "trace.h"
 #include "epoll.h"
+#include "workqueue.h"
 
 struct spinlock proc_lock = SPINLOCK_INIT("proc");
 static uint64_t poll_generation = 0;
@@ -751,6 +752,9 @@ void sched_wake_locked(struct process *p, int reason)
     p->wake_time = 0;
     p->wake_reason = reason;
     p->state = PROC_RUNNABLE;
+    if (__builtin_expect(__atomic_load_n(&wq_active_workers, __ATOMIC_RELAXED) != 0, 0)) {
+        wq_on_wake_locked(p);
+    }
     TRACE(TRACE_WAKE, p->pid, p->tgid, reason);
     if (p->rq_hart == 0 && !on_hart(p)) {
         enqueue_locked(p); // A thread still on its hart goes back in a queue as it switches
@@ -792,6 +796,9 @@ int sched_sleep_locked(uint64_t chan, uint64_t deadline, bool intr)
     }
     p->sleep_intr = intr;
     p->state = PROC_SLEEPING;
+    if (__builtin_expect(__atomic_load_n(&wq_active_workers, __ATOMIC_RELAXED) != 0, 0)) {
+        wq_on_block_locked(p, chan);
+    }
     sched_switch_locked();
     return p->wake_reason;
 }
