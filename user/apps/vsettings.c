@@ -9,6 +9,7 @@
 #define _GNU_SOURCE
 
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -62,8 +63,16 @@ static int load_kv(const char *path, struct kv *items, int count)
     if (!f) {
         return count;
     }
-    char line[384];
+    char line[1024];
     while (fgets(line, sizeof(line), f)) {
+        size_t len = strlen(line);
+        if (len > 0 && line[len - 1] != '\n' && !feof(f)) {
+            int ch;
+            while ((ch = fgetc(f)) != EOF && ch != '\n') {
+            }
+            fprintf(stderr, "vsettings: skipping overlong line in %s\n", path);
+            continue;
+        }
         line[strcspn(line, "\r\n")] = '\0';
         char *p = line;
         while (*p == ' ' || *p == '\t') {
@@ -78,6 +87,10 @@ static int load_kv(const char *path, struct kv *items, int count)
         }
         *eq = '\0';
         char *val = eq + 1;
+        if (strlen(p) >= sizeof(items[0].key) || strlen(val) >= sizeof(items[0].val)) {
+            fprintf(stderr, "vsettings: skipping oversized entry for '%s' in %s\n", p, path);
+            continue;
+        }
         int found = -1;
         for (int i = 0; i < count; i++) {
             if (strcmp(items[i].key, p) == 0) {
@@ -101,16 +114,32 @@ static int save_kv(const char *path, const struct kv *items, int count)
 {
     mkdir_p_parent(path);
     char tmp[512];
-    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-    FILE *f = fopen(tmp, "w");
+    int n = snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", path, (long)getpid());
+    if (n < 0 || (size_t)n >= sizeof(tmp)) {
+        fprintf(stderr, "vsettings: path too long: %s\n", path);
+        return 1;
+    }
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        perror(path);
+        return 1;
+    }
+    FILE *f = fdopen(fd, "w");
     if (!f) {
+        close(fd);
+        unlink(tmp);
         perror(path);
         return 1;
     }
     for (int i = 0; i < count; i++) {
-        fprintf(f, "%s=%s\n", items[i].key, items[i].val);
+        if (fprintf(f, "%s=%s\n", items[i].key, items[i].val) < 0) {
+            perror(path);
+            fclose(f);
+            unlink(tmp);
+            return 1;
+        }
     }
-    if (fclose(f) != 0 || rename(tmp, path) != 0) {
+    if (fflush(f) != 0 || fclose(f) != 0 || rename(tmp, path) != 0) {
         perror(path);
         unlink(tmp);
         return 1;
@@ -152,6 +181,14 @@ static int cmd_get(const char *key)
 
 static int cmd_set(const char *path, const char *key, const char *val)
 {
+    if (!key[0] || strpbrk(key, "=\r\n") != NULL || strpbrk(val, "=\r\n") != NULL) {
+        fprintf(stderr, "vsettings: invalid key or value\n");
+        return 2;
+    }
+    if (strlen(key) >= sizeof(((struct kv *)0)->key) || strlen(val) >= sizeof(((struct kv *)0)->val)) {
+        fprintf(stderr, "vsettings: key or value too long\n");
+        return 2;
+    }
     struct kv items[MAX_KV];
     int n = load_kv(path, items, 0);
     int found = -1;
@@ -200,32 +237,58 @@ static int cmd_tz(const char *zone)
         fclose(f);
         return 0;
     }
-    if (strstr(zone, "..") || zone[0] == '/') {
+    if (!zone[0] || zone[0] == '/' || strstr(zone, "..") || strpbrk(zone, "\r\n=")) {
         fprintf(stderr, "vsettings: invalid timezone '%s'\n", zone);
         return 2;
     }
     char target[512];
-    snprintf(target, sizeof(target), "%s/%s", ZONEINFO, zone);
-    if (access(target, R_OK) != 0) {
+    int tn = snprintf(target, sizeof(target), "%s/%s", ZONEINFO, zone);
+    if (tn < 0 || (size_t)tn >= sizeof(target)) {
+        fprintf(stderr, "vsettings: timezone path too long\n");
+        return 2;
+    }
+    char base_real[PATH_MAX], target_real[PATH_MAX];
+    if (!realpath(ZONEINFO, base_real) || !realpath(target, target_real)) {
         fprintf(stderr, "vsettings: unknown timezone '%s'\n", zone);
         return 1;
+    }
+    size_t blen = strlen(base_real);
+    struct stat st;
+    if (strncmp(target_real, base_real, blen) != 0 || target_real[blen] != '/' ||
+        stat(target_real, &st) != 0 || !S_ISREG(st.st_mode) || access(target_real, R_OK) != 0) {
+        fprintf(stderr, "vsettings: invalid timezone '%s'\n", zone);
+        return 2;
     }
     char uconf[512];
     user_conf_path(uconf, sizeof(uconf));
     int rc = cmd_set(uconf, "timezone", zone);
     if (geteuid() == 0) {
         char tmp[512];
-        snprintf(tmp, sizeof(tmp), "%s.tmp", LOCALTIME);
+        snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", LOCALTIME, (long)getpid());
         unlink(tmp);
-        if (symlink(target, tmp) != 0 || rename(tmp, LOCALTIME) != 0) {
+        if (symlink(target_real, tmp) != 0 || rename(tmp, LOCALTIME) != 0) {
             perror(LOCALTIME);
             unlink(tmp);
             return 1;
         }
-        FILE *f = fopen(TZ_FILE, "w");
-        if (f) {
-            fprintf(f, "%s\n", zone);
-            fclose(f);
+        char tz_tmp[512];
+        snprintf(tz_tmp, sizeof(tz_tmp), "%s.tmp.%ld", TZ_FILE, (long)getpid());
+        int tfd = open(tz_tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+        if (tfd >= 0) {
+            FILE *f = fdopen(tfd, "w");
+            if (f) {
+                if (fprintf(f, "%s\n", zone) >= 0 && fflush(f) == 0 && fclose(f) == 0) {
+                    if (rename(tz_tmp, TZ_FILE) != 0) {
+                        unlink(tz_tmp);
+                    }
+                } else {
+                    fclose(f);
+                    unlink(tz_tmp);
+                }
+            } else {
+                close(tfd);
+                unlink(tz_tmp);
+            }
         }
         (void)cmd_set(SYSTEM_CONF, "timezone", zone);
     }

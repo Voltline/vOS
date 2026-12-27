@@ -40,15 +40,55 @@ func show_from(file: os.File, first: i64, bytes: bool) -> error {
 }
 
 func show_last(file: os.File, count: i64, bytes: bool) -> error {
-    let kept = "";
+    if (count <= 0) { return nil; }
+    if (bytes) {
+        let kept = "";
+        while (true) {
+            let data = try file.read(65536);
+            if (data.len() == 0) { break; }
+            if (data.len() >= count) {
+                kept = rest(data, data.len() - int(count));
+            } else {
+                if (kept.len() == 0) { kept = data; } else { kept += data; }
+                if (kept.len() > count) {
+                    kept = rest(kept, kept.len() - int(count));
+                }
+            }
+        }
+        try os.stdout().write(kept);
+        return os.stdout().flush();
+    }
+    let lines: vector<string> = [];
+    let pending = "";
     while (true) {
         let data = try file.read(65536);
         if (data.len() == 0) { break; }
-        kept += data;
-        kept = rest(kept, tail_start(kept, count, bytes));
+        let buf = data;
+        if (pending.len() > 0) { buf = pending + data; }
+        let start = 0;
+        for (let i = 0; i < buf.len(); i += 1) {
+            if (buf[i] == '\n') {
+                lines.push(buf.substr(start, i + 1 - start));
+                start = i + 1;
+            }
+        }
+        pending = buf.substr(start, buf.len() - start);
+        if (lines.len() > count * 2) {
+            let trimmed: vector<string> = [];
+            for (let j = lines.len() - int(count); j < lines.len(); j += 1) {
+                trimmed.push(lines[j]);
+            }
+            lines = trimmed;
+        }
     }
-    try os.stdout().write(kept);
-    return os.stdout().flush();
+    if (pending.len() > 0) { lines.push(pending); }
+    let first = 0;
+    if (lines.len() > count) { first = lines.len() - int(count); }
+    let out = os.stdout();
+    for (let j = first; j < lines.len(); j += 1) {
+        try out.write(lines[j]);
+    }
+    return out.flush();
 }
 
 func follow(files: vector<os.File>, interval: int, titles: bool) -> error {

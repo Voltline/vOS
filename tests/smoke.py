@@ -333,7 +333,7 @@ BASH_CHECKS = [
     ("printf 'b\\na\\nab\\nB\\n' | /usr/vos/bin/sort -r", "b ab a B"),
     ("for c in cat df du grep head ls ln mkdir mv rm tail tee tree uniq wc; do readlink /bin/$c; done; type -P ls; readlink /bin/cut", "/bin/ls busybox"),
     ("cd /tmp; echo one >mf1; echo two >mf2; mv -n mf1 mf2; cat mf2; mv mf1 /home/mf1; cat /home/mf1; mv /home/mf1 mf3; ln mf3 mh3; ln -sf mf3 ms3; echo $(readlink ms3); rm -f missing; mkdir -p rd/sub; echo hi >rd/sub/f; ln -s rd rlink; rm rlink; test -f rd/sub/f && echo KEPT; rm -r rd mf2 mf3 mh3 ms3", "two one mf3 KEPT"),
-    ("cd /tmp; mkdir -p dut/s; dd if=/dev/zero of=dut/a bs=1k count=3 2>/dev/null; dd if=/dev/zero of=dut/s/b bs=1k count=2 2>/dev/null; du -sk dut | cut -f1; du -sh dut | cut -f1; df -h / | awk 'NR==1{print $2}'; rm -r dut", "5 5K Size"),
+    ("cd /tmp; mkdir -p dut/s; dd if=/dev/zero of=dut/a bs=1k count=3 2>/dev/null; dd if=/dev/zero of=dut/s/b bs=1k count=2 2>/dev/null; du -sk dut | cut -f1; du -sh dut | cut -f1; df -h / | awk 'NR==1{print $2}'; rm -r dut", "8 8K Size"),
     ("printf 'Alpha\\nbeta\\ngamma\\nalpha beta\\n' >/tmp/gr; grep -ic alpha /tmp/gr; grep -nE '^(beta|gamma)$' /tmp/gr | tr '\\n' ,; grep -v -F alpha /tmp/gr | wc -l; grep -e beta -e gamma /tmp/gr | wc -l; grep -q nomatch /tmp/gr; echo $?; rm /tmp/gr", "2 2:beta,3:gamma,3 3 1"),
     ("vsettings get timezone; vsettings set scale 2; vsettings get scale; TZ=Asia/Shanghai date -d @0 +%H:%M; vsettings tz Asia/Tokyo; date -d @0 +%H:%M; vsettings tz UTC; ls /usr/share/vos/wallpapers | wc -l", "UTC 2 08:00 09:00 4"),
     ("printf 'a\\n\\n\\nb' >c1; cat -n c1; cat -sE c1; cat - c1 </dev/null | wc -c", " 1 a 2 3 4 ba$ $ b5"),

@@ -53,14 +53,22 @@ func copy_and_remove(src: string, dst: string, force: bool) -> error {
         if (rc != 0) { return os.remove(src); }
         return nil;
     }
-    let data = try os.read_file(src);
+    let in_f = try os.open(src, "r");
+    defer in_f.close();
     if (force) {
         let dinfo, derr = os.lstat(dst);
         if (derr == nil && !dinfo.is_dir()) {
             unsafe { let _ = unlink(dst); }
         }
     }
-    try os.write_file(dst, data);
+    let out_f = try os.open(dst, "w");
+    defer out_f.close();
+    while (true) {
+        let chunk = try in_f.read(65536);
+        if (chunk.len() == 0) { break; }
+        try out_f.write(chunk);
+    }
+    try out_f.flush();
     let _ = os.chmod(dst, info.mode & 4095);
     let rc: i32 = 0;
     unsafe { rc = unlink(src); }

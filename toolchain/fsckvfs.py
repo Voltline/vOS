@@ -88,12 +88,16 @@ def check(path: str, replay_journal: bool = False) -> list[str]:
     errors = []
     with open(path, "rb") as f:
         img = bytearray(f.read())
+    if len(img) < BLOCK:
+        return ["image smaller than one block"]
     magic, version, bs, total, inode_count, bm_start, _, ino_start, _, data_start = struct.unpack_from("<10I", img)
     if (magic, version, bs) == (MAGIC_V4, 4, BLOCK):
         j_start, j_blocks = struct.unpack_from("<2I", img, 40)
         if j_start != 1 or j_blocks < 8 or j_start + j_blocks > bm_start:
             return [f"bad v4 journal layout start={j_start} blocks={j_blocks} bm_start={bm_start}"]
         js_off = j_start * BLOCK
+        if js_off + BLOCK > len(img):
+            return [f"journal superblock out of image bounds: {j_start}"]
         j_magic, j_ver, ring_blocks, head, _, j_crc = struct.unpack_from("<4IQI", img, js_off)
         calc_crc = zlib.crc32(img[js_off : js_off + 24]) & 0xFFFFFFFF
         if j_magic != J_MAGIC or j_ver != J_VERSION or ring_blocks != j_blocks - 1 or head >= ring_blocks or j_crc != calc_crc:
@@ -104,6 +108,15 @@ def check(path: str, replay_journal: bool = False) -> list[str]:
                 return j_errs
     elif (magic, version, bs) != (MAGIC_V3, 3, BLOCK):
         return ["bad superblock"]
+
+    if not (0 < total <= len(img) // BLOCK):
+        return [f"bad total block count {total} for image size {len(img)}"]
+    if not (1 <= bm_start < ino_start < data_start <= total):
+        return [f"bad layout bm={bm_start} ino={ino_start} data={data_start} total={total}"]
+    if bm_start * BLOCK + (total + 7) // 8 > ino_start * BLOCK:
+        return [f"bitmap overflows into inode table bm={bm_start} ino={ino_start} total={total}"]
+    if ino_start * BLOCK + inode_count * 128 > data_start * BLOCK:
+        return [f"inode table overflows into data area ino={ino_start} count={inode_count} data={data_start}"]
 
     inodes = {}
     for ino in range(1, inode_count):
@@ -121,6 +134,7 @@ def check(path: str, replay_journal: bool = False) -> list[str]:
             return False
         if blk in owner:
             errors.append(f"block {blk} used by inodes {owner[blk]} and {ino}")
+            return False
         owner[blk] = ino
         return True
 
@@ -129,23 +143,32 @@ def check(path: str, replay_journal: bool = False) -> list[str]:
 
     maps = {}
     for ino, (mode, nlink, blocks, size, ptrs) in inodes.items():
-        before = len(owner)
+        claimed = 0
         mapping = dict(enumerate(ptrs[:12]))
         if ptrs[12] and claim(ino, ptrs[12]):
+            claimed += 1
             mapping.update((12 + i, p) for i, p in enumerate(table(ptrs[12])))
         if ptrs[13] and claim(ino, ptrs[13]):
+            claimed += 1
             for o, inner in enumerate(table(ptrs[13])):
                 if inner and claim(ino, inner):
+                    claimed += 1
                     mapping.update((12 + PTRS + o * PTRS + i, p) for i, p in enumerate(table(inner)))
-        mapping = {lbn: p for lbn, p in mapping.items() if p and claim(ino, p)}
-        maps[ino] = mapping
-        if len(owner) - before != blocks:
-            errors.append(f"inode {ino}: records {blocks} blocks, uses {len(owner) - before}")
-        if mapping and max(mapping) >= -(-size // BLOCK):
+        clean_map = {}
+        for lbn, p in mapping.items():
+            if p and claim(ino, p):
+                claimed += 1
+                clean_map[lbn] = p
+        maps[ino] = clean_map
+        if claimed != blocks:
+            errors.append(f"inode {ino}: records {blocks} blocks, uses {claimed}")
+        if clean_map and max(clean_map) >= -(-size // BLOCK):
             errors.append(f"inode {ino}: blocks beyond its size {size}")
 
     links = dict.fromkeys(inodes, 0)
     links[1] = 2
+    parent_of = {}
+    children_of = {}
     for ino, (mode, nlink, _, size, _) in inodes.items():
         if mode & 0o170000 != 0o040000:
             continue
@@ -153,7 +176,11 @@ def check(path: str, replay_journal: bool = False) -> list[str]:
             errors.append(f"directory {ino} is unlinked but not freed")
         names = set()
         for lbn in range(size // BLOCK):
-            base, off = maps[ino].get(lbn, 0) * BLOCK, 0
+            blk = maps[ino].get(lbn)
+            if blk is None:
+                errors.append(f"directory {ino}: missing block {lbn}")
+                continue
+            base, off = blk * BLOCK, 0
             while off < BLOCK:
                 child, rec, nlen = struct.unpack_from("<IHB", img, base + off)
                 if rec < 8 or rec % 4 or off + rec > BLOCK or 8 + nlen > rec:
@@ -164,14 +191,36 @@ def check(path: str, replay_journal: bool = False) -> list[str]:
                     if name in names:
                         errors.append(f"directory {ino}: duplicate name {name!r}")
                     names.add(name)
-                    if child not in inodes:
+                    if name == b".":
+                        if child != ino:
+                            errors.append(f"directory {ino}: '.' points to {child}")
+                    elif name == b"..":
+                        if child not in inodes or inodes[child][0] & 0o170000 != 0o040000:
+                            errors.append(f"directory {ino}: '..' points to invalid inode {child}")
+                    elif child not in inodes:
                         errors.append(f"directory {ino}: {name!r} points to free inode {child}")
                     elif inodes[child][0] & 0o170000 == 0o040000:
+                        if child in parent_of and parent_of[child] != ino:
+                            errors.append(f"directory {child}: multiple parents {parent_of[child]} and {ino}")
+                        else:
+                            parent_of[child] = ino
+                        children_of.setdefault(ino, []).append(child)
                         links[child] += 2
                         links[ino] += 1
                     else:
                         links[child] += 1
                 off += rec
+    if 1 in inodes:
+        visited = set()
+        stack = [1]
+        while stack:
+            d = stack.pop()
+            if d in visited:
+                errors.append(f"directory cycle detected at inode {d}")
+                continue
+            visited.add(d)
+            for c in children_of.get(d, ()):
+                stack.append(c)
     for ino, count in links.items():
         if inodes[ino][1] != count:
             errors.append(f"inode {ino}: link count {inodes[ino][1]}, found {count}")

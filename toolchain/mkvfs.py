@@ -129,6 +129,8 @@ class VfsImageBuilder:
 
         for name, ino in entries.items():
             raw = name.encode()
+            if len(raw) > 255:
+                raise SystemExit(f"mkvfs: filename exceeds 255 bytes: {name!r}")
             length = (8 + len(raw) + 3) & ~3
             if used + length > BLOCK_SIZE:
                 flush()
@@ -212,14 +214,25 @@ def main() -> int:
     for spec in args.tree:
         dst, _, src = spec.partition("=")
         for root, dirs, names in os.walk(src):
-            dirs.sort()
+            kept_dirs = []
+            for d in sorted(dirs):
+                host_d = os.path.join(root, d)
+                if os.path.islink(host_d):
+                    builder.add_symlink(os.path.join(dst, os.path.relpath(host_d, src)), os.readlink(host_d))
+                else:
+                    kept_dirs.append(d)
+            dirs[:] = kept_dirs
             for name in sorted(names):
                 if name == ".DS_Store":
                     continue
                 host = os.path.join(root, name)
-                with open(host, "rb") as f:
-                    mode = 0o755 if os.access(host, os.X_OK) else 0o644 # Programs stay executable
-                    builder.add_file(os.path.join(dst, os.path.relpath(host, src)), f.read(), mode)
+                target_path = os.path.join(dst, os.path.relpath(host, src))
+                if os.path.islink(host):
+                    builder.add_symlink(target_path, os.readlink(host))
+                else:
+                    with open(host, "rb") as f:
+                        mode = 0o755 if os.access(host, os.X_OK) else 0o644 # Programs stay executable
+                        builder.add_file(target_path, f.read(), mode)
     for spec in args.symlink:
         builder.add_symlink(*spec.split("=", 1))
     for spec in args.links:

@@ -35,15 +35,28 @@ func is_word_byte(c: byte) -> bool {
 }
 
 func to_lower_ascii(s: string) -> string {
-    let out = "";
-    for c in s {
+    let has_upper = false;
+    for (let i = 0; i < s.len(); i += 1) {
+        let c = s[i];
         if (c >= 'A' && c <= 'Z') {
-            let lc: int = c + 32;
-            out += f"{lc:c}";
-        } else {
-            out += f"{c:c}";
+            has_upper = true;
+            break;
         }
     }
+    if (!has_upper) { return s; }
+    let lower = "abcdefghijklmnopqrstuvwxyz";
+    let out = "";
+    let run = 0;
+    for (let i = 0; i < s.len(); i += 1) {
+        let c = s[i];
+        if (c >= 'A' && c <= 'Z') {
+            if (i > run) { out += s.substr(run, i - run); }
+            let idx: int = c - 'A';
+            out += lower.substr(idx, 1);
+            run = i + 1;
+        }
+    }
+    if (run < s.len()) { out += s.substr(run, s.len() - run); }
     return out;
 }
 
@@ -160,13 +173,7 @@ func check_boundaries(line: string, start: int, end: int, word: bool, line_match
     return true;
 }
 
-func match_fixed_from(line: string, pat: string, from: int, icase: bool, word: bool, line_match: bool) -> (bool, int, int) {
-    let hay = line;
-    let needle = pat;
-    if (icase) {
-        hay = to_lower_ascii(line);
-        needle = to_lower_ascii(pat);
-    }
+func match_fixed_from(line: string, hay: string, needle: string, from: int, word: bool, line_match: bool) -> (bool, int, int) {
     if (needle.len() == 0) {
         if (check_boundaries(line, from, from, word, line_match)) {
             return true, from, from;
@@ -222,7 +229,7 @@ func match_regex_from(line: string, preg_raw: rawptr<void>, pmatch_raw: rawptr<v
     return false, -1, -1;
 }
 
-func line_matches(line: string, compiled: vector<CompiledPattern>, opts: GrepOpts, pmatch_raw: rawptr<void>) -> bool {
+func line_matches(line: string, hay: string, compiled: vector<CompiledPattern>, opts: GrepOpts, pmatch_raw: rawptr<void>) -> bool {
     for cp in compiled {
         let ok = false;
         let _so = 0;
@@ -230,14 +237,14 @@ func line_matches(line: string, compiled: vector<CompiledPattern>, opts: GrepOpt
         if (cp.is_regex) {
             ok, _so, _eo = match_regex_from(line, cp.preg_raw, pmatch_raw, 0, opts.word, opts.line_match);
         } else {
-            ok, _so, _eo = match_fixed_from(line, cp.fixed_pat, 0, opts.icase, opts.word, opts.line_match);
+            ok, _so, _eo = match_fixed_from(line, hay, cp.fixed_pat, 0, opts.word, opts.line_match);
         }
         if (ok) { return true; }
     }
     return false;
 }
 
-func print_only_matches(line: string, compiled: vector<CompiledPattern>, opts: GrepOpts, pmatch_raw: rawptr<void>, prefix: string) -> void {
+func print_only_matches(line: string, hay: string, compiled: vector<CompiledPattern>, opts: GrepOpts, pmatch_raw: rawptr<void>, prefix: string) -> void {
     let pos = 0;
     while (pos <= line.len()) {
         let found = false;
@@ -250,7 +257,7 @@ func print_only_matches(line: string, compiled: vector<CompiledPattern>, opts: G
             if (cp.is_regex) {
                 ok, so, eo = match_regex_from(line, cp.preg_raw, pmatch_raw, pos, opts.word, opts.line_match);
             } else {
-                ok, so, eo = match_fixed_from(line, cp.fixed_pat, pos, opts.icase, opts.word, opts.line_match);
+                ok, so, eo = match_fixed_from(line, hay, cp.fixed_pat, pos, opts.word, opts.line_match);
             }
             if (ok && (so < best_so || (so == best_so && eo > best_eo))) {
                 found = true;
@@ -290,20 +297,23 @@ func process_file(path: string, compiled: vector<CompiledPattern>, opts: GrepOpt
     let done = false;
 
     while (!done) {
-        let chunk, rerr = file.read(16384);
+        let chunk, rerr = file.read(65536);
         if (rerr != nil) {
             eprintln(f"grep: {rerr}");
             return any_match, true;
         }
         let eof = chunk.len() == 0;
-        let data = pending + chunk;
+        let data = chunk;
+        if (pending.len() > 0) { data = pending + chunk; }
         let start = 0;
         for (let i = 0; i < data.len(); i += 1) {
             if (data[i] == '\n') {
                 let line = data.substr(start, i - start);
                 start = i + 1;
                 lineno += 1;
-                let matched = line_matches(line, compiled, opts, pmatch_raw);
+                let hay = line;
+                if (opts.fixed && opts.icase) { hay = to_lower_ascii(line); }
+                let matched = line_matches(line, hay, compiled, opts, pmatch_raw);
                 if (opts.invert) { matched = !matched; }
                 if (matched) {
                     any_match = true;
@@ -318,7 +328,7 @@ func process_file(path: string, compiled: vector<CompiledPattern>, opts: GrepOpt
                         if (show_name) { prefix += f"{path}:"; }
                         if (opts.line_num) { prefix += f"{lineno}:"; }
                         if (opts.only_matching && !opts.invert) {
-                            print_only_matches(line, compiled, opts, pmatch_raw, prefix);
+                            print_only_matches(line, hay, compiled, opts, pmatch_raw, prefix);
                         } else {
                             println(f"{prefix}{line}");
                         }
@@ -330,7 +340,9 @@ func process_file(path: string, compiled: vector<CompiledPattern>, opts: GrepOpt
         if (eof) {
             if (pending.len() > 0) {
                 lineno += 1;
-                let matched = line_matches(pending, compiled, opts, pmatch_raw);
+                let hay = pending;
+                if (opts.fixed && opts.icase) { hay = to_lower_ascii(pending); }
+                let matched = line_matches(pending, hay, compiled, opts, pmatch_raw);
                 if (opts.invert) { matched = !matched; }
                 if (matched) {
                     any_match = true;
@@ -345,7 +357,7 @@ func process_file(path: string, compiled: vector<CompiledPattern>, opts: GrepOpt
                         if (show_name) { prefix += f"{path}:"; }
                         if (opts.line_num) { prefix += f"{lineno}:"; }
                         if (opts.only_matching && !opts.invert) {
-                            print_only_matches(pending, compiled, opts, pmatch_raw, prefix);
+                            print_only_matches(pending, hay, compiled, opts, pmatch_raw, prefix);
                         } else {
                             println(f"{prefix}{pending}");
                         }
@@ -373,7 +385,8 @@ func main() -> int {
     for pat in opts.patterns {
         let cp = new CompiledPattern();
         if (opts.fixed) {
-            cp.fixed_pat = pat;
+            if (opts.icase) { cp.fixed_pat = to_lower_ascii(pat); }
+            else { cp.fixed_pat = pat; }
             cp.is_regex = false;
         } else {
             let preg_raw = calloc(8, 8);

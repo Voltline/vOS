@@ -4,14 +4,26 @@
 
 import os;
 
+func copy_file(src: string, dst: string) -> error {
+    let in_f = try os.open(src, "r");
+    defer in_f.close();
+    let out_f = try os.open(dst, "w");
+    defer out_f.close();
+    while (true) {
+        let chunk = try in_f.read(65536);
+        if (chunk.len() == 0) { break; }
+        try out_f.write(chunk);
+    }
+    return out_f.flush();
+}
+
 func main() -> int {
     let args = os.args();
     if (args.len() != 3) {
         eprintln("usage: cp <src> <dst>");
         return 1;
     }
-    let data, err = os.read_file(args[1]);
-    if (err == nil) { err = os.write_file(args[2], data); }
+    let err = copy_file(args[1], args[2]);
     if (err != nil) {
         eprintln(f"cp: {err}");
         return 1;

@@ -25,6 +25,7 @@ class Lister {
     let printed: bool;                  // something was listed, so separate the next directory
     let users: map<int, string>;        // names looked up so far
     let groups: map<int, string>;
+    let ancestors: map<string, bool>;   // active directories for -RL cycle detection
 
     func has(flag: string) -> bool { return this.options.has(flag); }
 
@@ -221,7 +222,16 @@ class Lister {
         this.show(list);
         if (!this.has("R")) { return; }
         for entry in list {
-            if (entry.info.is_dir() && entry.name != "." && entry.name != "..") { this.list_dir(entry.path, true); }
+            if (entry.info.is_dir() && entry.name != "." && entry.name != "..") {
+                let key = f"{entry.info.device}:{entry.info.inode}";
+                if (this.has("L") && this.ancestors.contains(key) && this.ancestors[key]) {
+                    eprintln(f"ls: {entry.path}: not listing already-listed directory");
+                    continue;
+                }
+                this.ancestors[key] = true;
+                this.list_dir(entry.path, true);
+                this.ancestors[key] = false;
+            }
         }
     }
 
@@ -237,7 +247,12 @@ class Lister {
         this.show(this.sort(files));
         this.printed = files.len() > 0;
         let titles = this.options.args.len() > 1 || this.has("R");
-        for entry in this.sort(dirs) { this.list_dir(entry.path, titles); }
+        for entry in this.sort(dirs) {
+            let key = f"{entry.info.device}:{entry.info.inode}";
+            this.ancestors[key] = true;
+            this.list_dir(entry.path, titles);
+            this.ancestors[key] = false;
+        }
     }
 }
 

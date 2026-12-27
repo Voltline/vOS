@@ -27,12 +27,13 @@ class DuState {
     let summarize: bool;
     let max_depth: int;
     let status: int;
+    let seen: map<string, bool>;
 }
 
 func entry_usage(info: os.Stat, bytes: bool) -> i64 {
     if (bytes) { return info.size; }
-    if (info.size <= 0) { return 0; }
-    return (info.size + 1023) / 1024;
+    if (info.blocks <= 0) { return 0; }
+    return info.blocks / 2;
 }
 
 func walk(path: string, depth: int, state: DuState) -> (i64, error) {
@@ -41,6 +42,13 @@ func walk(path: string, depth: int, state: DuState) -> (i64, error) {
         return 0, err;
     }
     if (!info.is_dir()) {
+        if (info.links > 1) {
+            let key = f"{info.device}:{info.inode}";
+            if (state.seen.contains(key)) {
+                return 0, nil;
+            }
+            state.seen[key] = true;
+        }
         let usage = entry_usage(info, state.bytes);
         if (depth == 0 || (state.show_all && !state.summarize && (state.max_depth < 0 || depth <= state.max_depth))) {
             print_size(usage, path, state.human, state.bytes);

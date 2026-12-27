@@ -5,54 +5,74 @@
 
 import os;
 
+func format_line(off: i64, buf: string, start: int, count: int) -> string {
+    let hex = "0123456789abcdef";
+    let line = f"{off:08x}  ";
+    let col = 0;
+    while (col < 16) {
+        if (col < count) {
+            let b = buf.char_at(start + col);
+            if (b < 0) { b += 256; }
+            line += hex.substr(b >> 4, 1) + hex.substr(b & 15, 1) + " ";
+        } else {
+            line += "   ";
+        }
+        if (col == 7) { line += " "; }
+        col += 1;
+    }
+    line += " |";
+    col = 0;
+    while (col < count) {
+        let ch = buf.char_at(start + col);
+        if (ch >= 32 && ch <= 126) {
+            line += buf.substr(start + col, 1);
+        } else {
+            line += ".";
+        }
+        col += 1;
+    }
+    return line + "|\n";
+}
+
+func dump_file(path: string) -> error {
+    let file = try os.open(path, "r");
+    defer file.close();
+    let out = os.stdout();
+    let off: i64 = 0;
+    let carry = "";
+    while (true) {
+        let chunk = try file.read(65536);
+        if (chunk.len() == 0) { break; }
+        let buf = chunk;
+        if (carry.len() > 0) { buf = carry + chunk; }
+        let pos = 0;
+        let batch = "";
+        while (pos + 16 <= buf.len()) {
+            batch += format_line(off, buf, pos, 16);
+            pos += 16;
+            off += 16;
+        }
+        if (batch.len() > 0) { try out.write(batch); }
+        carry = buf.substr(pos, buf.len() - pos);
+    }
+    if (carry.len() > 0) {
+        try out.write(format_line(off, carry, 0, carry.len()));
+        off += carry.len();
+    }
+    try out.write(f"{off:08x}\n");
+    return out.flush();
+}
+
 func main() -> int {
     let args = os.args();
     if (args.len() < 2) {
         eprintln("usage: hexdump <file>");
         return 1;
     }
-
-    let data, err = os.read_file(args[1]);
+    let err = dump_file(args[1]);
     if (err != nil) {
         eprintln(f"hexdump: {err}");
         return 1;
     }
-
-    let total = data.len();
-    let off = 0;
-
-    while (off < total) {
-        print(f"{off:08x}  ");
-        let col = 0;
-        while (col < 16) {
-            if (off + col < total) {
-                let b = data.char_at(off + col);
-                if (b < 0) {
-                    b += 256;
-                }
-                print(f"{b:02x} ");
-            } else {
-                print("   ");
-            }
-            if (col == 7) {
-                print(" ");
-            }
-            col += 1;
-        }
-        print(" |");
-        col = 0;
-        while (col < 16 && off + col < total) {
-            let ch = data.char_at(off + col);
-            if (ch >= 32 && ch <= 126) {
-                print(f"{ch:c}");
-            } else {
-                print(".");
-            }
-            col += 1;
-        }
-        println("|");
-        off += 16;
-    }
-    println(f"{total:08x}");
     return 0;
 }

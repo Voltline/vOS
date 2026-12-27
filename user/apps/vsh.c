@@ -422,13 +422,34 @@ static bool parse_stage(char *seg, struct stage *st)
         *p = '\0';
         st->argv[st->argc++] = tok;
         if (saved == '<' || saved == '>') {
-            // Re-inject delimiter in-place? No, handle by stepping back? Instead copy?
-            // Simple: we only need whitespace or handle inline by shifting; here require
-            // standard space-separated redirection, or handle if saved was space.
-            // Wait: if saved was '<' or '>', restore it at p and don't advance past it:
-            // Wait: tok needs NUL terminator, so space-separated tokens are standard.
-            // Keep *p = '\0' and advance only if saved != '\0'.
+            bool is_in = (saved == '<');
+            bool is_append = false;
             p++;
+            if (!is_in && *p == '>') {
+                is_append = true;
+                p++;
+            }
+            while (*p == ' ' || *p == '\t') {
+                p++;
+            }
+            if (!*p) {
+                return false;
+            }
+            char *target = p;
+            while (*p && *p != ' ' && *p != '\t' && *p != '<' && *p != '>') {
+                p++;
+            }
+            char rsaved = *p;
+            *p = '\0';
+            if (is_in) {
+                st->in_file = target;
+            } else {
+                st->out_file = target;
+                st->out_append = is_append;
+            }
+            if (rsaved != '\0') {
+                p++;
+            }
         } else if (saved != '\0') {
             p++;
         }
@@ -533,8 +554,25 @@ static bool execute_line(char *line)
         }
 
         if (is_builtin(st->argv[0])) {
-            run_builtin(st->argc, st->argv);
-            fflush(stdout);
+            if (nstages > 1) {
+                pid_t bpid = fork();
+                if (bpid == 0) {
+                    if (pipe_fds[0] >= 0) close(pipe_fds[0]);
+                    close(saved_in);
+                    close(saved_out);
+                    run_builtin(st->argc, st->argv);
+                    fflush(stdout);
+                    _exit(0);
+                } else if (bpid > 0) {
+                    child_pids[nchildren++] = (int)bpid;
+                } else {
+                    dup2(saved_out, STDOUT_FILENO);
+                    printf("sh: fork failed (errno=%d)\n", errno);
+                }
+            } else {
+                run_builtin(st->argc, st->argv);
+                fflush(stdout);
+            }
         } else {
             char exec_path[128];
             if (!resolve_command(st->argv[0], exec_path, sizeof(exec_path))) {

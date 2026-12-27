@@ -29,12 +29,56 @@ func show(path: string, count: i64, bytes: bool, title: string) -> error {
     let out = os.stdout();
     print(title);
     if (count < 0) { // all but the last -count
-        let data = try file.read_all();
-        let keep: int = 0;
-        if (bytes) { keep = data.len() + count; }
-        else { keep = lines_length(data, count_lines(data) + count); }
-        if (keep > 0) { try out.write(data.substr(0, keep)); }
-        return nil;
+        let drop: i64 = -count;
+        if (bytes) {
+            let kept = "";
+            while (true) {
+                let chunk = try file.read(65536);
+                if (chunk.len() == 0) { break; }
+                if (kept.len() == 0) { kept = chunk; } else { kept += chunk; }
+                if (kept.len() > drop) {
+                    let emit = kept.len() - int(drop);
+                    try out.write(kept.substr(0, emit));
+                    kept = kept.substr(emit, int(drop));
+                }
+            }
+            return out.flush();
+        }
+        let ring: vector<string> = [];
+        let pending = "";
+        while (true) {
+            let chunk = try file.read(65536);
+            if (chunk.len() == 0) { break; }
+            let data = chunk;
+            if (pending.len() > 0) { data = pending + chunk; }
+            let start = 0;
+            for (let i = 0; i < data.len(); i += 1) {
+                if (data[i] == '\n') {
+                    ring.push(data.substr(start, i + 1 - start));
+                    start = i + 1;
+                }
+            }
+            pending = data.substr(start, data.len() - start);
+            if (ring.len() > drop) {
+                let emit = ring.len() - int(drop);
+                for (let j = 0; j < emit; j += 1) {
+                    try out.write(ring[j]);
+                }
+                let next_ring: vector<string> = [];
+                for (let j = emit; j < ring.len(); j += 1) {
+                    next_ring.push(ring[j]);
+                }
+                ring = next_ring;
+            }
+        }
+        if (pending.len() > 0) { ring.push(pending); }
+        if (ring.len() > drop) {
+            let emit = ring.len() - int(drop);
+            for (let j = 0; j < emit; j += 1) {
+                try out.write(ring[j]);
+            }
+        }
+        return out.flush();
     }
     while (count > 0) {
         let data = try file.read(8192);

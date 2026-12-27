@@ -26,6 +26,7 @@
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef SO_PEERCRED
@@ -188,6 +189,70 @@ static int msg_send(int fd, struct msg_buf *m)
     return n == (ssize_t)m->len ? 0 : -1;
 }
 
+static void secure_wipe(void *p, size_t n)
+{
+    volatile unsigned char *v = (volatile unsigned char *)p;
+    while (n-- > 0) {
+        *v++ = 0;
+    }
+}
+
+#define AUTH_LIMIT_SLOTS 16
+#define AUTH_MAX_FAILS   5
+#define AUTH_COOLDOWN_S  2
+
+struct auth_fail_entry {
+    char user[64];
+    int fails;
+    time_t last_fail;
+};
+static struct auth_fail_entry auth_fails[AUTH_LIMIT_SLOTS];
+
+static bool auth_is_limited(const char *user)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return false;
+    }
+    for (int i = 0; i < AUTH_LIMIT_SLOTS; i++) {
+        if (auth_fails[i].user[0] && strcmp(auth_fails[i].user, user) == 0) {
+            if (auth_fails[i].fails >= AUTH_MAX_FAILS &&
+                ts.tv_sec - auth_fails[i].last_fail < AUTH_COOLDOWN_S) {
+                return true;
+            }
+            return false;
+        }
+    }
+    return false;
+}
+
+static void auth_record_result(const char *user, bool ok)
+{
+    struct timespec ts;
+    time_t now = (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) ? ts.tv_sec : 0;
+    int empty = -1;
+    for (int i = 0; i < AUTH_LIMIT_SLOTS; i++) {
+        if (auth_fails[i].user[0] && strcmp(auth_fails[i].user, user) == 0) {
+            if (ok) {
+                auth_fails[i].fails = 0;
+                auth_fails[i].user[0] = '\0';
+            } else {
+                auth_fails[i].fails++;
+                auth_fails[i].last_fail = now;
+            }
+            return;
+        }
+        if (empty < 0 && !auth_fails[i].user[0]) {
+            empty = i;
+        }
+    }
+    if (!ok && empty >= 0) {
+        snprintf(auth_fails[empty].user, sizeof(auth_fails[empty].user), "%s", user);
+        auth_fails[empty].fails = 1;
+        auth_fails[empty].last_fail = now;
+    }
+}
+
 static bool read_str(const uint8_t *data, size_t size, size_t *off, char *out, size_t out_cap)
 {
     if (*off + 4 > size) {
@@ -195,8 +260,11 @@ static bool read_str(const uint8_t *data, size_t size, size_t *off, char *out, s
     }
     uint32_t n = read_u32_le(data + *off);
     *off += 4;
-    size_t padded = ((size_t)(n + 3) / 4) * 4;
-    if (*off + padded > size || n >= out_cap) {
+    if (n >= out_cap || n > size - *off) {
+        return false;
+    }
+    size_t padded = (((size_t)n + 3) / 4) * 4;
+    if (padded > size - *off) {
         return false;
     }
     if (n > 0) {
@@ -236,24 +304,58 @@ static bool verify_password(const char *user, const char *password)
     return const_time_eq(hash, sp->sp_pwdp);
 }
 
+static uint32_t temp_seq = 0;
+
+static FILE *open_unique_temp(const char *prefix, mode_t mode, char *tmp_path, size_t cap)
+{
+    for (int attempt = 0; attempt < 8; attempt++) {
+        int n = snprintf(tmp_path, cap, "%s.tmp.%ld.%u", prefix, (long)getpid(), ++temp_seq);
+        if (n < 0 || (size_t)n >= cap) {
+            return NULL;
+        }
+        int fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
+        if (fd < 0) {
+            if (errno == EEXIST) {
+                continue;
+            }
+            return NULL;
+        }
+        FILE *f = fdopen(fd, "w");
+        if (!f) {
+            close(fd);
+            unlink(tmp_path);
+            return NULL;
+        }
+        return f;
+    }
+    return NULL;
+}
+
 static bool hash_password_sha256(const char *plain, char *out, size_t cap)
 {
     static const char alpha[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789./";
     uint8_t rnd[16];
     int ufd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
-    if (ufd >= 0) {
-        ssize_t n = read(ufd, rnd, sizeof(rnd));
-        close(ufd);
-        if (n != (ssize_t)sizeof(rnd)) {
-            for (size_t i = 0; i < sizeof(rnd); i++) {
-                rnd[i] = (uint8_t)(getpid() + i * 37);
-            }
-        }
-    } else {
-        for (size_t i = 0; i < sizeof(rnd); i++) {
-            rnd[i] = (uint8_t)(getpid() + i * 37);
-        }
+    if (ufd < 0) {
+        return false;
     }
+    size_t got = 0;
+    while (got < sizeof(rnd)) {
+        ssize_t n = read(ufd, rnd + got, sizeof(rnd) - got);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            close(ufd);
+            return false;
+        }
+        if (n == 0) {
+            close(ufd);
+            return false;
+        }
+        got += (size_t)n;
+    }
+    close(ufd);
     char setting[24];
     setting[0] = '$';
     setting[1] = '5';
@@ -263,7 +365,9 @@ static bool hash_password_sha256(const char *plain, char *out, size_t cap)
     }
     setting[19] = '$';
     setting[20] = '\0';
+    secure_wipe(rnd, sizeof(rnd));
     const char *h = crypt(plain, setting);
+    secure_wipe(setting, sizeof(setting));
     if (!h || h[0] == '*' || strlen(h) + 1 > cap) {
         return false;
     }
@@ -273,15 +377,15 @@ static bool hash_password_sha256(const char *plain, char *out, size_t cap)
 
 static bool update_shadow_hash(const char *username, const char *hash)
 {
+    char tmp[128];
     FILE *in = fopen("/etc/shadow", "r");
-    FILE *out = fopen("/etc/shadow.tmp", "w");
+    FILE *out = open_unique_temp("/etc/shadow", 0600, tmp, sizeof(tmp));
     if (!out) {
         if (in) {
             fclose(in);
         }
         return false;
     }
-    fchmod(fileno(out), 0600);
     size_t ulen = strlen(username);
     bool replaced = false;
     char line[512];
@@ -304,8 +408,8 @@ static bool update_shadow_hash(const char *username, const char *hash)
     if (!replaced) {
         fprintf(out, "%s:%s:20000:0:99999:7:::\n", username, hash);
     }
-    if (fclose(out) != 0 || rename("/etc/shadow.tmp", "/etc/shadow") != 0) {
-        unlink("/etc/shadow.tmp");
+    if (fflush(out) != 0 || fclose(out) != 0 || rename(tmp, "/etc/shadow") != 0) {
+        unlink(tmp);
         return false;
     }
     return true;
@@ -331,19 +435,16 @@ static bool valid_username(const char *s)
 
 static bool append_user_to_groups(const char *username)
 {
+    char tmp[128];
     FILE *in = fopen("/etc/group", "r");
-    FILE *out = fopen("/etc/group.tmp", "w");
-    if (!in || !out) {
-        if (in) {
-            fclose(in);
-        }
-        if (out) {
-            fclose(out);
-            unlink("/etc/group.tmp");
-        }
+    if (!in) {
         return false;
     }
-    fchmod(fileno(out), 0644);
+    FILE *out = open_unique_temp("/etc/group", 0644, tmp, sizeof(tmp));
+    if (!out) {
+        fclose(in);
+        return false;
+    }
     char line[512];
     while (fgets(line, sizeof(line), in)) {
         line[strcspn(line, "\r\n")] = '\0';
@@ -362,8 +463,8 @@ static bool append_user_to_groups(const char *username)
         }
     }
     fclose(in);
-    if (fclose(out) != 0 || rename("/etc/group.tmp", "/etc/group") != 0) {
-        unlink("/etc/group.tmp");
+    if (fflush(out) != 0 || fclose(out) != 0 || rename(tmp, "/etc/group") != 0) {
+        unlink(tmp);
         return false;
     }
     return true;
@@ -584,7 +685,7 @@ static bool start_user_session(const struct passwd *pw)
                 (void)!chdir("/");
             }
             run_autostart(home);
-            int log_fd = open("/tmp/vshell.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+            int log_fd = open("/tmp/vshell.log", O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0644);
             if (log_fd >= 0) {
                 dup2(log_fd, 1);
                 dup2(log_fd, 2);
@@ -733,13 +834,24 @@ static void handle_request(struct client *c, const uint8_t *buf, size_t size)
             return;
         }
         char name[64], password[128];
+        memset(password, 0, sizeof(password));
         if (!read_str(buf, size, &off, name, sizeof(name)) ||
             !read_str(buf, size, &off, password, sizeof(password))) {
+            secure_wipe(password, sizeof(password));
             send_error(c->fd, 1, "bad AUTHENTICATE arguments");
             return;
         }
+        if (auth_is_limited(name)) {
+            secure_wipe(password, sizeof(password));
+            struct msg_buf m;
+            msg_init(&m, PROTO_DISPLAY_OBJ, EV_AUTH_FAILED);
+            msg_str(&m, "too many attempts, try again shortly");
+            msg_send(c->fd, &m);
+            return;
+        }
         bool ok = verify_password(name, password);
-        memset(password, 0, sizeof(password));
+        secure_wipe(password, sizeof(password));
+        auth_record_result(name, ok);
         if (!ok) {
             struct msg_buf m;
             msg_init(&m, PROTO_DISPLAY_OBJ, EV_AUTH_FAILED);
@@ -815,34 +927,47 @@ static void handle_request(struct client *c, const uint8_t *buf, size_t size)
         break;
     case SESS_CHANGE_PASSWORD: {
         char old_pw[128], new_pw[128];
+        memset(old_pw, 0, sizeof(old_pw));
+        memset(new_pw, 0, sizeof(new_pw));
         if (!read_str(buf, size, &off, old_pw, sizeof(old_pw)) ||
             !read_str(buf, size, &off, new_pw, sizeof(new_pw))) {
+            secure_wipe(old_pw, sizeof(old_pw));
+            secure_wipe(new_pw, sizeof(new_pw));
             send_error(c->fd, 1, "bad CHANGE_PASSWORD arguments");
             return;
         }
         const struct passwd *pw = getpwuid(c->uid);
         if (!pw) {
-            memset(old_pw, 0, sizeof(old_pw));
-            memset(new_pw, 0, sizeof(new_pw));
+            secure_wipe(old_pw, sizeof(old_pw));
+            secure_wipe(new_pw, sizeof(new_pw));
             send_error(c->fd, 2, "unknown caller user");
             return;
         }
+        if (auth_is_limited(pw->pw_name)) {
+            secure_wipe(old_pw, sizeof(old_pw));
+            secure_wipe(new_pw, sizeof(new_pw));
+            send_error(c->fd, 2, "too many attempts, try again shortly");
+            return;
+        }
         bool ok = verify_password(pw->pw_name, old_pw);
-        memset(old_pw, 0, sizeof(old_pw));
+        secure_wipe(old_pw, sizeof(old_pw));
+        auth_record_result(pw->pw_name, ok);
         if (!ok) {
-            memset(new_pw, 0, sizeof(new_pw));
+            secure_wipe(new_pw, sizeof(new_pw));
             send_error(c->fd, 2, "incorrect current password");
             return;
         }
         if (new_pw[0] == '\0' || strpbrk(new_pw, ":\r\n") != NULL) {
-            memset(new_pw, 0, sizeof(new_pw));
+            secure_wipe(new_pw, sizeof(new_pw));
             send_error(c->fd, 1, "invalid new password");
             return;
         }
         char hash[256];
         bool hashed = hash_password_sha256(new_pw, hash, sizeof(hash));
-        memset(new_pw, 0, sizeof(new_pw));
-        if (!hashed || !update_shadow_hash(pw->pw_name, hash)) {
+        secure_wipe(new_pw, sizeof(new_pw));
+        bool updated = hashed && update_shadow_hash(pw->pw_name, hash);
+        secure_wipe(hash, sizeof(hash));
+        if (!updated) {
             send_error(c->fd, 3, "failed to update password");
             return;
         }
@@ -859,38 +984,47 @@ static void handle_request(struct client *c, const uint8_t *buf, size_t size)
             return;
         }
         char name[64], full[128], pass[128];
+        memset(pass, 0, sizeof(pass));
         if (!read_str(buf, size, &off, name, sizeof(name)) ||
             !read_str(buf, size, &off, full, sizeof(full)) ||
             !read_str(buf, size, &off, pass, sizeof(pass))) {
+            secure_wipe(pass, sizeof(pass));
             send_error(c->fd, 1, "bad ADD_USER arguments");
             return;
         }
         if (!valid_username(name) || strpbrk(full, ":\r\n") != NULL ||
             pass[0] == '\0' || strpbrk(pass, ":\r\n") != NULL) {
-            memset(pass, 0, sizeof(pass));
+            secure_wipe(pass, sizeof(pass));
             send_error(c->fd, 1, "invalid user fields");
             return;
         }
         if (getpwnam(name) != NULL) {
-            memset(pass, 0, sizeof(pass));
+            secure_wipe(pass, sizeof(pass));
             send_error(c->fd, 1, "user already exists");
             return;
         }
         char hash[256];
         bool hashed = hash_password_sha256(pass, hash, sizeof(hash));
-        memset(pass, 0, sizeof(pass));
+        secure_wipe(pass, sizeof(pass));
         if (!hashed) {
+            secure_wipe(hash, sizeof(hash));
             send_error(c->fd, 3, "failed to hash password");
             return;
         }
         uid_t uid = next_free_uid();
+        bool shadow_ok = update_shadow_hash(name, hash);
+        secure_wipe(hash, sizeof(hash));
+        if (!shadow_ok) {
+            send_error(c->fd, 3, "failed to update /etc/shadow");
+            return;
+        }
         FILE *pf = fopen("/etc/passwd", "a");
         if (!pf) {
             send_error(c->fd, 3, "failed to open /etc/passwd");
             return;
         }
         fprintf(pf, "%s:x:%u:100:%s:/home/%s:/bin/fish\n", name, (unsigned)uid, full, name);
-        if (fclose(pf) != 0 || !update_shadow_hash(name, hash)) {
+        if (fclose(pf) != 0) {
             send_error(c->fd, 3, "failed to write account");
             return;
         }
@@ -1081,8 +1215,11 @@ int main(int argc, char **argv)
             } else {
                 struct client *c = &clients[map[i]];
                 uint8_t buf[PROTO_MAX_MESSAGE];
-                ssize_t n = recv(c->fd, buf, sizeof(buf), 0);
+                ssize_t n = recv(c->fd, buf, sizeof(buf), MSG_TRUNC);
                 if (n <= 0) {
+                    close_client(c);
+                } else if (n > (ssize_t)sizeof(buf)) {
+                    send_error(c->fd, 1, "message too large");
                     close_client(c);
                 } else {
                     handle_request(c, buf, (size_t)n);
