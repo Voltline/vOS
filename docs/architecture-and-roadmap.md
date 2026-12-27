@@ -854,6 +854,19 @@ Status (2026-12-27): done.
 - QoS lent by queued port requests and through PI futexes, and `sched_yield()` without `proc_lock` when nothing else is runnable.
 - `vprefs` and `vview` on Visor, with drag and drop and context menus in Visor.
 - Double-buffered windows in `display.vl`, and Virgl state emitted only when it changes.
+
+### Phase 29: What Is Left (Planned, on Hold)
+
+Everything Phase 28 and the Next Horizons leave open, all on Claude's side (planned 2026-12-27). It waits until the user decides to resume; nothing here has started.
+
+1. **Rust for vOS, then fish 4.** A `riscv64gc-unknown-vos` and an `aarch64-unknown-vos` target (musl-based, like the C toolchain), `std` building against vOS's libc, cross-compiled first, then fish 4 in place of fish 3.
+2. **vLang SIMD, second tier.** `@target_feature(...)` with runtime CPU dispatch, RISC-V V and AArch64 SVE (scalable lanes) where `simd<T, N>` lowers to scalar code today, and per-architecture intrinsics modules. Syntax proposed first.
+3. **vLang concurrency, second tier.** A work-stealing executor behind `std.parallel_*` that programs can replace, and lightweight async tasks on pluggable executors (Next Horizons item 6, L1 and L2). Syntax proposed first.
+4. **vLang memory model leftovers.** Moving locals at their last use, not only temporaries, and the vOS latency figures that [memory-model](https://github.com/Voltline/vLang/blob/main/docs/memory-model.md) still lacks.
+5. **A kernel module in freestanding vLang.** One driver or file-system piece off the hot path, to judge whether `--freestanding` is ready for the kernel (vLang Phase 8's last item).
+6. **Measurements before defaults.** The refault protection window under longer mixed workloads, and `--lifetime-placement` on real programs (`vlangc`, `vdisplay`, `vterm`), before either becomes the default.
+7. **Conformance.** Rerun musl `libc-test` and the Open POSIX Test Suite against POSIX.1-2024 and fix what fails.
+8. **Small items.** Parameter names for built-in std/net/os functions in completion and signature help, and telnet left only as a loopback convenience now that SSH exists.
 ---
 
 ## 7. Next Horizons (Post-Phase 21)
