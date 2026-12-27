@@ -138,6 +138,8 @@ static int test_zero_pages(void)
     CHECK(buf != MAP_FAILED);
     for (size_t i = 0; i < pages; i++) buf[i * PAGE_SZ] = 0;
     buf[bytes - 1] = 87;
+    long refaults = read_kv("/proc/vos/mm", "anon_refaults");
+    CHECK(refaults >= 0);
     long stored = read_kv("/proc/vos/mm", "zpool_zero_stores");
     long loaded = read_kv("/proc/vos/mm", "zpool_zero_loads");
     CHECK(stored >= 0 && loaded >= 0);
@@ -161,6 +163,7 @@ static int test_zero_pages(void)
     CHECK(munmap((void *)buf, bytes) == 0);
     long loads = read_kv("/proc/vos/mm", "zpool_zero_loads") - loaded;
     CHECK(loads >= 1024);
+    CHECK(read_kv("/proc/vos/mm", "anon_refaults") >= refaults + 1024);
     printf("swap_test: zero stores=%ld loads=%ld\n", delta, loads);
     return 0;
 }
@@ -340,8 +343,42 @@ static int test_huge_split_reclaim(void)
     return 0;
 }
 
-int main(void)
+// Optional A/B probe. Global counters also include other processes, so
+// report the measured refault count rather than asserting a timing limit.
+static int test_refault(void)
 {
+    const size_t hot = 128, pages = 768;
+    uint8_t *buf = mmap(NULL, pages * PAGE_SZ, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(buf != MAP_FAILED);
+    CHECK(madvise(buf, pages * PAGE_SZ, MADV_NOHUGEPAGE) == 0);
+    for (size_t i = 0; i < hot; i++) fill_compressible_page(buf + i * PAGE_SZ, i);
+    CHECK(write_cmd("reclaim 2048\n") == 0);
+    for (size_t i = hot; i < pages; i++) fill_compressible_page(buf + i * PAGE_SZ, i);
+    long warm = read_kv("/proc/vos/mm", "zpool_decompresses");
+    for (size_t i = 0; i < hot; i++) CHECK(check_compressible_page(buf + i * PAGE_SZ, i) == 0);
+    long restored = read_kv("/proc/vos/mm", "zpool_decompresses") - warm;
+    CHECK(restored >= (long)hot);
+    long skipped = read_kv("/proc/vos/mm", "anon_skipped");
+    long scanned = read_kv("/proc/vos/mm", "anon_scanned");
+    long freed = read_kv("/proc/vos/mm", "anon_freed");
+    CHECK(write_cmd("reclaim 256\n") == 0);
+    long before = read_kv("/proc/vos/mm", "zpool_decompresses");
+    for (size_t i = 0; i < hot; i++) CHECK(check_compressible_page(buf + i * PAGE_SZ, i) == 0);
+    long again = read_kv("/proc/vos/mm", "zpool_decompresses") - before;
+    printf("refault: restored=%ld reread=%ld skipped=%ld probes=%ld freed=%ld\n",
+           restored, again, read_kv("/proc/vos/mm", "anon_skipped") - skipped,
+           read_kv("/proc/vos/mm", "anon_scanned") - scanned,
+           read_kv("/proc/vos/mm", "anon_freed") - freed);
+    for (size_t i = hot; i < pages; i++) CHECK(check_compressible_page(buf + i * PAGE_SZ, i) == 0);
+    CHECK(munmap(buf, pages * PAGE_SZ) == 0);
+    puts("[TEST] refault: PASS");
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 2 && strcmp(argv[1], "refault") == 0) return test_refault();
     if (test_zero_pages() != 0 || test_zpool_basic() != 0) {
         return 1;
     }
