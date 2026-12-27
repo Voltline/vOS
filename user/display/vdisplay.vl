@@ -941,17 +941,27 @@ class Server {
     func client_readable(fd: int) {
         if (!this.clients.contains(fd)) { return; }
         let c = this.clients[fd];
+        // A client's present() is several messages (attach, damage, frame, commit): take all that
+        // are waiting, up to 64, in one wakeup, with one buffer
         let buf = vector<byte>(proto.MAX_MESSAGE, 0);
         let fds = vector<int>(8, -1);
-        let n, count, err = sys.recv_fds(fd, buf.span(), fds.span());
-        if (err != nil || n == 0) { c.dead = true; }
-        else {
-            let r = new proto.Reader(buf, n);
-            if (r.bad) { c.error(proto.DISPLAY, proto.ERR_INVALID_REQUEST, "malformed message"); }
-            else { this.request(c, r, fds, count); }
-        }
-        for (let i = 0; i < count; i += 1) {
-            if (fds[i] >= 0) { let _ = sys.close(fds[i]); }
+        for (let round = 0; round < 64 && !c.dead; round += 1) {
+            if (round > 0) {
+                let more: vector<sys.PollFd> = [sys.PollFd(fd: fd, events: sys.POLLIN, revents: 0)];
+                let ready, perr = sys.poll(more.span(), 0);
+                if (perr != nil || ready <= 0 || (more[0].revents & sys.POLLIN) == 0) { break; }
+            }
+            fds.span().fill(-1);
+            let n, count, err = sys.recv_fds(fd, buf.span(), fds.span());
+            if (err != nil || n == 0) { c.dead = true; }
+            else {
+                let r = new proto.Reader(buf, n);
+                if (r.bad) { c.error(proto.DISPLAY, proto.ERR_INVALID_REQUEST, "malformed message"); }
+                else { this.request(c, r, fds, count); }
+            }
+            for (let i = 0; i < count; i += 1) {
+                if (fds[i] >= 0) { let _ = sys.close(fds[i]); }
+            }
         }
     }
 

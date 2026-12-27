@@ -142,7 +142,7 @@ pub class ContextMenu {
     func draw() {
         if (this.win == nil) { return; }
         let k = this.conn.scale;
-        let c = new paint.Canvas(this.width * k, this.height * k);
+        let c = paint.on_pixels(this.win.pixels(), this.width * k, this.height * k);
         c.scale = k;
         c.clear(0);
         c.round_rect(0, 0, this.width, this.height, 8.0, u32(0x000000), 26);
@@ -178,7 +178,7 @@ pub class ContextMenu {
                 y += ITEM_H;
             }
         }
-        this.win.pixels().span().copy_from(c.px.span());
+        if (!c.borrowed) { this.win.pixels().span().copy_from(c.px.span()); }
         this.win.damage_rect(0, 0, this.win.width, this.win.height);
         let _ = this.win.present();
     }

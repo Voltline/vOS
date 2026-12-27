@@ -711,6 +711,7 @@ static void parse_program(Lexer *lx, Program *prog)
             VaryingDecl *v = &prog->varyings[prog->nvaryings_decl++];
             const Token *loc = expect_tok(lx, TK_INT, "varying location");
             const Token *n = expect_tok(lx, TK_IDENT, "varying name");
+            if (loc->ival < 0 || loc->ival >= 16) die("%s:%d: varying location out of range 0..15", lx->filename, loc->line);
             v->loc = (int)loc->ival;
             snprintf(v->name, sizeof(v->name), "%s", n->text);
             expect_tok(lx, TK_COLON, "':'");
@@ -957,6 +958,10 @@ static Type check_expr(Program *prog, Sema *s, Expr *e, int nbase)
         }
         for (int i = 0; i < prog->nfuncs; i++) {
             if (!strcmp(prog->funcs[i].name, e->name)) {
+                if (e->nargs != prog->funcs[i].nparams) {
+                    die("%s:%d:%d: '%s' takes %d argument(s), given %d", s->filename, e->line, e->col, e->name,
+                        prog->funcs[i].nparams, e->nargs);
+                }
                 e->type = prog->funcs[i].ret;
                 return e->type;
             }

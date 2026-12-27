@@ -623,7 +623,7 @@ class Prefs {
         let k = this.conn.scale;
         let w = this.win_w();
         let h = this.win_h();
-        let c = new paint.Canvas(this.win.width, this.win.height);
+        let c = paint.on_pixels(this.win.pixels(), this.win.width, this.win.height);
         c.scale = k;
         c.clear(paint.premul(COL_CONTENT, 255));
         this.draw_sidebar(c, h);
@@ -644,7 +644,7 @@ class Prefs {
         if (this.pending_scale.len() > 0) {
             this.draw_scale_dialog(c, w, h);
         }
-        this.win.pixels().span().copy_from(c.px.span());
+        if (!c.borrowed) { this.win.pixels().span().copy_from(c.px.span()); }
         return this.win.present();
     }
 

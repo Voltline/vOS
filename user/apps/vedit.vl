@@ -487,7 +487,7 @@ class Editor {
         let k = this.conn.scale;
         let w = this.win_w();
         let h = this.win_h();
-        let c = new paint.Canvas(this.win.width, this.win.height);
+        let c = paint.on_pixels(this.win.pixels(), this.win.width, this.win.height);
         c.scale = k;
         c.clear(paint.premul(COL_BG, 255));
 
@@ -595,7 +595,7 @@ class Editor {
         let sty = sy + (STATUS_H - c.line_height(this.small)) / 2;
         let _ = c.text(this.small, 10, sty, COL_MUTED, 255, left);
 
-        this.win.pixels().span().copy_from(c.px.span());
+        if (!c.borrowed) { this.win.pixels().span().copy_from(c.px.span()); }
         return this.win.present();
     }
 

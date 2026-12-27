@@ -220,8 +220,17 @@ static int t_emit_helper(TGen *g, const FuncDecl *fn, const Expr *call)
 
     // Evaluate args in caller's scope before entering helper scope
     int arg_temps[16];
+    if (call->nargs > 16 || call->nargs != fn->nparams) { g->ok = false; return t_alloc(g, 1); }
     for (int i = 0; i < call->nargs; i++) {
-        arg_temps[i] = t_emit_expr(g, call->args[i]);
+        int r = t_emit_expr(g, call->args[i]);
+        if (call->args[i]->kind == EX_IDENT) {
+            // A variable's own register: the helper gets a copy, since it may assign its parameter
+            int n = call->args[i]->type.kind == TY_MAT4 ? 4 : 1;
+            int c = t_alloc(g, n);
+            for (int k = 0; k < n; k++) tsb_append(&g->body, "MOV TEMP[%d], TEMP[%d]\n", c + k, r + k);
+            r = c;
+        }
+        arg_temps[i] = r;
     }
     g->var_base = g->nvars;
     for (int i = 0; i < fn->nparams; i++) {
@@ -590,7 +599,7 @@ static int t_emit_expr(TGen *g, const Expr *e)
     return t_alloc(g, 1);
 }
 
-static void t_emit_assign_target(TGen *g, const Expr *lhs, int rhs, TokKind op)
+static void t_emit_assign_target(TGen *g, const Expr *lhs, int rhs, Type rhs_type, TokKind op)
 {
     int src = rhs;
     if (op != TK_EQ) {
@@ -598,7 +607,7 @@ static void t_emit_assign_target(TGen *g, const Expr *lhs, int rhs, TokKind op)
         int tmp = t_alloc(g, 1);
         int w = ty_vec_len(lhs->type);
         if (w < 1) w = 1;
-        t_splat_if_scalar(g, rhs, lhs->type, w);
+        t_splat_if_scalar(g, rhs, rhs_type, w);
         const char *ins = op == TK_PLUSEQ ? "ADD" : op == TK_MINUSEQ ? "SUB" : op == TK_STAREQ ? "MUL" : "DIV";
         tsb_append(&g->body, "%s TEMP[%d], TEMP[%d], TEMP[%d]\n", ins, tmp, cur, rhs);
         src = tmp;
@@ -661,7 +670,7 @@ static void t_emit_stmt(TGen *g, const Stmt *st)
     case ST_ASSIGN: {
         int tmark = g->next_temp;
         int rhs = t_emit_expr(g, st->rhs);
-        t_emit_assign_target(g, st->lhs, rhs, st->op);
+        t_emit_assign_target(g, st->lhs, rhs, st->rhs->type, st->op);
         g->next_temp = tmark;
         break;
     }
@@ -710,7 +719,8 @@ static void t_emit_stmt(TGen *g, const Stmt *st)
         if (g->in_helper) {
             if (st->rhs) {
                 int r = t_emit_expr(g, st->rhs);
-                tsb_append(&g->body, "MOV TEMP[%d], TEMP[%d]\n", g->ret_temp, r);
+                int n = st->rhs->type.kind == TY_MAT4 ? 4 : 1;
+                for (int k = 0; k < n; k++) tsb_append(&g->body, "MOV TEMP[%d], TEMP[%d]\n", g->ret_temp + k, r + k);
             }
             g->helper_returned = true;
             break;

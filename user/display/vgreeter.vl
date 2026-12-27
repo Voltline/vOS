@@ -288,7 +288,7 @@ class Greeter {
         let k = this.conn.scale;
         let w = this.win.width / k;
         let h = this.win.height / k;
-        let c = new paint.Canvas(this.win.width, this.win.height);
+        let c = paint.on_pixels(this.win.pixels(), this.win.width, this.win.height);
         c.scale = k;
         // Translucent: the window server lays this over a blur of the wallpaper
         c.clear(paint.premul(u32(0x0c0d18), 90));
@@ -373,7 +373,7 @@ class Greeter {
             let lw = c.text_width(this.small, labels[b]);
             let _ = c.text(this.small, int(cx) - lw / 2, by + POWER + 6, u32(WHITE), 210, labels[b]);
         }
-        this.win.pixels().span().copy_from(c.px.span());
+        if (!c.borrowed) { this.win.pixels().span().copy_from(c.px.span()); }
         return this.win.present();
     }
 

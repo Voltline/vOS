@@ -75,6 +75,7 @@ struct vt_virgl_dev {
     uint32_t cmd[CMD_MAX_WORDS];
     uint32_t ncmd;
     struct vosgpu_caps caps;
+    uint64_t pending_fence; /* the last submitted command buffer, not yet waited for (0: none) */
 };
 
 struct vt_virgl_buf {
@@ -134,10 +135,17 @@ static bool cmd_flush(struct vt_virgl_dev *g)
     sub.size_bytes = g->ncmd * 4u;
     int rc = ioctl(g->fd, VOSGPU_SUBMIT_3D, &sub);
     g->ncmd = 0;
-    if (rc == 0 && sub.fence_out) {
-        ioctl(g->fd, VOSGPU_WAIT_FENCE, &sub.fence_out);
-    }
+    /* No wait here: the commands run while the CPU goes on. wait_gpu() waits before anything
+     * that needs their results or touches memory they may still read */
+    if (rc == 0 && sub.fence_out) g->pending_fence = sub.fence_out;
     return rc == 0;
+}
+
+static void wait_gpu(struct vt_virgl_dev *g)
+{
+    if (!g->pending_fence) return;
+    ioctl(g->fd, VOSGPU_WAIT_FENCE, &g->pending_fence);
+    g->pending_fence = 0;
 }
 
 static bool cmd_reserve(struct vt_virgl_dev *g, uint32_t words)
@@ -350,6 +358,7 @@ static bool sync_buffer(struct vt_virgl_dev *g, const vitra_buffer *bc)
     }
     struct vt_virgl_buf *gb = b->gpu;
     if (gb->dirty) {
+        wait_gpu(g);   /* commands still queued may read the backing */
         memcpy(gb->mapped, b->data, b->size);
         struct vosgpu_transfer tr = {0};
         tr.res_id = gb->res_id;
@@ -358,6 +367,7 @@ static bool sync_buffer(struct vt_virgl_dev *g, const vitra_buffer *bc)
         tr.d = 1;
         tr.stride = (uint32_t)b->size;
         tr.layer_stride = (uint32_t)b->size;
+        wait_gpu(g);
         if (ioctl(g->fd, VOSGPU_TRANSFER_TO_HOST, &tr) != 0) {
             return false;
         }
@@ -496,6 +506,7 @@ static bool ensure_tex(struct vt_virgl_dev *g, const vitra_texture *tc, bool upl
         size_t pitch = (size_t)t->width * t->bpp;
         if (x1 > x0 && y1 > y0 && pitch * (size_t)t->height <= gt->mapped_size) {
             size_t row = (size_t)(x1 - x0) * t->bpp;
+            wait_gpu(g);
             for (int y = y0; y < y1; y++) {
                 size_t off = (size_t)y * pitch + (size_t)x0 * t->bpp;
                 memcpy(gt->mapped + off, t->data + off, row);
@@ -510,6 +521,7 @@ static bool ensure_tex(struct vt_virgl_dev *g, const vitra_texture *tc, bool upl
             tr.h = (uint32_t)(y1 - y0);
             tr.d = 1;
             tr.offset = (uint64_t)y0 * pitch + (uint64_t)x0 * t->bpp;
+            wait_gpu(g);
             if (ioctl(g->fd, VOSGPU_TRANSFER_TO_HOST, &tr) != 0) {
                 return false;
             }
@@ -523,6 +535,7 @@ static bool ensure_tex(struct vt_virgl_dev *g, const vitra_texture *tc, bool upl
             uint32_t lh = (uint32_t)t->lh[lvl];
             size_t bytes = (size_t)lw * lh * t->bpp;
             if (bytes > gt->mapped_size) break;
+            wait_gpu(g);
             memcpy(gt->mapped, t->data + t->offset[lvl], bytes);
             struct vosgpu_transfer tr = {0};
             tr.res_id = gt->res_id;
@@ -532,6 +545,7 @@ static bool ensure_tex(struct vt_virgl_dev *g, const vitra_texture *tc, bool upl
             tr.w = lw;
             tr.h = lh;
             tr.d = 1;
+            wait_gpu(g);
             if (ioctl(g->fd, VOSGPU_TRANSFER_TO_HOST, &tr) != 0) {
                 return false;
             }
@@ -591,6 +605,7 @@ static bool readback_tex(struct vt_virgl_dev *g, vitra_texture *t)
     tr.w = (uint32_t)t->width;
     tr.h = (uint32_t)t->height;
     tr.d = 1;
+    wait_gpu(g);
     if (ioctl(g->fd, VOSGPU_TRANSFER_FROM_HOST, &tr) != 0) {
         return false;
     }
