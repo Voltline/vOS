@@ -18,7 +18,9 @@
 struct asid_entry {
     paddr_t root_pt;
     uint64_t gen;
+    uint32_t switch_seq;
     uint16_t asid;
+    uint8_t ran_mask;
     uint8_t state;
 };
 
@@ -44,6 +46,8 @@ static uint64_t stat_switches = 0;
 static uint64_t stat_flushes_avoided = 0;
 static uint64_t stat_rollovers = 0;
 static uint64_t stat_asid_flushes = 0;
+static uint64_t stat_shootdowns_sent = 0;
+static uint64_t stat_shootdowns_avoided = 0;
 
 static inline size_t pt_hash(paddr_t root_pt)
 {
@@ -99,13 +103,20 @@ static void map_compact_locked(void)
     map_tombstones = 0;
 }
 
-static void map_put_locked(paddr_t root_pt, uint16_t asid, uint64_t gen)
+static void map_put_locked(paddr_t root_pt, uint16_t asid, uint64_t gen, uint8_t ran_mask)
 {
     size_t idx = pt_hash(root_pt);
     struct asid_entry *first_tomb = NULL;
     for (size_t i = 0; i < ASID_MAP_SIZE; i++) {
         struct asid_entry *e = &asid_map[(idx + i) & ASID_MAP_MASK];
         if (e->state == MAP_USED && e->root_pt == root_pt) {
+            if (e->gen == gen) {
+                e->ran_mask |= ran_mask;
+                e->switch_seq++;
+            } else {
+                e->ran_mask = ran_mask;
+                e->switch_seq = 1;
+            }
             e->asid = asid;
             e->gen = gen;
             return;
@@ -120,6 +131,8 @@ static void map_put_locked(paddr_t root_pt, uint16_t asid, uint64_t gen)
             dst->root_pt = root_pt;
             dst->asid = asid;
             dst->gen = gen;
+            dst->switch_seq = 1;
+            dst->ran_mask = ran_mask;
             dst->state = MAP_USED;
             return;
         }
@@ -132,6 +145,8 @@ static void map_put_locked(paddr_t root_pt, uint16_t asid, uint64_t gen)
             e->root_pt = root_pt;
             e->asid = asid;
             e->gen = gen;
+            e->switch_seq = 1;
+            e->ran_mask = ran_mask;
             e->state = MAP_USED;
             return;
         }
@@ -155,10 +170,10 @@ static uint16_t alloc_asid_locked(uint64_t this_hart)
     next_asid = 1;
 
     for (uint64_t h = 0; h < SMP_MAX_HARTS; h++) {
-        cpu_flush_pending[h] = true;
+        __atomic_store_n(&cpu_flush_pending[h], true, __ATOMIC_RELEASE);
         if (h != this_hart && active_asid[h] != 0 && active_pt[h] != 0) {
             set_reserved(active_asid[h]);
-            map_put_locked(active_pt[h], active_asid[h], cur_gen);
+            map_put_locked(active_pt[h], active_asid[h], cur_gen, (uint8_t)(1U << h));
         }
     }
 
@@ -198,11 +213,18 @@ void vmm_asid_init(void)
 
 void vmm_asid_switch(paddr_t root_pt)
 {
+    push_off();
     uint64_t h = smp_hartid();
     if (!asid_enabled) {
         active_pt[h] = root_pt;
         active_asid[h] = 0;
         arch_mmu_switch(root_pt);
+        pop_off();
+        return;
+    }
+
+    if (active_pt[h] == root_pt && !__atomic_load_n(&cpu_flush_pending[h], __ATOMIC_ACQUIRE)) {
+        pop_off();
         return;
     }
 
@@ -210,13 +232,14 @@ void vmm_asid_switch(paddr_t root_pt)
         spin_lock(&asid_lock);
         active_pt[h] = root_pt;
         active_asid[h] = 0;
-        bool need_flush = cpu_flush_pending[h];
-        cpu_flush_pending[h] = false;
+        bool need_flush = __atomic_load_n(&cpu_flush_pending[h], __ATOMIC_RELAXED);
+        __atomic_store_n(&cpu_flush_pending[h], false, __ATOMIC_RELEASE);
         spin_unlock(&asid_lock);
         arch_mmu_switch_asid(root_pt, 0);
         if (need_flush) {
             arch_tlb_flush_all();
         }
+        pop_off();
         return;
     }
 
@@ -224,16 +247,19 @@ void vmm_asid_switch(paddr_t root_pt)
     stat_switches++;
     struct asid_entry *e = map_find_locked(root_pt);
     uint16_t asid;
+    uint8_t hart_bit = (uint8_t)(1U << h);
     if (e && e->gen == cur_gen) {
         asid = e->asid;
+        e->ran_mask |= hart_bit;
+        e->switch_seq++;
     } else {
         asid = alloc_asid_locked(h);
-        map_put_locked(root_pt, asid, cur_gen);
+        map_put_locked(root_pt, asid, cur_gen, hart_bit);
     }
     active_pt[h] = root_pt;
     active_asid[h] = asid;
-    bool need_flush = cpu_flush_pending[h];
-    cpu_flush_pending[h] = false;
+    bool need_flush = __atomic_load_n(&cpu_flush_pending[h], __ATOMIC_RELAXED);
+    __atomic_store_n(&cpu_flush_pending[h], false, __ATOMIC_RELEASE);
     if (!need_flush) {
         stat_flushes_avoided++;
     }
@@ -243,6 +269,7 @@ void vmm_asid_switch(paddr_t root_pt)
     if (need_flush) {
         arch_tlb_flush_all();
     }
+    pop_off();
 }
 
 void vmm_asid_flush(paddr_t root_pt)
@@ -262,26 +289,59 @@ void vmm_asid_flush(paddr_t root_pt)
     }
 
     uint16_t asid = 0;
+    uint8_t mask = 0;
+    uint32_t seq = 0;
+    uint64_t gen = 0;
+    push_off();
     spin_lock(&asid_lock);
     struct asid_entry *e = map_find_locked(root_pt);
-    if (e && e->gen == cur_gen) {
-        asid = e->asid;
-        stat_asid_flushes++;
+    if (!e || e->gen != cur_gen) {
+        spin_unlock(&asid_lock);
+        pop_off();
+        return;
     }
+    asid = e->asid;
+    mask = e->ran_mask;
+    seq = e->switch_seq;
+    gen = cur_gen;
+    stat_asid_flushes++;
+    uint64_t self_bit = 1UL << smp_hartid();
+    uint64_t remote_mask = (uint64_t)mask & smp_other_harts_mask();
+    if (remote_mask == 0) {
+        stat_shootdowns_avoided++;
+        spin_unlock(&asid_lock);
+        if (mask & self_bit) {
+            arch_tlb_flush_asid(asid);
+        }
+        pop_off();
+        return;
+    }
+    stat_shootdowns_sent++;
     spin_unlock(&asid_lock);
 
-    if (asid != 0) {
 #ifdef __aarch64__
-        if (smp_online_count() > 1) {
-            smp_tlb_shootdown_asid(asid);
-            return;
-        }
-#endif
+    pop_off();
+    smp_tlb_shootdown_asid_mask(remote_mask, asid);
+#else
+    if (mask & self_bit) {
         arch_tlb_flush_asid(asid);
-        if (smp_online_count() > 1) {
-            smp_tlb_shootdown_asid(asid);
+    }
+    pop_off();
+    smp_tlb_shootdown_asid_mask(remote_mask, asid);
+#endif
+
+    // Safe post-flush pruning: drop remote harts that are no longer running this root_pt
+    // if no new switch touched this entry while we flushed.
+    spin_lock(&asid_lock);
+    e = map_find_locked(root_pt);
+    if (e && e->gen == gen && e->asid == asid && e->switch_seq == seq) {
+        for (uint64_t h = 0; h < SMP_MAX_HARTS; h++) {
+            if ((remote_mask & (1UL << h)) && active_pt[h] != root_pt) {
+                e->ran_mask &= (uint8_t)~(1U << h);
+            }
         }
     }
+    spin_unlock(&asid_lock);
 }
 
 void vmm_asid_flush_local(paddr_t root_pt)
@@ -290,6 +350,16 @@ void vmm_asid_flush_local(paddr_t root_pt)
         arch_tlb_flush_all();
         return;
     }
+
+    push_off();
+    uint64_t h = smp_hartid();
+    if (active_pt[h] == root_pt && active_asid[h] != 0) {
+        uint16_t asid = active_asid[h];
+        pop_off();
+        arch_tlb_flush_asid(asid);
+        return;
+    }
+    pop_off();
 
     uint16_t asid = 0;
     spin_lock(&asid_lock);
@@ -315,7 +385,9 @@ void vmm_asid_free(paddr_t root_pt)
     if (e) {
         e->root_pt = 0;
         e->gen = 0;
+        e->switch_seq = 0;
         e->asid = 0;
+        e->ran_mask = 0;
         e->state = MAP_TOMBSTONE;
         map_tombstones++;
         if (map_tombstones > 1024UL) {
@@ -362,6 +434,8 @@ size_t vmm_asid_proc_status(char *buf, size_t cap)
     uint64_t av = stat_flushes_avoided;
     uint64_t ro = stat_rollovers;
     uint64_t fl = stat_asid_flushes;
+    uint64_t ss = stat_shootdowns_sent;
+    uint64_t sa = stat_shootdowns_avoided;
     spin_unlock(&asid_lock);
 
     size_t pos = 0;
@@ -373,6 +447,8 @@ size_t vmm_asid_proc_status(char *buf, size_t cap)
     pos = append_kv(buf, pos, cap, "flushes_avoided", av);
     pos = append_kv(buf, pos, cap, "rollovers", ro);
     pos = append_kv(buf, pos, cap, "asid_flushes", fl);
+    pos = append_kv(buf, pos, cap, "shootdowns_sent", ss);
+    pos = append_kv(buf, pos, cap, "shootdowns_avoided", sa);
     return pos;
 }
 

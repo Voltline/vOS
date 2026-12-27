@@ -488,10 +488,126 @@ static int t_memfd(void)
     return 0;
 }
 
+static long read_vos_mm_kv(const char *key)
+{
+    FILE *f = fopen("/proc/vos/mm", "r");
+    if (!f) return -1;
+    char line[128], name[64];
+    long val = -1, v;
+    while (fgets(line, sizeof(line), f)) {
+        if (sscanf(line, "%63s %ld", name, &v) == 2 && strcmp(name, key) == 0) {
+            val = v;
+            break;
+        }
+    }
+    fclose(f);
+    return val;
+}
+
+static void *r1_churn_worker(void *arg)
+{
+    (void)arg;
+    size_t sz = 64 * PAGE;
+    for (int i = 0; i < 50; i++) {
+        char *p = anon(sz, PROT_READ | PROT_WRITE, MAP_PRIVATE);
+        if (p == MAP_FAILED) return (void *)1;
+        for (size_t off = 0; off < sz; off += PAGE) {
+            p[off] = (char)(i + (int)(off / PAGE));
+        }
+        munmap(p, sz);
+    }
+    return NULL;
+}
+
+static int t_r1_perf(void)
+{
+    struct rusage r0, r1;
+
+    // 1. Sequential anonymous fault-around (4 KiB batching, hugepages disabled).
+    size_t len2 = 2 * MB;
+    char *p = anon(len2, PROT_READ | PROT_WRITE, MAP_PRIVATE);
+    CHECK(p != MAP_FAILED);
+    CHECK(madvise(p, len2, MADV_NOHUGEPAGE) == 0);
+    long bp0 = read_vos_mm_kv("anon_batch_pages");
+    long bf0 = read_vos_mm_kv("anon_batch_faults");
+    CHECK(bp0 >= 0 && bf0 >= 0);
+    CHECK(getrusage(RUSAGE_SELF, &r0) == 0);
+    for (size_t off = 0; off < len2; off += PAGE) {
+        p[off] = (char)((off / PAGE) & 0xff);
+    }
+    CHECK(getrusage(RUSAGE_SELF, &r1) == 0);
+    long bp1 = read_vos_mm_kv("anon_batch_pages");
+    long bf1 = read_vos_mm_kv("anon_batch_faults");
+    long seq_flt = r1.ru_minflt - r0.ru_minflt;
+    for (size_t off = 0; off < len2; off += PAGE) {
+        CHECK((unsigned char)p[off] == ((off / PAGE) & 0xff));
+    }
+    printf("  r1 seq-2M: minflt=%ld batch_faults=%ld batch_pages=%ld\n",
+           seq_flt, bf1 - bf0, bp1 - bp0);
+    CHECK(seq_flt < 80);
+    CHECK(bp1 - bp0 >= 400);
+    CHECK(munmap(p, len2) == 0);
+
+    // 2. Reverse sequential (stack-like downward growth).
+    size_t lenr = 256 * 1024;
+    volatile char *r = (volatile char *)anon(lenr, PROT_READ | PROT_WRITE, MAP_PRIVATE);
+    CHECK(r != MAP_FAILED);
+    CHECK(madvise((void *)r, lenr, MADV_NOHUGEPAGE) == 0);
+    long rbp0 = read_vos_mm_kv("anon_batch_pages");
+    long rbf0 = read_vos_mm_kv("anon_batch_faults");
+    CHECK(getrusage(RUSAGE_SELF, &r0) == 0);
+    for (size_t i = lenr / PAGE; i > 0; i--) {
+        r[(i - 1) * PAGE] = (char)(i & 0xff);
+    }
+    CHECK(getrusage(RUSAGE_SELF, &r1) == 0);
+    long rbp1 = read_vos_mm_kv("anon_batch_pages");
+    long rbf1 = read_vos_mm_kv("anon_batch_faults");
+    long rev_flt = r1.ru_minflt - r0.ru_minflt;
+    for (size_t i = 0; i < lenr / PAGE; i++) {
+        CHECK((unsigned char)r[i * PAGE] == ((i + 1) & 0xff));
+    }
+    printf("  r1 rev-256K: addr=0x%lx minflt=%ld batch_faults=%ld batch_pages=%ld\n",
+           (unsigned long)(uintptr_t)r, rev_flt, rbf1 - rbf0, rbp1 - rbp0);
+    CHECK(rev_flt < 20);
+    CHECK(munmap((void *)r, lenr) == 0);
+
+    // 3. MAP_POPULATE eagerly backs pages with zero faults on touch.
+    size_t lenp = 512 * 1024;
+    char *mp = mmap(NULL, lenp, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
+    CHECK(mp != MAP_FAILED);
+    CHECK(getrusage(RUSAGE_SELF, &r0) == 0);
+    for (size_t off = 0; off < lenp; off += PAGE) {
+        mp[off] = (char)(0x55 ^ ((off / PAGE) & 0xff));
+    }
+    CHECK(getrusage(RUSAGE_SELF, &r1) == 0);
+    long pop_flt = r1.ru_minflt - r0.ru_minflt;
+    printf("  r1 populate-512K: minflt=%ld\n", pop_flt);
+    CHECK(pop_flt <= 1);
+    CHECK(munmap(mp, lenp) == 0);
+
+    // 4. PMM per-hart free-page cache hits under multi-threaded churn.
+    long ah0 = read_vos_mm_kv("pcp_alloc_hits");
+    long fh0 = read_vos_mm_kv("pcp_free_hits");
+    CHECK(ah0 >= 0 && fh0 >= 0);
+    pthread_t th[2];
+    for (int i = 0; i < 2; i++) CHECK(pthread_create(&th[i], NULL, r1_churn_worker, NULL) == 0);
+    for (int i = 0; i < 2; i++) {
+        void *res = NULL;
+        CHECK(pthread_join(th[i], &res) == 0 && res == NULL);
+    }
+    long ah1 = read_vos_mm_kv("pcp_alloc_hits");
+    long fh1 = read_vos_mm_kv("pcp_free_hits");
+    printf("  r1 pcp churn: alloc_hits=+%ld free_hits=+%ld\n", ah1 - ah0, fh1 - fh0);
+    CHECK(ah1 - ah0 >= 2000);
+    CHECK(fh1 - fh0 >= 2000);
+    return 0;
+}
+
 static const struct { const char *name; int (*fn)(void); } tests[] = {
     {"lazy", t_lazy}, {"cow", t_cow}, {"protect", t_protect}, {"file", t_file}, {"shared", t_shared},
     {"remap", t_remap}, {"exhaust", t_exhaust}, {"threads", t_threads}, {"writev", t_writev},
-    {"memfd", t_memfd}, {"speed", t_speed},
+    {"memfd", t_memfd}, {"r1", t_r1_perf}, {"speed", t_speed},
 };
 
 int main(int argc, char **argv)

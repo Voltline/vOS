@@ -29,16 +29,27 @@ void pmm_range(paddr_t *start, paddr_t *end);
 paddr_t alloc_page(void);
 paddr_t alloc_pages(size_t count);     // Panics when out of memory
 paddr_t alloc_pages_try(size_t count); // Returns 0 when out of memory
+size_t alloc_pages_batch_try(paddr_t *out, size_t count);
 paddr_t alloc_pages_aligned_try(size_t count, size_t align_bytes);
 paddr_t alloc_huge_page_try(void);
 void free_page(paddr_t paddr);
 void free_pages(paddr_t paddr, size_t count);
+void free_pages_batch(const paddr_t *pages, size_t count);
 // Pages start with one reference. free_page() drops one and releases the page with the last.
 void page_get(paddr_t paddr);
 uint32_t page_refs(paddr_t paddr);
 uint32_t page_refs_racy(paddr_t paddr); // 0 for an address that is not an allocated page
 size_t pmm_total_pages(void);
 size_t pmm_free_pages(void);
+bool pmm_free_pages_at_least(size_t min_pages);
+struct pmm_pcp_stats {
+    uint64_t alloc_hits;
+    uint64_t alloc_misses;
+    uint64_t free_hits;
+    uint64_t drains;
+    uint64_t cached_pages;
+};
+void pmm_get_pcp_stats(struct pmm_pcp_stats *out);
 
 // Virtual Memory Manager (three-level page tables, 39-bit addresses)
 void vmm_init(void);
@@ -88,6 +99,7 @@ struct file;
 #define MAP_FIXED           0x10
 #define MAP_ANONYMOUS       0x20
 #define MAP_FIXED_NOREPLACE 0x100000
+#define MAP_POPULATE        0x8000
 
 // Arch-neutral swap/compressed PTE encoding: bit 0 (PTE_V/DESC_VALID) is 0 and bit 58 is 1.
 // Neither RISC-V Sv39 nor AArch64 VA39 sets bit 58 on valid or resident PROT_NONE entries.

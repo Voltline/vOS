@@ -53,8 +53,10 @@ int smp_online_count(void);
 void smp_send_ipi(uint64_t hart_mask);
 void smp_idle(void);
 void smp_kick_others(void);
+uint64_t smp_other_harts_mask(void);
 void smp_tlb_shootdown(void);
 void smp_tlb_shootdown_asid(uint16_t asid);
+void smp_tlb_shootdown_asid_mask(uint64_t hart_mask, uint16_t asid);
 void smp_sync_instructions(void); // After writing code that any hart may execute
 // Make every other hart execute a full memory fence and instruction sync, and wait until all have.
 void smp_barrier_all(void);

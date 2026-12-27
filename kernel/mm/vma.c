@@ -54,6 +54,7 @@ struct mm {
     uint64_t rlim_as_cur, rlim_as_max;
     int users;   // References: the process, and tracers or /proc readers meanwhile
     vaddr_t reclaim_cursor;
+    vaddr_t last_anon_va;
     struct mm *list_next, *list_prev; // all_mms, for reclaiming mapped file pages
 };
 
@@ -61,6 +62,8 @@ static uint64_t committed_pages;
 static uint32_t next_mm_id;
 static paddr_t sigtramp_page;
 static uint64_t stat_reclaim_unmapped; // File pages unmapped so that reclaim could free them
+static uint64_t stat_anon_batch_faults;
+static uint64_t stat_anon_batch_pages;
 
 // Every address space, for mm_unmap_file_pages(). An address space is on the list from the end
 // of mm_create() until its last reference goes; mm_destroy() then waits for its lock, so a
@@ -87,22 +90,46 @@ static char last_oom_comm[16];
 
 // ===== Pages =====
 
+#define ANON_FAULT_BATCH 16UL
+#define ANON_STACK_BATCH 8UL
+
 static paddr_t alloc_user_page(void)
 {
     // Reclaim until there is room again, not just once: one round may free little.
-    while (pmm_free_pages() < USER_RESERVE_PAGES && vfs_shrink_page_cache(256) > 0) {
+    while (!pmm_free_pages_at_least(USER_RESERVE_PAGES) && vfs_shrink_page_cache(256) > 0) {
     }
-    if (pmm_free_pages() < USER_RESERVE_PAGES) {
+    if (!pmm_free_pages_at_least(USER_RESERVE_PAGES)) {
         return 0;
     }
     return alloc_pages_try(1);
 }
 
+static size_t alloc_user_pages_batch(paddr_t *out, size_t count)
+{
+    if (count == 0) {
+        return 0;
+    }
+    while (!pmm_free_pages_at_least(USER_RESERVE_PAGES + count) && vfs_shrink_page_cache(256) > 0) {
+    }
+    if (!pmm_free_pages_at_least(USER_RESERVE_PAGES + 1)) {
+        return 0;
+    }
+    if (!pmm_free_pages_at_least(USER_RESERVE_PAGES + count)) {
+        size_t avail = pmm_free_pages();
+        if (avail <= USER_RESERVE_PAGES) {
+            return 0;
+        }
+        size_t room = avail - USER_RESERVE_PAGES;
+        count = room < count ? room : count;
+    }
+    return alloc_pages_batch_try(out, count);
+}
+
 static paddr_t alloc_user_huge_page(void)
 {
-    while (pmm_free_pages() < USER_RESERVE_PAGES + HUGE_PAGE_PAGES && vfs_shrink_page_cache(512) > 0) {
+    while (!pmm_free_pages_at_least(USER_RESERVE_PAGES + HUGE_PAGE_PAGES) && vfs_shrink_page_cache(512) > 0) {
     }
-    if (pmm_free_pages() < USER_RESERVE_PAGES + HUGE_PAGE_PAGES) {
+    if (!pmm_free_pages_at_least(USER_RESERVE_PAGES + HUGE_PAGE_PAGES)) {
         return 0;
     }
     return alloc_huge_page_try();
@@ -341,8 +368,9 @@ static void zap_range(struct mm *mm, vaddr_t from, vaddr_t to)
                 mm->resident_pages -= HUGE_PAGE_PAGES;
                 __atomic_sub_fetch(&stat_huge_active, 1, __ATOMIC_RELAXED);
                 flush_tlb(mm);
-                while (n > 0) {
-                    free_page(batch[--n]);
+                if (n > 0) {
+                    free_pages_batch(batch, n);
+                    n = 0;
                 }
                 free_pages(hpa, HUGE_PAGE_PAGES);
                 va = hend;
@@ -369,17 +397,14 @@ static void zap_range(struct mm *mm, vaddr_t from, vaddr_t to)
             mm->resident_pages--;
             if (n == 64) {
                 flush_tlb(mm);
-                while (n > 0) {
-                    free_page(batch[--n]);
-                }
+                free_pages_batch(batch, n);
+                n = 0;
             }
         }
     }
     if (n > 0) {
         flush_tlb(mm);
-        while (n > 0) {
-            free_page(batch[--n]);
-        }
+        free_pages_batch(batch, n);
     }
 }
 
@@ -692,6 +717,119 @@ static int fault_file(struct mm *mm, struct vma *v, vaddr_t va, bool write, int 
     return ret;
 }
 
+static int fault_anon_locked(struct mm *mm, struct vma *v, vaddr_t va, uint64_t *l1e, uint64_t *pte)
+{
+    uint64_t *l0 = (uint64_t *)(uintptr_t)pte_pa(*l1e);
+    size_t start_idx = vpn(va, 0);
+    vaddr_t hbase = va & ~(HUGE_PAGE_SIZE - 1);
+    bool allow_batch = pmm_free_pages_at_least(2 * USER_RESERVE_PAGES + ANON_FAULT_BATCH);
+
+    if (allow_batch && (va == mm->last_anon_va + PAGE_SIZE ||
+                        (start_idx > 0 && pte_is_resident(l0[start_idx - 1])))) {
+        size_t block_end = (start_idx + ANON_FAULT_BATCH) & ~(ANON_FAULT_BATCH - 1);
+        size_t vma_end_idx = (v->end < hbase + HUGE_PAGE_SIZE)
+                                 ? (size_t)((v->end - hbase) / PAGE_SIZE)
+                                 : HUGE_PAGE_PAGES;
+        size_t limit = block_end < vma_end_idx ? block_end : vma_end_idx;
+        size_t run_end = start_idx;
+        while (run_end < limit && l0[run_end] == 0) {
+            run_end++;
+        }
+        size_t count = run_end - start_idx;
+        paddr_t pages[ANON_FAULT_BATCH];
+        size_t got = alloc_user_pages_batch(pages, count);
+        if (got == 0) {
+            return FAULT_OOM;
+        }
+        bool is_exec = (v->prot & PROT_EXEC) != 0;
+        if (is_exec) {
+            for (size_t i = 0; i < got; i++) {
+                arch_code_written(pages[i], PAGE_SIZE);
+            }
+        }
+        arch_mb();
+        for (size_t i = 0; i < got; i++) {
+            l0[start_idx + i] = make_pte(pages[i], v->prot, true);
+        }
+        arch_mb();
+        mm->resident_pages += got;
+        mm->minflt++;
+        if (mm->resident_pages > mm->peak_resident) {
+            mm->peak_resident = mm->resident_pages;
+        }
+        if (is_exec && is_current(mm)) {
+            smp_sync_instructions();
+        }
+        size_t end_idx = start_idx + got - 1;
+        mm->last_anon_va = hbase + end_idx * PAGE_SIZE;
+        if (got > 1) {
+            __atomic_add_fetch(&stat_anon_batch_faults, 1, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&stat_anon_batch_pages, got, __ATOMIC_RELAXED);
+        }
+        if (!v->shared && v->end != USER_STACK_TOP && v->hugepage == 0 &&
+            hbase >= v->start && hbase + HUGE_PAGE_SIZE <= v->end &&
+            ((end_idx & 63) == 63 || (start_idx >> 6) != (end_idx >> 6))) {
+            (void)promote_huge_pte(mm, v, l1e);
+        }
+        return 0;
+    }
+
+    if (allow_batch && (va == mm->last_anon_va - PAGE_SIZE ||
+                        (start_idx + 1 < HUGE_PAGE_PAGES && pte_is_resident(l0[start_idx + 1])))) {
+        size_t block_start = start_idx & ~(ANON_STACK_BATCH - 1);
+        size_t vma_start_idx = (v->start > hbase) ? (size_t)((v->start - hbase) / PAGE_SIZE) : 0UL;
+        size_t floor_idx = block_start > vma_start_idx ? block_start : vma_start_idx;
+        size_t run_start = start_idx;
+        while (run_start > floor_idx && l0[run_start - 1] == 0) {
+            run_start--;
+        }
+        size_t count = start_idx - run_start + 1;
+        paddr_t pages[ANON_STACK_BATCH];
+        size_t got = alloc_user_pages_batch(pages, count);
+        if (got == 0) {
+            return FAULT_OOM;
+        }
+        bool is_exec = (v->prot & PROT_EXEC) != 0;
+        if (is_exec) {
+            for (size_t i = 0; i < got; i++) {
+                arch_code_written(pages[i], PAGE_SIZE);
+            }
+        }
+        arch_mb();
+        for (size_t i = 0; i < got; i++) {
+            l0[start_idx - i] = make_pte(pages[i], v->prot, true);
+        }
+        arch_mb();
+        mm->resident_pages += got;
+        mm->minflt++;
+        if (mm->resident_pages > mm->peak_resident) {
+            mm->peak_resident = mm->resident_pages;
+        }
+        if (is_exec && is_current(mm)) {
+            smp_sync_instructions();
+        }
+        mm->last_anon_va = hbase + (start_idx - (got - 1)) * PAGE_SIZE;
+        if (got > 1) {
+            __atomic_add_fetch(&stat_anon_batch_faults, 1, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&stat_anon_batch_pages, got, __ATOMIC_RELAXED);
+        }
+        return 0;
+    }
+
+    paddr_t pa = alloc_user_page();
+    if (pa == 0) {
+        return FAULT_OOM;
+    }
+    set_pte(mm, pte, make_pte(pa, v->prot, true));
+    mm->last_anon_va = va;
+    if (!v->shared && v->end != USER_STACK_TOP && v->hugepage == 0 &&
+        hbase >= v->start && hbase + HUGE_PAGE_SIZE <= v->end &&
+        (start_idx & 63) == 63) {
+        (void)promote_huge_pte(mm, v, l1e);
+    }
+    return 0;
+}
+
 static int fault_locked(struct mm *mm, vaddr_t va, int access, int *code)
 {
     va &= ~(PAGE_SIZE - 1);
@@ -827,18 +965,7 @@ static int fault_locked(struct mm *mm, vaddr_t va, int access, int *code)
                 return sig;
             }
         } else {
-            paddr_t pa = alloc_user_page();
-            if (pa == 0) {
-                return FAULT_OOM;
-            }
-            set_pte(mm, pte, make_pte(pa, v->prot, true));
-            if (!v->vn && !v->shared && v->end != USER_STACK_TOP && v->hugepage == 0 &&
-                hbase >= v->start && hbase + HUGE_PAGE_SIZE <= v->end &&
-                (vpn(va, 0) & 63) == 63) {
-                if (promote_huge_pte(mm, v, l1e)) {
-                    return 0;
-                }
-            }
+            return fault_anon_locked(mm, v, va, l1e, pte);
         }
     }
     if (pte_is_swap(*pte)) {
@@ -890,7 +1017,7 @@ int mm_fault(struct mm *mm, vaddr_t va, int access, int *code)
     for (int round = 0; round < 3; round++) {
         // Reclaim before taking the lock: under it, this address space's own file mappings could
         // not be taken down, and a process that maps a large file would be killed for lack of room.
-        for (int i = 0; i < 4 && pmm_free_pages() < 2 * USER_RESERVE_PAGES + 256; i++) {
+        for (int i = 0; i < 4 && !pmm_free_pages_at_least(2 * USER_RESERVE_PAGES + 256); i++) {
             if (vfs_shrink_page_cache(256) == 0) {
                 break;
             }
@@ -1336,9 +1463,7 @@ static void drop_unmapped(struct mm *mm, paddr_t *batch, size_t *n, size_t *done
         return;
     }
     flush_tlb(mm); // No hart may still reach a page whose reference goes
-    for (size_t i = 0; i < *n; i++) {
-        free_page(batch[i]);
-    }
+    free_pages_batch(batch, *n);
     *done += *n;
     *n = 0;
 }
@@ -1572,6 +1697,105 @@ long mm_mmap(struct mm *mm, vaddr_t addr, size_t len, int prot, int flags, struc
             v.file_end = v.end;
             int err = map_locked(mm, &v);
             ret = err != 0 ? err : ret;
+            if (ret > 0 && (flags & MAP_POPULATE) && (prot & (PROT_READ | PROT_WRITE))) {
+                struct vma *pv = find_vma(mm, (vaddr_t)ret);
+                if (pv && !pv->vn && !pv->shared) {
+                    vaddr_t va = pv->start;
+                    while (va < pv->end && pmm_free_pages_at_least(2 * USER_RESERVE_PAGES + ANON_FAULT_BATCH)) {
+                        uint64_t *l1e = pte_l1_walk(mm->root_pt, va, true);
+                        if (!l1e) {
+                            break;
+                        }
+                        vaddr_t hbase = va & ~(HUGE_PAGE_SIZE - 1);
+                        if (*l1e == 0 && va == hbase && hbase + HUGE_PAGE_SIZE <= pv->end &&
+                            pv->hugepage >= 0 &&
+                            pmm_free_pages_at_least(2 * USER_RESERVE_PAGES + HUGE_PAGE_PAGES)) {
+                            paddr_t hpa = alloc_user_huge_page();
+                            if (hpa != 0) {
+                                uint64_t val = make_huge_pte(hpa, pv->prot, true);
+                                if (pte_flags(val) & PTE_X) {
+                                    arch_code_written(hpa, HUGE_PAGE_SIZE);
+                                }
+                                arch_mb();
+                                *l1e = val;
+                                arch_mb();
+                                mm->resident_pages += HUGE_PAGE_PAGES;
+                                if (mm->resident_pages > mm->peak_resident) {
+                                    mm->peak_resident = mm->resident_pages;
+                                }
+                                __atomic_add_fetch(&stat_huge_active, 1, __ATOMIC_RELAXED);
+                                __atomic_add_fetch(&stat_huge_anon_faults, 1, __ATOMIC_RELAXED);
+                                if (is_current(mm) && (pte_flags(val) & PTE_X)) {
+                                    smp_sync_instructions();
+                                }
+                                va += HUGE_PAGE_SIZE;
+                                continue;
+                            }
+                        }
+                        if (l1_is_huge(*l1e)) {
+                            va = hbase + HUGE_PAGE_SIZE;
+                            continue;
+                        }
+                        uint64_t *l0 = (uint64_t *)(uintptr_t)pte_pa(*l1e);
+                        size_t idx = vpn(va, 0);
+                        vaddr_t chunk_end = hbase + HUGE_PAGE_SIZE;
+                        if (chunk_end > pv->end) {
+                            chunk_end = pv->end;
+                        }
+                        size_t end_idx = (size_t)((chunk_end - hbase) / PAGE_SIZE);
+                        while (idx < end_idx && pmm_free_pages_at_least(2 * USER_RESERVE_PAGES + ANON_FAULT_BATCH)) {
+                            if (l0[idx] != 0) {
+                                idx++;
+                                continue;
+                            }
+                            size_t run = 0;
+                            while (idx + run < end_idx && run < ANON_FAULT_BATCH && l0[idx + run] == 0) {
+                                run++;
+                            }
+                            paddr_t pages[ANON_FAULT_BATCH];
+                            size_t got = alloc_user_pages_batch(pages, run);
+                            if (got == 0) {
+                                idx = end_idx;
+                                va = pv->end;
+                                break;
+                            }
+                            bool is_exec = (pv->prot & PROT_EXEC) != 0;
+                            if (is_exec) {
+                                for (size_t i = 0; i < got; i++) {
+                                    arch_code_written(pages[i], PAGE_SIZE);
+                                }
+                            }
+                            arch_mb();
+                            for (size_t i = 0; i < got; i++) {
+                                l0[idx + i] = make_pte(pages[i], pv->prot, true);
+                            }
+                            arch_mb();
+                            mm->resident_pages += got;
+                            if (mm->resident_pages > mm->peak_resident) {
+                                mm->peak_resident = mm->resident_pages;
+                            }
+                            if (is_exec && is_current(mm)) {
+                                smp_sync_instructions();
+                            }
+                            if (got > 1) {
+                                __atomic_add_fetch(&stat_anon_batch_faults, 1, __ATOMIC_RELAXED);
+                                __atomic_add_fetch(&stat_anon_batch_pages, got, __ATOMIC_RELAXED);
+                            }
+                            idx += got;
+                        }
+                        if (va < pv->end) {
+                            va = chunk_end;
+                        }
+                    }
+                } else if (pv && pv->vn && pv->vn->type == VNODE_FILE) {
+                    int dummy_code = 0;
+                    for (vaddr_t va = pv->start; va < pv->end; va += FAULT_AROUND * PAGE_SIZE) {
+                        if (fault_file(mm, pv, va, false, &dummy_code) != 0) {
+                            break;
+                        }
+                    }
+                }
+            }
         }
     }
     mutex_unlock(&mm->lock);
@@ -2005,6 +2229,22 @@ size_t mm_proc_status(char *buf, size_t cap)
     put_u(buf, cap, &len, ss.disk_swapouts, 10, 1);
     put_s(buf, cap, &len, "\nswap_ins ");
     put_u(buf, cap, &len, ss.disk_swapins, 10, 1);
+    struct pmm_pcp_stats ps;
+    pmm_get_pcp_stats(&ps);
+    put_s(buf, cap, &len, "\npcp_alloc_hits ");
+    put_u(buf, cap, &len, ps.alloc_hits, 10, 1);
+    put_s(buf, cap, &len, "\npcp_alloc_misses ");
+    put_u(buf, cap, &len, ps.alloc_misses, 10, 1);
+    put_s(buf, cap, &len, "\npcp_free_hits ");
+    put_u(buf, cap, &len, ps.free_hits, 10, 1);
+    put_s(buf, cap, &len, "\npcp_drains ");
+    put_u(buf, cap, &len, ps.drains, 10, 1);
+    put_s(buf, cap, &len, "\npcp_cached_pages ");
+    put_u(buf, cap, &len, ps.cached_pages, 10, 1);
+    put_s(buf, cap, &len, "\nanon_batch_faults ");
+    put_u(buf, cap, &len, __atomic_load_n(&stat_anon_batch_faults, __ATOMIC_RELAXED), 10, 1);
+    put_s(buf, cap, &len, "\nanon_batch_pages ");
+    put_u(buf, cap, &len, __atomic_load_n(&stat_anon_batch_pages, __ATOMIC_RELAXED), 10, 1);
     put_c(buf, cap, &len, '\n');
     return len;
 }

@@ -81,6 +81,11 @@ void smp_kick_others(void)
     smp_send_ipi(other_harts());
 }
 
+uint64_t smp_other_harts_mask(void)
+{
+    return other_harts();
+}
+
 // Flush stale user translations on all other harts.
 void smp_tlb_shootdown(void)
 {
@@ -90,6 +95,14 @@ void smp_tlb_shootdown(void)
 void smp_tlb_shootdown_asid(uint16_t asid)
 {
     arch_remote_tlb_flush_asid(other_harts(), asid);
+}
+
+void smp_tlb_shootdown_asid_mask(uint64_t hart_mask, uint16_t asid)
+{
+    uint64_t mask = hart_mask & other_harts();
+    if (mask) {
+        arch_remote_tlb_flush_asid(mask, asid);
+    }
 }
 
 void smp_sync_instructions(void)

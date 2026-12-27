@@ -1377,8 +1377,13 @@ static int t_sched(void)
 
 static int touch_pages(void)
 {
-    char *m = mmap(NULL, 64 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    for (int i = 0; i < 64; i++) m[i * 4096] = 1;
+    // Space touches past the 16-page anonymous fault-around window so each triggers a fault.
+    size_t sz = 64 * 16 * 4096;
+    char *m = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m != MAP_FAILED) {
+        madvise(m, sz, MADV_NOHUGEPAGE);
+        for (int i = 0; i < 64; i++) m[i * 16 * 4096] = 1;
+    }
     return 0;
 }
 
