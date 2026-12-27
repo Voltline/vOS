@@ -40,6 +40,12 @@ if [ "${COMPILE_ONLY}" -eq 1 ]; then
     exec "${CLANGXX}" "${TARGET_FLAGS[@]}" "$@"
 fi
 
+# VOS_MALLOC=mimalloc links mimalloc in place of musl's malloc (Makefile MALLOC=, or per program)
+MALLOC_OBJ=()
+if [ "${VOS_MALLOC:-}" = mimalloc ]; then
+    MALLOC_OBJ=("${SYSROOT}/usr/lib/mimalloc.o")
+fi
+
 exec "${CLANGXX}" "${TARGET_FLAGS[@]}" \
     --ld-path="${LLD_BIN}" \
     -nostdlib \
@@ -48,6 +54,7 @@ exec "${CLANGXX}" "${TARGET_FLAGS[@]}" \
     -Wl,--eh-frame-hdr \
     "${SYSROOT}/usr/lib/crt1.o" \
     "${SYSROOT}/usr/lib/crti.o" \
+    ${MALLOC_OBJ[@]+"${MALLOC_OBJ[@]}"} \
     "$@" \
     "${SYSROOT}/usr/lib/libc++.a" \
     "${SYSROOT}/usr/lib/libc++abi.a" \

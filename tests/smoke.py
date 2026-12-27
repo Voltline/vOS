@@ -105,7 +105,7 @@ CORE_COMMANDS = [
     "echo alpha >> /tmp/items.txt",
     "echo beta >> /tmp/items.txt",
     "sort /tmp/items.txt | uniq -c",
-    "find /home -name empty",
+    "find /home -name 'empty*'",
     "hexdump /home/renamed.txt",
     "calc 6 x 7",
     "/usr/vos/bin/anim_test",

@@ -511,6 +511,28 @@ $(LIBCXX_LIB): $(MUSL_LIBC) $(BUILTINS_LIB)
 $(MIMALLOC_OBJ): $(MUSL_LIBC) toolchain/build_mimalloc.sh
 	./toolchain/build_mimalloc.sh
 
+# mimalloc for other programs (Phase 28 R2, docs/mimalloc.md). MALLOC=mimalloc links it into
+# every first-party C and C++ program in place of musl's malloc (relink with make -B after
+# changing it); the programs in MIMALLOC_PROGRAMS get it either way. The image also carries
+# /usr/lib/libmimalloc.a and libmimalloc.so for programs built on vOS (-lmimalloc, or LD_PRELOAD
+# for a dynamically linked one).
+MALLOC ?= musl
+MIMALLOC_PROGRAMS ?= $(USER_VLANGC_ELF)
+ifeq ($(MALLOC),mimalloc)
+export VOS_MALLOC := mimalloc
+endif
+$(MIMALLOC_PROGRAMS): export VOS_MALLOC := mimalloc
+$(MIMALLOC_PROGRAMS): | $(MIMALLOC_OBJ)
+MIMALLOC_SRC := build/third_party/mimalloc-2.1.7
+MIMALLOC_A   := $(BUILD_DIR)/libmimalloc.a
+MIMALLOC_SO  := $(BUILD_DIR)/libmimalloc.so
+$(MIMALLOC_A): $(MIMALLOC_OBJ)
+	$(LLVM_AR) rcs $@ $<
+$(MIMALLOC_SO): $(MIMALLOC_OBJ) $(SHARED_STAMP)
+	./toolchain/vos-cc -c -O2 -fPIC -DMI_OVERRIDE=1 -DMI_MALLOC_OVERRIDE=1 -DMI_DEBUG=0 -Wno-attribute-alias \
+		-I$(MIMALLOC_SRC)/include -I$(MIMALLOC_SRC)/src $(MIMALLOC_SRC)/src/static.c -o $(@:.so=.pic.o)
+	$(DYN_CC) -shared -Wl,-soname,libmimalloc.so $(@:.so=.pic.o) -L$(SHARED_LIBS) -lc $(BUILTINS_LIB) -o $@
+
 # llc, lld, clang, and the LLVM libraries the native vlangc links come from one LLVM build tree.
 LLVM_STAMP := $(BUILD_DIR)/llvm-tree.stamp
 $(LLVM_STAMP): toolchain/build_llvm_tree.sh $(LIBCXX_LIB) $(MIMALLOC_OBJ)
@@ -1013,7 +1035,7 @@ $(BUILD_DIR)/user_%.elf: $(USER_DIR)/apps/%.vl $(USER_DIR)/apps/cli.vl $(VLANGRT
 $(USER_VLANGC_ELF): $(LLVM_CORE_LIB) $(VLANG_COMPILER_SRC)
 	./toolchain/build_vlangc_target.sh $@
 
-$(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
+$(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py $(MIMALLOC_A) $(MIMALLOC_SO)
 	python3 toolchain/mkvfs.py -o $@ --size-mb 512 \
 		--file /sbin/init=$(USER_INIT_ELF) \
 		--file /sbin/launchd=$(USER_LAUNCHD_ELF) \
@@ -1062,6 +1084,8 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /usr/vos/bin/kernel_test=$(USER_KERNEL_TEST_ELF) \
 		--file /usr/vos/bin/dyn_test=$(USER_DYN_TEST_ELF) \
 		--file $(LDSO)=$(SHARED_LIBS)/libc.so \
+		--file /usr/lib/libmimalloc.a=$(MIMALLOC_A) \
+		--file /usr/lib/libmimalloc.so=$(MIMALLOC_SO) \
 		--mode $(LDSO)=0755 \
 		--symlink /usr/lib/libc.so=$(LDSO) \
 		--symlink /usr/bin/ldd=$(LDSO) \

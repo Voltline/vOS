@@ -70,6 +70,12 @@ if [ "${RELOCATABLE}" -eq 1 ]; then
     exec "${CLANG}" "${TARGET_FLAGS[@]}" --ld-path="${LLD_BIN}" -nostdlib ${USER_ARGS[@]+"${USER_ARGS[@]}"}
 fi
 
+# VOS_MALLOC=mimalloc links mimalloc in place of musl's malloc (Makefile MALLOC=, or per program)
+MALLOC_OBJ=()
+if [ "${VOS_MALLOC:-}" = mimalloc ]; then
+    MALLOC_OBJ=("${SYSROOT}/usr/lib/mimalloc.o")
+fi
+
 # Full static link against vOS musl sysroot + LLVM compiler-rt builtins
 exec "${CLANG}" "${TARGET_FLAGS[@]}" ${SIMD_FLAGS[@]+"${SIMD_FLAGS[@]}"} \
     --ld-path="${LLD_BIN}" \
@@ -79,6 +85,7 @@ exec "${CLANG}" "${TARGET_FLAGS[@]}" ${SIMD_FLAGS[@]+"${SIMD_FLAGS[@]}"} \
     -L"${SYSROOT}/usr/lib" \
     "${SYSROOT}/usr/lib/crt1.o" \
     "${SYSROOT}/usr/lib/crti.o" \
+    ${MALLOC_OBJ[@]+"${MALLOC_OBJ[@]}"} \
     ${USER_ARGS[@]+"${USER_ARGS[@]}"} \
     "${SYSROOT}/usr/lib/libc.a" \
     "${SYSROOT}/usr/lib/libclang_rt.builtins.a" \
