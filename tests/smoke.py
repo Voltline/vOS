@@ -41,7 +41,7 @@ BOOT_REQUIRED = [
     "[INIT] VMM enabled:",
     "[TEST] mm: PASS",
     "[INIT] VirtIO-blk ready:",
-    "[INIT] VFS ready (vFS v4 root, tmpfs on /tmp, devfs on /dev, procfs on /proc)",
+    "[INIT] VFS ready (vFS v5 root, tmpfs on /tmp, devfs on /dev, procfs on /proc)",
     f"[INIT] SMP ready: {os.environ.get('VOS_SMP', '2')} hart(s) online",
     "[INIT] VirtIO-net ready:",
     "[TEST] net-icmp: PASS (ping 10.0.2.2 reply ok)",

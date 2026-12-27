@@ -695,9 +695,9 @@ class Monitor {
         this.draw_kv_row(c, x1 + 14, ry, rw, "Context switches", f"{this.ctxt_total}", COL_TEXT); ry += step;
         this.draw_kv_row(c, x1 + 14, ry, rw, "Total forks", f"{this.procs_created}", COL_TEXT);
 
-        // vFS v4 Journal & Cache
+        // vFS Journal & Cache
         this.draw_card(c, x0, y1, cw, ch);
-        let _ = c.text(this.bold, x0 + 14, y1 + 12, COL_TEXT, 255, "vFS v4 Journal & Caches");
+        let _ = c.text(this.bold, x0 + 14, y1 + 12, COL_TEXT, 255, "vFS Journal & Caches");
         ry = y1 + 38;
         let chits = kv_get(this.fs_kv, "cache_hits");
         let cmiss = kv_get(this.fs_kv, "cache_misses");

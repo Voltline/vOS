@@ -161,8 +161,8 @@ static int cmd_check(void)
     if (read_fs_stats(&before) != 0) {
         return 1;
     }
-    if (before.version != 4) {
-        fprintf(stderr, "journal_test: expected version=4, got %llu\n",
+    if (before.version != 4 && before.version != 5) {
+        fprintf(stderr, "journal_test: expected version=4 or 5, got %llu\n",
                 (unsigned long long)before.version);
         return 1;
     }

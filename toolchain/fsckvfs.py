@@ -11,6 +11,9 @@ PTRS = BLOCK // 4
 
 MAGIC_V3 = 0x33534656
 MAGIC_V4 = 0x34534656
+MAGIC_V5 = 0x35534656
+RO_COMPAT_META_CSUM = 1 << 0
+INCOMPAT_JOURNAL = 1 << 0
 J_MAGIC = 0x4C4E524A
 J_VERSION = 1
 J_HDR_MAGIC = 0x44484A56
@@ -90,8 +93,38 @@ def check(path: str, replay_journal: bool = False) -> list[str]:
         img = bytearray(f.read())
     if len(img) < BLOCK:
         return ["image smaller than one block"]
-    magic, version, bs, total, inode_count, bm_start, _, ino_start, _, data_start = struct.unpack_from("<10I", img)
-    if (magic, version, bs) == (MAGIC_V4, 4, BLOCK):
+    magic, version, bs, total, inode_count, bm_start, bm_blocks, ino_start, ino_blocks, data_start = struct.unpack_from("<10I", img)
+    csum_start = 0
+    csum_blocks = 0
+    has_csum = False
+    if (magic, version, bs) == (MAGIC_V5, 5, BLOCK):
+        j_start, j_blocks, compat, ro_compat, incompat, csum_start, csum_blocks, sb_crc = struct.unpack_from("<8I", img, 40)
+        sb_blk = bytearray(img[:BLOCK])
+        struct.pack_into("<I", sb_blk, 68, 0)
+        sb_calc = zlib.crc32(sb_blk) & 0xFFFFFFFF
+        if sb_crc != sb_calc:
+            return [f"bad v5 superblock crc={sb_crc:#x} expected={sb_calc:#x}"]
+        if incompat & ~INCOMPAT_JOURNAL:
+            return [f"unsupported v5 incompat features={incompat & ~INCOMPAT_JOURNAL:#x}"]
+        if incompat & INCOMPAT_JOURNAL:
+            if j_start != 1 or j_blocks < 8 or j_start + j_blocks > bm_start:
+                return [f"bad v5 journal layout start={j_start} blocks={j_blocks} bm_start={bm_start}"]
+            js_off = j_start * BLOCK
+            if js_off + BLOCK > len(img):
+                return [f"journal superblock out of image bounds: {j_start}"]
+            j_magic, j_ver, ring_blocks, head, _, j_crc = struct.unpack_from("<4IQI", img, js_off)
+            calc_crc = zlib.crc32(img[js_off : js_off + 24]) & 0xFFFFFFFF
+            if j_magic != J_MAGIC or j_ver != J_VERSION or ring_blocks != j_blocks - 1 or head >= ring_blocks or j_crc != calc_crc:
+                return [f"bad journal superblock magic={j_magic:#x} ver={j_ver} ring={ring_blocks} head={head}"]
+            if replay_journal:
+                j_errs, _, _ = replay_v4_journal(img, j_start, j_blocks)
+                if j_errs:
+                    return j_errs
+        if ro_compat & RO_COMPAT_META_CSUM:
+            if csum_start < ino_start + ino_blocks or csum_start + csum_blocks > data_start or csum_blocks * PTRS < total:
+                return [f"bad v5 csum table layout start={csum_start} blocks={csum_blocks} data={data_start} total={total}"]
+            has_csum = True
+    elif (magic, version, bs) == (MAGIC_V4, 4, BLOCK):
         j_start, j_blocks = struct.unpack_from("<2I", img, 40)
         if j_start != 1 or j_blocks < 8 or j_start + j_blocks > bm_start:
             return [f"bad v4 journal layout start={j_start} blocks={j_blocks} bm_start={bm_start}"]
@@ -117,6 +150,20 @@ def check(path: str, replay_journal: bool = False) -> list[str]:
         return [f"bitmap overflows into inode table bm={bm_start} ino={ino_start} total={total}"]
     if ino_start * BLOCK + inode_count * 128 > data_start * BLOCK:
         return [f"inode table overflows into data area ino={ino_start} count={inode_count} data={data_start}"]
+
+    def verify_meta_crc(label: str, blk: int) -> None:
+        if not has_csum:
+            return
+        expected = struct.unpack_from("<I", img, csum_start * BLOCK + blk * 4)[0]
+        actual = zlib.crc32(img[blk * BLOCK : (blk + 1) * BLOCK]) & 0xFFFFFFFF
+        if actual != expected:
+            errors.append(f"{label} block {blk}: crc={actual:#x} expected={expected:#x}")
+
+    if has_csum:
+        for b in range(bm_start, bm_start + bm_blocks):
+            verify_meta_crc("bitmap", b)
+        for b in range(ino_start, ino_start + ino_blocks):
+            verify_meta_crc("inode", b)
 
     inodes = {}
     for ino in range(1, inode_count):
@@ -147,12 +194,15 @@ def check(path: str, replay_journal: bool = False) -> list[str]:
         mapping = dict(enumerate(ptrs[:12]))
         if ptrs[12] and claim(ino, ptrs[12]):
             claimed += 1
+            verify_meta_crc(f"inode {ino} indirect", ptrs[12])
             mapping.update((12 + i, p) for i, p in enumerate(table(ptrs[12])))
         if ptrs[13] and claim(ino, ptrs[13]):
             claimed += 1
+            verify_meta_crc(f"inode {ino} double_indirect", ptrs[13])
             for o, inner in enumerate(table(ptrs[13])):
                 if inner and claim(ino, inner):
                     claimed += 1
+                    verify_meta_crc(f"inode {ino} indirect2", inner)
                     mapping.update((12 + PTRS + o * PTRS + i, p) for i, p in enumerate(table(inner)))
         clean_map = {}
         for lbn, p in mapping.items():
@@ -180,6 +230,7 @@ def check(path: str, replay_journal: bool = False) -> list[str]:
             if blk is None:
                 errors.append(f"directory {ino}: missing block {lbn}")
                 continue
+            verify_meta_crc(f"directory {ino}", blk)
             base, off = blk * BLOCK, 0
             while off < BLOCK:
                 child, rec, nlen = struct.unpack_from("<IHB", img, base + off)

@@ -29,6 +29,8 @@ _Static_assert(sizeof(struct vfs_j_commit) <= BLOCK_SIZE, "journal commit fits i
 static struct vfs_superblock sb;
 static uint32_t mounted_version = 0;
 static bool journal_enabled = false;
+static bool csum_enabled = false;
+static bool mounted_readonly = false;
 
 // Level 3 re-entrant backend lock (strictly ordered below ns_lock and vn->lock).
 static struct spinlock disk_guard = SPINLOCK_INIT("vfs_disk");
@@ -76,6 +78,9 @@ static struct vfs_disk_inode *inode_table;  // Whole inode table
 static bool *inode_dirty;                   // Dirty in current uncommitted tx
 static bool *checkpoint_inode_dirty;        // Committed to journal, pending checkpoint home write
 
+static uint32_t *csum_table;                // v5 metadata CRC32 table (1 u32 per disk block)
+static bool *checkpoint_csum_dirty;         // Committed csum blocks pending checkpoint home write
+
 static struct vnode **vnode_table;          // In-memory vnode per inode
 static uint32_t free_blocks;
 static uint32_t alloc_hint;
@@ -104,23 +109,39 @@ static uint64_t stat_replayed_blocks = 0;
 static uint64_t stat_cache_hits = 0;
 static uint64_t stat_cache_misses = 0;
 static uint64_t stat_data_flushes = 0;
+static uint64_t stat_csum_checks = 0;
+static uint64_t stat_csum_errors = 0;
 
 static const struct vnode_ops disk_file_ops;
 static const struct vnode_ops disk_dir_ops;
 static const struct vnode_ops disk_symlink_ops;
 
-// ===== IEEE 802.3 CRC32 (matches Python zlib.crc32) =====
+// ===== IEEE 802.3 CRC32 (table-driven, matches Python zlib.crc32) =====
+
+static uint32_t crc32_tab[256];
+static bool crc32_tab_ready = false;
+
+static void crc32_init_tab(void)
+{
+    for (uint32_t i = 0; i < 256; i++) {
+        uint32_t c = i;
+        for (int b = 0; b < 8; b++) {
+            c = (c & 1U) ? ((c >> 1) ^ 0xedb88320U) : (c >> 1);
+        }
+        crc32_tab[i] = c;
+    }
+    crc32_tab_ready = true;
+}
 
 static uint32_t crc32_update(uint32_t crc, const void *buf, size_t len)
 {
+    if (!crc32_tab_ready) {
+        crc32_init_tab();
+    }
     const uint8_t *p = (const uint8_t *)buf;
     crc = ~crc;
     for (size_t i = 0; i < len; i++) {
-        crc ^= p[i];
-        for (int b = 0; b < 8; b++) {
-            uint32_t mask = (uint32_t)-(int32_t)(crc & 1U);
-            crc = (crc >> 1) ^ (0xedb88320U & mask);
-        }
+        crc = crc32_tab[(crc ^ p[i]) & 0xffU] ^ (crc >> 8);
     }
     return ~crc;
 }
@@ -234,8 +255,8 @@ static struct cache_entry *pick_victim(struct cache_entry *set)
 }
 
 // Return the cached entry for `block`, valid until the next cache_get(). If `load` is false
-// the caller will overwrite the whole block. Returns NULL on an I/O error.
-static struct cache_entry *cache_get_entry(uint32_t block, bool load)
+// the caller will overwrite the whole block. Returns NULL on an I/O or checksum error.
+static struct cache_entry *cache_get_entry(uint32_t block, bool load, bool verify_meta)
 {
     uint32_t set_idx = (block * 2654435761U) >> 24;
     struct cache_entry *set = cache[set_idx];
@@ -258,8 +279,20 @@ static struct cache_entry *cache_get_entry(uint32_t block, bool load)
     victim->dirty_data = false;
     victim->dirty_meta = false;
     victim->checkpoint_dirty = false;
-    if (load && blk_read_block(block, victim->data) != 0) {
-        return NULL;
+    if (load) {
+        if (blk_read_block(block, victim->data) != 0) {
+            return NULL;
+        }
+        if (verify_meta && csum_enabled && block < sb.total_blocks) {
+            uint32_t got = crc32_update(0, victim->data, BLOCK_SIZE);
+            stat_csum_checks++;
+            if (got != csum_table[block]) {
+                stat_csum_errors++;
+                printf("[DISK] metadata checksum mismatch on block %u (got=%x expect=%x)\n",
+                       block, got, csum_table[block]);
+                return NULL;
+            }
+        }
     }
     victim->block = block;
     victim->last_used = ++cache_clock;
@@ -268,13 +301,19 @@ static struct cache_entry *cache_get_entry(uint32_t block, bool load)
 
 static uint8_t *cache_get(uint32_t block, bool load)
 {
-    struct cache_entry *e = cache_get_entry(block, load);
+    struct cache_entry *e = cache_get_entry(block, load, false);
+    return e ? e->data : NULL;
+}
+
+static uint8_t *cache_get_meta(uint32_t block)
+{
+    struct cache_entry *e = cache_get_entry(block, true, true);
     return e ? e->data : NULL;
 }
 
 static bool write_data_block(uint32_t block, const void *data)
 {
-    struct cache_entry *e = cache_get_entry(block, false);
+    struct cache_entry *e = cache_get_entry(block, false, false);
     if (!e) {
         return false;
     }
@@ -291,7 +330,7 @@ static bool write_data_block(uint32_t block, const void *data)
 
 static bool write_meta_block(uint32_t block, const void *data)
 {
-    struct cache_entry *e = cache_get_entry(block, false);
+    struct cache_entry *e = cache_get_entry(block, false, false);
     if (!e) {
         return false;
     }
@@ -360,6 +399,16 @@ static int journal_checkpoint(void)
             }
         }
     }
+    if (csum_enabled) {
+        for (uint32_t i = 0; i < sb.csum_blocks; i++) {
+            if (checkpoint_csum_dirty[i]) {
+                if (blk_write_block(sb.csum_start + i,
+                                    (const uint8_t *)csum_table + (size_t)i * BLOCK_SIZE) != 0) {
+                    err = -EIO;
+                }
+            }
+        }
+    }
     for (uint32_t s = 0; s < CACHE_SETS; s++) {
         for (uint32_t w = 0; w < CACHE_WAYS; w++) {
             struct cache_entry *e = &cache[s][w];
@@ -395,6 +444,11 @@ static int journal_checkpoint(void)
     for (uint32_t i = 0; i < sb.inode_blocks; i++) {
         checkpoint_inode_dirty[i] = false;
     }
+    if (csum_enabled) {
+        for (uint32_t i = 0; i < sb.csum_blocks; i++) {
+            checkpoint_csum_dirty[i] = false;
+        }
+    }
     for (uint32_t s = 0; s < CACHE_SETS; s++) {
         for (uint32_t w = 0; w < CACHE_WAYS; w++) {
             cache[s][w].checkpoint_dirty = false;
@@ -406,7 +460,7 @@ static int journal_checkpoint(void)
     return 0;
 }
 
-enum meta_kind { META_BITMAP = 1, META_INODE = 2, META_CACHE = 3 };
+enum meta_kind { META_BITMAP = 1, META_INODE = 2, META_CACHE = 3, META_CSUM = 4 };
 
 struct meta_ref {
     enum meta_kind kind;
@@ -418,9 +472,46 @@ static uint32_t meta_targets[VFS_J_MAX_BLOCKS];
 static uint8_t *meta_ptrs[VFS_J_MAX_BLOCKS];
 static struct meta_ref meta_refs[VFS_J_MAX_BLOCKS];
 
+static bool batch_add_meta(uint32_t blk, uint8_t *ptr, enum meta_kind kind, uint32_t idx,
+                           struct cache_entry *ce, uint32_t *count, uint32_t max_batch)
+{
+    uint32_t cb = blk / (BLOCK_SIZE / sizeof(uint32_t));
+    bool cb_present = !csum_enabled;
+    if (csum_enabled) {
+        for (uint32_t k = 0; k < *count; k++) {
+            if (meta_refs[k].kind == META_CSUM && meta_refs[k].idx == cb) {
+                cb_present = true;
+                break;
+            }
+        }
+    }
+    uint32_t need = cb_present ? 1U : 2U;
+    if (*count + need > max_batch) {
+        return false;
+    }
+    meta_targets[*count] = blk;
+    meta_ptrs[*count] = ptr;
+    meta_refs[*count] = (struct meta_ref){kind, idx, ce};
+    (*count)++;
+    if (csum_enabled) {
+        csum_table[blk] = crc32_update(0, ptr, BLOCK_SIZE);
+        if (!cb_present) {
+            meta_targets[*count] = sb.csum_start + cb;
+            meta_ptrs[*count] = (uint8_t *)csum_table + (size_t)cb * BLOCK_SIZE;
+            meta_refs[*count] = (struct meta_ref){META_CSUM, cb, NULL};
+            (*count)++;
+        }
+    }
+    return true;
+}
+
 int vfs_disk_commit(void)
 {
     disk_lock_acquire();
+    if (mounted_readonly) {
+        disk_lock_release();
+        return -EROFS;
+    }
     if (!journal_enabled) {
         int r = blk_flush();
         disk_lock_release();
@@ -450,30 +541,30 @@ int vfs_disk_commit(void)
 
     for (;;) {
         uint32_t count = 0;
-        for (uint32_t i = 0; i < sb.bitmap_blocks && count < max_batch; i++) {
+        bool full = false;
+        for (uint32_t i = 0; i < sb.bitmap_blocks && !full; i++) {
             if (bitmap_dirty[i]) {
-                meta_targets[count] = sb.bitmap_start + i;
-                meta_ptrs[count] = bitmap + (size_t)i * BLOCK_SIZE;
-                meta_refs[count] = (struct meta_ref){META_BITMAP, i, NULL};
-                count++;
+                if (!batch_add_meta(sb.bitmap_start + i, bitmap + (size_t)i * BLOCK_SIZE,
+                                    META_BITMAP, i, NULL, &count, max_batch)) {
+                    full = true;
+                }
             }
         }
-        for (uint32_t i = 0; i < sb.inode_blocks && count < max_batch; i++) {
+        for (uint32_t i = 0; i < sb.inode_blocks && !full; i++) {
             if (inode_dirty[i]) {
-                meta_targets[count] = sb.inode_start + i;
-                meta_ptrs[count] = (uint8_t *)inode_table + (size_t)i * BLOCK_SIZE;
-                meta_refs[count] = (struct meta_ref){META_INODE, i, NULL};
-                count++;
+                if (!batch_add_meta(sb.inode_start + i, (uint8_t *)inode_table + (size_t)i * BLOCK_SIZE,
+                                    META_INODE, i, NULL, &count, max_batch)) {
+                    full = true;
+                }
             }
         }
-        for (uint32_t s = 0; s < CACHE_SETS && count < max_batch; s++) {
-            for (uint32_t w = 0; w < CACHE_WAYS && count < max_batch; w++) {
+        for (uint32_t s = 0; s < CACHE_SETS && !full; s++) {
+            for (uint32_t w = 0; w < CACHE_WAYS && !full; w++) {
                 struct cache_entry *e = &cache[s][w];
                 if (e->block != 0 && e->dirty_meta) {
-                    meta_targets[count] = e->block;
-                    meta_ptrs[count] = e->data;
-                    meta_refs[count] = (struct meta_ref){META_CACHE, 0, e};
-                    count++;
+                    if (!batch_add_meta(e->block, e->data, META_CACHE, 0, e, &count, max_batch)) {
+                        full = true;
+                    }
                 }
             }
         }
@@ -560,6 +651,8 @@ int vfs_disk_commit(void)
             } else if (mr->kind == META_INODE) {
                 inode_dirty[mr->idx] = false;
                 checkpoint_inode_dirty[mr->idx] = true;
+            } else if (mr->kind == META_CSUM) {
+                checkpoint_csum_dirty[mr->idx] = true;
             } else {
                 mr->ce->dirty_meta = false;
                 mr->ce->checkpoint_dirty = true;
@@ -579,7 +672,7 @@ int vfs_disk_commit(void)
                 break;
             }
         }
-        if (count < max_batch) {
+        if (!full && count < max_batch) {
             first_dirty_tick = 0;
             break;
         }
@@ -717,7 +810,7 @@ static uint32_t table_entry(struct vfs_disk_inode *di, uint32_t *table, uint32_t
         memset(t, 0, BLOCK_SIZE);
         write_meta_block(*table, t);
     }
-    uint32_t *ptrs = (uint32_t *)(void *)cache_get(*table, true);
+    uint32_t *ptrs = (uint32_t *)(void *)cache_get_meta(*table);
     if (!ptrs) {
         return 0;
     }
@@ -776,7 +869,7 @@ static uint32_t free_table(struct vfs_disk_inode *di, uint32_t table, uint64_t f
     if (!copy) {
         return table;
     }
-    uint8_t *cached = cache_get(table, true);
+    uint8_t *cached = cache_get_meta(table);
     if (!cached) {
         kfree(copy);
         return table;
@@ -837,7 +930,7 @@ static void disk_sync(struct vnode *vn)
     di->atime = vn->atime;
     di->mtime = vn->mtime;
     di->ctime = vn->ctime;
-    di->reserved[0] = (uint32_t)vn->rdev; // Device nodes: the device number
+    di->rdev = (uint32_t)vn->rdev; // Device nodes: the device number
     flush_inode((uint32_t)vn->ino);
     disk_lock_release();
 }
@@ -865,7 +958,7 @@ static struct vnode *get_vnode(uint32_t ino)
     vn->atime = di->atime;
     vn->mtime = di->mtime;
     vn->ctime = di->ctime;
-    vn->rdev = vn->type == VNODE_CHARDEV ? di->reserved[0] : 0;
+    vn->rdev = vn->type == VNODE_CHARDEV ? di->rdev : 0;
     if (vn->type == VNODE_DIR) {
         vn->ops = &disk_dir_ops;
     } else if (vn->type == VNODE_SYMLINK) {
@@ -918,7 +1011,7 @@ static void disk_statfs(struct vnode *vn, struct linux_statfs *st)
 {
     (void)vn;
     disk_lock_acquire();
-    st->f_type = VFS_DISK_MAGIC;
+    st->f_type = sb.magic;
     st->f_blocks = sb.total_blocks - sb.data_start;
     st->f_bfree = st->f_bavail = free_blocks;
     st->f_files = sb.inode_count - 1;
@@ -1064,7 +1157,7 @@ static bool name_equals(const struct vfs_disk_dirent *de, const char *name, size
 static uint8_t *dir_block(struct vnode *dir, size_t pos, uint32_t *out_block)
 {
     *out_block = map_block(inode_of(dir), pos / BLOCK_SIZE, false, NULL);
-    return *out_block ? cache_get(*out_block, true) : NULL;
+    return *out_block ? cache_get_meta(*out_block) : NULL;
 }
 
 static struct vfs_disk_dirent *entry_at(uint8_t *data, size_t off)
@@ -1436,22 +1529,78 @@ struct vnode *vfs_disk_mount(void)
     int rerr = blk_read_block(0, blk0);
     bool ok = rerr == 0;
     memcpy(&sb, blk0, sizeof(sb));
-    kfree(blk0);
 
     uint64_t disk_blocks = virtio_blk_capacity_sectors() / (BLOCK_SIZE / VIRTIO_BLK_SECTOR_SIZE);
-    bool is_v4 = ok && sb.magic == VFS_DISK_MAGIC && sb.version == VFS_DISK_VERSION;
+    bool is_v5 = ok && sb.magic == VFS_DISK_MAGIC_V5 && sb.version == VFS_DISK_VERSION_V5;
+    bool is_v4 = ok && sb.magic == VFS_DISK_MAGIC_V4 && sb.version == VFS_DISK_VERSION_V4;
     bool is_v3 = ok && sb.magic == VFS_DISK_MAGIC_V3 && sb.version == VFS_DISK_VERSION_V3;
 
-    if ((!is_v4 && !is_v3) || sb.block_size != BLOCK_SIZE || sb.total_blocks > disk_blocks ||
+    if (is_v5) {
+        uint32_t saved_crc = sb.sb_crc32;
+        memset(blk0 + 68, 0, sizeof(uint32_t));
+        uint32_t calc_crc = crc32_update(0, blk0, BLOCK_SIZE);
+        stat_csum_checks++;
+        if (saved_crc != calc_crc) {
+            stat_csum_errors++;
+            printf("[DISK] vFS v5 superblock checksum mismatch (got=%x expect=%x)\n",
+                   calc_crc, saved_crc);
+            kfree(blk0);
+            return NULL;
+        }
+    }
+    kfree(blk0);
+
+    if ((!is_v5 && !is_v4 && !is_v3) || sb.block_size != BLOCK_SIZE || sb.total_blocks > disk_blocks ||
         sb.inode_count <= VFS_DISK_ROOT_INO || sb.data_start >= sb.total_blocks ||
         (uint64_t)sb.bitmap_blocks * BLOCK_SIZE * 8 < sb.total_blocks ||
         (uint64_t)sb.inode_blocks * INODES_PER_BLOCK < sb.inode_count) {
-        printf("[DISK] not a vFS v4/v3 image (err=%d magic=%x version=%u); rebuild it with `make disk`\n",
+        printf("[DISK] not a vFS v5/v4/v3 image (err=%d magic=%x version=%u); rebuild it with `make disk`\n",
                rerr, sb.magic, sb.version);
         return NULL;
     }
 
-    if (is_v4) {
+    csum_enabled = false;
+    mounted_readonly = false;
+    if (is_v5) {
+        if (sb.incompat_features & ~VFS_INCOMPAT_SUPPORTED) {
+            printf("[DISK] unsupported vFS v5 incompat features: %x\n",
+                   sb.incompat_features & ~VFS_INCOMPAT_SUPPORTED);
+            return NULL;
+        }
+        if (sb.ro_compat_features & ~VFS_RO_COMPAT_SUPPORTED) {
+            printf("[DISK] unknown vFS v5 ro_compat features (%x); mounting read-only\n",
+                   sb.ro_compat_features & ~VFS_RO_COMPAT_SUPPORTED);
+            mounted_readonly = true;
+        }
+        bool has_journal = (sb.incompat_features & VFS_INCOMPAT_JOURNAL) != 0;
+        if (has_journal) {
+            if (sb.journal_start != 1 || sb.journal_blocks < 8 ||
+                sb.journal_start + sb.journal_blocks > sb.bitmap_start) {
+                printf("[DISK] invalid vFS v5 journal layout\n");
+                return NULL;
+            }
+        }
+        bool has_csum = (sb.ro_compat_features & VFS_RO_COMPAT_META_CSUM) != 0;
+        if (has_csum) {
+            if (sb.csum_start < sb.inode_start + sb.inode_blocks ||
+                sb.csum_start + sb.csum_blocks > sb.data_start ||
+                (uint64_t)sb.csum_blocks * PTRS_PER_BLOCK < sb.total_blocks) {
+                printf("[DISK] invalid vFS v5 checksum table layout\n");
+                return NULL;
+            }
+        }
+        if (has_journal && !journal_replay_on_mount()) {
+            return NULL;
+        }
+        mounted_version = 5;
+        journal_enabled = has_journal;
+    } else if (is_v4) {
+        sb.compat_features = 0;
+        sb.ro_compat_features = 0;
+        sb.incompat_features = VFS_INCOMPAT_JOURNAL;
+        sb.csum_start = 0;
+        sb.csum_blocks = 0;
+        sb.sb_crc32 = 0;
         if (sb.journal_start != 1 || sb.journal_blocks < 8 ||
             sb.journal_start + sb.journal_blocks > sb.bitmap_start) {
             printf("[DISK] invalid vFS v4 journal layout\n");
@@ -1465,6 +1614,12 @@ struct vnode *vfs_disk_mount(void)
     } else {
         sb.journal_start = 0;
         sb.journal_blocks = 0;
+        sb.compat_features = 0;
+        sb.ro_compat_features = 0;
+        sb.incompat_features = 0;
+        sb.csum_start = 0;
+        sb.csum_blocks = 0;
+        sb.sb_crc32 = 0;
         mounted_version = 3;
         journal_enabled = false;
     }
@@ -1473,6 +1628,37 @@ struct vnode *vfs_disk_mount(void)
     inode_table = (struct vfs_disk_inode *)(void *)read_blocks(sb.inode_start, sb.inode_blocks);
     if (!bitmap || !inode_table) {
         return NULL;
+    }
+
+    if (is_v5 && (sb.ro_compat_features & VFS_RO_COMPAT_META_CSUM)) {
+        csum_table = (uint32_t *)(void *)read_blocks(sb.csum_start, sb.csum_blocks);
+        checkpoint_csum_dirty = (bool *)kzalloc(sb.csum_blocks * sizeof(bool));
+        if (!csum_table || !checkpoint_csum_dirty) {
+            return NULL;
+        }
+        for (uint32_t i = 0; i < sb.bitmap_blocks; i++) {
+            uint32_t blk = sb.bitmap_start + i;
+            uint32_t got = crc32_update(0, bitmap + (size_t)i * BLOCK_SIZE, BLOCK_SIZE);
+            stat_csum_checks++;
+            if (got != csum_table[blk]) {
+                stat_csum_errors++;
+                printf("[DISK] bitmap checksum mismatch on block %u (got=%x expect=%x)\n",
+                       blk, got, csum_table[blk]);
+                return NULL;
+            }
+        }
+        for (uint32_t i = 0; i < sb.inode_blocks; i++) {
+            uint32_t blk = sb.inode_start + i;
+            uint32_t got = crc32_update(0, (const uint8_t *)inode_table + (size_t)i * BLOCK_SIZE, BLOCK_SIZE);
+            stat_csum_checks++;
+            if (got != csum_table[blk]) {
+                stat_csum_errors++;
+                printf("[DISK] inode table checksum mismatch on block %u (got=%x expect=%x)\n",
+                       blk, got, csum_table[blk]);
+                return NULL;
+            }
+        }
+        csum_enabled = true;
     }
 
     if (journal_enabled) {
@@ -1547,6 +1733,12 @@ size_t vfs_disk_proc_status(char *buf, size_t max)
     size_t pos = 0;
     pos = append_kv(buf, max, pos, "version", mounted_version);
     pos = append_kv(buf, max, pos, "journal_blocks", sb.journal_blocks);
+    pos = append_kv(buf, max, pos, "compat_features", sb.compat_features);
+    pos = append_kv(buf, max, pos, "ro_compat_features", sb.ro_compat_features);
+    pos = append_kv(buf, max, pos, "incompat_features", sb.incompat_features);
+    pos = append_kv(buf, max, pos, "csum_blocks", sb.csum_blocks);
+    pos = append_kv(buf, max, pos, "csum_checks", stat_csum_checks);
+    pos = append_kv(buf, max, pos, "csum_errors", stat_csum_errors);
     pos = append_kv(buf, max, pos, "tx_commits", stat_tx_commits);
     pos = append_kv(buf, max, pos, "tx_blocks", stat_tx_blocks);
     pos = append_kv(buf, max, pos, "checkpoints", stat_checkpoints);

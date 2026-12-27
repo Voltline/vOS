@@ -8,8 +8,12 @@ import sys
 import time
 import zlib
 
-MAGIC = 0x34534656  # "VFS4"
-VERSION = 4
+MAGIC_V4 = 0x34534656  # "VFS4"
+MAGIC_V5 = 0x35534656  # "VFS5"
+VERSION_V4 = 4
+VERSION_V5 = 5
+RO_COMPAT_META_CSUM = 1 << 0
+INCOMPAT_JOURNAL = 1 << 0
 J_MAGIC = 0x4C4E524A  # "JRNL"
 J_VERSION = 1
 BLOCK_SIZE = 4096
@@ -37,7 +41,8 @@ class Inode:
 
 
 class VfsImageBuilder:
-    def __init__(self, total_blocks: int, inode_count: int):
+    def __init__(self, total_blocks: int, inode_count: int, version: int = VERSION_V5):
+        self.version = version
         self.total_blocks = total_blocks
         self.inode_count = inode_count
         self.data = bytearray(total_blocks * BLOCK_SIZE)
@@ -47,8 +52,16 @@ class VfsImageBuilder:
         self.bitmap_blocks = -(-total_blocks // (BLOCK_SIZE * 8))
         self.inode_start = self.bitmap_start + self.bitmap_blocks
         self.inode_blocks = -(-inode_count * INODE_SIZE // BLOCK_SIZE)
-        self.data_start = self.inode_start + self.inode_blocks
+        if version == VERSION_V5:
+            self.csum_start = self.inode_start + self.inode_blocks
+            self.csum_blocks = -(-total_blocks // PTRS_PER_BLOCK)
+            self.data_start = self.csum_start + self.csum_blocks
+        else:
+            self.csum_start = 0
+            self.csum_blocks = 0
+            self.data_start = self.inode_start + self.inode_blocks
         self.next_block = self.data_start
+        self.meta_blocks: set[int] = set()
         self.inodes = [None, Inode(S_IFDIR | 0o755)]
 
     def _alloc_block(self, node: Inode, payload: bytes) -> int:
@@ -61,14 +74,18 @@ class VfsImageBuilder:
         return blk
 
     def _alloc_table(self, node: Inode, ptrs: list[int]) -> int:
-        return self._alloc_block(node, struct.pack(f"<{len(ptrs)}I", *ptrs))
+        blk = self._alloc_block(node, struct.pack(f"<{len(ptrs)}I", *ptrs))
+        self.meta_blocks.add(blk)
+        return blk
 
-    def _write_data(self, node: Inode, payload: bytes) -> None:
+    def _write_data(self, node: Inode, payload: bytes, is_meta: bool = False) -> None:
         node.size = len(payload)
         ptrs = [
             self._alloc_block(node, payload[off : off + BLOCK_SIZE])
             for off in range(0, len(payload), BLOCK_SIZE)
         ]
+        if is_meta:
+            self.meta_blocks.update(ptrs)
         node.direct[: len(ptrs[:DIRECT_BLOCKS])] = ptrs[:DIRECT_BLOCKS]
         ptrs = ptrs[DIRECT_BLOCKS:]
         if ptrs:
@@ -143,14 +160,7 @@ class VfsImageBuilder:
     def finalize(self, out_path: str) -> None:
         for node in self.inodes[1:]:
             if node.mode & 0o170000 == S_IFDIR:
-                self._write_data(node, self._pack_dir(node.entries))
-
-        superblock = struct.pack(
-            "<12I", MAGIC, VERSION, BLOCK_SIZE, self.total_blocks, self.inode_count,
-            self.bitmap_start, self.bitmap_blocks, self.inode_start, self.inode_blocks,
-            self.data_start, self.journal_start, self.journal_blocks,
-        )
-        self.data[: len(superblock)] = superblock
+                self._write_data(node, self._pack_dir(node.entries), is_meta=True)
 
         j_hdr = struct.pack("<4IQ", J_MAGIC, J_VERSION, self.journal_blocks - 1, 0, 1)
         j_crc = zlib.crc32(j_hdr) & 0xFFFFFFFF
@@ -175,16 +185,46 @@ class VfsImageBuilder:
             off = self.inode_start * BLOCK_SIZE + ino * INODE_SIZE
             self.data[off : off + INODE_SIZE] = packed
 
+        if self.version == VERSION_V5:
+            csum_table = bytearray(self.csum_blocks * BLOCK_SIZE)
+            meta_all = set(self.meta_blocks)
+            meta_all.update(range(self.bitmap_start, self.bitmap_start + self.bitmap_blocks))
+            meta_all.update(range(self.inode_start, self.inode_start + self.inode_blocks))
+            for blk in meta_all:
+                boff = blk * BLOCK_SIZE
+                crc = zlib.crc32(self.data[boff : boff + BLOCK_SIZE]) & 0xFFFFFFFF
+                struct.pack_into("<I", csum_table, blk * 4, crc)
+            coff = self.csum_start * BLOCK_SIZE
+            self.data[coff : coff + len(csum_table)] = csum_table
+
+            superblock = struct.pack(
+                "<18I", MAGIC_V5, VERSION_V5, BLOCK_SIZE, self.total_blocks, self.inode_count,
+                self.bitmap_start, self.bitmap_blocks, self.inode_start, self.inode_blocks,
+                self.data_start, self.journal_start, self.journal_blocks,
+                0, RO_COMPAT_META_CSUM, INCOMPAT_JOURNAL, self.csum_start, self.csum_blocks, 0,
+            )
+            self.data[: len(superblock)] = superblock
+            sb_crc = zlib.crc32(self.data[:BLOCK_SIZE]) & 0xFFFFFFFF
+            struct.pack_into("<I", self.data, 68, sb_crc)
+        else:
+            superblock = struct.pack(
+                "<12I", MAGIC_V4, VERSION_V4, BLOCK_SIZE, self.total_blocks, self.inode_count,
+                self.bitmap_start, self.bitmap_blocks, self.inode_start, self.inode_blocks,
+                self.data_start, self.journal_start, self.journal_blocks,
+            )
+            self.data[: len(superblock)] = superblock
+
         os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
         with open(out_path, "wb") as f:
             f.write(self.data)
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Build a vFS v4 disk image for vOS.")
+    parser = argparse.ArgumentParser(description="Build a vFS v5 (or v4) disk image for vOS.")
     parser.add_argument("-o", "--output", required=True, help="output disk image path")
     parser.add_argument("--size-mb", type=int, default=16, help="disk size in MiB")
     parser.add_argument("--inodes", type=int, default=8192, help="maximum number of files")
+    parser.add_argument("--version", type=int, choices=(4, 5), default=5, help="on-disk vFS version (default: 5)")
     parser.add_argument("--file", action="append", default=[], metavar="DST=SRC",
                         help="add host file SRC as DST; files in a bin or sbin directory are executable")
     parser.add_argument("--tree", action="append", default=[], metavar="DST=DIR",
@@ -198,7 +238,7 @@ def main() -> int:
                         help="set the permission bits of a file added earlier (e.g. 4755 for set-user-ID)")
     args = parser.parse_args()
 
-    builder = VfsImageBuilder(args.size_mb * 1024 * 1024 // BLOCK_SIZE, args.inodes)
+    builder = VfsImageBuilder(args.size_mb * 1024 * 1024 // BLOCK_SIZE, args.inodes, version=args.version)
     for path in ("/bin", "/dev", "/etc", "/home", "/proc", "/run", "/sbin", "/tmp", "/usr"):
         builder.ensure_dir(path)
     builder.ensure_dir("/root", 0o700)
@@ -252,7 +292,7 @@ def main() -> int:
 
     builder.finalize(args.output)
     used_mb = builder.next_block * BLOCK_SIZE / (1024 * 1024)
-    print(f"Built vFS v4 image: {args.output} ({used_mb:.0f} of {args.size_mb} MiB used, "
+    print(f"Built vFS v{args.version} image: {args.output} ({used_mb:.0f} of {args.size_mb} MiB used, "
           f"{len(builder.inodes) - 1} inodes, journal={builder.journal_blocks} blocks)")
     return 0
 
