@@ -6,6 +6,7 @@
 #include "mm.h"
 #include "proc.h"
 #include "random.h"
+#include "smp.h"
 #include "syscall.h"
 #include "tty.h"
 #include "vfs.h"
@@ -155,19 +156,24 @@ static void add_node(struct vnode *dir, const char *name, struct vnode *vn, cons
 // Character devices by number, for device nodes that mknod() makes elsewhere. The first devfs
 // fills it; later instances (mount -t devtmpfs) find their numbers there already.
 #define REGISTRY_MAX 32
+static struct spinlock registry_lock = SPINLOCK_INIT("devfs_reg");
 static struct vnode *registry[REGISTRY_MAX];
 
 static void register_device(struct vnode *vn)
 {
+    spin_lock(&registry_lock);
     for (size_t i = 0; i < REGISTRY_MAX; i++) {
         if (registry[i] && registry[i]->rdev == vn->rdev) {
+            spin_unlock(&registry_lock);
             return;
         }
         if (!registry[i]) {
             registry[i] = vnode_get(vn);
+            spin_unlock(&registry_lock);
             return;
         }
     }
+    spin_unlock(&registry_lock);
 }
 
 struct vnode *devfs_find(uint32_t type, uint64_t rdev)
@@ -175,12 +181,16 @@ struct vnode *devfs_find(uint32_t type, uint64_t rdev)
     if (type != S_IFCHR) {
         return NULL; // vOS has no block device nodes yet
     }
+    struct vnode *found = NULL;
+    spin_lock(&registry_lock);
     for (size_t i = 0; i < REGISTRY_MAX && registry[i]; i++) {
         if (registry[i]->rdev == rdev) {
-            return vnode_get(registry[i]);
+            found = vnode_get(registry[i]);
+            break;
         }
     }
-    return NULL;
+    spin_unlock(&registry_lock);
+    return found;
 }
 
 static struct vnode *add_device(struct vnode *dir, const char *name, uint64_t rdev, uint32_t perm,

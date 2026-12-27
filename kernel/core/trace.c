@@ -38,8 +38,9 @@ void lock_contended(const char *name, uint64_t ticks, const void *holder)
     name = name ? name : unnamed;
     // Entries are (name, holder) pairs: which code held the lock is what to fix. A slot is
     // claimed by its name; its holder is written right after, so a reader may briefly see none.
+    uint32_t start = (uint32_t)((((uintptr_t)name ^ (uintptr_t)holder) * 2654435761UL) >> 24) & (LOCK_STATS - 1);
     for (int i = 0; i < LOCK_STATS; i++) {
-        struct lock_stat *st = &lock_stats[i];
+        struct lock_stat *st = &lock_stats[(start + (uint32_t)i) & (LOCK_STATS - 1)];
         const char *have = __atomic_load_n(&st->name, __ATOMIC_ACQUIRE);
         if (!have) {
             const char *none = NULL;
@@ -84,7 +85,7 @@ static long lock_stats_out(vaddr_t buf, uint64_t max)
     for (int i = 0; i < LOCK_STATS && (uint64_t)n < max; i++) {
         const char *name = __atomic_load_n(&lock_stats[i].name, __ATOMIC_ACQUIRE);
         if (!name) {
-            break;
+            continue;
         }
         memset(&out, 0, sizeof(out));
         for (int k = 0; k < 23 && name[k]; k++) {

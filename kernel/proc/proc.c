@@ -594,6 +594,9 @@ static vaddr_t setup_user_stack(struct mm *mm, int argc, const char *const *argv
     }
 
     vaddr_t *envp_vas = (vaddr_t *)kmalloc(sizeof(vaddr_t) * ((size_t)envc + 1));
+    if (!envp_vas) {
+        return 0;
+    }
 
     for (int i = envc - 1; i >= 0; i--) {
         const char *env = envp[i] ? envp[i] : "";
@@ -613,6 +616,10 @@ static vaddr_t setup_user_stack(struct mm *mm, int argc, const char *const *argv
         argv = default_argv;
     }
     vaddr_t *argv_vas = (vaddr_t *)kmalloc(sizeof(vaddr_t) * (size_t)argc);
+    if (!argv_vas) {
+        kfree(envp_vas);
+        return 0;
+    }
 
     for (int i = argc - 1; i >= 0; i--) {
         const char *arg = argv[i] ? argv[i] : "";
@@ -628,6 +635,11 @@ static vaddr_t setup_user_stack(struct mm *mm, int argc, const char *const *argv
 
     size_t max_slots = (size_t)argc + (size_t)envc + 48; // argc, both lists with their NULLs, and 17 auxv pairs
     uint64_t *frame = (uint64_t *)kmalloc(max_slots * sizeof(uint64_t));
+    if (!frame) {
+        kfree(argv_vas);
+        kfree(envp_vas);
+        return 0;
+    }
     int idx = 0;
     frame[idx++] = (uint64_t)argc;
     for (int i = 0; i < argc; i++) {

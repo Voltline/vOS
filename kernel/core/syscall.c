@@ -93,16 +93,13 @@ static long sys_cap_rights_get(int fd, vaddr_t rights_va)
 static int get_path(vaddr_t va, char **out)
 {
     char *path = (char *)kmalloc(VFS_PATH_MAX);
-    path[VFS_PATH_MAX - 1] = '\0';
-    if (!copy_str_from_user(proc_current()->root_pt, path, va, VFS_PATH_MAX)) {
-        // Distinguish an overlong string (the buffer was filled) from a bad pointer.
-        int err = -EFAULT;
-        char last;
-        if (copy_from_user(proc_current()->root_pt, &last, va + VFS_PATH_MAX - 1, 1)) {
-            err = -ENAMETOOLONG;
-        }
+    if (!path) {
+        return -ENOMEM;
+    }
+    ssize_t n = copy_strn_from_user(proc_current()->root_pt, path, va, VFS_PATH_MAX);
+    if (n < 0) {
         kfree(path);
-        return err;
+        return (int)n;
     }
     *out = path;
     return 0;

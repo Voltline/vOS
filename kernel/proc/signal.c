@@ -56,6 +56,12 @@ static int queue_signal_locked(struct sigpending *pending, int sig, const struct
         pending->rt_count++;
     }
     struct sigqueued *q = (struct sigqueued *)kzalloc(sizeof(struct sigqueued));
+    if (!q) {
+        if (sig >= SIGRTMIN) {
+            pending->rt_count--;
+        }
+        return -ENOMEM;
+    }
     q->sig = sig;
     q->info = *info;
     enqueue_locked(pending, q);

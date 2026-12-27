@@ -19,6 +19,7 @@ struct tmpfs_entry {
 
 struct tmpfs_node {
     struct tmpfs_entry *children; // Directories: ordered by cookie
+    struct tmpfs_entry *children_tail;
     size_t next_cookie;
     uint8_t **pages; // Files and symlinks: NULL entries are holes
     size_t page_slots;
@@ -46,11 +47,19 @@ static struct vnode *tmpfs_alloc(struct vnode *dir, uint32_t mode)
 {
     static uint32_t next_fsid = 0x20; // Above the DEV_* numbers
     struct vnode *vn = (struct vnode *)kzalloc(sizeof(struct vnode));
+    if (!vn) {
+        return NULL;
+    }
+    void *priv = kzalloc(sizeof(struct tmpfs_node));
+    if (!priv) {
+        kfree(vn);
+        return NULL;
+    }
     vnode_init(vn, mode);
     vn->dev = DEV_TMPFS;
     vn->fsid = dir ? dir->fsid : __atomic_fetch_add(&next_fsid, 1, __ATOMIC_RELAXED); // A root starts one
     vn->ino = __atomic_fetch_add(&next_ino, 1, __ATOMIC_RELAXED);
-    vn->priv = kzalloc(sizeof(struct tmpfs_node));
+    vn->priv = priv;
     vn->ops = vn->type == VNODE_DIR ? &tmpfs_dir_ops : &tmpfs_file_ops;
     return vn;
 }
@@ -58,14 +67,18 @@ static struct vnode *tmpfs_alloc(struct vnode *dir, uint32_t mode)
 struct vnode *tmpfs_create_root(uint32_t mode)
 {
     struct vnode *vn = tmpfs_alloc(NULL, S_IFDIR | mode);
-    vn->nlink = 2;
+    if (vn) {
+        vn->nlink = 2;
+    }
     return vn;
 }
 
 struct vnode *tmpfs_create_anonymous(size_t size)
 {
     struct vnode *vn = tmpfs_alloc(NULL, S_IFREG | 0600);
-    vn->size = size;
+    if (vn) {
+        vn->size = size;
+    }
     return vn;
 }
 
@@ -112,22 +125,38 @@ static ssize_t tmpfs_read(struct vnode *vn, size_t offset, void *buf, size_t len
     return (ssize_t)len;
 }
 
-static void reserve_slots(struct tmpfs_node *tn, size_t slots)
+static bool reserve_slots(struct tmpfs_node *tn, size_t slots)
 {
     if (slots <= tn->page_slots) {
-        return;
+        return true;
     }
+    size_t max_pages = pmm_total_pages();
+    if (slots > max_pages) {
+        return false;
+    }
+    size_t max_sz = ~(size_t)0;
     size_t cap = tn->page_slots ? tn->page_slots : 4;
     while (cap < slots) {
+        if (cap > max_sz / 2) {
+            cap = slots;
+            break;
+        }
         cap *= 2;
     }
+    if (cap > max_sz / sizeof(uint8_t *)) {
+        return false;
+    }
     uint8_t **pages = (uint8_t **)kzalloc(cap * sizeof(uint8_t *));
+    if (!pages) {
+        return false;
+    }
     if (tn->pages) {
         memcpy(pages, tn->pages, tn->page_slots * sizeof(uint8_t *));
         kfree(tn->pages);
     }
     tn->pages = pages;
     tn->page_slots = cap;
+    return true;
 }
 
 static bool populate_page(struct tmpfs_node *tn, size_t idx)
@@ -145,7 +174,9 @@ static bool populate_page(struct tmpfs_node *tn, size_t idx)
 static int tmpfs_get_page(struct vnode *vn, size_t index, paddr_t *out)
 {
     struct tmpfs_node *tn = node_of(vn);
-    reserve_slots(tn, index + 1);
+    if (index >= pmm_total_pages() || !reserve_slots(tn, index + 1)) {
+        return -ENOMEM;
+    }
     if (!populate_page(tn, index)) {
         return -ENOMEM;
     }
@@ -165,7 +196,9 @@ static ssize_t tmpfs_write(struct vnode *vn, size_t offset, const void *buf, siz
         ((vn->seals & F_SEAL_GROW) && offset + len > vn->size)) {
         return -EPERM;
     }
-    reserve_slots(tn, align_up(offset + len, PAGE_SIZE) / PAGE_SIZE);
+    if (!reserve_slots(tn, align_up(offset + len, PAGE_SIZE) / PAGE_SIZE)) {
+        return -ENOMEM;
+    }
     size_t done = 0;
     while (done < len) {
         size_t idx = (offset + done) / PAGE_SIZE;
@@ -197,24 +230,35 @@ static int tmpfs_truncate(struct vnode *vn, size_t new_size)
             memset(tn->pages[idx] + off, 0, PAGE_SIZE - off);
         }
         free_pages_from(tn, align_up(new_size, PAGE_SIZE) / PAGE_SIZE);
+        if (new_size == 0) {
+            kfree(tn->pages);
+            tn->pages = NULL;
+            tn->page_slots = 0;
+        }
     }
     vn->size = new_size;
     return 0;
 }
 
 // Link that points at the entry named `name`, or at the NULL terminator.
-static struct tmpfs_entry **find_entry(struct vnode *dir, const char *name)
+static struct tmpfs_entry **find_entry(struct vnode *dir, const char *name, struct tmpfs_entry **out_prev)
 {
+    size_t len = name_length(name);
+    struct tmpfs_entry *prev = NULL;
     struct tmpfs_entry **pp = &node_of(dir)->children;
-    while (*pp && strcmp((*pp)->name, name) != 0) {
+    while (*pp && ((*pp)->name_len != len || strcmp((*pp)->name, name) != 0)) {
+        prev = *pp;
         pp = &(*pp)->next;
+    }
+    if (out_prev) {
+        *out_prev = prev;
     }
     return pp;
 }
 
 static struct vnode *tmpfs_lookup(struct vnode *dir, const char *name)
 {
-    struct tmpfs_entry *e = *find_entry(dir, name);
+    struct tmpfs_entry *e = *find_entry(dir, name, NULL);
     return e ? e->vnode : NULL;
 }
 
@@ -222,23 +266,38 @@ static int tmpfs_add(struct vnode *dir, const char *name, struct vnode *vn)
 {
     size_t len = name_length(name);
     struct tmpfs_entry *e = (struct tmpfs_entry *)kzalloc(sizeof(*e) + len + 1);
+    if (!e) {
+        return -ENOMEM;
+    }
+    struct tmpfs_node *tn = node_of(dir);
     memcpy(e->name, name, len + 1);
     e->name_len = len;
     e->vnode = vn;
-    e->cookie = ++node_of(dir)->next_cookie;
-    *find_entry(dir, name) = e; // Not present, so this appends
+    e->cookie = ++tn->next_cookie;
+    e->next = NULL;
+    if (tn->children_tail) {
+        tn->children_tail->next = e;
+    } else {
+        tn->children = e;
+    }
+    tn->children_tail = e;
     dir->size += sizeof(*e);
     return 0;
 }
 
 static int tmpfs_remove(struct vnode *dir, const char *name)
 {
-    struct tmpfs_entry **pp = find_entry(dir, name);
+    struct tmpfs_entry *prev = NULL;
+    struct tmpfs_entry **pp = find_entry(dir, name, &prev);
     struct tmpfs_entry *e = *pp;
     if (!e) {
         return -ENOENT;
     }
+    struct tmpfs_node *tn = node_of(dir);
     *pp = e->next;
+    if (tn->children_tail == e) {
+        tn->children_tail = prev;
+    }
     kfree(e);
     dir->size -= sizeof(*e);
     return 0;
@@ -246,7 +305,7 @@ static int tmpfs_remove(struct vnode *dir, const char *name)
 
 static int tmpfs_replace(struct vnode *dir, const char *name, struct vnode *vn)
 {
-    struct tmpfs_entry *e = *find_entry(dir, name);
+    struct tmpfs_entry *e = *find_entry(dir, name, NULL);
     if (!e) {
         return -ENOENT;
     }
@@ -310,6 +369,7 @@ static void destroy_dir(struct vnode *dir)
 {
     struct tmpfs_entry *e = node_of(dir)->children;
     node_of(dir)->children = NULL;
+    node_of(dir)->children_tail = NULL;
     while (e) {
         struct tmpfs_entry *next = e->next;
         struct vnode *vn = e->vnode;

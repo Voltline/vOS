@@ -72,7 +72,8 @@ static uint32_t *ring_u32(struct uring *u, size_t off)
 
 static uint32_t cq_ready(struct uring *u)
 {
-    return *ring_u32(u, CQ_TAIL) - __atomic_load_n(ring_u32(u, CQ_HEAD), __ATOMIC_ACQUIRE);
+    return __atomic_load_n(ring_u32(u, CQ_TAIL), __ATOMIC_ACQUIRE) -
+           __atomic_load_n(ring_u32(u, CQ_HEAD), __ATOMIC_ACQUIRE);
 }
 
 // Post a completion, or keep it for later if the completion queue is full.
@@ -231,10 +232,23 @@ static void submit_one(struct uring *u, const struct io_uring_sqe *s)
             complete(u, &stack, false, s->len != 1 ? -EINVAL : -EFAULT);
             return;
         }
-        uint64_t ns = (uint64_t)ts[0] * 1000000000ULL + (uint64_t)ts[1];
+        uint64_t sec = (uint64_t)ts[0];
+        uint64_t nsec = (uint64_t)ts[1];
+        uint64_t max_u64 = ~(uint64_t)0;
+        uint64_t ns;
+        if (sec > (max_u64 - nsec) / 1000000000ULL) {
+            ns = max_u64;
+        } else {
+            ns = sec * 1000000000ULL + nsec;
+        }
         bool absolute = s->op_flags & IORING_TIMEOUT_ABS;
         if (ns || !s->off || absolute) {
-            stack.deadline = absolute ? ns : monotonic_ns() + ns;
+            if (absolute) {
+                stack.deadline = ns;
+            } else {
+                uint64_t now = monotonic_ns();
+                stack.deadline = ns > max_u64 - now ? max_u64 : now + ns;
+            }
             stack.deadline = stack.deadline ? stack.deadline : 1;
         }
         stack.count_target = s->off ? u->completed + s->off : 0;
@@ -276,7 +290,7 @@ static uint32_t submit(struct uring *u, uint32_t to_submit)
     uint32_t tail = __atomic_load_n(ring_u32(u, SQ_TAIL), __ATOMIC_ACQUIRE);
     uint32_t done = 0;
     while (done < to_submit && head != tail) {
-        uint32_t idx = u->sq_array[head & (u->sq_entries - 1)];
+        uint32_t idx = __atomic_load_n(&u->sq_array[head & (u->sq_entries - 1)], __ATOMIC_ACQUIRE);
         head++;
         if (idx >= u->sq_entries) {
             __atomic_fetch_add(ring_u32(u, SQ_DROPPED), 1, __ATOMIC_RELAXED);
@@ -384,7 +398,8 @@ static short uring_poll(struct vnode *vn, int flags, short events)
     if (cq_ready(u)) {
         rev |= POLLIN | POLLRDNORM;
     }
-    uint32_t sq_used = __atomic_load_n(ring_u32(u, SQ_TAIL), __ATOMIC_ACQUIRE) - *ring_u32(u, SQ_HEAD);
+    uint32_t sq_used = __atomic_load_n(ring_u32(u, SQ_TAIL), __ATOMIC_ACQUIRE) -
+                       __atomic_load_n(ring_u32(u, SQ_HEAD), __ATOMIC_ACQUIRE);
     if (sq_used < u->sq_entries) {
         rev |= POLLOUT | POLLWRNORM;
     }
@@ -504,6 +519,7 @@ long sys_io_uring_setup(uint32_t entries, vaddr_t params_va)
     u->vn.ops = &uring_ops;
     struct file *f = vfs_file_from_vnode(&u->vn, O_RDWR); // Releasing it frees the ring
     if (!f) {
+        uring_release(&u->vn);
         return -ENOMEM;
     }
 

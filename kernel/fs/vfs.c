@@ -1062,6 +1062,9 @@ static struct vnode *walk_component(struct vnode *dir, const char *name)
 static int expand_symlink(struct vnode *link, char *buf, const char *rest)
 {
     char *joined = (char *)kmalloc(VFS_PATH_MAX);
+    if (!joined) {
+        return -ENOMEM;
+    }
     ssize_t n = link->ops->read(link, 0, joined, VFS_PATH_MAX, 0);
     size_t rest_len = str_len(rest);
     int err = n < 0 ? (int)n : n == 0 ? -ENOENT : (size_t)n + rest_len + 1 > VFS_PATH_MAX ? -ENAMETOOLONG : 0;
@@ -1073,10 +1076,12 @@ static int expand_symlink(struct vnode *link, char *buf, const char *rest)
     return err;
 }
 
-static int walk_buffer(struct vnode *cur, struct vnode *cap_root, char *buf, bool follow, struct walk *w)
+static int walk_buffer(struct vnode *cur, struct vnode *cap_root, const char *path, bool follow, struct walk *w)
 {
-    const char *p = buf;
+    char *buf = NULL; // Allocated lazily only when expanding a symlink
+    const char *p = path;
     int depth = 0;
+    int ret = 0;
     for (;;) {
         while (*p == '/') {
             p++;
@@ -1085,7 +1090,8 @@ static int walk_buffer(struct vnode *cur, struct vnode *cap_root, char *buf, boo
             w->dir = cur;
             w->vn = cur;
             w->special = true;
-            return 0;
+            ret = 0;
+            break;
         }
         const char *start = p;
         while (*p && *p != '/') {
@@ -1093,7 +1099,8 @@ static int walk_buffer(struct vnode *cur, struct vnode *cap_root, char *buf, boo
         }
         size_t len = (size_t)(p - start);
         if (len > VFS_NAME_MAX) {
-            return -ENAMETOOLONG;
+            ret = -ENAMETOOLONG;
+            break;
         }
         memcpy(w->last, start, len);
         w->last[len] = '\0';
@@ -1105,39 +1112,54 @@ static int walk_buffer(struct vnode *cur, struct vnode *cap_root, char *buf, boo
         bool slash = p != rest;
 
         if (cur->type != VNODE_DIR) {
-            return -ENOTDIR;
+            ret = -ENOTDIR;
+            break;
         }
         int err = check_access(cur, X_OK);
         if (err != 0) {
-            return err;
+            ret = err;
+            break;
         }
         if (cap_root && strcmp(w->last, "..") == 0 && cur == cap_root) {
-            return -ENOTCAPABLE;
+            ret = -ENOTCAPABLE;
+            break;
         }
         struct vnode *next = walk_component(cur, w->last);
         bool special = w->last[0] == '.' && (len == 1 || (len == 2 && w->last[1] == '.'));
         if (!next) {
             if (!is_last || special) {
-                return -ENOENT;
+                ret = -ENOENT;
+                break;
             }
             w->dir = cur;
             w->vn = NULL;
             w->must_be_dir = slash;
             w->special = false;
-            return 0;
+            ret = 0;
+            break;
         }
         if (next->type == VNODE_SYMLINK && (!is_last || slash || follow)) {
             if (++depth > VFS_SYMLINK_MAX_DEPTH) {
-                return -ELOOP;
+                ret = -ELOOP;
+                break;
+            }
+            if (!buf) {
+                buf = (char *)kmalloc(VFS_PATH_MAX);
+                if (!buf) {
+                    ret = -ENOMEM;
+                    break;
+                }
             }
             err = expand_symlink(next, buf, rest);
             if (err != 0) {
-                return err;
+                ret = err;
+                break;
             }
             p = buf;
             if (*p == '/') {
                 if (cap_root) {
-                    return -ECAPMODE;
+                    ret = -ECAPMODE;
+                    break;
                 }
                 cur = root_vnode;
             }
@@ -1145,16 +1167,22 @@ static int walk_buffer(struct vnode *cur, struct vnode *cap_root, char *buf, boo
         }
         if (is_last) {
             if (slash && next->type != VNODE_DIR) {
-                return -ENOTDIR;
+                ret = -ENOTDIR;
+                break;
             }
             w->dir = cur;
             w->vn = next;
             w->must_be_dir = slash;
             w->special = special;
-            return 0;
+            ret = 0;
+            break;
         }
         cur = next;
     }
+    if (buf) {
+        kfree(buf);
+    }
+    return ret;
 }
 
 static int walk_path(struct vnode *at, const char *path, bool follow, struct walk *w)
@@ -1171,11 +1199,7 @@ static int walk_path(struct vnode *at, const char *path, bool follow, struct wal
     if (cap_mode && (path[0] == '/' || !at)) {
         return -ECAPMODE;
     }
-    char *buf = (char *)kmalloc(VFS_PATH_MAX);
-    memcpy(buf, path, len + 1);
-    int err = walk_buffer(start_dir(at, path), cap_mode ? at : NULL, buf, follow, w);
-    kfree(buf);
-    return err;
+    return walk_buffer(start_dir(at, path), cap_mode ? at : NULL, path, follow, w);
 }
 
 // ===== Creating and removing names =====
