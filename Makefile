@@ -873,9 +873,9 @@ $(USER_VISOR_HELLO_ELF): $(USER_DIR)/visor/examples/hello.vl $(VISOR_SRC) $(DISP
 	@mkdir -p $(dir $@)
 	$(VLANG_VOS) -I $(USER_DIR)/visor -I $(USER_DIR)/display $< -o $@ -lvosdisplay -lfreetype
 
-$(BUILD_DIR)/user_vview.elf: $(USER_DIR)/display/vview.vl $(VOS_CAP_FFI_OBJ) $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
+$(BUILD_DIR)/user_vview.elf: $(USER_DIR)/display/vview.vl $(VOS_CAP_FFI_OBJ) $(VISOR_SRC) $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
-	$(VLANG_VOS) $< -o $@ $(VOS_CAP_FFI_OBJ) -lvosdisplay -lfreetype
+	$(VLANG_VOS) -I $(USER_DIR)/visor -I $(USER_DIR)/display $< -o $@ $(VOS_CAP_FFI_OBJ) -lvosdisplay -lfreetype
 
 # The C client library goes into the sysroot, so programs built for vOS (and in vOS) can use it
 $(DISPLAY_HEADER): $(USER_DIR)/include/vos_display.h $(MUSL_LIBC)

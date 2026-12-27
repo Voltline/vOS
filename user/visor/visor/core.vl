@@ -26,6 +26,7 @@ import display;
 import proto;
 import paint;
 import text;
+import menu;
 
 func max(a: int, b: int) -> int { if (a > b) { return a; } return b; }
 func min(a: int, b: int) -> int { if (a < b) { return a; } return b; }
@@ -275,6 +276,14 @@ pub enum Event {
     KeyUp(code: int, ch: int, mods: int),
     Menu(item: int),                        // an item of the window's menus
     ScaleChanged(scale: int),               // pixels per point changed: fonts may need opening again
+    // Drag and drop onto the window. actions: what the source allows (proto.DND_COPY, DND_MOVE);
+    // action: what it proposes (copy while Alt is held). Answer with Window.accept_drag().
+    DragEnter(x: int, y: int, actions: int, action: int, mimes: string),   // mimes: one per line
+    DragMove(x: int, y: int, action: int),
+    DragLeave,
+    // Handled means accepted. file_fd: a descriptor the source opened for a dropped file, or -1;
+    // read it while handling the event, Visor closes it afterwards.
+    Drop(x: int, y: int, action: int, mime: string, data: string, file_fd: int),
 }
 
 // What a window shows: Visor asks it to draw the parts that changed and gives it the events
@@ -402,15 +411,33 @@ pub class Window {
                 else { e = Event.KeyUp(code: code, ch: ch, mods: mods); }
             }
             case Menu(_, item) { e = Event.Menu(item: item); }
+            case DragEnter(_, x, y, actions, action, _, mimes) {
+                e = Event.DragEnter(x: x / k, y: y / k, actions: actions, action: action, mimes: mimes);
+            }
+            case DragMotion(_, x, y, action) { e = Event.DragMove(x: x / k, y: y / k, action: action); }
+            case DragLeave(_) { e = Event.DragLeave; }
+            case DragDrop(_, x, y, action, mime, data, fd) {
+                e = Event.Drop(x: x / k, y: y / k, action: action, mime: mime, data: data, file_fd: fd);
+            }
             default { known = false; }
         }
         if (!known) { return nil; }
         let used = this.content.handle(e);
         match e {
             case Close { if (!used) { try this.close(); } }
+            case DragEnter(_, _, _, _, _) { if (!used) { try this.accept_drag("", 0); } }
+            case Drop(_, _, _, _, _, fd) {
+                if (fd >= 0) { let _ = sys.close(fd); }
+                try this.app.conn.drag_finish(this.dw.id, used);
+            }
             default { }
         }
         return nil;
+    }
+
+    // Take the drag over the window as `mime` with `action`; action 0 refuses it
+    func accept_drag(mime: string, action: int) -> error {
+        return this.app.conn.drag_accept(this.dw.id, mime, action);
     }
 
     // The screen's scale changed: draw at the new one, keeping the size in points
@@ -434,6 +461,62 @@ pub class App {
     let windows: vector<Window>;
     let fonts: map<string, text.Font>;
     let pastes: vector<func(string)>;  // waiting for the clipboard's text, in order
+    let ctx: menu.ContextMenu;         // the context menu, made on first use
+    let ctx_chosen: func(int);
+
+    // Open the context menu's font now (a sandboxed program, which cannot open files later)
+    func prepare_context_menu() -> error {
+        if (this.ctx != nil) { return nil; }
+        let f = try this.font(text.SANS, 12, this.conn.scale);
+        this.ctx = new menu.ContextMenu(this.conn, f);
+        return nil;
+    }
+
+    // Show a context menu at x, y (points) in `win`; `chosen` gets the id of the item picked
+    func context_menu(win: Window, x: int, y: int, items: vector<menu.MenuItem>, chosen: func(int)) -> error {
+        try this.prepare_context_menu();
+        this.ctx_chosen = chosen;
+        this.ctx.open(win.dw, x * win.scale, y * win.scale, items);
+        return nil;
+    }
+
+    // Events of the context menu's own window; true if `ev` was one
+    func menu_event(ev: display.Event) -> bool {
+        let c = this.ctx;
+        if (c == nil || !c.is_open()) { return false; }
+        let chosen = -1;
+        match ev {
+            case PointerMotion(w, x, y) {
+                if (!c.owns(w)) { return false; }
+                c.on_motion(x, y);
+            }
+            case PointerButton(w, button, pressed, x, y) {
+                if (!c.owns(w)) {
+                    if (pressed) { c.close(); }   // a click elsewhere dismisses it
+                    return false;
+                }
+                chosen = c.on_button(button, pressed, x, y);
+            }
+            case Key(w, code, pressed, _, _) {
+                if (!c.owns(w)) { return false; }
+                chosen = c.on_key(code, pressed);
+            }
+            case Close(w) {
+                if (!c.owns(w)) { return false; }
+                c.close();
+            }
+            case Configure(w, _, _) { if (!c.owns(w)) { return false; } }
+            case Focus(w, _) { if (!c.owns(w)) { return false; } }
+            case PointerEnter(w, _, _) { if (!c.owns(w)) { return false; } }
+            case PointerLeave(w) { if (!c.owns(w)) { return false; } }
+            default { return false; }
+        }
+        if (chosen >= 0) {
+            let f = this.ctx_chosen;
+            if (f != nil) { f(chosen); }
+        }
+        return true;
+    }
 
     // Put text on the clipboard that all programs share
     func copy(s: string) -> error { return this.conn.set_clipboard(s); }
@@ -497,6 +580,7 @@ pub class App {
     }
 
     func dispatch(ev: display.Event) -> error {
+        if (this.menu_event(ev)) { return nil; }
         let id = -1;
         match ev {
             case Configure(w, _, _) { id = w; }
@@ -509,6 +593,13 @@ pub class App {
             case Scroll(w, _, _) { id = w; }
             case Key(w, _, _, _, _) { id = w; }
             case Menu(w, _) { id = w; }
+            case DragEnter(w, _, _, _, _, _, _) { id = w; }
+            case DragMotion(w, _, _, _) { id = w; }
+            case DragLeave(w) { id = w; }
+            case DragDrop(w, _, _, _, _, _, fd) {
+                id = w;
+                if (this.find(w) == nil && fd >= 0) { let _ = sys.close(fd); }
+            }
             case Screen(_, _) {
                 for w in this.windows { try w.rescale(this.conn.scale); }
                 return nil;

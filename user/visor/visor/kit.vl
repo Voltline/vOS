@@ -21,6 +21,7 @@ import anim;
 import paint;
 import proto;
 import visor.core as vc;
+import menu;
 
 func max(a: int, b: int) -> int { if (a > b) { return a; } return b; }
 func min(a: int, b: int) -> int { if (a < b) { return a; } return b; }
@@ -462,6 +463,19 @@ pub class View {
     func key_down(code: int, ch: int, mods: int) -> bool { return false; }
     func cursor() -> int { return proto.CURSOR_ARROW; }
 
+    // Drag and drop: a view that wants a drag coming over it calls d.accept() and returns true;
+    // it keeps the drag until it leaves the window or is dropped
+    func drag_enter(d: Drag) -> bool { return false; }
+    func drag_move(d: Drag) { }                 // d.x, d.y and d.action changed; may accept again
+    func drag_leave() { }
+    // True if the view took the drop; d.file_fd may be read until the call returns
+    func drop(d: Drag) -> bool { return false; }
+
+    // A right click: the view's context menu at x, y (its coordinates), empty for none;
+    // menu_chosen() gets the id of the item picked
+    func context_items(x: int, y: int) -> vector<menu.MenuItem> { return []; }
+    func menu_chosen(id: int) { }
+
     func focusable() -> bool { return false; }
     // Whether a click gives it the focus (buttons and the like do not, as on macOS: typing goes on
     // into the text field), and whether it takes the focus when the window opens
@@ -478,6 +492,31 @@ pub class View {
         let h = this.host.get();
         if (h != nil) { h.set_focus(this); }
     }
+}
+
+// A drag over a view: positions in the view's coordinates
+pub class Drag {
+    let x: int;
+    let y: int;
+    let actions: int;           // what the source allows: proto.DND_COPY | DND_MOVE
+    let action: int;            // what the source proposes now
+    let mimes: vector<string>;
+    let mime: string;           // what the view accepted, "" for none
+    let take: int;              // the action it accepted, 0 for none
+    let data: string;           // at the drop: the data, in `mime`
+    let file_fd: int;           // at the drop: a dropped file opened by the source, or -1
+
+    func has(mime: string) -> bool {
+        for m in this.mimes { if (m == mime) { return true; } }
+        return false;
+    }
+
+    func accept(mime: string, action: int) {
+        this.mime = mime;
+        this.take = action;
+    }
+
+    func refuse() { this.accept("", 0); }
 }
 
 // ---- the host: a window showing a tree of views ----
@@ -505,6 +544,96 @@ pub class Host implements vc.Content {
     let on_close: func() -> bool;   // the close button: true keeps the window open
     let animator: Animator;
     let clipboard: string;      // without a window server (tests)
+    let drag: Drag;             // the drag over the window, nil if none
+    let drag_view: View;        // the view that has it, nil if none took it
+    let menu_items: vector<menu.MenuItem>;  // the last context menu, without a window server (tests)
+    let menu_view: View;
+
+    func drag_update(v: View, x: int, y: int) {
+        let ox, oy, _ = v.origin();
+        this.drag.x = x - ox;
+        this.drag.y = y - oy;
+    }
+
+    func answer_drag() {
+        if (this.win != nil) { let _ = this.win.accept_drag(this.drag.mime, this.drag.take); }
+    }
+
+    func drag_enter(x: int, y: int, actions: int, action: int, mimes: string) -> bool {
+        let d = new Drag();
+        d.actions = actions;
+        d.action = action;
+        d.file_fd = -1;
+        for m in mimes.split("\n") { if (m.len() > 0) { d.mimes.push(m); } }
+        this.drag = d;
+        this.drag_view = nil;
+        let v = this.hit_at(x, y);
+        while (v != nil) {
+            this.drag_update(v, x, y);
+            if (v.drag_enter(d)) {
+                this.drag_view = v;
+                break;
+            }
+            v = v.parent.get();
+        }
+        if (this.drag_view == nil) { d.refuse(); }
+        this.answer_drag();
+        return true;
+    }
+
+    func drag_move(x: int, y: int, action: int) {
+        if (this.drag == nil) { return; }
+        this.drag.action = action;
+        if (this.drag_view != nil) {
+            this.drag_update(this.drag_view, x, y);
+            this.drag_view.drag_move(this.drag);
+        }
+        this.answer_drag();
+    }
+
+    func drag_leave() {
+        if (this.drag_view != nil) { this.drag_view.drag_leave(); }
+        this.drag = nil;
+        this.drag_view = nil;
+    }
+
+    func drop(x: int, y: int, action: int, mime: string, data: string, file_fd: int) -> bool {
+        let v = this.drag_view;
+        let d = this.drag;
+        if (v == nil || d == nil) {
+            this.drag = nil;
+            this.drag_view = nil;
+            return false;
+        }
+        this.drag_update(v, x, y);
+        this.drag = nil;
+        this.drag_view = nil;
+        d.action = action;
+        d.mime = mime;
+        d.data = data;
+        d.file_fd = file_fd;
+        return v.drop(d);
+    }
+
+    // A right click at x, y: the context menu of the first view under it that has one
+    func context_menu(x: int, y: int) -> bool {
+        let v = this.hit_at(x, y);
+        while (v != nil) {
+            let ox, oy, _ = v.origin();
+            let items = v.context_items(x - ox, y - oy);
+            if (items.len() > 0) {
+                this.menu_items = items;
+                this.menu_view = v;
+                if (this.app != nil && this.win != nil) {
+                    let target = v;
+                    let _ = this.app.context_menu(this.win, x, y, items, func(id: int) { target.menu_chosen(id); });
+                }
+                return true;
+            }
+            v = v.parent.get();
+        }
+        return false;
+    }
 
     // Animate over `ms`: `step` gets the eased progress, 0 to 1, each frame
     func animate(ms: int, curve: int, step: func(f64)) -> Animation { return this.animator.start(ms, curve, step); }
@@ -704,6 +833,7 @@ pub class Host implements vc.Content {
     }
 
     func pointer_down(button: int, x: int, y: int) {
+        if (button == 3 && this.context_menu(x, y)) { return; }
         let target = this.hit_at(x, y);
         // The first focusable view under the pointer takes the focus
         let f = target;
@@ -806,6 +936,10 @@ pub class Host implements vc.Content {
                 if (f != nil) { return f(); }
                 return false;
             }
+            case DragEnter(x, y, actions, action, mimes) { return this.drag_enter(x, y, actions, action, mimes); }
+            case DragMove(x, y, action) { this.drag_move(x, y, action); }
+            case DragLeave { this.drag_leave(); }
+            case Drop(x, y, action, mime, data, fd) { return this.drop(x, y, action, mime, data, fd); }
             default { return false; }
         }
         return true;

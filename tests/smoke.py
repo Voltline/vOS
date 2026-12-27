@@ -794,6 +794,27 @@ def kit_shot(_port: int) -> str:
     return f"echo KITSHOT={ok}\n"
 
 
+def vview_menu(_port: int) -> str:
+    """vview on Visor: a right click on the picture opens its context menu; Actual Size, the first
+    item, is chosen with a left click."""
+    sun = "ffe2a8"
+    at = _screen_until(lambda at: any(at(x, y) == sun for x in range(0, 1280, 4) for y in range(30, 760, 4)))
+    hits = [(x, y) for y in range(30, 760, 4) for x in range(0, 1280, 4) if at(x, y) == sun]
+    if not hits:
+        return "echo VVIEW=nowindow\n"
+    x, y = hits[len(hits) // 2]
+    qmp(_pointer(x, y))
+    time.sleep(0.3)
+    qmp(_events({"type": "btn", "data": {"down": True, "button": "right"}}))
+    qmp(_events({"type": "btn", "data": {"down": False, "button": "right"}}))
+    time.sleep(1.5)
+    # The menu opens with its top left at the pointer; its first row is 5 + 22 / 2 below
+    qmp(_pointer(x + 30, y + 16))
+    time.sleep(0.3)
+    qmp(_button(True), _button(False))
+    return ""
+
+
 def _events(*events: dict) -> dict:
     return {"execute": "input-send-event", "arguments": {"events": list(events)}}
 
@@ -1189,6 +1210,9 @@ GUI_COMMANDS = [
     ("visor_kitdemo: ready", kit_shot),
     ("visor_todo: ready", todo_shot),
     ("vprefs: ready", prefs_shot),
+    (PROMPT, "vdisplay & sleep 2; vview --seconds 30 & sleep 4; echo VV\"\"READY\n"),
+    ("VVREADY\r\n", vview_menu),
+    ("vview: actual size", "kill %1; wait\n"),
     (PROMPT, "exit\n"),
 ]
 GUI_REQUIRED = ["[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[TEST] fbtest draw: PASS", "SHOT=42",
@@ -1208,7 +1232,7 @@ GUI_REQUIRED = ["[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[TEST] fbtest draw: 
                 "SDL driver=vosdisplay window=400x300 display=1280x800", "SDLWIN=42",
                 "INFO: Video driver: vosdisplay", "GREETER=2vos", "vshell: ready", "vclock: ready", "DOCK=minimized,restored", "MENU=opened,closed",
                 "vshell: memory alert 2 sleep", "MEMALERT=closed,gone",
-                "visor_hello: ready", "VISOR=42", "visor_kitdemo: vos, Wi-Fi off, volume 60%, saved 0", "KITSHOT=ok", "visor_todo: 2 items (milk, eggs), 1 done, draft ''", "TODOSHOT=ok", "vprefs: 7 descriptions, current password 'abc'", "PREFSSHOT=ok",
+                "visor_hello: ready", "VISOR=42", "visor_kitdemo: vos, Wi-Fi off, volume 60%, saved 0", "KITSHOT=ok", "visor_todo: 2 items (milk, eggs), 1 done, draft ''", "TODOSHOT=ok", "vprefs: 7 descriptions, current password 'abc'", "PREFSSHOT=ok", "vview: Sample 480x320 (cap)", "vview: actual size",
                 "WSEND"]
 GUI_GROUPS = {"gui"}
 
