@@ -30,7 +30,9 @@
 #define VFS_RO_COMPAT_META_CSUM   (1U << 0)
 #define VFS_RO_COMPAT_SUPPORTED   VFS_RO_COMPAT_META_CSUM
 #define VFS_INCOMPAT_JOURNAL      (1U << 0)
-#define VFS_INCOMPAT_SUPPORTED    VFS_INCOMPAT_JOURNAL
+#define VFS_INCOMPAT_EXTENTS      (1U << 1)
+#define VFS_INCOMPAT_REFLINK      (1U << 2)
+#define VFS_INCOMPAT_SUPPORTED    (VFS_INCOMPAT_JOURNAL | VFS_INCOMPAT_EXTENTS | VFS_INCOMPAT_REFLINK)
 
 // Per-inode feature flags (v5 inode.ino_flags)
 #define VFS_INO_FLAG_EXTENTS      (1U << 0)
@@ -63,8 +65,46 @@ struct vfs_superblock {
     uint32_t incompat_features;
     uint32_t csum_start;
     uint32_t csum_blocks;
-    uint32_t sb_crc32; // CRC32 over full 4 KiB block 0 with sb_crc32==0
+    uint32_t sb_crc32; // Offset 68: CRC32 over full 4 KiB block 0 with sb_crc32==0
+    uint32_t refcnt_start;  // Offset 72: block refcount table start (VFS_INCOMPAT_REFLINK)
+    uint32_t refcnt_blocks; // Offset 76: block refcount table length (uint16_t per block)
 } __attribute__((packed));
+
+// 64-bit extent tree structures (stored in inode.direct[0..11]+indirect+double_indirect = 56 B)
+#define VFS_EXT_MAGIC      0xF30A5655U
+#define VFS_EXT_INLINE_MAX 3U
+#define VFS_EXT_BLOCK_MAX  255U // (4096 - 8) / 16 = 255
+
+struct vfs_extent_hdr {
+    uint32_t magic;   // VFS_EXT_MAGIC
+    uint16_t entries; // Valid entries following header
+    uint16_t depth;   // 0 = leaf (vfs_extent[]), >=1 = index (vfs_extent_idx[])
+};
+
+struct vfs_extent {
+    uint32_t logical;  // Starting logical block number
+    uint32_t length;   // Contiguous block count (>= 1)
+    uint64_t physical; // 64-bit physical starting block number
+};
+
+struct vfs_extent_idx {
+    uint32_t logical; // First logical block in child subtree
+    uint32_t reserved;
+    uint64_t leaf_blk; // 64-bit physical block number of child extent block
+};
+
+struct vfs_extent_root {
+    struct vfs_extent_hdr hdr;
+    union {
+        struct vfs_extent ext[VFS_EXT_INLINE_MAX];
+        struct vfs_extent_idx idx[VFS_EXT_INLINE_MAX];
+    };
+};
+// Natural layouts without padding: the root lies at offset 48 of the inode (8-byte aligned)
+_Static_assert(sizeof(struct vfs_extent_hdr) == 8, "extent header must be 8 bytes");
+_Static_assert(sizeof(struct vfs_extent) == 16, "extent must be 16 bytes");
+_Static_assert(sizeof(struct vfs_extent_idx) == 16, "extent index must be 16 bytes");
+_Static_assert(sizeof(struct vfs_extent_root) == 56, "extent root must be 56 bytes");
 
 struct vfs_j_super {
     uint32_t magic;
@@ -111,6 +151,7 @@ struct vfs_disk_inode {
     uint32_t ino_flags; // Per-inode feature flags (VFS_INO_FLAG_*)
     uint32_t reserved[4];
 } __attribute__((packed));
+_Static_assert(__builtin_offsetof(struct vfs_disk_inode, direct) % 8 == 0, "extent root alignment");
 
 // Directory entries are packed into blocks and never cross a block boundary. The records of a
 // block always cover it completely; ino == 0 marks unused space.
@@ -144,3 +185,7 @@ uint32_t vfs_disk_version(void);
 
 // Format /proc/vos/fs status text.
 size_t vfs_disk_proc_status(char *buf, size_t max);
+
+// Clone `src` regular file into `dst` using shared 64-bit extents and block refcounts.
+// Caller holds both vnode locks and has flushed `src` and dropped `dst`'s page cache.
+int vfs_disk_clone(struct vnode *src, struct vnode *dst);

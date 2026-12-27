@@ -1466,6 +1466,25 @@ static long sys_ioctl(int fd, unsigned long req, vaddr_t arg_va)
     if (!(rights & CAP_IOCTL)) {
         return -ENOTCAPABLE;
     }
+    if (req == FICLONE) {
+        if ((f->flags & O_PATH) || (f->flags & O_ACCMODE) == O_RDONLY) {
+            return -EBADF;
+        }
+        struct file *src_f = proc_fd_ref((int)arg_va);
+        if (!src_f) {
+            return -EBADF;
+        }
+        long rc;
+        if ((src_f->flags & O_PATH) || (src_f->flags & O_ACCMODE) == O_WRONLY) {
+            rc = -EBADF;
+        } else if (!(__atomic_load_n(&src_f->rights, __ATOMIC_ACQUIRE) & CAP_READ)) {
+            rc = -ENOTCAPABLE;
+        } else {
+            rc = vfs_ficlone(src_f->vnode, f->vnode);
+        }
+        vfs_close(src_f);
+        return rc;
+    }
     const struct vnode_ops *ops = f->vnode->ops;
     return ops && ops->ioctl ? ops->ioctl(f->vnode, req, arg_va) : -ENOTTY;
 }

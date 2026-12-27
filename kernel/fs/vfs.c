@@ -2124,6 +2124,41 @@ int vfs_access(struct vnode *vn, int mode, bool effective_ids)
     return check_access_as(vn, mode, effective_ids);
 }
 
+int vfs_ficlone(struct vnode *src, struct vnode *dst)
+{
+    if (!src || !dst || src == dst || src->type != VNODE_FILE || dst->type != VNODE_FILE) {
+        return -EINVAL;
+    }
+    if (src->dev != DEV_DISK || dst->dev != DEV_DISK) {
+        return -EXDEV;
+    }
+    vfs_sync_pages(src);
+    if (src->ino < dst->ino) {
+        vfs_mutex_lock(&src->lock);
+        vfs_mutex_lock(&dst->lock);
+    } else {
+        vfs_mutex_lock(&dst->lock);
+        vfs_mutex_lock(&src->lock);
+    }
+    int err = 0;
+    if (dst->running > 0) {
+        err = -ETXTBSY;
+    } else if (dst->seals & F_SEAL_WRITE) {
+        err = -EPERM;
+    } else {
+        cache_drop_from(dst, 0);
+        err = vfs_disk_clone(src, dst);
+    }
+    if (src->ino < dst->ino) {
+        vfs_mutex_unlock(&dst->lock);
+        vfs_mutex_unlock(&src->lock);
+    } else {
+        vfs_mutex_unlock(&src->lock);
+        vfs_mutex_unlock(&dst->lock);
+    }
+    return err;
+}
+
 int vfs_truncate(struct vnode *vn, size_t new_size)
 {
     if (vn->type == VNODE_DIR) {

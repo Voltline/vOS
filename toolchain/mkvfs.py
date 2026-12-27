@@ -14,12 +14,19 @@ VERSION_V4 = 4
 VERSION_V5 = 5
 RO_COMPAT_META_CSUM = 1 << 0
 INCOMPAT_JOURNAL = 1 << 0
+INCOMPAT_EXTENTS = 1 << 1
+INCOMPAT_REFLINK = 1 << 2
+INO_FLAG_EXTENTS = 1 << 0
+EXT_MAGIC = 0xF30A5655
+EXT_INLINE_MAX = 3
+EXT_BLOCK_MAX = 255
 J_MAGIC = 0x4C4E524A  # "JRNL"
 J_VERSION = 1
 BLOCK_SIZE = 4096
 INODE_SIZE = 128
 DIRECT_BLOCKS = 12
 PTRS_PER_BLOCK = BLOCK_SIZE // 4
+REFCNTS_PER_BLOCK = BLOCK_SIZE // 2
 ROOT_INO = 1
 
 S_IFDIR = 0o040000
@@ -37,6 +44,9 @@ class Inode:
         self.direct = [0] * DIRECT_BLOCKS
         self.indirect = 0
         self.double_indirect = 0
+        self.rdev = 0
+        self.ino_flags = 0
+        self.ext_root: bytes | None = None
         self.entries: dict[str, int] = {}
 
 
@@ -55,10 +65,14 @@ class VfsImageBuilder:
         if version == VERSION_V5:
             self.csum_start = self.inode_start + self.inode_blocks
             self.csum_blocks = -(-total_blocks // PTRS_PER_BLOCK)
-            self.data_start = self.csum_start + self.csum_blocks
+            self.refcnt_start = self.csum_start + self.csum_blocks
+            self.refcnt_blocks = -(-total_blocks // REFCNTS_PER_BLOCK)
+            self.data_start = self.refcnt_start + self.refcnt_blocks
         else:
             self.csum_start = 0
             self.csum_blocks = 0
+            self.refcnt_start = 0
+            self.refcnt_blocks = 0
             self.data_start = self.inode_start + self.inode_blocks
         self.next_block = self.data_start
         self.meta_blocks: set[int] = set()
@@ -78,6 +92,63 @@ class VfsImageBuilder:
         self.meta_blocks.add(blk)
         return blk
 
+    def _pack_extents(self, node: Inode, ptrs: list[int]) -> None:
+        runs: list[tuple[int, int, int]] = []
+        for lbn, pbn in enumerate(ptrs):
+            if runs and runs[-1][0] + runs[-1][1] == lbn and runs[-1][2] + runs[-1][1] == pbn:
+                s, ln, p = runs[-1]
+                runs[-1] = (s, ln + 1, p)
+            else:
+                runs.append((lbn, 1, pbn))
+
+        node.ino_flags |= INO_FLAG_EXTENTS
+        if len(runs) <= EXT_INLINE_MAX:
+            buf = bytearray(56)
+            struct.pack_into("<IHH", buf, 0, EXT_MAGIC, len(runs), 0)
+            for i, (lbn, ln, pbn) in enumerate(runs):
+                struct.pack_into("<IIQ", buf, 8 + i * 16, lbn, ln, pbn)
+            node.ext_root = bytes(buf)
+            return
+
+        # Build depth-1 leaf blocks (up to 255 extents each).
+        leaf_entries: list[tuple[int, int]] = []
+        for i in range(0, len(runs), EXT_BLOCK_MAX):
+            chunk = runs[i : i + EXT_BLOCK_MAX]
+            lbuf = bytearray(BLOCK_SIZE)
+            struct.pack_into("<IHH", lbuf, 0, EXT_MAGIC, len(chunk), 0)
+            for j, (lbn, ln, pbn) in enumerate(chunk):
+                struct.pack_into("<IIQ", lbuf, 8 + j * 16, lbn, ln, pbn)
+            lblk = self._alloc_block(node, bytes(lbuf))
+            self.meta_blocks.add(lblk)
+            leaf_entries.append((chunk[0][0], lblk))
+
+        if len(leaf_entries) <= EXT_INLINE_MAX:
+            buf = bytearray(56)
+            struct.pack_into("<IHH", buf, 0, EXT_MAGIC, len(leaf_entries), 1)
+            for i, (lbn, blk) in enumerate(leaf_entries):
+                struct.pack_into("<IIQ", buf, 8 + i * 16, lbn, 0, blk)
+            node.ext_root = bytes(buf)
+            return
+
+        # Build depth-2 index blocks if needed.
+        idx_entries: list[tuple[int, int]] = []
+        for i in range(0, len(leaf_entries), EXT_BLOCK_MAX):
+            chunk = leaf_entries[i : i + EXT_BLOCK_MAX]
+            ibuf = bytearray(BLOCK_SIZE)
+            struct.pack_into("<IHH", ibuf, 0, EXT_MAGIC, len(chunk), 1)
+            for j, (lbn, blk) in enumerate(chunk):
+                struct.pack_into("<IIQ", ibuf, 8 + j * 16, lbn, 0, blk)
+            iblk = self._alloc_block(node, bytes(ibuf))
+            self.meta_blocks.add(iblk)
+            idx_entries.append((chunk[0][0], iblk))
+        if len(idx_entries) > EXT_INLINE_MAX:
+            raise SystemExit("mkvfs: file exceeds depth-2 extent tree capacity")
+        buf = bytearray(56)
+        struct.pack_into("<IHH", buf, 0, EXT_MAGIC, len(idx_entries), 2)
+        for i, (lbn, blk) in enumerate(idx_entries):
+            struct.pack_into("<IIQ", buf, 8 + i * 16, lbn, 0, blk)
+        node.ext_root = bytes(buf)
+
     def _write_data(self, node: Inode, payload: bytes, is_meta: bool = False) -> None:
         node.size = len(payload)
         ptrs = [
@@ -86,6 +157,9 @@ class VfsImageBuilder:
         ]
         if is_meta:
             self.meta_blocks.update(ptrs)
+        if self.version == VERSION_V5 and (node.mode & 0o170000) == S_IFREG:
+            self._pack_extents(node, ptrs)
+            return
         node.direct[: len(ptrs[:DIRECT_BLOCKS])] = ptrs[:DIRECT_BLOCKS]
         ptrs = ptrs[DIRECT_BLOCKS:]
         if ptrs:
@@ -178,18 +252,33 @@ class VfsImageBuilder:
         for ino, node in enumerate(self.inodes):
             if node is None:
                 continue
-            packed = struct.pack(
-                "<HHIIIQQQQ12III24x", node.mode, node.nlink, node.uid, node.gid, node.blocks, node.size,
-                now, now, now, *node.direct, node.indirect, node.double_indirect,
-            )
+            if node.ext_root is not None:
+                packed = (
+                    struct.pack("<HHIIIQQQ", node.mode, node.nlink, node.uid, node.gid, node.blocks, node.size, now, now)
+                    + struct.pack("<Q", now)
+                    + node.ext_root
+                    + struct.pack("<II16x", node.rdev, node.ino_flags)
+                )
+            else:
+                packed = struct.pack(
+                    "<HHIIIQQQQ12IIIII16x", node.mode, node.nlink, node.uid, node.gid, node.blocks, node.size,
+                    now, now, now, *node.direct, node.indirect, node.double_indirect, node.rdev, node.ino_flags,
+                )
             off = self.inode_start * BLOCK_SIZE + ino * INODE_SIZE
             self.data[off : off + INODE_SIZE] = packed
 
         if self.version == VERSION_V5:
+            refcnt_table = bytearray(self.refcnt_blocks * BLOCK_SIZE)
+            for b in range(self.data_start, self.next_block):
+                struct.pack_into("<H", refcnt_table, b * 2, 1)
+            roff = self.refcnt_start * BLOCK_SIZE
+            self.data[roff : roff + len(refcnt_table)] = refcnt_table
+
             csum_table = bytearray(self.csum_blocks * BLOCK_SIZE)
             meta_all = set(self.meta_blocks)
             meta_all.update(range(self.bitmap_start, self.bitmap_start + self.bitmap_blocks))
             meta_all.update(range(self.inode_start, self.inode_start + self.inode_blocks))
+            meta_all.update(range(self.refcnt_start, self.refcnt_start + self.refcnt_blocks))
             for blk in meta_all:
                 boff = blk * BLOCK_SIZE
                 crc = zlib.crc32(self.data[boff : boff + BLOCK_SIZE]) & 0xFFFFFFFF
@@ -197,11 +286,13 @@ class VfsImageBuilder:
             coff = self.csum_start * BLOCK_SIZE
             self.data[coff : coff + len(csum_table)] = csum_table
 
+            incompat = INCOMPAT_JOURNAL | INCOMPAT_EXTENTS | INCOMPAT_REFLINK
             superblock = struct.pack(
-                "<18I", MAGIC_V5, VERSION_V5, BLOCK_SIZE, self.total_blocks, self.inode_count,
+                "<20I", MAGIC_V5, VERSION_V5, BLOCK_SIZE, self.total_blocks, self.inode_count,
                 self.bitmap_start, self.bitmap_blocks, self.inode_start, self.inode_blocks,
                 self.data_start, self.journal_start, self.journal_blocks,
-                0, RO_COMPAT_META_CSUM, INCOMPAT_JOURNAL, self.csum_start, self.csum_blocks, 0,
+                0, RO_COMPAT_META_CSUM, incompat, self.csum_start, self.csum_blocks, 0,
+                self.refcnt_start, self.refcnt_blocks,
             )
             self.data[: len(superblock)] = superblock
             sb_crc = zlib.crc32(self.data[:BLOCK_SIZE]) & 0xFFFFFFFF

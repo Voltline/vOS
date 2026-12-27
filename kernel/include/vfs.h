@@ -17,6 +17,11 @@ void vfs_mutex_lock(struct vfs_mutex *m);
 void vfs_mutex_unlock(struct vfs_mutex *m);
 #include "arch_impl.h"
 
+#define FICLONE     0x40049409UL // ioctl(dst, FICLONE, src_fd): share src's blocks (vFS)
+
+struct vnode;
+int vfs_ficlone(struct vnode *src, struct vnode *dst);
+
 // Open flags (Linux asm-generic/fcntl.h)
 #define O_RDONLY    00000000
 #define O_WRONLY    00000001

@@ -83,6 +83,7 @@ FONTS_STAMP         := build/fonts/inter/Inter-Regular.ttf
 SDL_EXAMPLES        := $(BUILD_DIR)/sdl-examples
 SDL_STAMP           := $(SDL_EXAMPLES)/testsprite2
 USER_FS_TEST_ELF    := $(BUILD_DIR)/user_fs_test.elf
+USER_CLONE_TEST_ELF := $(BUILD_DIR)/user_clone_test.elf
 USER_TIMER_TEST_ELF := $(BUILD_DIR)/user_timer_test.elf
 USER_UNIX_TEST_ELF  := $(BUILD_DIR)/user_unix_test.elf
 LIBC_TEST_STAMP     := $(BUILD_DIR)/libc-test/run-libc-test.sh
@@ -318,6 +319,7 @@ USER_ELFS := \
 	$(USER_DYN_LIB) \
 	$(USER_DYN_TEST_ELF) \
 	$(USER_FS_TEST_ELF) \
+	$(USER_CLONE_TEST_ELF) \
 	$(USER_TIMER_TEST_ELF) \
 	$(USER_MM_TEST_ELF) \
 	$(USER_FBTEST_ELF) \
@@ -924,6 +926,10 @@ $(USER_FS_TEST_ELF): $(USER_DIR)/apps/fs_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=c11 -O2 -Wall -Wextra -Werror $< -o $@
 
+$(USER_CLONE_TEST_ELF): $(USER_DIR)/apps/clone_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -o $@
+
 $(USER_TIMER_TEST_ELF): $(USER_DIR)/apps/timer_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=c11 -O2 -Wall -Wextra -Werror $< -o $@
@@ -1029,6 +1035,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /usr/lib/libdyntest.so=$(USER_DYN_LIB) \
 		--file /usr/lib/Scrt1.o=$(SYSROOT)/usr/lib/Scrt1.o \
 		--file /usr/vos/bin/fs_test=$(USER_FS_TEST_ELF) \
+		--file /usr/vos/bin/clone_test=$(USER_CLONE_TEST_ELF) \
 		--file /usr/vos/bin/pty_test=$(USER_PTY_TEST_ELF) \
 		--file /usr/vos/bin/timer_test=$(USER_TIMER_TEST_ELF) \
 		--file /usr/vos/bin/mm_test=$(USER_MM_TEST_ELF) \

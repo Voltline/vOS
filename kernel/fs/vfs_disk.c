@@ -13,6 +13,7 @@
 
 #define BLOCK_SIZE       VFS_DISK_BLOCK_SIZE
 #define PTRS_PER_BLOCK   (BLOCK_SIZE / sizeof(uint32_t))
+#define REFCNTS_PER_BLOCK (BLOCK_SIZE / sizeof(uint16_t))
 #define DIND_BASE        (VFS_DISK_DIRECT_BLOCKS + PTRS_PER_BLOCK)
 #define MAX_FILE_SIZE    ((DIND_BASE + (uint64_t)PTRS_PER_BLOCK * PTRS_PER_BLOCK) * BLOCK_SIZE)
 #define INODES_PER_BLOCK (BLOCK_SIZE / sizeof(struct vfs_disk_inode))
@@ -30,6 +31,8 @@ static struct vfs_superblock sb;
 static uint32_t mounted_version = 0;
 static bool journal_enabled = false;
 static bool csum_enabled = false;
+static bool has_extents = false;
+static bool has_reflink = false;
 static bool mounted_readonly = false;
 
 // Level 3 re-entrant backend lock (strictly ordered below ns_lock and vn->lock).
@@ -81,6 +84,13 @@ static bool *checkpoint_inode_dirty;        // Committed to journal, pending che
 static uint32_t *csum_table;                // v5 metadata CRC32 table (1 u32 per disk block)
 static bool *checkpoint_csum_dirty;         // Committed csum blocks pending checkpoint home write
 
+static uint16_t *refcnt_table;              // v5 block refcount table (1 u16 per disk block)
+static bool *refcnt_dirty;                  // Dirty in current uncommitted tx
+static bool *checkpoint_refcnt_dirty;       // Committed refcnt blocks pending checkpoint home write
+
+static uint8_t ext_scratch[BLOCK_SIZE] __attribute__((aligned(4096)));
+static uint8_t cow_scratch[BLOCK_SIZE] __attribute__((aligned(4096)));
+
 static struct vnode **vnode_table;          // In-memory vnode per inode
 static uint32_t free_blocks;
 static uint32_t alloc_hint;
@@ -111,6 +121,7 @@ static uint64_t stat_cache_misses = 0;
 static uint64_t stat_data_flushes = 0;
 static uint64_t stat_csum_checks = 0;
 static uint64_t stat_csum_errors = 0;
+static uint64_t stat_reflink_clones = 0;
 
 static const struct vnode_ops disk_file_ops;
 static const struct vnode_ops disk_dir_ops;
@@ -196,6 +207,13 @@ static uint32_t count_dirty_meta(void)
     for (uint32_t i = 0; i < sb.inode_blocks; i++) {
         if (inode_dirty && inode_dirty[i]) {
             n++;
+        }
+    }
+    if (has_reflink && refcnt_dirty) {
+        for (uint32_t i = 0; i < sb.refcnt_blocks; i++) {
+            if (refcnt_dirty[i]) {
+                n++;
+            }
         }
     }
     for (uint32_t s = 0; s < CACHE_SETS; s++) {
@@ -409,6 +427,16 @@ static int journal_checkpoint(void)
             }
         }
     }
+    if (has_reflink && checkpoint_refcnt_dirty) {
+        for (uint32_t i = 0; i < sb.refcnt_blocks; i++) {
+            if (checkpoint_refcnt_dirty[i]) {
+                if (blk_write_block(sb.refcnt_start + i,
+                                    (const uint8_t *)refcnt_table + (size_t)i * BLOCK_SIZE) != 0) {
+                    err = -EIO;
+                }
+            }
+        }
+    }
     for (uint32_t s = 0; s < CACHE_SETS; s++) {
         for (uint32_t w = 0; w < CACHE_WAYS; w++) {
             struct cache_entry *e = &cache[s][w];
@@ -449,6 +477,11 @@ static int journal_checkpoint(void)
             checkpoint_csum_dirty[i] = false;
         }
     }
+    if (has_reflink && checkpoint_refcnt_dirty) {
+        for (uint32_t i = 0; i < sb.refcnt_blocks; i++) {
+            checkpoint_refcnt_dirty[i] = false;
+        }
+    }
     for (uint32_t s = 0; s < CACHE_SETS; s++) {
         for (uint32_t w = 0; w < CACHE_WAYS; w++) {
             cache[s][w].checkpoint_dirty = false;
@@ -460,7 +493,7 @@ static int journal_checkpoint(void)
     return 0;
 }
 
-enum meta_kind { META_BITMAP = 1, META_INODE = 2, META_CACHE = 3, META_CSUM = 4 };
+enum meta_kind { META_BITMAP = 1, META_INODE = 2, META_CACHE = 3, META_CSUM = 4, META_REFCNT = 5 };
 
 struct meta_ref {
     enum meta_kind kind;
@@ -555,6 +588,17 @@ int vfs_disk_commit(void)
                 if (!batch_add_meta(sb.inode_start + i, (uint8_t *)inode_table + (size_t)i * BLOCK_SIZE,
                                     META_INODE, i, NULL, &count, max_batch)) {
                     full = true;
+                }
+            }
+        }
+        if (has_reflink && refcnt_dirty) {
+            for (uint32_t i = 0; i < sb.refcnt_blocks && !full; i++) {
+                if (refcnt_dirty[i]) {
+                    if (!batch_add_meta(sb.refcnt_start + i,
+                                        (uint8_t *)refcnt_table + (size_t)i * BLOCK_SIZE,
+                                        META_REFCNT, i, NULL, &count, max_batch)) {
+                        full = true;
+                    }
                 }
             }
         }
@@ -653,6 +697,9 @@ int vfs_disk_commit(void)
                 checkpoint_inode_dirty[mr->idx] = true;
             } else if (mr->kind == META_CSUM) {
                 checkpoint_csum_dirty[mr->idx] = true;
+            } else if (mr->kind == META_REFCNT) {
+                refcnt_dirty[mr->idx] = false;
+                checkpoint_refcnt_dirty[mr->idx] = true;
             } else {
                 mr->ce->dirty_meta = false;
                 mr->ce->checkpoint_dirty = true;
@@ -750,6 +797,38 @@ static void flush_inode(uint32_t ino)
     mark_dirty_tick();
 }
 
+static void flush_refcnt(uint32_t b)
+{
+    if (!has_reflink || !refcnt_table) {
+        return;
+    }
+    uint32_t idx = b / REFCNTS_PER_BLOCK;
+    if (!journal_enabled) {
+        blk_write_block(sb.refcnt_start + idx, (const uint8_t *)refcnt_table + (size_t)idx * BLOCK_SIZE);
+        return;
+    }
+    refcnt_dirty[idx] = true;
+    mark_dirty_tick();
+}
+
+static bool ref_block_inc(uint32_t b)
+{
+    if (!has_reflink || b < sb.data_start || b >= sb.total_blocks) {
+        return false;
+    }
+    if (refcnt_table[b] == 0 || refcnt_table[b] == 0xffffU) {
+        return false;
+    }
+    refcnt_table[b]++;
+    flush_refcnt(b);
+    return true;
+}
+
+static bool block_is_shared(uint32_t b)
+{
+    return has_reflink && refcnt_table && b >= sb.data_start && b < sb.total_blocks && refcnt_table[b] > 1;
+}
+
 // Allocate a block for `di` without initializing it on disk. Returns 0 if the disk is full.
 static uint32_t alloc_block(struct vfs_disk_inode *di)
 {
@@ -766,6 +845,10 @@ static uint32_t alloc_block(struct vfs_disk_inode *di)
                 alloc_hint = b - sb.data_start + 1;
                 free_blocks--;
                 di->blocks++;
+                if (has_reflink && refcnt_table) {
+                    refcnt_table[b] = 1;
+                    flush_refcnt(b);
+                }
                 flush_bitmap(b);
                 return b;
             }
@@ -785,11 +868,678 @@ static uint32_t alloc_block(struct vfs_disk_inode *di)
 static void free_block(struct vfs_disk_inode *di, uint32_t b)
 {
     if (b >= sb.data_start && b < sb.total_blocks) {
+        if (di->blocks > 0) {
+            di->blocks--;
+        }
+        if (has_reflink && refcnt_table) {
+            if (refcnt_table[b] > 1) {
+                refcnt_table[b]--;
+                flush_refcnt(b);
+                return;
+            }
+            refcnt_table[b] = 0;
+            flush_refcnt(b);
+        }
         bitmap[b / 8] &= (uint8_t)~(1U << (b % 8));
         free_blocks++;
-        di->blocks--;
         flush_bitmap(b);
     }
+}
+
+// ===== 64-bit Extent Tree (depth 0 = inline root, 1 = leaf blocks, 2 = index+leaf blocks) =====
+
+static inline struct vfs_extent_root *ext_root_of(struct vfs_disk_inode *di)
+{
+    return (struct vfs_extent_root *)(void *)di->direct;
+}
+
+static inline const struct vfs_extent_root *ext_root_const(const struct vfs_disk_inode *di)
+{
+    return (const struct vfs_extent_root *)(const void *)di->direct;
+}
+
+static inline bool ext_inode(const struct vfs_disk_inode *di)
+{
+    return (di->ino_flags & VFS_INO_FLAG_EXTENTS) != 0;
+}
+
+static void ext_init_root(struct vfs_disk_inode *di)
+{
+    memset(di->direct, 0, sizeof(struct vfs_extent_root));
+    struct vfs_extent_root *root = ext_root_of(di);
+    root->hdr.magic = VFS_EXT_MAGIC;
+    root->hdr.entries = 0;
+    root->hdr.depth = 0;
+    di->ino_flags |= VFS_INO_FLAG_EXTENTS;
+}
+
+static uint32_t ext_leaf_lookup(const struct vfs_extent *arr, uint16_t count, uint32_t lbn)
+{
+    for (uint16_t i = 0; i < count; i++) {
+        uint32_t start = arr[i].logical;
+        uint32_t len = arr[i].length;
+        if (lbn >= start && lbn - start < len) {
+            uint64_t pbn = arr[i].physical + (uint64_t)(lbn - start);
+            if (pbn >= sb.data_start && pbn < sb.total_blocks) {
+                return (uint32_t)pbn;
+            }
+            return 0;
+        }
+        if (start > lbn) {
+            break;
+        }
+    }
+    return 0;
+}
+
+static uint32_t ext_idx_lookup(const struct vfs_extent_idx *arr, uint16_t count, uint32_t lbn)
+{
+    if (count == 0) {
+        return 0;
+    }
+    int pick = -1;
+    for (uint16_t i = 0; i < count; i++) {
+        if (arr[i].logical <= lbn) {
+            pick = (int)i;
+        } else {
+            break;
+        }
+    }
+    if (pick < 0) {
+        return 0;
+    }
+    uint64_t child = arr[pick].leaf_blk;
+    if (child < sb.data_start || child >= sb.total_blocks) {
+        return 0;
+    }
+    return (uint32_t)child;
+}
+
+static uint32_t ext_map_read(const struct vfs_disk_inode *di, uint64_t lbn64)
+{
+    if (lbn64 > 0xffffffffULL) {
+        return 0;
+    }
+    uint32_t lbn = (uint32_t)lbn64;
+    const struct vfs_extent_root *root = ext_root_const(di);
+    if (root->hdr.magic != VFS_EXT_MAGIC || root->hdr.entries == 0) {
+        return 0;
+    }
+    if (root->hdr.depth == 0) {
+        return ext_leaf_lookup(root->ext, root->hdr.entries, lbn);
+    }
+    uint32_t blk = ext_idx_lookup(root->idx, root->hdr.entries, lbn);
+    uint16_t depth = root->hdr.depth;
+    while (blk != 0 && depth > 0) {
+        const uint8_t *raw = cache_get_meta(blk);
+        if (!raw) {
+            return 0;
+        }
+        const struct vfs_extent_hdr *hdr = (const struct vfs_extent_hdr *)(const void *)raw;
+        if (hdr->magic != VFS_EXT_MAGIC) {
+            return 0;
+        }
+        if (hdr->depth == 0) {
+            uint16_t cnt = hdr->entries <= VFS_EXT_BLOCK_MAX ? hdr->entries : VFS_EXT_BLOCK_MAX;
+            return ext_leaf_lookup((const struct vfs_extent *)(const void *)(raw + sizeof(*hdr)), cnt, lbn);
+        }
+        uint16_t cnt = hdr->entries <= VFS_EXT_BLOCK_MAX ? hdr->entries : VFS_EXT_BLOCK_MAX;
+        blk = ext_idx_lookup((const struct vfs_extent_idx *)(const void *)(raw + sizeof(*hdr)), cnt, lbn);
+        depth = hdr->depth;
+    }
+    return 0;
+}
+
+// Insert (or replace overlapping range) inside a sorted leaf extent array.
+// Returns 0 on success, -ENOSPC if capacity would be exceeded.
+static int ext_leaf_insert(struct vfs_extent *arr, uint16_t *count_io, uint16_t max_entries,
+                           uint32_t logical, uint32_t length, uint64_t physical)
+{
+    uint16_t count = *count_io;
+    uint32_t end = logical + length;
+
+    // 1. Handle existing overlapping extents (e.g. CoW break of 1 block inside a multi-block run).
+    for (uint16_t i = 0; i < count; i++) {
+        uint32_t es = arr[i].logical;
+        uint32_t el = arr[i].length;
+        uint32_t ee = es + el;
+        if (ee <= logical) {
+            continue;
+        }
+        if (es >= end) {
+            break;
+        }
+        uint64_t ep = arr[i].physical;
+        if (es < logical && ee > end) {
+            // Split into left + new + right
+            if (count + 2 > max_entries) {
+                return -ENOSPC;
+            }
+            for (int j = (int)count - 1; j > (int)i; j--) {
+                arr[j + 2] = arr[j];
+            }
+            arr[i].length = logical - es;
+            arr[i + 1].logical = logical;
+            arr[i + 1].length = length;
+            arr[i + 1].physical = physical;
+            arr[i + 2].logical = end;
+            arr[i + 2].length = ee - end;
+            arr[i + 2].physical = ep + (uint64_t)(end - es);
+            *count_io = (uint16_t)(count + 2);
+            return 0;
+        }
+        if (es < logical && ee <= end) {
+            arr[i].length = logical - es;
+            continue;
+        }
+        if (es >= logical && ee > end) {
+            arr[i].logical = end;
+            arr[i].length = ee - end;
+            arr[i].physical = ep + (uint64_t)(end - es);
+            break;
+        }
+        // Fully covered by new extent: remove existing entry.
+        for (uint16_t j = i; j + 1 < count; j++) {
+            arr[j] = arr[j + 1];
+        }
+        count--;
+        i--;
+    }
+
+    // 2. Find sorted insertion point.
+    uint16_t pos = 0;
+    while (pos < count && arr[pos].logical < logical) {
+        pos++;
+    }
+
+    // 3. Try coalescing with previous and/or next extent.
+    bool merged_prev = false;
+    if (pos > 0) {
+        struct vfs_extent *p = &arr[pos - 1];
+        if (p->logical + p->length == logical && p->physical + p->length == physical) {
+            p->length += length;
+            merged_prev = true;
+        }
+    }
+    if (pos < count) {
+        struct vfs_extent *nx = &arr[pos];
+        if (logical + length == nx->logical && physical + length == nx->physical) {
+            if (merged_prev) {
+                arr[pos - 1].length += nx->length;
+                for (uint16_t j = pos; j + 1 < count; j++) {
+                    arr[j] = arr[j + 1];
+                }
+                count--;
+                *count_io = count;
+                return 0;
+            }
+            nx->logical = logical;
+            nx->physical = physical;
+            nx->length += length;
+            *count_io = count;
+            return 0;
+        }
+    }
+    if (merged_prev) {
+        *count_io = count;
+        return 0;
+    }
+
+    if (count >= max_entries) {
+        return -ENOSPC;
+    }
+    for (int j = (int)count; j > (int)pos; j--) {
+        arr[j] = arr[j - 1];
+    }
+    arr[pos].logical = logical;
+    arr[pos].length = length;
+    arr[pos].physical = physical;
+    *count_io = (uint16_t)(count + 1);
+    return 0;
+}
+
+static int ext_idx_insert_arr(struct vfs_extent_idx *arr, uint16_t *count_io, uint16_t max_entries,
+                              uint32_t logical, uint64_t child_blk)
+{
+    uint16_t count = *count_io;
+    if (count >= max_entries) {
+        return -ENOSPC;
+    }
+    uint16_t pos = 0;
+    while (pos < count && arr[pos].logical < logical) {
+        pos++;
+    }
+    for (int j = (int)count; j > (int)pos; j--) {
+        arr[j] = arr[j - 1];
+    }
+    arr[pos].logical = logical;
+    arr[pos].reserved = 0;
+    arr[pos].leaf_blk = child_blk;
+    *count_io = (uint16_t)(count + 1);
+    return 0;
+}
+
+static int ext_grow_root(struct vfs_disk_inode *di)
+{
+    struct vfs_extent_root *root = ext_root_of(di);
+    uint32_t new_blk = alloc_block(di);
+    if (new_blk == 0) {
+        return -ENOSPC;
+    }
+    memset(ext_scratch, 0, BLOCK_SIZE);
+    struct vfs_extent_hdr *hdr = (struct vfs_extent_hdr *)(void *)ext_scratch;
+    hdr->magic = VFS_EXT_MAGIC;
+    hdr->entries = root->hdr.entries;
+    hdr->depth = root->hdr.depth;
+    uint32_t first_log = 0;
+    if (root->hdr.depth == 0) {
+        memcpy(ext_scratch + sizeof(*hdr), root->ext, root->hdr.entries * sizeof(struct vfs_extent));
+        first_log = root->hdr.entries ? root->ext[0].logical : 0;
+    } else {
+        memcpy(ext_scratch + sizeof(*hdr), root->idx, root->hdr.entries * sizeof(struct vfs_extent_idx));
+        first_log = root->hdr.entries ? root->idx[0].logical : 0;
+    }
+    if (!write_meta_block(new_blk, ext_scratch)) {
+        free_block(di, new_blk);
+        return -EIO;
+    }
+    uint16_t new_depth = (uint16_t)(root->hdr.depth + 1);
+    memset(root, 0, sizeof(*root));
+    root->hdr.magic = VFS_EXT_MAGIC;
+    root->hdr.entries = 1;
+    root->hdr.depth = new_depth;
+    root->idx[0].logical = first_log;
+    root->idx[0].reserved = 0;
+    root->idx[0].leaf_blk = new_blk;
+    return 0;
+}
+
+// Split a full extent leaf block `blk` in half; returns new right sibling in `*out_right` and
+// its first logical block in `*out_split_log`.
+static int ext_split_leaf_block(struct vfs_disk_inode *di, uint32_t blk,
+                                uint32_t *out_right, uint32_t *out_split_log)
+{
+    uint8_t *left_copy = (uint8_t *)kmalloc(BLOCK_SIZE);
+    uint8_t *right_copy = (uint8_t *)kmalloc(BLOCK_SIZE);
+    if (!left_copy || !right_copy) {
+        kfree(left_copy);
+        kfree(right_copy);
+        return -ENOMEM;
+    }
+    const uint8_t *raw = cache_get_meta(blk);
+    if (!raw) {
+        kfree(left_copy);
+        kfree(right_copy);
+        return -EIO;
+    }
+    memcpy(left_copy, raw, BLOCK_SIZE);
+    struct vfs_extent_hdr *lh = (struct vfs_extent_hdr *)(void *)left_copy;
+    struct vfs_extent *la = (struct vfs_extent *)(void *)(left_copy + sizeof(*lh));
+    uint16_t mid = (uint16_t)(lh->entries / 2);
+    uint16_t rcnt = (uint16_t)(lh->entries - mid);
+
+    memset(right_copy, 0, BLOCK_SIZE);
+    struct vfs_extent_hdr *rh = (struct vfs_extent_hdr *)(void *)right_copy;
+    struct vfs_extent *ra = (struct vfs_extent *)(void *)(right_copy + sizeof(*rh));
+    rh->magic = VFS_EXT_MAGIC;
+    rh->depth = 0;
+    rh->entries = rcnt;
+    memcpy(ra, &la[mid], rcnt * sizeof(struct vfs_extent));
+    lh->entries = mid;
+
+    uint32_t rblk = alloc_block(di);
+    if (rblk == 0) {
+        kfree(left_copy);
+        kfree(right_copy);
+        return -ENOSPC;
+    }
+    bool ok = write_meta_block(blk, left_copy) && write_meta_block(rblk, right_copy);
+    *out_split_log = ra[0].logical;
+    *out_right = rblk;
+    kfree(left_copy);
+    kfree(right_copy);
+    if (!ok) {
+        free_block(di, rblk);
+        return -EIO;
+    }
+    return 0;
+}
+
+static int ext_set_range(struct vfs_disk_inode *di, uint32_t logical, uint32_t length, uint64_t physical)
+{
+    if (length == 0) {
+        return 0;
+    }
+    struct vfs_extent_root *root = ext_root_of(di);
+    if (root->hdr.magic != VFS_EXT_MAGIC) {
+        ext_init_root(di);
+    }
+
+    for (int retry = 0; retry < 8; retry++) {
+        if (root->hdr.depth == 0) {
+            int rc = ext_leaf_insert(root->ext, &root->hdr.entries, VFS_EXT_INLINE_MAX,
+                                     logical, length, physical);
+            if (rc == 0) {
+                return 0;
+            }
+            if ((rc = ext_grow_root(di)) != 0) {
+                return rc;
+            }
+            continue;
+        }
+
+        if (root->hdr.depth == 1) {
+            int pick = 0;
+            for (uint16_t i = 0; i < root->hdr.entries; i++) {
+                if (root->idx[i].logical <= logical) {
+                    pick = (int)i;
+                } else {
+                    break;
+                }
+            }
+            uint32_t leaf_blk = (uint32_t)root->idx[pick].leaf_blk;
+            uint8_t *raw = cache_get_meta(leaf_blk);
+            if (!raw) {
+                return -EIO;
+            }
+            memcpy(ext_scratch, raw, BLOCK_SIZE);
+            struct vfs_extent_hdr *lh = (struct vfs_extent_hdr *)(void *)ext_scratch;
+            struct vfs_extent *la = (struct vfs_extent *)(void *)(ext_scratch + sizeof(*lh));
+            int rc = ext_leaf_insert(la, &lh->entries, VFS_EXT_BLOCK_MAX, logical, length, physical);
+            if (rc == 0) {
+                if (lh->entries > 0 && la[0].logical < root->idx[pick].logical) {
+                    root->idx[pick].logical = la[0].logical;
+                }
+                return write_meta_block(leaf_blk, ext_scratch) ? 0 : -EIO;
+            }
+            if (root->hdr.entries >= VFS_EXT_INLINE_MAX) {
+                if ((rc = ext_grow_root(di)) != 0) {
+                    return rc;
+                }
+                continue;
+            }
+            uint32_t rblk = 0, split_log = 0;
+            if ((rc = ext_split_leaf_block(di, leaf_blk, &rblk, &split_log)) != 0) {
+                return rc;
+            }
+            ext_idx_insert_arr(root->idx, &root->hdr.entries, VFS_EXT_INLINE_MAX, split_log, rblk);
+            continue;
+        }
+
+        if (root->hdr.depth == 2) {
+            int ipick = 0;
+            for (uint16_t i = 0; i < root->hdr.entries; i++) {
+                if (root->idx[i].logical <= logical) {
+                    ipick = (int)i;
+                } else {
+                    break;
+                }
+            }
+            uint32_t idx_blk = (uint32_t)root->idx[ipick].leaf_blk;
+            uint8_t *idx_copy = (uint8_t *)kmalloc(BLOCK_SIZE);
+            if (!idx_copy) {
+                return -ENOMEM;
+            }
+            uint8_t *iraw = cache_get_meta(idx_blk);
+            if (!iraw) {
+                kfree(idx_copy);
+                return -EIO;
+            }
+            memcpy(idx_copy, iraw, BLOCK_SIZE);
+            struct vfs_extent_hdr *ih = (struct vfs_extent_hdr *)(void *)idx_copy;
+            struct vfs_extent_idx *ia = (struct vfs_extent_idx *)(void *)(idx_copy + sizeof(*ih));
+
+            int lpick = 0;
+            for (uint16_t i = 0; i < ih->entries; i++) {
+                if (ia[i].logical <= logical) {
+                    lpick = (int)i;
+                } else {
+                    break;
+                }
+            }
+            uint32_t leaf_blk = (uint32_t)ia[lpick].leaf_blk;
+            uint8_t *lraw = cache_get_meta(leaf_blk);
+            if (!lraw) {
+                kfree(idx_copy);
+                return -EIO;
+            }
+            memcpy(ext_scratch, lraw, BLOCK_SIZE);
+            struct vfs_extent_hdr *lh = (struct vfs_extent_hdr *)(void *)ext_scratch;
+            struct vfs_extent *la = (struct vfs_extent *)(void *)(ext_scratch + sizeof(*lh));
+            int rc = ext_leaf_insert(la, &lh->entries, VFS_EXT_BLOCK_MAX, logical, length, physical);
+            if (rc == 0) {
+                bool ok = write_meta_block(leaf_blk, ext_scratch);
+                if (ok && lh->entries > 0 && la[0].logical < ia[lpick].logical) {
+                    ia[lpick].logical = la[0].logical;
+                    ok = write_meta_block(idx_blk, idx_copy);
+                    if (ok && ia[0].logical < root->idx[ipick].logical) {
+                        root->idx[ipick].logical = ia[0].logical;
+                    }
+                }
+                kfree(idx_copy);
+                return ok ? 0 : -EIO;
+            }
+            if (ih->entries >= VFS_EXT_BLOCK_MAX) {
+                kfree(idx_copy);
+                return -ENOSPC;
+            }
+            uint32_t rblk = 0, split_log = 0;
+            rc = ext_split_leaf_block(di, leaf_blk, &rblk, &split_log);
+            if (rc == 0) {
+                ext_idx_insert_arr(ia, &ih->entries, VFS_EXT_BLOCK_MAX, split_log, rblk);
+                if (!write_meta_block(idx_blk, idx_copy)) {
+                    rc = -EIO;
+                }
+            }
+            kfree(idx_copy);
+            if (rc != 0) {
+                return rc;
+            }
+            continue;
+        }
+        return -EIO;
+    }
+    return -ENOSPC;
+}
+
+static uint32_t ext_free_leaf_arr(struct vfs_disk_inode *di, struct vfs_extent *arr,
+                                  uint16_t *count_io, uint32_t keep)
+{
+    uint16_t count = *count_io;
+    uint16_t out = 0;
+    for (uint16_t i = 0; i < count; i++) {
+        uint32_t es = arr[i].logical;
+        uint32_t el = arr[i].length;
+        uint32_t ee = es + el;
+        uint64_t ep = arr[i].physical;
+        if (ee <= keep) {
+            arr[out++] = arr[i];
+            continue;
+        }
+        uint32_t drop_from = es < keep ? keep : es;
+        uint32_t drop_len = ee - drop_from;
+        for (uint32_t k = 0; k < drop_len; k++) {
+            uint64_t pbn = ep + (uint64_t)(drop_from - es) + k;
+            if (pbn >= sb.data_start && pbn < sb.total_blocks) {
+                free_block(di, (uint32_t)pbn);
+            }
+        }
+        if (es < keep) {
+            arr[out] = arr[i];
+            arr[out].length = keep - es;
+            out++;
+        }
+    }
+    *count_io = out;
+    return out;
+}
+
+static uint32_t ext_free_node(struct vfs_disk_inode *di, uint32_t blk, uint32_t keep)
+{
+    uint8_t *copy = (uint8_t *)kmalloc(BLOCK_SIZE);
+    if (!copy) {
+        return blk;
+    }
+    uint8_t *raw = cache_get_meta(blk);
+    if (!raw) {
+        kfree(copy);
+        return blk;
+    }
+    memcpy(copy, raw, BLOCK_SIZE);
+    struct vfs_extent_hdr *hdr = (struct vfs_extent_hdr *)(void *)copy;
+    if (hdr->magic != VFS_EXT_MAGIC) {
+        kfree(copy);
+        return blk;
+    }
+    if (hdr->depth == 0) {
+        uint32_t left = ext_free_leaf_arr(di, (struct vfs_extent *)(void *)(copy + sizeof(*hdr)),
+                                          &hdr->entries, keep);
+        if (left == 0) {
+            free_block(di, blk);
+            kfree(copy);
+            return 0;
+        }
+        write_meta_block(blk, copy);
+        kfree(copy);
+        return blk;
+    }
+    struct vfs_extent_idx *ia = (struct vfs_extent_idx *)(void *)(copy + sizeof(*hdr));
+    uint16_t out = 0;
+    for (uint16_t i = 0; i < hdr->entries; i++) {
+        uint32_t child = ext_free_node(di, (uint32_t)ia[i].leaf_blk, keep);
+        if (child != 0) {
+            ia[out] = ia[i];
+            ia[out].leaf_blk = child;
+            out++;
+        }
+    }
+    hdr->entries = out;
+    if (out == 0) {
+        free_block(di, blk);
+        kfree(copy);
+        return 0;
+    }
+    write_meta_block(blk, copy);
+    kfree(copy);
+    return blk;
+}
+
+static void ext_free_from(struct vfs_disk_inode *di, uint64_t keep64)
+{
+    uint32_t keep = keep64 > 0xffffffffULL ? 0xffffffffU : (uint32_t)keep64;
+    struct vfs_extent_root *root = ext_root_of(di);
+    if (root->hdr.magic != VFS_EXT_MAGIC) {
+        return;
+    }
+    if (root->hdr.depth == 0) {
+        ext_free_leaf_arr(di, root->ext, &root->hdr.entries, keep);
+        return;
+    }
+    uint16_t out = 0;
+    for (uint16_t i = 0; i < root->hdr.entries; i++) {
+        uint32_t child = ext_free_node(di, (uint32_t)root->idx[i].leaf_blk, keep);
+        if (child != 0) {
+            root->idx[out] = root->idx[i];
+            root->idx[out].leaf_blk = child;
+            out++;
+        }
+    }
+    root->hdr.entries = out;
+    if (out == 0 || keep == 0) {
+        root->hdr.depth = 0;
+        root->hdr.entries = 0;
+    }
+}
+
+typedef int (*ext_visit_fn)(uint32_t logical, uint32_t length, uint64_t physical, void *ctx);
+
+static int ext_walk_node(uint32_t blk, ext_visit_fn fn, void *ctx)
+{
+    uint8_t *copy = (uint8_t *)kmalloc(BLOCK_SIZE);
+    if (!copy) {
+        return -ENOMEM;
+    }
+    const uint8_t *raw = cache_get_meta(blk);
+    if (!raw) {
+        kfree(copy);
+        return -EIO;
+    }
+    memcpy(copy, raw, BLOCK_SIZE);
+    const struct vfs_extent_hdr *hdr = (const struct vfs_extent_hdr *)(const void *)copy;
+    if (hdr->magic != VFS_EXT_MAGIC) {
+        kfree(copy);
+        return -EIO;
+    }
+    int err = 0;
+    if (hdr->depth == 0) {
+        const struct vfs_extent *la = (const struct vfs_extent *)(const void *)(copy + sizeof(*hdr));
+        for (uint16_t i = 0; i < hdr->entries && err == 0; i++) {
+            err = fn(la[i].logical, la[i].length, la[i].physical, ctx);
+        }
+    } else {
+        const struct vfs_extent_idx *ia = (const struct vfs_extent_idx *)(const void *)(copy + sizeof(*hdr));
+        for (uint16_t i = 0; i < hdr->entries && err == 0; i++) {
+            err = ext_walk_node((uint32_t)ia[i].leaf_blk, fn, ctx);
+        }
+    }
+    kfree(copy);
+    return err;
+}
+
+static int ext_for_each(const struct vfs_disk_inode *di, ext_visit_fn fn, void *ctx)
+{
+    const struct vfs_extent_root *root = ext_root_const(di);
+    if (root->hdr.magic != VFS_EXT_MAGIC || root->hdr.entries == 0) {
+        return 0;
+    }
+    if (root->hdr.depth == 0) {
+        for (uint16_t i = 0; i < root->hdr.entries; i++) {
+            int err = fn(root->ext[i].logical, root->ext[i].length, root->ext[i].physical, ctx);
+            if (err != 0) {
+                return err;
+            }
+        }
+        return 0;
+    }
+    for (uint16_t i = 0; i < root->hdr.entries; i++) {
+        int err = ext_walk_node((uint32_t)root->idx[i].leaf_blk, fn, ctx);
+        if (err != 0) {
+            return err;
+        }
+    }
+    return 0;
+}
+
+static int cow_break_block(struct vfs_disk_inode *di, uint64_t lbn, uint32_t old_blk, uint32_t *out_blk)
+{
+    const uint8_t *old_data = cache_get(old_blk, true);
+    if (!old_data) {
+        return -EIO;
+    }
+    memcpy(cow_scratch, old_data, BLOCK_SIZE);
+
+    uint32_t nb = alloc_block(di);
+    if (nb == 0) {
+        return -ENOSPC;
+    }
+    uint8_t *new_data = cache_get(nb, false);
+    if (!new_data) {
+        free_block(di, nb);
+        return -EIO;
+    }
+    memcpy(new_data, cow_scratch, BLOCK_SIZE);
+    if (!write_data_block(nb, new_data)) {
+        free_block(di, nb);
+        return -EIO;
+    }
+    int err = ext_set_range(di, (uint32_t)lbn, 1, (uint64_t)nb);
+    if (err != 0) {
+        free_block(di, nb);
+        return err;
+    }
+    free_block(di, old_blk);
+    *out_blk = nb;
+    return 0;
 }
 
 // Read pointer `idx` of the pointer block `*table`. With `create`, allocate the table and the
@@ -826,6 +1576,24 @@ static uint32_t table_entry(struct vfs_disk_inode *di, uint32_t *table, uint32_t
 // Map a file block to a disk block (0 for a hole, or if allocation failed).
 static uint32_t map_block(struct vfs_disk_inode *di, uint64_t lbn, bool create, bool *fresh)
 {
+    if (ext_inode(di)) {
+        uint32_t b = ext_map_read(di, lbn);
+        if (b != 0 || !create || lbn > 0xffffffffULL) {
+            return b;
+        }
+        b = alloc_block(di);
+        if (b == 0) {
+            return 0;
+        }
+        if (ext_set_range(di, (uint32_t)lbn, 1, (uint64_t)b) != 0) {
+            free_block(di, b);
+            return 0;
+        }
+        if (fresh) {
+            *fresh = true;
+        }
+        return b;
+    }
     if (lbn < VFS_DISK_DIRECT_BLOCKS) {
         if (di->direct[lbn] == 0 && create && (di->direct[lbn] = alloc_block(di)) != 0) {
             *fresh = true;
@@ -900,6 +1668,10 @@ static uint32_t free_table(struct vfs_disk_inode *di, uint32_t table, uint64_t f
 
 static void free_blocks_from(struct vfs_disk_inode *di, uint64_t keep)
 {
+    if (ext_inode(di)) {
+        ext_free_from(di, keep);
+        return;
+    }
     for (uint64_t i = keep; i < VFS_DISK_DIRECT_BLOCKS; i++) {
         if (di->direct[i]) {
             free_block(di, di->direct[i]);
@@ -979,6 +1751,9 @@ static struct vnode *disk_alloc(struct vnode *dir, uint32_t mode)
         if (inode_table[ino].mode == 0) {
             memset(&inode_table[ino], 0, sizeof(struct vfs_disk_inode));
             inode_table[ino].mode = (uint16_t)mode;
+            if (has_extents && (mode & S_IFMT) == S_IFREG) {
+                ext_init_root(&inode_table[ino]);
+            }
             flush_inode(ino);
             vn = get_vnode(ino);
             if (!vn) {
@@ -1075,6 +1850,13 @@ static ssize_t disk_write(struct vnode *vn, size_t offset, const void *buf, size
             err = -ENOSPC;
             break;
         }
+        if (!is_dir && !fresh && block_is_shared(block)) {
+            int cerr = cow_break_block(inode_of(vn), (offset + done) / BLOCK_SIZE, block, &block);
+            if (cerr != 0) {
+                err = cerr;
+                break;
+            }
+        }
         uint8_t *data = cache_get(block, !fresh && chunk != BLOCK_SIZE);
         if (!data) {
             err = -EIO;
@@ -1111,6 +1893,12 @@ static int disk_truncate(struct vnode *vn, size_t new_size)
         // Clear the tail of the last kept block so that growing again reads zeros.
         size_t off = new_size % BLOCK_SIZE;
         uint32_t block = off ? map_block(inode_of(vn), new_size / BLOCK_SIZE, false, NULL) : 0;
+        if (block && vn->type != VNODE_DIR && block_is_shared(block)) {
+            if (cow_break_block(inode_of(vn), new_size / BLOCK_SIZE, block, &block) != 0) {
+                disk_lock_release();
+                return -ENOSPC;
+            }
+        }
         uint8_t *data = block ? cache_get(block, true) : NULL;
         if (data) {
             memset(data + off, 0, BLOCK_SIZE - off);
@@ -1406,6 +2194,92 @@ static const struct vnode_ops disk_dir_ops = {
     .release = disk_release,
 };
 
+struct clone_ctx {
+    struct vfs_disk_inode *dst;
+};
+
+static int clone_check_cb(uint32_t logical, uint32_t length, uint64_t physical, void *ctx)
+{
+    (void)logical;
+    (void)ctx;
+    if (physical < sb.data_start || physical + length > sb.total_blocks) {
+        return -EIO;
+    }
+    for (uint32_t k = 0; k < length; k++) {
+        uint32_t p = (uint32_t)(physical + k);
+        if (refcnt_table[p] == 0 || refcnt_table[p] == 0xffffU) {
+            return -EMLINK;
+        }
+    }
+    return 0;
+}
+
+static int clone_insert_cb(uint32_t logical, uint32_t length, uint64_t physical, void *ctx)
+{
+    struct clone_ctx *cc = (struct clone_ctx *)ctx;
+    int err = ext_set_range(cc->dst, logical, length, physical);
+    if (err != 0) {
+        return err;
+    }
+    for (uint32_t k = 0; k < length; k++) {
+        ref_block_inc((uint32_t)(physical + k));
+    }
+    cc->dst->blocks += length;
+    return 0;
+}
+
+int vfs_disk_clone(struct vnode *src, struct vnode *dst)
+{
+    vfs_disk_tx_begin();
+    if (mounted_readonly) {
+        vfs_disk_tx_end();
+        return -EROFS;
+    }
+    if (!has_extents || !has_reflink || !refcnt_table) {
+        vfs_disk_tx_end();
+        return -EOPNOTSUPP;
+    }
+    struct vfs_disk_inode *sdi = inode_of(src);
+    struct vfs_disk_inode *ddi = inode_of(dst);
+    if (!ext_inode(sdi)) {
+        vfs_disk_tx_end();
+        return -EOPNOTSUPP;
+    }
+    int err = ext_for_each(sdi, clone_check_cb, NULL);
+    if (err != 0) {
+        vfs_disk_tx_end();
+        return err;
+    }
+
+    free_blocks_from(ddi, 0);
+    ext_init_root(ddi);
+    ddi->blocks = 0;
+    sdi->ino_flags |= VFS_INO_FLAG_REFLINK;
+    ddi->ino_flags |= VFS_INO_FLAG_REFLINK;
+
+    struct clone_ctx cc = {.dst = ddi};
+    err = ext_for_each(sdi, clone_insert_cb, &cc);
+    if (err != 0) {
+        free_blocks_from(ddi, 0);
+        ddi->size = 0;
+        dst->size = 0;
+        flush_inode((uint32_t)dst->ino);
+        vfs_disk_tx_end();
+        return err;
+    }
+
+    dst->size = src->size;
+    ddi->size = sdi->size;
+    dst->mtime = dst->ctime = realtime_ns();
+    ddi->mtime = dst->mtime;
+    ddi->ctime = dst->ctime;
+    flush_inode((uint32_t)src->ino);
+    flush_inode((uint32_t)dst->ino);
+    stat_reflink_clones++;
+    vfs_disk_tx_end();
+    return 0;
+}
+
 // ===== Mounting & Replay =====
 
 static bool journal_replay_on_mount(void)
@@ -1581,11 +2455,22 @@ struct vnode *vfs_disk_mount(void)
             }
         }
         bool has_csum = (sb.ro_compat_features & VFS_RO_COMPAT_META_CSUM) != 0;
+        has_extents = (sb.incompat_features & VFS_INCOMPAT_EXTENTS) != 0;
+        has_reflink = (sb.incompat_features & VFS_INCOMPAT_REFLINK) != 0;
         if (has_csum) {
             if (sb.csum_start < sb.inode_start + sb.inode_blocks ||
                 sb.csum_start + sb.csum_blocks > sb.data_start ||
                 (uint64_t)sb.csum_blocks * PTRS_PER_BLOCK < sb.total_blocks) {
                 printf("[DISK] invalid vFS v5 checksum table layout\n");
+                return NULL;
+            }
+        }
+        if (has_reflink) {
+            uint32_t min_start = has_csum ? sb.csum_start + sb.csum_blocks : sb.inode_start + sb.inode_blocks;
+            if (sb.refcnt_start < min_start ||
+                sb.refcnt_start + sb.refcnt_blocks > sb.data_start ||
+                (uint64_t)sb.refcnt_blocks * REFCNTS_PER_BLOCK < sb.total_blocks) {
+                printf("[DISK] invalid vFS v5 refcnt table layout\n");
                 return NULL;
             }
         }
@@ -1659,6 +2544,28 @@ struct vnode *vfs_disk_mount(void)
             }
         }
         csum_enabled = true;
+    }
+
+    if (has_reflink) {
+        refcnt_table = (uint16_t *)(void *)read_blocks(sb.refcnt_start, sb.refcnt_blocks);
+        refcnt_dirty = (bool *)kzalloc(sb.refcnt_blocks * sizeof(bool));
+        checkpoint_refcnt_dirty = (bool *)kzalloc(sb.refcnt_blocks * sizeof(bool));
+        if (!refcnt_table || !refcnt_dirty || !checkpoint_refcnt_dirty) {
+            return NULL;
+        }
+        if (csum_enabled) {
+            for (uint32_t i = 0; i < sb.refcnt_blocks; i++) {
+                uint32_t blk = sb.refcnt_start + i;
+                uint32_t got = crc32_update(0, (const uint8_t *)refcnt_table + (size_t)i * BLOCK_SIZE, BLOCK_SIZE);
+                stat_csum_checks++;
+                if (got != csum_table[blk]) {
+                    stat_csum_errors++;
+                    printf("[DISK] refcnt table checksum mismatch on block %u (got=%x expect=%x)\n",
+                           blk, got, csum_table[blk]);
+                    return NULL;
+                }
+            }
+        }
     }
 
     if (journal_enabled) {
@@ -1739,6 +2646,9 @@ size_t vfs_disk_proc_status(char *buf, size_t max)
     pos = append_kv(buf, max, pos, "csum_blocks", sb.csum_blocks);
     pos = append_kv(buf, max, pos, "csum_checks", stat_csum_checks);
     pos = append_kv(buf, max, pos, "csum_errors", stat_csum_errors);
+    pos = append_kv(buf, max, pos, "extents", has_extents ? 1 : 0);
+    pos = append_kv(buf, max, pos, "reflink", has_reflink ? 1 : 0);
+    pos = append_kv(buf, max, pos, "reflink_clones", stat_reflink_clones);
     pos = append_kv(buf, max, pos, "tx_commits", stat_tx_commits);
     pos = append_kv(buf, max, pos, "tx_blocks", stat_tx_blocks);
     pos = append_kv(buf, max, pos, "checkpoints", stat_checkpoints);

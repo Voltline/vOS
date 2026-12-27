@@ -14,6 +14,14 @@ MAGIC_V4 = 0x34534656
 MAGIC_V5 = 0x35534656
 RO_COMPAT_META_CSUM = 1 << 0
 INCOMPAT_JOURNAL = 1 << 0
+INCOMPAT_EXTENTS = 1 << 1
+INCOMPAT_REFLINK = 1 << 2
+INCOMPAT_SUPPORTED = INCOMPAT_JOURNAL | INCOMPAT_EXTENTS | INCOMPAT_REFLINK
+INO_FLAG_EXTENTS = 1 << 0
+EXT_MAGIC = 0xF30A5655
+EXT_INLINE_MAX = 3
+EXT_BLOCK_MAX = 255
+REFCNTS_PER_BLOCK = BLOCK // 2
 J_MAGIC = 0x4C4E524A
 J_VERSION = 1
 J_HDR_MAGIC = 0x44484A56
@@ -96,16 +104,19 @@ def check(path: str, replay_journal: bool = False) -> list[str]:
     magic, version, bs, total, inode_count, bm_start, bm_blocks, ino_start, ino_blocks, data_start = struct.unpack_from("<10I", img)
     csum_start = 0
     csum_blocks = 0
+    refcnt_start = 0
+    refcnt_blocks = 0
     has_csum = False
+    has_reflink = False
     if (magic, version, bs) == (MAGIC_V5, 5, BLOCK):
-        j_start, j_blocks, compat, ro_compat, incompat, csum_start, csum_blocks, sb_crc = struct.unpack_from("<8I", img, 40)
+        j_start, j_blocks, compat, ro_compat, incompat, csum_start, csum_blocks, sb_crc, refcnt_start, refcnt_blocks = struct.unpack_from("<10I", img, 40)
         sb_blk = bytearray(img[:BLOCK])
         struct.pack_into("<I", sb_blk, 68, 0)
         sb_calc = zlib.crc32(sb_blk) & 0xFFFFFFFF
         if sb_crc != sb_calc:
             return [f"bad v5 superblock crc={sb_crc:#x} expected={sb_calc:#x}"]
-        if incompat & ~INCOMPAT_JOURNAL:
-            return [f"unsupported v5 incompat features={incompat & ~INCOMPAT_JOURNAL:#x}"]
+        if incompat & ~INCOMPAT_SUPPORTED:
+            return [f"unsupported v5 incompat features={incompat & ~INCOMPAT_SUPPORTED:#x}"]
         if incompat & INCOMPAT_JOURNAL:
             if j_start != 1 or j_blocks < 8 or j_start + j_blocks > bm_start:
                 return [f"bad v5 journal layout start={j_start} blocks={j_blocks} bm_start={bm_start}"]
@@ -124,6 +135,11 @@ def check(path: str, replay_journal: bool = False) -> list[str]:
             if csum_start < ino_start + ino_blocks or csum_start + csum_blocks > data_start or csum_blocks * PTRS < total:
                 return [f"bad v5 csum table layout start={csum_start} blocks={csum_blocks} data={data_start} total={total}"]
             has_csum = True
+        if incompat & INCOMPAT_REFLINK:
+            min_start = csum_start + csum_blocks if has_csum else ino_start + ino_blocks
+            if refcnt_start < min_start or refcnt_start + refcnt_blocks > data_start or refcnt_blocks * REFCNTS_PER_BLOCK < total:
+                return [f"bad v5 refcnt table layout start={refcnt_start} blocks={refcnt_blocks} data={data_start} total={total}"]
+            has_reflink = True
     elif (magic, version, bs) == (MAGIC_V4, 4, BLOCK):
         j_start, j_blocks = struct.unpack_from("<2I", img, 40)
         if j_start != 1 or j_blocks < 8 or j_start + j_blocks > bm_start:
@@ -164,32 +180,82 @@ def check(path: str, replay_journal: bool = False) -> list[str]:
             verify_meta_crc("bitmap", b)
         for b in range(ino_start, ino_start + ino_blocks):
             verify_meta_crc("inode", b)
+        if has_reflink:
+            for b in range(refcnt_start, refcnt_start + refcnt_blocks):
+                verify_meta_crc("refcnt", b)
 
     inodes = {}
     for ino in range(1, inode_count):
         off = ino_start * BLOCK + ino * 128
         mode, nlink, _, _, blocks, size = struct.unpack_from("<HHIIIQ", img, off)
         if mode:
-            ptrs = struct.unpack_from("<14I", img, off + 48)
-            inodes[ino] = (mode, nlink, blocks, size, ptrs)
+            ino_flags = struct.unpack_from("<I", img, off + 108)[0]
+            if ino_flags & INO_FLAG_EXTENTS:
+                raw_ext = bytes(img[off + 48 : off + 104])
+                inodes[ino] = (mode, nlink, blocks, size, ino_flags, raw_ext)
+            else:
+                ptrs = struct.unpack_from("<14I", img, off + 48)
+                inodes[ino] = (mode, nlink, blocks, size, ino_flags, ptrs)
 
     owner = {}
+    refcounts = {}
 
-    def claim(ino: int, blk: int) -> bool:
+    def claim(ino: int, blk: int, shared_ok: bool = False) -> bool:
         if not data_start <= blk < total:
             errors.append(f"inode {ino}: block {blk} out of range")
             return False
-        if blk in owner:
+        if blk in owner and not (shared_ok and owner[blk] == "data"):
             errors.append(f"block {blk} used by inodes {owner[blk]} and {ino}")
             return False
-        owner[blk] = ino
+        owner[blk] = "data" if shared_ok else ino
+        refcounts[blk] = refcounts.get(blk, 0) + 1
         return True
 
     def table(blk: int) -> tuple:
         return struct.unpack_from(f"<{PTRS}I", img, blk * BLOCK)
 
+    def walk_ext_entries(ino: int, raw: bytes, max_entries: int, clean_map: dict) -> int:
+        magic_e, entries, depth = struct.unpack_from("<IHH", raw, 0)
+        if magic_e != EXT_MAGIC or entries > max_entries or depth > 2:
+            errors.append(f"inode {ino}: invalid extent header magic={magic_e:#x} entries={entries} depth={depth}")
+            return 0
+        claimed = 0
+        prev_end = -1
+        for i in range(entries):
+            if depth == 0:
+                lbn, ln, pbn = struct.unpack_from("<IIQ", raw, 8 + i * 16)
+                if ln == 0 or lbn < prev_end:
+                    errors.append(f"inode {ino}: unsorted/empty extent lbn={lbn} len={ln} prev_end={prev_end}")
+                    continue
+                prev_end = lbn + ln
+                for k in range(ln):
+                    p = pbn + k
+                    if claim(ino, p, shared_ok=has_reflink):
+                        claimed += 1
+                        clean_map[lbn + k] = p
+            else:
+                lbn, _, child_blk = struct.unpack_from("<IIQ", raw, 8 + i * 16)
+                if lbn < prev_end:
+                    errors.append(f"inode {ino}: unsorted extent index lbn={lbn}")
+                prev_end = lbn
+                if claim(ino, child_blk, shared_ok=False):
+                    claimed += 1
+                    verify_meta_crc(f"inode {ino} ext", child_blk)
+                    child_raw = bytes(img[child_blk * BLOCK : (child_blk + 1) * BLOCK])
+                    claimed += walk_ext_entries(ino, child_raw, EXT_BLOCK_MAX, clean_map)
+        return claimed
+
     maps = {}
-    for ino, (mode, nlink, blocks, size, ptrs) in inodes.items():
+    for ino, (mode, nlink, blocks, size, ino_flags, ptrs) in inodes.items():
+        if ino_flags & INO_FLAG_EXTENTS:
+            clean_map = {}
+            claimed = walk_ext_entries(ino, ptrs, EXT_INLINE_MAX, clean_map)
+            maps[ino] = clean_map
+            if claimed != blocks:
+                errors.append(f"inode {ino}: records {blocks} blocks, uses {claimed}")
+            if clean_map and max(clean_map) >= -(-size // BLOCK):
+                errors.append(f"inode {ino}: blocks beyond its size {size}")
+            continue
         claimed = 0
         mapping = dict(enumerate(ptrs[:12]))
         if ptrs[12] and claim(ino, ptrs[12]):
@@ -219,7 +285,7 @@ def check(path: str, replay_journal: bool = False) -> list[str]:
     links[1] = 2
     parent_of = {}
     children_of = {}
-    for ino, (mode, nlink, _, size, _) in inodes.items():
+    for ino, (mode, nlink, _, size, _, _) in inodes.items():
         if mode & 0o170000 != 0o040000:
             continue
         if nlink == 0:
@@ -278,8 +344,13 @@ def check(path: str, replay_journal: bool = False) -> list[str]:
 
     for blk in range(data_start, total):
         used = bool(img[bm_start * BLOCK + blk // 8] >> (blk % 8) & 1)
-        if used != (blk in owner):
+        expected_rc = refcounts.get(blk, 0)
+        if used != (expected_rc > 0):
             errors.append(f"block {blk}: " + ("leaked" if used else "in use but marked free"))
+        if has_reflink:
+            got_rc = struct.unpack_from("<H", img, refcnt_start * BLOCK + blk * 2)[0]
+            if got_rc != expected_rc:
+                errors.append(f"block {blk}: refcnt={got_rc} expected={expected_rc}")
     return errors
 
 
