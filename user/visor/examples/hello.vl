@@ -1,0 +1,137 @@
+// visor_hello: a first Visor program. A full-size content window with a sidebar, a button that
+// counts presses, and a clock that redraws only its own corner every second.
+
+import os;
+import std;
+import paint;
+import text;
+import visor.core as vc;
+
+const SIDEBAR = 180;
+const BAR = 28;         // the strip the window's buttons sit on
+
+class Hello implements vc.Content {
+    let app: vc.App;
+    let win: vc.Window;
+    let title: text.Font;
+    let body: text.Font;
+    let count: int;
+    let pressed: bool;
+    let hover: bool;
+    let draws: int;     // calls of draw(), for the test mode
+
+    func button() -> vc.Rect { return vc.rect(SIDEBAR + 32, 120, 160, 36); }
+    func clock() -> vc.Rect { return vc.rect(this.win.width - 120, BAR + 12, 104, 24); }
+
+    func open_fonts() -> error {
+        this.title = try this.app.font(text.SANS_BOLD, 20, this.win.scale);
+        this.body = try this.app.font(text.SANS, 14, this.win.scale);
+        return nil;
+    }
+
+    func draw(c: paint.Canvas, dirty: vc.Rect) {
+        this.draws += 1;
+        let w = this.win.width;
+        let h = this.win.height;
+        // Sidebar, under the window's buttons, and the main area
+        c.fill(0, 0, SIDEBAR, h, u32(0xffe9e9ee));
+        c.fill(SIDEBAR, 0, 1, h, u32(0xffd0d0d6));
+        c.fill(SIDEBAR + 1, 0, w - SIDEBAR - 1, h, u32(0xffffffff));
+        let items: vector<string> = ["Overview", "Windows", "Timers", "Drawing"];
+        for (let i = 0; i < items.len(); i += 1) {
+            let y = BAR + 16 + i * 28;
+            if (i == 0) { c.round_rect(10, y - 4, SIDEBAR - 20, 26, 6.0, u32(0x0a84ff), 255); }
+            let color = u32(0x1d1d1f);
+            if (i == 0) { color = u32(0xffffff); }
+            c.text(this.body, 22, y, color, 255, items[i]);
+        }
+        c.text(this.title, SIDEBAR + 32, BAR + 40, u32(0x1d1d1f), 255, "Hello, Visor");
+        c.text(this.body, SIDEBAR + 32, BAR + 70, u32(0x6e6e73), 255, f"Pressed {this.count} times");
+        let b = this.button();
+        let fill = u32(0x0a84ff);
+        if (this.pressed) { fill = u32(0x0060d0); } else if (this.hover) { fill = u32(0x3398ff); }
+        c.round_rect(b.x, b.y, b.w, b.h, 8.0, fill, 255);
+        let label = "Press me";
+        c.text(this.body, b.x + (b.w - c.text_width(this.body, label)) / 2, b.y + (b.h - c.line_height(this.body)) / 2,
+               u32(0xffffff), 255, label);
+        let k = this.clock();
+        let now = std.time();
+        let s = f"{(now / 3600) % 24:02}:{(now / 60) % 60:02}:{now % 60:02} UTC";
+        c.text(this.body, k.x, k.y, u32(0x6e6e73), 255, s);
+    }
+
+    func prepare() { }
+
+    func handle(e: vc.Event) -> bool {
+        match e {
+            case PointerMove(x, y) {
+                let over = this.button().contains(x, y);
+                if (over != this.hover) {
+                    this.hover = over;
+                    this.win.invalidate(this.button());
+                }
+            }
+            case PointerLeave {
+                if (this.hover || this.pressed) {
+                    this.hover = false;
+                    this.pressed = false;
+                    this.win.invalidate(this.button());
+                }
+            }
+            case PointerDown(b, x, y) {
+                if (b == 1 && this.button().contains(x, y)) {
+                    this.pressed = true;
+                    this.win.invalidate(this.button());
+                }
+            }
+            case PointerUp(b, x, y) {
+                if (b == 1 && this.pressed) {
+                    this.pressed = false;
+                    if (this.button().contains(x, y)) {
+                        this.count += 1;
+                        this.win.invalidate(vc.rect(SIDEBAR + 32, BAR + 66, 300, 24));
+                    }
+                    this.win.invalidate(this.button());
+                }
+            }
+            case KeyDown(_, ch, _) {
+                if (ch == int('q')) { this.app.quit(); return true; }
+            }
+            case Resize(_, _) { }
+            case ScaleChanged(_) { let _ = this.open_fonts(); }
+            default { return false; }
+        }
+        return true;
+    }
+}
+
+func run() -> error {
+    let app = try vc.open();
+    let h = new Hello();
+    h.app = app;
+    h.win = try app.window(560, 360, "Visor", vc.FULL_CONTENT, h);
+    h.win.set_min_size(420, 240);
+    try h.open_fonts();
+    // The sidebar's top strip and the main area's top strip move the window
+    try h.win.set_drag_regions([vc.rect(0, 0, 4000, BAR)]);
+    app.every(1000, func() { h.win.invalidate(h.clock()); });
+    // --test: draw, then report and leave after a few clock ticks
+    let args = os.args();
+    if (args.len() > 1 && args[1] == "--test") {
+        app.after(2500, func() {
+            println(f"visor_hello: drew {h.draws} times");
+            app.quit();
+        });
+    }
+    println("visor_hello: ready");
+    return app.run();
+}
+
+func main() -> int {
+    let err = run();
+    if (err != nil) {
+        eprintln(f"visor_hello: {err}");
+        return 1;
+    }
+    return 0;
+}

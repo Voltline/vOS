@@ -81,6 +81,12 @@ pub class Canvas {
     let scale: int;     // pixels per point of the drawing methods' positions and sizes
     let borrowed: bool; // px is a window's own pixels (on_pixels()): nothing to copy after drawing
     let mask: vector<u32>;  // text(): scratch coverage, grown to the largest string drawn
+    // Drawing outside the clip rectangle (pixels) leaves the canvas alone; set_clip() sets it
+    let clipped: bool;
+    let cx0: int;
+    let cy0: int;
+    let cx1: int;
+    let cy1: int;
 
     Canvas(w: int, h: int) {
         this.w = w;
@@ -93,11 +99,50 @@ pub class Canvas {
     func text_width(font: text.Font, s: string) -> int { return font.width(s) / this.scale; }
     func line_height(font: text.Font) -> int { return font.line_height() / this.scale; }
 
-    func clear(pixel: u32) { this.px.span().fill(pixel); }
+    func clear(pixel: u32) {
+        if (!this.clipped) {
+            this.px.span().fill(pixel);
+            return;
+        }
+        for (let y = this.cy0; y < this.cy1; y += 1) {
+            this.px.span(y * this.w + this.cx0, this.cx1 - this.cx0).fill(pixel);
+        }
+    }
+
+    // Limit drawing to x, y, w, h in pixels (within the canvas); reset_clip() lifts the limit
+    func set_clip(x: int, y: int, w: int, h: int) {
+        this.cx0 = imax(0, x);
+        this.cy0 = imax(0, y);
+        this.cx1 = imin(this.w, x + w);
+        this.cy1 = imin(this.h, y + h);
+        if (this.cx1 < this.cx0) { this.cx1 = this.cx0; }
+        if (this.cy1 < this.cy0) { this.cy1 = this.cy0; }
+        this.clipped = true;
+    }
+
+    func reset_clip() { this.clipped = false; }
+
+    // A solid rectangle in points, opaque: faster than round_rect() for backgrounds
+    func fill(x: int, y: int, w: int, h: int, pixel: u32) {
+        let k = this.scale;
+        let x0 = imax(0, x * k);
+        let y0 = imax(0, y * k);
+        let x1 = imin(this.w, (x + w) * k);
+        let y1 = imin(this.h, (y + h) * k);
+        if (this.clipped) {
+            x0 = imax(x0, this.cx0);
+            y0 = imax(y0, this.cy0);
+            x1 = imin(x1, this.cx1);
+            y1 = imin(y1, this.cy1);
+        }
+        if (x1 <= x0) { return; }
+        for (let py = y0; py < y1; py += 1) { this.px.span(py * this.w + x0, x1 - x0).fill(pixel); }
+    }
 
     // Lays color at alpha * cover (0..1) over one pixel
     func blend(x: int, y: int, color: u32, alpha: int, cover: f64) {
         if (x < 0 || y < 0 || x >= this.w || y >= this.h || cover <= 0.0) { return; }
+        if (this.clipped && (x < this.cx0 || y < this.cy0 || x >= this.cx1 || y >= this.cy1)) { return; }
         let a = int(f64(alpha) * clamp01(cover) + 0.5);
         if (a <= 0) { return; }
         let at = y * this.w + x;

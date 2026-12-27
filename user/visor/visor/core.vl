@@ -1,0 +1,522 @@
+// Visor core (visor.core): windows, the run loop, events, and drawing only what changed.
+// The first layer of Visor, vOS's own UI framework (docs/visor.md); visor.kit builds views on it.
+//
+//     import visor.core as vc;
+//
+//     class Hello implements vc.Content {
+//         let win: vc.Window;
+//         func draw(c: paint.Canvas, dirty: vc.Rect) { c.fill(0, 0, this.win.width, this.win.height, u32(0xffffff)); }
+//         func handle(e: vc.Event) -> bool { return false; }
+//         func prepare() { }
+//     }
+//
+//     func run() -> error {
+//         let app = try vc.open();
+//         let h = new Hello();
+//         h.win = try app.window(320, 200, "Hello", 0, h);
+//         return app.run();
+//     }
+//
+// Positions and sizes are in points; a canvas's scale turns them into pixels on HiDPI screens.
+
+import os;
+import std;
+import sys;
+import display;
+import proto;
+import paint;
+import text;
+
+func max(a: int, b: int) -> int { if (a > b) { return a; } return b; }
+func min(a: int, b: int) -> int { if (a < b) { return a; } return b; }
+
+// Window styles
+pub const FULL_CONTENT = 1;     // the content fills the frame; the server draws only the buttons
+
+pub const MOD_SHIFT = 1;
+pub const MOD_CTRL = 2;
+pub const MOD_ALT = 4;
+
+pub struct Rect {
+    let x: int;
+    let y: int;
+    let w: int;
+    let h: int;
+
+    func empty() -> bool { return this.w <= 0 || this.h <= 0; }
+    func area() -> int { if (this.empty()) { return 0; } return this.w * this.h; }
+
+    func contains(px: int, py: int) -> bool {
+        return px >= this.x && py >= this.y && px < this.x + this.w && py < this.y + this.h;
+    }
+
+    func intersect(o: Rect) -> Rect {
+        let x0 = max(this.x, o.x);
+        let y0 = max(this.y, o.y);
+        let x1 = min(this.x + this.w, o.x + o.w);
+        let y1 = min(this.y + this.h, o.y + o.h);
+        return Rect(x: x0, y: y0, w: max(0, x1 - x0), h: max(0, y1 - y0));
+    }
+
+    func union(o: Rect) -> Rect {
+        if (this.empty()) { return o; }
+        if (o.empty()) { return this; }
+        let x0 = min(this.x, o.x);
+        let y0 = min(this.y, o.y);
+        let x1 = max(this.x + this.w, o.x + o.w);
+        let y1 = max(this.y + this.h, o.y + o.h);
+        return Rect(x: x0, y: y0, w: x1 - x0, h: y1 - y0);
+    }
+
+    func inset(d: int) -> Rect { return Rect(x: this.x + d, y: this.y + d, w: this.w - 2 * d, h: this.h - 2 * d); }
+}
+
+pub func rect(x: int, y: int, w: int, h: int) -> Rect { return Rect(x: x, y: y, w: w, h: h); }
+
+pub const REGION_MAX = 4;
+
+// What needs drawing again: a few rectangles, merged when merging wastes little, so that two
+// small changes far apart are drawn as two small rectangles rather than one large one
+pub class Region {
+    let rects: vector<Rect>;
+
+    func empty() -> bool { return this.rects.len() == 0; }
+    func clear() { this.rects.clear(); }
+
+    func bounds() -> Rect {
+        let b = Rect(x: 0, y: 0, w: 0, h: 0);
+        for r in this.rects { b = b.union(r); }
+        return b;
+    }
+
+    func add(r: Rect) {
+        if (r.empty()) { return; }
+        let cur = r;
+        // Absorb every rectangle whose union with this one costs little more than the two
+        let merged = true;
+        while (merged) {
+            merged = false;
+            for (let i = 0; i < this.rects.len(); i += 1) {
+                let o = this.rects[i];
+                let u = cur.union(o);
+                if (u.area() <= cur.area() + o.area() + u.area() / 4 || !cur.intersect(o).empty()) {
+                    cur = u;
+                    this.rects.erase(i);
+                    merged = true;
+                    break;
+                }
+            }
+        }
+        this.rects.push(cur);
+        if (this.rects.len() > REGION_MAX) {
+            let all = this.bounds();
+            this.rects.clear();
+            this.rects.push(all);
+        }
+    }
+}
+
+// ---- the run loop ----
+
+class Timer {
+    let id: int;
+    let due: i64;       // monotonic nanoseconds
+    let period: i64;    // 0 for once
+    let f: func();
+}
+
+class Watch {
+    let id: int;
+    let fd: int;
+    let events: int;
+    let f: func(int);   // gets the poll events that happened
+}
+
+// Timers and descriptors: what the program waits for besides the window server
+pub class Loop {
+    let timers: vector<Timer>;
+    let watches: vector<Watch>;
+    let next_id: int;
+    let stopping: bool;
+
+    // Run f once after ms milliseconds; returns an id for cancel()
+    func after(ms: int, f: func()) -> int { return this.add_timer(ms, 0, f); }
+
+    // Run f every ms milliseconds
+    func every(ms: int, f: func()) -> int { return this.add_timer(ms, max(1, ms), f); }
+
+    func add_timer(ms: int, period_ms: int, f: func()) -> int {
+        this.next_id += 1;
+        let t = new Timer();
+        t.id = this.next_id;
+        t.due = sys.monotonic_ns() + i64(max(0, ms)) * 1000000;
+        t.period = i64(period_ms) * 1000000;
+        t.f = f;
+        this.timers.push(t);
+        return t.id;
+    }
+
+    func cancel(id: int) {
+        for (let i = 0; i < this.timers.len(); i += 1) {
+            if (this.timers[i].id == id) { this.timers.erase(i); return; }
+        }
+        for (let i = 0; i < this.watches.len(); i += 1) {
+            if (this.watches[i].id == id) { this.watches.erase(i); return; }
+        }
+    }
+
+    // Call f with the poll events whenever fd is ready for `events` (sys.POLLIN, ...)
+    func watch(fd: int, events: int, f: func(int)) -> int {
+        this.next_id += 1;
+        let w = new Watch();
+        w.id = this.next_id;
+        w.fd = fd;
+        w.events = events;
+        w.f = f;
+        this.watches.push(w);
+        return w.id;
+    }
+
+    func quit() { this.stopping = true; }
+
+    // Milliseconds until the first timer is due: -1 with none, 0 if one is due now
+    func timeout() -> int {
+        if (this.timers.len() == 0) { return -1; }
+        let first = this.timers[0].due;
+        for t in this.timers { if (t.due < first) { first = t.due; } }
+        let left = first - sys.monotonic_ns();
+        if (left <= 0) { return 0; }
+        return int((left + 999999) / 1000000);
+    }
+
+    // Run the timers that are due; a timer may add or cancel timers
+    func fire() {
+        let now = sys.monotonic_ns();
+        let due = vector<Timer>();
+        for t in this.timers { if (t.due <= now) { due.push(t); } }
+        for t in due {
+            if (t.period > 0) {
+                t.due += t.period;
+                if (t.due <= now) { t.due = now + t.period; }  // fell behind: skip, do not burst
+            } else {
+                this.cancel(t.id);
+            }
+            let cb = t.f;
+            cb();
+        }
+    }
+
+    // Wait for a timer, a watched descriptor, or `extra` (-1 for none) to be readable, at most
+    // `limit` ms (-1: no limit); run what became ready. True when `extra` is readable.
+    func wait(extra: int, limit: int) -> (bool, error) {
+        let fds = vector<sys.PollFd>();
+        if (extra >= 0) { fds.push(sys.PollFd(fd: extra, events: sys.POLLIN, revents: 0)); }
+        for w in this.watches { fds.push(sys.PollFd(fd: w.fd, events: w.events, revents: 0)); }
+        let t = this.timeout();
+        if (limit >= 0 && (t < 0 || limit < t)) { t = limit; }
+        let ready = 0;
+        if (fds.len() > 0) {
+            ready = try sys.poll(fds.span(), t);
+        } else if (t > 0) {
+            std.sleep_ms(t);
+        }
+        let extra_ready = false;
+        if (ready > 0) {
+            let base = 0;
+            if (extra >= 0) {
+                extra_ready = fds[0].revents != 0;
+                base = 1;
+            }
+            let watches = this.watches;  // callbacks may change the list
+            for (let i = 0; i < watches.len() && base + i < fds.len(); i += 1) {
+                if (fds[base + i].revents != 0) {
+                    let cb = watches[i].f;
+                    cb(fds[base + i].revents);
+                }
+            }
+        }
+        this.fire();
+        return extra_ready, nil;
+    }
+
+    // Runs until quit(), with no window server: for tools and tests
+    func run() -> error {
+        while (!this.stopping && (this.timers.len() > 0 || this.watches.len() > 0)) {
+            let _ = try this.wait(-1, -1);
+        }
+        return nil;
+    }
+}
+
+pub func new_loop() -> Loop { return new Loop(); }
+
+// ---- events ----
+
+pub enum Event {
+    Resize(width: int, height: int),        // the window's new size, in points
+    Close,                                  // the close button; not handled, the window closes
+    Focus(focused: bool),
+    PointerEnter(x: int, y: int),
+    PointerLeave,
+    PointerMove(x: int, y: int),
+    PointerDown(button: int, x: int, y: int),   // buttons: 1 left, 2 middle, 3 right
+    PointerUp(button: int, x: int, y: int),
+    Scroll(dx: int, dy: int),
+    KeyDown(code: int, ch: int, mods: int), // repeats while held; ch is 0 for keys without text
+    KeyUp(code: int, ch: int, mods: int),
+    Menu(item: int),                        // an item of the window's menus
+    ScaleChanged(scale: int),               // pixels per point changed: fonts may need opening again
+}
+
+// What a window shows: Visor asks it to draw the parts that changed and gives it the events
+pub interface Content {
+    // Before each frame: lay out, and invalidate what that changed
+    func prepare();
+    // Draw `dirty` (points) and nothing need be drawn outside it: the canvas is clipped to it
+    func draw(c: paint.Canvas, dirty: Rect);
+    // True if the event was used; an unused Close closes the window
+    func handle(e: Event) -> bool;
+}
+
+// ---- windows ----
+
+pub class Window {
+    let app: App;
+    let dw: display.Window;
+    let content: Content;
+    let width: int;         // points
+    let height: int;
+    let scale: int;         // pixels per point
+    let min_w: int;
+    let min_h: int;
+    let dirty: Region;
+    let focused: bool;
+    let canvas: paint.Canvas;
+    let closed: bool;
+
+    // Draw `r` (points) again at the next frame
+    func invalidate(r: Rect) {
+        this.dirty.add(r.intersect(Rect(x: 0, y: 0, w: this.width, h: this.height)));
+    }
+
+    func invalidate_all() { this.invalidate(Rect(x: 0, y: 0, w: this.width, h: this.height)); }
+
+    func set_title(title: string) -> error { return this.dw.set_title(title); }
+    func set_cursor(shape: int) -> error { return this.dw.set_cursor(shape); }
+    func set_menus(menus: string) -> error { return this.dw.set_menus(menus); }
+    func minimize() -> error { return this.dw.minimize(); }
+
+    // The smallest size a resize keeps, in points
+    func set_min_size(w: int, h: int) {
+        this.min_w = max(1, w);
+        this.min_h = max(1, h);
+    }
+
+    // For FULL_CONTENT windows: where a press moves the window, in points
+    func set_drag_regions(regions: vector<Rect>) -> error {
+        let px = vector<display.Region>();
+        let k = this.scale;
+        for r in regions { px.push(display.Region(x: r.x * k, y: r.y * k, w: r.w * k, h: r.h * k)); }
+        return this.dw.set_drag_regions(px);
+    }
+
+    func close() -> error {
+        if (this.closed) { return nil; }
+        this.closed = true;
+        this.app.forget(this);
+        return this.dw.destroy();
+    }
+
+    func make_canvas() {
+        this.canvas = paint.on_pixels(this.dw.pixels(), this.dw.width, this.dw.height);
+        this.canvas.scale = this.scale;
+    }
+
+    // Draw what changed and show it, unless the last frame is not on screen yet
+    func flush() -> error {
+        if (this.closed || this.dw.frame_pending) { return nil; }
+        this.content.prepare();
+        if (this.dirty.empty()) { return nil; }
+        let k = this.scale;
+        for r in this.dirty.rects {
+            this.canvas.set_clip(r.x * k, r.y * k, r.w * k, r.h * k);
+            this.content.draw(this.canvas, r);
+            this.dw.damage_rect(r.x * k, r.y * k, r.w * k, r.h * k);
+        }
+        this.canvas.reset_clip();
+        if (!this.canvas.borrowed) { this.dw.pixels().span().copy_from(this.canvas.px.span()); }
+        this.dirty.clear();
+        return this.dw.present();
+    }
+
+    func resize_pixels(w: int, h: int) -> error {
+        let pw = max(this.min_w * this.scale, w);
+        let ph = max(this.min_h * this.scale, h);
+        try this.dw.resize(pw, ph);
+        this.width = pw / this.scale;
+        this.height = ph / this.scale;
+        this.make_canvas();
+        this.dirty.clear();
+        this.invalidate_all();
+        return nil;
+    }
+
+    func deliver(ev: display.Event) -> error {
+        let k = this.scale;
+        let e = Event.PointerLeave;
+        let known = true;
+        match ev {
+            case Configure(_, w, h) {
+                try this.resize_pixels(w, h);
+                e = Event.Resize(width: this.width, height: this.height);
+            }
+            case Close(_) { e = Event.Close; }
+            case Focus(_, f) {
+                this.focused = f;
+                e = Event.Focus(focused: f);
+            }
+            case PointerEnter(_, x, y) { e = Event.PointerEnter(x: x / k, y: y / k); }
+            case PointerLeave(_) { e = Event.PointerLeave; }
+            case PointerMotion(_, x, y) { e = Event.PointerMove(x: x / k, y: y / k); }
+            case PointerButton(_, b, pressed, x, y) {
+                if (pressed) { e = Event.PointerDown(button: b, x: x / k, y: y / k); }
+                else { e = Event.PointerUp(button: b, x: x / k, y: y / k); }
+            }
+            case Scroll(_, dx, dy) { e = Event.Scroll(dx: dx, dy: dy); }
+            case Key(_, code, pressed, ch, mods) {
+                if (pressed) { e = Event.KeyDown(code: code, ch: ch, mods: mods); }
+                else { e = Event.KeyUp(code: code, ch: ch, mods: mods); }
+            }
+            case Menu(_, item) { e = Event.Menu(item: item); }
+            default { known = false; }
+        }
+        if (!known) { return nil; }
+        let used = this.content.handle(e);
+        match e {
+            case Close { if (!used) { try this.close(); } }
+            default { }
+        }
+        return nil;
+    }
+
+    // The screen's scale changed: draw at the new one, keeping the size in points
+    func rescale(k: int) -> error {
+        if (k == this.scale) { return nil; }
+        let pw = this.width;
+        let ph = this.height;
+        this.scale = k;
+        try this.dw.set_scale(k);
+        try this.resize_pixels(pw * k, ph * k);
+        let _ = this.content.handle(Event.ScaleChanged(scale: k));
+        return nil;
+    }
+}
+
+// ---- the application ----
+
+pub class App {
+    let conn: display.Connection;
+    let loop: Loop;
+    let windows: vector<Window>;
+    let fonts: map<string, text.Font>;
+
+    // Open a window of w x h points showing `content`. style: 0 or FULL_CONTENT.
+    func window(w: int, h: int, title: string, style: int, content: Content) -> (Window, error) {
+        let k = this.conn.scale;
+        let dw = try this.conn.create_window(w * k, h * k, title);
+        try dw.set_scale(k);
+        if (style != 0) { try dw.set_style(style); }
+        let win = new Window();
+        win.app = this;
+        win.dw = dw;
+        win.content = content;
+        win.scale = k;
+        win.width = w;
+        win.height = h;
+        win.min_w = 1;
+        win.min_h = 1;
+        win.dirty = new Region();
+        win.make_canvas();
+        win.invalidate_all();
+        this.windows.push(win);
+        return win, nil;
+    }
+
+    // A font at `size` points for windows at `scale`, opened once
+    func font(face: string, size: int, scale: int) -> (text.Font, error) {
+        let key = f"{face}@{size * scale}";
+        if (this.fonts.contains(key)) { return this.fonts[key], nil; }
+        let f = try text.open(face, size * scale);
+        this.fonts[key] = f;
+        return f, nil;
+    }
+
+    func after(ms: int, f: func()) -> int { return this.loop.after(ms, f); }
+    func every(ms: int, f: func()) -> int { return this.loop.every(ms, f); }
+    func cancel(id: int) { this.loop.cancel(id); }
+    func watch(fd: int, events: int, f: func(int)) -> int { return this.loop.watch(fd, events, f); }
+    func quit() { this.loop.quit(); }
+
+    func forget(win: Window) {
+        for (let i = 0; i < this.windows.len(); i += 1) {
+            if (this.windows[i] == win) { this.windows.erase(i); return; }
+        }
+    }
+
+    func find(id: int) -> Window {
+        for w in this.windows { if (w.dw.id == id) { return w; } }
+        return nil;
+    }
+
+    func dispatch(ev: display.Event) -> error {
+        let id = -1;
+        match ev {
+            case Configure(w, _, _) { id = w; }
+            case Close(w) { id = w; }
+            case Focus(w, _) { id = w; }
+            case PointerEnter(w, _, _) { id = w; }
+            case PointerLeave(w) { id = w; }
+            case PointerMotion(w, _, _) { id = w; }
+            case PointerButton(w, _, _, _, _) { id = w; }
+            case Scroll(w, _, _) { id = w; }
+            case Key(w, _, _, _, _) { id = w; }
+            case Menu(w, _) { id = w; }
+            case Screen(_, _) {
+                for w in this.windows { try w.rescale(this.conn.scale); }
+                return nil;
+            }
+            default { return nil; }   // Frame: display.Window tracks it; the flush below draws
+        }
+        let win = this.find(id);
+        if (win != nil) { try win.deliver(ev); }
+        return nil;
+    }
+
+    // Draw and show what changed in every window
+    func flush() -> error {
+        for w in this.windows { try w.flush(); }
+        return nil;
+    }
+
+    // Runs until the last window closes or quit()
+    func run() -> error {
+        try this.flush();
+        while (!this.loop.stopping && this.windows.len() > 0) {
+            let limit = -1;
+            if (this.conn.pending.len() > 0) { limit = 0; }
+            let _ = try this.loop.wait(this.conn.fd, limit);
+            let events = try this.conn.events(0);
+            for ev in events { try this.dispatch(ev); }
+            try this.flush();
+        }
+        return nil;
+    }
+}
+
+// Connect to the window server
+pub func open() -> (App, error) {
+    let app = new App();
+    app.conn = try display.connect();
+    app.loop = new Loop();
+    return app, nil;
+}

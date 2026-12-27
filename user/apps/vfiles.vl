@@ -3,6 +3,7 @@
 // Usage: vfiles [--seconds N] [--view icon|list] [DIR]
 
 import os;
+import bundle;
 import sys;
 import std;
 import display;
@@ -485,6 +486,18 @@ class FileManager {
                 }
             } else {
                 this.status_note = "Sandboxed: external launch disabled";
+            }
+            return;
+        }
+        if (e.is_dir && bundle.is_bundle(e.path)) {
+            // An application bundle opens as a program, not as a folder
+            let b, berr = bundle.load(e.path);
+            let err = berr;
+            if (err == nil) { err = bundle.launch(b, vector<string>()); }
+            if (err != nil) {
+                this.status_note = f"Launch failed: {err}";
+            } else {
+                this.status_note = f"Opened {b.name}";
             }
             return;
         }

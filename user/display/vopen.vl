@@ -1,0 +1,49 @@
+// vopen: start an application bundle.
+//
+//     vopen /Applications/Lens.app [arguments...]
+//     vopen -a Lens [arguments...]        by name, from /Applications and ~/Applications
+//     vopen -l                            list the bundles
+
+import os;
+import bundle;
+
+func usage() {
+    eprintln("usage: vopen PATH.app [args...] | vopen -a NAME [args...] | vopen -l");
+    os.exit(2);
+}
+
+func main() {
+    let args = os.args();
+    if (args.len() < 2) { usage(); }
+    if (args[1] == "-l") {
+        for b in bundle.scan() { println(f"{b.name}\t{b.id}\t{b.path}"); }
+        return;
+    }
+    let target: bundle.Bundle = nil;
+    let rest = 2;
+    if (args[1] == "-a") {
+        if (args.len() < 3) { usage(); }
+        for b in bundle.scan() {
+            if (b.name == args[2] || b.id == args[2]) { target = b; break; }
+        }
+        if (target == nil) {
+            eprintln(f"vopen: no application named {args[2]}");
+            os.exit(1);
+        }
+        rest = 3;
+    } else {
+        let b, err = bundle.load(args[1]);
+        if (err != nil) {
+            eprintln(f"vopen: {err}");
+            os.exit(1);
+        }
+        target = b;
+    }
+    let extra = vector<string>();
+    for (let i = rest; i < args.len(); i += 1) { extra.push(args[i]); }
+    let err = bundle.launch(target, extra);
+    if (err != nil) {
+        eprintln(f"vopen: {err}");
+        os.exit(1);
+    }
+}

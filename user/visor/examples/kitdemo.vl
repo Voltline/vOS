@@ -1,0 +1,157 @@
+// visor_kitdemo: visor.kit's controls in one window. A sidebar list chooses a page; the form page
+// has a text field, check boxes, a slider, and buttons wired to a summary line.
+
+import os;
+import visor.core as vc;
+import visor.kit as kit;
+
+class Demo {
+    let app: vc.App;
+    let host: kit.Host;
+    let summary: kit.Label;
+    let name: kit.TextField;
+    let wifi: kit.Checkbox;
+    let volume: kit.Slider;
+    let pages: vector<kit.View>;
+    let page_title: kit.Label;
+    let saves: int;
+
+    func update() {
+        let who = this.name.text;
+        if (who == "") { who = "nobody"; }
+        let net = "off";
+        if (this.wifi.checked) { net = "on"; }
+        this.summary.set_text(f"{who}, Wi-Fi {net}, volume {int(this.volume.value * 100.0)}%, saved {this.saves}");
+    }
+
+    func show(i: int) {
+        let names: vector<string> = ["General", "Network", "About"];
+        for (let k = 0; k < this.pages.len(); k += 1) { this.pages[k].set_hidden(k != i); }
+        this.page_title.set_text(names[i]);
+    }
+}
+
+func form(d: Demo) -> kit.View {
+    let col = kit.vstack(12);
+    let name_row = kit.hstack(10);
+    let name_label = kit.label("Name");
+    name_label.fixed_w = 70;
+    name_row.add(name_label);
+    d.name = kit.text_field("Your name", func(s: string) { d.update(); });
+    d.name.flex = 1;
+    name_row.add(d.name);
+    name_row.align = kit.CENTER;
+    col.add(name_row);
+    d.wifi = kit.checkbox("Wi-Fi", true, func(on: bool) { d.update(); });
+    col.add(d.wifi);
+    col.add(kit.checkbox("Bluetooth", false, func(on: bool) { }));
+    let vol_row = kit.hstack(10);
+    let vol_label = kit.label("Volume");
+    vol_label.fixed_w = 70;
+    vol_row.add(vol_label);
+    d.volume = kit.slider(0.6, func(v: f64) { d.update(); });
+    d.volume.flex = 1;
+    vol_row.add(d.volume);
+    col.add(vol_row);
+    col.add(kit.separator());
+    d.summary = kit.label("");
+    d.summary.secondary = true;
+    col.add(d.summary);
+    col.add(kit.spacer());
+    let buttons = kit.hstack(8);
+    buttons.add(kit.spacer());
+    buttons.add(kit.button("Revert", func() {
+        d.name.set_text("");
+        d.wifi.set_checked(true);
+        d.volume.set_value(0.6);
+        d.update();
+    }));
+    let save = kit.button("Save", func() {
+        d.saves += 1;
+        d.update();
+    });
+    save.primary = true;
+    buttons.add(save);
+    col.add(buttons);
+    return col;
+}
+
+func about() -> kit.View {
+    let col = kit.vstack(8);
+    col.add(kit.title("Visor", 22));
+    let l = kit.label("vOS's own UI framework, in vLang.");
+    l.secondary = true;
+    col.add(l);
+    let items = vector<string>();
+    for (let i = 1; i <= 40; i += 1) { items.push(f"Release note {i}"); }
+    let notes = kit.list(items, func(i: int) { });
+    notes.flex = 1;
+    col.add(notes);
+    return col;
+}
+
+func run() -> error {
+    let app = try vc.open();
+    let d = new Demo();
+    d.app = app;
+    let root = kit.hstack(0);
+    root.align = kit.FILL;
+    root.set_background(u32(0xffffff));
+    // The sidebar, under the window's buttons
+    let side = kit.vstack(6);
+    side.fixed_w = 180;
+    side.padding = 10;
+    side.set_background(u32(0xe9e9ee));
+    side.add(kit.box(1, 26));
+    let nav = kit.list(["General", "Network", "About"], func(i: int) { d.show(i); });
+    nav.flex = 1;
+    nav.plain = true;
+    side.add(nav);
+    root.add(side);
+    let main = kit.vstack(16);
+    main.padding = 24;
+    main.flex = 1;
+    d.page_title = kit.title("General", 20);
+    main.add(d.page_title);
+    let general = form(d);
+    general.flex = 1;
+    let network = kit.vstack(8);
+    network.add(kit.label("No networks configured."));
+    network.flex = 1;
+    let info = about();
+    info.flex = 1;
+    d.pages = [general, network, info];
+    for p in d.pages { main.add(p); }
+    root.add(main);
+    d.host = try kit.window(app, 640, 420, "Visor Kit", vc.FULL_CONTENT, root);
+    d.host.win.set_min_size(480, 320);
+    try d.host.win.set_drag_regions([vc.rect(0, 0, 4000, 28)]);
+    d.show(0);
+    nav.select(0);
+    d.update();
+    let args = os.args();
+    if (args.len() > 1 && args[1] == "--test") {
+        // Type into the field and press Save as a user would, then report what the summary says
+        app.after(800, func() {
+            d.name.focus();
+            for ch in "vos" { let _ = d.host.handle(vc.Event.KeyDown(code: 0, ch: int(ch), mods: 0)); }
+            let _ = d.host.handle(vc.Event.KeyDown(code: kit.KEY_TAB, ch: 0, mods: 0));
+            let _ = d.host.handle(vc.Event.KeyDown(code: kit.KEY_SPACE, ch: 32, mods: 0));
+        });
+        app.after(3000, func() {
+            println(f"visor_kitdemo: {d.summary.text}");
+            app.quit();
+        });
+    }
+    println("visor_kitdemo: ready");
+    return app.run();
+}
+
+func main() -> int {
+    let err = run();
+    if (err != nil) {
+        eprintln(f"visor_kitdemo: {err}");
+        return 1;
+    }
+    return 0;
+}

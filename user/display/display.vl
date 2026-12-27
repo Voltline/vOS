@@ -514,6 +514,14 @@ pub class Connection {
     }
 }
 
+// A rectangle of a window's content, in buffer pixels
+pub struct Region {
+    let x: int;
+    let y: int;
+    let w: int;
+    let h: int;
+}
+
 pub class Window {
     let conn: Connection;
     let id: int;
@@ -626,6 +634,20 @@ pub class Window {
 
     func set_app_id(app: string) -> error {
         return this.conn.send(new proto.Message(this.id, proto.WINDOW_SET_APP_ID).text(app));
+    }
+
+    // proto.STYLE_* flags, before the window is first shown. With STYLE_FULL_CONTENT the content
+    // fills the frame and the server draws only the three buttons over its top strip.
+    func set_style(flags: int) -> error {
+        return this.conn.send(new proto.Message(this.id, proto.WINDOW_SET_STYLE).arg(flags));
+    }
+
+    // Rectangles of the content, in buffer pixels, where a press moves the window (for full-size
+    // content; with none, the top strip as high as a title bar)
+    func set_drag_regions(regions: vector<Region>) -> error {
+        let m = new proto.Message(this.id, proto.WINDOW_SET_DRAG_REGIONS).arg(regions.len());
+        for r in regions { m = m.arg(r.x).arg(r.y).arg(r.w).arg(r.h); }
+        return this.conn.send(m);
     }
 
     // The pointer's shape over the window: proto.CURSOR_ARROW, CURSOR_TEXT, CURSOR_HAND, CURSOR_NONE

@@ -68,6 +68,8 @@ def in_vsh(commands: list) -> list:
 
 CORE_COMMANDS = [
     "boot_test",
+    "/usr/vos/bin/visor_test",
+    "/usr/vos/bin/kit_test",
     "uname",
     "export TEST_VAR=vos-env-ok",
     "env",
@@ -116,6 +118,8 @@ CORE_REQUIRED = [
     "[TEST] musl: PASS",
     "[TEST] vlang_hello: PASS",
     "[TEST] anim_test: PASS",
+    "[TEST] visor_test: PASS",
+    "[TEST] kit_test: PASS",
     "[SH] bye",
     f"vOS vos 0.4.0 {ARCH}",
     "PATH=/usr/vos/bin:/bin",
@@ -328,6 +332,7 @@ BASH_CHECKS = [
     ("printf 'x\\ny\\n' >p; printf 'x\\nz\\n' >q; diff -u p q >pq; patch p pq >/dev/null; cat p", "x z"),
     ("command time -f %e sleep 0.2 2>&1 | awk '{print ($1 >= 0.2 && $1 < 1)}'", "1"),
     ("od -An -tx1 /bin/busybox | head -1 | cut -c1-12", " 7f 45 4c 46"),
+    ("vopen -l | grep -c 'Glass Lens.org.vos.lens./Applications/Lens.app'; vopen /tmp 2>/dev/null; echo $?", "1 1"),
     ("mkdir now; echo $(($(date +%s) - $(stat -c %Y now) < 60)); rmdir now", "1"),
     # Commands written in vLang
     ("mkdir o; touch o/b o/a o/B; ls -r o; ls --color=always -d o | od -An -c | tr -d ' '; rm -r o", "b a B 033[1;34mo033[0m\\n"),
@@ -736,6 +741,19 @@ def _screen_until(ready) -> tuple:
     return at
 
 
+def kit_shot(_port: int) -> str:
+    """visor_kitdemo's window: its sidebar grey and the accent of the selected row and Save button.
+    With VOS_SMOKE_SHOTS set to a directory, the screen is kept there as kitdemo.ppm."""
+    def has(at, color):
+        return any(at(x, y) == color for x in range(0, 1280, 4) for y in range(0, 800, 4))
+    at = _screen_until(lambda at: has(at, "e9e9ee") and has(at, "0a84ff"))
+    keep = os.environ.get("VOS_SMOKE_SHOTS")
+    if keep:
+        shutil.copy(os.path.join(os.path.dirname(QMP_PATH), "ws.ppm"), os.path.join(keep, "kitdemo.ppm"))
+    ok = "ok" if has(at, "e9e9ee") and has(at, "0a84ff") else "missing"
+    return f"echo KITSHOT={ok}\n"
+
+
 def _events(*events: dict) -> dict:
     return {"execute": "input-send-event", "arguments": {"events": list(events)}}
 
@@ -1096,6 +1114,9 @@ GUI_COMMANDS = [
     ("SDL DONE", "busybox grep -qE 'SDL MOTION (99|100) (79|80)' /tmp/sd.out && echo SDLWIN=$((40+2)); "
                  "timeout 6 testsprite2 --geometry 320x240 --info video; vshell &\n"),
     ("vshell: ready", dock_check),
+    # dock_check stopped the window server: a fresh one for Visor's example
+    (PROMPT, "vdisplay & sleep 2; visor_hello --test; echo VISOR=$((42+$?)); visor_kitdemo --test; kill %1; wait\n"),
+    ("visor_kitdemo: ready", kit_shot),
     (PROMPT, "exit\n"),
 ]
 GUI_REQUIRED = ["[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[TEST] fbtest draw: PASS", "SHOT=42",
@@ -1114,6 +1135,7 @@ GUI_REQUIRED = ["[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[TEST] fbtest draw: 
                 "VTSHOT=red", "VTIN=vterm-in", "HTOP=colour", "VTPASTE=history",
                 "SDL driver=vosdisplay window=400x300 display=1280x800", "SDLWIN=42",
                 "INFO: Video driver: vosdisplay", "GREETER=2vos", "vshell: ready", "vclock: ready", "DOCK=minimized,restored", "MENU=opened,closed",
+                "visor_hello: ready", "VISOR=42", "visor_kitdemo: vos, Wi-Fi off, volume 60%, saved 0", "KITSHOT=ok",
                 "WSEND"]
 GUI_GROUPS = {"gui"}
 

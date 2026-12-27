@@ -86,6 +86,13 @@ int vd_set_title(vd_window *w, const char *title);
 #define VD_CURSOR_HAND  2
 #define VD_CURSOR_NONE  3
 int vd_set_cursor(vd_window *w, int shape);
+// Before the window is first shown: VD_STYLE_FULL_CONTENT makes the content fill the frame, with
+// only the three title bar buttons drawn over it
+#define VD_STYLE_FULL_CONTENT 1
+int vd_set_style(vd_window *w, int flags);
+// Where a press moves the window: `count` rectangles x, y, width, height in buffer pixels (with
+// none, the strip as high as a title bar along the top)
+int vd_set_drag_regions(vd_window *w, const int *rects, int count);
 int vd_minimize(vd_window *w);
 
 // Run the calling thread with real-time round-robin priority `priority` (1-99), as the window

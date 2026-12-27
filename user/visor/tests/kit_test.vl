@@ -1,0 +1,237 @@
+// Tests of visor.kit without a window server: layout, events, focus, text editing, drawing.
+
+import os;
+import paint;
+import visor.core as vc;
+import visor.kit as kit;
+
+class State {
+    let clicks: int;
+    let checked: bool;
+    let typed: string;
+    let submitted: string;
+    let selected: int;
+    let value: f64;
+}
+
+func fail(what: string) {
+    eprintln(f"kit_test: FAIL {what}");
+    os.exit(1);
+}
+
+func check(ok: bool, what: string) { if (!ok) { fail(what); } }
+
+func frame_is(v: kit.View, x: int, y: int, w: int, h: int, what: string) {
+    let f = v.frame;
+    check(f.x == x && f.y == y && f.w == w && f.h == h, f"{what}: {f.x},{f.y} {f.w}x{f.h}, want {x},{y} {w}x{h}");
+}
+
+func press(host: kit.Host, x: int, y: int) {
+    let _ = host.handle(vc.Event.PointerMove(x: x, y: y));
+    let _ = host.handle(vc.Event.PointerDown(button: 1, x: x, y: y));
+    let _ = host.handle(vc.Event.PointerUp(button: 1, x: x, y: y));
+}
+
+func key(host: kit.Host, code: int, ch: int) {
+    let _ = host.handle(vc.Event.KeyDown(code: code, ch: ch, mods: 0));
+}
+
+func test_stacks() {
+    let host = kit.headless(300, 200, 1);
+    let col = kit.vstack(5);
+    col.padding = 10;
+    let a = col.add(kit.box(100, 20));
+    let b = col.add(kit.box(50, 30));
+    let gap = col.add(kit.spacer());
+    let row = kit.hstack(4);
+    row.fixed_h = 40;
+    col.add(row);
+    let r1 = row.add(kit.box(30, 20));
+    let r2 = row.add(kit.spacer());
+    let r3 = row.add(kit.box(30, 40));
+    host.set_root(col);
+    host.prepare();
+    frame_is(col, 0, 0, 300, 200, "column");
+    frame_is(a, 10, 10, 280, 20, "fill across");
+    frame_is(b, 10, 35, 280, 30, "second");
+    // 180 inside the padding; 20 + 30 + 40 + 3 gaps of 5 leave 75 for the spacer
+    frame_is(gap, 10, 70, 280, 75, "spacer");
+    frame_is(row, 10, 150, 280, 40, "row");
+    frame_is(r1, 0, 10, 30, 20, "row centred");
+    frame_is(r2, 34, 20, 212, 0, "row spacer");
+    frame_is(r3, 250, 0, 30, 40, "row end");
+    let s = col.preferred();
+    // The widest child plus the padding; the heights, the gaps, and the padding
+    check(s.w == 100 + 20 && s.h == 20 + 30 + 0 + 40 + 15 + 20, f"column measure {s.w}x{s.h}");
+    // Resizing lays out again
+    let _ = host.handle(vc.Event.Resize(width: 400, height: 300));
+    host.prepare();
+    frame_is(a, 10, 10, 380, 20, "after resize");
+    frame_is(row, 10, 250, 380, 40, "row after resize");
+    // Hidden views take no space
+    b.set_hidden(true);
+    host.prepare();
+    frame_is(gap, 10, 35, 380, 210, "hidden sibling");
+}
+
+func test_controls() {
+    let st = new State();
+    let host = kit.headless(320, 240, 1);
+    let col = kit.vstack(8);
+    col.padding = 10;
+    let btn = kit.button("Go", func() { st.clicks += 1; });
+    btn.primary = true;
+    col.add(btn);
+    let cb = kit.checkbox("Wi-Fi", false, func(on: bool) { st.checked = on; });
+    col.add(cb);
+    let field = kit.text_field("Name", func(s: string) { st.typed = s; });
+    field.on_submit = func(s: string) { st.submitted = s; };
+    col.add(field);
+    let sl = kit.slider(0.5, func(v: f64) { st.value = v; });
+    col.add(sl);
+    col.add(kit.spacer());
+    host.set_root(col);
+    host.prepare();
+    // A click inside the button, then a press that slides off before the release
+    let bx = btn.frame.x + 20;
+    let by = btn.frame.y + 10;
+    press(host, bx, by);
+    check(st.clicks == 1, "button click");
+    let _ = host.handle(vc.Event.PointerDown(button: 1, x: bx, y: by));
+    let _ = host.handle(vc.Event.PointerMove(x: bx, y: 230));
+    let _ = host.handle(vc.Event.PointerUp(button: 1, x: bx, y: 230));
+    check(st.clicks == 1, "release outside does not click");
+    check(host.focus == btn, "click focuses the button");
+    // Space on the focused button, Tab to the checkbox, Space toggles it
+    key(host, kit.KEY_SPACE, 32);
+    check(st.clicks == 2, "space clicks");
+    key(host, kit.KEY_TAB, 0);
+    check(host.focus == cb, "tab to checkbox");
+    key(host, kit.KEY_SPACE, 32);
+    check(st.checked && cb.checked, "space toggles");
+    press(host, cb.frame.x + 5, cb.frame.y + 5);
+    check(!st.checked, "click toggles back");
+    // Tab to the field and type, with a two-byte character, then edit in the middle
+    key(host, kit.KEY_TAB, 0);
+    check(host.focus == field, "tab to field");
+    key(host, 0, int('h'));
+    key(host, 0, 0xe9);
+    key(host, 0, int('y'));
+    check(field.text == "h\xc3\xa9y" && st.typed == field.text, f"typing: {field.text}");
+    key(host, kit.KEY_LEFT, 0);
+    key(host, kit.KEY_BACKSPACE, 8);
+    check(field.text == "hy" && field.caret == 1, f"backspace over UTF-8: {field.text} {field.caret}");
+    key(host, 0, int('e'));
+    key(host, kit.KEY_END, 0);
+    key(host, 0, int('!'));
+    check(field.text == "hey!", f"insert: {field.text}");
+    key(host, kit.KEY_HOME, 0);
+    key(host, kit.KEY_DELETE, 0);
+    check(field.text == "ey!", f"delete: {field.text}");
+    key(host, kit.KEY_ENTER, 10);
+    check(st.submitted == "ey!", "submit");
+    // Shift+Tab goes back; Tab wraps around past the slider
+    let _ = host.handle(vc.Event.KeyDown(code: kit.KEY_TAB, ch: 0, mods: vc.MOD_SHIFT));
+    check(host.focus == cb, "shift-tab back");
+    key(host, kit.KEY_TAB, 0);
+    key(host, kit.KEY_TAB, 0);
+    check(host.focus == sl, "tab to slider");
+    key(host, kit.KEY_RIGHT, 0);
+    check(st.value > 0.54 && st.value < 0.56, f"slider key {st.value}");
+    key(host, kit.KEY_TAB, 0);
+    check(host.focus == btn, "tab wraps");
+    // Dragging the slider to its far end
+    let sy = sl.frame.y + 10;
+    let _ = host.handle(vc.Event.PointerDown(button: 1, x: sl.frame.x + 9, y: sy));
+    check(st.value == 0.0, "slider press");
+    let _ = host.handle(vc.Event.PointerMove(x: 2000, y: sy));
+    let _ = host.handle(vc.Event.PointerUp(button: 1, x: 2000, y: sy));
+    check(st.value == 1.0, "slider drag clamps");
+}
+
+func test_list_and_scroll() {
+    let st = new State();
+    let host = kit.headless(200, 100, 1);
+    let items = vector<string>();
+    for (let i = 0; i < 20; i += 1) { items.push(f"Item {i}"); }
+    let l = kit.list(items, func(i: int) { st.selected = i; });
+    host.set_root(l);
+    host.prepare();
+    press(host, 50, 30);
+    check(st.selected == 1 && l.selected == 1, "row click");
+    for (let i = 0; i < 5; i += 1) { key(host, kit.KEY_DOWN, 0); }
+    check(l.selected == 6, "down keys");
+    // Row 6 ends at 168: scrolled so that it ends at the bottom
+    check(l.offset == 6 * 24 + 24 - 100, f"list follows ({l.offset})");
+    key(host, kit.KEY_END, 0);
+    check(l.selected == 19 && l.offset == l.max_offset(), "end");
+    let _ = host.handle(vc.Event.PointerMove(x: 50, y: 50));
+    let _ = host.handle(vc.Event.Scroll(dx: 0, dy: 1));
+    check(l.offset == l.max_offset() - 40, "wheel scrolls");
+    // A scroll view moves its content and clamps
+    let content = kit.vstack(0);
+    for (let i = 0; i < 10; i += 1) { content.add(kit.box(100, 50)); }
+    let sv = kit.scroll_view(content);
+    host.set_root(sv);
+    host.prepare();
+    frame_is(content, 0, 0, 200, 500, "scroll content");
+    let _ = host.handle(vc.Event.PointerMove(x: 50, y: 50));
+    let _ = host.handle(vc.Event.Scroll(dx: 0, dy: -3));
+    host.prepare();
+    frame_is(content, 0, -120, 200, 500, "scrolled");
+    let _ = host.handle(vc.Event.Scroll(dx: 0, dy: -100));
+    host.prepare();
+    check(sv.offset == 400, f"scroll clamps ({sv.offset})");
+    // The hit test finds the box under the pointer, in content coordinates
+    let hit = host.hit_at(50, 90);
+    check(hit == content.children[9], "hit inside scrolled content");
+}
+
+func test_drawing() {
+    let host = kit.headless(200, 120, 2);
+    let col = kit.vstack(10);
+    col.padding = 10;
+    col.set_background(u32(0x202020));
+    let lbl = kit.label("Hello");
+    lbl.color = u32(0xffffff);
+    lbl.has_color = true;
+    col.add(lbl);
+    let btn = kit.button("OK", func() { });
+    btn.primary = true;
+    col.add(btn);
+    host.set_root(col);
+    let c = new paint.Canvas(400, 240);
+    c.scale = 2;
+    host.render(c);
+    // The background, and the button's accent fill in its middle
+    check((c.px[2 * 400 + 2] & u32(0xffffff)) == u32(0x202020), "background drawn");
+    let mx = (btn.frame.x + 4) * 2;
+    let my = (btn.frame.y + btn.frame.h / 2) * 2;
+    check((c.px[my * 400 + mx] & u32(0xffffff)) == u32(0x0a84ff), f"button fill {c.px[my * 400 + mx]:x}");
+    // The label's text left some pixels lighter than the background
+    let lit = 0;
+    for (let y = lbl.frame.y * 2; y < (lbl.frame.y + lbl.frame.h) * 2; y += 1) {
+        for (let x = lbl.frame.x * 2; x < (lbl.frame.x + lbl.frame.w) * 2; x += 1) {
+            if ((c.px[y * 400 + x] & u32(0xff)) > u32(0x80)) { lit += 1; }
+        }
+    }
+    check(lit > 20, f"label text drawn ({lit})");
+    check(lbl.frame.w > 20 && lbl.frame.h >= 14, f"label measured with the font {lbl.frame.w}x{lbl.frame.h}");
+    // A change marks only that view; outside it nothing is drawn
+    c.px[230 * 400 + 390] = u32(0xff123456);
+    lbl.set_color(u32(0xff0000));
+    check(host.pending.rects.len() == 1, "one dirty rect");
+    let d = host.pending.rects[0];
+    check(d.x == lbl.frame.x && d.y == lbl.frame.y && d.w == lbl.frame.w, "dirty rect is the label");
+    host.render(c);
+    check(c.px[230 * 400 + 390] == u32(0xff123456), "nothing drawn outside the dirty rect");
+    check(host.pending.empty(), "dirty cleared");
+}
+
+func main() {
+    test_stacks();
+    test_controls();
+    test_list_and_scroll();
+    test_drawing();
+    println("[TEST] kit_test: PASS (stacks, controls, focus, text, lists, scrolling, drawing)");
+}

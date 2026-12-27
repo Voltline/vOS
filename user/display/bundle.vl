@@ -1,0 +1,97 @@
+// Application bundles: a directory named Name.app holding the program, its resources, and a
+// description, copied in to install and removed to uninstall (docs/bundles.md).
+//
+//     Name.app/Info            key = value lines: name, id, exec, icon, version
+//     Name.app/bin/<exec>      the program
+//     Name.app/Resources/...   what it ships with; the program finds it through $VOS_BUNDLE
+//
+// System bundles live in /Applications, a user's own in ~/Applications.
+
+import os;
+
+func ends(s: string, suffix: string) -> bool {
+    return s.len() >= suffix.len() && s.substr(s.len() - suffix.len(), -1) == suffix;
+}
+
+func begins(s: string, prefix: string) -> bool {
+    return s.substr(0, prefix.len()) == prefix;
+}
+
+pub class Bundle {
+    let path: string;       // the .app directory
+    let name: string;       // shown in the Dock and in Files
+    let id: string;         // reverse-DNS identity, such as org.vos.lens
+    let exec: string;       // absolute path of the program
+    let icon: string;       // absolute path of the icon image, or ""
+    let version: string;
+}
+
+pub func is_bundle(path: string) -> bool {
+    return ends(path, ".app") && os.is_dir(path) && os.exists(path + "/Info");
+}
+
+// Read path/Info. The program must be inside the bundle's bin directory.
+pub func load(path: string) -> (Bundle, error) {
+    let p = path;
+    while (p.len() > 1 && ends(p, "/")) { p = p.substr(0, p.len() - 1); }
+    let text, err = os.read_file(p + "/Info");
+    if (err != nil) { return nil, err; }
+    let b = new Bundle();
+    b.path = p;
+    for line in text.split("\n") {
+        let l = line.trim();
+        if (l.len() == 0 || begins(l, "#")) { continue; }
+        let at = l.find("=");
+        if (at < 0) { continue; }
+        let key = l.substr(0, at).trim();
+        let value = l.substr(at + 1, l.len() - at - 1).trim();
+        if (key == "name") { b.name = value; }
+        else if (key == "id") { b.id = value; }
+        else if (key == "exec") { b.exec = value; }
+        else if (key == "icon") { b.icon = value; }
+        else if (key == "version") { b.version = value; }
+    }
+    if (b.exec.len() == 0 || b.exec.contains("/") || begins(b.exec, ".")) {
+        return nil, error(f"{p}: Info names no program in bin/");
+    }
+    b.exec = p + "/bin/" + b.exec;
+    if (!os.exists(b.exec)) { return nil, error(f"{p}: {b.exec} is missing"); }
+    if (b.icon.len() > 0) {
+        if (begins(b.icon, "/") || b.icon.contains("..")) { b.icon = ""; }
+        else { b.icon = p + "/" + b.icon; }
+    }
+    if (b.name.len() == 0) {
+        let parts = p.split("/");
+        let base = parts[parts.len() - 1];
+        b.name = base.substr(0, base.len() - 4);
+    }
+    return b, nil;
+}
+
+// Bundles in /Applications and ~/Applications, by name
+pub func scan() -> vector<Bundle> {
+    let found = vector<Bundle>();
+    let dirs: vector<string> = ["/Applications"];
+    let home = os.env("HOME");
+    if (home.len() > 0) { dirs.push(home + "/Applications"); }
+    for dir in dirs {
+        let names, err = os.list_dir(dir);
+        if (err != nil) { continue; }
+        for n in names {
+            if (!ends(n, ".app")) { continue; }
+            let b, lerr = load(dir + "/" + n);
+            if (lerr == nil) { found.push(b); }
+        }
+    }
+    return found;
+}
+
+// Start the bundle's program with `args`, telling it where its bundle is
+pub func launch(b: Bundle, args: vector<string>) -> error {
+    let command: vector<string> = [b.exec];
+    for a in args { command.push(a); }
+    let err = os.set_env("VOS_BUNDLE", b.path);
+    if (err != nil) { return err; }
+    let _, serr = os.start(command, nil, nil);
+    return serr;
+}

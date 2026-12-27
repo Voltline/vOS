@@ -1,0 +1,1409 @@
+// Visor kit (visor.kit): a tree of views on a visor.core window: layout, hit testing, focus,
+// and the core controls. See docs/visor.md.
+//
+//     import visor.core as vc;
+//     import visor.kit as kit;
+//
+//     let app = try vc.open();
+//     let col = kit.vstack(12);
+//     col.padding = 20;
+//     let label = col.add(kit.label("Hello"));
+//     col.add(kit.button("Press", func() { ... }));
+//     let host = try kit.window(app, 320, 200, "Hello", 0, col);
+//     try app.run();
+//
+// Views subclass View and override what they need: measure() (preferred size), layout() (place
+// children), draw(p) (in the view's own coordinates), and the event methods. Frames are in the
+// parent's coordinates, in points.
+
+import text as tx;
+import paint;
+import proto;
+import visor.core as vc;
+
+func max(a: int, b: int) -> int { if (a > b) { return a; } return b; }
+func min(a: int, b: int) -> int { if (a < b) { return a; } return b; }
+
+pub const H = 0;        // stack axes
+pub const V = 1;
+
+pub const START = 0;    // alignment across a stack, and of text
+pub const CENTER = 1;
+pub const END = 2;
+pub const FILL = 3;
+
+// evdev key codes
+pub const KEY_ESCAPE = 1;
+pub const KEY_BACKSPACE = 14;
+pub const KEY_TAB = 15;
+pub const KEY_ENTER = 28;
+pub const KEY_SPACE = 57;
+pub const KEY_HOME = 102;
+pub const KEY_UP = 103;
+pub const KEY_PAGE_UP = 104;
+pub const KEY_LEFT = 105;
+pub const KEY_RIGHT = 106;
+pub const KEY_END = 107;
+pub const KEY_DOWN = 108;
+pub const KEY_PAGE_DOWN = 109;
+pub const KEY_DELETE = 111;
+
+pub struct Size {
+    let w: int;
+    let h: int;
+}
+
+pub func size(w: int, h: int) -> Size { return Size(w: w, h: h); }
+
+// Colours (0xRRGGBB) and type sizes that every control draws with
+pub class Theme {
+    let window: u32;
+    let text: u32;
+    let secondary: u32;
+    let accent: u32;
+    let accent_pressed: u32;
+    let control: u32;
+    let control_pressed: u32;
+    let border: u32;
+    let separator: u32;
+    let selection: u32;
+    let font_size: int;
+}
+
+pub func light() -> Theme {
+    let t = new Theme();
+    t.window = u32(0xf5f5f7);
+    t.text = u32(0x1d1d1f);
+    t.secondary = u32(0x6e6e73);
+    t.accent = u32(0x0a84ff);
+    t.accent_pressed = u32(0x0064d2);
+    t.control = u32(0xffffff);
+    t.control_pressed = u32(0xe3e3e8);
+    t.border = u32(0xc7c7cc);
+    t.separator = u32(0xd8d8dc);
+    t.selection = u32(0xd4e6ff);
+    t.font_size = 13;
+    return t;
+}
+
+// Draws in one view's coordinates: Host moves the origin to the view and clips to it
+pub class Painter {
+    let c: paint.Canvas;
+    let ox: int;
+    let oy: int;
+    let theme: Theme;
+
+    func fill(x: int, y: int, w: int, h: int, color: u32) {
+        this.c.fill(this.ox + x, this.oy + y, w, h, color | u32(0xff000000));
+    }
+
+    func round_rect(x: int, y: int, w: int, h: int, radius: f64, color: u32, alpha: int) {
+        this.c.round_rect(this.ox + x, this.oy + y, w, h, radius, color, alpha);
+    }
+
+    // A rounded rectangle with a one-point border
+    func bordered(x: int, y: int, w: int, h: int, radius: f64, fill: u32, border: u32) {
+        this.round_rect(x, y, w, h, radius, border, 255);
+        let r = radius - 1.0;
+        if (r < 0.0) { r = 0.0; }
+        this.round_rect(x + 1, y + 1, w - 2, h - 2, r, fill, 255);
+    }
+
+    func line(x0: f64, y0: f64, x1: f64, y1: f64, width: f64, color: u32, alpha: int) {
+        this.c.line(f64(this.ox) + x0, f64(this.oy) + y0, f64(this.ox) + x1, f64(this.oy) + y1, width, color, alpha);
+    }
+
+    func disc(cx: f64, cy: f64, r: f64, color: u32, alpha: int) {
+        this.c.disc(f64(this.ox) + cx, f64(this.oy) + cy, r, color, alpha);
+    }
+
+    func ring(cx: f64, cy: f64, r: f64, thick: f64, color: u32, alpha: int) {
+        this.c.ring(f64(this.ox) + cx, f64(this.oy) + cy, r, thick, color, alpha);
+    }
+
+    // Returns the x just after the text
+    func text(font: tx.Font, x: int, y: int, color: u32, s: string) -> int {
+        if (font == nil || s == "") { return x; }
+        return this.c.text(font, this.ox + x, this.oy + y, color, 255, s) - this.ox;
+    }
+}
+
+// ---- views ----
+
+pub class View {
+    let frame: vc.Rect;         // in the parent's coordinates
+    let children: vector<View>;
+    let parent: weak View;
+    let host: weak Host;
+    let hidden: bool;
+    let background: u32;        // drawn when has_background
+    let has_background: bool;
+    let radius: f64;            // of the background's corners
+    let flex: int;              // in a stack: its share of the space left over (0: its own size)
+    let fixed_w: int;           // > 0: the preferred width, whatever measure() says
+    let fixed_h: int;
+
+    func add(child: View) -> View {
+        let old = child.parent.get();
+        if (old != nil) { old.remove(child); }
+        child.parent = this;
+        this.children.push(child);
+        child.attach(this.host.get());
+        this.needs_layout();
+        child.invalidate();
+        return child;
+    }
+
+    func remove(child: View) {
+        for (let i = 0; i < this.children.len(); i += 1) {
+            if (this.children[i] == child) {
+                child.invalidate();
+                let h = this.host.get();
+                if (h != nil) { h.forget(child); }
+                this.children.erase(i);
+                child.parent = nil;
+                child.attach(nil);
+                this.needs_layout();
+                return;
+            }
+        }
+    }
+
+    func attach(h: Host) {
+        this.host = h;
+        for c in this.children { c.attach(h); }
+    }
+
+    func set_background(color: u32) {
+        this.background = color;
+        this.has_background = true;
+        this.invalidate();
+    }
+
+    func set_hidden(on: bool) {
+        if (on == this.hidden) { return; }
+        if (on) { this.invalidate(); }
+        this.hidden = on;
+        if (!on) { this.invalidate(); }
+        this.needs_layout();
+    }
+
+    // The size the view would like; override for content-sized views
+    func measure() -> Size { return Size(w: 0, h: 0); }
+
+    func preferred() -> Size {
+        let s = this.measure();
+        if (this.fixed_w > 0) { s.w = this.fixed_w; }
+        if (this.fixed_h > 0) { s.h = this.fixed_h; }
+        return s;
+    }
+
+    // Place the children inside 0, 0, frame.w, frame.h; called when something changed size
+    func layout() { }
+
+    func set_frame(r: vc.Rect) {
+        let f = this.frame;
+        if (f.x == r.x && f.y == r.y && f.w == r.w && f.h == r.h) { return; }
+        this.invalidate();
+        let resized = f.w != r.w || f.h != r.h;
+        this.frame = r;
+        this.invalidate();
+        if (resized) { this.needs_layout(); }
+    }
+
+    func width() -> int { return this.frame.w; }
+    func height() -> int { return this.frame.h; }
+    func bounds() -> vc.Rect { return vc.rect(0, 0, this.frame.w, this.frame.h); }
+
+    // Where the view's 0, 0 is in the window, and whether it is in one
+    func origin() -> (int, int, bool) {
+        let x = 0;
+        let y = 0;
+        let v = this;
+        while (v != nil) {
+            x += v.frame.x;
+            y += v.frame.y;
+            let p = v.parent.get();
+            if (p == nil) {
+                let h = v.host.get();
+                return x, y, h != nil && h.root == v;
+            }
+            v = p;
+        }
+        return x, y, false;
+    }
+
+    // Draw part of the view (its coordinates) at the next frame
+    func invalidate_rect(r: vc.Rect) {
+        if (this.hidden) { return; }
+        let h = this.host.get();
+        if (h == nil) { return; }
+        let x, y, shown = this.origin();
+        if (!shown) { return; }
+        h.invalidate(vc.rect(x + r.x, y + r.y, r.w, r.h));
+    }
+
+    func invalidate() { this.invalidate_rect(this.bounds()); }
+
+    func needs_layout() {
+        let h = this.host.get();
+        if (h != nil) { h.layout_pending = true; }
+    }
+
+    func theme() -> Theme {
+        let h = this.host.get();
+        if (h != nil) { return h.theme; }
+        return light();
+    }
+
+    // A font at size points (0: the theme's size) for the window the view is in; nil outside one
+    func font(size: int, bold: bool) -> tx.Font {
+        let h = this.host.get();
+        if (h == nil) { return nil; }
+        let s = size;
+        if (s <= 0) { s = h.theme.font_size; }
+        return h.font(s, bold);
+    }
+
+    // The width of s in font, in points; an estimate without a font
+    func text_width(font: tx.Font, s: string) -> int {
+        let h = this.host.get();
+        if (font == nil || h == nil) { return s.len() * 7; }
+        return font.width(s) / h.scale;
+    }
+
+    func line_height(font: tx.Font) -> int {
+        let h = this.host.get();
+        if (font == nil || h == nil) { return 16; }
+        return font.line_height() / h.scale;
+    }
+
+    // Draw the view (its background by default); the children are drawn over it
+    func draw(p: Painter) {
+        if (!this.has_background) { return; }
+        if (this.radius > 0.0) { p.round_rect(0, 0, this.frame.w, this.frame.h, this.radius, this.background, 255); }
+        else { p.fill(0, 0, this.frame.w, this.frame.h, this.background); }
+    }
+
+    // Drawn over the children (scroll bars, focus rings)
+    func draw_over(p: Painter) { }
+
+    // Events, in the view's coordinates. Unused ones go to the parent.
+    func pointer_down(button: int, x: int, y: int) -> bool { return false; }  // true: the view
+                                                // gets the moves and the release that follow
+    func pointer_drag(x: int, y: int) { }
+    func pointer_up(button: int, x: int, y: int) { }
+    func pointer_move(x: int, y: int) { }       // hovering, no button held
+    func hover(on: bool) { }
+    func scroll(dx: int, dy: int) -> bool { return false; }
+    func key_down(code: int, ch: int, mods: int) -> bool { return false; }
+    func cursor() -> int { return proto.CURSOR_ARROW; }
+
+    func focusable() -> bool { return false; }
+    func focus_changed(on: bool) { this.invalidate(); }
+
+    func is_focused() -> bool {
+        let h = this.host.get();
+        return h != nil && h.focus == this && h.window_focused;
+    }
+
+    func focus() {
+        let h = this.host.get();
+        if (h != nil) { h.set_focus(this); }
+    }
+}
+
+// ---- the host: a window showing a tree of views ----
+
+pub class Host implements vc.Content {
+    let app: vc.App;
+    let win: vc.Window;
+    let root: View;
+    let theme: Theme;
+    let scale: int;
+    let width: int;
+    let height: int;
+    let focus: View;
+    let capture: View;          // the view that took the press
+    let capture_button: int;
+    let hovered: View;
+    let window_focused: bool;
+    let layout_pending: bool;
+    let painter: Painter;
+    let fonts: map<string, tx.Font>;
+    let pending: vc.Region;     // what to draw, without a window (tests)
+    let shape: int;             // the pointer shape last set
+    let on_menu: func(int);     // a menu item was chosen
+    let on_close: func() -> bool;   // the close button: true keeps the window open
+
+    func invalidate(r: vc.Rect) {
+        if (this.win != nil) { this.win.invalidate(r); }
+        else { this.pending.add(r.intersect(vc.rect(0, 0, this.width, this.height))); }
+    }
+
+    func font(size: int, bold: bool) -> tx.Font {
+        let face: string = tx.SANS;
+        if (bold) { face = tx.SANS_BOLD; }
+        if (this.app != nil) {
+            let f, err = this.app.font(face, size, this.scale);
+            if (err != nil) { return nil; }
+            return f;
+        }
+        let key = f"{face}@{size * this.scale}";
+        if (this.fonts.contains(key)) { return this.fonts[key]; }
+        let f, err = tx.open(face, size * this.scale);
+        if (err != nil) { return nil; }
+        this.fonts[key] = f;
+        return f;
+    }
+
+    func set_root(v: View) {
+        if (this.root != nil) { this.root.attach(nil); }
+        this.root = v;
+        v.parent = nil;
+        v.attach(this);
+        v.frame = vc.rect(0, 0, this.width, this.height);
+        this.focus = nil;
+        this.capture = nil;
+        this.hovered = nil;
+        this.layout_pending = true;
+        this.invalidate(vc.rect(0, 0, this.width, this.height));
+    }
+
+    func resize(w: int, h: int) {
+        this.width = w;
+        this.height = h;
+        if (this.root != nil) { this.root.set_frame(vc.rect(0, 0, w, h)); }
+        this.layout_pending = true;
+    }
+
+    // A view left the tree: it no longer holds the focus, the press, or the pointer
+    func forget(v: View) {
+        if (this.focus != nil && within(this.focus, v)) { this.focus = nil; }
+        if (this.capture != nil && within(this.capture, v)) { this.capture = nil; }
+        if (this.hovered != nil && within(this.hovered, v)) { this.hovered = nil; }
+    }
+
+    func layout_tree(v: View) {
+        if (v.hidden) { return; }
+        v.layout();
+        for c in v.children { this.layout_tree(c); }
+    }
+
+    // Lay out until nothing more changes size (a few passes at most)
+    func prepare() {
+        for (let pass = 0; pass < 4 && this.layout_pending && this.root != nil; pass += 1) {
+            this.layout_pending = false;
+            this.layout_tree(this.root);
+        }
+    }
+
+    func draw(c: paint.Canvas, dirty: vc.Rect) {
+        if (this.root == nil) { return; }
+        if (this.painter == nil) {
+            this.painter = new Painter();
+        }
+        this.painter.c = c;
+        this.painter.theme = this.theme;
+        this.draw_view(this.root, c, 0, 0, dirty);
+    }
+
+    func draw_view(v: View, c: paint.Canvas, px: int, py: int, clip: vc.Rect) {
+        if (v.hidden) { return; }
+        let f = vc.rect(px + v.frame.x, py + v.frame.y, v.frame.w, v.frame.h);
+        let r = f.intersect(clip);
+        if (r.empty()) { return; }
+        let k = this.scale;
+        let p = this.painter;
+        c.set_clip(r.x * k, r.y * k, r.w * k, r.h * k);
+        p.ox = f.x;
+        p.oy = f.y;
+        v.draw(p);
+        for child in v.children { this.draw_view(child, c, f.x, f.y, r); }
+        c.set_clip(r.x * k, r.y * k, r.w * k, r.h * k);
+        p.ox = f.x;
+        p.oy = f.y;
+        v.draw_over(p);
+    }
+
+    // The deepest view at x, y (in v's parent's coordinates)
+    func hit(v: View, x: int, y: int) -> View {
+        if (v == nil || v.hidden || !v.frame.contains(x, y)) { return nil; }
+        let lx = x - v.frame.x;
+        let ly = y - v.frame.y;
+        for (let i = v.children.len() - 1; i >= 0; i -= 1) {
+            let h = this.hit(v.children[i], lx, ly);
+            if (h != nil) { return h; }
+        }
+        return v;
+    }
+
+    func hit_at(x: int, y: int) -> View { return this.hit(this.root, x, y); }
+
+    func set_focus(v: View) {
+        if (v == this.focus) { return; }
+        let old = this.focus;
+        this.focus = v;
+        if (old != nil) { old.focus_changed(false); }
+        if (v != nil) { v.focus_changed(true); }
+    }
+
+    func collect_focusable(v: View, out: vector<View>) {
+        if (v.hidden) { return; }
+        if (v.focusable()) { out.push(v); }
+        for c in v.children { this.collect_focusable(c, out); }
+    }
+
+    // Tab and Shift+Tab: the next or previous focusable view, in tree order
+    func focus_next(back: bool) {
+        if (this.root == nil) { return; }
+        let all = vector<View>();
+        this.collect_focusable(this.root, all);
+        if (all.len() == 0) { return; }
+        let at = -1;
+        for (let i = 0; i < all.len(); i += 1) { if (all[i] == this.focus) { at = i; } }
+        let next = 0;
+        if (at < 0) {
+            if (back) { next = all.len() - 1; }
+        } else if (back) {
+            next = (at + all.len() - 1) % all.len();
+        } else {
+            next = (at + 1) % all.len();
+        }
+        this.set_focus(all[next]);
+    }
+
+    func set_hover(v: View) {
+        if (v == this.hovered) { return; }
+        let old = this.hovered;
+        this.hovered = v;
+        if (old != nil) { old.hover(false); }
+        if (v != nil) { v.hover(true); }
+        let shape = proto.CURSOR_ARROW;
+        if (v != nil) { shape = v.cursor(); }
+        if (shape != this.shape && this.win != nil) {
+            this.shape = shape;
+            let _ = this.win.set_cursor(shape);
+        }
+    }
+
+    func pointer_down(button: int, x: int, y: int) {
+        let target = this.hit_at(x, y);
+        // The first focusable view under the pointer takes the focus
+        let f = target;
+        while (f != nil && !f.focusable()) { f = f.parent.get(); }
+        if (f != nil) { this.set_focus(f); }
+        let v = target;
+        while (v != nil) {
+            let ox, oy, _ = v.origin();
+            if (v.pointer_down(button, x - ox, y - oy)) {
+                this.capture = v;
+                this.capture_button = button;
+                return;
+            }
+            v = v.parent.get();
+        }
+    }
+
+    func pointer_move(x: int, y: int) {
+        if (this.capture != nil) {
+            let ox, oy, _ = this.capture.origin();
+            this.capture.pointer_drag(x - ox, y - oy);
+            return;
+        }
+        let target = this.hit_at(x, y);
+        this.set_hover(target);
+        if (target != nil) {
+            let ox, oy, _ = target.origin();
+            target.pointer_move(x - ox, y - oy);
+        }
+    }
+
+    func pointer_up(button: int, x: int, y: int) {
+        let v = this.capture;
+        if (v == nil || button != this.capture_button) { return; }
+        this.capture = nil;
+        let ox, oy, _ = v.origin();
+        v.pointer_up(button, x - ox, y - oy);
+        this.set_hover(this.hit_at(x, y));
+    }
+
+    func scroll_at(x: int, y: int, dx: int, dy: int) {
+        let v = this.hit_at(x, y);
+        while (v != nil) {
+            if (v.scroll(dx, dy)) { return; }
+            v = v.parent.get();
+        }
+    }
+
+    func key_down(code: int, ch: int, mods: int) -> bool {
+        let v = this.focus;
+        if (v == nil) { v = this.root; }
+        while (v != nil) {
+            if (v.key_down(code, ch, mods)) { return true; }
+            v = v.parent.get();
+        }
+        if (code == KEY_TAB) {
+            this.focus_next((mods & vc.MOD_SHIFT) != 0);
+            return true;
+        }
+        return false;
+    }
+
+    let pointer_x: int;
+    let pointer_y: int;
+
+    func handle(e: vc.Event) -> bool {
+        match e {
+            case Resize(w, h) { this.resize(w, h); }
+            case Focus(f) {
+                this.window_focused = f;
+                if (this.focus != nil) { this.focus.focus_changed(f); }
+            }
+            case PointerEnter(x, y) {
+                this.pointer_x = x;
+                this.pointer_y = y;
+                this.pointer_move(x, y);
+            }
+            case PointerLeave {
+                if (this.capture == nil) { this.set_hover(nil); }
+            }
+            case PointerMove(x, y) {
+                this.pointer_x = x;
+                this.pointer_y = y;
+                this.pointer_move(x, y);
+            }
+            case PointerDown(b, x, y) { this.pointer_down(b, x, y); }
+            case PointerUp(b, x, y) { this.pointer_up(b, x, y); }
+            case Scroll(dx, dy) { this.scroll_at(this.pointer_x, this.pointer_y, dx, dy); }
+            case KeyDown(code, ch, mods) { return this.key_down(code, ch, mods); }
+            case Menu(item) {
+                let f = this.on_menu;
+                if (f != nil) { f(item); }
+            }
+            case ScaleChanged(k) {
+                this.scale = k;
+                this.layout_pending = true;
+            }
+            case Close {
+                let f = this.on_close;
+                if (f != nil) { return f(); }
+                return false;
+            }
+            default { return false; }
+        }
+        return true;
+    }
+
+    // Without a window: lay out and draw what changed into c (tests)
+    func render(c: paint.Canvas) {
+        this.prepare();
+        let k = this.scale;
+        for r in this.pending.rects {
+            c.set_clip(r.x * k, r.y * k, r.w * k, r.h * k);
+            this.draw(c, r);
+        }
+        c.reset_clip();
+        this.pending.clear();
+    }
+}
+
+func within(v: View, ancestor: View) -> bool {
+    let x = v;
+    while (x != nil) {
+        if (x == ancestor) { return true; }
+        x = x.parent.get();
+    }
+    return false;
+}
+
+func new_host(scale: int, w: int, h: int) -> Host {
+    let host = new Host();
+    host.theme = light();
+    host.scale = scale;
+    host.width = w;
+    host.height = h;
+    host.pending = new vc.Region();
+    host.window_focused = true;
+    return host;
+}
+
+// A window of w x h points showing root
+pub func window(app: vc.App, w: int, h: int, title: string, style: int, root: View) -> (Host, error) {
+    let host = new_host(app.conn.scale, w, h);
+    host.app = app;
+    host.window_focused = false;
+    host.win = try app.window(w, h, title, style, host);
+    host.set_root(root);
+    return host, nil;
+}
+
+// A host with no window, for tests: render() draws into a canvas of w * scale x h * scale
+pub func headless(w: int, h: int, scale: int) -> Host {
+    return new_host(scale, w, h);
+}
+
+// ---- layout ----
+
+// Children in a row (H) or a column (V)
+pub class Stack extends View {
+    let axis: int;
+    let spacing: int;
+    let padding: int;
+    let align: int;     // across the axis: START, CENTER, END, or FILL
+
+    override func measure() -> Size {
+        let main = 0;
+        let cross = 0;
+        let n = 0;
+        for c in this.children {
+            if (c.hidden) { continue; }
+            let s = c.preferred();
+            if (this.axis == H) {
+                main += s.w;
+                cross = max(cross, s.h);
+            } else {
+                main += s.h;
+                cross = max(cross, s.w);
+            }
+            n += 1;
+        }
+        if (n > 1) { main += this.spacing * (n - 1); }
+        let p = this.padding * 2;
+        if (this.axis == H) { return Size(w: main + p, h: cross + p); }
+        return Size(w: cross + p, h: main + p);
+    }
+
+    override func layout() {
+        let pad = this.padding;
+        let avail_main = this.frame.h - 2 * pad;
+        let avail_cross = this.frame.w - 2 * pad;
+        if (this.axis == H) {
+            avail_main = this.frame.w - 2 * pad;
+            avail_cross = this.frame.h - 2 * pad;
+        }
+        let sizes = vector<Size>();
+        let fixed = 0;
+        let flex = 0;
+        let n = 0;
+        for c in this.children {
+            let s = c.preferred();
+            sizes.push(s);
+            if (c.hidden) { continue; }
+            n += 1;
+            if (c.flex > 0) { flex += c.flex; continue; }
+            if (this.axis == H) { fixed += s.w; } else { fixed += s.h; }
+        }
+        if (n > 1) { fixed += this.spacing * (n - 1); }
+        let extra = max(0, avail_main - fixed);
+        let at = pad;
+        let left = extra;
+        let flex_left = flex;
+        for (let i = 0; i < this.children.len(); i += 1) {
+            let c = this.children[i];
+            if (c.hidden) { continue; }
+            let s = sizes[i];
+            let main = s.h;
+            let cross = s.w;
+            if (this.axis == H) {
+                main = s.w;
+                cross = s.h;
+            }
+            if (c.flex > 0) {
+                main = left * c.flex / flex_left;   // the last flexible child takes the rounding
+                left -= main;
+                flex_left -= c.flex;
+            }
+            let off = 0;
+            if (this.align == FILL) { cross = avail_cross; }
+            else {
+                cross = min(cross, avail_cross);
+                if (this.align == CENTER) { off = (avail_cross - cross) / 2; }
+                if (this.align == END) { off = avail_cross - cross; }
+            }
+            if (this.axis == H) { c.set_frame(vc.rect(at, pad + off, main, cross)); }
+            else { c.set_frame(vc.rect(pad + off, at, cross, main)); }
+            at += main + this.spacing;
+        }
+    }
+}
+
+pub func hstack(spacing: int) -> Stack {
+    let s = new Stack();
+    s.axis = H;
+    s.spacing = spacing;
+    s.align = CENTER;
+    return s;
+}
+
+pub func vstack(spacing: int) -> Stack {
+    let s = new Stack();
+    s.axis = V;
+    s.spacing = spacing;
+    s.align = FILL;
+    return s;
+}
+
+// Takes the space left over in a stack
+pub func spacer() -> View {
+    let v = new View();
+    v.flex = 1;
+    return v;
+}
+
+// A plain view of a fixed size, or a coloured box
+pub func box(w: int, h: int) -> View {
+    let v = new View();
+    v.fixed_w = w;
+    v.fixed_h = h;
+    return v;
+}
+
+// A one-point line across a stack
+pub class Separator extends View {
+    override func measure() -> Size { return Size(w: 1, h: 1); }
+    override func draw(p: Painter) { p.fill(0, 0, this.frame.w, this.frame.h, p.theme.separator); }
+}
+
+pub func separator() -> Separator { return new Separator(); }
+
+// ---- controls ----
+
+pub class Label extends View {
+    let text: string;
+    let size: int;          // points; 0: the theme's
+    let bold: bool;
+    let color: u32;
+    let has_color: bool;    // otherwise the theme's text colour
+    let secondary: bool;    // the theme's secondary colour
+    let align: int;         // START, CENTER, or END
+
+    func set_text(s: string) {
+        if (s == this.text) { return; }
+        let before = this.preferred();
+        this.text = s;
+        this.invalidate();
+        let after = this.preferred();
+        if (before.w != after.w || before.h != after.h) { this.needs_layout(); }
+    }
+
+    func set_color(c: u32) {
+        this.color = c;
+        this.has_color = true;
+        this.invalidate();
+    }
+
+    override func measure() -> Size {
+        let f = this.font(this.size, this.bold);
+        return Size(w: this.text_width(f, this.text), h: this.line_height(f));
+    }
+
+    override func draw(p: Painter) {
+        super.draw(p);
+        let f = this.font(this.size, this.bold);
+        let color = p.theme.text;
+        if (this.secondary) { color = p.theme.secondary; }
+        if (this.has_color) { color = this.color; }
+        let w = this.text_width(f, this.text);
+        let x = 0;
+        if (this.align == CENTER) { x = (this.frame.w - w) / 2; }
+        if (this.align == END) { x = this.frame.w - w; }
+        let y = (this.frame.h - this.line_height(f)) / 2;
+        p.text(f, x, y, color, this.text);
+    }
+}
+
+pub func label(s: string) -> Label {
+    let l = new Label();
+    l.text = s;
+    return l;
+}
+
+pub func title(s: string, size: int) -> Label {
+    let l = label(s);
+    l.size = size;
+    l.bold = true;
+    return l;
+}
+
+pub class Button extends View {
+    let title: string;
+    let on_click: func();
+    let primary: bool;      // filled with the accent colour
+    let enabled: bool;
+    let pressed: bool;
+    let hovering: bool;
+
+    func set_title(s: string) {
+        this.title = s;
+        this.invalidate();
+        this.needs_layout();
+    }
+
+    func set_enabled(on: bool) {
+        this.enabled = on;
+        this.invalidate();
+    }
+
+    func click() {
+        if (!this.enabled) { return; }
+        let f = this.on_click;
+        if (f != nil) { f(); }
+    }
+
+    override func measure() -> Size {
+        let f = this.font(0, false);
+        return Size(w: max(64, this.text_width(f, this.title) + 28), h: 28);
+    }
+
+    override func focusable() -> bool { return this.enabled; }
+
+    override func draw(p: Painter) {
+        let t = p.theme;
+        let w = this.frame.w;
+        let h = this.frame.h;
+        let fg = t.text;
+        if (this.primary) {
+            let fill = t.accent;
+            if (this.pressed) { fill = t.accent_pressed; }
+            p.round_rect(0, 0, w, h, 7.0, fill, 255);
+            fg = u32(0xffffff);
+        } else {
+            let fill = t.control;
+            if (this.pressed) { fill = t.control_pressed; }
+            p.bordered(0, 0, w, h, 7.0, fill, t.border);
+        }
+        if (!this.enabled) { fg = t.secondary; }
+        if (this.is_focused()) { p.round_rect(0, 0, w, h, 7.0, t.accent, 70); }
+        let f = this.font(0, this.primary);
+        let tw = this.text_width(f, this.title);
+        p.text(f, (w - tw) / 2, (h - this.line_height(f)) / 2, fg, this.title);
+    }
+
+    override func pointer_down(button: int, x: int, y: int) -> bool {
+        if (button != 1 || !this.enabled) { return false; }
+        this.pressed = true;
+        this.invalidate();
+        return true;
+    }
+
+    override func pointer_drag(x: int, y: int) {
+        let inside = this.bounds().contains(x, y);
+        if (inside != this.pressed) {
+            this.pressed = inside;
+            this.invalidate();
+        }
+    }
+
+    override func pointer_up(button: int, x: int, y: int) {
+        let was = this.pressed;
+        this.pressed = false;
+        this.invalidate();
+        if (was && this.bounds().contains(x, y)) { this.click(); }
+    }
+
+    override func hover(on: bool) { this.hovering = on; }
+
+    override func key_down(code: int, ch: int, mods: int) -> bool {
+        if (code == KEY_SPACE || code == KEY_ENTER) {
+            this.click();
+            return true;
+        }
+        return false;
+    }
+}
+
+pub func button(s: string, on_click: func()) -> Button {
+    let b = new Button();
+    b.title = s;
+    b.on_click = on_click;
+    b.enabled = true;
+    return b;
+}
+
+pub class Checkbox extends View {
+    let title: string;
+    let checked: bool;
+    let on_change: func(bool);
+    let pressed: bool;
+
+    func set_checked(on: bool) {
+        if (on == this.checked) { return; }
+        this.checked = on;
+        this.invalidate();
+    }
+
+    func toggle() {
+        this.set_checked(!this.checked);
+        let f = this.on_change;
+        if (f != nil) { f(this.checked); }
+    }
+
+    override func measure() -> Size {
+        let f = this.font(0, false);
+        return Size(w: 24 + this.text_width(f, this.title), h: 20);
+    }
+
+    override func focusable() -> bool { return true; }
+
+    override func draw(p: Painter) {
+        let t = p.theme;
+        let y = (this.frame.h - 16) / 2;
+        if (this.checked) {
+            p.round_rect(0, y, 16, 16, 4.0, t.accent, 255);
+            p.line(4.0, f64(y) + 8.5, 7.0, f64(y) + 11.5, 2.0, u32(0xffffff), 255);
+            p.line(7.0, f64(y) + 11.5, 12.0, f64(y) + 4.5, 2.0, u32(0xffffff), 255);
+        } else {
+            let fill = t.control;
+            if (this.pressed) { fill = t.control_pressed; }
+            p.bordered(0, y, 16, 16, 4.0, fill, t.border);
+        }
+        if (this.is_focused()) { p.round_rect(-2, y - 2, 20, 20, 5.0, t.accent, 60); }
+        let f = this.font(0, false);
+        p.text(f, 24, (this.frame.h - this.line_height(f)) / 2, t.text, this.title);
+    }
+
+    override func pointer_down(button: int, x: int, y: int) -> bool {
+        if (button != 1) { return false; }
+        this.pressed = true;
+        this.invalidate();
+        return true;
+    }
+
+    override func pointer_up(button: int, x: int, y: int) {
+        this.pressed = false;
+        this.invalidate();
+        if (this.bounds().contains(x, y)) { this.toggle(); }
+    }
+
+    override func key_down(code: int, ch: int, mods: int) -> bool {
+        if (code == KEY_SPACE) {
+            this.toggle();
+            return true;
+        }
+        return false;
+    }
+}
+
+pub func checkbox(s: string, checked: bool, on_change: func(bool)) -> Checkbox {
+    let c = new Checkbox();
+    c.title = s;
+    c.checked = checked;
+    c.on_change = on_change;
+    return c;
+}
+
+pub class Slider extends View {
+    let value: f64;     // 0 to 1
+    let step: f64;      // of the arrow keys
+    let on_change: func(f64);
+
+    func set_value(v: f64) {
+        let x = v;
+        if (x < 0.0) { x = 0.0; }
+        if (x > 1.0) { x = 1.0; }
+        if (x == this.value) { return; }
+        this.value = x;
+        this.invalidate();
+        let f = this.on_change;
+        if (f != nil) { f(x); }
+    }
+
+    override func measure() -> Size { return Size(w: 160, h: 22); }
+    override func focusable() -> bool { return true; }
+
+    func track() -> (int, int) { return 9, max(1, this.frame.w - 18); }
+
+    override func draw(p: Painter) {
+        let t = p.theme;
+        let x0, len = this.track();
+        let cy = this.frame.h / 2;
+        p.round_rect(x0, cy - 2, len, 4, 2.0, t.border, 255);
+        let at = x0 + int(f64(len) * this.value + 0.5);
+        p.round_rect(x0, cy - 2, at - x0, 4, 2.0, t.accent, 255);
+        if (this.is_focused()) { p.disc(f64(at), f64(cy), 11.0, t.accent, 60); }
+        p.disc(f64(at), f64(cy), 8.5, t.border, 255);
+        p.disc(f64(at), f64(cy), 7.5, u32(0xffffff), 255);
+    }
+
+    func set_from(x: int) {
+        let x0, len = this.track();
+        this.set_value(f64(x - x0) / f64(len));
+    }
+
+    override func pointer_down(button: int, x: int, y: int) -> bool {
+        if (button != 1) { return false; }
+        this.set_from(x);
+        return true;
+    }
+
+    override func pointer_drag(x: int, y: int) { this.set_from(x); }
+
+    override func key_down(code: int, ch: int, mods: int) -> bool {
+        if (code == KEY_LEFT || code == KEY_DOWN) { this.set_value(this.value - this.step); return true; }
+        if (code == KEY_RIGHT || code == KEY_UP) { this.set_value(this.value + this.step); return true; }
+        if (code == KEY_HOME) { this.set_value(0.0); return true; }
+        if (code == KEY_END) { this.set_value(1.0); return true; }
+        return false;
+    }
+
+    override func scroll(dx: int, dy: int) -> bool {
+        this.set_value(this.value + this.step * f64(dy));
+        return true;
+    }
+}
+
+pub func slider(value: f64, on_change: func(f64)) -> Slider {
+    let s = new Slider();
+    s.value = value;
+    s.step = 0.05;
+    s.on_change = on_change;
+    return s;
+}
+
+// UTF-8 for one code point
+pub func utf8(cp: int) -> string {
+    let b = vector<byte>();
+    if (cp < 0x80) {
+        b.push(byte(cp));
+    } else if (cp < 0x800) {
+        b.push(byte(0xc0 | (cp >> 6)));
+        b.push(byte(0x80 | (cp & 0x3f)));
+    } else if (cp < 0x10000) {
+        b.push(byte(0xe0 | (cp >> 12)));
+        b.push(byte(0x80 | ((cp >> 6) & 0x3f)));
+        b.push(byte(0x80 | (cp & 0x3f)));
+    } else {
+        b.push(byte(0xf0 | (cp >> 18)));
+        b.push(byte(0x80 | ((cp >> 12) & 0x3f)));
+        b.push(byte(0x80 | ((cp >> 6) & 0x3f)));
+        b.push(byte(0x80 | (cp & 0x3f)));
+    }
+    return string(b.span());
+}
+
+// The byte where the character before or after `at` starts
+func step_back(s: string, at: int) -> int {
+    let i = at - 1;
+    while (i > 0 && (int(s[i]) & 0xc0) == 0x80) { i -= 1; }
+    return max(0, i);
+}
+
+func step_forward(s: string, at: int) -> int {
+    let i = at + 1;
+    while (i < s.len() && (int(s[i]) & 0xc0) == 0x80) { i += 1; }
+    return min(s.len(), i);
+}
+
+func cut(s: string, from: int, to: int) -> string {
+    return s.substr(0, from) + s.substr(to, -1);
+}
+
+pub class TextField extends View {
+    let text: string;
+    let placeholder: string;
+    let caret: int;         // a byte offset
+    let scroll_x: int;      // points of text scrolled out on the left
+    let on_change: func(string);
+    let on_submit: func(string);
+
+    func set_text(s: string) {
+        this.text = s;
+        this.caret = s.len();
+        this.invalidate();
+    }
+
+    func changed() {
+        this.invalidate();
+        let f = this.on_change;
+        if (f != nil) { f(this.text); }
+    }
+
+    override func measure() -> Size { return Size(w: 200, h: 28); }
+    override func focusable() -> bool { return true; }
+    override func cursor() -> int { return proto.CURSOR_TEXT; }
+
+    func caret_x(f: tx.Font) -> int { return this.text_width(f, this.text.substr(0, this.caret)); }
+
+    // Keep the caret inside the field
+    func follow(f: tx.Font) {
+        let inner = this.frame.w - 16;
+        let x = this.caret_x(f);
+        if (x - this.scroll_x > inner) { this.scroll_x = x - inner; }
+        if (x - this.scroll_x < 0) { this.scroll_x = x; }
+        if (this.scroll_x < 0) { this.scroll_x = 0; }
+    }
+
+    override func draw(p: Painter) {
+        let t = p.theme;
+        let w = this.frame.w;
+        let h = this.frame.h;
+        let focused = this.is_focused();
+        let border = t.border;
+        if (focused) { border = t.accent; }
+        p.bordered(0, 0, w, h, 6.0, t.control, border);
+        if (focused) { p.round_rect(0, 0, w, h, 6.0, t.accent, 40); p.round_rect(2, 2, w - 4, h - 4, 4.0, t.control, 255); }
+        let f = this.font(0, false);
+        this.follow(f);
+        let ty = (h - this.line_height(f)) / 2;
+        if (this.text == "" && !focused) {
+            p.text(f, 8, ty, t.secondary, this.placeholder);
+        } else {
+            p.text(f, 8 - this.scroll_x, ty, t.text, this.text);
+        }
+        if (focused) {
+            let cx = 8 + this.caret_x(f) - this.scroll_x;
+            p.fill(cx, ty, 1, this.line_height(f), t.accent);
+        }
+    }
+
+    override func pointer_down(button: int, x: int, y: int) -> bool {
+        if (button != 1) { return false; }
+        this.place_caret(x);
+        return true;
+    }
+
+    override func pointer_drag(x: int, y: int) { this.place_caret(x); }
+
+    // The caret goes to the character boundary nearest x
+    func place_caret(x: int) {
+        let f = this.font(0, false);
+        let want = x - 8 + this.scroll_x;
+        let best = 0;
+        let best_d = 1 << 30;
+        let i = 0;
+        while (true) {
+            let d = this.text_width(f, this.text.substr(0, i)) - want;
+            if (d < 0) { d = -d; }
+            if (d < best_d) { best_d = d; best = i; }
+            if (i >= this.text.len()) { break; }
+            i = step_forward(this.text, i);
+        }
+        if (best != this.caret) {
+            this.caret = best;
+            this.invalidate();
+        }
+    }
+
+    override func key_down(code: int, ch: int, mods: int) -> bool {
+        let s = this.text;
+        if (code == KEY_LEFT) { this.caret = step_back(s, this.caret); this.invalidate(); return true; }
+        if (code == KEY_RIGHT) {
+            if (this.caret < s.len()) { this.caret = step_forward(s, this.caret); }
+            this.invalidate();
+            return true;
+        }
+        if (code == KEY_HOME) { this.caret = 0; this.invalidate(); return true; }
+        if (code == KEY_END) { this.caret = s.len(); this.invalidate(); return true; }
+        if (code == KEY_BACKSPACE) {
+            if (this.caret > 0) {
+                let from = step_back(s, this.caret);
+                this.text = cut(s, from, this.caret);
+                this.caret = from;
+                this.changed();
+            }
+            return true;
+        }
+        if (code == KEY_DELETE) {
+            if (this.caret < s.len()) {
+                this.text = cut(s, this.caret, step_forward(s, this.caret));
+                this.changed();
+            }
+            return true;
+        }
+        if (code == KEY_ENTER) {
+            let f = this.on_submit;
+            if (f != nil) { f(this.text); }
+            return true;
+        }
+        if (ch >= 32 && ch != 127 && (mods & vc.MOD_CTRL) == 0 && (mods & vc.MOD_ALT) == 0) {
+            let add = utf8(ch);
+            this.text = s.substr(0, this.caret) + add + s.substr(this.caret, -1);
+            this.caret += add.len();
+            this.changed();
+            return true;
+        }
+        return false;
+    }
+}
+
+pub func text_field(placeholder: string, on_change: func(string)) -> TextField {
+    let t = new TextField();
+    t.placeholder = placeholder;
+    t.on_change = on_change;
+    return t;
+}
+
+// Moves its one child up and down: the child is as tall as it likes, the view shows part of it
+pub class ScrollView extends View {
+    let content: View;
+    let offset: int;
+
+    func set_content(v: View) {
+        if (this.content != nil) { this.remove(this.content); }
+        this.content = v;
+        this.add(v);
+    }
+
+    func content_height() -> int {
+        if (this.content == nil) { return 0; }
+        return max(this.frame.h, this.content.preferred().h);
+    }
+
+    func max_offset() -> int { return max(0, this.content_height() - this.frame.h); }
+
+    func scroll_to(y: int) {
+        let o = max(0, min(this.max_offset(), y));
+        if (o == this.offset) { return; }
+        this.offset = o;
+        this.needs_layout();
+        this.invalidate();
+    }
+
+    override func measure() -> Size {
+        if (this.content == nil) { return Size(w: 0, h: 0); }
+        return Size(w: this.content.preferred().w, h: 0);
+    }
+
+    override func layout() {
+        if (this.content == nil) { return; }
+        this.offset = max(0, min(this.max_offset(), this.offset));
+        this.content.set_frame(vc.rect(0, -this.offset, this.frame.w, this.content_height()));
+    }
+
+    override func scroll(dx: int, dy: int) -> bool {
+        if (this.max_offset() == 0) { return false; }
+        this.scroll_to(this.offset - dy * 40);
+        return true;
+    }
+
+    override func draw_over(p: Painter) {
+        let total = this.content_height();
+        if (total <= this.frame.h) { return; }
+        let h = max(24, this.frame.h * this.frame.h / total);
+        let y = (this.frame.h - h) * this.offset / max(1, total - this.frame.h);
+        p.round_rect(this.frame.w - 7, y + 2, 4, h - 4, 2.0, u32(0x000000), 90);
+    }
+}
+
+pub func scroll_view(content: View) -> ScrollView {
+    let s = new ScrollView();
+    s.set_content(content);
+    return s;
+}
+
+// Rows of text, one selected; draws only the rows on screen
+pub class ListView extends View {
+    let items: vector<string>;
+    let selected: int;
+    let row_h: int;
+    let offset: int;        // points scrolled
+    let on_select: func(int);
+    let plain: bool;        // no background of its own: a sidebar's list
+
+    func set_items(items: vector<string>) {
+        this.items = items;
+        if (this.selected >= items.len()) { this.selected = items.len() - 1; }
+        this.offset = max(0, min(this.max_offset(), this.offset));
+        this.invalidate();
+    }
+
+    func max_offset() -> int { return max(0, this.items.len() * this.row_h - this.frame.h); }
+
+    func select(i: int) {
+        if (this.items.len() == 0) { return; }
+        let n = max(0, min(this.items.len() - 1, i));
+        if (n != this.selected) {
+            this.invalidate_row(this.selected);
+            this.selected = n;
+            this.invalidate_row(n);
+        }
+        this.reveal(n);
+        let f = this.on_select;
+        if (f != nil) { f(n); }
+    }
+
+    // Scroll row i into view (once the list has a size)
+    func reveal(i: int) {
+        if (this.frame.h <= 0 || i < 0) { return; }
+        let top = i * this.row_h;
+        if (top < this.offset) { this.set_offset(top); }
+        if (top + this.row_h > this.offset + this.frame.h) { this.set_offset(top + this.row_h - this.frame.h); }
+    }
+
+    override func layout() {
+        this.offset = max(0, min(this.max_offset(), this.offset));
+        this.reveal(this.selected);
+    }
+
+    func invalidate_row(i: int) {
+        if (i < 0) { return; }
+        this.invalidate_rect(vc.rect(0, i * this.row_h - this.offset, this.frame.w, this.row_h));
+    }
+
+    func set_offset(o: int) {
+        let n = max(0, min(this.max_offset(), o));
+        if (n == this.offset) { return; }
+        this.offset = n;
+        this.invalidate();
+    }
+
+    override func measure() -> Size { return Size(w: 160, h: this.row_h * min(8, max(1, this.items.len()))); }
+    override func focusable() -> bool { return true; }
+
+    override func draw(p: Painter) {
+        let t = p.theme;
+        if (!this.plain) { p.fill(0, 0, this.frame.w, this.frame.h, t.control); }
+        let f = this.font(0, false);
+        let first = this.offset / this.row_h;
+        let last = min(this.items.len() - 1, (this.offset + this.frame.h) / this.row_h);
+        for (let i = first; i <= last; i += 1) {
+            let y = i * this.row_h - this.offset;
+            let fg = t.text;
+            if (i == this.selected) {
+                let bg = t.selection;
+                if (this.is_focused()) {
+                    bg = t.accent;
+                    fg = u32(0xffffff);
+                }
+                p.round_rect(4, y + 1, this.frame.w - 8, this.row_h - 2, 5.0, bg, 255);
+            }
+            p.text(f, 12, y + (this.row_h - this.line_height(f)) / 2, fg, this.items[i]);
+        }
+    }
+
+    override func focus_changed(on: bool) { this.invalidate_row(this.selected); }
+
+    override func pointer_down(button: int, x: int, y: int) -> bool {
+        if (button != 1) { return false; }
+        let i = (y + this.offset) / this.row_h;
+        if (i < this.items.len()) { this.select(i); }
+        return true;
+    }
+
+    override func key_down(code: int, ch: int, mods: int) -> bool {
+        let page = max(1, this.frame.h / this.row_h - 1);
+        if (code == KEY_UP) { this.select(this.selected - 1); return true; }
+        if (code == KEY_DOWN) { this.select(this.selected + 1); return true; }
+        if (code == KEY_PAGE_UP) { this.select(this.selected - page); return true; }
+        if (code == KEY_PAGE_DOWN) { this.select(this.selected + page); return true; }
+        if (code == KEY_HOME) { this.select(0); return true; }
+        if (code == KEY_END) { this.select(this.items.len() - 1); return true; }
+        return false;
+    }
+
+    override func scroll(dx: int, dy: int) -> bool {
+        if (this.max_offset() == 0) { return false; }
+        this.set_offset(this.offset - dy * 40);
+        return true;
+    }
+}
+
+pub func list(items: vector<string>, on_select: func(int)) -> ListView {
+    let l = new ListView();
+    l.items = items;
+    l.row_h = 24;
+    l.selected = -1;
+    l.on_select = on_select;
+    return l;
+}

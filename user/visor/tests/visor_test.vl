@@ -1,0 +1,98 @@
+// Tests of Visor's core without a window server: dirty regions and the run loop.
+
+import os;
+import sys;
+import visor.core as vc;
+
+class Counts {
+    let once: int;
+    let ticks: int;
+    let canceled: int;
+    let piped: string;
+}
+
+func fail(what: string) {
+    eprintln(f"visor_test: FAIL {what}");
+    os.exit(1);
+}
+
+func check(ok: bool, what: string) {
+    if (!ok) { fail(what); }
+}
+
+func test_rects() {
+    let a = vc.rect(0, 0, 10, 10);
+    let b = vc.rect(5, 5, 10, 10);
+    let i = a.intersect(b);
+    check(i.x == 5 && i.y == 5 && i.w == 5 && i.h == 5, "intersect");
+    let u = a.union(b);
+    check(u.x == 0 && u.w == 15 && u.h == 15, "union");
+    check(a.intersect(vc.rect(20, 20, 5, 5)).empty(), "disjoint");
+    check(a.contains(9, 9) && !a.contains(10, 0), "contains");
+}
+
+func test_region() {
+    let r = new vc.Region();
+    check(r.empty(), "region starts empty");
+    // Two small changes far apart stay two rectangles
+    r.add(vc.rect(0, 0, 10, 10));
+    r.add(vc.rect(500, 400, 10, 10));
+    check(r.rects.len() == 2, "far rects stay apart");
+    // One overlapping the first merges with it
+    r.add(vc.rect(5, 5, 10, 10));
+    check(r.rects.len() == 2, "overlap merges");
+    let b = r.bounds();
+    check(b.x == 0 && b.y == 0 && b.w == 510 && b.h == 410, "bounds");
+    // Neighbours merge when little is wasted
+    let n = new vc.Region();
+    n.add(vc.rect(0, 0, 100, 20));
+    n.add(vc.rect(0, 20, 100, 20));
+    check(n.rects.len() == 1 && n.rects[0].h == 40, "adjacent merge");
+    // Too many: one bounding rectangle
+    let m = new vc.Region();
+    for (let k = 0; k < 6; k += 1) { m.add(vc.rect(k * 200, k * 150, 4, 4)); }
+    check(m.rects.len() <= vc.REGION_MAX, "region capped");
+    let mb = m.bounds();
+    check(mb.x == 0 && mb.w == 1004, "capped bounds");
+    m.add(vc.rect(0, 0, 0, 5));
+    m.clear();
+    check(m.empty(), "clear");
+}
+
+func test_loop() {
+    let loop = vc.new_loop();
+    let c = new Counts();
+    let t0 = sys.monotonic_ns();
+    loop.after(20, func() { c.once += 1; });
+    let tick = loop.every(5, func() { c.ticks += 1; });
+    let doomed = loop.after(10, func() { c.canceled += 1; });
+    loop.cancel(doomed);
+    loop.after(60, func() {
+        loop.cancel(tick);
+        loop.quit();
+    });
+    // A watched pipe: its callback reads what was written by a timer
+    let rd, wr, perr = os.pipe();
+    check(perr == nil, "pipe");
+    let wid = loop.watch(rd.fd(), sys.POLLIN, func(events: int) {
+        let s, _ = rd.read(64);
+        c.piped += s;
+    });
+    loop.after(30, func() { let _ = wr.write("ping"); });
+    let err = loop.run();
+    check(err == nil, "loop runs");
+    loop.cancel(wid);
+    let ms = (sys.monotonic_ns() - t0) / 1000000;
+    check(c.once == 1, "after fires once");
+    check(c.canceled == 0, "canceled timer stays quiet");
+    check(c.ticks >= 5 && c.ticks <= 13, f"every ticks ({c.ticks})");
+    check(c.piped == "ping", f"watch reads ({c.piped})");
+    check(ms >= 55 && ms < 2000, f"loop time ({ms} ms)");
+}
+
+func main() {
+    test_rects();
+    test_region();
+    test_loop();
+    println("[TEST] visor_test: PASS (rects, regions, timers, watches)");
+}

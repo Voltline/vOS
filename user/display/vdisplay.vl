@@ -293,6 +293,8 @@ class Window {
     let frame_requests: vector<int>;   // callbacks of the next commit
     let frame_waiting: vector<int>;    // callbacks of committed content, done at the next frame
     let menus: string;                 // for the menu bar, from WINDOW_SET_MENUS
+    let full: bool;                    // STYLE_FULL_CONTENT: the content fills the frame
+    let drags: vector<Rect>;           // its drag regions, in buffer pixels (empty: the title strip)
     let open_t: f64;                   // 0..1 open fade-in animation progress
     let ghost_hide: bool;              // a Ghost stands in for it until the ghost lands
 
@@ -308,15 +310,37 @@ class Window {
         return this.m.scale / this.bscale;
     }
 
+    // Rows the title bar adds above the content: none for frameless roles and full-size content
+    func bar() -> int {
+        if (!this.normal() || this.full) { return 0; }
+        return this.m.title;
+    }
+
     // The frame: the title bar and the content below it
     func outer() -> Rect {
-        if (!this.normal()) { return Rect(x: this.x, y: this.y, w: this.width, h: this.height); }
-        return Rect(x: this.x, y: this.y, w: this.width, h: this.height + this.m.title);
+        return Rect(x: this.x, y: this.y, w: this.width, h: this.height + this.bar());
     }
 
     func content() -> Rect {
-        if (!this.normal()) { return Rect(x: this.x, y: this.y, w: this.width, h: this.height); }
-        return Rect(x: this.x, y: this.y + this.m.title, w: this.width, h: this.height);
+        return Rect(x: this.x, y: this.y + this.bar(), w: this.width, h: this.height);
+    }
+
+    // Where the title bar's picture (frame) is drawn: the rows above the content, or for
+    // full-size content its top strip, the content with the buttons over it
+    func strip_end() -> int {
+        if (!this.normal()) { return this.y; }
+        return this.y + this.m.title;
+    }
+
+    // A press here moves the window: the title strip, or the regions the program declared
+    func in_drag(px: int, py: int) -> bool {
+        let o = this.outer();
+        if (this.drags.len() == 0) { return py < o.y + this.m.title; }
+        let k = this.factor();
+        for r in this.drags {
+            if (Rect(x: o.x + r.x * k, y: o.y + r.y * k, w: r.w * k, h: r.h * k).contains(px, py)) { return true; }
+        }
+        return false;
     }
 
     // What the window covers completely: the frame without the rows of its rounded corners,
@@ -343,13 +367,14 @@ class Window {
         let band = Rect(x: o.x - this.m.resize, y: o.y - this.m.resize, w: o.w + 2 * this.m.resize, h: o.h + 2 * this.m.resize);
         if (!band.contains(px, py)) { return AREA_NONE; }
         if (!o.contains(px, py)) { return AREA_EDGE; }
-        if (this.content().contains(px, py)) { return AREA_CONTENT; }
+        if (!this.full && this.content().contains(px, py)) { return AREA_CONTENT; }
         let r = this.m.button / 2 + 2;
         for (let i = 0; i < 3; i += 1) {
             let dx = px - (o.x + this.m.button_x + i * this.m.button_step);
             let dy = py - (o.y + this.m.title / 2);
             if (dx * dx + dy * dy <= r * r) { return AREA_CLOSE + i; }
         }
+        if (this.full && !this.in_drag(px, py)) { return AREA_CONTENT; }
         return AREA_TITLE;
     }
 
@@ -1206,6 +1231,25 @@ class Server {
             win.x = sx;
             win.y = sy;
             if (win.mapped) { this.place_panel(win); this.add_damage(win.bounds()); }
+        } else if (r.opcode == proto.WINDOW_SET_STYLE) {
+            let flags = r.next_int();
+            if (r.bad || (flags & ~proto.STYLE_FULL_CONTENT) != 0) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad style"); return; }
+            if (win.mapped) { c.error(obj, proto.ERR_INVALID_REQUEST, "the style must be set before the window is shown"); return; }
+            win.full = (flags & proto.STYLE_FULL_CONTENT) != 0;
+            win.frame_dirty = true;
+        } else if (r.opcode == proto.WINDOW_SET_DRAG_REGIONS) {
+            let n = r.next_int();
+            if (r.bad || n < 0 || n > proto.DRAG_REGIONS_MAX) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad drag regions"); return; }
+            let regions = vector<Rect>();
+            for (let i = 0; i < n; i += 1) {
+                let x = r.next_int();
+                let y = r.next_int();
+                let w = r.next_int();
+                let h = r.next_int();
+                if (r.bad || w < 0 || h < 0) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad drag region"); return; }
+                regions.push(Rect(x: x, y: y, w: w, h: h));
+            }
+            win.drags = regions;
         } else if (r.opcode == proto.WINDOW_SET_MENUS) {
             let text = r.next_text();
             if (r.bad) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad menus"); return; }
@@ -1311,7 +1355,7 @@ class Server {
         this.cascade += 1;
         let a = this.work;
         win.x = max(a.x, min(a.x + 52 * this.m.scale + step, a.x + a.w - w));
-        win.y = max(a.y, min(a.y + 34 * this.m.scale + step, a.y + a.h - h - this.m.title));
+        win.y = max(a.y, min(a.y + 34 * this.m.scale + step, a.y + a.h - h - win.bar()));
         c.windows[id] = win;
         this.handles[win.handle] = win;
     }
@@ -1379,6 +1423,7 @@ class Server {
         if (win.attached < 0) { return; }
         let b = c.buffers[win.attached];
         win.attached = -1;
+        if (win.full) { win.frame_dirty = true; } // Its top strip is drawn from the content
         let shown = win.mapped && !win.minimized;
         let f = win.factor();
         let bw = b.width * f;       // its size on the screen
@@ -1658,7 +1703,7 @@ class Server {
             win.x = this.work.x;
             win.y = this.work.y;
             w = this.work.w;
-            h = max(this.m.min_h, this.work.h - this.m.title);
+            h = max(this.m.min_h, this.work.h - win.bar());
         }
         this.add_damage(win.bounds());
         if (g != nil) {
@@ -1668,7 +1713,7 @@ class Server {
             let tpad = oo.y - ob.y;
             let rpad = ob.x + ob.w - (oo.x + oo.w);
             let bpad = ob.y + ob.h - (oo.y + oo.h);
-            g.to = Rect(x: win.x - lpad, y: win.y - tpad, w: w + lpad + rpad, h: h + this.m.title + tpad + bpad);
+            g.to = Rect(x: win.x - lpad, y: win.y - tpad, w: w + lpad + rpad, h: h + win.bar() + tpad + bpad);
             g.dur = 0.30;
             g.curve = anim.decelerate();
             g.reveal = win;
@@ -2432,7 +2477,7 @@ class Server {
             let drow = (y - b.y) * b.w - b.x;
             for (let x = o.x; x < o.x + o.w; x += 1) {
                 let p: u32 = 0;
-                if (win.normal() && y < cr.y) { p = win.frame[(y - o.y) * o.w + x - o.x] | u32(0xff000000); }
+                if (win.normal() && y < win.strip_end()) { p = win.frame[(y - o.y) * o.w + x - o.x] | u32(0xff000000); }
                 else if (win.alpha) { p = win.pixels[(y - cr.y) * win.width + x - cr.x]; }
                 else { p = win.pixels[(y - cr.y) * win.width + x - cr.x] | u32(0xff000000); }
                 if (cy >= 0) {
@@ -3437,6 +3482,7 @@ class Server {
         if (normal && win.frame_dirty) { this.build_frame(win); }
         let w = this.width;
         let cr = win.content();
+        let strip = win.strip_end();
         let fading = (win.open_t > 0.0 && win.open_t < 1.0);
         let fade_k = 256;
         let pre_row = vector<u32>(0, u32(0));
@@ -3465,7 +3511,7 @@ class Server {
                     if (rx >= v.x && rx < v.x + v.w) { saved[this.m.radius + i] = this.back[row + rx]; }
                 }
             }
-            if (normal && y < cr.y) {
+            if (normal && y < strip) {
                 this.back.span(row + v.x, v.w).copy_from(win.frame.span((y - o.y) * o.w + v.x - o.x, v.w));
             } else if (win.alpha) {
                 let src = (y - cr.y) * win.width - cr.x;
@@ -3484,7 +3530,7 @@ class Server {
                 continue;
             }
             // A hairline edge around the content
-            if (y >= cr.y) {
+            if (y >= strip) {
                 if (o.x >= v.x) { this.back[row + o.x] = shade(this.back[row + o.x], 48); }
                 if (o.x + o.w - 1 < v.x + v.w) { this.back[row + o.x + o.w - 1] = shade(this.back[row + o.x + o.w - 1], 48); }
                 if (y == o.y + o.h - 1) {
@@ -3515,6 +3561,22 @@ class Server {
         let fw = win.width;
         if (win.frame.len() != fw * this.m.title) { win.frame = vector<u32>(fw * this.m.title, u32(0)); }
         let focused = this.focus == win;
+        if (win.full) {
+            // Full-size content: its own top rows (over the bar colour if translucent), the
+            // buttons on them, and no title
+            for (let y = 0; y < this.m.title; y += 1) {
+                let dst = win.frame.span(y * fw, fw);
+                if (y >= win.height || win.pixels.len() < (y + 1) * fw) { dst.fill(COLOR_TITLE); continue; }
+                if (win.alpha) {
+                    for (let x = 0; x < fw; x += 1) { dst[x] = over(win.pixels[y * fw + x], COLOR_TITLE); }
+                } else {
+                    dst.copy_from(win.pixels.span(y * fw, fw));
+                }
+            }
+            this.draw_buttons(win, focused);
+            win.frame_dirty = false;
+            return;
+        }
         for (let y = 0; y < this.m.title; y += 1) {
             let color = COLOR_TITLE;
             if (focused) { color = mix(COLOR_TITLE_BOTTOM, COLOR_TITLE_TOP, y * 256 / (this.m.title - 1)); }
@@ -3530,17 +3592,7 @@ class Server {
             win.frame[y * fw] = shade(win.frame[y * fw], 40);
             win.frame[y * fw + fw - 1] = shade(win.frame[y * fw + fw - 1], 40);
         }
-        let fills: vector<u32> = [u32(0xff5f57), u32(0xfebc2e), u32(0x28c840)];
-        let edges: vector<u32> = [u32(0xe0443e), u32(0xdea123), u32(0x1aab29)];
-        let marks: vector<u32> = [u32(0x4d0000), u32(0x995700), u32(0x006500)];
-        for (let i = 0; i < 3; i += 1) {
-            let fill = COLOR_OFF;
-            let edge = COLOR_OFF_EDGE;
-            if (focused || win.hot) { fill = fills[i]; edge = edges[i]; }
-            let cx = this.m.button_x + i * this.m.button_step;
-            this.draw_button(win.frame, fw, cx, this.m.title / 2, fill, edge);
-            if (win.hot) { draw_mark(win.frame, fw, cx, this.m.title / 2, i, marks[i], this.m.scale); }
-        }
+        this.draw_buttons(win, focused);
         // The title, centred on the bar, clear of the buttons, shortened with an ellipsis
         let left = this.m.button_x + 2 * this.m.button_step + this.m.button / 2 + 10;
         let room = fw - 2 * left;
@@ -3569,6 +3621,22 @@ class Server {
     }
 
     // A round button of diameter BUTTON centred on (cx, cy), anti-aliased, with a darker rim
+    // Close, minimize, and zoom on the title bar's picture
+    func draw_buttons(win: Window, focused: bool) {
+        let fw = win.width;
+        let fills: vector<u32> = [u32(0xff5f57), u32(0xfebc2e), u32(0x28c840)];
+        let edges: vector<u32> = [u32(0xe0443e), u32(0xdea123), u32(0x1aab29)];
+        let marks: vector<u32> = [u32(0x4d0000), u32(0x995700), u32(0x006500)];
+        for (let i = 0; i < 3; i += 1) {
+            let fill = COLOR_OFF;
+            let edge = COLOR_OFF_EDGE;
+            if (focused || win.hot) { fill = fills[i]; edge = edges[i]; }
+            let cx = this.m.button_x + i * this.m.button_step;
+            this.draw_button(win.frame, fw, cx, this.m.title / 2, fill, edge);
+            if (win.hot) { draw_mark(win.frame, fw, cx, this.m.title / 2, i, marks[i], this.m.scale); }
+        }
+    }
+
     func draw_button(canvas: vector<u32>, cw: int, cx: int, cy: int, fill: u32, edge: u32) {
         let r = f64(this.m.button) / 2.0;
         for (let y = cy - this.m.button / 2 - 1; y <= cy + this.m.button / 2; y += 1) {

@@ -73,6 +73,14 @@ pub const WINDOW_SET_MENUS = 12;    // the program's menus for the menu bar, one
                                     // menu title TAB item label TAB item id (label "-": a separator)
 pub const WINDOW_SET_ANCHOR = 13;   // parent window id, rel_x, rel_y: anchors a ROLE_MENU relative
                                     // to parent's content origin and clamps/flips on screen
+pub const WINDOW_SET_STYLE = 14;    // flags (STYLE_*), before the window is first shown
+pub const WINDOW_SET_DRAG_REGIONS = 15; // count, then x, y, width, height of each, in buffer
+                                    // pixels: where a press moves the window (STYLE_FULL_CONTENT)
+
+// Window style flags
+pub const STYLE_FULL_CONTENT = 1;   // the content fills the frame, title bar included: the server
+                                    // draws only the three buttons over it
+pub const DRAG_REGIONS_MAX = 16;
 
 // Window roles. The shell's bars have no frame, stay above other windows, never take the
 // keyboard, and keep normal windows out of the screen edge they sit on.

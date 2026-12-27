@@ -28,6 +28,7 @@ enum {
     BUFFER_DESTROY = 0,
     WINDOW_DESTROY = 0, WINDOW_ATTACH = 1, WINDOW_DAMAGE = 2, WINDOW_FRAME = 3, WINDOW_COMMIT = 4,
     WINDOW_SET_TITLE = 5, WINDOW_SET_APP_ID = 7, WINDOW_SET_CURSOR = 8, WINDOW_MINIMIZE = 9,
+    WINDOW_SET_STYLE = 14, WINDOW_SET_DRAG_REGIONS = 15, DRAG_REGIONS_MAX = 16,
     CONFIGURE = 0, CLOSE = 1, FOCUS = 2, POINTER_ENTER = 3, POINTER_LEAVE = 4, POINTER_MOTION = 5,
     POINTER_BUTTON = 6, SCROLL = 7, KEY = 8,
     START_DRAG = 12, DRAG_SET_DATA = 13, DRAG_ACCEPT = 14, DRAG_FINISH = 15,
@@ -587,6 +588,28 @@ int vd_set_cursor(vd_window *w, int shape)
     struct message m;
     begin(&m, w->id, WINDOW_SET_CURSOR);
     put(&m, shape);
+    return send_message(w->conn, &m, -1);
+}
+
+int vd_set_style(vd_window *w, int flags)
+{
+    struct message m;
+    begin(&m, w->id, WINDOW_SET_STYLE);
+    put(&m, flags);
+    return send_message(w->conn, &m, -1);
+}
+
+int vd_set_drag_regions(vd_window *w, const int *rects, int count)
+{
+    if (count < 0 || count > DRAG_REGIONS_MAX) {
+        return -1;
+    }
+    struct message m;
+    begin(&m, w->id, WINDOW_SET_DRAG_REGIONS);
+    put(&m, count);
+    for (int i = 0; i < 4 * count; i++) {
+        put(&m, rects[i]);
+    }
     return send_message(w->conn, &m, -1);
 }
 
