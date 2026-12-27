@@ -11,6 +11,9 @@ import display;
 import proto;
 import text;
 import paint;
+import vector;
+import vicon;
+import image;
 
 // vsession (docs/display-protocol.md, "Sessions"), on object 1
 const SESS_LIST_USERS = 0;
@@ -51,6 +54,7 @@ class Greeter {
     let win: display.Window;
     let sess: int;                  // the vsession socket, or -1
     let users: vector<User>;
+    let pics: map<string, vector<u32>>;     // user pictures drawn at a size, by "name@size"
     let incoming: vector<User>;     // while LIST_USERS answers
     let selected: int;
     let locked: string;             // the user whose session is locked, or ""
@@ -125,6 +129,7 @@ class Greeter {
             let previous = "";
             if (this.selected >= 0 && this.selected < this.users.len()) { previous = this.users[this.selected].name; }
             this.users = this.incoming;
+            this.pics = map<string, vector<u32>>();     // a picture may have changed
             this.incoming = [];
             this.selected = this.pick(previous);
             return true;
@@ -284,6 +289,36 @@ class Greeter {
     func avatar_row(w: int, n: int) -> int { return (w - (n * AVATAR + (n - 1) * 40)) / 2; }
     func avatar_y(h: int) -> int { return h / 2 - 10; }
 
+    // A user's picture, `side` pixels across and cut to a disc: their own (a PNG or a .vicon in
+    // PICTURE_DIR), else one of the system's pictures picked by name; empty if none can be drawn
+    func picture(name: string, side: int) -> vector<u32> {
+        let key = f"{name}@{side}";
+        if (this.pics.contains(key)) { return this.pics[key]; }
+        let px = vector<u32>();
+        let own_png = f"{PICTURE_DIR}/{name}.png";
+        let own_icon = f"{PICTURE_DIR}/{name}.vicon";
+        let img, err = image.load_rgba(own_png);
+        if (err == nil && img.w > 0 && img.h > 0) {
+            px = image.cover(img, side, side);
+        } else {
+            let path = own_icon;
+            let _st, se = os.stat(path);
+            if (se != nil) { path = default_picture(name); }
+            if (path.len() > 0) {
+                let ic, ie = vicon.load(path);
+                if (ie == nil) { px = ic.render(side, false); }
+            }
+        }
+        if (px.len() > 0) {
+            // Cut to the disc, anti-aliased
+            let disc = new vector.Path();
+            disc.circle(f64(side) / 2.0, f64(side) / 2.0, f64(side) / 2.0);
+            vector.clip_to(px, side, side, vector.coverage(disc, vector.identity(), side, side));
+        }
+        this.pics[key] = px;
+        return px;
+    }
+
     func draw() -> error {
         let k = this.conn.scale;
         let w = this.win.width / k;
@@ -310,9 +345,18 @@ class Greeter {
             let alpha = 255;
             if (shown[i] != this.selected) { alpha = 150; }
             c.disc(cx, cy + 2.0, r + 1.0, u32(0x000000), 50);
-            c.disc(cx, cy, r, avatar_color(u.name), alpha);
-            c.ring(cx, cy, r, 1.5, u32(WHITE), alpha / 4);
+            let pic = this.picture(u.name, size * k);
+            if (pic.len() > 0) {
+                let px0 = int((cx - r) * f64(k) + 0.5);
+                let py0 = int((cy - r) * f64(k) + 0.5);
+                vector.compose(c.px, c.w, c.h, pic, size * k, size * k, px0, py0, alpha + (alpha >> 7));
+                c.ring(cx, cy, r, 1.5, u32(WHITE), alpha / 4);
+            } else {
+                c.disc(cx, cy, r, avatar_color(u.name), alpha);
+                c.ring(cx, cy, r, 1.5, u32(WHITE), alpha / 4);
+            }
             let letter = initial_of(u.full_name);
+            if (pic.len() > 0) { letter = ""; }
             let lx = int(cx) - c.text_width(this.initial, letter) / 2;
             let ly = int(cy) - c.line_height(this.initial) / 2;
             if (shown[i] == this.selected) { let _ = c.text(this.initial, lx, ly, u32(WHITE), 255, letter); }
@@ -439,6 +483,24 @@ func capitalized(s: string) -> string {
 }
 
 // The first letter of a name, as a capital
+// Where users' own pictures are kept (set by System Settings through vsession), and the
+// system's set to choose from
+const PICTURE_DIR = "/var/lib/vos/users";
+const PICTURE_SET = "/usr/share/vos/pictures";
+
+// The system picture a user without their own gets: one of the set, the same one every time
+func default_picture(name: string) -> string {
+    let set = vector<string>();
+    set.push("dusk"); set.push("planet"); set.push("leaf"); set.push("flower");
+    set.push("wave"); set.push("plane"); set.push("cube"); set.push("night");
+    let h = 0;
+    for (let i = 0; i < name.len(); i += 1) { h = (h * 31 + int(name[i])) % 65521; }
+    let path = f"{PICTURE_SET}/{set[h % set.len()]}.vicon";
+    let _st, err = os.stat(path);
+    if (err != nil) { return ""; }
+    return path;
+}
+
 func initial_of(name: string) -> string {
     if (name.len() == 0) { return "?"; }
     let c = int(name.bytes()[0]);
@@ -491,6 +553,7 @@ func cosine(a: f64) -> f64 { let v: f64 = 0.0; unsafe { v = cos(a); } return v; 
 func start() -> error {
     let conn = try display.connect();
     let g = new Greeter();
+    g.pics = map<string, vector<u32>>();
     g.conn = conn;
     let k = conn.scale;
     g.clock = try text.open(text.SANS_BOLD, 84 * k);

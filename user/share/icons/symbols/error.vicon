@@ -1,0 +1,7 @@
+vicon 1
+# Symbol: error (drawn in one colour, chosen when it is drawn)
+grid 24
+circle 12 12 9
+  stroke 1.75 #000
+path M8.8 8.8 L15.2 15.2 M15.2 8.8 L8.8 15.2
+  stroke 1.75 #000

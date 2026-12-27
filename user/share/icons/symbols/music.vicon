@@ -1,0 +1,9 @@
+vicon 1
+# Symbol: music (drawn in one colour, chosen when it is drawn)
+grid 24
+path M9 17.5 L9 5 L19 3 L19 15.5
+  stroke 1.75 #000
+circle 6.8 17.5 2.4
+  fill #000
+circle 16.8 15.5 2.4
+  fill #000

@@ -1,0 +1,9 @@
+vicon 1
+# Symbol: picture (drawn in one colour, chosen when it is drawn)
+grid 24
+path M5.5 4.5 L18.5 4.5 Q21 4.5 21 7 L21 17 Q21 19.5 18.5 19.5 L5.5 19.5 Q3 19.5 3 17 L3 7 Q3 4.5 5.5 4.5 Z
+  stroke 1.75 #000
+path M3.5 17 L9 11.5 L13 15.5 L15.5 13 L20.5 18
+  stroke 1.75 #000
+circle 15.5 9 1.6
+  fill #000

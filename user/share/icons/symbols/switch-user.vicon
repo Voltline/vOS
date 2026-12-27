@@ -1,0 +1,9 @@
+vicon 1
+# Symbol: switch-user (drawn in one colour, chosen when it is drawn)
+grid 24
+circle 9 8 3.5
+  stroke 1.75 #000
+path M3 19 Q3 13.5 9 13.5 Q12 13.5 13.5 15
+  stroke 1.75 #000
+path M15.5 7 L21 7 M18.5 4.5 L21 7 L18.5 9.5 M21 14 L15.5 14 M18 11.5 L15.5 14 L18 16.5
+  stroke 1.75 #000

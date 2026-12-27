@@ -13,7 +13,8 @@
 // Shapes: rect x y w h [r], squircle x y w h r, circle cx cy r, ellipse cx cy rx ry,
 // hole cx cy r (a circle wound backwards, to cut a hole), path <SVG path data>.
 // Attributes: fill <paint>, dark <paint> (the fill in the dark appearance), stroke <w> <paint>,
-// shadow <dx> <dy> <blur> <colour>, opacity <0..1>, clip (keep the layer inside the tile).
+// shadow <dx> <dy> <blur> <colour>, opacity <0..1>, clip (keep the layer inside the tile, or
+// inside the first shape when there is no tile).
 // Paints: #rgb, #rrggbb, #rrggbbaa; linear x0 y0 x1 y1 <stops>; radial cx cy r <stops>, where
 // stops are colours spread evenly, or off:colour pairs (off 0..1). `#` after a space starts a
 // comment.
@@ -62,6 +63,19 @@ pub class Icon {
         let px = vector<u32>(size * size, u32(0));
         this.draw(px, size, size, 0.0, 0.0, f64(size), dark);
         return px;
+    }
+
+    // Draws a symbol: every layer in one colour (straight ARGB; its alpha scales the layers'),
+    // with no shadows, for toolbar, menu and sidebar glyphs
+    func draw_tint(px: vector<u32>, cw: int, ch: int, x: f64, y: f64, side: f64, color: u32) {
+        let s = side / this.grid;
+        let xf = vector.xform(s, x, y);
+        let ink = vector.solid(color);
+        for (let i = 0; i < this.layers.len(); i += 1) {
+            let l = this.layers[i];
+            if (l.fill != nil) { vector.fill_alpha(px, cw, ch, l.path, xf, ink, l.opacity); }
+            if (l.stroke != nil) { vector.stroke(px, cw, ch, l.path, xf, l.stroke_w, ink, l.opacity); }
+        }
     }
 
     // Draws the icon into a canvas of cw x ch pixels with its top left at (x, y), side `side`
@@ -356,6 +370,8 @@ pub func parse(src: string) -> (Icon, error) {
             return nil, error(f"vicon: line {n + 1}: unknown word {k}");
         }
     }
+    // Without a tile, `clip` keeps a layer inside the first shape (a user picture's disc)
+    if (icon.tile == nil && icon.layers.len() > 0) { icon.tile = icon.layers[0].path; }
     return icon, nil;
 }
 
@@ -391,6 +407,59 @@ pub func find(name: string, own: string) -> string {
     return "";
 }
 
+// The file of a symbol (a one-colour glyph on a 24 grid), "" if there is none of that name
+pub func symbol(name: string) -> string {
+    let p = f"{ICON_DIR}/symbols/{name}.vicon";
+    if (exists(p)) { return p; }
+    return "";
+}
+
+func lower(s: string) -> string {
+    let out = "";
+    for (let i = 0; i < s.len(); i += 1) {
+        let c = int(s[i]);
+        if (c >= 65 && c <= 90) { out = out + "abcdefghijklmnopqrstuvwxyz".substr(c - 65, 1); } else { out = out + s.substr(i, 1); }
+    }
+    return out;
+}
+
+// The name of the icon for a file or folder in Files and on the desktop: `path` is its full
+// path and `home` the user's home folder. Bundles (`.app`) are left to the caller, which shows
+// the bundle's own icon.
+pub func file_kind(path: string, is_dir: bool, is_exec: bool, home: string) -> string {
+    let base = path;
+    let slash = -1;
+    for (let i = 0; i < path.len(); i += 1) { if (int(path[i]) == 47) { slash = i; } }
+    if (slash >= 0) { base = path.substr(slash + 1, path.len() - slash - 1); }
+    if (is_dir) {
+        if (path == home) { return "folder-home"; }
+        let parent = "";
+        if (slash > 0) { parent = path.substr(0, slash); }
+        if (parent == home) {
+            if (base == "Desktop") { return "folder-desktop"; }
+            if (base == "Documents") { return "folder-documents"; }
+            if (base == "Downloads") { return "folder-downloads"; }
+            if (base == "Pictures") { return "folder-pictures"; }
+            if (base == ".Trash") { return "trash"; }
+        }
+        return "folder";
+    }
+    let ext = "";
+    let dot = -1;
+    for (let i = 0; i < base.len(); i += 1) { if (int(base[i]) == 46) { dot = i; } }
+    if (dot > 0) { ext = lower(base.substr(dot + 1, base.len() - dot - 1)); }
+    if (ext == "vl") { return "code-vl"; }
+    if (ext == "c" || ext == "h" || ext == "cc" || ext == "cpp" || ext == "hpp") { return "code-c"; }
+    if (ext == "vsl" || ext == "glsl" || ext == "frag" || ext == "vert") { return "code-shader"; }
+    if (ext == "sh" || ext == "bash" || ext == "zsh") { return "code-script"; }
+    if (ext == "py" || ext == "js" || ext == "rs" || ext == "go" || ext == "s" || ext == "S" || ext == "mk" || base == "Makefile") { return "code"; }
+    if (ext == "png" || ext == "bmp" || ext == "ppm" || ext == "jpg" || ext == "jpeg" || ext == "gif" || ext == "vicon") { return "image"; }
+    if (ext == "tar" || ext == "gz" || ext == "tgz" || ext == "zip" || ext == "xz" || ext == "zst" || ext == "bz2") { return "archive"; }
+    if (ext == "img" || ext == "iso") { return "disk"; }
+    if (is_exec) { return "executable"; }
+    return "text";
+}
+
 // Drawn icons by file, size and appearance; parsed icons by file
 pub class Cache {
     let icons: map<string, Icon>;
@@ -417,6 +486,23 @@ pub class Cache {
         let ic = this.icon(path);
         let px = vector<u32>();
         if (ic != nil) { px = ic.render(size, dark); }
+        this.pixels[key] = px;
+        return px;
+    }
+
+    // A symbol size x size in one colour (straight ARGB), premultiplied; empty if missing
+    func symbol(name: string, size: int, color: u32) -> vector<u32> {
+        let key = f"sym:{name}@{size}:{color}";
+        if (this.pixels.contains(key)) { return this.pixels[key]; }
+        let px = vector<u32>();
+        let path = symbol(name);
+        if (path.len() > 0) {
+            let ic = this.icon(path);
+            if (ic != nil) {
+                px = vector<u32>(size * size, u32(0));
+                ic.draw_tint(px, size, size, 0.0, 0.0, f64(size), color);
+            }
+        }
         this.pixels[key] = px;
         return px;
     }

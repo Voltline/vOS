@@ -1,0 +1,12 @@
+vicon 1
+# User picture: Dusk: hills under a low sun
+circle 512 512 512
+  fill linear 0 0 0 1024 #ffb47a #c8577a
+circle 512 600 170
+  fill radial 512 600 170 #fff4c4 #ffd36a
+path M0 700 Q200 560 420 650 Q620 730 1024 600 L1024 1024 L0 1024 Z
+  fill linear 0 560 0 1024 #8a4a8f #4a2a66
+  clip
+path M0 820 Q300 700 560 790 Q800 860 1024 760 L1024 1024 L0 1024 Z
+  fill linear 0 700 0 1024 #5a3380 #2d1a4a
+  clip

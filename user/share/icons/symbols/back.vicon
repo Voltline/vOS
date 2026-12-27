@@ -1,0 +1,5 @@
+vicon 1
+# Symbol: back (drawn in one colour, chosen when it is drawn)
+grid 24
+path M15 5 L8 12 L15 19
+  stroke 1.75 #000

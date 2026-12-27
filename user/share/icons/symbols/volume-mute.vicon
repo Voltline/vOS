@@ -1,0 +1,7 @@
+vicon 1
+# Symbol: volume-mute (drawn in one colour, chosen when it is drawn)
+grid 24
+path M4 9.5 L7.5 9.5 L12 5.5 L12 18.5 L7.5 14.5 L4 14.5 Z
+  stroke 1.75 #000
+path M15.5 9.5 L20.5 14.5 M20.5 9.5 L15.5 14.5
+  stroke 1.75 #000

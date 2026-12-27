@@ -1,0 +1,10 @@
+vicon 1
+# User picture: Cube: a lit orange cube
+circle 512 512 512
+  fill linear 0 0 0 1024 #3b4590 #151a44
+path M290 400 L512 528 L512 800 L290 672 Z
+  fill linear 290 0 512 0 #e8742c #c24e18
+path M512 528 L734 400 L734 672 L512 800 Z
+  fill linear 512 0 734 0 #f58a3a #d85f1e
+path M512 272 L734 400 L512 528 L290 400 Z
+  fill linear 0 272 0 528 #ffd29a #ffae5c

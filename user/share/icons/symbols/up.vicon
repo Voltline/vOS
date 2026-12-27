@@ -1,0 +1,5 @@
+vicon 1
+# Symbol: up (drawn in one colour, chosen when it is drawn)
+grid 24
+path M12 19 L12 5 M6 11 L12 5 L18 11
+  stroke 1.75 #000

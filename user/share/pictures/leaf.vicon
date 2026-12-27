@@ -1,0 +1,9 @@
+vicon 1
+# User picture: Leaf: one green leaf
+circle 512 512 512
+  fill linear 0 0 0 1024 #d9f5d0 #8fd39a
+path M300 780 Q240 420 520 260 Q700 160 800 220 Q850 420 720 600 Q560 800 300 780 Z
+  fill linear 300 780 800 220 #2f9e55 #7ad66a
+  shadow 0 14 26 #1d5a2f50
+path M300 780 Q520 560 760 260
+  stroke 18 #d8ffcc

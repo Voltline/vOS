@@ -1,0 +1,11 @@
+vicon 1
+# Symbol: users (drawn in one colour, chosen when it is drawn)
+grid 24
+circle 9 8.5 3.5
+  stroke 1.75 #000
+path M2.5 20 Q2.5 14 9 14 Q15.5 14 15.5 20
+  stroke 1.75 #000
+path M16 5.3 C17.21 5.3 18.32 5.98 18.86 7.06 C19.4 8.15 19.29 9.44 18.57 10.41 C17.84 11.38 16.64 11.86 15.44 11.65
+  stroke 1.75 #000
+path M17.5 14 Q21.5 14.5 21.5 20
+  stroke 1.75 #000

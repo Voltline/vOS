@@ -1,0 +1,5 @@
+vicon 1
+# Symbol: filter (drawn in one colour, chosen when it is drawn)
+grid 24
+path M3.5 5 L20.5 5 L14 12.5 L14 19 L10 21 L10 12.5 Z
+  stroke 1.75 #000

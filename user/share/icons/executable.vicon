@@ -1,0 +1,15 @@
+vicon 1
+# A program: a dark window with a prompt
+rect 152 192 720 640 96
+  fill linear 0 192 0 832 #3c4048 #16181c
+  shadow 0 12 22 #00000055
+path M152 312 L152 288 Q152 192 248 192 L776 192 Q872 192 872 288 L872 312 Z
+  fill #ffffff1c
+circle 232 252 22
+  fill #ff5f57
+circle 300 252 22
+  fill #febc2e
+circle 368 252 22
+  fill #28c840
+path M290 470 L400 560 L290 650 M450 660 L610 660
+  stroke 48 #ffffff

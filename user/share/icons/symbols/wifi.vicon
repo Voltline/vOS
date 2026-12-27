@@ -1,0 +1,11 @@
+vicon 1
+# Symbol: wifi (drawn in one colour, chosen when it is drawn)
+grid 24
+path M1.39 8.39 C7.25 2.54 16.75 2.54 22.61 8.39
+  stroke 1.75 #000
+path M4.93 11.93 C8.83 8.02 15.17 8.02 19.07 11.93
+  stroke 1.75 #000
+path M8.46 15.46 C10.42 13.51 13.58 13.51 15.54 15.46
+  stroke 1.75 #000
+circle 12 19 1.5
+  fill #000

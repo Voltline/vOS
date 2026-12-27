@@ -1,0 +1,5 @@
+vicon 1
+# Symbol: home (drawn in one colour, chosen when it is drawn)
+grid 24
+path M3.5 11 L12 4 L20.5 11 M6 9 L6 20 L18 20 L18 9 M10 20 L10 14 L14 14 L14 20
+  stroke 1.75 #000

@@ -1,0 +1,16 @@
+vicon 1
+# User picture: Planet: a ringed planet in space
+circle 512 512 512
+  fill linear 0 0 0 1024 #2a2f6e #0e1030
+circle 512 512 230
+  fill linear 300 300 740 740 #ffc489 #e2577a
+  shadow 0 10 30 #00000060
+path M150 600 Q512 380 874 420 Q960 440 870 480 Q560 640 170 650 Q90 640 150 600 Z
+  fill #ffe2b8
+  opacity 0.85
+circle 230 260 10
+  fill #ffffff
+circle 800 230 7
+  fill #ffffff
+circle 760 820 9
+  fill #ffffffaa

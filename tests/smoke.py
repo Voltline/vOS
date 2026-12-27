@@ -787,6 +787,16 @@ def prefs_shot(_port: int) -> str:
     return f"echo PREFSSHOT={ok}\n"
 
 
+def files_shot(_port: int) -> str:
+    """Files showing a folder of each kind: kept as files.ppm for review; stops the server."""
+    time.sleep(1)
+    keep = os.environ.get("VOS_SMOKE_SHOTS")
+    if keep:
+        _screen()
+        shutil.copy(os.path.join(os.path.dirname(QMP_PATH), "ws.ppm"), os.path.join(keep, "files.ppm"))
+    return "kill %1; wait\n"
+
+
 def kit_shot(_port: int) -> str:
     """visor_kitdemo's window: its sidebar grey and the accent of the selected row and Save button.
     With VOS_SMOKE_SHOTS set to a directory, the screen is kept there as kitdemo.ppm."""
@@ -922,7 +932,17 @@ def dnd_check(_port: int) -> str:
     hidden = (sp[0][0] + 200, sp[0][1] + 180)
     if at(*hidden) != dst:
         return f"echo ALTTAB=notcovered:{at(*hidden)}; busybox killall wsdemo; sleep 1; echo DNDDONE\n"
-    _chord("alt", "tab")
+    # Alt held while the switcher is up (kept as switcher.ppm for review), then let go
+    key = lambda q, down: _events({"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": q}}})
+    qmp(key("alt", True))
+    qmp(key("tab", True))
+    qmp(key("tab", False))
+    time.sleep(0.8)
+    keep = os.environ.get("VOS_SMOKE_SHOTS")
+    if keep:
+        _screen()
+        shutil.copy(os.path.join(os.path.dirname(QMP_PATH), "ws.ppm"), os.path.join(keep, "switcher.ppm"))
+    qmp(key("alt", False))
     at = _screen_until(lambda at: at(*hidden) == src)
     switched = "raised" if at(*hidden) == src else f"stayed:{at(*hidden)}"
     return f"echo ALTTAB={switched}; busybox killall wsdemo; sleep 1; echo DNDDONE\n"
@@ -948,6 +968,10 @@ def _chord(*qcodes: str) -> None:
 def greeter_login(_port: int) -> str:
     """The desktop /etc/rc started shows vgreeter; typing vos's password starts vos's session."""
     time.sleep(2)           # vgreeter has its user list
+    keep = os.environ.get("VOS_SMOKE_SHOTS")
+    if keep:
+        _screen()
+        shutil.copy(os.path.join(os.path.dirname(QMP_PATH), "ws.ppm"), os.path.join(keep, "greeter.ppm"))
     _type("vos\n")
     for _ in range(20):     # The password check and vshell's start take a while under load
         time.sleep(0.5)
@@ -1224,7 +1248,12 @@ GUI_COMMANDS = [
     ("vprefs: ready", prefs_shot),
     (PROMPT, "vdisplay & sleep 2; vview --seconds 30 & sleep 4; echo VV\"\"READY\n"),
     ("VVREADY\r\n", vview_menu),
-    ("vview: actual size", "kill %1; wait\n"),
+    # Files over a folder of each kind of file, for its icons (kept as files.ppm for review)
+    ("vview: actual size", "mkdir -p /tmp/fk/Documents /tmp/fk/Lens.app; cd /tmp/fk; "
+                           "cp /usr/share/vos/icons/vterm.vicon /tmp/fk/; "
+                           "for n in main.vl io.c blit.vsl build.sh notes.txt photo.png src.tar.gz disk.img; do echo x > $n; done; "
+                           "cp /usr/bin/true run; cd /; vfiles /tmp/fk --view icon --seconds 20 & sleep 5; echo VF\"\"READY\n"),
+    ("VFREADY\r\n", files_shot),
     (PROMPT, "exit\n"),
 ]
 GUI_REQUIRED = ["DISPLAY_TRACED", "[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[TEST] fbtest modes: PASS", "[TEST] fbtest draw: PASS", "SHOT=42",

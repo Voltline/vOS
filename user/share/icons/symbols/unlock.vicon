@@ -1,0 +1,9 @@
+vicon 1
+# Symbol: unlock (drawn in one colour, chosen when it is drawn)
+grid 24
+path M7.5 10.5 L16.5 10.5 Q19 10.5 19 13 L19 18 Q19 20.5 16.5 20.5 L7.5 20.5 Q5 20.5 5 18 L5 13 Q5 10.5 7.5 10.5 Z
+  stroke 1.75 #000
+path M8 10.5 L8 7.5 L8 7.5 C8 5.69 9.22 4.1 10.96 3.64 C12.71 3.17 14.56 3.93 15.46 5.5
+  stroke 1.75 #000
+path M12 14.5 L12 16.5
+  stroke 1.75 #000

@@ -1,0 +1,7 @@
+vicon 1
+# Symbol: paste (drawn in one colour, chosen when it is drawn)
+grid 24
+path M7 5 L17 5 Q19 5 19 7 L19 19 Q19 21 17 21 L7 21 Q5 21 5 19 L5 7 Q5 5 7 5 Z
+  stroke 1.75 #000
+path M10.2 3 L13.8 3 Q15 3 15 4.2 L15 5.8 Q15 7 13.8 7 L10.2 7 Q9 7 9 5.8 L9 4.2 Q9 3 10.2 3 Z
+  stroke 1.75 #000

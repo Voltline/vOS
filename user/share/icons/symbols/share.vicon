@@ -1,0 +1,7 @@
+vicon 1
+# Symbol: share (drawn in one colour, chosen when it is drawn)
+grid 24
+path M12 3 L12 14 M8 7 L12 3 L16 7
+  stroke 1.75 #000
+path M8.5 10 L6 10 Q5 10 5 11 L5 20 Q5 21 6 21 L18 21 Q19 21 19 20 L19 11 Q19 10 18 10 L15.5 10
+  stroke 1.75 #000

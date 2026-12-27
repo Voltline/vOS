@@ -1,0 +1,9 @@
+vicon 1
+# Symbol: link (drawn in one colour, chosen when it is drawn)
+grid 24
+path M10 14 L14 10
+  stroke 1.75 #000
+path M11 7 L13 5 Q16 2 19 5 Q22 8 19 11 L17 13
+  stroke 1.75 #000
+path M13 17 L11 19 Q8 22 5 19 Q2 16 5 13 L7 11
+  stroke 1.75 #000

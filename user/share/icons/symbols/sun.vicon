@@ -1,0 +1,7 @@
+vicon 1
+# Symbol: sun (drawn in one colour, chosen when it is drawn)
+grid 24
+circle 12 12 4
+  stroke 1.75 #000
+path M19 12 L21.5 12 M16.95 16.95 L18.72 18.72 M12 19 L12 21.5 M7.05 16.95 L5.28 18.72 M5 12 L2.5 12 M7.05 7.05 L5.28 5.28 M12 5 L12 2.5 M16.95 7.05 L18.72 5.28
+  stroke 1.75 #000

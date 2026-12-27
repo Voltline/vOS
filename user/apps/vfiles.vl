@@ -12,6 +12,7 @@ import text;
 import paint;
 import anim;
 import menu;
+import vicon;
 
 const CTX_OPEN      = 1;
 const CTX_OPEN_EDIT = 2;
@@ -222,6 +223,7 @@ class Entry {
     let is_dir: bool;
     let is_img: bool;
     let is_link: bool;
+    let is_exec: bool;
     let size: i64;
     let kind: string;
 }
@@ -280,6 +282,8 @@ class Rect {
 
 class FileManager {
     let conn: display.Connection;
+    let vicons: vicon.Cache;        // file icons
+    let home: string;
     let win: display.Window;
     let sans: text.Font;
     let medium: text.Font;
@@ -398,6 +402,7 @@ class FileManager {
             e.is_dir = st.is_dir();
             e.is_img = !e.is_dir && is_image_name(name);
             e.is_link = link;
+            e.is_exec = st.is_file() && (st.mode & 73) != 0;
             e.size = st.size;
             if (e.is_dir) { e.kind = "Folder"; }
             else if (e.is_img) { e.kind = "Image"; }
@@ -683,6 +688,30 @@ class FileManager {
     }
 
     func draw_entry_icon(c: paint.Canvas, e: Entry, x: int, y: int, w: int, h: int, r: f64) {
+        // The system's file icons (an app bundle shows its own), drawn on a square a little
+        // larger than the old artwork's box; the old drawings stay for when they are missing
+        let path = "";
+        if (e.is_dir && bundle.is_bundle(e.path)) {
+            let b, be = bundle.load(e.path);
+            let own = "";
+            if (be == nil && b.icon.len() > 0) { own = b.icon; }
+            let id = e.name.substr(0, e.name.len() - 4).to_lower();
+            path = vicon.find(id, own);
+        } else {
+            let p = f"{vicon.ICON_DIR}/{vicon.file_kind(e.path, e.is_dir, e.is_exec, this.home)}.vicon";
+            let _st, se = os.stat(p);
+            if (se == nil) { path = p; }
+        }
+        let ic: vicon.Icon = nil;
+        if (path.len() > 0) { ic = this.vicons.icon(path); }
+        if (ic != nil) {
+            let side = f64(imax(w, h)) * 1.12;
+            let k = f64(c.scale);
+            let ox = (f64(x) + (f64(w) - side) / 2.0) * k;
+            let oy = (f64(y) + (f64(h) - side) / 2.0) * k;
+            ic.draw(c.px, c.w, c.h, ox, oy, side * k, false);
+            return;
+        }
         if (e.is_dir) { this.draw_folder_icon(c, x, y, w, h, r); }
         else if (e.is_img) { this.draw_image_icon(c, x, y, w, h, r); }
         else { this.draw_file_icon(c, x, y, w, h, r); }
@@ -1043,6 +1072,8 @@ func start() -> error {
     try win.set_scale(k);
 
     let fm = new FileManager();
+    fm.vicons = new vicon.Cache();
+    fm.home = os.env("HOME");
     fm.conn = conn;
     fm.win = win;
     fm.sans = try text.open(text.SANS, 13 * k);

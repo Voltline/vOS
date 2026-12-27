@@ -1,0 +1,9 @@
+vicon 1
+# Symbol: cut (drawn in one colour, chosen when it is drawn)
+grid 24
+circle 6.5 17.5 2.8
+  stroke 1.75 #000
+circle 17.5 17.5 2.8
+  stroke 1.75 #000
+path M8.5 15.5 L18 4 M15.5 15.5 L6 4
+  stroke 1.75 #000

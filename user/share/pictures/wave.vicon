@@ -1,0 +1,12 @@
+vicon 1
+# User picture: Wave: a curling sea
+circle 512 512 512
+  fill linear 0 0 0 1024 #bff0ff #5cb8f0
+path M0 640 Q160 460 340 520 Q520 580 500 700 Q470 600 380 620 Q260 650 300 760 Q420 900 700 780 Q880 700 1024 760 L1024 1024 L0 1024 Z
+  fill linear 0 460 0 1024 #2b8ce0 #0f4d9a
+  clip
+path M0 860 Q300 800 520 880 Q760 960 1024 880 L1024 1024 L0 1024 Z
+  fill linear 0 800 0 1024 #1665b8 #0a3270
+  clip
+path M340 520 Q500 560 500 700
+  stroke 14 #ffffffa0

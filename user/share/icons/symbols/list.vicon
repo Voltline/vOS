@@ -1,0 +1,11 @@
+vicon 1
+# Symbol: list (drawn in one colour, chosen when it is drawn)
+grid 24
+path M9 6 L20 6 M9 12 L20 12 M9 18 L20 18
+  stroke 1.75 #000
+circle 4.5 6 1.25
+  fill #000
+circle 4.5 12 1.25
+  fill #000
+circle 4.5 18 1.25
+  fill #000

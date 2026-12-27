@@ -1,0 +1,10 @@
+vicon 1
+# The trash: a frosted bin
+path M246 300 L778 300 L724 880 Q718 912 686 912 L338 912 Q306 912 300 880 Z
+  fill linear 0 300 0 912 #f4f6f9cc #c9ced6dd
+  shadow 0 12 22 #00000045
+path M360 380 L381.28 840 M436 380 L446.64 840 M512 380 L512.0 840 M588 380 L577.36 840 M664 380 L642.72 840
+  stroke 18 #9aa2ad
+rect 214 252 596 72 30
+  fill linear 0 252 0 324 #f7f8fa #b8bfc9
+  shadow 0 6 10 #00000035

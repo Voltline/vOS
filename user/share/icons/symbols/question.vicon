@@ -1,0 +1,9 @@
+vicon 1
+# Symbol: question (drawn in one colour, chosen when it is drawn)
+grid 24
+circle 12 12 9
+  stroke 1.75 #000
+path M9.3 9.5 Q9.3 7 12 7 Q14.7 7 14.7 9.3 Q14.7 11 12 12 L12 13.8
+  stroke 1.75 #000
+circle 12 16.8 1.2
+  fill #000

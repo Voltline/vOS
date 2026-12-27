@@ -1,0 +1,5 @@
+vicon 1
+# Symbol: chevron-down (drawn in one colour, chosen when it is drawn)
+grid 24
+path M6 9 L12 15 L18 9
+  stroke 1.75 #000

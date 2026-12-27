@@ -1,0 +1,5 @@
+vicon 1
+# Symbol: heart (drawn in one colour, chosen when it is drawn)
+grid 24
+path M12 20 Q3 13.5 3 8.5 Q3 4.5 7 4.5 Q10 4.5 12 7.5 Q14 4.5 17 4.5 Q21 4.5 21 8.5 Q21 13.5 12 20 Z
+  stroke 1.75 #000

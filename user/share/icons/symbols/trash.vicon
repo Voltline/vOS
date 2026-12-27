@@ -1,0 +1,7 @@
+vicon 1
+# Symbol: trash (drawn in one colour, chosen when it is drawn)
+grid 24
+path M4 6.5 L20 6.5 M9.5 6.5 L9.5 4.5 Q9.5 3.5 10.5 3.5 L13.5 3.5 Q14.5 3.5 14.5 4.5 L14.5 6.5
+  stroke 1.75 #000
+path M6 6.5 L7 19.5 Q7.1 20.5 8.1 20.5 L15.9 20.5 Q16.9 20.5 17 19.5 L18 6.5 M10 10 L10.3 17 M14 10 L13.7 17
+  stroke 1.75 #000

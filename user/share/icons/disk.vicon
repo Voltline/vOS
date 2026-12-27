@@ -1,0 +1,13 @@
+vicon 1
+# A disk: a brushed metal drive with a green light
+rect 132 300 760 424 84
+  fill linear 0 300 0 724 #eef0f3 #9aa1ab
+  shadow 0 14 24 #00000050
+path M132 560 L892 560 L892 640 Q892 724 808 724 L216 724 Q132 724 132 640 Z
+  fill linear 0 560 0 724 #c1c6ce #8d949e
+rect 132 300 760 424 84
+  stroke 6 #ffffff80
+circle 760 642 22
+  fill radial 754 636 30 #b8ffb0 #34c759
+path M240 642 L560 642
+  stroke 14 #6d7480

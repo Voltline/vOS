@@ -1,0 +1,17 @@
+vicon 1
+# An archive: a page with a zipper down the middle
+path M232 112 L640 112 L792 264 L792 912 L232 912 Z
+  fill linear 0 112 0 912 #ffffff #eef1f5
+  shadow 0 10 18 #00000040
+path M640 112 L792 264 L668 264 Q640 264 640 236 Z
+  fill linear 640 112 792 264 #e3e7ee #c3c9d3
+  shadow 0 6 8 #00000025
+rect 472 112 80 520 0
+  fill linear 472 0 552 0 #b7bec9 #8d95a2
+path M472 150 L512 150 M512 194 L552 194 M472 238 L512 238 M512 282 L552 282 M472 326 L512 326 M512 370 L552 370 M472 414 L512 414 M512 458 L552 458 M472 502 L512 502 M512 546 L552 546
+  stroke 22 #e9ecf0
+rect 452 600 120 150 28
+  fill linear 0 600 0 750 #e7eaee #9ba3ae
+  shadow 0 6 10 #00000040
+rect 488 640 48 70 14
+  fill #59616d

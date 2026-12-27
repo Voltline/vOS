@@ -1,0 +1,5 @@
+vicon 1
+# Symbol: chevron-up (drawn in one colour, chosen when it is drawn)
+grid 24
+path M6 15 L12 9 L18 15
+  stroke 1.75 #000

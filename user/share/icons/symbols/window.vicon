@@ -1,0 +1,13 @@
+vicon 1
+# Symbol: window (drawn in one colour, chosen when it is drawn)
+grid 24
+path M5 4 L19 4 Q21.5 4 21.5 6.5 L21.5 17.5 Q21.5 20 19 20 L5 20 Q2.5 20 2.5 17.5 L2.5 6.5 Q2.5 4 5 4 Z
+  stroke 1.75 #000
+path M2.5 8.5 L21.5 8.5
+  stroke 1.75 #000
+circle 5.5 6.3 0.8
+  fill #000
+circle 8 6.3 0.8
+  fill #000
+circle 10.5 6.3 0.8
+  fill #000

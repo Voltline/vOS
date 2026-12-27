@@ -1,0 +1,7 @@
+vicon 1
+# Symbol: tag (drawn in one colour, chosen when it is drawn)
+grid 24
+path M3.5 4.5 L3.5 11 L13 20.5 L20.5 13 L11 3.5 L4.5 3.5 Q3.5 3.5 3.5 4.5 Z
+  stroke 1.75 #000
+circle 8 8 1.4
+  fill #000

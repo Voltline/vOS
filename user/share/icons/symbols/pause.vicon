@@ -1,0 +1,7 @@
+vicon 1
+# Symbol: pause (drawn in one colour, chosen when it is drawn)
+grid 24
+path M7 5 L9 5 Q10 5 10 6 L10 18 Q10 19 9 19 L7 19 Q6 19 6 18 L6 6 Q6 5 7 5 Z
+  fill #000
+path M15 5 L17 5 Q18 5 18 6 L18 18 Q18 19 17 19 L15 19 Q14 19 14 18 L14 6 Q14 5 15 5 Z
+  fill #000

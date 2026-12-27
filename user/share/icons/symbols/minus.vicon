@@ -1,0 +1,5 @@
+vicon 1
+# Symbol: minus (drawn in one colour, chosen when it is drawn)
+grid 24
+path M5 12 L19 12
+  stroke 1.75 #000

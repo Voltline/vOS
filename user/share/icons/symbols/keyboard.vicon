@@ -1,0 +1,27 @@
+vicon 1
+# Symbol: keyboard (drawn in one colour, chosen when it is drawn)
+grid 24
+path M5 6 L19 6 Q21.5 6 21.5 8.5 L21.5 15.5 Q21.5 18 19 18 L5 18 Q2.5 18 2.5 15.5 L2.5 8.5 Q2.5 6 5 6 Z
+  stroke 1.75 #000
+path M8 14.5 L16 14.5
+  stroke 1.75 #000
+circle 6 9.3 0.9
+  fill #000
+circle 9 9.3 0.9
+  fill #000
+circle 12 9.3 0.9
+  fill #000
+circle 15 9.3 0.9
+  fill #000
+circle 18 9.3 0.9
+  fill #000
+circle 6 11.8 0.9
+  fill #000
+circle 9 11.8 0.9
+  fill #000
+circle 12 11.8 0.9
+  fill #000
+circle 15 11.8 0.9
+  fill #000
+circle 18 11.8 0.9
+  fill #000

@@ -1,0 +1,16 @@
+vicon 1
+# Documents: a page
+path M150 300 Q150 248 202 248 L392 248 Q426 248 446 274 L476 314 L822 314 Q874 314 874 366 L874 776 L150 776 Z
+  fill linear 0 248 0 776 #4a9cf4 #2a6fd6
+  dark linear 0 248 0 776 #3b82d8 #1f58b0
+rect 196 352 632 360 22
+  fill linear 0 352 0 712 #ffffff #e9eef5
+  shadow 0 4 10 #00000030
+rect 124 420 776 404 56
+  fill linear 0 420 0 824 #8ccaff #3e90f0
+  dark linear 0 420 0 824 #6fb4f5 #2f78d6
+  shadow 0 10 22 #1b4f9a50
+path M180 438 L844 438
+  stroke 8 #ffffff70
+path M436 534 L556 534 L604 582 L604 750 L436 750 Z M472 620 L568 620 M472 666 L568 666 M472 710 L540 710
+  stroke 34 #2a6fd6c0

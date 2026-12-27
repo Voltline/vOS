@@ -42,7 +42,7 @@ USER_FBTEST_ELF     := $(BUILD_DIR)/user_fbtest.elf
 USER_SDL_DEMO_ELF   := $(BUILD_DIR)/user_sdl_demo.elf
 # The window server (Phase 20 step 3), its client libraries, and demo clients
 DISPLAY_SRC         := $(wildcard $(USER_DIR)/display/*.vl)
-ICON_FILES          := $(wildcard $(USER_DIR)/share/icons/*.vicon)
+ICON_FILES          := $(wildcard $(USER_DIR)/share/icons/*.vicon $(USER_DIR)/share/icons/symbols/*.vicon $(USER_DIR)/share/pictures/*.vicon)
 USER_VDISPLAY_ELF   := $(BUILD_DIR)/user_vdisplay.elf
 USER_WSDEMO_ELF     := $(BUILD_DIR)/user_wsdemo.elf
 USER_WSHELLO_ELF    := $(BUILD_DIR)/user_wshello.elf
@@ -1138,6 +1138,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) $(USER_DIR)/bundles/Lens.app/Info toolchai
 		--mode /usr/bin/desktop=0755 \
 		--file /usr/share/vos/keymaps/us.map=$(USER_DIR)/display/keymaps/us.map \
 		--tree /usr/share/vos/icons=$(USER_DIR)/share/icons \
+		--tree /usr/share/vos/pictures=$(USER_DIR)/share/pictures \
 		--file /usr/vos/bin/wsdemo=$(USER_WSDEMO_ELF) \
 		--file /usr/vos/bin/wshello=$(USER_WSHELLO_ELF) \
 		--file /usr/lib/libvosdisplay.a=$(DISPLAY_LIB) \

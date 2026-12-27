@@ -1,0 +1,5 @@
+vicon 1
+# Symbol: play (drawn in one colour, chosen when it is drawn)
+grid 24
+path M7 4.5 L19 12 L7 19.5 Z
+  fill #000

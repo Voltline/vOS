@@ -1,0 +1,5 @@
+vicon 1
+# Symbol: moon (drawn in one colour, chosen when it is drawn)
+grid 24
+path M19.5 14.5 Q17 20 11.5 20 Q4 20 4 12.5 Q4 7 9.5 4.5 Q7.5 13 19.5 14.5 Z
+  stroke 1.75 #000

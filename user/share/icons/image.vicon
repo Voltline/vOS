@@ -1,0 +1,17 @@
+vicon 1
+# An image file: a page that is a photo
+path M232 112 L640 112 L792 264 L792 912 L232 912 Z
+  fill linear 0 112 0 912 #ffffff #eef1f5
+  shadow 0 10 18 #00000040
+path M640 112 L792 264 L668 264 Q640 264 640 236 Z
+  fill linear 640 112 792 264 #e3e7ee #c3c9d3
+  shadow 0 6 8 #00000025
+rect 284 300 456 456 18
+  fill linear 0 300 0 756 #6cc3ff #d4eeff
+  clip
+circle 640 410 48
+  fill radial 630 400 60 #fff7c2 #ffd34d
+path M284 756 L284 620 Q370 540 470 610 Q560 670 640 600 Q700 548 740 580 L740 756 Z
+  fill linear 0 540 0 756 #5cc46b #2f8f45
+path M284 756 L284 690 Q400 650 510 700 Q620 744 740 680 L740 756 Z
+  fill linear 0 650 0 756 #3fa654 #23753a

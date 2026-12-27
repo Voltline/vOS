@@ -1,0 +1,7 @@
+vicon 1
+# Symbol: search (drawn in one colour, chosen when it is drawn)
+grid 24
+circle 10.5 10.5 6
+  stroke 1.75 #000
+path M15 15 L20 20
+  stroke 1.75 #000

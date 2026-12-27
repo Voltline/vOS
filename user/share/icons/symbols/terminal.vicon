@@ -1,0 +1,7 @@
+vicon 1
+# Symbol: terminal (drawn in one colour, chosen when it is drawn)
+grid 24
+path M5 4 L19 4 Q21.5 4 21.5 6.5 L21.5 17.5 Q21.5 20 19 20 L5 20 Q2.5 20 2.5 17.5 L2.5 6.5 Q2.5 4 5 4 Z
+  stroke 1.75 #000
+path M6.5 9 L10 12 L6.5 15 M12 15.5 L17 15.5
+  stroke 1.75 #000

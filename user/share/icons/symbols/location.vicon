@@ -1,0 +1,7 @@
+vicon 1
+# Symbol: location (drawn in one colour, chosen when it is drawn)
+grid 24
+path M12 21 Q5 13.5 5 9.5 Q5 3 12 3 Q19 3 19 9.5 Q19 13.5 12 21 Z
+  stroke 1.75 #000
+circle 12 9.5 2.6
+  stroke 1.75 #000

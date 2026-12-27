@@ -1,0 +1,21 @@
+vicon 1
+# User picture: Night: a crescent moon and stars
+circle 512 512 512
+  fill linear 0 0 0 1024 #33307a #120f33
+circle 260 300 10
+  fill #ffffffff
+circle 720 240 8
+  fill #ffffffcc
+circle 820 520 6
+  fill #ffffffaa
+circle 340 560 6
+  fill #ffffffaa
+circle 600 380 5
+  fill #ffffffaa
+circle 200 700 7
+  fill #ffffffcc
+circle 640 180 4
+  fill #ffffff88
+path M690 640 Q600 800 430 800 Q230 800 230 600 Q230 420 400 360 Q320 560 460 660 Q560 720 690 640 Z
+  fill linear 230 360 690 800 #fff6cf #ffd76a
+  shadow 0 0 30 #ffe88a80

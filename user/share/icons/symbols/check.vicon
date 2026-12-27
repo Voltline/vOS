@@ -1,0 +1,5 @@
+vicon 1
+# Symbol: check (drawn in one colour, chosen when it is drawn)
+grid 24
+path M5 12.5 L10 17.5 L19 7
+  stroke 1.75 #000

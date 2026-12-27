@@ -1,0 +1,7 @@
+vicon 1
+# Symbol: copy (drawn in one colour, chosen when it is drawn)
+grid 24
+path M10 8 L18 8 Q20 8 20 10 L20 18 Q20 20 18 20 L10 20 Q8 20 8 18 L8 10 Q8 8 10 8 Z
+  stroke 1.75 #000
+path M16 8 L16 6 Q16 4 14 4 L6 4 Q4 4 4 6 L4 14 Q4 16 6 16 L8 16
+  stroke 1.75 #000

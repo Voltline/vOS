@@ -1,0 +1,17 @@
+vicon 1
+# A shell script: the code page with a green >_ badge
+path M232 112 L640 112 L792 264 L792 912 L232 912 Z
+  fill linear 0 112 0 912 #ffffff #eef1f5
+  shadow 0 10 18 #00000040
+path M640 112 L792 264 L668 264 Q640 264 640 236 Z
+  fill linear 640 112 792 264 #e3e7ee #c3c9d3
+  shadow 0 6 8 #00000025
+path M300 340 L420 340 M300 404 L360 404 M380 404 L560 404 M340 468 L440 468 M460 468 L640 468 M340 532 L520 532 M300 596 L360 596
+  stroke 22 #c3c9d2
+path M420 340 L560 340 M360 404 L380 404
+  stroke 22 #8fb4ea
+rect 300 650 424 170 40
+  fill linear 0 650 0 820 #4cc76a #23964a
+  shadow 0 6 10 #00000030
+path M440 694 L486 735 L440 776 M520 780 L590 780
+  stroke 30 #ffffff

@@ -16,6 +16,7 @@ import image;
 import settings;
 import anim;
 import vector;
+import vicon;
 
 extern "C" func lseek(fd: i32, offset: i64, whence: i32) -> i64;
 extern "C" func sqrt(x: f64) -> f64;
@@ -687,6 +688,7 @@ class Server {
     let dnd: DragSession;           // a drag and drop in progress, or nil
     let ghosts: vector<Ghost>;
     let sw: Switcher;               // the Alt+Tab switcher while it is up, or nil
+    let vicons: vicon.Cache;        // app icons for the switcher
     let last_click: i64;            // when the last title bar press was, for double clicks
     let last_click_win: Window;
 
@@ -2758,6 +2760,19 @@ class Server {
                 }
             }
         }
+        // Each window's app icon over the corner of its thumbnail, as on macOS
+        let side = min(52 * s, tile * 2 / 5);
+        for (let i = 0; i < n; i += 1) {
+            let path = vicon.find(sw.wins[i].app_id, "");
+            if (path.len() == 0) { continue; }
+            let ic = this.vicons.icon(path);
+            if (ic == nil) { continue; }
+            let ox = pad + i * tile + (tile - sw.tw[i]) / 2;
+            let oy = pad + (box_h - sw.th[i]) / 2;
+            let ix = min(ox + sw.tw[i] - side * 3 / 4, pad + (i + 1) * tile - side);
+            let iy = min(oy + sw.th[i] - side * 3 / 4, pad + box_h + 4 * s - side);
+            ic.draw(sw.img, sw.iw, sw.ih, f64(ix), f64(iy), f64(side), false);
+        }
         // The chosen window's title under the row
         let f = this.title_font;
         let label = sw.wins[sw.sel].title;
@@ -4438,6 +4453,7 @@ func main() -> int {
     unsafe { rt = vd_realtime(i32(10)); }
     if (rt != 0) { eprintln("vdisplay: running without real-time priority"); }
     let server = new Server();
+    server.vicons = new vicon.Cache();
     server.stats = stats;
     server.scale_option = scale;
     let err = server.start(layout);

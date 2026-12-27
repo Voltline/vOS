@@ -1,0 +1,5 @@
+vicon 1
+# Symbol: hourglass (drawn in one colour, chosen when it is drawn)
+grid 24
+path M6 3.5 L18 3.5 M6 20.5 L18 20.5 M7 3.5 Q7 9 12 12 Q17 9 17 3.5 M7 20.5 Q7 15 12 12 Q17 15 17 20.5
+  stroke 1.75 #000

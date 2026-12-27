@@ -1,0 +1,9 @@
+vicon 1
+# Symbol: ellipsis (drawn in one colour, chosen when it is drawn)
+grid 24
+circle 6 12 1.6
+  fill #000
+circle 12 12 1.6
+  fill #000
+circle 18 12 1.6
+  fill #000

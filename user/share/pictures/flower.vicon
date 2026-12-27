@@ -1,0 +1,27 @@
+vicon 1
+# User picture: Flower: six pink petals
+circle 512 512 512
+  fill linear 0 0 0 1024 #cfe9ff #7fb6f0
+path M512 600 Q500 800 470 1024
+  stroke 26 #3d9b5a
+  clip
+ellipse 512 320 120 120
+  fill radial 512 350 170 #ffe3ef #ff7aa8
+  shadow 0 8 14 #00000030
+ellipse 641.9 395 120 120
+  fill radial 615.9 410 170 #ffe3ef #ff7aa8
+  shadow 0 8 14 #00000030
+ellipse 641.9 545 120 120
+  fill radial 615.9 530 170 #ffe3ef #ff7aa8
+  shadow 0 8 14 #00000030
+ellipse 512 620 120 120
+  fill radial 512 590 170 #ffe3ef #ff7aa8
+  shadow 0 8 14 #00000030
+ellipse 382.1 545 120 120
+  fill radial 408.1 530 170 #ffe3ef #ff7aa8
+  shadow 0 8 14 #00000030
+ellipse 382.1 395 120 120
+  fill radial 408.1 410 170 #ffe3ef #ff7aa8
+  shadow 0 8 14 #00000030
+circle 512 470 90
+  fill radial 490 450 110 #fff3a8 #ffb522

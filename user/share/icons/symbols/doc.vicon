@@ -1,0 +1,5 @@
+vicon 1
+# Symbol: doc (drawn in one colour, chosen when it is drawn)
+grid 24
+path M6 3 L14 3 L19 8 L19 21 L6 21 Z M14 3 L14 8 L19 8 M9 13 L16 13 M9 17 L16 17
+  stroke 1.75 #000

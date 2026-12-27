@@ -1,0 +1,5 @@
+vicon 1
+# Symbol: down (drawn in one colour, chosen when it is drawn)
+grid 24
+path M12 5 L12 19 M6 13 L12 19 L18 13
+  stroke 1.75 #000

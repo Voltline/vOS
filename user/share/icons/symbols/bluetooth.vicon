@@ -1,0 +1,5 @@
+vicon 1
+# Symbol: bluetooth (drawn in one colour, chosen when it is drawn)
+grid 24
+path M7 7.5 L17 16 L12 20.5 L12 3.5 L17 8 L7 16.5
+  stroke 1.75 #000

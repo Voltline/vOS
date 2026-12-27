@@ -1,0 +1,9 @@
+vicon 1
+# Symbol: volume (drawn in one colour, chosen when it is drawn)
+grid 24
+path M4 9.5 L7.5 9.5 L12 5.5 L12 18.5 L7.5 14.5 L4 14.5 Z
+  stroke 1.75 #000
+path M14.83 9.17 C16.39 10.73 16.39 13.27 14.83 14.83
+  stroke 1.75 #000
+path M17.14 5.87 C18.95 7.39 20 9.64 20 12 C20 14.36 18.95 16.61 17.14 18.13
+  stroke 1.75 #000

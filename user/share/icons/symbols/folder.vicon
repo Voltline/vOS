@@ -1,0 +1,5 @@
+vicon 1
+# Symbol: folder (drawn in one colour, chosen when it is drawn)
+grid 24
+path M3 7 Q3 5 5 5 L9 5 L11 7 L19 7 Q21 7 21 9 L21 17 Q21 19 19 19 L5 19 Q3 19 3 17 Z
+  stroke 1.75 #000

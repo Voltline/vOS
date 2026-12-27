@@ -1,0 +1,9 @@
+vicon 1
+# Symbol: warning (drawn in one colour, chosen when it is drawn)
+grid 24
+path M12 3.5 L21 19.5 L3 19.5 Z
+  stroke 1.75 #000
+path M12 9.5 L12 14
+  stroke 1.75 #000
+circle 12 16.8 1.2
+  fill #000

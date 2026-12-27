@@ -1,0 +1,7 @@
+vicon 1
+# Symbol: dock (drawn in one colour, chosen when it is drawn)
+grid 24
+path M5 4 L19 4 Q21.5 4 21.5 6.5 L21.5 17.5 Q21.5 20 19 20 L5 20 Q2.5 20 2.5 17.5 L2.5 6.5 Q2.5 4 5 4 Z
+  stroke 1.75 #000
+path M6.7 14 L17.3 14 Q18.5 14 18.5 15.2 L18.5 16.3 Q18.5 17.5 17.3 17.5 L6.7 17.5 Q5.5 17.5 5.5 16.3 L5.5 15.2 Q5.5 14 6.7 14 Z
+  stroke 1.75 #000

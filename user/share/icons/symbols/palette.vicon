@@ -1,0 +1,13 @@
+vicon 1
+# Symbol: palette (drawn in one colour, chosen when it is drawn)
+grid 24
+path M12 3 Q21 3 21 11 Q21 15 17 15 L15 15 Q13 15 13.5 17 Q14.5 21 12 21 Q3 21 3 12 Q3 3 12 3 Z
+  stroke 1.75 #000
+circle 7.5 11 1.3
+  fill #000
+circle 10 7 1.3
+  fill #000
+circle 14.5 7 1.3
+  fill #000
+circle 17 10.5 1.3
+  fill #000

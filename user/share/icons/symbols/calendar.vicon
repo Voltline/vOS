@@ -1,0 +1,17 @@
+vicon 1
+# Symbol: calendar (drawn in one colour, chosen when it is drawn)
+grid 24
+path M6 5 L18 5 Q20.5 5 20.5 7.5 L20.5 18 Q20.5 20.5 18 20.5 L6 20.5 Q3.5 20.5 3.5 18 L3.5 7.5 Q3.5 5 6 5 Z
+  stroke 1.75 #000
+path M3.5 10 L20.5 10 M8 3 L8 6.5 M16 3 L16 6.5
+  stroke 1.75 #000
+circle 8 14 1.1
+  fill #000
+circle 12 14 1.1
+  fill #000
+circle 16 14 1.1
+  fill #000
+circle 8 17.3 1.1
+  fill #000
+circle 12 17.3 1.1
+  fill #000

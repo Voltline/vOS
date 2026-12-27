@@ -1,0 +1,5 @@
+vicon 1
+# Symbol: download (drawn in one colour, chosen when it is drawn)
+grid 24
+path M12 3.5 L12 15 M7 10 L12 15 L17 10 M4 16 L4 20 L20 20 L20 16
+  stroke 1.75 #000

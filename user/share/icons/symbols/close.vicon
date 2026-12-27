@@ -1,0 +1,5 @@
+vicon 1
+# Symbol: close (drawn in one colour, chosen when it is drawn)
+grid 24
+path M6 6 L18 18 M18 6 L6 18
+  stroke 1.75 #000

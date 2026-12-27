@@ -1,0 +1,7 @@
+vicon 1
+# Symbol: ethernet (drawn in one colour, chosen when it is drawn)
+grid 24
+path M6 4 L18 4 Q20 4 20 6 L20 15 Q20 17 18 17 L6 17 Q4 17 4 15 L4 6 Q4 4 6 4 Z
+  stroke 1.75 #000
+path M8 17 L8 20.5 L16 20.5 L16 17 M8 8 L8 10.5 M11 8 L11 10.5 M13 8 L13 10.5 M16 8 L16 10.5
+  stroke 1.75 #000

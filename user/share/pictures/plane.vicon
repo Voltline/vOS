@@ -1,0 +1,11 @@
+vicon 1
+# User picture: Paper plane: folded white plane
+circle 512 512 512
+  fill linear 0 0 0 1024 #ffd7a8 #ff8f6b
+path M180 520 L860 250 L560 820 L470 620 Z
+  fill linear 180 250 860 820 #ffffff #e2e6ee
+  shadow 0 18 30 #00000045
+path M470 620 L860 250 L430 720 Z
+  fill linear 470 250 860 720 #d4d9e2 #aab2bf
+path M300 760 Q220 820 140 800
+  stroke 14 #ffffff90

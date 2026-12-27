@@ -1,0 +1,5 @@
+vicon 1
+# Symbol: bell (drawn in one colour, chosen when it is drawn)
+grid 24
+path M6 16.5 L6 11 Q6 5 12 5 Q18 5 18 11 L18 16.5 L19.5 18 L4.5 18 Z M10 21 L14 21 M12 3 L12 5
+  stroke 1.75 #000

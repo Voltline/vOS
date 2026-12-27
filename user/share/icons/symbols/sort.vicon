@@ -1,0 +1,5 @@
+vicon 1
+# Symbol: sort (drawn in one colour, chosen when it is drawn)
+grid 24
+path M7 4 L7 20 M3.5 16.5 L7 20 L10.5 16.5 M17 20 L17 4 M13.5 7.5 L17 4 L20.5 7.5
+  stroke 1.75 #000

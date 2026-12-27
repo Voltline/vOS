@@ -1,0 +1,7 @@
+vicon 1
+# Symbol: memory (drawn in one colour, chosen when it is drawn)
+grid 24
+path M4 7 L20 7 Q21.5 7 21.5 8.5 L21.5 14.5 Q21.5 16 20 16 L4 16 Q2.5 16 2.5 14.5 L2.5 8.5 Q2.5 7 4 7 Z
+  stroke 1.75 #000
+path M6 16 L6 19 M10 16 L10 19 M14 16 L14 19 M18 16 L18 19 M6 10 L6 13 M9 10 L9 13 M12 10 L12 13 M15 10 L15 13 M18 10 L18 13
+  stroke 1.75 #000

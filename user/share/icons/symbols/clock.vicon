@@ -1,0 +1,7 @@
+vicon 1
+# Symbol: clock (drawn in one colour, chosen when it is drawn)
+grid 24
+circle 12 12 9
+  stroke 1.75 #000
+path M12 7 L12 12 L15.5 14
+  stroke 1.75 #000

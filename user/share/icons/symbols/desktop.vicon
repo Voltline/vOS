@@ -1,0 +1,7 @@
+vicon 1
+# Symbol: desktop (drawn in one colour, chosen when it is drawn)
+grid 24
+path M5 4 L19 4 Q21 4 21 6 L21 14.5 Q21 16.5 19 16.5 L5 16.5 Q3 16.5 3 14.5 L3 6 Q3 4 5 4 Z
+  stroke 1.75 #000
+path M8.5 20 L15.5 20 M12 16.5 L12 20
+  stroke 1.75 #000

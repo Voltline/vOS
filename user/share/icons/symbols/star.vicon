@@ -1,0 +1,5 @@
+vicon 1
+# Symbol: star (drawn in one colour, chosen when it is drawn)
+grid 24
+path M12 4 L14.12 9.59 L20.08 9.87 L15.42 13.61 L17 19.38 L12 16.1 L7 19.38 L8.58 13.61 L3.92 9.87 L9.88 9.59 Z
+  stroke 1.75 #000
