@@ -13,6 +13,7 @@
 //   vsysctl net static <IFACE> <ADDR/PREFIX> [GW]
 //   vsysctl net apply
 //   vsysctl net dns <A> [B...]
+//   vsysctl storage
 //
 // All stdout output uses key=value lines.
 
@@ -32,6 +33,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -872,10 +874,82 @@ static int cmd_net(int argc, char **argv)
     return 2;
 }
 
+static uint64_t blocks_to_kb(fsblkcnt_t blocks, unsigned long frsize)
+{
+    uint64_t b = (uint64_t)blocks;
+    uint64_t f = (uint64_t)frsize;
+    if (f >= 1024ULL) {
+        return b * (f / 1024ULL);
+    }
+    return (b * f) / 1024ULL;
+}
+
+struct mount_entry {
+    char device[128];
+    char target[128];
+    char fstype[64];
+    uint64_t total_kb;
+    uint64_t used_kb;
+    uint64_t avail_kb;
+    uint64_t files;
+    uint64_t files_free;
+};
+
+static int cmd_storage(void)
+{
+    FILE *f = fopen("/proc/mounts", "r");
+    if (!f) {
+        perror("/proc/mounts");
+        return 1;
+    }
+    struct mount_entry entries[32];
+    int count = 0;
+    char line[512];
+    while (fgets(line, sizeof(line), f) && count < 32) {
+        struct mount_entry *e = &entries[count];
+        if (sscanf(line, "%127s %127s %63s", e->device, e->target, e->fstype) != 3) {
+            continue;
+        }
+        struct statvfs st;
+        memset(&st, 0, sizeof(st));
+        if (statvfs(e->target, &st) == 0) {
+            unsigned long frsize = st.f_frsize ? st.f_frsize : st.f_bsize;
+            e->total_kb = blocks_to_kb(st.f_blocks, frsize);
+            uint64_t free_kb = blocks_to_kb(st.f_bfree, frsize);
+            e->used_kb = e->total_kb >= free_kb ? (e->total_kb - free_kb) : 0ULL;
+            e->avail_kb = blocks_to_kb(st.f_bavail, frsize);
+            e->files = (uint64_t)st.f_files;
+            e->files_free = (uint64_t)st.f_ffree;
+        } else {
+            e->total_kb = 0;
+            e->used_kb = 0;
+            e->avail_kb = 0;
+            e->files = 0;
+            e->files_free = 0;
+        }
+        count++;
+    }
+    fclose(f);
+
+    printf("mount.count=%d\n", count);
+    for (int i = 0; i < count; i++) {
+        const struct mount_entry *e = &entries[i];
+        printf("mount.%d.target=%s\n", i, e->target);
+        printf("mount.%d.device=%s\n", i, e->device);
+        printf("mount.%d.fstype=%s\n", i, e->fstype);
+        printf("mount.%d.total_kb=%llu\n", i, (unsigned long long)e->total_kb);
+        printf("mount.%d.used_kb=%llu\n", i, (unsigned long long)e->used_kb);
+        printf("mount.%d.avail_kb=%llu\n", i, (unsigned long long)e->avail_kb);
+        printf("mount.%d.files=%llu\n", i, (unsigned long long)e->files);
+        printf("mount.%d.files_free=%llu\n", i, (unsigned long long)e->files_free);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
-        fprintf(stderr, "usage: vsysctl <date|hostname|ntp|net> ...\n");
+        fprintf(stderr, "usage: vsysctl <date|hostname|ntp|net|storage> ...\n");
         return 2;
     }
     if (strcmp(argv[1], "date") == 0) {
@@ -890,6 +964,9 @@ int main(int argc, char **argv)
     if (strcmp(argv[1], "net") == 0) {
         return cmd_net(argc - 2, argv + 2);
     }
-    fprintf(stderr, "usage: vsysctl <date|hostname|ntp|net> ...\n");
+    if (strcmp(argv[1], "storage") == 0) {
+        return cmd_storage();
+    }
+    fprintf(stderr, "usage: vsysctl <date|hostname|ntp|net|storage> ...\n");
     return 2;
 }

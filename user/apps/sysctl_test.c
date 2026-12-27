@@ -214,6 +214,30 @@ int main(void)
     CHECK(run_capture(net_dhcp, 0, buf, sizeof(buf), &rc) == 0 && rc == 0);
     CHECK(strstr(buf, "eth0.mode=dhcp") != NULL && strstr(buf, "eth0.addr=10.0.2.15") != NULL);
 
+    // 6. E5: storage mount usage
+    char *storage[] = {"/usr/bin/vsysctl", "storage", NULL};
+    CHECK(run_capture(storage, 0, buf, sizeof(buf), &rc) == 0 && rc == 0);
+    CHECK(strstr(buf, "mount.count=") != NULL && strstr(buf, "mount.0.target=/\n") != NULL &&
+          strstr(buf, "fstype=vfs") != NULL);
+
+    // 7. E5: launchctl list --kv (root & non-root) and root-only start/stop
+    char *lc_kv[] = {"/usr/bin/launchctl", "list", "--kv", NULL};
+    CHECK(run_capture(lc_kv, 0, buf, sizeof(buf), &rc) == 0 && rc == 0);
+    CHECK(strstr(buf, "name=telnetd state=") != NULL && strstr(buf, "enabled=") != NULL);
+    CHECK(run_capture(lc_kv, 1000, buf, sizeof(buf), &rc) == 0 && rc == 0);
+    CHECK(strstr(buf, "name=telnetd state=") != NULL);
+
+    char *lc_stop[] = {"/usr/bin/launchctl", "stop", "telnetd", NULL};
+    char *lc_start[] = {"/usr/bin/launchctl", "start", "telnetd", NULL};
+    char *lc_status[] = {"/usr/bin/launchctl", "status", "telnetd", NULL};
+    CHECK(run_capture(lc_stop, 1000, buf, sizeof(buf), &rc) == 0 && rc != 0);
+    CHECK(run_capture(lc_stop, 0, buf, sizeof(buf), &rc) == 0 && rc == 0);
+    CHECK(run_capture(lc_status, 0, buf, sizeof(buf), &rc) == 0 && rc == 0);
+    CHECK(strstr(buf, "state=stopped") != NULL);
+    CHECK(run_capture(lc_start, 0, buf, sizeof(buf), &rc) == 0 && rc == 0);
+    CHECK(run_capture(lc_status, 0, buf, sizeof(buf), &rc) == 0 && rc == 0);
+    CHECK(strstr(buf, "state=running") != NULL);
+
     printf("[TEST] sysctl_test: PASS\n");
     return 0;
 }

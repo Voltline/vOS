@@ -56,3 +56,19 @@ Notes:
   change), replaces the default route via `SIOCDELRT` / `SIOCADDRT`, and persists to
   `/etc/vos/net.conf`.
 - `net dns` atomically writes `/etc/resolv.conf`.
+
+## Storage
+
+| Command | Privileges | Output keys |
+| --- | --- | --- |
+| `vsysctl storage` | any | `mount.count`, and per mount `<i>`: `mount.<i>.target`, `mount.<i>.device`, `mount.<i>.fstype`, `mount.<i>.total_kb`, `mount.<i>.used_kb`, `mount.<i>.avail_kb`, `mount.<i>.files`, `mount.<i>.files_free` |
+
+Reads `/proc/mounts` and queries each mount point with `statvfs()`.
+
+## Services (`launchctl`)
+
+| Command | Privileges | Output |
+| --- | --- | --- |
+| `launchctl list --kv` (or `--machine`) | any | One line per service: `name=<n> state=<s> pid=<p> restarts=<r> mode=<m> enabled=<true|false>` |
+| `launchctl start <NAME>` | root | Starts the service (also sets `enabled=true` in memory so initially-disabled services can be started from Settings). |
+| `launchctl stop <NAME>` | root | Stops the service and waits for it to settle. |

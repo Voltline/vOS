@@ -1097,19 +1097,32 @@ static void handle_ctrl_messages(void)
 
         switch (req.id) {
         case CMD_LIST: {
-            size_t off = (size_t)snprintf(reply, sizeof(reply),
-                                          "%-16s %-10s %-6s %-8s %s\n",
-                                          "NAME", "STATE", "PID", "RESTARTS", "MODE");
-            for (int i = 0; i < MAX_SERVICES && off + 128 < sizeof(reply); i++) {
+            bool kv = (strcmp(arg, "kv") == 0 || strcmp(arg, "machine") == 0);
+            size_t off = 0;
+            if (!kv) {
+                off = (size_t)snprintf(reply, sizeof(reply),
+                                       "%-16s %-10s %-6s %-8s %s\n",
+                                       "NAME", "STATE", "PID", "RESTARTS", "MODE");
+            }
+            for (int i = 0; i < MAX_SERVICES && off + 192 < sizeof(reply); i++) {
                 const struct service *svc = &services[i];
                 if (!svc->used || svc->removed) {
                     continue;
                 }
-                off += (size_t)snprintf(reply + off, sizeof(reply) - off,
-                                        "%-16s %-10s %-6d %-8d %s\n",
-                                        svc->name, state_name(svc->state),
-                                        svc->pid > 0 ? (int)svc->pid : 0,
-                                        svc->restarts, mode_name(svc));
+                if (kv) {
+                    off += (size_t)snprintf(reply + off, sizeof(reply) - off,
+                                            "name=%s state=%s pid=%d restarts=%d mode=%s enabled=%s\n",
+                                            svc->name, state_name(svc->state),
+                                            svc->pid > 0 ? (int)svc->pid : 0,
+                                            svc->restarts, mode_name(svc),
+                                            svc->enabled ? "true" : "false");
+                } else {
+                    off += (size_t)snprintf(reply + off, sizeof(reply) - off,
+                                            "%-16s %-10s %-6d %-8d %s\n",
+                                            svc->name, state_name(svc->state),
+                                            svc->pid > 0 ? (int)svc->pid : 0,
+                                            svc->restarts, mode_name(svc));
+                }
             }
             break;
         }
@@ -1136,6 +1149,9 @@ static void handle_ctrl_messages(void)
             } else {
                 svc->admin_stopped = false;
                 svc->restart_pending = false;
+                if (!svc->enabled) {
+                    svc->enabled = true;
+                }
                 if (svc->pid <= 0) {
                     activate_service(svc);
                 }
@@ -1311,6 +1327,8 @@ static int run_daemon(int argc, char **argv)
         close(ctrl_fd);
         return 1;
     }
+    // port_publish masks mode by umask (022 -> 0644); allow non-root list/status queries.
+    (void)chmod(opt_ctrl_port, 0666);
 
     launchd_start_ms = now_ms();
     load_configs(false);
@@ -1414,7 +1432,7 @@ static int run_ctl(int argc, char **argv)
         idx += 2;
     }
     if (idx >= argc) {
-        fprintf(stderr, "usage: launchctl [--port PATH] <list|status|start|stop|restart|reload> [NAME]\n");
+        fprintf(stderr, "usage: launchctl [--port PATH] <list [--kv|--machine]|status|start|stop|restart|reload> [NAME]\n");
         return 2;
     }
 
@@ -1424,6 +1442,11 @@ static int run_ctl(int argc, char **argv)
 
     if (strcmp(sub, "list") == 0) {
         cmd = CMD_LIST;
+        if (strcmp(name, "--kv") == 0 || strcmp(name, "--machine") == 0) {
+            name = "kv";
+        } else {
+            name = "";
+        }
     } else if (strcmp(sub, "status") == 0) {
         cmd = CMD_STATUS;
     } else if (strcmp(sub, "start") == 0) {
