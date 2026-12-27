@@ -450,6 +450,18 @@ class Window {
         return AREA_TITLE;
     }
 
+    // The strip that holds the three title bar buttons, with a little room around them
+    func in_buttons(px: int, py: int) -> bool {
+        if (!this.normal()) { return false; }
+        let o = this.outer();
+        let pad = 4 * this.m.scale;
+        let r = this.m.button / 2;
+        let x0 = o.x + this.m.button_x - r - pad;
+        let x1 = o.x + this.m.button_x + 2 * this.m.button_step + r + pad;
+        let cy = o.y + this.m.title / 2;
+        return px >= x0 && px < x1 && py >= cy - r - pad && py < cy + r + pad;
+    }
+
     // The edges a press in the resize band moves: both near a corner, else the nearest one
     func edges(px: int, py: int) -> int {
         let o = this.outer();
@@ -2055,9 +2067,10 @@ class Server {
         let target = this.grab;
         let under, area = this.window_at(this.px, this.py);
         if (target == nil && area == AREA_CONTENT) { target = under; }
-        // The title bar buttons show their symbols while the pointer is over them
+        // The title bar buttons show their symbols while the pointer is anywhere over the group,
+        // the gaps between them included
         let hot: Window = nil;
-        if (this.grab == nil && area >= AREA_CLOSE && area <= AREA_ZOOM) { hot = under; }
+        if (this.grab == nil && under != nil && area != AREA_EDGE && under.in_buttons(this.px, this.py)) { hot = under; }
         if (hot != this.hot) {
             if (this.hot != nil) { this.hot.hot = false; this.damage_title(this.hot); }
             this.hot = hot;
