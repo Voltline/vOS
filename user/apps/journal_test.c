@@ -30,6 +30,7 @@ struct fs_stats {
     uint64_t journal_blocks;
     uint64_t tx_commits;
     uint64_t tx_blocks;
+    uint64_t journal_bios;
     uint64_t checkpoints;
     uint64_t replayed_tx;
     uint64_t replayed_blocks;
@@ -85,6 +86,7 @@ static int read_fs_stats(struct fs_stats *st)
             if (strcmp(line, "version") == 0) st->version = v;
             else if (strcmp(line, "journal_blocks") == 0) st->journal_blocks = v;
             else if (strcmp(line, "tx_commits") == 0) st->tx_commits = v;
+            else if (strcmp(line, "journal_bios") == 0) st->journal_bios = v;
             else if (strcmp(line, "tx_blocks") == 0) st->tx_blocks = v;
             else if (strcmp(line, "checkpoints") == 0) st->checkpoints = v;
             else if (strcmp(line, "replayed_tx") == 0) st->replayed_tx = v;
@@ -215,6 +217,14 @@ static int cmd_check(void)
                 (unsigned long long)before.tx_commits, (unsigned long long)after.tx_commits);
         return 1;
     }
+    uint64_t bios = after.journal_bios - before.journal_bios;
+    uint64_t blocks = after.tx_commits - before.tx_commits + after.tx_blocks - before.tx_blocks;
+    if (!bios || bios >= blocks) {
+        fprintf(stderr, "journal_test: expected gathered descriptor and payload writes\n");
+        return 1;
+    }
+    printf("journal_test: %llu blocks in %llu requests\n",
+           (unsigned long long)blocks, (unsigned long long)bios);
     if (after.checkpoints <= before.checkpoints) {
         fprintf(stderr, "journal_test: checkpoints did not increase (%llu -> %llu)\n",
                 (unsigned long long)before.checkpoints, (unsigned long long)after.checkpoints);
