@@ -1,32 +1,204 @@
-/*
- * cp.vl - Copy a file, including across filesystems (/tmp <-> /home)
- */
-
+// cp - Copy files and directory trees
+//
+// cp [-aRrPLdpfnivlsu] source dest, or source... directory. A regular file is cloned when the
+// destination is on the same filesystem (FICLONE: the copy shares the source's extents until
+// either is written) and copied byte by byte otherwise. -a is -RPp.
 import os;
+import sys;
+import cli;
 
-func copy_file(src: string, dst: string) -> error {
-    let in_f = try os.open(src, "r");
-    defer in_f.close();
-    let out_f = try os.open(dst, "w");
-    defer out_f.close();
-    while (true) {
-        let chunk = try in_f.read(65536);
-        if (chunk.len() == 0) { break; }
-        try out_f.write(chunk);
+extern "C" func unlink(path: string) -> i32;
+extern "C" func umask(mask: u32) -> u32;
+
+const FICLONE: u64 = 0x40049409;
+
+class Copier {
+    let recursive: bool;
+    let deref: bool;          // follow symbolic links in sources (-L; default without -R)
+    let deref_args: bool;     // follow links named on the command line (-H, and the default without -R)
+    let preserve: bool;
+    let force: bool;
+    let no_clobber: bool;
+    let interactive: bool;
+    let verbose: bool;
+    let hard_link: bool;
+    let sym_link: bool;
+    let update: bool;
+    let status: int;
+    let mask: int;            // the umask
+
+    func complain(message: string) {
+        eprintln(f"cp: {message}");
+        this.status = 1;
     }
-    return out_f.flush();
+
+    // Asks on the terminal whether to overwrite `dst`; true for yes
+    func confirm(dst: string) -> bool {
+        eprint(f"cp: overwrite '{dst}'? ");
+        let answer, ok = os.stdin().readln();
+        return ok && answer.len() > 0 && (answer[0] == 'y' || answer[0] == 'Y');
+    }
+
+    // Whether to go on with an existing destination; may remove it (-f)
+    func may_replace(src_info: os.Stat, dst: string) -> bool {
+        let dinfo, derr = os.lstat(dst);
+        if (derr != nil) { return true; }
+        if (dinfo.inode == src_info.inode && dinfo.device == src_info.device) {
+            this.complain(f"'{dst}' and the source are the same file");
+            return false;
+        }
+        if (this.no_clobber) { return false; }
+        if (this.update && dinfo.mtime >= src_info.mtime) { return false; }
+        if (this.interactive && !this.confirm(dst)) { return false; }
+        if (dinfo.is_dir()) {
+            this.complain(f"cannot overwrite directory '{dst}' with non-directory");
+            return false;
+        }
+        if (dinfo.is_symlink() || this.force || this.hard_link || this.sym_link) {
+            unsafe { let _ = unlink(dst); }
+        }
+        return true;
+    }
+
+    func keep_attributes(info: os.Stat, dst: string) {
+        if (!this.preserve) { return; }
+        if (os.uid() == 0) { let _ = os.chown(dst, info.uid, info.gid); }
+        let _ = os.chmod(dst, info.mode & 4095);
+        let _ = os.set_times(dst, info.atime, info.mtime);
+    }
+
+    func copy_file(src: string, info: os.Stat, dst: string) -> error {
+        let in_f = try os.open(src, "r");
+        defer in_f.close();
+        let existed = os.exists(dst);
+        let out_f, oerr = os.open(dst, "w");
+        if (oerr != nil && this.force) {
+            unsafe { let _ = unlink(dst); }
+            out_f, oerr = os.open(dst, "w");
+        }
+        if (oerr != nil) { return oerr; }
+        defer out_f.close();
+        let _, cerr = sys.ioctl(out_f.fd(), FICLONE, u64(in_f.fd()));
+        if (cerr != nil) {
+            while (true) {
+                let chunk = try in_f.read(1 << 20);
+                if (chunk.len() == 0) { break; }
+                try out_f.write(chunk);
+            }
+            try out_f.flush();
+        }
+        if (!this.preserve) {
+            // A new file gets the source's permission bits less the umask; an existing one
+            // keeps its own
+            if (!existed) { let _ = os.chmod(dst, info.mode & 511 & ~this.mask); }
+            return nil;
+        }
+        out_f.close();
+        this.keep_attributes(info, dst);
+        return nil;
+    }
+
+    func copy(src: string, dst: string, top: bool) {
+        let follow = this.deref || (top && this.deref_args);
+        let info, err = os.lstat(src);
+        if (err == nil && follow && info.is_symlink()) { info, err = os.stat(src); }
+        if (err != nil) {
+            this.complain(f"cannot stat '{src}': {err}");
+            return;
+        }
+        if (info.is_dir()) {
+            if (!this.recursive) {
+                this.complain(f"-r not specified; omitting directory '{src}'");
+                return;
+            }
+            if (dst == src || dst.find(src + "/") == 0) {
+                this.complain(f"cannot copy a directory, '{src}', into itself, '{dst}'");
+                return;
+            }
+            let dinfo, derr = os.lstat(dst);
+            if (derr != nil) {
+                let merr = os.mkdir(dst);
+                if (merr != nil) {
+                    this.complain(f"cannot create directory '{dst}': {merr}");
+                    return;
+                }
+                // Writable while its contents go in; the source's bits at the end
+                let _ = os.chmod(dst, (info.mode & 4095) | 448);
+                if (this.verbose) { println(f"'{src}' -> '{dst}'"); }
+            } else if (!dinfo.is_dir()) {
+                this.complain(f"cannot overwrite non-directory '{dst}' with directory '{src}'");
+                return;
+            }
+            let names, lerr = os.list_dir(src);
+            if (lerr != nil) {
+                this.complain(f"cannot read directory '{src}': {lerr}");
+                return;
+            }
+            for name in names { this.copy(cli.join(src, name), cli.join(dst, name), false); }
+            if (derr != nil) { let _ = os.chmod(dst, info.mode & 511 & ~this.mask); }
+            this.keep_attributes(info, dst);
+            return;
+        }
+        if (!this.may_replace(info, dst)) { return; }
+        if (this.sym_link) {
+            let serr = os.symlink(src, dst);
+            if (serr != nil) { this.complain(f"cannot create symbolic link '{dst}': {serr}"); return; }
+        } else if (this.hard_link) {
+            let herr = os.link(src, dst);
+            if (herr != nil) { this.complain(f"cannot create hard link '{dst}': {herr}"); return; }
+        } else if (info.is_symlink()) {
+            let target, rerr = os.readlink(src);
+            if (rerr == nil) { rerr = os.symlink(target, dst); }
+            if (rerr != nil) { this.complain(f"cannot copy symbolic link '{src}': {rerr}"); return; }
+        } else if (info.is_file()) {
+            let cerr = this.copy_file(src, info, dst);
+            if (cerr != nil) { this.complain(f"cannot copy '{src}' to '{dst}': {cerr}"); return; }
+        } else {
+            this.complain(f"cannot copy special file '{src}'");
+            return;
+        }
+        if (this.verbose) { println(f"'{src}' -> '{dst}'"); }
+    }
 }
 
 func main() -> int {
-    let args = os.args();
-    if (args.len() != 3) {
-        eprintln("usage: cp <src> <dst>");
-        return 1;
+    let options = cli.parse("cp", "[-aRrHPLdpfnivlsuT] source... dest", "aRrHPLdpfnivlsuT");
+    let c = new Copier();
+    unsafe {
+        c.mask = int(umask(u32(0)));
+        let _ = umask(u32(c.mask));
     }
-    let err = copy_file(args[1], args[2]);
-    if (err != nil) {
-        eprintln(f"cp: {err}");
-        return 1;
+    c.recursive = options.has("R") || options.has("r") || options.has("a");
+    c.preserve = options.has("p") || options.has("a");
+    let links = options.last("HPLd");
+    if (options.has("a") && links == "") { links = "P"; }
+    c.deref = links == "L";
+    // Without -R, links are followed; with it, only on -H or -L
+    c.deref_args = links == "L" || links == "H" || (links == "" && !c.recursive);
+    if (!c.recursive && links == "") { c.deref = true; }
+    let clobber = options.last("fni");
+    c.force = options.has("f");
+    c.no_clobber = clobber == "n";
+    c.interactive = clobber == "i";
+    c.verbose = options.has("v");
+    c.hard_link = options.has("l");
+    c.sym_link = options.has("s");
+    c.update = options.has("u");
+
+    let n = options.args.len();
+    if (n < 2) { cli.fail("cp", "missing file operand"); }
+    let last = options.args[n - 1];
+    let into_dir = !options.has("T") && os.is_dir(last);
+    if (n > 2 && !into_dir) { cli.fail("cp", f"target '{last}' is not a directory"); }
+    for (let i = 0; i + 1 < n; i += 1) {
+        let src = options.args[i];
+        let dst = last;
+        if (into_dir) {
+            let base = src;
+            while (base.len() > 1 && base[base.len() - 1] == '/') { base = base.substr(0, base.len() - 1); }
+            dst = cli.join(last, cli.base_name(base));
+        }
+        c.copy(src, dst, true);
     }
-    return 0;
+    return c.status;
 }

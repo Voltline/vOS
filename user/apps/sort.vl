@@ -1,59 +1,319 @@
-/*
- * sort.vl - Sort the lines of a file or of the standard input
- * Usage: sort [-r] [file]
- */
-
+// sort - Sort lines of text
+//
+// sort [-bcfhnrsu] [-k start[,end]] [-t sep] [-o output] [file...]. Lines that compare equal
+// keep their input order with -s; otherwise the whole line breaks ties. -u keeps the first of
+// each run of equal lines (equal keys, with -k). -c only checks that the input is sorted.
 import os;
 import cli;
 
-func merge_sort(lines: vector<string>, reverse: bool) -> vector<string> {
-    if (lines.len() < 2) { return lines; }
-    let left: vector<string> = [];
-    let right: vector<string> = [];
-    for (let i = 0; i < lines.len(); i += 1) {
-        if (i < lines.len() / 2) { left.push(lines[i]); } else { right.push(lines[i]); }
-    }
-    left = merge_sort(left, reverse);
-    right = merge_sort(right, reverse);
-    let merged: vector<string> = [];
-    let i = 0;
-    let j = 0;
-    while (i < left.len() && j < right.len()) {
-        let in_order = left[i] <= right[j];
-        if (reverse) { in_order = left[i] >= right[j]; }
-        if (in_order) {
-            merged.push(left[i]);
-            i += 1;
-        } else {
-            merged.push(right[j]);
-            j += 1;
+class Key {
+    let start_field: int;   // 1-based
+    let start_char: int;    // 1-based within the field, 0: the field's start
+    let end_field: int;     // 0: the end of the line
+    let end_char: int;      // 0: the field's end
+    let numeric: bool;
+    let human: bool;
+    let fold: bool;
+    let blanks: bool;
+    let reverse: bool;
+}
+
+class Sorter {
+    let key: Key;           // nil: the whole line
+    let sep: string;        // "" : runs of blanks separate fields
+    let numeric: bool;
+    let human: bool;
+    let fold: bool;
+    let blanks: bool;
+    let reverse: bool;
+    let stable: bool;
+
+    // Where field `n` (1-based) of `line` starts, or line.len()
+    func field_start(line: string, n: int) -> int {
+        let i = 0;
+        for (let f = 1; f < n; f += 1) {
+            if (this.sep.len() > 0) {
+                let at = find_char(line, this.sep[0], i);
+                if (at < 0) { return line.len(); }
+                i = at + 1;
+            } else {
+                // A field is its leading blanks and the text after them
+                while (i < line.len() && is_blank(line[i])) { i += 1; }
+                while (i < line.len() && !is_blank(line[i])) { i += 1; }
+            }
         }
+        return i;
     }
-    while (i < left.len()) {
-        merged.push(left[i]);
+
+    func field_end(line: string, start: int) -> int {
+        if (this.sep.len() > 0) {
+            let at = find_char(line, this.sep[0], start);
+            if (at < 0) { return line.len(); }
+            return at;
+        }
+        let i = start;
+        while (i < line.len() && is_blank(line[i])) { i += 1; }
+        while (i < line.len() && !is_blank(line[i])) { i += 1; }
+        return i;
+    }
+
+    func key_of(line: string) -> string {
+        let k = this.key;
+        if (k == nil) { return line; }
+        let s = this.field_start(line, k.start_field);
+        if (k.blanks || this.blanks) {
+            while (s < line.len() && is_blank(line[s])) { s += 1; }
+        }
+        if (k.start_char > 0) { s = min(line.len(), s + k.start_char - 1); }
+        let e = line.len();
+        if (k.end_field > 0) {
+            let fs = this.field_start(line, k.end_field);
+            if (k.end_char > 0) {
+                if (this.sep.len() == 0) {
+                    while (fs < line.len() && is_blank(line[fs])) { fs += 1; }
+                }
+                e = min(line.len(), fs + k.end_char);
+            } else {
+                e = this.field_end(line, fs);
+            }
+        }
+        if (e <= s) { return ""; }
+        return line.substr(s, e - s);
+    }
+
+    // < 0, 0 or > 0 as a sorts before, with or after b, by the key alone
+    func compare_keys(a: string, b: string) -> int {
+        let numeric = this.numeric;
+        let human = this.human;
+        let fold = this.fold;
+        let blanks = this.blanks;
+        if (this.key != nil) {
+            let k = this.key;
+            numeric = numeric || k.numeric;
+            human = human || k.human;
+            fold = fold || k.fold;
+            blanks = blanks || k.blanks;
+        }
+        let ka = this.key_of(a);
+        let kb = this.key_of(b);
+        if (numeric || human) {
+            let na = number_of(ka, human);
+            let nb = number_of(kb, human);
+            if (na < nb) { return -1; }
+            if (na > nb) { return 1; }
+            return 0;
+        }
+        if (blanks) {
+            ka = skip_blanks(ka);
+            kb = skip_blanks(kb);
+        }
+        if (fold) {
+            ka = ka.to_upper();
+            kb = kb.to_upper();
+        }
+        if (ka < kb) { return -1; }
+        if (ka > kb) { return 1; }
+        return 0;
+    }
+
+    func reversed() -> bool {
+        return this.reverse != (this.key != nil && this.key.reverse);
+    }
+
+    func compare(a: string, b: string) -> int {
+        let c = this.compare_keys(a, b);
+        if (c == 0 && !this.stable) {
+            if (a < b) { c = -1; } else if (a > b) { c = 1; }
+        }
+        if (this.reversed()) { return -c; }
+        return c;
+    }
+
+    // Stable merge sort, bottom up
+    func sort(lines: vector<string>) -> vector<string> {
+        let n = lines.len();
+        let from = lines;
+        let to = vector<string>(n, "");
+        for (let width = 1; width < n; width *= 2) {
+            for (let lo = 0; lo < n; lo += 2 * width) {
+                let mid = min(n, lo + width);
+                let hi = min(n, lo + 2 * width);
+                let i = lo;
+                let j = mid;
+                let k = lo;
+                while (i < mid && j < hi) {
+                    if (this.compare(from[j], from[i]) < 0) {
+                        to[k] = from[j];
+                        j += 1;
+                    } else {
+                        to[k] = from[i];
+                        i += 1;
+                    }
+                    k += 1;
+                }
+                while (i < mid) { to[k] = from[i]; i += 1; k += 1; }
+                while (j < hi) { to[k] = from[j]; j += 1; k += 1; }
+            }
+            let t = from;
+            from = to;
+            to = t;
+        }
+        return from;
+    }
+}
+
+func is_blank(c: byte) -> bool { return c == ' ' || c == '\t'; }
+
+func find_char(text: string, c: byte, from: int) -> int {
+    for (let i = from; i < text.len(); i += 1) {
+        if (text[i] == c) { return i; }
+    }
+    return -1;
+}
+
+func skip_blanks(text: string) -> string {
+    let i = 0;
+    while (i < text.len() && is_blank(text[i])) { i += 1; }
+    return text.substr(i, text.len() - i);
+}
+func min(a: int, b: int) -> int { if (a < b) { return a; } return b; }
+
+// The number a key starts with: blanks, a sign, digits, a fraction; with `human`, a K, M, G,
+// T or P suffix. Text that is not a number is 0.
+func number_of(text: string, human: bool) -> f64 {
+    let i = 0;
+    while (i < text.len() && is_blank(text[i])) { i += 1; }
+    let negative = false;
+    if (i < text.len() && text[i] == '-') {
+        negative = true;
         i += 1;
     }
-    while (j < right.len()) {
-        merged.push(right[j]);
-        j += 1;
+    let value: f64 = 0.0;
+    while (i < text.len() && text[i] >= '0' && text[i] <= '9') {
+        value = value * 10.0 + f64(int(text[i]) - 48);
+        i += 1;
     }
-    return merged;
+    if (i < text.len() && text[i] == '.') {
+        i += 1;
+        let scale: f64 = 0.1;
+        while (i < text.len() && text[i] >= '0' && text[i] <= '9') {
+            value += scale * f64(int(text[i]) - 48);
+            scale /= 10.0;
+            i += 1;
+        }
+    }
+    if (human && i < text.len()) {
+        let units = "KMGTPE";
+        let u = units.find(text.substr(i, 1).to_upper());
+        for (let p = 0; p <= u; p += 1) { value *= 1024.0; }
+    }
+    if (negative) { return -value; }
+    return value;
+}
+
+// "2", "2.3", "2,3", "2n", "1.2,1.5r": a -k argument
+func parse_key(spec: string) -> Key {
+    let k = new Key();
+    let parts = spec.split(",");
+    let first = parse_pos(parts[0], k);
+    k.start_field = first[0];
+    k.start_char = first[1];
+    if (parts.len() > 1) {
+        let second = parse_pos(parts[1], k);
+        k.end_field = second[0];
+        k.end_char = second[1];
+    }
+    if (k.start_field < 1) { cli.fail("sort", f"invalid key '{spec}'"); }
+    return k;
+}
+
+// field[.char] followed by ordering letters, which go to `k`
+func parse_pos(text: string, k: Key) -> vector<int> {
+    let i = 0;
+    let field = 0;
+    while (i < text.len() && text[i] >= '0' && text[i] <= '9') {
+        field = field * 10 + int(text[i]) - 48;
+        i += 1;
+    }
+    let ch = 0;
+    if (i < text.len() && text[i] == '.') {
+        i += 1;
+        while (i < text.len() && text[i] >= '0' && text[i] <= '9') {
+            ch = ch * 10 + int(text[i]) - 48;
+            i += 1;
+        }
+    }
+    while (i < text.len()) {
+        let c = text[i];
+        if (c == 'n') { k.numeric = true; }
+        else if (c == 'h') { k.human = true; }
+        else if (c == 'f') { k.fold = true; }
+        else if (c == 'b') { k.blanks = true; }
+        else if (c == 'r') { k.reverse = true; }
+        else { cli.fail("sort", f"invalid key '{text}'"); }
+        i += 1;
+    }
+    return [field, ch];
 }
 
 func main() -> int {
-    let options = cli.parse("sort", "[-r] [file]", "r");
+    let options = cli.parse("sort", "[-bcfhnrsu] [-k start[,end]] [-t sep] [-o output] [file...]", "bcfhnrsuk:t:o:");
+    let s = new Sorter();
+    s.numeric = options.has("n");
+    s.human = options.has("h");
+    s.fold = options.has("f");
+    s.blanks = options.has("b");
+    s.reverse = options.has("r");
+    s.stable = options.has("s");
+    let unique = options.has("u");
+    if (options.has("k")) { s.key = parse_key(options.values["k"]); }
+    if (options.has("t")) {
+        s.sep = options.values["t"];
+        if (s.sep.len() != 1) { cli.fail("sort", "the separator must be one character"); }
+    }
     if (options.args.len() == 0) { options.args.push("-"); }
-    let input, err = cli.open_input(options.args[0]);
-    if (err != nil) {
-        eprintln(f"sort: {err}");
-        return 1;
-    }
+
     let lines: vector<string> = [];
-    let line, more = input.readln();
-    while (more) {
-        lines.push(line);
-        line, more = input.readln();
+    for path in options.args {
+        let input, err = cli.open_input(path);
+        if (err != nil) { cli.fail("sort", f"{err}"); }
+        let line, more = input.readln();
+        while (more) {
+            lines.push(line);
+            line, more = input.readln();
+        }
     }
-    for sorted in merge_sort(lines, options.has("r")) { println(sorted); }
+
+    if (options.has("c")) {
+        for (let i = 1; i < lines.len(); i += 1) {
+            let c = s.compare(lines[i - 1], lines[i]);
+            if (c > 0 || (unique && c == 0)) {
+                eprintln(f"sort: {cli.title(options.args[0])}:{i + 1}: disorder: {lines[i]}");
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    let sorted = s.sort(lines);
+    // Read everything first: -o may name one of the inputs
+    let out = os.stdout();
+    if (options.has("o")) {
+        let f, err = os.open(options.values["o"], "w");
+        if (err != nil) { cli.fail("sort", f"{err}"); }
+        out = f;
+    }
+    let text = "";
+    for (let i = 0; i < sorted.len(); i += 1) {
+        if (unique && i > 0 && s.compare_keys(sorted[i - 1], sorted[i]) == 0) { continue; }
+        text += sorted[i];
+        text += "\n";
+        if (text.len() >= 65536) {
+            let _ = out.write(text);
+            text = "";
+        }
+    }
+    let _ = out.write(text);
+    let _ = out.flush();
     return 0;
 }

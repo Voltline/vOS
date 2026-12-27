@@ -342,7 +342,14 @@ BASH_CHECKS = [
     # Commands written in vLang
     ("mkdir o; touch o/b o/a o/B; ls -r o; ls --color=always -d o | od -An -c | tr -d ' '; rm -r o", "b a B 033[1;34mo033[0m\\n"),
     ("printf 'b\\na\\nab\\nB\\n' | /usr/vos/bin/sort -r", "b ab a B"),
-    ("for c in cat df du grep head ls ln mkdir mv rm tail tee tree uniq wc; do readlink /bin/$c; done; type -P ls; readlink /bin/cut", "/bin/ls busybox"),
+    # vLang cp, sort and find are /bin's (Phase 28 R4)
+    ("cd /tmp; mkdir -p cs/d; echo x >cs/d/f; chmod 750 cs/d/f; ln -s f cs/d/l; cp -a cs/d cs/e; ls -l cs/e/f | cut -c1-10; "
+     "test -L cs/e/l && echo LINK; cp -r cs/d cs/e; ls cs/e | tr '\\n' ' '; cp cs/d/f cs/d/f 2>&1; rm -r cs", "-rwxr-x--- LINK d f l cp: 'cs/d/f' and the source are the same file"),
+    ("printf 'a:10\\nb:9\\nc:100\\n' | sort -t: -k2n | paste -s -d, -; printf 'x\\nx\\ny\\n' | sort -u -r | paste -s -d, -", "b:9,a:10,c:100 y,x"),
+    ("cd /tmp; mkdir -p fd/a/b; touch fd/a/x.c fd/a/b/y.c fd/z.h; find fd -name a -prune -o -type f -print; "
+     "find fd -name '*.c' -exec echo C {} +; find fd -name '*.c' -delete; find fd -type d -empty -delete; find fd | sort | paste -s -d, -; rm -r fd",
+     "fd/z.h C fd/a/b/y.c fd/a/x.c fd,fd/z.h"),
+    ("for c in cat cp df du find grep head ls ln mkdir mv rm sort tail tee tree uniq wc; do readlink /bin/$c; done; type -P ls; readlink /bin/cut", "/bin/ls busybox"),
     ("cd /tmp; echo one >mf1; echo two >mf2; mv -n mf1 mf2; cat mf2; mv mf1 /home/mf1; cat /home/mf1; mv /home/mf1 mf3; ln mf3 mh3; ln -sf mf3 ms3; echo $(readlink ms3); rm -f missing; mkdir -p rd/sub; echo hi >rd/sub/f; ln -s rd rlink; rm rlink; test -f rd/sub/f && echo KEPT; rm -r rd mf2 mf3 mh3 ms3", "two one mf3 KEPT"),
     ("cd /tmp; mkdir -p dut/s; dd if=/dev/zero of=dut/a bs=1k count=3 2>/dev/null; dd if=/dev/zero of=dut/s/b bs=1k count=2 2>/dev/null; du -sk dut | cut -f1; du -sh dut | cut -f1; df -h / | awk 'NR==1{print $2}'; rm -r dut", "8 8K Size"),
     ("printf 'Alpha\\nbeta\\ngamma\\nalpha beta\\n' >/tmp/gr; grep -ic alpha /tmp/gr; grep -nE '^(beta|gamma)$' /tmp/gr | tr '\\n' ,; grep -v -F alpha /tmp/gr | wc -l; grep -e beta -e gamma /tmp/gr | wc -l; grep -q nomatch /tmp/gr; echo $?; rm /tmp/gr", "2 2:beta,3:gamma,3 3 1"),
