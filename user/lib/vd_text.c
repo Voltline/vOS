@@ -92,6 +92,8 @@ int vd_font_ascent(vd_font *f)
     return f->ascent;
 }
 
+#define GLYPH_CACHE_MAX 4096 // glyphs kept per font
+
 static vd_glyph *slot(vd_glyph *cache, size_t size, uint32_t cp)
 {
     size_t i = (cp * 2654435761u) & (size - 1);
@@ -128,6 +130,14 @@ static vd_glyph *lookup(vd_font *f, uint32_t cp)
     vd_glyph *g = slot(f->cache, f->cache_size, cp);
     if (g->cp == cp) {
         return g;
+    }
+    if (f->cache_used >= GLYPH_CACHE_MAX) {
+        // A long run of new characters (a CJK page): start the cache over rather than grow forever
+        for (size_t i = 0; i < f->cache_size; i++) {
+            free(f->cache[i].alpha);
+        }
+        memset(f->cache, 0, f->cache_size * sizeof(vd_glyph));
+        f->cache_used = 0;
     }
     if (2 * (f->cache_used + 2) > f->cache_size && !grow(f)) {
         return NULL; // Room for cp and a '?' that it may need
@@ -221,7 +231,7 @@ static const uint16_t srgb_to_lin[256] = {
     57105, 57646, 58190, 58737, 59287, 59840, 60396, 60955, 61517, 62082, 62650, 63221, 63795, 64372, 64952, 65535,
 };
 
-static unsigned lin_to_srgb(uint32_t v)
+static unsigned lin_to_srgb_search(uint32_t v)
 {
     unsigned lo = 0, hi = 255;
     while (lo < hi) {
@@ -236,6 +246,22 @@ static unsigned lin_to_srgb(uint32_t v)
         return lo - 1;
     }
     return lo;
+}
+
+// The search above for every linear value, built on first use (64 KiB), so blending a glyph
+// pixel is three table reads per channel instead of eight search steps
+static uint8_t lin_to_srgb_table[65536];
+static volatile int lin_to_srgb_ready;
+
+static unsigned lin_to_srgb(uint32_t v)
+{
+    if (!lin_to_srgb_ready) {
+        for (uint32_t i = 0; i < 65536; i++) {
+            lin_to_srgb_table[i] = (uint8_t)lin_to_srgb_search(i);
+        }
+        __atomic_store_n(&lin_to_srgb_ready, 1, __ATOMIC_RELEASE);
+    }
+    return lin_to_srgb_table[v];
 }
 
 static void blend(uint32_t *px, uint32_t color, unsigned a)

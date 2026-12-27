@@ -73,7 +73,7 @@ const KEY_F4 = 62;
 const EVENT_SIZE = 24;
 
 // Decorations: a light title bar with three round buttons on the left (close, minimize, zoom)
-// and the title in the middle, rounded corners, a hairline edge, and a soft shadow
+// and the title in the middle, rounded corners, and a hairline edge (no drop shadow)
 const TITLE = 28;
 const RADIUS = 22;          // how far the frame's corner curve reaches along each edge
 const RESIZE = 5;           // the invisible band around a frame that resizes it
@@ -81,8 +81,6 @@ const CORNER = 18;          // how far along the band from a corner both edges m
 const BUTTON = 12;          // diameter of the title bar buttons
 const BUTTON_X = 14;        // centre of the first button, from the frame's left edge
 const BUTTON_STEP = 20;
-const SHADOW = 22;          // reach of the shadow beyond its core
-const SHADOW_Y = 6;         // the shadow falls below the window
 const MIN_W = 120;
 const MIN_H = 32;
 const MAX_SIZE = 8192;
@@ -249,8 +247,6 @@ class Metrics {
     let button: int;
     let button_x: int;
     let button_step: int;
-    let shadow: int;
-    let shadow_y: int;
     let min_w: int;
     let min_h: int;
 
@@ -263,8 +259,6 @@ class Metrics {
         this.button = BUTTON * scale;
         this.button_x = BUTTON_X * scale;
         this.button_step = BUTTON_STEP * scale;
-        this.shadow = SHADOW * scale;
-        this.shadow_y = SHADOW_Y * scale;
         this.min_w = MIN_W * scale;
         this.min_h = MIN_H * scale;
     }
@@ -300,7 +294,6 @@ class Window {
     let frame_waiting: vector<int>;    // callbacks of committed content, done at the next frame
     let menus: string;                 // for the menu bar, from WINDOW_SET_MENUS
     let open_t: f64;                   // 0..1 open fade-in animation progress
-    let focus_t: f64;                  // 0..1 how focused its shadow looks, following the focus
     let ghost_hide: bool;              // a Ghost stands in for it until the ghost lands
 
     func normal() -> bool { return this.role == proto.ROLE_NORMAL; }
@@ -334,19 +327,8 @@ class Window {
         return Rect(x: o.x, y: o.y + this.m.radius, w: o.w, h: o.h - 2 * this.m.radius);
     }
 
-    // Where the shadow is darkest; it fades out over SHADOW pixels around this
-    func shadow_core() -> Rect {
-        let o = this.outer();
-        return Rect(x: o.x + 4, y: o.y + this.m.shadow_y + 4, w: o.w - 8, h: o.h - 8);
-    }
-
-    // Everything the window draws on: the frame and its shadow
-    func bounds() -> Rect {
-        let o = this.outer();
-        if (!this.normal()) { return o; }
-        let c = this.shadow_core();
-        return o.join(Rect(x: c.x - this.m.shadow, y: c.y - this.m.shadow, w: c.w + 2 * this.m.shadow, h: c.h + 2 * this.m.shadow));
-    }
+    // Everything the window draws on: windows have no drop shadow, so just the frame
+    func bounds() -> Rect { return this.outer(); }
 
     func title_bar() -> Rect {
         return Rect(x: this.x, y: this.y, w: this.width, h: this.m.title);
@@ -595,6 +577,7 @@ class Server {
     let last_click_win: Window;
 
     let cursor_shape: int;          // shown now, -1 before the first
+    let cursor_cache: map<int, vector<u32>>;   // scaled cursor images, by shape * 16 + scale
     let min_width: int;             // the display's size at start, which it never goes below
     let min_height: int;
 
@@ -605,7 +588,12 @@ class Server {
     let scale_option: int;          // --scale, 0 to choose from the screen's size
 
     // Tables for drawing
-    let shadow_alpha: vector<int>;  // by squared distance from the shadow's core, 0-256
+    // Scratch buffers for frost(), kept between frames and grown when a panel needs more
+    let fr_orig: vector<u32>;
+    let fr_red: vector<int>;
+    let fr_green: vector<int>;
+    let fr_blue: vector<int>;
+    let fr_tmp: vector<int>;
     let corner_cover: vector<int>;  // RADIUS x RADIUS coverage of a corner, 0-256
 
     let damage: vector<Rect>;
@@ -738,7 +726,9 @@ class Server {
         if (shape == this.cursor_shape) { return; }
         this.cursor_shape = shape;
         if (shape != proto.CURSOR_NONE) {
-            let image = scale_cursor(cursor_image(shape), this.m.scale);
+            let key = shape * 16 + this.m.scale;
+            if (!this.cursor_cache.contains(key)) { this.cursor_cache[key] = scale_cursor(cursor_image(shape), this.m.scale); }
+            let image = this.cursor_cache[key];
             unsafe { _, _ = sys.ioctl(this.fbfd, VOSFB_CURSOR_IMAGE, image.span().raw_ptr().addr()); }
         }
         this.move_cursor();
@@ -904,11 +894,6 @@ class Server {
         if (this.wp_fade < 1.0) { return true; }
         if (this.ghosts.len() > 0) { return true; }
         if (this.sw != nil && (!this.sw.scale.settled || !this.sw.alpha.settled || this.sw.closing)) { return true; }
-        for win in this.desk.stack {
-            let want = 0.0;
-            if (this.focus == win) { want = 1.0; }
-            if (win.focus_t != want) { return true; }
-        }
         if (this.dnd != nil) {
             let d = this.dnd;
             if (d.done || !d.x.settled || !d.y.settled || !d.scale.settled || !d.alpha.settled) { return true; }
@@ -1443,7 +1428,6 @@ class Server {
             win.mapped = true;
             if (this.reduce_motion) { win.open_t = 1.0; }
             else { win.open_t = 0.08; }
-            win.focus_t = 0.0;
             let d = this.desk_for(win);
             if (win.normal()) {
                 d.stack.push(win);
@@ -2417,9 +2401,9 @@ class Server {
         }
     }
 
-    // ---- window motion: ghosts, the focus shadow, the Alt+Tab switcher ----
+    // ---- window motion: ghosts and the Alt+Tab switcher ----
 
-    // A picture of the window as it is on the screen, with its shadow, over transparency
+    // A picture of the window as it is on the screen, over transparency
     func snapshot(win: Window) -> (vector<u32>, Rect) {
         let b = win.bounds();
         let o = win.outer();
@@ -2427,21 +2411,6 @@ class Server {
         let img = vector<u32>(b.w * b.h, u32(0));
         if (win.normal()) {
             if (win.frame_dirty) { this.build_frame(win); }
-            let c = win.shadow_core();
-            let strength = 150 + int(106.0 * win.focus_t);
-            for (let y = b.y; y < b.y + b.h; y += 1) {
-                let dy = 0;
-                if (y < c.y) { dy = c.y - y; } else if (y >= c.y + c.h) { dy = y - (c.y + c.h - 1); }
-                if (dy >= this.m.shadow) { continue; }
-                for (let x = b.x; x < b.x + b.w; x += 1) {
-                    let dx = 0;
-                    if (x < c.x) { dx = c.x - x; } else if (x >= c.x + c.w) { dx = x - (c.x + c.w - 1); }
-                    let d2 = dx * dx + dy * dy;
-                    if (d2 >= this.m.shadow * this.m.shadow) { continue; }
-                    let a = min(255, this.shadow_alpha[d2] * strength / 256);
-                    img[(y - b.y) * b.w + x - b.x] = u32(a) << 24;
-                }
-            }
         }
         let rad = this.m.radius;
         for (let y = o.y; y < o.y + o.h; y += 1) {
@@ -2542,25 +2511,6 @@ class Server {
         for g in this.ghosts {
             let x, y, w, h = g.place();
             this.draw_image(g.img, g.iw, g.ih, x, y, w, h, g.alpha(), g.shown);
-        }
-    }
-
-    // The shadows ease between their focused and unfocused strengths
-    func step_focus(dt: f64) {
-        for win in this.desk.stack {
-            let want = 0.0;
-            if (this.focus == win) { want = 1.0; }
-            if (win.focus_t == want) { continue; }
-            if (this.reduce_motion) { win.focus_t = want; }
-            else if (want > win.focus_t) { win.focus_t = min(1.0, win.focus_t + dt / 0.2); }
-            else { win.focus_t = max(0.0, win.focus_t - dt / 0.2); }
-            // Only the shadow around the frame changes
-            let b = win.bounds();
-            let o = win.outer();
-            this.add_damage(Rect(x: b.x, y: b.y, w: b.w, h: o.y - b.y + this.m.radius));
-            this.add_damage(Rect(x: b.x, y: o.y + o.h - this.m.radius, w: b.w, h: b.y + b.h - (o.y + o.h) + this.m.radius));
-            this.add_damage(Rect(x: b.x, y: o.y, w: o.x - b.x, h: o.h));
-            this.add_damage(Rect(x: o.x + o.w, y: o.y, w: b.x + b.w - (o.x + o.w), h: o.h));
         }
     }
 
@@ -2791,7 +2741,6 @@ class Server {
                 this.add_damage(p.bounds());
             }
         }
-        this.step_focus(dt);
         this.step_ghosts(dt);
         this.step_switcher(dt);
         this.step_dnd(dt);
@@ -2842,12 +2791,24 @@ class Server {
             }
             let t2 = sys.monotonic_ns();
             // Send only what changed to the display; older kernels send the whole screen on a pan
+            // One rectangle around all of it, unless that is mostly pixels that did not change
+            // (two far corners): then each of a few rectangles on its own
             let all = Rect(x: 0, y: 0, w: 0, h: 0);
-            for r in this.damage { all = all.join(r); }
-            let fl = FbFlush(x: u32(all.x), y: u32(all.y), w: u32(all.w), h: u32(all.h), flags: VOSFB_FLUSH_ASYNC,
-                             seq: u32(0), completed_seq: u32(0));
-            let flushed = false;
-            unsafe { flushed = ioctl(this.fbfd, VOSFB_FLUSH, addr_of(fl).addr()); }
+            let sum = 0;
+            for r in this.damage {
+                all = all.join(r);
+                sum += r.w * r.h;
+            }
+            let parts: vector<Rect> = [all];
+            if (this.damage.len() > 1 && this.damage.len() <= 4 && all.w * all.h > 2 * sum) { parts = this.damage; }
+            let flushed = true;
+            for p in parts {
+                let fl = FbFlush(x: u32(p.x), y: u32(p.y), w: u32(p.w), h: u32(p.h), flags: VOSFB_FLUSH_ASYNC,
+                                 seq: u32(0), completed_seq: u32(0));
+                let ok = false;
+                unsafe { ok = ioctl(this.fbfd, VOSFB_FLUSH, addr_of(fl).addr()); }
+                if (!ok) { flushed = false; break; }
+            }
             if (!flushed) {
                 let var: FbVar;
                 unsafe {
@@ -3042,8 +3003,11 @@ class Server {
             let bottom = Rect(x: p.x, y: cover.y + cover.h, w: p.w, h: p.y + p.h - (cover.y + cover.h));
             let left = Rect(x: p.x, y: cover.y, w: cover.x - p.x, h: cover.h);
             let right = Rect(x: cover.x + cover.w, y: cover.y, w: p.x + p.w - (cover.x + cover.w), h: cover.h);
+            // Past 64 pieces the splitting costs more than it saves: draw the rest whole
             for q in [top, bottom, left, right] {
-                if (!q.empty()) { parts.push(q); limits.push(base); }
+                if (q.empty()) { continue; }
+                if (parts.len() >= 64) { this.compose_part(q, 0, true); }
+                else { parts.push(q); limits.push(base); }
             }
         }
     }
@@ -3231,9 +3195,12 @@ class Server {
         let e = around.intersect(Rect(x: 0, y: 0, w: w, h: h));
 
         // Keep sharp pre-blur pixels for crystal-clear interior and optical bevel refraction
-        let orig = vector<u32>(0, u32(0));
+        let orig = this.fr_orig;
         if (lvl >= GLASS_LIQUID_LITE) {
-            orig = vector<u32>(e.w * e.h, u32(0));
+            if (orig.len() < e.w * e.h) {
+                orig = vector<u32>(e.w * e.h, u32(0));
+                this.fr_orig = orig;
+            }
             for (let yy = 0; yy < e.h; yy += 1) {
                 orig.span(yy * e.w, e.w).copy_from(this.back.span((e.y + yy) * w + e.x, e.w));
             }
@@ -3241,9 +3208,14 @@ class Server {
 
         let sw = (e.w + d - 1) / d;
         let sh = (e.h + d - 1) / d;
-        let red = vector<int>(sw * sh, 0);
-        let green = vector<int>(sw * sh, 0);
-        let blue = vector<int>(sw * sh, 0);
+        if (this.fr_red.len() < sw * sh) {
+            this.fr_red = vector<int>(sw * sh, 0);
+            this.fr_green = vector<int>(sw * sh, 0);
+            this.fr_blue = vector<int>(sw * sh, 0);
+        }
+        let red = this.fr_red;
+        let green = this.fr_green;
+        let blue = this.fr_blue;
         for (let sy = 0; sy < sh; sy += 1) {
             let y0 = e.y + sy * d;
             let y1 = min(y0 + d, e.y + e.h);
@@ -3268,7 +3240,8 @@ class Server {
             }
         }
         let radius = max(1, reach / d);
-        let tmp = vector<int>(max(sw, sh), 0);
+        if (this.fr_tmp.len() < max(sw, sh)) { this.fr_tmp = vector<int>(max(sw, sh), 0); }
+        let tmp = this.fr_tmp;
         for (let pass = 0; pass < passes; pass += 1) {
             box_blur(red, sh, sw, 1, sw, radius, tmp);
             box_blur(green, sh, sw, 1, sw, radius, tmp);
@@ -3448,7 +3421,6 @@ class Server {
 
     func compose_window(win: Window, r: Rect) {
         let normal = win.normal();
-        if (normal) { this.draw_shadow(win, r); }
         let o = win.outer();
         let v = o.intersect(r);
         if (v.empty()) { return; }
@@ -3528,31 +3500,6 @@ class Server {
     }
 
     // Darkens what is behind a window, most under it and fading outwards
-    func draw_shadow(win: Window, r: Rect) {
-        let b = win.bounds().intersect(r);
-        if (b.empty()) { return; }
-        let o = win.outer();
-        let c = win.shadow_core();
-        let strength = 150 + int(106.0 * win.focus_t);
-        let w = this.width;
-        for (let y = b.y; y < b.y + b.h; y += 1) {
-            let dy = 0;
-            if (y < c.y) { dy = c.y - y; } else if (y >= c.y + c.h) { dy = y - (c.y + c.h - 1); }
-            if (dy >= this.m.shadow) { continue; }
-            // Under the frame only the rounded corners let the shadow through
-            let inside = y >= o.y + this.m.radius && y < o.y + o.h - this.m.radius;
-            for (let x = b.x; x < b.x + b.w; x += 1) {
-                if (inside && x >= o.x && x < o.x + o.w) { x = o.x + o.w - 1; continue; }
-                let dx = 0;
-                if (x < c.x) { dx = c.x - x; } else if (x >= c.x + c.w) { dx = x - (c.x + c.w - 1); }
-                let d2 = dx * dx + dy * dy;
-                if (d2 >= this.m.shadow * this.m.shadow) { continue; }
-                let a = this.shadow_alpha[d2] * strength / 256;
-                if (a > 0) { this.back[y * w + x] = shade(this.back[y * w + x], a); }
-            }
-        }
-    }
-
     // The title bar: background, buttons, and the title, kept until something in it changes
     func build_frame(win: Window) {
         let fw = win.width;
@@ -3635,13 +3582,6 @@ class Server {
     // ---- drawing tables and the wallpaper ----
 
     func make_tables() {
-        this.shadow_alpha = vector<int>(this.m.shadow * this.m.shadow, 0);
-        for (let d2 = 0; d2 < this.m.shadow * this.m.shadow; d2 += 1) {
-            let d: f64 = 0.0;
-            unsafe { d = sqrt(f64(d2)); }
-            let t = 1.0 - d / f64(this.m.shadow);
-            this.shadow_alpha[d2] = int(110.0 * t * t * t);
-        }
         // The corners are quarter superellipses, |x|^3 + |y|^3 = 1 scaled to RADIUS: unlike a
         // circular arc, the curve meets the straight edges with matching curvature (G2), as on
         // macOS. Each pixel's coverage comes from 4 x 4 samples.
