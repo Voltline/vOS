@@ -86,6 +86,17 @@ const SESSION_LOG_OUT = 3;
 const SESSION_SWITCH_USER = 4;
 const SESSION_RESTART = 5;
 const SESSION_SHUT_DOWN = 6;
+const SESSION_KILL_APP = 10;    // pid: vsession ends that program (the user's own, or root's request)
+
+// The low-memory alert
+const ALERT_W = 380;
+const ALERT_H = 164;
+const ALERT_BTN_H = 26;
+const ALERT_NONE = -1;
+const ALERT_CLOSE = 0;          // closes the program using the most memory
+const ALERT_DISMISS = 1;
+const KEY_ESC = 1;              // evdev codes
+const KEY_ENTER = 28;
 
 class MenuItem {
     let label: string;
@@ -201,6 +212,16 @@ class Shell {
     let popup_w: int;               // its size in points
     let popup_h: int;
     let about: display.Window;
+    // The low-memory alert: which program it offers to close, and the button under the pointer
+    let alert: display.Window;
+    let alert_level: int;
+    let alert_pid: int;
+    let alert_name: string;
+    let alert_rss_kb: int;
+    let alert_avail_kb: int;
+    let alert_total_kb: int;
+    let alert_hot: int;
+    let alert_down: int;            // the button pressed, until its release
     // Context menus: one at a time, of a Dock icon or of the desktop
     let ctx: menu.ContextMenu;
     let ctx_item: Item;             // the Dock item it is about, nil for the desktop's
@@ -932,6 +953,14 @@ class Shell {
             this.ctx.on_motion(x, y);
             return nil;
         }
+        if (this.alert != nil && win == this.alert.id) {
+            let hot = this.alert_button_at(x / k, y / k);
+            if (hot != this.alert_hot) {
+                this.alert_hot = hot;
+                return this.draw_memory_alert();
+            }
+            return nil;
+        }
         if (win == this.dock.id) {
             let px = x / k;
             let py = y / k;
@@ -1132,6 +1161,152 @@ class Shell {
         try win.present();
         this.about = win;
         return nil;
+    }
+
+    // vsession found memory running low: say so, and offer to close the program using the most
+    func show_memory_alert(level: int, avail_kb: int, total_kb: int, pid: int, rss_kb: int, name: string) -> error {
+        this.alert_level = level;
+        this.alert_avail_kb = avail_kb;
+        this.alert_total_kb = total_kb;
+        this.alert_pid = pid;
+        this.alert_rss_kb = rss_kb;
+        this.alert_name = name;
+        if (this.alert == nil) {
+            let k = this.conn.scale;
+            let win = try this.conn.create_window(ALERT_W * k, ALERT_H * k, "Memory");
+            try win.set_scale(k);
+            this.alert = win;
+            this.alert_hot = ALERT_NONE;
+            this.alert_down = ALERT_NONE;
+        }
+        println(f"vshell: memory alert {level} {name} {pid}");
+        return this.draw_memory_alert();
+    }
+
+    // Whether the alert offers to close a program
+    func alert_offers_close() -> bool { return this.alert_pid > 1 && this.alert_name != ""; }
+
+    // The buttons, right-aligned at the bottom: the default (Close, or OK) rightmost
+    func alert_button(i: int) -> (int, int, int, int) {
+        let y = ALERT_H - 16 - ALERT_BTN_H;
+        let close_w = 0;
+        if (this.alert_offers_close()) {
+            close_w = this.bold.width(f"Close {this.alert_name}") / this.conn.scale + 28;
+        }
+        let other_w = this.sans.width(this.alert_dismiss_label()) / this.conn.scale + 28;
+        if (other_w < 84) { other_w = 84; }
+        if (i == ALERT_CLOSE) { return ALERT_W - 16 - close_w, y, close_w, ALERT_BTN_H; }
+        let x = ALERT_W - 16 - other_w;
+        if (close_w > 0) { x -= close_w + 10; }
+        return x, y, other_w, ALERT_BTN_H;
+    }
+
+    func alert_dismiss_label() -> string {
+        if (this.alert_offers_close()) { return "Not Now"; }
+        return "OK";
+    }
+
+    func alert_button_at(x: int, y: int) -> int {
+        for (let i = ALERT_CLOSE; i <= ALERT_DISMISS; i += 1) {
+            if (i == ALERT_CLOSE && !this.alert_offers_close()) { continue; }
+            let bx, by, bw, bh = this.alert_button(i);
+            if (x >= bx && x < bx + bw && y >= by && y < by + bh) { return i; }
+        }
+        return ALERT_NONE;
+    }
+
+    func draw_memory_alert() -> error {
+        let w = ALERT_W;
+        let h = ALERT_H;
+        let c = this.canvas(w, h);
+        c.clear(u32(0xffececee));
+        // A memory chip with its pins, amber
+        let amber = u32(0xe8930c);
+        c.round_rect(26, 26, 44, 44, 10.0, amber, 255);
+        c.round_rect(36, 36, 24, 24, 4.0, u32(0xffffff), 235);
+        for (let i = 0; i < 3; i += 1) {
+            c.fill(39 + i * 8, 31, 3, 5, u32(0xffffffff));
+            c.fill(39 + i * 8, 60, 3, 5, u32(0xffffffff));
+        }
+        let title = "Your system is running low on memory";
+        if (this.alert_level >= 2) { title = "Your system is out of memory"; }
+        let _ = c.text(this.bold, 88, 24, INK, 255, title);
+        let grey = u32(0x55575c);
+        let free = f"{this.alert_avail_kb / 1024} MB of {this.alert_total_kb / 1024} MB is free.";
+        let body = f"Close programs you do not need. {free}";
+        if (this.alert_offers_close()) {
+            body = f"{this.alert_name} is using {this.alert_rss_kb / 1024} MB. Closing it frees that memory; anything it has not saved is lost. {free}";
+        }
+        let y = 46;
+        for l in this.wrap(c, this.sans, body, w - 88 - 20) {
+            let _ = c.text(this.sans, 88, y, grey, 255, l);
+            y += 18;
+        }
+        for (let i = ALERT_CLOSE; i <= ALERT_DISMISS; i += 1) {
+            if (i == ALERT_CLOSE && !this.alert_offers_close()) { continue; }
+            let bx, by, bw, bh = this.alert_button(i);
+            let primary = (i == ALERT_CLOSE) || !this.alert_offers_close();
+            let label = this.alert_dismiss_label();
+            let font = this.sans;
+            if (i == ALERT_CLOSE) { label = f"Close {this.alert_name}"; font = this.bold; }
+            let fill = u32(0xffffff);
+            let ink = INK;
+            if (primary) { fill = ACCENT; ink = u32(0xffffff); }
+            let dim = 255;
+            if (this.alert_down == i) { dim = 205; }
+            if (!primary) { c.round_rect(bx, by, bw, bh, 6.0, u32(0xc4c5ca), 255); }
+            let inset = 1;
+            if (primary) { inset = 0; }
+            c.round_rect(bx + inset, by + inset, bw - 2 * inset, bh - 2 * inset, 6.0 - f64(inset), fill, dim);
+            if (this.alert_hot == i && this.alert_down != i) { c.round_rect(bx, by, bw, bh, 6.0, u32(0xffffff), 30); }
+            let tw = c.text_width(font, label);
+            let _ = c.text(font, bx + (bw - tw) / 2, by + (bh - c.line_height(font)) / 2, ink, 255, label);
+        }
+        this.alert.pixels().span().copy_from(c.px.span());
+        return this.alert.present();
+    }
+
+    // `s` broken at spaces into lines at most `width` points wide
+    func wrap(c: paint.Canvas, font: text.Font, s: string, width: int) -> vector<string> {
+        let lines = vector<string>();
+        let cur = "";
+        for word in s.split(" ") {
+            let next = word;
+            if (cur != "") { next = f"{cur} {word}"; }
+            if (cur != "" && c.text_width(font, next) > width) {
+                lines.push(cur);
+                cur = word;
+            } else {
+                cur = next;
+            }
+        }
+        if (cur != "") { lines.push(cur); }
+        return lines;
+    }
+
+    func close_memory_alert() {
+        if (this.alert == nil) { return; }
+        let _ = this.alert.destroy();
+        this.alert = nil;
+    }
+
+    // The alert's choice: Close asks vsession to end the program (as the user, so only their own
+    // programs); without vsession, the shell ends it itself
+    func alert_choose(i: int) {
+        if (i == ALERT_CLOSE && this.alert_offers_close()) {
+            let pid = this.alert_pid;
+            let fd, err = sys.unix_connect("/run/vos-session", sys.SOCK_SEQPACKET);
+            if (err == nil) {
+                let serr = new proto.Message(proto.DISPLAY, SESSION_KILL_APP).arg(pid).send(fd);
+                let _ = sys.close(fd);
+                if (serr != nil) { eprintln("vshell:", serr); }
+            } else {
+                let kerr = os.kill(pid, 15);
+                if (kerr != nil) { eprintln("vshell:", kerr); }
+            }
+            println(f"vshell: closed {this.alert_name} {pid}");
+        }
+        if (i != ALERT_NONE) { this.close_memory_alert(); }
     }
 
     // ---- drawing ----
@@ -1377,9 +1552,13 @@ class Shell {
                             let _ = this.about.destroy();
                             this.about = nil;
                         }
+                        if (this.alert != nil && win == this.alert.id) { this.close_memory_alert(); }
                     }
                     case PointerEnter(win, x, y) { try this.pointer(win, x, y); }
                     case PointerMotion(win, x, y) { try this.pointer(win, x, y); }
+                    case MemoryLow(level, avail, total, pid, rss, name) {
+                        try this.show_memory_alert(level, avail, total, pid, rss, name);
+                    }
                     case PointerLeave(win) {
                         if (win == this.dock.id && this.dock_hovering && !this.dragging) {
                             this.dock_hovering = false;
@@ -1397,6 +1576,21 @@ class Shell {
                     }
                     case PointerButton(win, button, pressed, x, y) {
                         let k = this.conn.scale;
+                        if (this.alert != nil && win == this.alert.id) {
+                            if (button != proto.BTN_LEFT) { continue; }
+                            let b = this.alert_button_at(x / k, y / k);
+                            if (pressed) {
+                                this.alert_down = b;
+                                try this.draw_memory_alert();
+                            } else {
+                                let chosen = ALERT_NONE;
+                                if (b == this.alert_down) { chosen = b; }
+                                this.alert_down = ALERT_NONE;
+                                if (chosen != ALERT_NONE) { this.alert_choose(chosen); }
+                                else { try this.draw_memory_alert(); }
+                            }
+                            continue;
+                        }
                         if (this.ctx.owns(win)) {
                             if (button == proto.BTN_LEFT && pressed) { this.ctx_choose(this.ctx.on_button(button, pressed, x, y)); }
                             continue;
@@ -1421,6 +1615,13 @@ class Shell {
                     }
                     case Key(win, code, pressed, _, _) {
                         if (this.ctx.owns(win)) { this.ctx_choose(this.ctx.on_key(code, pressed)); }
+                        if (this.alert != nil && win == this.alert.id && pressed) {
+                            // Return takes the default button, Escape dismisses
+                            if (code == KEY_ENTER) {
+                                if (this.alert_offers_close()) { this.alert_choose(ALERT_CLOSE); }
+                                else { this.alert_choose(ALERT_DISMISS); }
+                            } else if (code == KEY_ESC) { this.alert_choose(ALERT_DISMISS); }
+                        }
                     }
                     case Scroll(win, _, dy) {
                         if (win == this.dock.id && dy != 0 && !this.dragging) {

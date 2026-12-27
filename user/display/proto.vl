@@ -35,6 +35,8 @@ pub const DRAG_SET_DATA = 13;   // mime, length; fds: sealed memfd with the data
 pub const DRAG_ACCEPT = 14;     // window, action (0 refuses), mime: the target's answer to DRAG_ENTER/MOTION
 pub const DRAG_FINISH = 15;     // window, accepted: the target is done with a DRAG_DROP
 pub const CLOSE_TOPLEVEL = 16;  // toplevel handle: asks that window to close (it gets CLOSE), as its close button
+pub const MEMORY_PRESSURE = 17; // level (1 low, 2 critical), available KiB, total KiB, pid, its KiB, its name:
+                                // memory runs low (root only, from vsession); passed on as MEMORY_LOW
 
 // Display events
 pub const WELCOME = 0;          // version, screen width, screen height, scale (screen pixels per point)
@@ -46,6 +48,8 @@ pub const SCREEN = 5;           // width, height, scale: the screen changed
 pub const TOPLEVEL_MENUS = 6;   // handle, menus (as WINDOW_SET_MENUS)
 pub const DESKTOP_BUTTON = 7;   // button, pressed, x, y (screen pixels): a press on the bare desktop, to the
                                 // clients that show a menu bar (for the desktop's context menu)
+pub const MEMORY_LOW = 8;       // as MEMORY_PRESSURE: to the clients that show a menu bar in the shown session,
+                                // which offer to close the program using the most memory
 
 // State bits of TOPLEVEL
 pub const TOPLEVEL_FOCUSED = 1;

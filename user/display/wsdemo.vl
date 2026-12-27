@@ -1,12 +1,15 @@
 // wsdemo - a window server client: an animated window that reports its events
 //
 //     wsdemo [--size WxH] [--color RRGGBB] [--title TEXT] [--frames N] [--seconds S] [--dnd source|target]
+//     wsdemo --memory-low PID:NAME
 //
 // It draws a square moving across a solid background at the display's frame rate, with the frame
 // number at the bottom in DejaVu Sans (the built-in font if that is missing), and prints
 // "WS ..." lines for the events it gets. --frames and --seconds end it after that many frames
 // or seconds; otherwise the close button (or Alt+F4) does. With --dnd source, pressing in the
 // window and moving drags the text "wsdemo-dnd"; with --dnd target, the window takes text drops.
+// --memory-low sends the window server the notice vsession sends when memory runs out, naming
+// PID as the program using the most (root only), and exits.
 
 import os;
 import sys;
@@ -62,6 +65,7 @@ func run() -> error {
     let frames = -1;
     let seconds = -1;
     let dnd = "";
+    let memory_low = "";
     let args = os.args();
     for (let i = 1; i + 1 < args.len(); i += 2) {
         let v = args[i + 1];
@@ -77,6 +81,7 @@ func run() -> error {
         else if (args[i] == "--frames") { let n, _ = parse_int(v); frames = int(n); }
         else if (args[i] == "--seconds") { let n, _ = parse_int(v); seconds = int(n); }
         else if (args[i] == "--dnd") { dnd = v; }
+        else if (args[i] == "--memory-low") { memory_low = v; }
         else { return error(f"unknown option {args[i]}"); }
     }
     let demo = new Demo();
@@ -84,6 +89,18 @@ func run() -> error {
     if (ferr != nil) { font = try text.builtin(2); }
     demo.font = font;
     demo.conn = try display.connect();
+    if (memory_low != "") {
+        let colon = memory_low.find(":");
+        if (colon < 0) { return error("bad --memory-low"); }
+        let pid, perr = parse_int(memory_low.substr(0, colon));
+        if (perr != nil) { return error("bad --memory-low"); }
+        let name = memory_low.substr(colon + 1, -1);
+        // Critical: 20 MB of 512 MB free, the program using 300 MB
+        try demo.conn.send(new proto.Message(proto.DISPLAY, proto.MEMORY_PRESSURE).arg(2).arg(20480).arg(524288).arg(int(pid)).arg(307200).text(name));
+        try demo.conn.roundtrip();
+        println("WS MEMORY-LOW sent");
+        return nil;
+    }
     println(f"WS CONNECTED {demo.conn.width}x{demo.conn.height}");
     demo.win = try demo.conn.create_window(width, height, title);
     demo.color = u32(color);

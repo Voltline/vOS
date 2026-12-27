@@ -1079,6 +1079,20 @@ class Server {
                 if (c.uid != 0) { c.error(obj, proto.ERR_INVALID_REQUEST, "only root changes sessions"); return; }
                 if (r.opcode == proto.SET_ACTIVE_SESSION) { this.switch_session(uid); }
                 else if (uid >= 0) { this.end_session(uid, c); }
+            } else if (r.opcode == proto.MEMORY_PRESSURE) {
+                let level = r.next_int();
+                let avail = r.next_int();
+                let total = r.next_int();
+                let pid = r.next_int();
+                let rss = r.next_int();
+                let name = r.next_text();
+                if (r.bad) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad memory pressure notice"); return; }
+                if (c.uid != 0) { c.error(obj, proto.ERR_INVALID_REQUEST, "only root reports memory pressure"); return; }
+                for p in this.desk.panels {
+                    if (p.role == proto.ROLE_MENU_BAR) {
+                        p.client.send(new proto.Message(proto.DISPLAY, proto.MEMORY_LOW).arg(level).arg(avail).arg(total).arg(pid).arg(rss).text(name));
+                    }
+                }
             } else if (r.opcode == proto.START_DRAG) {
                 let wid = r.next_int();
                 let actions = r.next_int();

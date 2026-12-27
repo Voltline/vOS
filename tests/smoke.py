@@ -1047,7 +1047,36 @@ def dock_check(_port: int) -> str:
     at = _screen_until(lambda at: lit(at) < 20)
     closed = lit(at)
     menu = "opened,closed" if opened > 200 and closed < 20 else f"bad:{opened},{closed}"
-    return f"echo DOCK={state} MENU={menu}; kill %1; wait; echo WSEND\n"
+    # A low-memory notice, as vsession sends it, naming a sleep as the program using the most
+    return f"echo DOCK={state} MENU={menu}; sleep 300 & V=$!; wsdemo --memory-low $V:sleep\n"
+
+
+def memory_alert(_port: int) -> str:
+    """The shell's low-memory alert: its blue "Close sleep" button ends the program it names. With
+    VOS_SMOKE_SHOTS set to a directory, the screen with the alert is kept there as memalert.ppm."""
+    accent = "2f6fe0"
+    pts = []
+    for _ in range(4):
+        at = _screen_until(lambda at: any(at(x, y) == accent for x in range(0, 1280, 6) for y in range(26, 760, 6)))
+        pts = [(x, y) for x in range(0, 1280, 2) for y in range(26, 760, 2) if at(x, y) == accent]
+        if len(pts) > 200:
+            break
+    if len(pts) < 200:
+        return f"echo MEMALERT=noalert:{len(pts)}; kill %1; wait; echo WSEND\n"
+    keep = os.environ.get("VOS_SMOKE_SHOTS")
+    if keep:
+        shutil.copy(os.path.join(os.path.dirname(QMP_PATH), "ws.ppm"), os.path.join(keep, "memalert.ppm"))
+    xs = sorted(p[0] for p in pts)
+    ys = sorted(p[1] for p in pts)
+    qmp(_pointer(xs[len(xs) // 2], ys[len(ys) // 2]))
+    time.sleep(0.3)
+    qmp(_button(True))
+    time.sleep(0.1)
+    qmp(_button(False))
+    at = _screen_until(lambda at: not any(at(x, y) == accent for x in range(0, 1280, 6) for y in range(26, 760, 6)))
+    gone = not any(at(x, y) == accent for x in range(0, 1280, 6) for y in range(26, 760, 6))
+    return ("sleep 1; kill -0 $V 2>/dev/null && echo MEMALERT=alive || echo MEMALERT=closed" + (",gone" if gone else ",shown")
+            + "; kill %1; wait; echo WSEND\n")
 
 
 WS_HELLO = [  # A C client built in vOS against <vos_display.h> and libvosdisplay.a
@@ -1115,6 +1144,7 @@ GUI_COMMANDS = [
     ("SDL DONE", "busybox grep -qE 'SDL MOTION (99|100) (79|80)' /tmp/sd.out && echo SDLWIN=$((40+2)); "
                  "timeout 6 testsprite2 --geometry 320x240 --info video; vshell &\n"),
     ("vshell: ready", dock_check),
+    ("WS MEMORY-LOW sent", memory_alert),
     # dock_check stopped the window server: a fresh one for Visor's example
     (PROMPT, "vdisplay & sleep 2; visor_hello --test; echo VISOR=$((42+$?)); visor_kitdemo --test; kill %1; wait\n"),
     ("visor_kitdemo: ready", kit_shot),
@@ -1136,6 +1166,7 @@ GUI_REQUIRED = ["[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[TEST] fbtest draw: 
                 "VTSHOT=red", "VTIN=vterm-in", "HTOP=colour", "VTPASTE=history",
                 "SDL driver=vosdisplay window=400x300 display=1280x800", "SDLWIN=42",
                 "INFO: Video driver: vosdisplay", "GREETER=2vos", "vshell: ready", "vclock: ready", "DOCK=minimized,restored", "MENU=opened,closed",
+                "vshell: memory alert 2 sleep", "MEMALERT=closed,gone",
                 "visor_hello: ready", "VISOR=42", "visor_kitdemo: vos, Wi-Fi off, volume 60%, saved 0", "KITSHOT=ok",
                 "WSEND"]
 GUI_GROUPS = {"gui"}

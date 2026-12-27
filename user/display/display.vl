@@ -51,6 +51,9 @@ pub enum Event {
     DragEnded(window: int, accepted: bool, action: int),    // to the source: how its drag ended
     DesktopButton(button: int, x: int, y: int),         // a press on the bare desktop (screen pixels), to
                                                         // programs with a menu bar window
+    MemoryLow(level: int, avail_kb: int, total_kb: int, pid: int, rss_kb: int, name: string),
+                                                        // memory runs low (1) or out (2): pid uses the most,
+                                                        // rss_kb of it; to programs with a menu bar window
 }
 
 // What a drag carries: start one with Connection.start_drag()
@@ -407,6 +410,13 @@ pub class Connection {
                 let _ = r.next_int();
                 let x = r.next_int();
                 this.pending.push(Event.DesktopButton(button: button, x: x, y: r.next_int()));
+            } else if (r.opcode == proto.MEMORY_LOW) {
+                let level = r.next_int();
+                let avail = r.next_int();
+                let total = r.next_int();
+                let pid = r.next_int();
+                let rss = r.next_int();
+                this.pending.push(Event.MemoryLow(level: level, avail_kb: avail, total_kb: total, pid: pid, rss_kb: rss, name: r.next_text()));
             } else if (r.opcode == proto.SCREEN) {
                 this.width = r.next_int();
                 this.height = r.next_int();

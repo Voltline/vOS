@@ -82,6 +82,7 @@ The arguments follow:
 | 14 | `DRAG_ACCEPT` | window, action (0 refuses), mime: a target's answer to `DRAG_ENTER` and `DRAG_MOTION` |
 | 15 | `DRAG_FINISH` | window, accepted: the target is done with a `DRAG_DROP` |
 | 16 | `CLOSE_TOPLEVEL` | toplevel handle: the window gets `CLOSE`, as from its close button (for docks) |
+| 17 | `MEMORY_PRESSURE` | level (1 low, 2 critical), available KiB, total KiB, pid, its KiB, its name: memory runs low and pid uses the most (root only: `vsession` sends it); passed on as `MEMORY_LOW` |
 
 The formats are `XRGB8888` (1) and `ARGB8888` (2, premultiplied alpha, blended over what is behind). The descriptor of `CREATE_BUFFER` must be a memfd sealed with `F_SEAL_SHRINK` and at least `stride * height` bytes long. The seal keeps the server's mapping from losing pages while it reads them.
 
@@ -102,6 +103,7 @@ The formats are `XRGB8888` (1) and `ARGB8888` (2, premultiplied alpha, blended o
 | 5 | `SCREEN` | width, height, scale: the screen changed size |
 | 6 | `TOPLEVEL_MENUS` | handle, menus (as `SET_MENUS`), to watchers |
 | 7 | `DESKTOP_BUTTON` | button, pressed, x, y (screen pixels): a press on the bare desktop, to the clients with a menu bar window, for the desktop's context menu |
+| 8 | `MEMORY_LOW` | as `MEMORY_PRESSURE`, to the clients with a menu bar window in the shown session |
 
 The error codes are:
 
@@ -318,7 +320,7 @@ Translation rules:
 - A client sees only its own user's windows: `WATCH_WINDOWS`, `TOPLEVEL`, `ACTIVATE`, and `MENU_ACTION` leave out other users' windows. Each user has a clipboard of their own.
 - Windows of a desk that is not shown keep running; their frame callbacks come at a tenth of the rate.
 - `END_SESSION(uid)` disconnects the user's clients. For root it leaves out the client that asked (`vsession`) and clients with a greeter window.
-- `MEMORY_PRESSURE` (display request `17`, root only: `level`, `avail_kb`, `total_kb`, `top_pid`, `top_rss_kb`, `top_comm`): sent by `vsession` when `/proc/vos/mempressure` reports low (`1`) or critical (`2`) pressure (edge-triggered with a 10 s cooldown while critical). `vdisplay` may display a "Close an app" prompt and send `KILL_APP` (`10`) back to `/run/vos-session`.
+- `MEMORY_PRESSURE` (display request `17`, root only: `level`, `avail_kb`, `total_kb`, `top_pid`, `top_rss_kb`, `top_comm`): sent by `vsession` when `/proc/vos/mempressure` reports low (`1`) or critical (`2`) pressure (edge-triggered with a 10 s cooldown while critical). `vdisplay` passes it to the menu bar as `MEMORY_LOW`; `vshell` shows an alert naming the program and offers to close it, which sends `KILL_APP` (`10`) to `/run/vos-session` as the user (so only their own programs close), or ends it itself where no `vsession` runs. `wsdemo --memory-low PID:NAME` sends a test notice.
 
 Each desk shows its user's wallpaper: the `wallpaper` key of `~/.config/vos/desktop.conf` over `/etc/vos/desktop.conf` (a P6 PPM or BMP, scaled to cover the screen; the painted gradient if it cannot be read). The login screen and a desktop without sessions use the system's. The `scale` key (`auto`, `1`, or `2`) of the system's file sets the screen's scale unless `--scale` does. `vshell` reads the Dock's items from the file the `dock` key names.
 
