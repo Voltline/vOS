@@ -15,6 +15,7 @@
 #include "swap.h"
 #include "syscall.h"
 #include "vfs.h"
+#include "refault.h"
 
 // Leave this many pages to the kernel, which cannot recover from running out.
 #define USER_RESERVE_PAGES 1024UL
@@ -54,6 +55,8 @@ struct mm {
     uint64_t rlim_as_cur, rlim_as_max;
     int users;   // References: the process, and tracers or /proc readers meanwhile
     vaddr_t reclaim_cursor;
+    vaddr_t age_cursor;
+    struct refault_cache recent;
     vaddr_t last_anon_va;
     struct mm *list_next, *list_prev; // all_mms, for reclaiming mapped file pages
 };
@@ -61,6 +64,7 @@ struct mm {
 static uint64_t committed_pages;
 static uint32_t next_mm_id;
 static paddr_t sigtramp_page;
+static uint64_t stat_anon_refaults, stat_anon_skipped, stat_anon_fallbacks;
 static uint64_t stat_anon_scanned, stat_anon_aged, stat_anon_freed, stat_reclaim_ns;
 static uint64_t stat_reclaim_unmapped; // File pages unmapped so that reclaim could free them
 static uint64_t stat_anon_batch_faults;
@@ -351,6 +355,7 @@ static bool promote_huge_pte(struct mm *mm, struct vma *v, uint64_t *l1e)
 // Drop the pages of a range. Pages are released only once no hart can reach them.
 static void zap_range(struct mm *mm, vaddr_t from, vaddr_t to)
 {
+    refault_forget(&mm->recent, from, to);
     paddr_t batch[64];
     size_t n = 0;
     vaddr_t va = from;
@@ -988,6 +993,8 @@ static int fault_locked(struct mm *mm, vaddr_t va, int access, int *code)
         if (mm->resident_pages > mm->peak_resident) {
             mm->peak_resident = mm->resident_pages;
         }
+        refault_record(&mm->recent, va, monotonic_ns());
+        __atomic_add_fetch(&stat_anon_refaults, 1, __ATOMIC_RELAXED);
         swap_put(stype, sslot);
         if (is_current(mm)) {
             vmm_asid_flush_local(mm->root_pt);
@@ -2222,6 +2229,12 @@ size_t mm_proc_status(char *buf, size_t cap)
     put_u(buf, cap, &len, __atomic_load_n(&stat_huge_splits, __ATOMIC_RELAXED), 10, 1);
     put_s(buf, cap, &len, "\nreclaim_unmapped ");
     put_u(buf, cap, &len, __atomic_load_n(&stat_reclaim_unmapped, __ATOMIC_RELAXED), 10, 1);
+    put_s(buf, cap, &len, "\nanon_refaults ");
+    put_u(buf, cap, &len, __atomic_load_n(&stat_anon_refaults, __ATOMIC_RELAXED), 10, 1);
+    put_s(buf, cap, &len, "\nanon_skipped ");
+    put_u(buf, cap, &len, __atomic_load_n(&stat_anon_skipped, __ATOMIC_RELAXED), 10, 1);
+    put_s(buf, cap, &len, "\nanon_fallbacks ");
+    put_u(buf, cap, &len, __atomic_load_n(&stat_anon_fallbacks, __ATOMIC_RELAXED), 10, 1);
     put_s(buf, cap, &len, "\nanon_scanned ");
     put_u(buf, cap, &len, __atomic_load_n(&stat_anon_scanned, __ATOMIC_RELAXED), 10, 1);
     put_s(buf, cap, &len, "\nanon_aged ");
@@ -2236,6 +2249,12 @@ size_t mm_proc_status(char *buf, size_t cap)
     put_u(buf, cap, &len, ss.zpool_stored_pages, 10, 1);
     put_s(buf, cap, &len, "\nzpool_backing_kb ");
     put_u(buf, cap, &len, ss.zpool_backing_pages * (PAGE_SIZE / 1024), 10, 1);
+    put_s(buf, cap, &len, "\nzpool_dir_kb ");
+    put_u(buf, cap, &len, ss.zpool_dir_pages * (PAGE_SIZE / 1024), 10, 1);
+    put_s(buf, cap, &len, "\nzpool_zero_stores ");
+    put_u(buf, cap, &len, ss.zpool_zero_stores, 10, 1);
+    put_s(buf, cap, &len, "\nzpool_zero_loads ");
+    put_u(buf, cap, &len, ss.zpool_zero_loads, 10, 1);
     put_s(buf, cap, &len, "\nzpool_compresses ");
     put_u(buf, cap, &len, ss.zpool_compresses, 10, 1);
     put_s(buf, cap, &len, "\nzpool_decompresses ");
@@ -2282,7 +2301,13 @@ static size_t reclaim_anon_one_mm(struct mm *mm, size_t max, bool prefer_disk,
     size_t failed = 0;
     bool need_flush = false;
     size_t scanned = 0, aged = 0;
-    vaddr_t cursor = budget ? mm->reclaim_cursor : 0;
+    // Keep the aging hand independent of the eviction hand. Only short
+    // probes honour hints. A full sweep can always reclaim a restored page.
+    vaddr_t cursor = age_only ? mm->age_cursor : (budget ? mm->reclaim_cursor : 0);
+    bool protect = budget && !prefer_disk && !age_only;
+    uint64_t now = protect ? monotonic_ns() : 0;
+    size_t skipped = 0;
+    const size_t extension = budget < 512 ? budget : 512;
     vaddr_t resume = 0;
 
     for (struct vma *v = mm->vmas; v && done + n < max && failed < max; v = v->next) {
@@ -2340,6 +2365,13 @@ static size_t reclaim_anon_one_mm(struct mm *mm, size_t max, bool prefer_disk,
                 if (page_refs(pa) != 1) {
                     continue;
                 }
+                if (protect && refault_recent(&mm->recent, va, now)) {
+                    // Look a little farther for cold alternatives, with
+                    // a hard cap even for a streaming swap-in workload.
+                    if (skipped < extension) budget++;
+                    skipped++;
+                    continue;
+                }
                 uint64_t pf = pte_flags(*pte);
                 if (pf & PTE_A) {
                     aged++;
@@ -2379,7 +2411,9 @@ static size_t reclaim_anon_one_mm(struct mm *mm, size_t max, bool prefer_disk,
         }
     }
 finish:
-    if (budget) mm->reclaim_cursor = resume;
+    if (age_only) mm->age_cursor = resume;
+    else if (budget) mm->reclaim_cursor = resume;
+    if (skipped) __atomic_add_fetch(&stat_anon_skipped, skipped, __ATOMIC_RELAXED);
     __atomic_add_fetch(&stat_anon_scanned, scanned, __ATOMIC_RELAXED);
     __atomic_add_fetch(&stat_anon_aged, aged, __ATOMIC_RELAXED);
     if (n > 0) {
@@ -2397,6 +2431,7 @@ size_t mm_reclaim_anon(size_t goal_pages, bool prefer_disk)
     // Probe a short window across address spaces before revisiting young
     // pages. Keep two full sweeps as a fallback for sparse or shared VMAs.
     for (int pass = 0; pass < 4 && freed < goal_pages; pass++) {
+        if (pass == 2) __atomic_add_fetch(&stat_anon_fallbacks, 1, __ATOMIC_RELAXED);
         uint32_t after = 0;
         struct mm *mm;
         while (freed < goal_pages && (mm = next_unlocked_mm(&after)) != NULL) {

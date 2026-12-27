@@ -1499,6 +1499,7 @@ GPU_DESKTOP_COMMANDS = [
 GPU_DESKTOP_REQUIRED = ["[INIT] VirtIO-GPU 3D", "GPUSESSION=up", "GPUCMP=match", "GPUCOMP=42"]
 
 OPT_GROUPS = {
+    "refault": [(in_vsh(["swap_test refault", "exit"]), ["[TEST] refault: PASS"])],
     "sanitize": [(SANITIZE_COMMANDS, SANITIZE_REQUIRED), (SANITIZE_SSP_COMMANDS, SANITIZE_SSP_REQUIRED)],
     "kasan": [(KASAN_COMMANDS, KASAN_REQUIRED)],
     "vitra-gpu": [(in_vsh(VITRA_GPU_COMMANDS), VITRA_GPU_REQUIRED)],

@@ -11,6 +11,9 @@ struct swap_stats {
     uint64_t zpool_compresses;
     uint64_t zpool_decompresses;
     uint64_t zpool_rejected;
+    uint64_t zpool_dir_pages;
+    uint64_t zpool_zero_stores;
+    uint64_t zpool_zero_loads;
     uint64_t disk_total_pages;
     uint64_t disk_used_pages;
     uint64_t disk_swapouts;
