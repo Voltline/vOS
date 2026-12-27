@@ -7,7 +7,7 @@ layers, and each layer is usable alone:
 | --- | --- | --- | --- |
 | V1 | `visor.core` | Windows, the run loop, events, drawing only what changed | done |
 | V2 | `visor.kit` | A view tree, layout, focus, and the core controls | done |
-| V3 | `visor` | Declarative views over the same tree: state, bindings, reconciliation | planned |
+| V3 | `visor.ui` | Declarative views over the same tree: state, bindings, reconciliation | done |
 | V4 | | A Vitra backend, animations, the desktop's programs moved over | planned |
 
 Visor talks to `vdisplay` over its socket protocol ([display-protocol.md](display-protocol.md)) through
@@ -130,11 +130,44 @@ as tall as it likes), `separator`, `box`. They draw with the `Theme` (`kit.light
 
 `visor_kitdemo` puts them together: a sidebar under the window's buttons, a form, and a list.
 
+## visor.ui
+
+```
+import visor.ui as ui;
+
+let cx = ui.context();
+let count = ui.state(cx, 0);
+let root = try ui.window(cx, app, 300, 160, "Counter") func() -> ui.Node {
+    return ui.vstack([
+        ui.text(f"Pressed {count.get()} times"),
+        ui.button("Press", primary: true) func() { count.set(count.peek() + 1); },
+    ], padding: 20);
+};
+```
+
+A window's content is a function that describes it as a tree of `Node`s, with vLang's named and
+default arguments and trailing closures. It is called again whenever state it read has changed.
+
+**State.** `ui.state(cx, value)` makes a `State<T>`. `get()` returns the value and, while a root is
+describing itself, records that the root reads it; `set(v)` marks those roots, which describe
+themselves again before the next frame, however many changes came first. `peek()` reads without
+recording, for actions. vLang has no globals, so the `Context` from `ui.context()` is passed to
+`state` and `window`; it knows which root is describing itself.
+
+**Matching.** The new description is matched with the old one position by position. A node of the
+same kind updates the view already there, and only what differs is set, so a text field keeps its
+focus and its caret, a list its selection, a scroll view its offset. A node of another kind gets a
+new view. Stacks hand their children over with `View.set_children`, which keeps the views that stay.
+
+**Nodes.** `text` (`size`, `bold`, `secondary`, `align`), `title`, `button` (`primary`, the action
+as a trailing closure), and the controls bound to state: `toggle(title, State<bool>)`,
+`slider(State<f64>)`, `field(State<string>, placeholder:, submit)`, `list(items, State<int>,
+plain:)`; `hstack` and `vstack` (`spacing`, `padding`, `align`), `scroll`, `spacer`, `separator`,
+`space`. The modifiers `grow`, `frame`, `background`, `colored` and `disabled` return the node.
+
+`visor_todo` is a to-do list written this way; `ui_test` checks it without a window server.
+
 ## What comes next
 
-V3 is the declarative layer over the same views: state that redraws what depends on it, and views
-described as values that a reconciler maps onto the tree. It reads best with language features vLang
-does not have yet: named and default arguments, trailing closures, and property wrappers. Each is
-proposed to vLang on its own before Visor depends on it. V4 adds a Vitra backend, animations, and the
-desktop's programs moved over. Text selection and the clipboard in text fields, and a dark theme,
-come with V3.
+V4 adds a Vitra backend, animations, and the desktop's programs moved over, together with text
+selection and the clipboard in text fields and a dark theme.

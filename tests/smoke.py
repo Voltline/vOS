@@ -70,6 +70,7 @@ CORE_COMMANDS = [
     "boot_test",
     "/usr/vos/bin/visor_test",
     "/usr/vos/bin/kit_test",
+    "/usr/vos/bin/ui_test",
     "uname",
     "export TEST_VAR=vos-env-ok",
     "env",
@@ -120,6 +121,7 @@ CORE_REQUIRED = [
     "[TEST] anim_test: PASS",
     "[TEST] visor_test: PASS",
     "[TEST] kit_test: PASS",
+    "[TEST] ui_test: PASS",
     "[SH] bye",
     f"vOS vos 0.4.0 {ARCH}",
     "PATH=/usr/vos/bin:/bin",
@@ -742,6 +744,20 @@ def _screen_until(ready) -> tuple:
     return at
 
 
+def todo_shot(_port: int) -> str:
+    """visor_todo's window once its test has added two items and ticked one: a checked box and the
+    Add button in the accent colour. With VOS_SMOKE_SHOTS set, the screen is kept as todo.ppm."""
+    def has(at, color):
+        return any(at(x, y) == color for x in range(0, 1280, 4) for y in range(0, 800, 4))
+    _screen_until(lambda at: has(at, "0a84ff"))
+    time.sleep(2.5)         # the test types and ticks 0.8 s after start
+    at = _screen_until(lambda at: has(at, "0a84ff"))
+    keep = os.environ.get("VOS_SMOKE_SHOTS")
+    if keep:
+        shutil.copy(os.path.join(os.path.dirname(QMP_PATH), "ws.ppm"), os.path.join(keep, "todo.ppm"))
+    return f"echo TODOSHOT={'ok' if has(at, '0a84ff') else 'missing'}\n"
+
+
 def kit_shot(_port: int) -> str:
     """visor_kitdemo's window: its sidebar grey and the accent of the selected row and Save button.
     With VOS_SMOKE_SHOTS set to a directory, the screen is kept there as kitdemo.ppm."""
@@ -1146,8 +1162,9 @@ GUI_COMMANDS = [
     ("vshell: ready", dock_check),
     ("WS MEMORY-LOW sent", memory_alert),
     # dock_check stopped the window server: a fresh one for Visor's example
-    (PROMPT, "vdisplay & sleep 2; visor_hello --test; echo VISOR=$((42+$?)); visor_kitdemo --test; kill %1; wait\n"),
+    (PROMPT, "vdisplay & sleep 2; visor_hello --test; echo VISOR=$((42+$?)); visor_kitdemo --test; visor_todo --test; kill %1; wait\n"),
     ("visor_kitdemo: ready", kit_shot),
+    ("visor_todo: ready", todo_shot),
     (PROMPT, "exit\n"),
 ]
 GUI_REQUIRED = ["[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[TEST] fbtest draw: PASS", "SHOT=42",
@@ -1167,7 +1184,7 @@ GUI_REQUIRED = ["[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[TEST] fbtest draw: 
                 "SDL driver=vosdisplay window=400x300 display=1280x800", "SDLWIN=42",
                 "INFO: Video driver: vosdisplay", "GREETER=2vos", "vshell: ready", "vclock: ready", "DOCK=minimized,restored", "MENU=opened,closed",
                 "vshell: memory alert 2 sleep", "MEMALERT=closed,gone",
-                "visor_hello: ready", "VISOR=42", "visor_kitdemo: vos, Wi-Fi off, volume 60%, saved 0", "KITSHOT=ok",
+                "visor_hello: ready", "VISOR=42", "visor_kitdemo: vos, Wi-Fi off, volume 60%, saved 0", "KITSHOT=ok", "visor_todo: 2 items (milk, eggs), 1 done, draft ''", "TODOSHOT=ok",
                 "WSEND"]
 GUI_GROUPS = {"gui"}
 

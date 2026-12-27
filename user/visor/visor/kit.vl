@@ -169,6 +169,30 @@ pub class View {
         }
     }
 
+    // The children become `list`, in order. Views in both keep their state (the focus, a caret, a
+    // scroll offset); those only in the old list leave the window
+    func set_children(list: vector<View>) {
+        let h = this.host.get();
+        for c in this.children {
+            let kept = false;
+            for n in list { if (n == c) { kept = true; } }
+            if (kept) { continue; }
+            c.invalidate();
+            if (h != nil) { h.forget(c); }
+            c.parent = nil;
+            c.attach(nil);
+        }
+        for c in list {
+            let old = c.parent.get();
+            if (old != nil && old != this) { old.remove(c); }
+            c.parent = this;
+            c.attach(h);
+        }
+        this.children = list;
+        this.needs_layout();
+        this.invalidate();
+    }
+
     func attach(h: Host) {
         this.host = h;
         for c in this.children { c.attach(h); }

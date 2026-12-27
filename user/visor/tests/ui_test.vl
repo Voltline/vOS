@@ -1,0 +1,155 @@
+// Tests of visor.ui without a window server: descriptions, state, matching with the views.
+
+import os;
+import visor.core as vc;
+import visor.kit as kit;
+import visor.ui as ui;
+
+func fail(what: string) {
+    eprintln(f"ui_test: FAIL {what}");
+    os.exit(1);
+}
+
+func check(ok: bool, what: string) { if (!ok) { fail(what); } }
+
+func press(host: kit.Host, x: int, y: int) {
+    let _ = host.handle(vc.Event.PointerMove(x: x, y: y));
+    let _ = host.handle(vc.Event.PointerDown(button: 1, x: x, y: y));
+    let _ = host.handle(vc.Event.PointerUp(button: 1, x: x, y: y));
+}
+
+func type_text(host: kit.Host, s: string) {
+    for ch in s {
+        let _ = host.handle(vc.Event.KeyDown(code: 0, ch: int(ch), mods: 0));
+    }
+}
+
+// The view at x, y in the window
+func at(host: kit.Host, x: int, y: int) -> kit.View { return host.hit_at(x, y); }
+
+// State read while describing brings the description back when it changes; views stay
+func test_counter() {
+    let cx = ui.context();
+    let count = ui.state(cx, 0);
+    let host, root = ui.headless(cx, 300, 200) func() -> ui.Node {
+        return ui.vstack([
+            ui.text(f"Pressed {count.get()} times"),
+            ui.button("Press", primary: true) func() { count.set(count.peek() + 1); }.frame(height: 30),
+            ui.spacer(),
+        ], padding: 10);
+    };
+    host.prepare();
+    check(root.builds == 1, f"first description: {root.builds}");
+    let label = at(host, 20, 18);
+    let button = at(host, 20, 40);
+    check(label != nil && button != nil && label != button, "label and button on screen");
+    press(host, 20, 40);
+    check(count.peek() == 1, f"press counted: {count.peek()}");
+    host.prepare();
+    check(root.builds == 2, f"described again: {root.builds}");
+    check(at(host, 20, 18) == label, "the label view is kept");
+    check(at(host, 20, 40) == button, "the button view is kept");
+    press(host, 20, 40);
+    press(host, 20, 40);
+    host.prepare();
+    check(count.peek() == 3 && root.builds == 3, f"two presses, one description: {count.peek()} {root.builds}");
+    // Nothing changed: nothing is described
+    host.prepare();
+    check(root.builds == 3, "no change, no description");
+}
+
+// Bound controls write their state; a text field keeps its focus and caret across descriptions
+func test_bindings() {
+    let cx = ui.context();
+    let name = ui.state(cx, "");
+    let wifi = ui.state(cx, true);
+    let volume = ui.state(cx, f64(0.5));
+    let submitted = ui.state(cx, "");
+    let host, root = ui.headless(cx, 320, 240) func() -> ui.Node {
+        let greeting = "Nobody";
+        if (name.get() != "") { greeting = f"Hello, {name.get()}"; }
+        return ui.vstack([
+            ui.field(name, placeholder: "Your name") func(s: string) { submitted.set(s); },
+            ui.text(greeting, secondary: true),
+            ui.toggle("Wi-Fi", wifi),
+            ui.slider(volume),
+        ], spacing: 10, padding: 10);
+    };
+    host.prepare();
+    let field = at(host, 20, 24);
+    press(host, 20, 24);
+    check(field.is_focused(), "field focused by a press");
+    type_text(host, "vos");
+    check(name.peek() == "vos", f"typing sets the state: '{name.peek()}'");
+    host.prepare();
+    check(at(host, 20, 24) == field && field.is_focused(), "field kept and still focused");
+    type_text(host, "!");
+    check(name.peek() == "vos!", f"caret kept at the end: '{name.peek()}'");
+    let _ = host.handle(vc.Event.KeyDown(code: kit.KEY_ENTER, ch: 13, mods: 0));
+    check(submitted.peek() == "vos!", f"Return submits: '{submitted.peek()}'");
+    // A change from elsewhere shows in the field
+    name.set("Ada");
+    host.prepare();
+    let builds = root.builds;
+    check(builds >= 3, f"descriptions so far: {builds}");
+    // The checkbox row: 10 + 28 + 10 + label height + 10
+    let toggle_y = 10 + 28 + 10 + 16 + 10 + 9;
+    press(host, 20, toggle_y);
+    check(!wifi.peek(), "the checkbox clears Wi-Fi");
+    wifi.set(true);
+    host.prepare();
+    press(host, 20, toggle_y);
+    check(!wifi.peek(), "and again after a description");
+}
+
+// A node of another kind gets a new view; children come and go
+func test_structure() {
+    let cx = ui.context();
+    let editing = ui.state(cx, false);
+    let rows = ui.state(cx, 2);
+    let host, root = ui.headless(cx, 300, 300) func() -> ui.Node {
+        let items = vector<ui.Node>();
+        for (let i = 0; i < rows.get(); i += 1) { items.push(ui.text(f"row {i}").frame(height: 20)); }
+        let top = ui.text("Title").frame(height: 30);
+        if (editing.get()) { top = ui.field(ui.state(cx, "Title")).frame(height: 30); }
+        return ui.vstack([top, ui.vstack(items, spacing: 0), ui.spacer()], spacing: 0);
+    };
+    host.prepare();
+    let title = at(host, 10, 10);
+    let row1 = at(host, 10, 30 + 25);
+    check(row1 != nil, "second row on screen");
+    rows.set(4);
+    host.prepare();
+    check(at(host, 10, 55) == row1, "existing rows kept when rows are added");
+    check(at(host, 10, 30 + 75) != nil && at(host, 10, 30 + 75) != row1, "new rows on screen");
+    rows.set(1);
+    host.prepare();
+    check(at(host, 10, 55) != row1, "removed rows leave");
+    editing.set(true);
+    host.prepare();
+    let field = at(host, 10, 10);
+    check(field != title && field.focusable(), "another kind gets a new view");
+    check(root.builds == 4, f"descriptions: {root.builds}");
+}
+
+// The named and default arguments the nodes take
+func test_nodes() {
+    let n = ui.text("x", size: 18, bold: true);
+    check(n.size == 18 && n.bold && !n.secondary && n.align == kit.START, "text arguments");
+    let t = ui.title("y");
+    check(t.size == 22 && t.bold, "title default size");
+    let s = ui.hstack([ui.spacer(), ui.separator()], padding: 4);
+    check(s.spacing == 8 && s.padding == 4 && s.align == kit.CENTER && s.children.len() == 2, "hstack defaults");
+    let b = ui.button("b") func() { }.disabled();
+    check(b.disabled_ && !b.primary, "disabled button");
+    let sp = ui.space(height: 12);
+    check(sp.width == 0 && sp.height == 12, "space");
+}
+
+func main() {
+    test_nodes();
+    test_counter();
+    test_bindings();
+    test_structure();
+    println("[TEST] ui_test: PASS (state, descriptions, kept views, bindings, structure)");
+}

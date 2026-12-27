@@ -70,6 +70,8 @@ VISOR_SRC           := $(wildcard $(USER_DIR)/visor/visor/*.vl)
 USER_VISOR_TEST_ELF := $(BUILD_DIR)/user_visor_test.elf
 USER_VISOR_HELLO_ELF := $(BUILD_DIR)/user_visor_hello.elf
 USER_KIT_TEST_ELF   := $(BUILD_DIR)/user_kit_test.elf
+USER_UI_TEST_ELF    := $(BUILD_DIR)/user_ui_test.elf
+USER_TODO_ELF       := $(BUILD_DIR)/user_visor_todo.elf
 USER_KITDEMO_ELF    := $(BUILD_DIR)/user_visor_kitdemo.elf
 USER_VGREETER_ELF   := $(BUILD_DIR)/user_vgreeter.elf
 USER_VVIEW_ELF      := $(BUILD_DIR)/user_vview.elf
@@ -335,6 +337,8 @@ USER_ELFS := \
 	$(USER_VOPEN_ELF) \
 	$(USER_VISOR_TEST_ELF) \
 	$(USER_KIT_TEST_ELF) \
+	$(USER_UI_TEST_ELF) \
+	$(USER_TODO_ELF) \
 	$(USER_KITDEMO_ELF) \
 	$(USER_VISOR_HELLO_ELF) \
 	$(USER_VGREETER_ELF) \
@@ -814,6 +818,14 @@ $(USER_KIT_TEST_ELF): $(USER_DIR)/visor/tests/kit_test.vl $(VISOR_SRC) $(DISPLAY
 	@mkdir -p $(dir $@)
 	$(VLANG_VOS) -I $(USER_DIR)/visor -I $(USER_DIR)/display $< -o $@ -lvosdisplay -lfreetype
 
+$(USER_TODO_ELF): $(USER_DIR)/visor/examples/todo.vl $(VISOR_SRC) $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
+	@mkdir -p $(dir $@)
+	$(VLANG_VOS) -I $(USER_DIR)/visor -I $(USER_DIR)/display $< -o $@ -lvosdisplay -lfreetype
+
+$(USER_UI_TEST_ELF): $(USER_DIR)/visor/tests/ui_test.vl $(VISOR_SRC) $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
+	@mkdir -p $(dir $@)
+	$(VLANG_VOS) -I $(USER_DIR)/visor -I $(USER_DIR)/display $< -o $@ -lvosdisplay -lfreetype
+
 $(USER_KITDEMO_ELF): $(USER_DIR)/visor/examples/kitdemo.vl $(VISOR_SRC) $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
 	$(VLANG_VOS) -I $(USER_DIR)/visor -I $(USER_DIR)/display $< -o $@ -lvosdisplay -lfreetype
@@ -1056,8 +1068,10 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) toolchain/mkvfs.py
 		--file /usr/bin/vopen=$(USER_VOPEN_ELF) \
 		--file /usr/vos/bin/visor_test=$(USER_VISOR_TEST_ELF) \
 		--file /usr/vos/bin/kit_test=$(USER_KIT_TEST_ELF) \
+		--file /usr/vos/bin/ui_test=$(USER_UI_TEST_ELF) \
 		--file /usr/bin/visor_hello=$(USER_VISOR_HELLO_ELF) \
 		--file /usr/bin/visor_kitdemo=$(USER_KITDEMO_ELF) \
+		--file /usr/bin/visor_todo=$(USER_TODO_ELF) \
 		--file /usr/bin/vgreeter=$(USER_VGREETER_ELF) \
 		--file /usr/bin/vview=$(USER_VVIEW_ELF) \
 		--file /usr/bin/desktop=$(USER_DIR)/display/desktop \

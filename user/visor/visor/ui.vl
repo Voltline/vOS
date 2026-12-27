@@ -1,0 +1,495 @@
+// visor.ui: declarative views over visor.kit.
+//
+// A window's content is a function that describes it as a tree of nodes. The state it reads, made
+// with state(), remembers the windows that read it; changing it describes those windows again, and
+// the new description is matched with the old one position by position: a node of the same kind
+// updates the view already there (which keeps its focus, caret and scroll position), any other gets
+// a new view.
+//
+//     let cx = ui.context();
+//     let count = ui.state(cx, 0);
+//     let root, err = ui.window(cx, app, 300, 160, "Counter") func() -> ui.Node {
+//         return ui.vstack([
+//             ui.text(f"Pressed {count.get()} times"),
+//             ui.button("Press", primary: true) func() { count.set(count.peek() + 1); },
+//         ], padding: 20);
+//     };
+
+import visor.core as vc;
+import visor.kit as kit;
+
+// The kinds of node
+const TEXT = 1;
+const BUTTON = 2;
+const TOGGLE = 3;
+const SLIDER = 4;
+const FIELD = 5;
+const LIST = 6;
+const STACK = 7;
+const SCROLL = 8;
+const SPACER = 9;
+const SEPARATOR = 10;
+const BOX = 11;
+
+// Which root is describing itself: what reads state then is recorded
+pub class Context {
+    let current: Root;
+    let builds: int;        // descriptions made, for tests
+}
+
+pub func context() -> Context { return new Context(); }
+
+// A value that the roots which read it follow
+pub class State<T> {
+    let cx: Context;
+    let value: T;
+    let watchers: vector<weak Root>;
+
+    init(cx: Context, value: T) {
+        this.cx = cx;
+        this.value = value;
+    }
+
+    // The value; while a root describes itself, it follows the value from now on
+    func get() -> T {
+        let r = this.cx.current;
+        if (r != nil) {
+            let known = false;
+            for w in this.watchers {
+                if (w.get() == r) { known = true; }
+            }
+            if (!known) {
+                let w: weak Root = r;
+                this.watchers.push(w);
+            }
+        }
+        return this.value;
+    }
+
+    // The value, without following it
+    func peek() -> T { return this.value; }
+
+    // A new value: the roots that read the old one describe themselves again before the next frame
+    func set(v: T) {
+        this.value = v;
+        let live = vector<weak Root>();
+        for w in this.watchers {
+            let r = w.get();
+            if (r == nil) { continue; }
+            r.mark();
+            live.push(w);
+        }
+        this.watchers = live;
+    }
+}
+
+pub func state<T>(cx: Context, value: T) -> State<T> { return new State<T>(cx, value); }
+
+// One element of a description. Make them with the functions below, then adjust with the
+// modifiers (grow, frame, background, disabled), which return the node
+pub class Node {
+    let kind: int;
+    let text: string;
+    let size: int;
+    let bold: bool;
+    let secondary: bool;
+    let color: u32;
+    let has_color: bool;
+    let align: int;
+    let primary: bool;
+    let disabled_: bool;
+    let axis: int;
+    let spacing: int;
+    let padding: int;
+    let flex: int;
+    let width: int;
+    let height: int;
+    let background_: u32;
+    let has_background: bool;
+    let radius: f64;
+    let plain: bool;
+    let items: vector<string>;
+    let children: vector<Node>;
+    let action: func();
+    let submit: func(string);
+    let flag: State<bool>;
+    let number: State<f64>;
+    let line: State<string>;
+    let index: State<int>;
+
+    // In a stack: a share of the space left over
+    func grow(share: int = 1) -> Node {
+        this.flex = share;
+        return this;
+    }
+
+    // A fixed width or height in points (0: its own)
+    func frame(width: int = 0, height: int = 0) -> Node {
+        this.width = width;
+        this.height = height;
+        return this;
+    }
+
+    func background(color: u32, radius: f64 = 0.0) -> Node {
+        this.background_ = color;
+        this.has_background = true;
+        this.radius = radius;
+        return this;
+    }
+
+    // A button that does nothing until enabled again
+    func disabled(on: bool = true) -> Node {
+        this.disabled_ = on;
+        return this;
+    }
+
+    // Text in this colour instead of the theme's
+    func colored(color: u32) -> Node {
+        this.color = color;
+        this.has_color = true;
+        return this;
+    }
+}
+
+func node(kind: int) -> Node {
+    let n = new Node();
+    n.kind = kind;
+    return n;
+}
+
+// ---- nodes ----
+
+pub func text(s: string, size: int = 0, bold: bool = false, secondary: bool = false, align: int = kit.START) -> Node {
+    let n = node(TEXT);
+    n.text = s;
+    n.size = size;
+    n.bold = bold;
+    n.secondary = secondary;
+    n.align = align;
+    return n;
+}
+
+// Large bold text
+pub func title(s: string, size: int = 22) -> Node { return text(s, size: size, bold: true); }
+
+pub func button(s: string, primary: bool = false, action: func()) -> Node {
+    let n = node(BUTTON);
+    n.text = s;
+    n.primary = primary;
+    n.action = action;
+    return n;
+}
+
+// A checkbox showing `on`, and setting it
+pub func toggle(s: string, on: State<bool>) -> Node {
+    let n = node(TOGGLE);
+    n.text = s;
+    n.flag = on;
+    let _ = on.get();
+    return n;
+}
+
+// A slider over 0 to 1
+pub func slider(value: State<f64>) -> Node {
+    let n = node(SLIDER);
+    n.number = value;
+    let _ = value.get();
+    return n;
+}
+
+// One line of text to edit; Return calls submit
+pub func field(value: State<string>, placeholder: string = "", submit: func(string) = nil) -> Node {
+    let n = node(FIELD);
+    n.line = value;
+    n.text = placeholder;
+    n.submit = submit;
+    let _ = value.get();
+    return n;
+}
+
+// Rows of text; `selection` is the chosen row (-1: none). plain: no background of its own
+pub func list(items: vector<string>, selection: State<int>, plain: bool = false) -> Node {
+    let n = node(LIST);
+    n.items = items;
+    n.index = selection;
+    n.plain = plain;
+    let _ = selection.get();
+    return n;
+}
+
+pub func hstack(children: vector<Node>, spacing: int = 8, padding: int = 0, align: int = kit.CENTER) -> Node {
+    return stack(kit.H, children, spacing, padding, align);
+}
+
+pub func vstack(children: vector<Node>, spacing: int = 8, padding: int = 0, align: int = kit.FILL) -> Node {
+    return stack(kit.V, children, spacing, padding, align);
+}
+
+func stack(axis: int, children: vector<Node>, spacing: int, padding: int, align: int) -> Node {
+    let n = node(STACK);
+    n.axis = axis;
+    n.children = children;
+    n.spacing = spacing;
+    n.padding = padding;
+    n.align = align;
+    return n;
+}
+
+// Moves one tall child up and down
+pub func scroll(child: Node) -> Node {
+    let n = node(SCROLL);
+    n.children.push(child);
+    return n;
+}
+
+// Takes the space left over in a stack
+pub func spacer() -> Node { return node(SPACER).grow(); }
+
+pub func separator() -> Node { return node(SEPARATOR); }
+
+// Empty space of a fixed size
+pub func space(width: int = 0, height: int = 0) -> Node { return node(BOX).frame(width: width, height: height); }
+
+// ---- matching descriptions with views ----
+
+// A node as it is on screen: the view made for it, under the type it was made with
+class Mounted {
+    let kind: int;
+    let view: kit.View;
+    let label: kit.Label;
+    let button: kit.Button;
+    let check: kit.Checkbox;
+    let slider: kit.Slider;
+    let field: kit.TextField;
+    let list: kit.ListView;
+    let stack: kit.Stack;
+    let scroll: kit.ScrollView;
+    let children: vector<Mounted>;
+}
+
+func create(n: Node) -> Mounted {
+    let m = new Mounted();
+    m.kind = n.kind;
+    if (n.kind == TEXT) {
+        m.label = kit.label(n.text);
+        m.view = m.label;
+    } else if (n.kind == BUTTON) {
+        m.button = kit.button(n.text, n.action);
+        m.view = m.button;
+    } else if (n.kind == TOGGLE) {
+        m.check = kit.checkbox(n.text, n.flag.peek(), nil);
+        m.view = m.check;
+    } else if (n.kind == SLIDER) {
+        m.slider = kit.slider(n.number.peek(), nil);
+        m.view = m.slider;
+    } else if (n.kind == FIELD) {
+        m.field = kit.text_field(n.text, nil);
+        m.field.set_text(n.line.peek());
+        m.view = m.field;
+    } else if (n.kind == LIST) {
+        m.list = kit.list(n.items, nil);
+        m.view = m.list;
+    } else if (n.kind == STACK) {
+        m.stack = kit.vstack(0);
+        m.view = m.stack;
+    } else if (n.kind == SCROLL) {
+        m.scroll = new kit.ScrollView();
+        m.view = m.scroll;
+    } else if (n.kind == SEPARATOR) {
+        m.view = kit.separator();
+    } else {
+        m.view = new kit.View();
+    }
+    return m;
+}
+
+func same_items(a: vector<string>, b: vector<string>) -> bool {
+    if (a.len() != b.len()) { return false; }
+    for (let i = 0; i < a.len(); i += 1) {
+        if (a[i] != b[i]) { return false; }
+    }
+    return true;
+}
+
+// The view of `m` shows `n`
+func update(m: Mounted, n: Node) {
+    let v = m.view;
+    if (v.flex != n.flex || v.fixed_w != n.width || v.fixed_h != n.height) {
+        v.flex = n.flex;
+        v.fixed_w = n.width;
+        v.fixed_h = n.height;
+        v.needs_layout();
+    }
+    if (n.has_background && (!v.has_background || v.background != n.background_ || v.radius != n.radius)) {
+        v.radius = n.radius;
+        v.set_background(n.background_);
+    } else if (!n.has_background && v.has_background) {
+        v.has_background = false;
+        v.invalidate();
+    }
+    if (n.kind == TEXT) {
+        let l = m.label;
+        if (l.size != n.size || l.bold != n.bold) {
+            l.size = n.size;
+            l.bold = n.bold;
+            l.needs_layout();
+            l.invalidate();
+        }
+        l.set_text(n.text);
+        if (l.secondary != n.secondary || l.align != n.align || l.has_color != n.has_color || l.color != n.color) {
+            l.secondary = n.secondary;
+            l.align = n.align;
+            l.has_color = n.has_color;
+            l.color = n.color;
+            l.invalidate();
+        }
+    } else if (n.kind == BUTTON) {
+        let b = m.button;
+        if (b.title != n.text) { b.set_title(n.text); }
+        if (b.primary != n.primary) {
+            b.primary = n.primary;
+            b.invalidate();
+        }
+        if (b.enabled == n.disabled_) { b.set_enabled(!n.disabled_); }
+        b.on_click = n.action;
+    } else if (n.kind == TOGGLE) {
+        let c = m.check;
+        if (c.title != n.text) {
+            c.title = n.text;
+            c.needs_layout();
+            c.invalidate();
+        }
+        c.set_checked(n.flag.peek());
+        let st = n.flag;
+        c.on_change = func(on: bool) { st.set(on); };
+    } else if (n.kind == SLIDER) {
+        m.slider.set_value(n.number.peek());
+        let st = n.number;
+        m.slider.on_change = func(x: f64) { st.set(x); };
+    } else if (n.kind == FIELD) {
+        let f = m.field;
+        // Only a change from elsewhere moves the caret: typing has already put the text there
+        if (f.text != n.line.peek()) { f.set_text(n.line.peek()); }
+        if (f.placeholder != n.text) {
+            f.placeholder = n.text;
+            f.invalidate();
+        }
+        let st = n.line;
+        f.on_change = func(s: string) { st.set(s); };
+        f.on_submit = n.submit;
+    } else if (n.kind == LIST) {
+        let l = m.list;
+        if (!same_items(l.items, n.items)) { l.set_items(n.items); }
+        if (l.plain != n.plain) {
+            l.plain = n.plain;
+            l.invalidate();
+        }
+        if (l.selected != n.index.peek()) { l.select(n.index.peek()); }
+        let st = n.index;
+        l.on_select = func(i: int) { st.set(i); };
+    } else if (n.kind == STACK) {
+        let s = m.stack;
+        if (s.axis != n.axis || s.spacing != n.spacing || s.padding != n.padding || s.align != n.align) {
+            s.axis = n.axis;
+            s.spacing = n.spacing;
+            s.padding = n.padding;
+            s.align = n.align;
+            s.needs_layout();
+            s.invalidate();
+        }
+        let kids = vector<Mounted>();
+        let views = vector<kit.View>();
+        for (let i = 0; i < n.children.len(); i += 1) {
+            let old: Mounted = nil;
+            if (i < m.children.len()) { old = m.children[i]; }
+            let k = reconcile(old, n.children[i]);
+            kids.push(k);
+            views.push(k.view);
+        }
+        m.children = kids;
+        s.set_children(views);
+    } else if (n.kind == SCROLL) {
+        let old: Mounted = nil;
+        if (m.children.len() > 0) { old = m.children[0]; }
+        let k = reconcile(old, n.children[0]);
+        if (old == nil || k.view != old.view) { m.scroll.set_content(k.view); }
+        m.children = [k];
+    }
+}
+
+// The mounted node for `n`: `old` updated when it is of the same kind, otherwise a new one
+func reconcile(old: Mounted, n: Node) -> Mounted {
+    let m = old;
+    if (m == nil || m.kind != n.kind) { m = create(n); }
+    update(m, n);
+    return m;
+}
+
+// ---- roots ----
+
+// A view whose content is described by `build`, again whenever state it read changes
+pub class Root extends kit.View {
+    let cx: Context;
+    let build: func() -> Node;
+    let mounted: Mounted;
+    let dirty: bool;
+    let builds: int;    // descriptions of this root, for tests
+
+    // Describe again before the next frame
+    func mark() {
+        if (this.dirty) { return; }
+        this.dirty = true;
+        this.needs_layout();
+        this.invalidate();
+    }
+
+    func rebuild() {
+        this.dirty = false;
+        let outer = this.cx.current;
+        this.cx.current = this;
+        let n = this.build();
+        this.cx.current = outer;
+        this.builds += 1;
+        this.cx.builds += 1;
+        let old = this.mounted;
+        this.mounted = reconcile(old, n);
+        if (old == nil || old.view != this.mounted.view) { this.set_children([this.mounted.view]); }
+    }
+
+    override func measure() -> kit.Size {
+        if (this.mounted == nil) { this.rebuild(); }
+        return this.mounted.view.preferred();
+    }
+
+    override func layout() {
+        if (this.dirty || this.mounted == nil) { this.rebuild(); }
+        this.mounted.view.set_frame(vc.rect(0, 0, this.frame.w, this.frame.h));
+    }
+}
+
+// The window background a root fills itself with, so that what its content redraws starts clean
+pub const BACKGROUND = u32(0xffffff);
+
+pub func root(cx: Context, build: func() -> Node) -> Root {
+    let r = new Root();
+    r.cx = cx;
+    r.build = build;
+    r.set_background(BACKGROUND);
+    return r;
+}
+
+// A window of w x h points whose content `build` describes
+pub func window(cx: Context, app: vc.App, w: int, h: int, title: string, style: int = 0, build: func() -> Node) -> (Root, error) {
+    let r = root(cx, build);
+    let _, err = kit.window(app, w, h, title, style, r);
+    if (err != nil) { return nil, err; }
+    return r, nil;
+}
+
+// The same without a window, drawn with Host.render: for tests
+pub func headless(cx: Context, w: int, h: int, scale: int = 1, build: func() -> Node) -> (kit.Host, Root) {
+    let host = kit.headless(w, h, scale);
+    let r = root(cx, build);
+    host.set_root(r);
+    return host, r;
+}
