@@ -1,0 +1,80 @@
+#!/bin/bash
+# FILE: toolchain/vos-cc-dyn
+# LLVM/Clang + LLD cross-compilation wrapper targeting vOS dynamic musl (/lib/ld-musl-<arch>.so.1).
+# Supports -c/-S/-E (compile-only), -r (relocatable), -shared (DSO), -static (delegates to vos-cc),
+# and default PIE dynamic executable linking.
+
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+source "${ROOT_DIR}/toolchain/arch.sh"
+SYSROOT="${VOS_SYSROOT}"
+SHARED_LIBS="${VOS_OUT}/shared-libs"
+
+LLVM_BIN="${VOS_LLVM_BIN}"
+LLD_BIN="${VOS_LLD}"
+CLANG="${LLVM_BIN}/clang"
+RESOURCE_INC="$("${CLANG}" -print-resource-dir)/include"
+LDSO="/lib/ld-musl-${VOS_ARCH}.so.1"
+
+TARGET_FLAGS=(
+    "${VOS_TARGET_FLAGS[@]}"
+    -fno-stack-protector
+    -Qunused-arguments
+    -nostdinc
+    -isystem "${SYSROOT}/usr/include"
+    -idirafter "${RESOURCE_INC}"
+)
+
+COMPILE_ONLY=0
+RELOCATABLE=0
+SHARED=0
+STATIC=0
+USER_ARGS=()
+for arg in "$@"; do
+    case "$arg" in
+        -c|-S|-E) COMPILE_ONLY=1 ;;
+        -r) RELOCATABLE=1 ;;
+        -shared) SHARED=1 ;;
+        -static) STATIC=1 ;;
+    esac
+    USER_ARGS+=("$arg")
+done
+
+if [ "${COMPILE_ONLY}" -eq 1 ]; then
+    exec "${CLANG}" "${TARGET_FLAGS[@]}" ${USER_ARGS[@]+"${USER_ARGS[@]}"}
+fi
+
+if [ "${STATIC}" -eq 1 ]; then
+    exec "${ROOT_DIR}/toolchain/vos-cc" ${USER_ARGS[@]+"${USER_ARGS[@]}"}
+fi
+
+if [ "${RELOCATABLE}" -eq 1 ]; then
+    exec "${CLANG}" "${TARGET_FLAGS[@]}" --ld-path="${LLD_BIN}" -nostdlib ${USER_ARGS[@]+"${USER_ARGS[@]}"}
+fi
+
+if [ "${SHARED}" -eq 1 ]; then
+    exec "${CLANG}" "${TARGET_FLAGS[@]}" \
+        --ld-path="${LLD_BIN}" \
+        -nostdlib \
+        -L"${SHARED_LIBS}" \
+        -L"${SYSROOT}/usr/lib" \
+        ${USER_ARGS[@]+"${USER_ARGS[@]}"} \
+        -lc \
+        "${SYSROOT}/usr/lib/libclang_rt.builtins.a"
+fi
+
+# Default: PIE dynamic executable using musl's dynamic linker.
+exec "${CLANG}" "${TARGET_FLAGS[@]}" \
+    --ld-path="${LLD_BIN}" \
+    -nostdlib \
+    -fPIE -pie \
+    -Wl,--dynamic-linker="${LDSO}" \
+    -L"${SHARED_LIBS}" \
+    -L"${SYSROOT}/usr/lib" \
+    "${SYSROOT}/usr/lib/Scrt1.o" \
+    "${SYSROOT}/usr/lib/crti.o" \
+    ${USER_ARGS[@]+"${USER_ARGS[@]}"} \
+    -lc \
+    "${SYSROOT}/usr/lib/libclang_rt.builtins.a" \
+    "${SYSROOT}/usr/lib/crtn.o"
