@@ -85,6 +85,8 @@ void virtio_gpu_3d_init(void);
 // virtio_gpu_scanout_resource says which resource scanout 0 shows.
 int virtio_gpu_scanout_3d(uint32_t res_id, uint32_t w, uint32_t h);
 int virtio_gpu_flush_3d(uint32_t res_id, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+void virtio_gpu_record_flush_time(uint32_t seq, uint32_t pixels, uint64_t submit_ns,
+                                  uint64_t done_ns, uint32_t flags);
 uint32_t virtio_gpu_scanout_resource(void);
 uint32_t virtio_gpu_num_capsets(void);
 uint32_t virtio_gpu_3d_cmd(paddr_t req_pa, uint32_t req_len, paddr_t resp_pa, uint32_t resp_len);

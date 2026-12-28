@@ -138,6 +138,24 @@ struct cmd_cursor {
 #define VOSFB_MAX_MODES     16U
 #define VOSFB_MODE_PREFERRED (1U << 0)
 #define VOSFB_MODE_CURRENT   (1U << 1)
+#define VOSFB_FLUSH_TIMES    0x5615UL // struct vosfb_flush_times: drain flush/fence timestamps
+#define VOSFB_MAX_FLUSH_TIMES 64U
+#define VOSFB_FLUSH_TIME_3D  (1U << 0)
+
+struct vosfb_flush_time {
+    uint32_t seq;
+    uint32_t pixels;
+    uint64_t submit_ns;
+    uint64_t done_ns;
+    uint32_t flags;
+    uint32_t reserved;
+};
+
+struct vosfb_flush_times {
+    uint32_t count;
+    uint32_t dropped;
+    struct vosfb_flush_time entries[VOSFB_MAX_FLUSH_TIMES];
+};
 
 struct vosfb_flush {
     uint32_t x, y, w, h;
@@ -215,6 +233,8 @@ struct gpu_sync_slot {
 
 struct gpu_flush_slot {
     uint32_t seq;
+    uint32_t pixels;
+    uint64_t submit_ns;
     uint8_t remaining;
     bool done;
 };
@@ -268,6 +288,11 @@ static uint32_t flush_head;
 static uint32_t flush_tail;
 static uint32_t flush_seq;
 static uint32_t flush_completed_seq;
+static struct vosfb_flush_time flush_time_ring[VOSFB_MAX_FLUSH_TIMES];
+static uint32_t flush_time_head;
+static uint32_t flush_time_count;
+static uint32_t flush_time_dropped;
+static struct vosfb_flush_times ioctl_ft_buf; // guarded by gpu_mutex
 static bool explicit_flush; // Caller drives flushes via VOSFB_FLUSH; skip 30 Hz full-screen tick
 static uint16_t cursor_next;
 static int cursor_inflight;
@@ -327,6 +352,34 @@ static void hdr(void *cmd, uint32_t type)
     h->type = type;
 }
 
+static void record_flush_time_locked(uint32_t seq, uint32_t pixels, uint64_t submit_ns,
+                                     uint64_t done_ns, uint32_t flags)
+{
+    uint32_t idx;
+    if (flush_time_count == VOSFB_MAX_FLUSH_TIMES) {
+        idx = flush_time_head;
+        flush_time_head = (flush_time_head + 1U) % VOSFB_MAX_FLUSH_TIMES;
+        flush_time_dropped++;
+    } else {
+        idx = (flush_time_head + flush_time_count) % VOSFB_MAX_FLUSH_TIMES;
+        flush_time_count++;
+    }
+    flush_time_ring[idx].seq = seq;
+    flush_time_ring[idx].pixels = pixels;
+    flush_time_ring[idx].submit_ns = submit_ns;
+    flush_time_ring[idx].done_ns = done_ns;
+    flush_time_ring[idx].flags = flags;
+    flush_time_ring[idx].reserved = 0U;
+}
+
+void virtio_gpu_record_flush_time(uint32_t seq, uint32_t pixels, uint64_t submit_ns,
+                                  uint64_t done_ns, uint32_t flags)
+{
+    spin_lock(&gpu_q_lock);
+    record_flush_time_locked(seq, pixels, submit_ns, done_ns, flags);
+    spin_unlock(&gpu_q_lock);
+}
+
 static void reap_locked(struct gpu_wakes *wakes)
 {
     uint32_t id;
@@ -352,6 +405,8 @@ static void reap_locked(struct gpu_wakes *wakes)
             break;
         }
         flush_slots[s].done = false;
+        record_flush_time_locked(flush_slots[s].seq, flush_slots[s].pixels,
+                                 flush_slots[s].submit_ns, monotonic_ns(), 0U);
         TRACE(TRACE_FB_DONE, flush_slots[s].seq, 0, 0);
         __atomic_store_n(&flush_completed_seq, flush_slots[s].seq, __ATOMIC_RELEASE);
         flush_head++;
@@ -599,6 +654,8 @@ static bool fill_and_push_flush_locked(uint32_t x, uint32_t y, uint32_t w, uint3
     uint32_t s = flush_tail % GPU_FLUSH_SLOTS;
     uint32_t seq = ++flush_seq;
     flush_slots[s].seq = seq;
+    flush_slots[s].pixels = w * h;
+    flush_slots[s].submit_ns = monotonic_ns();
     flush_slots[s].remaining = 2;
     flush_slots[s].done = false;
     flush_tail++;
@@ -1052,7 +1109,15 @@ int virtio_gpu_flush_3d(uint32_t res_id, uint32_t x, uint32_t y, uint32_t w, uin
     f.r = (struct gpu_rect){x, y, w, h};
     f.resource_id = res_id;
     f.padding = 0;
+    uint64_t t0 = monotonic_ns();
     uint32_t r = command_sync(&f, sizeof(f), sizeof(struct gpu_hdr));
+    uint64_t t1 = monotonic_ns();
+    if (r == RESP_OK_NODATA) {
+        spin_lock(&gpu_q_lock);
+        uint32_t seq = ++flush_seq;
+        record_flush_time_locked(seq, w * h, t0, t1, VOSFB_FLUSH_TIME_3D);
+        spin_unlock(&gpu_q_lock);
+    }
     mutex_unlock(&gpu_mutex);
     return r == RESP_OK_NODATA ? 0 : -EIO;
 }
@@ -1548,6 +1613,24 @@ static int fb_ioctl(struct vnode *vn, unsigned long req, vaddr_t arg)
         }
         fl.completed_seq = __atomic_load_n(&flush_completed_seq, __ATOMIC_ACQUIRE);
         return copy_to_user(p->root_pt, arg, &fl, sizeof(fl)) ? 0 : -EFAULT;
+    }
+    case VOSFB_FLUSH_TIMES: {
+        mutex_lock(&gpu_mutex);
+        spin_lock(&gpu_q_lock);
+        uint32_t cnt = flush_time_count;
+        ioctl_ft_buf.count = cnt;
+        ioctl_ft_buf.dropped = flush_time_dropped;
+        for (uint32_t i = 0; i < cnt; i++) {
+            uint32_t idx = (flush_time_head + i) % VOSFB_MAX_FLUSH_TIMES;
+            ioctl_ft_buf.entries[i] = flush_time_ring[idx];
+        }
+        flush_time_head = 0U;
+        flush_time_count = 0U;
+        flush_time_dropped = 0U;
+        spin_unlock(&gpu_q_lock);
+        bool ok = copy_to_user(p->root_pt, arg, &ioctl_ft_buf, sizeof(ioctl_ft_buf));
+        mutex_unlock(&gpu_mutex);
+        return ok ? 0 : -EFAULT;
     }
     default:
         return -ENOTTY;

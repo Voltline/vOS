@@ -1207,6 +1207,7 @@ GUI_COMMANDS = [
     (PROMPT, "fbtest draw\n"),
     ("FB=", check_screen),
     (PROMPT, "fbtest cursor\n"),
+    (PROMPT, "fbtest flushtimes\n"),
     (PROMPT, "fbtest input 20\n"),
     ("INPUT READY", inject_input),
     (PROMPT, "vtrace stop; vtrace dump -o /tmp/display.json 2>/dev/null; "
@@ -1265,7 +1266,7 @@ GUI_COMMANDS = [
     (PROMPT, "exit\n"),
 ]
 GUI_REQUIRED = ["DISPLAY_TRACED", "[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[TEST] fbtest modes: PASS", "[TEST] fbtest draw: PASS", "SHOT=42",
-                "[TEST] fbtest cursor: PASS", "[TEST] fbtest input: PASS", "type 1 code 30 value 1",
+                "[TEST] fbtest cursor: PASS", "[TEST] fbtest flushtimes: PASS", "[TEST] fbtest input: PASS", "type 1 code 30 value 1",
                 "type 3 code 0 value 16384", "QEMU Virtio Keyboard", "[TEST] mm_test: PASS (1/1)",
                 "crw-rw----    1 root     video      29,   0", "44(video),105(input)",
                 "SDL driver=vosfb window=1280x800 display=1280x800", "SDLSHOT=42", "SDL KEY A down",

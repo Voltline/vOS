@@ -9,6 +9,7 @@
 #include "smp.h"
 #include "syscall.h"
 #include "vfs.h"
+#include "trap.h"
 #include "virtio_mmio.h"
 
 #define VOSGPU_GET_CAPS           0x5620UL
@@ -891,14 +892,17 @@ static int ioctl_submit_3d(struct gpu3d_ctx *ctx, struct process *p, vaddr_t arg
     req->size = sub.size_bytes;
     req->padding = 0;
     memset(resp, 0, sizeof(*resp));
+    uint64_t t0 = monotonic_ns();
     uint32_t r = virtio_gpu_3d_cmd2(req_pa, sizeof(*req), submit_pa, sub.size_bytes,
                                     resp_pa, sizeof(*resp));
+    uint64_t t1 = monotonic_ns();
     mutex_unlock(&gpu3d_io_lock);
     kfree(kbuf);
 
     if (r != RESP_OK_NODATA) {
         return -EIO;
     }
+    virtio_gpu_record_flush_time((uint32_t)fence, 0U, t0, t1, 1U /* VOSFB_FLUSH_TIME_3D */);
     spin_lock(&ctx->lock);
     if (fence > ctx->last_fence) {
         ctx->last_fence = fence;

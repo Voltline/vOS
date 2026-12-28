@@ -52,3 +52,23 @@ struct vosfb_modes {
     uint32_t reserved;                        // Out: 0
     struct vosfb_mode modes[VOSFB_MAX_MODES]; // Out: deduplicated modes, preferred first
 };
+
+// Device flush and 3D fence completion timestamps (CLOCK_MONOTONIC nanoseconds).
+#define VOSFB_FLUSH_TIMES       0x5615UL
+#define VOSFB_MAX_FLUSH_TIMES   64U
+#define VOSFB_FLUSH_TIME_3D     (1U << 0)
+
+struct vosfb_flush_time {
+    uint32_t seq;        // 2D flush seq or 3D flush/fence seq
+    uint32_t pixels;     // Flushed pixel count (w * h; 0 for non-flush 3D fence)
+    uint64_t submit_ns;  // CLOCK_MONOTONIC ns when submitted to virtio-gpu ctrlq
+    uint64_t done_ns;    // CLOCK_MONOTONIC ns when host completed it
+    uint32_t flags;      // 0 = 2D flush, VOSFB_FLUSH_TIME_3D = 3D flush/fence
+    uint32_t reserved;   // 0
+};
+
+struct vosfb_flush_times {
+    uint32_t count;      // Out: number of valid entries (0..VOSFB_MAX_FLUSH_TIMES)
+    uint32_t dropped;    // Out: entries overwritten since last call
+    struct vosfb_flush_time entries[VOSFB_MAX_FLUSH_TIMES];
+};

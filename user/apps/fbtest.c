@@ -209,6 +209,48 @@ static int cursor(void)
     return 0;
 }
 
+static int flushtimes(void)
+{
+    struct fb_var_screeninfo var;
+    struct fb_fix_screeninfo fix;
+    int fd = fb_open(&var, &fix);
+
+    // Drain any boot-time flush entries first.
+    struct vosfb_flush_times *ft = calloc(1, sizeof(*ft));
+    CHECK(ft != NULL);
+    CHECK(ioctl(fd, VOSFB_FLUSH_TIMES, ft) == 0);
+
+    struct vosfb_flush f1 = {.x = 0, .y = 0, .w = 64, .h = 64, .flags = 0};
+    struct vosfb_flush f2 = {.x = 0, .y = 0, .w = 128, .h = 64, .flags = 0};
+    CHECK(ioctl(fd, VOSFB_FLUSH, &f1) == 0);
+    CHECK(ioctl(fd, VOSFB_FLUSH, &f2) == 0);
+
+    CHECK(ioctl(fd, VOSFB_FLUSH_TIMES, ft) == 0);
+    CHECK(ft->count >= 2);
+    int saw_f1 = 0, saw_f2 = 0;
+    uint32_t prev_seq = 0;
+    for (uint32_t i = 0; i < ft->count; i++) {
+        const struct vosfb_flush_time *e = &ft->entries[i];
+        CHECK(e->submit_ns > 0 && e->done_ns >= e->submit_ns);
+        if (i > 0) {
+            CHECK(e->seq > prev_seq);
+        }
+        prev_seq = e->seq;
+        if (e->seq == f1.seq && e->pixels == 64U * 64U) saw_f1 = 1;
+        if (e->seq == f2.seq && e->pixels == 128U * 64U) saw_f2 = 1;
+    }
+    CHECK(saw_f1 && saw_f2);
+
+    // Second drain immediately returns zero entries.
+    CHECK(ioctl(fd, VOSFB_FLUSH_TIMES, ft) == 0);
+    CHECK(ft->count == 0);
+
+    free(ft);
+    close(fd);
+    printf("[TEST] fbtest flushtimes: PASS\n");
+    return 0;
+}
+
 static int has_bit(const uint8_t *bits, int n)
 {
     return (bits[n / 8] >> (n % 8)) & 1;
@@ -294,6 +336,9 @@ int main(int argc, char **argv)
     }
     if (strcmp(cmd, "cursor") == 0) {
         return cursor();
+    }
+    if (strcmp(cmd, "flushtimes") == 0) {
+        return flushtimes();
     }
     if (strcmp(cmd, "input") == 0) {
         return input(argc > 2 ? atoi(argv[2]) : 10);

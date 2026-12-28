@@ -110,3 +110,33 @@ Because `FBIOPUT_VSCREENINFO` reallocates the backing framebuffer pages, clients
 3. Call `FBIOGET_FSCREENINFO` to fetch the new `line_length` and `smem_len`.
 4. `mmap()` the new framebuffer using the updated `smem_len`.
 5. Redraw and flush.
+
+### `VOSFB_FLUSH_TIMES` (`0x5615UL`)
+
+Drains the ring of recent device flush and 3D fence completion timestamps (up to 64 entries since
+the previous call). Used by `vdisplay` to record `K` lines in frame traces.
+
+```c
+#define VOSFB_FLUSH_TIMES     0x5615UL
+#define VOSFB_MAX_FLUSH_TIMES 64U
+#define VOSFB_FLUSH_TIME_3D   (1U << 0)
+
+struct vosfb_flush_time {
+    uint32_t seq;        // 2D flush seq or 3D flush/fence seq
+    uint32_t pixels;     // Flushed pixel count (w * h; 0 for non-flush 3D fence)
+    uint64_t submit_ns;  // CLOCK_MONOTONIC ns when submitted to virtio-gpu ctrlq
+    uint64_t done_ns;    // CLOCK_MONOTONIC ns when host completed it
+    uint32_t flags;      // 0 = 2D flush, VOSFB_FLUSH_TIME_3D = 3D flush/fence
+    uint32_t reserved;   // Always 0
+};
+
+struct vosfb_flush_times {
+    uint32_t count;      // Valid entries in entries[] (0..VOSFB_MAX_FLUSH_TIMES)
+    uint32_t dropped;    // Entries overwritten since the previous call
+    struct vosfb_flush_time entries[VOSFB_MAX_FLUSH_TIMES];
+};
+```
+
+Each call returns the oldest-to-newest entries accumulated since the last drain and resets the
+ring (`count = 0`, `dropped = 0`). When more than 64 completions occur between drains, the oldest
+entries are overwritten and `dropped` counts them.
