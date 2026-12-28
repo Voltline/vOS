@@ -875,7 +875,7 @@ $(USER_FBTEST_ELF): $(USER_DIR)/apps/fbtest.c $(USER_DIR)/include/vos_fb.h $(USE
 # and its examples
 $(SDL_STAMP): toolchain/build_sdl.sh toolchain/sdl/SDL_vosfbvideo.c toolchain/sdl/SDL_vosdisplayvideo.c \
 		toolchain/sdl/SDL_vosdspaudio.c $(DISPLAY_LIB) $(DISPLAY_HEADER) $(DSP_HEADER) $(MUSL_LIBC) $(BUILTINS_LIB) $(USER_DEBUG_STAMP)
-	./toolchain/build_sdl.sh
+	LLVM_AR="$(LLVM_AR)" ./toolchain/build_sdl.sh
 	touch $@
 
 $(USER_SDL_DEMO_ELF): $(USER_DIR)/apps/sdl_demo.c $(SDL_STAMP)

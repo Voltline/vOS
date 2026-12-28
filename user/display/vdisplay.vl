@@ -24,6 +24,7 @@ extern "C" func sqrt(x: f64) -> f64;
 extern "C" func cbrt(x: f64) -> f64;
 extern "C" func vd_realtime(priority: i32) -> i32;
 extern "C" func vd_peer_uid(fd: i32) -> i32;
+extern "C" func vd_peer_pid(fd: i32) -> i32;
 // The GPU compositor (gpu/gpucomp.c, on Vitra's VirtIO-GPU 3D backend)
 extern "C" func gc_init(scene: rawptr<u32>, top: rawptr<u32>, w: i32, h: i32) -> i32;
 extern "C" func gc_shutdown() -> void;
@@ -91,6 +92,8 @@ const MIN_W = 120;
 const MIN_H = 32;
 const MAX_SIZE = 8192;
 const FRAME_NS: i64 = 16666667;
+const TRACE_LINES = 120000;
+const TRACE_ANSWER_NS: i64 = 500000000;
 const REPEAT_DELAY_NS: i64 = 450000000;
 const REPEAT_NS: i64 = 33000000;
 const DOUBLE_CLICK_MS = 400;
@@ -507,9 +510,58 @@ class Desk {
     let focus: Window;              // while the desk is not shown
 }
 
+// The frame log (docs/display-protocol.md, "Frame trace"): a line per presented frame, input
+// event, commit and answer, kept in memory and written out on request
+class Trace {
+    let on: bool;
+    let lines: vector<string>;
+    let frame: int;             // frames presented since tracing started
+    let seq: int;               // input events given out
+    let commits: int;           // commits in the frame being made
+    let answered: vector<int>;  // input answered by a commit in the frame being made
+    let path: string;           // --trace: written here every few seconds
+    let written_ns: i64;
+
+    func start(w: int, h: int, scale: int, gpu: bool) {
+        this.on = true;
+        this.lines = [];
+        this.frame = 0;
+        this.seq = 0;
+        this.commits = 0;
+        this.answered = [];
+        let g = 0;
+        if (gpu) { g = 1; }
+        this.add(f"M width {w}");
+        this.add(f"M height {h}");
+        this.add(f"M scale {scale}");
+        this.add(f"M gpu {g}");
+        this.add(f"M period_us {FRAME_NS / 1000}");
+    }
+
+    // Keeps the last frames: past the limit the oldest sixth goes
+    func add(line: string) {
+        this.lines.push(line);
+        if (this.lines.len() > TRACE_LINES) {
+            let keep = vector<string>();
+            for (let i = TRACE_LINES / 6; i < this.lines.len(); i += 1) { keep.push(this.lines[i]); }
+            this.lines = keep;
+        }
+    }
+
+    func write(path: string) -> error {
+        let f = try os.open(path, "w");
+        for l in this.lines { try f.write(l); try f.write("\n"); }
+        try f.flush();
+        return f.close();
+    }
+}
+
 class Client {
     let fd: int;
     let uid: int;       // of the process at the other end (SO_PEERCRED), -1 if unknown
+    let pid: int;       // of that process, 0 if unknown
+    let traced: vector<int>;    // input given to it since its last commit (trace sequence numbers)
+    let traced_at: vector<i64>; // and when, in ns
     let buffers: map<int, Buffer>;
     let windows: map<int, Window>;
     let dead: bool;
@@ -766,6 +818,8 @@ class Server {
 
     // Frame statistics, printed every 2 seconds with --stats
     let stats: bool;
+    let trace: Trace;               // the frame log, while on
+    let trace_path: string;         // --trace PATH: on from the start, written there every 5 s
     let stat_start: i64;
     let stat_frames: int;
     let stat_pixels: int;
@@ -1106,7 +1160,10 @@ class Server {
         let _ = sys.set_nonblocking(fd, true);
         let c = new Client();
         c.fd = fd;
-        unsafe { c.uid = int(vd_peer_uid(i32(fd))); }
+        unsafe {
+            c.uid = int(vd_peer_uid(i32(fd)));
+            c.pid = int(vd_peer_pid(i32(fd)));
+        }
         this.clients[fd] = c;
         if (sys.epoll_ctl(this.epfd, sys.EPOLL_CTL_ADD, fd, u32(sys.EPOLLIN), KEY_CLIENT + u64(fd)) != nil) {
             c.dead = true;
@@ -1218,6 +1275,22 @@ class Server {
                 if (this.handles.contains(handle) && this.sees(c, this.handles[handle])) {
                     let win = this.handles[handle];
                     win.client.send(new proto.Message(win.id, proto.MENU).arg(item));
+                }
+            } else if (r.opcode == proto.TRACE) {
+                let mode = r.next_int();
+                let path = r.next_text();
+                if (r.bad) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad trace request"); return; }
+                if (c.uid != 0) { c.error(obj, proto.ERR_INVALID_REQUEST, "only root traces frames"); return; }
+                if (mode == 1) {
+                    this.start_trace();
+                    eprintln("vdisplay: tracing frames");
+                } else if (this.trace.on) {
+                    this.trace.on = false;
+                    if (path.len() > 0) {
+                        let err = this.trace.write(path);
+                        if (err != nil) { eprintln("vdisplay: trace:", err); }
+                        else { eprintln(f"vdisplay: wrote {this.trace.lines.len()} trace lines to {path}"); }
+                    }
                 }
             } else if (r.opcode == proto.RELOAD_SETTINGS) {
                 // Someone changed desktop.conf: the shown user's settings apply at once
@@ -1569,6 +1642,7 @@ class Server {
         win.frame_requests.clear();
         let damage = win.damage;
         win.damage = [];
+        if (this.trace.on) { this.trace_commit(c, win, damage); }
         if (win.attached == 0) {
             // Hide the window
             win.attached = -1;
@@ -2431,10 +2505,12 @@ class Server {
             if (target != nil) {
                 let cr = target.content();
                 target.client.send(new proto.Message(target.id, proto.POINTER_ENTER).arg((this.px - cr.x) / target.factor()).arg((this.py - cr.y) / target.factor()));
+                this.trace_input(target.client, "motion");
             }
         } else if (target != nil) {
             let cr = target.content();
             target.client.send(new proto.Message(target.id, proto.POINTER_MOTION).arg((this.px - cr.x) / target.factor()).arg((this.py - cr.y) / target.factor()));
+            this.trace_input(target.client, "motion");
         }
     }
 
@@ -2548,12 +2624,16 @@ class Server {
         let p = 0;
         if (pressed) { p = 1; }
         win.client.send(new proto.Message(win.id, proto.POINTER_BUTTON).arg(code).arg(p).arg((this.px - cr.x) / win.factor()).arg((this.py - cr.y) / win.factor()));
+        this.trace_input(win.client, "button");
     }
 
     func scroll(dx: int, dy: int) {
         let win = this.grab;
         if (win == nil) { win = this.hover; }
-        if (win != nil) { win.client.send(new proto.Message(win.id, proto.SCROLL).arg(dx).arg(dy)); }
+        if (win != nil) {
+            win.client.send(new proto.Message(win.id, proto.SCROLL).arg(dx).arg(dy));
+            this.trace_input(win.client, "scroll");
+        }
     }
 
     // value: 0 release, 1 press (the kernel sends no repeats; the server makes them)
@@ -2605,6 +2685,7 @@ class Server {
         let p = 0;
         if (pressed) { p = 1; }
         this.focus.client.send(new proto.Message(this.focus.id, proto.KEY).arg(code).arg(p).arg(ch).arg(this.keys.mods));
+        this.trace_input(this.focus.client, "key");
         if (pressed && !is_mod) {
             this.repeat_code = code;
             let _ = sys.timerfd_set(this.repeat_timer, this.repeat_delay_ns, this.repeat_ns);
@@ -2616,6 +2697,7 @@ class Server {
         if (this.repeat_code < 0 || this.focus == nil) { this.stop_repeat(); return; }
         let ch = this.keys.translate(this.repeat_code);
         this.focus.client.send(new proto.Message(this.focus.id, proto.KEY).arg(this.repeat_code).arg(2).arg(ch).arg(this.keys.mods));
+        this.trace_input(this.focus.client, "key");
     }
 
     func stop_repeat() {
@@ -3249,6 +3331,7 @@ class Server {
     }
 
     func render() {
+        if (this.trace_path.len() > 0 && !this.trace.on && this.width > 0) { this.start_trace(); }
         let now_ns = sys.monotonic_ns();
         let dt = 1.0 / 60.0;
         if (this.anim_last_ns > 0) {
@@ -3319,6 +3402,10 @@ class Server {
             if (this.splash) { this.draw_splash(this.splash_p); }
             this.draw_transition();
             this.present_gpu(t0);
+            if (this.trace.on) {
+                let done = sys.monotonic_ns();
+                this.trace_frame(t0, done - t0, 0, 0, this.damage, i64(0));
+            }
             this.damage.clear();
         }
         if (this.damage.len() > 0 || quick.len() > 0) {
@@ -3377,6 +3464,7 @@ class Server {
             // Send only what changed to the display; older kernels send the whole screen on a pan
             let parts = flush_parts(this.damage);
             let flushed = true;
+            let sent = i64(0);
             for p in parts {
                 let fl = FbFlush(x: u32(p.x), y: u32(p.y), w: u32(p.w), h: u32(p.h), flags: VOSFB_FLUSH_ASYNC,
                                  seq: u32(0), completed_seq: u32(0));
@@ -3384,6 +3472,7 @@ class Server {
                 unsafe { ok = ioctl(this.fbfd, VOSFB_FLUSH, addr_of(fl).addr()); }
                 if (!ok) { flushed = false; break; }
                 if (this.stats) { this.stat_submitted += i64(p.w * p.h); }
+                sent += i64(p.w * p.h);
             }
             if (!flushed) {
                 let var: FbVar;
@@ -3402,6 +3491,10 @@ class Server {
                 if (t3 - t0 > this.stat_worst) { this.stat_worst = t3 - t0; }
                 if (t1 - t0 > this.stat_worst_compose) { this.stat_worst_compose = t1 - t0; }
                 if (t3 - t2 > this.stat_worst_flush) { this.stat_worst_flush = t3 - t2; }
+            }
+            if (this.trace.on) {
+                let t3 = sys.monotonic_ns();
+                this.trace_frame(t0, t1 - t0, t2 - t1, t3 - t2, this.damage, sent);
             }
             this.damage.clear();
         }
@@ -3523,6 +3616,58 @@ class Server {
             if (t2 - t0 > this.stat_worst) { this.stat_worst = t2 - t0; }
             if (t1 - t0 > this.stat_worst_compose) { this.stat_worst_compose = t1 - t0; }
             if (t2 - t1 > this.stat_worst_flush) { this.stat_worst_flush = t2 - t1; }
+        }
+    }
+
+    // ---- the frame log ----
+
+    func start_trace() {
+        this.trace.start(this.width, this.height, this.m.scale, this.gpu);
+        for fd in this.clients.keys() {
+            this.clients[fd].traced = [];
+            this.clients[fd].traced_at = [];
+        }
+    }
+
+    func trace_input(c: Client, kind: string) {
+        if (!this.trace.on || c == nil) { return; }
+        this.trace.seq += 1;
+        let now = sys.monotonic_ns() / 1000;
+        this.trace.add(f"I {this.trace.seq} {now} {kind} {c.pid}");
+        c.traced.push(this.trace.seq);
+        c.traced_at.push(sys.monotonic_ns());
+    }
+
+    // A commit: it goes into the next frame, and answers the input its client was given
+    func trace_commit(c: Client, win: Window, damage: vector<Rect>) {
+        let px = 0;
+        for r in damage { px += r.w * r.h; }
+        this.trace.commits += 1;
+        this.trace.add(f"C {this.trace.frame + 1} {c.pid} {win.id} {px}");
+        // Input older than TRACE_ANSWER_NS was not answered: many events change nothing on screen,
+        // and a later commit for another reason must not count as their answer
+        let now = sys.monotonic_ns();
+        for (let i = 0; i < c.traced.len(); i += 1) {
+            if (now - c.traced_at[i] <= TRACE_ANSWER_NS) { this.trace.answered.push(c.traced[i]); }
+        }
+        c.traced.clear();
+        c.traced_at.clear();
+    }
+
+    // A frame was presented: times in ns from the frame's start
+    func trace_frame(start: i64, compose: i64, copy: i64, flush: i64, damage: vector<Rect>, sent: i64) {
+        let tr = this.trace;
+        tr.frame += 1;
+        let px = i64(0);
+        for r in damage { px += i64(r.w * r.h); }
+        tr.add(f"F {tr.frame} {start / 1000} {compose / 1000} {copy / 1000} {flush / 1000} {px} {sent} {tr.commits}");
+        for s in tr.answered { tr.add(f"R {s} {tr.frame}"); }
+        tr.answered.clear();
+        tr.commits = 0;
+        if (this.trace_path.len() > 0 && start - tr.written_ns > i64(5000000000)) {
+            tr.written_ns = start;
+            let err = tr.write(this.trace_path);
+            if (err != nil) { eprintln("vdisplay: trace:", err); }
         }
     }
 
@@ -4904,19 +5049,21 @@ func new_desk() -> Desk {
 }
 
 func usage() {
-    eprintln("usage: vdisplay [--keymap FILE] [--scale N] [--stats] [--splash]");
+    eprintln("usage: vdisplay [--keymap FILE] [--scale N] [--stats] [--trace PATH] [--splash]");
     os.exit(2);
 }
 
 func main() -> int {
     let layout = "/usr/share/vos/keymaps/us.map";
     let stats = false;
+    let trace_path = "";
     let splash = false;
     let scale = 0;
     let args = os.args();
     for (let i = 1; i < args.len(); i += 1) {
         if (args[i] == "--keymap" && i + 1 < args.len()) { layout = args[i + 1]; i += 1; }
         else if (args[i] == "--stats") { stats = true; }
+        else if (args[i] == "--trace" && i + 1 < args.len()) { trace_path = args[i + 1]; i += 1; }
         else if (args[i] == "--splash") { splash = true; }
         else if (args[i] == "--scale" && i + 1 < args.len()) {
             let n, perr = parse_int(args[i + 1]);
@@ -4933,6 +5080,8 @@ func main() -> int {
     let server = new Server();
     server.vicons = new vicon.Cache();
     server.stats = stats;
+    server.trace = new Trace();
+    server.trace_path = trace_path;
     server.scale_option = scale;
     let err = server.start(layout, splash);
     if (err == nil) { err = server.run(); }

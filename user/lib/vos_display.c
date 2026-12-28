@@ -31,7 +31,7 @@ enum {
     WINDOW_SET_STYLE = 14, WINDOW_SET_DRAG_REGIONS = 15, DRAG_REGIONS_MAX = 16,
     CONFIGURE = 0, CLOSE = 1, FOCUS = 2, POINTER_ENTER = 3, POINTER_LEAVE = 4, POINTER_MOTION = 5,
     POINTER_BUTTON = 6, SCROLL = 7, KEY = 8,
-    START_DRAG = 12, DRAG_SET_DATA = 13, DRAG_ACCEPT = 14, DRAG_FINISH = 15,
+    START_DRAG = 12, DRAG_SET_DATA = 13, DRAG_ACCEPT = 14, DRAG_FINISH = 15, TRACE = 18,
     DRAG_ENTER = 10, DRAG_MOTION = 11, DRAG_LEAVE = 12, DRAG_DROP = 13, DRAG_ENDED = 14,
     MAX_DRAG_DATA = 1048576,
     XRGB8888 = 1,
@@ -583,6 +583,15 @@ int vd_set_title(vd_window *w, const char *title)
     return send_message(w->conn, &m, -1);
 }
 
+int vd_trace(vd_connection *c, int mode, const char *path)
+{
+    struct message m;
+    begin(&m, DISPLAY, TRACE);
+    put(&m, mode);
+    put_text(&m, path ? path : "");
+    return send_message(c, &m, -1);
+}
+
 int vd_set_cursor(vd_window *w, int shape)
 {
     struct message m;
@@ -845,6 +854,16 @@ int vd_realtime(int priority)
     // musl's sched_setscheduler() always fails with ENOSYS, so make the system call directly
     struct sched_param sp = {.sched_priority = priority};
     return syscall(SYS_sched_setscheduler, 0, SCHED_RR, &sp) == 0 ? 0 : -1;
+}
+
+int vd_peer_pid(int fd)
+{
+    struct ucred cred;
+    socklen_t len = sizeof(cred);
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0 || len < sizeof(cred)) {
+        return 0;
+    }
+    return (int)cred.pid;
 }
 
 int vd_peer_uid(int fd)

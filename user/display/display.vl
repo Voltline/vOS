@@ -179,6 +179,7 @@ pub class Connection {
     let synced: map<int, bool>;
     let clipboard_requests: map<int, bool>;
     let packet: vector<byte>;          // reused by read_message; events own their decoded values
+    let stats: ClientStats;            // with VD_STATS=1 in the environment, printed every 2 s
     let received_fds: vector<int>;
 
     func new_id() -> int {
@@ -249,6 +250,11 @@ pub class Connection {
     }
 
     // Asks the window server to read desktop.conf again (after the wallpaper changed)
+    // Frame tracing in the window server (root only): 1 starts, 0 stops and writes to `path`
+    func trace(mode: int, path: string) -> error {
+        return this.send(new proto.Message(proto.DISPLAY, proto.TRACE).arg(mode).text(path));
+    }
+
     func reload_settings() -> error {
         return this.send(new proto.Message(proto.DISPLAY, proto.RELOAD_SETTINGS));
     }
@@ -445,6 +451,7 @@ pub class Connection {
         if (this.callbacks.contains(obj)) {
             let win = this.callbacks[obj];
             win.clear_frame_callback();
+            if (this.stats != nil) { this.stats.frames += 1; }
             this.pending.push(Event.Frame(window: win.id, time: r.next_int()));
             return nil;
         }
@@ -459,6 +466,9 @@ pub class Connection {
         if (!this.windows.contains(obj)) { return nil; }
         let id = obj;
         let op = r.opcode;
+        if (this.stats != nil && (op == proto.KEY || op == proto.POINTER_BUTTON || op == proto.SCROLL || op == proto.POINTER_MOTION)) {
+            this.stats.input();
+        }
         if (op == proto.CONFIGURE) {
             let w = r.next_int();
             this.pending.push(Event.Configure(window: id, width: w, height: r.next_int()));
@@ -554,6 +564,57 @@ pub struct Region {
     let y: int;
     let w: int;
     let h: int;
+}
+
+// What a client did, for VD_STATS=1: commits, pixels sent, frame callbacks, input, and how
+// long after input the next commit came. Printed to stderr every 2 seconds while it is busy
+pub class ClientStats {
+    let commits: int;
+    let px: i64;
+    let frames: int;
+    let inputs: int;
+    let input_ns: i64;          // the oldest input not yet answered by a commit, 0 for none
+    let lat_sum: i64;
+    let lat_max: i64;
+    let lat_n: int;
+    let since: i64;
+
+    func input() {
+        this.inputs += 1;
+        if (this.input_ns == 0) { this.input_ns = sys.monotonic_ns(); }
+    }
+
+    func commit(px: i64) {
+        let now = sys.monotonic_ns();
+        this.commits += 1;
+        this.px += px;
+        if (this.input_ns > 0) {
+            let l = now - this.input_ns;
+            this.lat_sum += l;
+            this.lat_n += 1;
+            if (l > this.lat_max) { this.lat_max = l; }
+            this.input_ns = 0;
+        }
+        if (this.since == 0) { this.since = now; }
+        if (now - this.since >= i64(2000000000)) { this.report(now); }
+    }
+
+    func report(now: i64) {
+        let avg = i64(0);
+        if (this.lat_n > 0) { avg = this.lat_sum / i64(this.lat_n) / 1000; }
+        let args = os.args();
+        let name = "client";
+        if (args.len() > 0) { name = args[0]; }
+        eprintln(f"{name}: stats commits={this.commits} kpx={this.px / 1000} frames={this.frames} inputs={this.inputs} input_to_commit_us avg={avg} max={this.lat_max / 1000}");
+        this.commits = 0;
+        this.px = 0;
+        this.frames = 0;
+        this.inputs = 0;
+        this.lat_sum = 0;
+        this.lat_max = 0;
+        this.lat_n = 0;
+        this.since = now;
+    }
 }
 
 // A buffer shared with the window server
@@ -683,6 +744,10 @@ pub class Window {
             try c.send(new proto.Message(this.id, proto.WINDOW_DAMAGE).arg(this.damage[i]).arg(this.damage[i + 1])
                 .arg(this.damage[i + 2]).arg(this.damage[i + 3]));
         }
+        let damage_px = i64(0);
+        if (c.stats != nil) {
+            for (let i = 0; i + 3 < this.damage.len(); i += 4) { damage_px += i64(this.damage[i + 2] * this.damage[i + 3]); }
+        }
         this.damage.clear();
         if (!this.frame_pending) {
             let cb = c.new_id();
@@ -692,6 +757,7 @@ pub class Window {
             this.frame_pending = true;
         }
         try c.send(new proto.Message(this.id, proto.WINDOW_COMMIT));
+        if (c.stats != nil) { c.stats.commit(damage_px); }
         b.busy = true;
         return nil;
     }
@@ -847,6 +913,7 @@ pub func connect() -> (Connection, error) {
     let c = new Connection();
     c.fd = fd;
     c.next_id = 2;
+    if (os.env("VD_STATS") == "1") { c.stats = new ClientStats(); }
     let err = c.send(new proto.Message(proto.DISPLAY, proto.HELLO).arg(proto.VERSION));
     while (err == nil && c.width == 0) { err = c.read_message(); }
     if (err != nil) { c.close(); return nil, err; }

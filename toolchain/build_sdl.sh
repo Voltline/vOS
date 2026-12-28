@@ -159,7 +159,9 @@ ninja -C "${SDL_BUILD}" -j "${JOBS}" > "${SDL_BUILD}.log" 2>&1 || { tail -40 "${
 ninja -C "${SDL_BUILD}" install > /dev/null
 # The window server driver calls libvosdisplay: put its connection code into libSDL2.a, so that
 # -lSDL2 alone still links (an object is only pulled in once, so -lvosdisplay as well is fine)
-AR_TOOL="$(command -v llvm-ar || echo ar)"
+# The same archiver that made libvosdisplay.a: its member names are GNU style, which the BSD ar
+# that macOS has cannot read
+AR_TOOL="${LLVM_AR:-$(command -v llvm-ar || echo ar)}"
 CLIENT_DIR="${SDL_BUILD}/vosdisplay-client"
 mkdir -p "${CLIENT_DIR}"
 (cd "${CLIENT_DIR}" && "${AR_TOOL}" x "${SYSROOT_USR}/lib/libvosdisplay.a" vos_display.o)

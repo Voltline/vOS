@@ -35,6 +35,7 @@ pub const DRAG_SET_DATA = 13;   // mime, length; fds: sealed memfd with the data
 pub const DRAG_ACCEPT = 14;     // window, action (0 refuses), mime: the target's answer to DRAG_ENTER/MOTION
 pub const DRAG_FINISH = 15;     // window, accepted: the target is done with a DRAG_DROP
 pub const CLOSE_TOPLEVEL = 16;  // toplevel handle: asks that window to close (it gets CLOSE), as its close button
+pub const TRACE = 18;           // mode (1 start, 0 stop), path: frame tracing (root only), see "Frame trace"
 pub const MEMORY_PRESSURE = 17; // level (1 low, 2 critical), available KiB, total KiB, pid, its KiB, its name:
                                 // memory runs low (root only, from vsession); passed on as MEMORY_LOW
 

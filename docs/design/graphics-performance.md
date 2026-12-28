@@ -62,6 +62,14 @@ from inside. We also record a host screen capture of each scenario, to judge by 
   optionally with `GPU_3D=1`. It writes JSON, compares it with a stored baseline, and can record
   a video. The first run's numbers go in this document as the baseline.
 
+**Status (2026-12-28): G0a done.** vdisplay writes the frame log (`TRACE`, `vdisplay --trace`, format in `docs/display-protocol.md`, "Frame trace"), and `display.vl` prints per-client counts with `VD_STATS=1`. A first look on AArch64 HVF at 2880x1800, measured by hand before `perf.py` exists:
+
+- Typing on the login screen: input to flush P50 22.6 ms, P95 32 ms (target 25).
+- Frame interval while animating: P50 17.5 ms, about 57 fps instead of 60. The frame timer is armed from the end of the last frame's work, so each frame drifts late.
+- The login screen coming in after boot: the whole screen (5.2 million pixels) is composed and frosted every frame, P95 90 ms. The backdrop cache cannot help while everything behind the panel changes; this is G2's.
+
+The baseline in this document will be the first `perf.py` run.
+
 ### G1. One frame clock
 
 - vdisplay is the only clock. It wakes only when something changed or animates, and the `DONE`

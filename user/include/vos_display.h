@@ -100,6 +100,11 @@ int vd_minimize(vd_window *w);
 int vd_realtime(int priority);
 // The uid of the process at the other end of Unix socket fd, or -1
 int vd_peer_uid(int fd);
+int vd_peer_pid(int fd);                        // the process at the other end, 0 if unknown
+
+// Frame tracing in the window server (root only): mode 1 starts (clearing the log), 0 stops and
+// writes the log to `path`. The format is in docs/display-protocol.md, "Frame trace".
+int vd_trace(vd_connection *c, int mode, const char *path);
 
 // The canvas: width * height pixels of 0x00RRGGBB, row by row. vd_resize replaces it (cleared).
 uint32_t *vd_pixels(vd_window *w);
