@@ -110,6 +110,7 @@ CORE_COMMANDS = [
     "hexdump /home/renamed.txt",
     "calc 6 x 7",
     "/usr/vos/bin/anim_test",
+    "/usr/vos/bin/text_test",
     "/usr/vos/bin/vector_test",
     "/usr/vos/bin/sysctl_test",
     "/usr/vos/bin/settings_test",
@@ -126,6 +127,7 @@ CORE_REQUIRED = [
     "[TEST] musl: PASS",
     "[TEST] vlang_hello: PASS",
     "[TEST] anim_test: PASS",
+    "[TEST] text_test: PASS",
     "[TEST] vector_test: PASS",
     "[TEST] sysctl_test: PASS",
     "[TEST] settings_test: PASS",
@@ -1239,7 +1241,7 @@ GUI_COMMANDS = [
     ("DNDDONE\r\n", "vitra_obj /usr/share/vitra/models/knot.glb --seconds 1; vitra_showcase --seconds 1; vitra_tunnel --seconds 1; vitra_cube_vl --msaa --seconds 5 & sleep 2; echo CUBEREADY\n"),
     ("CUBEREADY\r\n", cube_check),
     ("WSC DONE", "; ".join(f"echo '{line}' >> /tmp/vd.c" for line in WS_HELLO) +
-                 "; cc /tmp/vd.c -lvosdisplay -lfreetype -o /tmp/vd && /tmp/vd\n"),
+                 "; cc /tmp/vd.c -lvosdisplay -lharfbuzz -lfreetype -lm -o /tmp/vd && /tmp/vd\n"),
     (PROMPT, "vterm -e 'printf \"\\033[41m%40s\\033[0m\\n\" x; cat > /tmp/vtin' & sleep 3; echo VTREADY\n"),
     ("VTREADY\r\n", vt_check),
     ("VTIN=", "vterm -e htop & sleep 4; echo HTREADY\n"),
@@ -1592,17 +1594,19 @@ PREFS_COMMANDS = [
 PREFS_REQUIRED = ["[TEST] prefs_smoke_test: PASS", "PREFS_RC=0", "vprefs: check ok 7 panes", "VPREFS_CHECK=0"]
 
 # ===== Python 3.13 & base libraries (Phase 32) =====
+_PORT_LOCAL = threading.local()
 PY_HTTP_HOST_PORT = 0
 
 
 def py_http_hostfwd_check(_unused: int) -> str:
     """Fetch a file served by `python3 -m http.server 8000` inside the guest via QEMU hostfwd."""
+    port = getattr(_PORT_LOCAL, "py_http_port", PY_HTTP_HOST_PORT)
     ok = False
     last_err = ""
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     for _ in range(80):
         try:
-            with opener.open(f"http://127.0.0.1:{PY_HTTP_HOST_PORT}/vos-hostfwd.txt", timeout=2) as r:
+            with opener.open(f"http://127.0.0.1:{port}/vos-hostfwd.txt", timeout=2) as r:
                 body = r.read().decode("utf-8", errors="replace").strip()
                 if r.status == 200 and body == "vos-hostfwd-ok":
                     ok = True
@@ -1774,6 +1778,7 @@ def run_boot(kernel_elf: str, disk_img: str, commands: list, timeouts: tuple = (
         py_http_port = probe3.getsockname()[1]
     SSH_HOST_PORT = ssh_port
     PY_HTTP_HOST_PORT = py_http_port
+    _PORT_LOCAL.py_http_port = py_http_port
     drive = ["-drive", f"file={disk_img},format=raw,if=none,id=hd0"]
     if record:
         # The disk goes through blkreplay and the network through filter-replay, so both replay

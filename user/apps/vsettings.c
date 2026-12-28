@@ -112,7 +112,7 @@ static const struct setting_spec SCHEMA[] = {
     {"pointer_accel",           ST_BOOL,       "true", "true|false", "vdisplay, vprefs", 0, 0, 0.0, 0.0, 0},
     {"primary_button",          ST_ENUM,       "left", "left|right", "vdisplay, vprefs", 0, 0, 0.0, 0.0, 0},
     {"double_click_ms",         ST_INT,        "400",  "200..900", "vdisplay, visor, vprefs", 200, 900, 0.0, 0.0, 0},
-    {"dock_magnify",            ST_FLOAT,      "0.0",  "0.0..1.0", "vshell, vprefs", 0, 0, 0.0, 1.0, 0},
+    {"dock_magnify",            ST_FLOAT,      "0.55", "0.0..1.0", "vshell, vprefs", 0, 0, 0.0, 1.0, 0},
     {"dock_position",           ST_ENUM,       "bottom", "bottom|left|right", "vshell, vprefs", 0, 0, 0.0, 0.0, 0},
     {"dock_autohide",           ST_BOOL,       "false", "true|false", "vshell, vprefs", 0, 0, 0.0, 0.0, 0},
     {"dock_recent",             ST_BOOL,       "true", "true|false", "vshell, vprefs", 0, 0, 0.0, 0.0, 0},

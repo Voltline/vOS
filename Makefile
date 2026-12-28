@@ -136,6 +136,7 @@ USER_VPREFS_ELF     := $(BUILD_DIR)/user_vprefs.elf
 USER_PREFS_BACKEND_TEST_ELF := $(BUILD_DIR)/user_prefs_backend_test.elf
 USER_PREFS_SMOKE_TEST_ELF := $(BUILD_DIR)/user_prefs_smoke_test.elf
 USER_ANIM_TEST_ELF  := $(BUILD_DIR)/user_anim_test.elf
+USER_TEXT_TEST_ELF  := $(BUILD_DIR)/user_text_test.elf
 USER_VECTOR_TEST_ELF := $(BUILD_DIR)/user_vector_test.elf
 USER_VEDIT_ELF      := $(BUILD_DIR)/user_vedit.elf
 USER_VMON_ELF       := $(BUILD_DIR)/user_vmon.elf
@@ -407,6 +408,7 @@ USER_ELFS := \
 	$(USER_PREFS_BACKEND_TEST_ELF) \
 	$(USER_PREFS_SMOKE_TEST_ELF) \
 	$(USER_ANIM_TEST_ELF) \
+	$(USER_TEXT_TEST_ELF) \
 	$(USER_VECTOR_TEST_ELF) \
 	$(USER_VEDIT_ELF) \
 	$(USER_VMON_ELF) \
@@ -807,11 +809,11 @@ $(USER_KEYMAP_TEST_ELF): $(USER_DIR)/apps/keymap_test.c $(MUSL_LIBC) $(BUILTINS_
 
 $(USER_VFILES_ELF): $(USER_DIR)/apps/vfiles.vl $(VOS_CAP_FFI_OBJ) $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
-	$(VLANG_VOS) -I $(USER_DIR)/display $(USER_DIR)/apps/vfiles.vl -o $@ $(VOS_CAP_FFI_OBJ) -lvosdisplay -lfreetype $(IMG_LIBS)
+	$(VLANG_VOS) -I $(USER_DIR)/display $(USER_DIR)/apps/vfiles.vl -o $@ $(VOS_CAP_FFI_OBJ) -lvosdisplay $(TEXT_LIBS) $(IMG_LIBS)
 
 $(USER_VPREFS_ELF): $(USER_DIR)/apps/vprefs.vl $(PREFS_SRC) $(VISOR_SRC) $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
-	$(VLANG_VOS) -I $(USER_DIR)/apps/prefs -I $(USER_DIR)/visor -I $(USER_DIR)/display $(USER_DIR)/apps/vprefs.vl -o $@ -lvosdisplay -lfreetype $(IMG_LIBS)
+	$(VLANG_VOS) -I $(USER_DIR)/apps/prefs -I $(USER_DIR)/visor -I $(USER_DIR)/display $(USER_DIR)/apps/vprefs.vl -o $@ -lvosdisplay $(TEXT_LIBS) $(IMG_LIBS)
 
 $(USER_PREFS_BACKEND_TEST_ELF): $(USER_DIR)/apps/prefs_backend_test.vl $(USER_DIR)/apps/prefs/backend.vl $(USER_DIR)/display/proto.vl $(USER_DIR)/display/settings.vl $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
@@ -825,17 +827,21 @@ $(USER_VECTOR_TEST_ELF): $(USER_DIR)/apps/vector_test.vl $(DISPLAY_SRC) $(VLANGR
 	@mkdir -p $(dir $@)
 	$(VLANG_VOS) -I $(USER_DIR)/display $(USER_DIR)/apps/vector_test.vl -o $@ -lm
 
+$(USER_TEXT_TEST_ELF): $(USER_DIR)/apps/text_test.vl $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
+	@mkdir -p $(dir $@)
+	$(VLANG_VOS) -I $(USER_DIR)/display $(USER_DIR)/apps/text_test.vl -o $@ -lvosdisplay $(TEXT_LIBS)
+
 $(USER_ANIM_TEST_ELF): $(USER_DIR)/apps/anim_test.vl $(USER_DIR)/display/anim.vl $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
 	$(VLANG_VOS) -I $(USER_DIR)/display $(USER_DIR)/apps/anim_test.vl -o $@ -lm
 
 $(USER_VEDIT_ELF): $(USER_DIR)/apps/vedit.vl $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
-	$(VLANG_VOS) -I $(USER_DIR)/display $(USER_DIR)/apps/vedit.vl -o $@ -lvosdisplay -lfreetype
+	$(VLANG_VOS) -I $(USER_DIR)/display $(USER_DIR)/apps/vedit.vl -o $@ -lvosdisplay $(TEXT_LIBS)
 
 $(USER_VMON_ELF): $(USER_DIR)/apps/vmon.vl $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
-	$(VLANG_VOS) -I $(USER_DIR)/display $(USER_DIR)/apps/vmon.vl -o $@ -lvosdisplay -lfreetype -lm
+	$(VLANG_VOS) -I $(USER_DIR)/display $(USER_DIR)/apps/vmon.vl -o $@ -lvosdisplay $(TEXT_LIBS) -lm
 
 $(TZDATA_STAMP): toolchain/build_tzdata.py
 	python3 toolchain/build_tzdata.py -o build/zoneinfo
@@ -920,11 +926,11 @@ $(GPUCOMP_OBJ): $(USER_DIR)/display/gpu/gpucomp.c $(GPUCOMP_DIR)/gc_quad_vsl.h $
 
 $(USER_VDISPLAY_ELF): $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC) $(GPUCOMP_OBJ) $(VITRA_LIB)
 	@mkdir -p $(dir $@)
-	$(VLANG_VOS) $(USER_DIR)/display/vdisplay.vl -o $@ $(GPUCOMP_OBJ) -lvitra -lvosdisplay -lfreetype $(IMG_LIBS) -lm
+	$(VLANG_VOS) $(USER_DIR)/display/vdisplay.vl -o $@ $(GPUCOMP_OBJ) -lvitra -lvosdisplay $(TEXT_LIBS) $(IMG_LIBS) -lm
 
 $(USER_WSDEMO_ELF): $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
-	$(VLANG_VOS) $(USER_DIR)/display/wsdemo.vl -o $@ -lvosdisplay -lfreetype
+	$(VLANG_VOS) $(USER_DIR)/display/wsdemo.vl -o $@ -lvosdisplay $(TEXT_LIBS)
 
 $(FREETYPE_LIB): toolchain/build_freetype.sh $(MUSL_LIBC) $(BUILTINS_LIB)
 	./toolchain/build_freetype.sh
@@ -932,53 +938,66 @@ $(FREETYPE_LIB): toolchain/build_freetype.sh $(MUSL_LIBC) $(BUILTINS_LIB)
 $(FONTS_STAMP): toolchain/build_fonts.sh
 	./toolchain/build_fonts.sh
 
+CJK_FONT_STAMP := build/fonts/noto-cjk/NotoSansCJKsc-Regular.otf
+$(CJK_FONT_STAMP): toolchain/build_cjk_font.sh
+	./toolchain/build_cjk_font.sh
+
+TEXTLIBS_STAMP := $(BUILD_DIR)/textlibs.stamp
+TEXT_LIBS := -lharfbuzz -lfreetype -lm
+$(TEXTLIBS_STAMP): toolchain/build_harfbuzz.sh toolchain/build_fontconfig.sh toolchain/build_icu.sh \
+		$(FREETYPE_LIB) $(PYLIBS_STAMP) $(MUSL_LIBC) $(BUILTINS_LIB)
+	./toolchain/build_harfbuzz.sh
+	./toolchain/build_fontconfig.sh
+	./toolchain/build_icu.sh
+	touch $@
+
 $(USER_VTERM_ELF): $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
-	$(VLANG_VOS) $(USER_DIR)/display/vterm.vl -o $@ -lvosdisplay -lfreetype
+	$(VLANG_VOS) $(USER_DIR)/display/vterm.vl -o $@ -lvosdisplay $(TEXT_LIBS)
 
 # The desktop: the menu bar and Dock, a clock, an image viewer, and the login screen
 $(BUILD_DIR)/user_vshell.elf $(BUILD_DIR)/user_vlens.elf $(BUILD_DIR)/user_vgreeter.elf $(BUILD_DIR)/user_vopen.elf: \
 		$(BUILD_DIR)/user_%.elf: $(USER_DIR)/display/%.vl $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
-	$(VLANG_VOS) $< -o $@ -lvosdisplay -lfreetype $(IMG_LIBS)
+	$(VLANG_VOS) $< -o $@ -lvosdisplay $(TEXT_LIBS) $(IMG_LIBS)
 
 # Visor, the UI framework (docs/visor.md): its tests and examples
 $(USER_VCLOCK_ELF): $(USER_DIR)/display/vclock.vl $(VISOR_SRC) $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
-	$(VLANG_VOS) -I $(USER_DIR)/visor -I $(USER_DIR)/display $< -o $@ -lvosdisplay -lfreetype
+	$(VLANG_VOS) -I $(USER_DIR)/visor -I $(USER_DIR)/display $< -o $@ -lvosdisplay $(TEXT_LIBS)
 
 $(USER_VISOR_TEST_ELF): $(USER_DIR)/visor/tests/visor_test.vl $(VISOR_SRC) $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
-	$(VLANG_VOS) -I $(USER_DIR)/visor -I $(USER_DIR)/display $< -o $@ -lvosdisplay -lfreetype
+	$(VLANG_VOS) -I $(USER_DIR)/visor -I $(USER_DIR)/display $< -o $@ -lvosdisplay $(TEXT_LIBS)
 
 $(USER_KIT_TEST_ELF): $(USER_DIR)/visor/tests/kit_test.vl $(VISOR_SRC) $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
-	$(VLANG_VOS) -I $(USER_DIR)/visor -I $(USER_DIR)/display $< -o $@ -lvosdisplay -lfreetype
+	$(VLANG_VOS) -I $(USER_DIR)/visor -I $(USER_DIR)/display $< -o $@ -lvosdisplay $(TEXT_LIBS)
 
 $(USER_TODO_ELF): $(USER_DIR)/visor/examples/todo.vl $(VISOR_SRC) $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
-	$(VLANG_VOS) -I $(USER_DIR)/visor -I $(USER_DIR)/display $< -o $@ -lvosdisplay -lfreetype
+	$(VLANG_VOS) -I $(USER_DIR)/visor -I $(USER_DIR)/display $< -o $@ -lvosdisplay $(TEXT_LIBS)
 
 $(USER_SCENE_TEST_ELF): $(USER_DIR)/visor/tests/scene_test.vl $(VISOR_SRC) $(DISPLAY_SRC) $(USER_DIR)/vitra/vlang/vitra.vl \
 		$(VITRA_LIB) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
-	$(VLANG_VOS) -I $(USER_DIR)/visor -I $(USER_DIR)/display -I $(USER_DIR)/vitra/vlang $< -o $@ -lvitra -lvosdisplay -lfreetype -lm
+	$(VLANG_VOS) -I $(USER_DIR)/visor -I $(USER_DIR)/display -I $(USER_DIR)/vitra/vlang $< -o $@ -lvitra -lvosdisplay $(TEXT_LIBS)
 
 $(USER_UI_TEST_ELF): $(USER_DIR)/visor/tests/ui_test.vl $(VISOR_SRC) $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
-	$(VLANG_VOS) -I $(USER_DIR)/visor -I $(USER_DIR)/display $< -o $@ -lvosdisplay -lfreetype
+	$(VLANG_VOS) -I $(USER_DIR)/visor -I $(USER_DIR)/display $< -o $@ -lvosdisplay $(TEXT_LIBS)
 
 $(USER_KITDEMO_ELF): $(USER_DIR)/visor/examples/kitdemo.vl $(VISOR_SRC) $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
-	$(VLANG_VOS) -I $(USER_DIR)/visor -I $(USER_DIR)/display $< -o $@ -lvosdisplay -lfreetype
+	$(VLANG_VOS) -I $(USER_DIR)/visor -I $(USER_DIR)/display $< -o $@ -lvosdisplay $(TEXT_LIBS)
 
 $(USER_VISOR_HELLO_ELF): $(USER_DIR)/visor/examples/hello.vl $(VISOR_SRC) $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
-	$(VLANG_VOS) -I $(USER_DIR)/visor -I $(USER_DIR)/display $< -o $@ -lvosdisplay -lfreetype
+	$(VLANG_VOS) -I $(USER_DIR)/visor -I $(USER_DIR)/display $< -o $@ -lvosdisplay $(TEXT_LIBS)
 
 $(BUILD_DIR)/user_vview.elf: $(USER_DIR)/display/vview.vl $(VOS_CAP_FFI_OBJ) $(VISOR_SRC) $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
-	$(VLANG_VOS) -I $(USER_DIR)/visor -I $(USER_DIR)/display $< -o $@ $(VOS_CAP_FFI_OBJ) -lvosdisplay -lfreetype $(IMG_LIBS)
+	$(VLANG_VOS) -I $(USER_DIR)/visor -I $(USER_DIR)/display $< -o $@ $(VOS_CAP_FFI_OBJ) -lvosdisplay $(TEXT_LIBS) $(IMG_LIBS)
 
 # The C client library goes into the sysroot, so programs built for vOS (and in vOS) can use it
 $(DISPLAY_HEADER): $(USER_DIR)/include/vos_display.h $(MUSL_LIBC)
@@ -997,9 +1016,9 @@ DISPLAY_LIB_SRC := $(USER_DIR)/lib/vos_display.c $(USER_DIR)/lib/vd_text.c $(USE
                    $(USER_DIR)/lib/vd_pty.c $(USER_DIR)/lib/vd_image.c
 DISPLAY_LIB_OBJ := $(patsubst $(USER_DIR)/lib/%.c,$(BUILD_DIR)/display-lib/%.o,$(DISPLAY_LIB_SRC))
 $(DISPLAY_LIB): $(DISPLAY_LIB_SRC) $(USER_DIR)/lib/vd_font8x8.h $(USER_DIR)/lib/vd_text_impl.h $(DISPLAY_HEADER) \
-		$(FREETYPE_LIB) $(IMGLIBS_STAMP) $(MUSL_LIBC) $(BUILTINS_LIB)
+		$(FREETYPE_LIB) $(IMGLIBS_STAMP) $(TEXTLIBS_STAMP) $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(BUILD_DIR)/display-lib
-	$(foreach src,$(DISPLAY_LIB_SRC),$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I$(SYSROOT)/usr/include -I$(SYSROOT)/usr/include/freetype2 -c $(src) -o $(patsubst $(USER_DIR)/lib/%.c,$(BUILD_DIR)/display-lib/%.o,$(src)) &&) true
+	$(foreach src,$(DISPLAY_LIB_SRC),$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I$(SYSROOT)/usr/include -I$(SYSROOT)/usr/include/freetype2 -I$(SYSROOT)/usr/include/harfbuzz -c $(src) -o $(patsubst $(USER_DIR)/lib/%.c,$(BUILD_DIR)/display-lib/%.o,$(src)) &&) true
 	rm -f $@
 	$(LLVM_AR) rcs $@ $(DISPLAY_LIB_OBJ)
 
@@ -1043,35 +1062,35 @@ $(VITRA_LIB): $(VITRA_OBJ)
 
 $(USER_VITRA_TEST_ELF): $(USER_DIR)/vitra/tests/vitra_test.c $(VITRA_PHONG_VSL_H) $(VITRA_LIB) $(DISPLAY_LIB)
 	@mkdir -p $(dir $@)
-	$(VOS_CC) $(VITRA_CFLAGS) -I$(BUILD_DIR)/vitra $< -L$(SYSROOT)/usr/lib -lvitra -lvosdisplay -lfreetype -lm -o $@
+	$(VOS_CC) $(VITRA_CFLAGS) -I$(BUILD_DIR)/vitra $< -L$(SYSROOT)/usr/lib -lvitra -lvosdisplay $(TEXT_LIBS) -o $@
 
 $(USER_VITRA_GPU_TEST_ELF): $(USER_DIR)/vitra/tests/vitra_gpu_test.c $(VITRA_PHONG_VSL_H) $(VITRA_TUNNEL_VSL_H) $(VITRA_LIB) $(DISPLAY_LIB)
 	@mkdir -p $(dir $@)
-	$(VOS_CC) $(VITRA_CFLAGS) -I$(BUILD_DIR)/vitra $< -L$(SYSROOT)/usr/lib -lvitra -lvosdisplay -lfreetype -lm -o $@
+	$(VOS_CC) $(VITRA_CFLAGS) -I$(BUILD_DIR)/vitra $< -L$(SYSROOT)/usr/lib -lvitra -lvosdisplay $(TEXT_LIBS) -o $@
 
 $(USER_VITRA_VSL_TEST_ELF): $(USER_DIR)/vitra/tests/vitra_vsl_test.c $(VITRA_LIB) $(DISPLAY_LIB) $(FREETYPE_LIB) $(SHARED_STAMP)
 	@mkdir -p $(dir $@)
 	$(DYN_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -fPIE -pie -Wl,--dynamic-linker=$(LDSO) \
 		-I$(USER_DIR)/vitra/include -I$(USER_DIR)/include \
 		$(SYSROOT)/usr/lib/Scrt1.o $(SYSROOT)/usr/lib/crti.o $< \
-		$(VITRA_LIB) $(DISPLAY_LIB) $(FREETYPE_LIB) -L$(SHARED_LIBS) -lc \
+		$(VITRA_LIB) $(DISPLAY_LIB) $(SYSROOT)/usr/lib/libharfbuzz.a $(FREETYPE_LIB) -L$(SHARED_LIBS) -lc \
 		$(SYSROOT)/usr/lib/libclang_rt.builtins.a $(SYSROOT)/usr/lib/crtn.o -o $@
 
 $(USER_VITRA_CUBE_ELF): $(USER_DIR)/vitra/examples/cube.c $(VITRA_LIB) $(DISPLAY_LIB)
 	@mkdir -p $(dir $@)
-	$(VOS_CC) $(VITRA_CFLAGS) $< -L$(SYSROOT)/usr/lib -lvitra -lvosdisplay -lfreetype -lm -o $@
+	$(VOS_CC) $(VITRA_CFLAGS) $< -L$(SYSROOT)/usr/lib -lvitra -lvosdisplay $(TEXT_LIBS) -o $@
 
 $(USER_VITRA_OBJ_ELF): $(USER_DIR)/vitra/examples/obj.c $(VITRA_LIB) $(DISPLAY_LIB)
 	@mkdir -p $(dir $@)
-	$(VOS_CC) $(VITRA_CFLAGS) $< -L$(SYSROOT)/usr/lib -lvitra -lvosdisplay -lfreetype -lm -o $@
+	$(VOS_CC) $(VITRA_CFLAGS) $< -L$(SYSROOT)/usr/lib -lvitra -lvosdisplay $(TEXT_LIBS) -o $@
 
 $(USER_VITRA_SHOWCASE_ELF): $(USER_DIR)/vitra/examples/showcase.c $(VITRA_PHONG_VSL_H) $(VITRA_LIB) $(DISPLAY_LIB)
 	@mkdir -p $(dir $@)
-	$(VOS_CC) $(VITRA_CFLAGS) -I$(BUILD_DIR)/vitra $< -L$(SYSROOT)/usr/lib -lvitra -lvosdisplay -lfreetype -lm -o $@
+	$(VOS_CC) $(VITRA_CFLAGS) -I$(BUILD_DIR)/vitra $< -L$(SYSROOT)/usr/lib -lvitra -lvosdisplay $(TEXT_LIBS) -o $@
 
 $(USER_VITRA_TUNNEL_ELF): $(USER_DIR)/vitra/examples/tunnel.c $(VITRA_TUNNEL_VSL_H) $(VITRA_LIB) $(DISPLAY_LIB)
 	@mkdir -p $(dir $@)
-	$(VOS_CC) $(VITRA_CFLAGS) -I$(BUILD_DIR)/vitra $< -L$(SYSROOT)/usr/lib -lvitra -lvosdisplay -lfreetype -lm -o $@
+	$(VOS_CC) $(VITRA_CFLAGS) -I$(BUILD_DIR)/vitra $< -L$(SYSROOT)/usr/lib -lvitra -lvosdisplay $(TEXT_LIBS) -o $@
 
 $(VITRA_KNOT_OBJ): $(USER_DIR)/vitra/examples/make_knot.py
 	@mkdir -p $(dir $@)
@@ -1084,7 +1103,7 @@ $(VITRA_KNOT_GLB): $(USER_DIR)/vitra/examples/make_knot_glb.py
 $(USER_VITRA_CUBE_VL_ELF): $(USER_DIR)/vitra/examples/cube.vl $(USER_DIR)/vitra/vlang/vitra.vl $(DISPLAY_SRC) \
 		$(VITRA_LIB) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
-	$(VLANG_VOS) -I $(USER_DIR)/display -I $(USER_DIR)/vitra/vlang $< -o $@ -lvitra -lvosdisplay -lfreetype -lm
+	$(VLANG_VOS) -I $(USER_DIR)/display -I $(USER_DIR)/vitra/vlang $< -o $@ -lvitra -lvosdisplay $(TEXT_LIBS)
 
 $(USER_WSHELLO_ELF): $(USER_DIR)/apps/wshello.c $(DISPLAY_LIB)
 	@mkdir -p $(dir $@)
@@ -1146,8 +1165,8 @@ $(BUILD_DIR)/user_%.elf: $(USER_DIR)/apps/%.vl $(USER_DIR)/apps/cli.vl $(VLANGRT
 $(USER_VLANGC_ELF): $(LLVM_CORE_LIB) $(VLANG_COMPILER_SRC)
 	./toolchain/build_vlangc_target.sh $@
 
-$(DISK_IMG): $(USER_ELFS) $(USER_ETC) $(USER_DIR)/bundles/Lens.app/Info toolchain/mkvfs.py $(MIMALLOC_A) $(MIMALLOC_SO) $(ICON_FILES) $(KEYMAPS_SRC) $(PYTHON_STAMP) $(CA_CERTS_STAMP)
-	python3 toolchain/mkvfs.py -o $@ --size-mb 512 \
+$(DISK_IMG): $(USER_ELFS) $(USER_ETC) $(USER_DIR)/bundles/Lens.app/Info toolchain/mkvfs.py $(MIMALLOC_A) $(MIMALLOC_SO) $(ICON_FILES) $(KEYMAPS_SRC) $(PYTHON_STAMP) $(CA_CERTS_STAMP) $(CJK_FONT_STAMP)
+	python3 toolchain/mkvfs.py -o $@ --size-mb 768 --inodes 16384 \
 		--file /sbin/init=$(USER_INIT_ELF) \
 		--file /sbin/launchd=$(USER_LAUNCHD_ELF) \
 		--symlink /usr/bin/launchctl=/sbin/launchd \
@@ -1251,9 +1270,11 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) $(USER_DIR)/bundles/Lens.app/Info toolchai
 		--file /usr/share/vitra/shaders/tunnel.vsl=$(USER_DIR)/vitra/examples/tunnel.vsl \
 		--file /usr/share/vlang/vitra.vl=$(USER_DIR)/vitra/vlang/vitra.vl \
 		--file /usr/lib/libfreetype.a=$(FREETYPE_LIB) \
+		--file /usr/lib/libharfbuzz.a=$(SYSROOT)/usr/lib/libharfbuzz.a \
 		--tree /usr/share/fonts/dejavu=build/fonts/dejavu \
 		--tree /usr/share/fonts/inter=build/fonts/inter \
 		--tree /usr/share/fonts/jetbrains-mono=build/fonts/jetbrains-mono \
+		--tree /usr/share/fonts/noto-cjk=build/fonts/noto-cjk \
 		--file /usr/lib/sdl2-examples/testsprite2=$(SDL_EXAMPLES)/testsprite2 \
 		--file /usr/lib/sdl2-examples/testdraw2=$(SDL_EXAMPLES)/testdraw2 \
 		--file /usr/lib/sdl2-examples/icon.bmp=$(SDL_EXAMPLES)/icon.bmp \
@@ -1306,6 +1327,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) $(USER_DIR)/bundles/Lens.app/Info toolchai
 		--file /usr/vos/bin/prefs_backend_test=$(USER_PREFS_BACKEND_TEST_ELF) \
 		--file /usr/vos/bin/prefs_smoke_test=$(USER_PREFS_SMOKE_TEST_ELF) \
 		--file /usr/vos/bin/anim_test=$(USER_ANIM_TEST_ELF) \
+		--file /usr/vos/bin/text_test=$(USER_TEXT_TEST_ELF) \
 		--file /usr/vos/bin/vector_test=$(USER_VECTOR_TEST_ELF) \
 		--file /usr/include/vos_anim.h=$(USER_DIR)/include/vos_anim.h \
 		--file /usr/bin/vedit=$(USER_VEDIT_ELF) \

@@ -1,6 +1,6 @@
 // FILE: user/lib/vd_font_file.c
-// Fonts loaded from TrueType and OpenType files with FreeType. Programs that call
-// vd_font_open() link with -lvosdisplay -lfreetype.
+// Fonts loaded from TrueType and OpenType files with FreeType + HarfBuzz shaping and fallback.
+// Programs that call vd_font_open() link with -lvosdisplay -lharfbuzz -lfreetype.
 
 #include <errno.h>
 #include <stdlib.h>
@@ -11,14 +11,57 @@
 #include FT_DRIVER_H
 #include FT_MODULE_H
 
+#include <hb.h>
+#include <hb-ft.h>
+
 #include "vd_text_impl.h"
+
+#define VD_MAX_FACES 4
+#define VD_GID_CACHE_MAX 4096
 
 static FT_Library library;
 
-static int render_file(vd_font *f, vd_glyph *g)
+typedef struct vd_face_entry {
+    FT_Face face;
+    hb_font_t *hb;
+} vd_face_entry;
+
+typedef struct vd_gid_glyph {
+    uint32_t key; // ((face_idx + 1) << 24) | (gid & 0x00ffffffu); 0 means empty
+    vd_glyph g;
+} vd_gid_glyph;
+
+typedef struct vd_font_data {
+    int pixel_size;
+    int nfaces;
+    vd_face_entry faces[VD_MAX_FACES];
+    hb_buffer_t *buf;
+    vd_gid_glyph *gid_cache;
+    size_t gid_size, gid_used;
+    int defaults_pending;   // the default fallback faces open at the first character the font lacks
+    const char *path;       // the primary face's file, so it is not added again as a fallback
+} vd_font_data;
+
+static void open_default_fallbacks(vd_font *f);
+
+static int ensure_ft(void)
 {
-    FT_Face face = f->source;
-    FT_UInt index = FT_Get_Char_Index(face, g->cp);
+    if (library) {
+        return 1;
+    }
+    if (FT_Init_FreeType(&library) != 0) {
+        errno = ENOMEM;
+        return 0;
+    }
+    // Enable stem darkening for crisp light-hinted strokes on both TrueType and CFF fonts.
+    FT_Bool no_darkening = 0;
+    FT_Property_Set(library, "autofitter", "no-stem-darkening", &no_darkening);
+    FT_Property_Set(library, "cff", "no-stem-darkening", &no_darkening);
+    return 1;
+}
+
+static int render_gid(FT_Face face, FT_UInt index, vd_glyph *g)
+{
     if (index == 0 || FT_Load_Glyph(face, index, FT_LOAD_RENDER | FT_LOAD_TARGET_LIGHT) != 0) {
         return 0;
     }
@@ -38,14 +81,280 @@ static int render_file(vd_font *f, vd_glyph *g)
         return 0;
     }
     for (int y = 0; y < g->height; y++) {
-        memcpy(g->alpha + (size_t)y * (size_t)g->width, bm->buffer + (ptrdiff_t)y * bm->pitch, (size_t)g->width);
+        memcpy(g->alpha + (size_t)y * (size_t)g->width, bm->buffer + (ptrdiff_t)y * bm->pitch,
+               (size_t)g->width);
     }
     return 1;
 }
 
+static vd_gid_glyph *gid_slot(vd_gid_glyph *cache, size_t size, uint32_t key)
+{
+    size_t i = (key * 2654435761u) & (size - 1);
+    while (cache[i].key != 0 && cache[i].key != key) {
+        i = (i + 1) & (size - 1);
+    }
+    return &cache[i];
+}
+
+static int gid_grow(vd_font_data *d)
+{
+    size_t size = d->gid_size * 2;
+    vd_gid_glyph *cache = calloc(size, sizeof(vd_gid_glyph));
+    if (!cache) {
+        return 0;
+    }
+    for (size_t i = 0; i < d->gid_size; i++) {
+        if (d->gid_cache[i].key != 0) {
+            *gid_slot(cache, size, d->gid_cache[i].key) = d->gid_cache[i];
+        }
+    }
+    free(d->gid_cache);
+    d->gid_cache = cache;
+    d->gid_size = size;
+    return 1;
+}
+
+static vd_glyph *lookup_gid(vd_font_data *d, int face_idx, uint32_t gid)
+{
+    if (gid == 0 || face_idx < 0 || face_idx >= d->nfaces) {
+        return NULL;
+    }
+    uint32_t key = (((uint32_t)face_idx + 1u) << 24) | (gid & 0x00ffffffu);
+    vd_gid_glyph *e = gid_slot(d->gid_cache, d->gid_size, key);
+    if (e->key == key) {
+        return &e->g;
+    }
+    if (d->gid_used >= VD_GID_CACHE_MAX) {
+        for (size_t i = 0; i < d->gid_size; i++) {
+            free(d->gid_cache[i].g.alpha);
+        }
+        memset(d->gid_cache, 0, d->gid_size * sizeof(vd_gid_glyph));
+        d->gid_used = 0;
+    }
+    if (2 * (d->gid_used + 2) > d->gid_size && !gid_grow(d)) {
+        return NULL;
+    }
+    vd_glyph fresh = {.cp = gid};
+    if (!render_gid(d->faces[face_idx].face, (FT_UInt)gid, &fresh)) {
+        free(fresh.alpha);
+        return NULL;
+    }
+    e = gid_slot(d->gid_cache, d->gid_size, key);
+    e->key = key;
+    e->g = fresh;
+    d->gid_used++;
+    return &e->g;
+}
+
+static int find_face_for_cp(vd_font *f, uint32_t cp, FT_UInt *out_gid)
+{
+    vd_font_data *d = (vd_font_data *)f->source;
+    if (d->defaults_pending && cp >= 0x80 && FT_Get_Char_Index(d->faces[0].face, cp) == 0) {
+        open_default_fallbacks(f);
+    }
+    for (int i = 0; i < d->nfaces; i++) {
+        FT_UInt gid = FT_Get_Char_Index(d->faces[i].face, cp);
+        if (gid != 0) {
+            if (out_gid) {
+                *out_gid = gid;
+            }
+            return i;
+        }
+    }
+    if (out_gid) {
+        *out_gid = 0;
+    }
+    return 0;
+}
+
+// Decodes one UTF-8 character at *s and advances past it; U+FFFD for malformed input.
+static uint32_t next_utf8(const char **s)
+{
+    const unsigned char *p = (const unsigned char *)*s;
+    uint32_t c = *p++;
+    int more = c < 0x80 ? 0 : (c & 0xe0) == 0xc0 ? 1 : (c & 0xf0) == 0xe0 ? 2 : (c & 0xf8) == 0xf0 ? 3 : -1;
+    if (more < 0) {
+        *s = (const char *)p;
+        return 0xfffd;
+    }
+    if (more > 0) {
+        c &= 0x3fu >> more;
+    }
+    for (int i = 0; i < more; i++) {
+        if ((*p & 0xc0) != 0x80) {
+            *s = (const char *)p;
+            return 0xfffd;
+        }
+        c = (c << 6) | (*p++ & 0x3f);
+    }
+    *s = (const char *)p;
+    static const uint32_t min[] = {0, 0x80, 0x800, 0x10000};
+    if (c < min[more] || c > 0x10ffff || (c >= 0xd800 && c <= 0xdfff)) {
+        return 0xfffd;
+    }
+    return c;
+}
+
+// Used by vd_draw_glyph() (e.g. vterm cell rendering): searches primary and fallback faces.
+static int render_file(vd_font *f, vd_glyph *g)
+{
+    vd_font_data *d = (vd_font_data *)f->source;
+    FT_UInt index = 0;
+    int fi = find_face_for_cp(f, g->cp, &index);
+    if (index == 0) {
+        return 0;
+    }
+    return render_gid(d->faces[fi].face, index, g);
+}
+
+static int shape_run(vd_font_data *d, int face_idx, const char *run, size_t len,
+                     uint32_t *pixels, int width, int height, int pen_x, int baseline,
+                     uint32_t color, int draw)
+{
+    if (len == 0 || face_idx < 0 || face_idx >= d->nfaces) {
+        return pen_x;
+    }
+    hb_buffer_t *buf = d->buf;
+    hb_buffer_reset(buf);
+    hb_buffer_add_utf8(buf, run, (int)len, 0, (int)len);
+    hb_buffer_guess_segment_properties(buf);
+    hb_shape(d->faces[face_idx].hb, buf, NULL, 0);
+
+    unsigned int count = 0;
+    hb_glyph_info_t *info = hb_buffer_get_glyph_infos(buf, &count);
+    hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(buf, &count);
+
+    int x = pen_x;
+    for (unsigned int i = 0; i < count; i++) {
+        uint32_t gid = info[i].codepoint;
+        int xoff = (int)((pos[i].x_offset + 32) >> 6);
+        int yoff = (int)((pos[i].y_offset + 32) >> 6);
+        int xadv = (int)((pos[i].x_advance + 32) >> 6);
+        if (draw && pixels) {
+            vd_glyph *g = lookup_gid(d, face_idx, gid);
+            if (g) {
+                vd_blend_glyph(pixels, width, height, x + xoff + g->left,
+                               baseline - yoff - g->top, color, g);
+            }
+        }
+        x += xadv;
+    }
+    return x;
+}
+
+static int shape_text(vd_font *f, uint32_t *pixels, int width, int height, int x, int y,
+                      uint32_t color, const char *utf8, int draw)
+{
+    vd_font_data *d = (vd_font_data *)f->source;
+    int pen = x;
+    int widest = 0;
+    int baseline = y + f->ascent;
+    color &= 0xffffff;
+
+    const char *p = utf8;
+    const char *run_start = p;
+    int run_face = -1;
+
+    while (*p) {
+        const char *char_start = p;
+        uint32_t cp = next_utf8(&p);
+        if (cp == '\n') {
+            if (run_face >= 0 && char_start > run_start) {
+                pen = shape_run(d, run_face, run_start, (size_t)(char_start - run_start),
+                                pixels, width, height, pen, baseline, color, draw);
+            }
+            if (pen - x > widest) {
+                widest = pen - x;
+            }
+            pen = x;
+            baseline += f->line_height;
+            run_start = p;
+            run_face = -1;
+            continue;
+        }
+        int fi = find_face_for_cp(f, cp, NULL);
+        if (run_face < 0) {
+            run_face = fi;
+            run_start = char_start;
+        } else if (fi != run_face) {
+            pen = shape_run(d, run_face, run_start, (size_t)(char_start - run_start),
+                            pixels, width, height, pen, baseline, color, draw);
+            run_face = fi;
+            run_start = char_start;
+        }
+    }
+    if (run_face >= 0 && p > run_start) {
+        pen = shape_run(d, run_face, run_start, (size_t)(p - run_start),
+                        pixels, width, height, pen, baseline, color, draw);
+    }
+    if (pen - x > widest) {
+        widest = pen - x;
+    }
+    return draw ? pen : widest;
+}
+
+static int file_text_width(vd_font *f, const char *utf8)
+{
+    return shape_text(f, NULL, 0, 0, 0, 0, 0, utf8, 0);
+}
+
+static int file_draw_text(uint32_t *pixels, int width, int height, int x, int y, uint32_t color,
+                          vd_font *f, const char *utf8)
+{
+    return shape_text(f, pixels, width, height, x, y, color, utf8, 1);
+}
+
 static void release_file(vd_font *f)
 {
-    FT_Done_Face(f->source);
+    vd_font_data *d = (vd_font_data *)f->source;
+    if (!d) {
+        return;
+    }
+    if (d->buf) {
+        hb_buffer_destroy(d->buf);
+    }
+    for (int i = 0; i < d->nfaces; i++) {
+        if (d->faces[i].hb) {
+            hb_font_destroy(d->faces[i].hb);
+        }
+        if (d->faces[i].face) {
+            FT_Done_Face(d->faces[i].face);
+        }
+    }
+    for (size_t i = 0; i < d->gid_size; i++) {
+        free(d->gid_cache[i].g.alpha);
+    }
+    free(d->gid_cache);
+    free((void *)d->path);
+    free(d);
+}
+
+int vd_font_add_fallback(vd_font *f, const char *path)
+{
+    if (!f || !path || !f->source || f->render != render_file) {
+        return -1;
+    }
+    vd_font_data *d = (vd_font_data *)f->source;
+    if (d->nfaces >= VD_MAX_FACES) {
+        return -1;
+    }
+    FT_Face face;
+    if (FT_New_Face(library, path, 0, &face) != 0) {
+        return -1;
+    }
+    if (FT_Set_Pixel_Sizes(face, 0, (FT_UInt)d->pixel_size) != 0) {
+        FT_Done_Face(face);
+        return -1;
+    }
+    hb_font_t *hb = hb_ft_font_create_referenced(face);
+    if (!hb) {
+        FT_Done_Face(face);
+        return -1;
+    }
+    d->faces[d->nfaces].face = face;
+    d->faces[d->nfaces].hb = hb;
+    d->nfaces++;
+    return 0;
 }
 
 vd_font *vd_font_open(const char *path, int pixel_size)
@@ -54,15 +363,8 @@ vd_font *vd_font_open(const char *path, int pixel_size)
         errno = EINVAL;
         return NULL;
     }
-    if (!library) {
-        if (FT_Init_FreeType(&library) != 0) {
-            errno = ENOMEM;
-            return NULL;
-        }
-        // Enable stem darkening for crisp light-hinted strokes on both TrueType and CFF fonts.
-        FT_Bool no_darkening = 0;
-        FT_Property_Set(library, "autofitter", "no-stem-darkening", &no_darkening);
-        FT_Property_Set(library, "cff", "no-stem-darkening", &no_darkening);
+    if (!ensure_ft()) {
+        return NULL;
     }
     FT_Face face;
     FT_Error err = FT_New_Face(library, path, 0, &face);
@@ -75,14 +377,62 @@ vd_font *vd_font_open(const char *path, int pixel_size)
         errno = EINVAL;
         return NULL;
     }
-    vd_font *f = vd_font_new(render_file, release_file);
-    if (!f) {
+    hb_font_t *hb = hb_ft_font_create_referenced(face);
+    hb_buffer_t *buf = hb_buffer_create();
+    vd_font_data *d = calloc(1, sizeof(*d));
+    vd_gid_glyph *gid_cache = calloc(128, sizeof(vd_gid_glyph));
+    if (!hb || !buf || !d || !gid_cache) {
+        if (hb) hb_font_destroy(hb);
+        if (buf) hb_buffer_destroy(buf);
+        free(gid_cache);
+        free(d);
         FT_Done_Face(face);
         errno = ENOMEM;
         return NULL;
     }
-    f->source = face;
+    d->pixel_size = pixel_size;
+    d->faces[0].face = face;
+    d->faces[0].hb = hb;
+    d->nfaces = 1;
+    d->buf = buf;
+    d->gid_cache = gid_cache;
+    d->gid_size = 128;
+
+    vd_font *f = vd_font_new(render_file, release_file);
+    if (!f) {
+        hb_buffer_destroy(buf);
+        hb_font_destroy(hb);
+        FT_Done_Face(face);
+        free(gid_cache);
+        free(d);
+        errno = ENOMEM;
+        return NULL;
+    }
+    f->source = d;
+    f->text_width = file_text_width;
+    f->draw_text = file_draw_text;
     f->ascent = (int)((face->size->metrics.ascender + 32) >> 6);
     f->line_height = (int)((face->size->metrics.height + 32) >> 6);
+
+    d->path = strdup(path);
+    d->defaults_pending = d->path != NULL;
     return f;
+}
+
+// The default fallback chain, CJK (Noto Sans CJK SC) then broad Unicode (DejaVu Sans), after any
+// fallbacks the program added. Opened only when the text needs a character the font lacks: most
+// text is Latin, and opening the CJK face costs time and memory in every program.
+static void open_default_fallbacks(vd_font *f)
+{
+    static const char *const defaults[] = {
+        "/usr/share/fonts/noto-cjk/NotoSansCJKsc-Regular.otf",
+        "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+    };
+    vd_font_data *d = (vd_font_data *)f->source;
+    d->defaults_pending = 0;
+    for (size_t i = 0; i < sizeof(defaults) / sizeof(defaults[0]); i++) {
+        if (strcmp(d->path, defaults[i]) != 0) {
+            (void)vd_font_add_fallback(f, defaults[i]);
+        }
+    }
 }

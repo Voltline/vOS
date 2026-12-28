@@ -14,7 +14,7 @@ Visor talks to `vdisplay` over its socket protocol ([display-protocol.md](displa
 the `display` module, and draws with `paint` and `text`.
 
 Sources: `user/visor/visor/`; tests in `user/visor/tests/`, examples in `user/visor/examples/`.
-Programs build with `-I user/visor -I user/display` and link `-lvosdisplay -lfreetype` (see the
+Programs build with `-I user/visor -I user/display` and link `-lvosdisplay -lharfbuzz -lfreetype -lm` (see the
 Makefile's Visor rules).
 
 ## visor.core

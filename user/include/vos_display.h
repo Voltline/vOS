@@ -154,9 +154,15 @@ typedef struct vd_font vd_font;
 
 // The built-in 8x8 bitmap font (ASCII), each pixel drawn as a scale x scale square.
 vd_font *vd_font_builtin(int scale);
-// A TrueType or OpenType font file, anti-aliased at pixel_size pixels per em. Programs that use
-// it link with -lvosdisplay -lfreetype. NULL with errno set on failure.
+// A TrueType or OpenType font file, anti-aliased at pixel_size pixels per em, shaped with
+// HarfBuzz. Characters the file lacks come from fallback fonts: those added with
+// vd_font_add_fallback, then Noto Sans CJK SC and DejaVu Sans (opened at the first character
+// that needs them). Programs that use it link with -lvosdisplay -lharfbuzz -lfreetype -lm.
+// NULL with errno set on failure.
 vd_font *vd_font_open(const char *path, int pixel_size);
+// Adds a font file to try, before the default fallbacks, for characters the font lacks (at most
+// four faces in all). 0 on success.
+int vd_font_add_fallback(vd_font *f, const char *path);
 void vd_font_close(vd_font *f);
 // The distance between baselines, and the part of it above the baseline, in pixels
 int vd_font_line_height(vd_font *f);

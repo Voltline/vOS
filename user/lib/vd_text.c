@@ -197,6 +197,9 @@ static uint32_t next_char(const char **s)
 
 int vd_text_width(vd_font *f, const char *utf8)
 {
+    if (f && f->text_width) {
+        return f->text_width(f, utf8);
+    }
     int widest = 0, x = 0;
     while (*utf8) {
         uint32_t c = next_char(&utf8);
@@ -281,8 +284,8 @@ static void blend(uint32_t *px, uint32_t color, unsigned a)
     *px = out;
 }
 
-static void draw_glyph(uint32_t *pixels, int width, int height, int gx, int gy, uint32_t color,
-                       const vd_glyph *g)
+void vd_blend_glyph(uint32_t *pixels, int width, int height, int gx, int gy, uint32_t color,
+                    const vd_glyph *g)
 {
     int x0 = gx < 0 ? 0 : gx, x1 = gx + g->width > width ? width : gx + g->width;
     int y0 = gy < 0 ? 0 : gy, y1 = gy + g->height > height ? height : gy + g->height;
@@ -305,13 +308,16 @@ int vd_draw_glyph(uint32_t *pixels, int width, int height, int x, int y, uint32_
     if (!g) {
         return x;
     }
-    draw_glyph(pixels, width, height, x + g->left, y + f->ascent - g->top, color & 0xffffff, g);
+    vd_blend_glyph(pixels, width, height, x + g->left, y + f->ascent - g->top, color & 0xffffff, g);
     return x + g->advance;
 }
 
 int vd_draw_text(uint32_t *pixels, int width, int height, int x, int y, uint32_t color,
                  vd_font *f, const char *utf8)
 {
+    if (f && f->draw_text) {
+        return f->draw_text(pixels, width, height, x, y, color, f, utf8);
+    }
     int pen = x;
     int baseline = y + f->ascent;
     color &= 0xffffff;
@@ -326,7 +332,7 @@ int vd_draw_text(uint32_t *pixels, int width, int height, int x, int y, uint32_t
         if (!g) {
             continue;
         }
-        draw_glyph(pixels, width, height, pen + g->left, baseline - g->top, color, g);
+        vd_blend_glyph(pixels, width, height, pen + g->left, baseline - g->top, color, g);
         pen += g->advance;
     }
     return pen;

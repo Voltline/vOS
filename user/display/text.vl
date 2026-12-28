@@ -1,6 +1,8 @@
 // Text for vLang clients of the window server. The fonts and their glyph caches live in the C
 // client library (user/lib/vd_text.c), so programs that import this module link -lvosdisplay,
-// and -lfreetype as well if they open font files.
+// and -lharfbuzz -lfreetype -lm as well if they open font files. Text from files is shaped with
+// HarfBuzz; characters a font lacks come from its fallbacks (add_fallback, then Noto Sans CJK SC
+// and DejaVu Sans), so Chinese, Japanese and Korean show in any font.
 //
 //     import text;
 //     let font = try text.open(text.SANS, 16);     // Or text.builtin(2)
@@ -8,6 +10,7 @@
 
 extern "C" func vd_font_builtin(scale: i32) -> rawptr<void>;
 extern "C" func vd_font_open(path: string, pixel_size: i32) -> rawptr<void>;
+extern "C" func vd_font_add_fallback(font: rawptr<void>, path: string) -> i32;
 extern "C" func vd_font_close(font: rawptr<void>) -> void;
 extern "C" func vd_font_line_height(font: rawptr<void>) -> i32;
 extern "C" func vd_font_ascent(font: rawptr<void>) -> i32;
@@ -23,6 +26,7 @@ pub const SANS_MEDIUM = "/usr/share/fonts/inter/Inter-Medium.ttf";
 pub const SANS_BOLD = "/usr/share/fonts/inter/Inter-SemiBold.ttf";
 pub const MONO = "/usr/share/fonts/jetbrains-mono/JetBrainsMono-Regular.ttf";
 pub const MONO_BOLD = "/usr/share/fonts/jetbrains-mono/JetBrainsMono-Bold.ttf";
+pub const CJK = "/usr/share/fonts/noto-cjk/NotoSansCJKsc-Regular.otf";
 
 pub class Font {
     let handle: rawptr<void>;
@@ -33,6 +37,13 @@ pub class Font {
 
     ~Font() {
         unsafe { vd_font_close(this.handle); }
+    }
+
+    // Appends a fallback font file for characters not present in the primary face.
+    func add_fallback(path: string) -> bool {
+        let rc: i32 = -1;
+        unsafe { rc = vd_font_add_fallback(this.handle, path); }
+        return rc == 0;
     }
 
     // The distance between baselines, and the part of it above the baseline, in pixels

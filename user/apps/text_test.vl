@@ -1,0 +1,55 @@
+// FILE: user/apps/text_test.vl
+// Phase 33 text: a Latin font falls back to Noto Sans CJK for Chinese, mixed text measures and
+// draws with both, at 1x and 2x sizes, and single characters (as vterm draws them) fall back too.
+// Prints "[TEST] text_test: PASS" or what failed.
+
+import os;
+import text;
+
+func fail(msg: string) {
+    eprintln(f"[TEST] text_test: FAIL: {msg}");
+    os.exit(1);
+}
+
+// How many pixels of a w x h canvas are not the background (0)
+func inked(px: vector<u32>) -> int {
+    let n = 0;
+    for p in px { if (p != u32(0)) { n += 1; } }
+    return n;
+}
+
+func check(path: string, size: int) {
+    let f, err = text.open(path, size);
+    if (err != nil) { fail(f"open {path} at {size}: {err}"); }
+    let latin = f.width("vOS");
+    let han = f.width("中文");
+    let mixed = f.width("vOS 中文");
+    let space = f.width(" ");
+    if (latin <= 0) { fail(f"{path} {size}: 'vOS' has no width"); }
+    // A Han character is about one em wide: two of them are wider than the size
+    if (han < size * 3 / 2 || han > size * 3) { fail(f"{path} {size}: '中文' is {han} px wide"); }
+    let joined = latin + space + han;
+    if (mixed < joined - 2 || mixed > joined + 2) { fail(f"{path} {size}: mixed {mixed}, parts {joined}"); }
+
+    let w = mixed + 8;
+    let h = f.line_height() + 4;
+    let px = vector<u32>(w * h, u32(0));
+    let _ = f.draw(px, w, h, 2, 2, u32(0xffffff), "中");
+    if (inked(px) < size) { fail(f"{path} {size}: '中' drew {inked(px)} pixels"); }
+
+    // One character at a time, the way vterm draws a cell
+    let cell = vector<u32>(w * h, u32(0));
+    let end = f.draw_char(cell, w, h, 2, 2, u32(0xffffff), 0x6587);  // 文
+    if (end <= 2 || inked(cell) < size) { fail(f"{path} {size}: draw_char(文) drew {inked(cell)} pixels, advance {end - 2}"); }
+    let parts = path.split("/");
+    println(f"text_test: {parts[parts.len() - 1]} {size}px: 'vOS' {latin}, '中文' {han}, mixed {mixed}");
+}
+
+func main() -> int {
+    check(text.SANS, 13);
+    check(text.SANS, 26);
+    check(text.MONO, 14);
+    check(text.MONO, 28);
+    println("[TEST] text_test: PASS");
+    return 0;
+}

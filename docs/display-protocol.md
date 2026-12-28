@@ -404,10 +404,11 @@ coverage into a canvas. Characters a font lacks are drawn as `?`. A font draws i
 There are two kinds of font:
 
 - **The built-in 8x8 bitmap font** (ASCII), at any integer scale.
-- **TrueType and OpenType files**, rendered anti-aliased by FreeType 2.13.3 at any pixel size.
+- **TrueType and OpenType files**, rendered anti-aliased by FreeType 2.13.3 at any pixel size and shaped by HarfBuzz 10.2 (kerning, ligatures, marks).
   - The disk has DejaVu Sans, DejaVu Sans Mono, and their bold faces in `/usr/share/fonts/dejavu`, as `VD_FONT_SANS`, `VD_FONT_MONO`, and so on (`text.SANS`, `text.MONO` in vLang).
-  - Their coverage includes Latin, Greek, Cyrillic, box drawing, and block elements; there are no CJK glyphs yet.
-  - Programs that open font files also link `-lfreetype`.
+  - Their coverage includes Latin, Greek, Cyrillic, box drawing, and block elements.
+  - **Fallback:** text is split into runs by the first face that has each character: the font itself, then fonts added with `vd_font_add_fallback` (`font.add_fallback(path)`), then Noto Sans CJK SC (`/usr/share/fonts/noto-cjk`, `text.CJK`: Chinese, Japanese kana, Korean Hangul) and DejaVu Sans. The fallback faces open only when text first needs a character the font lacks. Single characters (`vd_draw_glyph`, as vterm draws its cells) fall back the same way.
+  - Programs that open font files also link `-lharfbuzz -lfreetype -lm`.
 
 ```c
 vd_font *f = vd_font_open(VD_FONT_SANS, 16);   // Or vd_font_builtin(2)
@@ -421,4 +422,4 @@ let font = try text.open(text.SANS, 16);       // Or text.builtin(2)
 font.draw(win.pixels(), win.width, win.height, 10, 10, u32(0xffffff), "Hello");
 ```
 
-To link, run `cc prog.c -lvosdisplay -lfreetype` on vOS, or `toolchain/vlang-vos prog.vl -o prog -lvosdisplay -lfreetype` on the host.
+To link, run `cc prog.c -lvosdisplay -lharfbuzz -lfreetype -lm` on vOS, or `toolchain/vlang-vos prog.vl -o prog -lvosdisplay -lharfbuzz -lfreetype -lm` on the host.

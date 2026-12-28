@@ -13,7 +13,7 @@
 ## Linking
 
 - **C / C++:** link with `-lvitra -lvosdisplay -lpthread -lm` (headers installed in `/usr/include/vitra.h` and `/usr/include/vitra_math.h`).
-- **vLang:** `toolchain/vlang-vos -I user/display -I user/vitra/vlang app.vl -o app.elf -lvitra -lvosdisplay -lfreetype -lm` (module installed at `/usr/share/vlang/vitra.vl`).
+- **vLang:** `toolchain/vlang-vos -I user/display -I user/vitra/vlang app.vl -o app.elf -lvitra -lvosdisplay -lharfbuzz -lfreetype -lm` (module installed at `/usr/share/vlang/vitra.vl`).
 
 ## Pipeline Features
 

@@ -76,6 +76,7 @@ Phase 31 (graphics performance, [graphics-performance.md](graphics-performance.m
   - CJK fonts (Noto Sans CJK or Source Han Sans; a large download, so it is asked for first).
   - Font fallback in `text.vl`, so that vLang programs show Chinese, Japanese and Korean.
 - **Acceptance:** vterm, vedit and Visor labels show mixed CJK and Latin text, shaped and with correct fallback, at 1x and 2x.
+- **Status (2026-12-28): done.** Images: libpng 1.6.44, libjpeg-turbo 3.1.0, libwebp 1.5.0 behind `vd_image.c` and `image.vl`. Text: FreeType 2.13.3 (now `-fPIC`), HarfBuzz 10.2.0 shaping in `vd_font_file.c`, fallback runs to Noto Sans CJK SC Regular (one weight, 16 MB, `/usr/share/fonts/noto-cjk`) and DejaVu Sans, opened lazily; fontconfig 2.15.0 and ICU 76.1 are built into the sysroot (static, `-fPIC`) with `/etc/fonts/fonts.conf`, for later ports such as Chromium, but vOS's own programs do not use them. `text_test` in the `core` smoke group checks widths and drawing of mixed text at 1x and 2x sizes in Inter and JetBrains Mono. The disk image grew to 768 MiB and 16384 inodes. Not yet: bold CJK (the regular face is used for bold text too), vertical text, and the input method (Phase 34).
 
 ### Phase 34: An input method framework and Vime
 

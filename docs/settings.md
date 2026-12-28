@@ -58,7 +58,7 @@ vsettings keys --md   # Markdown table matching this document
 | `pointer_accel` | bool | `true` | true\|false | vdisplay, vprefs |
 | `primary_button` | enum | `left` | left\|right | vdisplay, vprefs |
 | `double_click_ms` | int | `400` | 200..900 | vdisplay, visor, vprefs |
-| `dock_magnify` | float | `0.0` | 0.0..1.0 | vshell, vprefs |
+| `dock_magnify` | float | `0.55` | 0.0..1.0 | vshell, vprefs |
 | `dock_position` | enum | `bottom` | bottom\|left\|right | vshell, vprefs |
 | `dock_autohide` | bool | `false` | true\|false | vshell, vprefs |
 | `dock_recent` | bool | `true` | true\|false | vshell, vprefs |
