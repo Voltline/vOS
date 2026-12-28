@@ -1561,6 +1561,19 @@ OPT_GROUPS = {
 }
 PANIC_BOOTS = {("sanitize", 2)}
 
+PREFS_COMMANDS = [
+    (PROMPT, "rm -f /tmp/prefs-session.sock; "
+             "/usr/sbin/vsession --no-display --no-spawn --socket /tmp/prefs-session.sock "
+             "--desktop-conf /etc/vos/desktop.conf > /tmp/prefs-sess.log 2>&1 & SPID=$!\n"),
+    (PROMPT, "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do "
+             "test -S /tmp/prefs-session.sock && break; sleep 1; done; "
+             "HOME=/tmp/prefs_smoke_home /usr/vos/bin/prefs_smoke_test --session-sock /tmp/prefs-session.sock; "
+             "RC=$?; kill $SPID 2>/dev/null || true; wait $SPID 2>/dev/null || true; "
+             "rm -f /tmp/prefs-session.sock /tmp/prefs-sess.log; echo PREFS_RC=$RC\n"),
+    (PROMPT, "exit\n"),
+]
+PREFS_REQUIRED = ["[TEST] prefs_smoke_test: PASS", "PREFS_RC=0"]
+
 GROUPS = {
     "core": [(in_vsh(CORE_COMMANDS), CORE_REQUIRED), (in_vsh(PERSIST_COMMANDS), PERSIST_REQUIRED)],
     "posix": [(in_vsh(POSIX_COMMANDS), POSIX_REQUIRED)],
@@ -1586,6 +1599,7 @@ GROUPS = {
     "sound": [(SOUND_COMMANDS, SOUND_REQUIRED)],
     "trace": [(TRACE_COMMANDS, TRACE_REQUIRED)],
     "sched": [(SCHED_COMMANDS, SCHED_REQUIRED)],
+    "prefs": [(PREFS_COMMANDS, PREFS_REQUIRED)],
 }
 
 FORBIDDEN_MARKERS = ["PANIC:", "FAIL"]

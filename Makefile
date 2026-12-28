@@ -134,6 +134,7 @@ KEYMAPS_SRC := $(wildcard $(USER_DIR)/display/keymaps/*.map)
 USER_VFILES_ELF     := $(BUILD_DIR)/user_vfiles.elf
 USER_VPREFS_ELF     := $(BUILD_DIR)/user_vprefs.elf
 USER_PREFS_BACKEND_TEST_ELF := $(BUILD_DIR)/user_prefs_backend_test.elf
+USER_PREFS_SMOKE_TEST_ELF := $(BUILD_DIR)/user_prefs_smoke_test.elf
 USER_ANIM_TEST_ELF  := $(BUILD_DIR)/user_anim_test.elf
 USER_VECTOR_TEST_ELF := $(BUILD_DIR)/user_vector_test.elf
 USER_VEDIT_ELF      := $(BUILD_DIR)/user_vedit.elf
@@ -404,6 +405,7 @@ USER_ELFS := \
 	$(USER_VFILES_ELF) \
 	$(USER_VPREFS_ELF) \
 	$(USER_PREFS_BACKEND_TEST_ELF) \
+	$(USER_PREFS_SMOKE_TEST_ELF) \
 	$(USER_ANIM_TEST_ELF) \
 	$(USER_VECTOR_TEST_ELF) \
 	$(USER_VEDIT_ELF) \
@@ -814,6 +816,10 @@ $(USER_VPREFS_ELF): $(USER_DIR)/apps/vprefs.vl $(PREFS_SRC) $(VISOR_SRC) $(DISPL
 $(USER_PREFS_BACKEND_TEST_ELF): $(USER_DIR)/apps/prefs_backend_test.vl $(USER_DIR)/apps/prefs/backend.vl $(USER_DIR)/display/proto.vl $(USER_DIR)/display/settings.vl $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
 	$(VLANG_VOS) -I $(USER_DIR)/apps/prefs -I $(USER_DIR)/display $(USER_DIR)/apps/prefs_backend_test.vl -o $@
+
+$(USER_PREFS_SMOKE_TEST_ELF): $(USER_DIR)/apps/prefs_smoke_test.vl $(USER_DIR)/apps/prefs/backend.vl $(USER_DIR)/display/proto.vl $(USER_DIR)/display/settings.vl $(VLANGRT_LIB) $(VLANGC)
+	@mkdir -p $(dir $@)
+	$(VLANG_VOS) -I $(USER_DIR)/apps/prefs -I $(USER_DIR)/display $(USER_DIR)/apps/prefs_smoke_test.vl -o $@
 
 $(USER_VECTOR_TEST_ELF): $(USER_DIR)/apps/vector_test.vl $(DISPLAY_SRC) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
@@ -1267,6 +1273,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) $(USER_DIR)/bundles/Lens.app/Info toolchai
 		--file /usr/bin/vfiles=$(USER_VFILES_ELF) \
 		--file /usr/bin/vprefs=$(USER_VPREFS_ELF) \
 		--file /usr/vos/bin/prefs_backend_test=$(USER_PREFS_BACKEND_TEST_ELF) \
+		--file /usr/vos/bin/prefs_smoke_test=$(USER_PREFS_SMOKE_TEST_ELF) \
 		--file /usr/vos/bin/anim_test=$(USER_ANIM_TEST_ELF) \
 		--file /usr/vos/bin/vector_test=$(USER_VECTOR_TEST_ELF) \
 		--file /usr/include/vos_anim.h=$(USER_DIR)/include/vos_anim.h \

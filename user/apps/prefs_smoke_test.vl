@@ -1,0 +1,230 @@
+// FILE: user/apps/prefs_smoke_test.vl
+// Headless end-to-end smoke test for System Settings save/readback paths (Phase 30 F5).
+// Exercises all six E8 panes' backend paths plus D4a schema keys via vsettings + settings.load().
+
+import os;
+import backend;
+import settings;
+
+const TMP_HOME = "/tmp/prefs_smoke_home";
+
+func fail(msg: string) {
+    eprintln(f"[TEST] prefs_smoke_test: FAIL: {msg}");
+    os.exit(1);
+}
+
+func assert_eq(label: string, got: string, want: string) {
+    if (got != want) {
+        fail(f"{label}: got '{got}', want '{want}'");
+    }
+}
+
+func assert_true(label: string, cond: bool) {
+    if (!cond) {
+        fail(label);
+    }
+}
+
+func vset(key: string, val: string) {
+    let code, err = os.run(["/usr/bin/vsettings", "set", key, val]);
+    if (err != nil || code != 0) {
+        fail(f"vsettings set {key} {val} failed (code={code}, err={err})");
+    }
+}
+
+func vget(key: string) -> string {
+    let out, err = os.output(["/usr/bin/vsettings", "get", key]);
+    if (err != nil) {
+        fail(f"vsettings get {key} failed: {err}");
+    }
+    return out.trim();
+}
+
+func wheel_contains(user: string) -> bool {
+    let data, err = os.read_file("/etc/group");
+    if (err != nil) { return false; }
+    for line in data.split("\n") {
+        let parts = line.trim().split(":");
+        if (parts.len() < 4 || parts[0] != "wheel") { continue; }
+        for m in parts[3].split(",") {
+            if (m.trim() == user) { return true; }
+        }
+    }
+    return false;
+}
+
+func roundtrip_key(key: string, test_val: string, restore_val: string) {
+    vset(key, test_val);
+    assert_eq(f"roundtrip {key}", vget(key), test_val);
+    vset(key, restore_val);
+}
+
+func main() {
+    let sess_sock = backend.DEFAULT_SESSION_SOCK;
+    let args = os.args();
+    for (let i = 1; i + 1 < args.len(); i += 1) {
+        if (args[i] == "--session-sock") {
+            sess_sock = args[i + 1];
+        }
+    }
+
+    // 1. Sound pane backend
+    let sounds, serr = backend.list_sounds();
+    assert_true("sound list_sounds ok", serr == nil && sounds.len() > 0);
+    let _, se0 = backend.sound_set(60, true);
+    assert_true("sound_set(60, true)", se0 == nil);
+    let s1, se1 = backend.sound_get();
+    assert_true("sound_get after set", se1 == nil && s1.volume == 60 && s1.mute);
+    let _, se2 = backend.sound_set(100, false);
+    assert_true("sound_set restore", se2 == nil);
+    roundtrip_key("alert_sound", "pop", "alert");
+    roundtrip_key("interface_sounds", "false", "true");
+
+    // 2. Network pane backend
+    let ni, nerr = backend.net_show();
+    assert_true("net_show ok", nerr == nil && ni.iface != "");
+    let orig_host, herr = backend.hostname_get();
+    assert_true("hostname_get ok", herr == nil && orig_host != "");
+    if (backend.is_root()) {
+        let h2, h2e = backend.hostname_set("vos-prefs");
+        assert_true("hostname_set", h2e == nil && h2 == "vos-prefs");
+        let h3, h3e = backend.hostname_set(orig_host);
+        assert_true("hostname restore", h3e == nil && h3 == orig_host);
+
+        let orig_dns = ni.dns;
+        let d2, d2e = backend.net_dns(["1.1.1.1", "8.8.8.8"]);
+        assert_true("net_dns set", d2e == nil && d2.len() == 2 && d2[0] == "1.1.1.1");
+        if (orig_dns.len() > 0) {
+            let _, _ = backend.net_dns(orig_dns);
+        }
+    }
+
+    // 3. Users & Groups pane backend (including F4 SESS_SET_ADMIN)
+    let pics, perr = backend.list_pictures();
+    assert_true("list_pictures ok", perr == nil && pics.len() > 0);
+    let sc = new backend.SessionClient(sess_sock);
+    let users, uerr = sc.list_users();
+    assert_true("users list ok", uerr == nil && users.len() > 0);
+    if (backend.is_root()) {
+        let uid, aerr = sc.add_user("prefstest", "Prefs Test", "prefs-pass-1");
+        assert_true("add_user prefstest", aerr == nil && uid >= 1000);
+        assert_true("prefstest not initially in wheel", !wheel_contains("prefstest"));
+
+        let _, fnerr = sc.set_full_name("prefstest", "Prefs Updated");
+        assert_true("set_full_name", fnerr == nil);
+
+        let pic_path = f"{backend.PICTURES_DIR}/{pics[0]}";
+        let _, picerr = sc.set_picture("prefstest", pic_path);
+        assert_true("set_picture", picerr == nil);
+        let _, clrerr = sc.set_picture("prefstest", "");
+        assert_true("clear picture", clrerr == nil);
+
+        let _, adm_on_err = sc.set_admin("prefstest", true, "");
+        assert_true("set_admin true", adm_on_err == nil);
+        assert_true("prefstest in wheel after grant", wheel_contains("prefstest"));
+
+        let _, adm_off_err = sc.set_admin("prefstest", false, "");
+        assert_true("set_admin false", adm_off_err == nil);
+        assert_true("prefstest removed from wheel", !wheel_contains("prefstest"));
+
+        let _, derr = sc.delete_user("prefstest", true);
+        assert_true("delete_user prefstest", derr == nil);
+    }
+
+    // 4. Date & Time pane backend
+    let di, derr = backend.date_get();
+    assert_true("date_get ok", derr == nil && di.iso != "");
+    let _, ntperr = backend.ntp_get();
+    assert_true("ntp_get ok", ntperr == nil);
+    roundtrip_key("clock_24h", "false", "true");
+    let _, tz1 = backend.timezone_set("Asia/Tokyo");
+    assert_true("timezone_set Asia/Tokyo", tz1 == nil);
+    let home = os.env("HOME");
+    assert_eq("current_timezone Asia/Tokyo", settings.current_timezone(home), "Asia/Tokyo");
+    let _, tz2 = backend.timezone_set("UTC");
+    assert_true("timezone restore UTC", tz2 == nil);
+
+    // 5. Storage & Services pane backend
+    let mounts, merr = backend.storage_list();
+    assert_true("storage_list ok", merr == nil && mounts.len() > 0);
+    let saw_root = false;
+    for m in mounts {
+        if (m.target == "/" && m.total_kb > i64(0)) { saw_root = true; }
+    }
+    assert_true("storage_list has / with total_kb > 0", saw_root);
+    let svcs, sverr = backend.services_list();
+    assert_true("services_list ok", sverr == nil && svcs.len() > 0);
+
+    // 6. Lock Screen & Login pane backend
+    roundtrip_key("lock_after", "300", "0");
+    roundtrip_key("require_password", "false", "true");
+    roundtrip_key("login_style", "name", "list");
+    if (backend.is_root()) {
+        let a1, ae1 = backend.autologin_set("vos");
+        assert_true("autologin_set vos", ae1 == nil && a1 == "vos");
+        let a2, ae2 = backend.autologin_get();
+        assert_true("autologin_get vos", ae2 == nil && a2 == "vos");
+        let a3, ae3 = backend.autologin_set("");
+        assert_true("autologin clear", ae3 == nil && a3 == "");
+    }
+    let _ = os.run(["mkdir", "-p", f"{TMP_HOME}/.config/vos"]);
+    let autostart = f"{TMP_HOME}/.config/vos/autostart";
+    let werr = os.write_file(autostart, "vclock\n");
+    assert_true("autostart write", werr == nil);
+    let rtxt, rerr = os.read_file(autostart);
+    assert_true("autostart readback", rerr == nil && rtxt.trim() == "vclock");
+    let _ = os.remove(autostart);
+
+    // 7. D4a pane keys save/readback via vsettings + settings.load()
+    let prev_home = home;
+    let _ = os.run(["mkdir", "-p", f"{TMP_HOME}/.config/vos"]);
+    let pairs = [
+        "appearance=dark",
+        "accent=purple",
+        "glass_level=frosted",
+        "dock_size=60",
+        "dock_position=left",
+        "dock_autohide=true",
+        "dock_magnify=0.5",
+        "dock_recent=false",
+        "minimize_effect=scale",
+        "scale=2",
+        "compositor=cpu",
+        "night_colour=custom",
+        "night_from=21:00",
+        "night_to=06:30",
+        "night_warmth=0.7",
+        "resolution=1280x800",
+        "key_repeat_delay_ms=350",
+        "key_repeat_rate_hz=40",
+        "keyboard_layout=uk",
+        "pointer_speed=0.6",
+        "pointer_accel=false",
+        "primary_button=right",
+        "double_click_ms=500",
+        "reduce_motion=true",
+        "text_size=large",
+        "pointer_size=1.5",
+        "contrast=true",
+        "highlight=pink",
+        "scroll_bars=always",
+        "sidebar_icon_size=small",
+    ];
+    for p in pairs {
+        let eq = p.find("=");
+        let k = p.substr(0, eq);
+        let v = p.substr(eq + 1, p.len() - eq - 1);
+        vset(k, v);
+    }
+    let loaded = settings.load(prev_home);
+    for p in pairs {
+        let eq = p.find("=");
+        let k = p.substr(0, eq);
+        let v = p.substr(eq + 1, p.len() - eq - 1);
+        assert_true(f"d4a key {k} in settings.load()", loaded.contains(k));
+        assert_eq(f"d4a key {k}", loaded[k].trim(), v);
+    }
+    let _ = os.run(["rm", "-rf", TMP_HOME]);
+
+    println("[TEST] prefs_smoke_test: PASS");
+}
