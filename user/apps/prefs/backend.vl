@@ -227,6 +227,21 @@ pub func list_sounds() -> (vector<string>, error) {
 
 pub func play_sound(name_or_path: string) -> error {
     if (name_or_path.len() == 0) { return error("empty sound name"); }
+    if (name_or_path.find("/") < 0) {
+        let nm = name_or_path;
+        if (ends_with(nm.to_lower(), ".wav")) {
+            nm = nm.substr(0, nm.len() - 4);
+        }
+        let sfd, serr = sys.unix_connect("/run/vsound.sock", sys.SOCK_SEQPACKET);
+        if (serr == nil) {
+            let msg = f"play {nm}";
+            let mb = vector<byte>(msg.len(), byte(0));
+            for (let i = 0; i < msg.len(); i += 1) { mb[i] = byte(msg[i]); }
+            let _, werr = sys.write(sfd, mb.span());
+            let _ = sys.close(sfd);
+            if (werr == nil) { return nil; }
+        }
+    }
     let path = name_or_path;
     if (path.substr(0, 1) != "/") {
         if (!ends_with(path.to_lower(), ".wav")) { path = f"{path}.wav"; }

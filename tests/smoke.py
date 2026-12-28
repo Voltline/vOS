@@ -1339,6 +1339,7 @@ SSH_REBOOT_REQUIRED = ["SSH_PERSIST=ok"]
 SOUND_COMMANDS = [
     (PROMPT, "test -c /dev/dsp && test -c /dev/mixer && echo DSP_DEV=ok\n"),
     (PROMPT, "/usr/vos/bin/sound_test\n"),
+    (PROMPT, "/usr/vos/bin/vsound_test\n"),
     (PROMPT, "/usr/vos/bin/prefs_backend_test\n"),
     (PROMPT, "vsettings set volume 75 && vsettings get volume && vsettings set mute true && vsettings get mute && "
              "vsettings set mute false && vsettings set volume 100 && "
@@ -1348,6 +1349,7 @@ SOUND_COMMANDS = [
     (PROMPT, "exit\n"),
 ]
 SOUND_REQUIRED = ["[INIT] VirtIO-snd ready:", "DSP_DEV=ok", "[TEST] sound_test: PASS",
+                  "[TEST] vsound_test: PASS",
                   "[TEST] prefs_backend_test: PASS",
                   "SOUNDS_OK=1", "VPLAY_OK=1", "[TEST] sdl_audio: PASS (driver=vosdsp)"]
 

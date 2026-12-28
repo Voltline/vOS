@@ -1,0 +1,28 @@
+// Standalone non-blocking client for the vsoundd interface sound service (Phase 30 F2).
+// Has zero Visor or display dependencies so vdisplay, vshell, and Settings can import it directly.
+
+import sys;
+
+pub const SOCK_PATH = "/run/vsound.sock";
+
+// Sends a "play <name>" request to vsoundd and closes immediately without blocking on audio output.
+pub func play_checked(name: string) -> error {
+    if (name == "" || name.find("/") >= 0 || name.find("..") >= 0) {
+        return error(f"invalid sound name: {name}");
+    }
+    let fd, err = sys.unix_connect(SOCK_PATH, sys.SOCK_SEQPACKET);
+    if (err != nil) {
+        return err;
+    }
+    let msg = f"play {name}";
+    let mb = vector<byte>(msg.len(), byte(0));
+    for (let i = 0; i < msg.len(); i += 1) { mb[i] = byte(msg[i]); }
+    let _, werr = sys.write(fd, mb.span());
+    let _ = sys.close(fd);
+    return werr;
+}
+
+// Fire-and-forget convenience wrapper.
+pub func play(name: string) {
+    let _ = play_checked(name);
+}
