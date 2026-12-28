@@ -1,32 +1,64 @@
 #!/bin/bash
 # FILE: toolchain/build_cjk_font.sh
-# Install WenQuanYi Micro Hei (Apache 2.0 or GPLv3 with the font exception), the desktop's
-# Chinese face, into build/fonts/wqy. It comes from Debian's package of the 0.2.0-beta release.
+# Install the desktop's two Chinese fonts, chosen in Settings, Appearance (chinese_font):
+#
+#   HarmonyOS Sans SC Regular, Medium and Bold (the default)   build/fonts/harmonyos-sans
+#     Huawei's licence lets them be bundled with software, unmodified, with the copyright
+#     notice and agreement kept (LICENSE.txt) and a notice in the software that they are used
+#     (Settings, About). Only these files are fetched from Huawei's 52 MB archive, with byte
+#     ranges.
+#   LXGW Neo XiHei 1.309, one weight (IPA Font License 1.0)    build/fonts/lxgw-neo-xihei
 
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 source "${ROOT_DIR}/toolchain/arch.sh"
 THIRD_PARTY="${ROOT_DIR}/build/third_party"
-OUT_DIR="${ROOT_DIR}/build/fonts/wqy"
+FONTS="${ROOT_DIR}/build/fonts"
 
-DEB="fonts-wqy-microhei_0.2.0-beta-3.1_all.deb"
-URL="https://deb.debian.org/debian/pool/main/f/fonts-wqy-microhei/${DEB}"
-SHA256=239163df984eea5c9da3b551aee374936222cdbd67f1a1be3cdcf3d76143ad66
-SRC="${THIRD_PARTY}/${DEB}"
+HOS_CACHE="${THIRD_PARTY}/harmonyos-sans"
+HOS_URL="https://developer.huawei.com/images/download/general/HarmonyOS-Sans.zip"
+HOS_FILES=(HarmonyOS_Sans_SC_Regular.ttf HarmonyOS_Sans_SC_Medium.ttf HarmonyOS_Sans_SC_Bold.ttf LICENSE.txt)
+HOS_SHA256=(
+    297b088424be212207df2ce8b98e335468b782aa6b96832af0b8b773d711e2b1
+    6ed1553edccddc48eb27ff25d134a4a715cf54211238d4840b3038576cba1944
+    43a424b85e47fb53a17b3b32026a71801f86f8e022ca6798d186b47d39fa5f01
+    b2ffec0e6269ee41c3b5fc0345ab37600b46d66ebea6c9c58ff37f517bdfa164
+)
 
-mkdir -p "${THIRD_PARTY}" "${OUT_DIR}"
-if [ ! -f "${SRC}" ]; then
-    curl -fSL "${URL}" -o "${SRC}.part"
-    mv "${SRC}.part" "${SRC}"
+NEO_VER=1.309
+NEO_URL="https://github.com/lxgw/LxgwNeoXiHei/releases/download/v${NEO_VER}/LXGWNeoXiHei.ttf"
+NEO_SHA256=2e938517d1bb2d23c452829bac6c2830a4577d9eebbad22445c5c4191eb4308f
+NEO_LICENSE_URL="https://raw.githubusercontent.com/lxgw/LxgwNeoXiHei/v${NEO_VER}/LICENSE.md"
+NEO_LICENSE_SHA256=bce9800ab47cd0961c2a536d5ecfb983442d58eec1db5ff88a5f1a8d1c682367
+
+mkdir -p "${HOS_CACHE}" "${FONTS}/harmonyos-sans" "${FONTS}/lxgw-neo-xihei"
+
+fetch() { # url file sha256
+    if [ ! -f "$2" ]; then
+        echo "==> Downloading $(basename "$2")"
+        curl -fL "$1" -o "$2.part"
+        mv "$2.part" "$2"
+    fi
+    vos_sha256_check "$3" "$2"
+}
+
+need=()
+for f in "${HOS_FILES[@]}"; do
+    [ -f "${HOS_CACHE}/${f}" ] || need+=("HarmonyOS_Sans_SC/${f}")
+done
+if [ "${#need[@]}" -gt 0 ]; then
+    echo "==> Downloading HarmonyOS Sans SC"
+    python3 -I "${ROOT_DIR}/toolchain/zip_fetch.py" "${HOS_URL}" "${HOS_CACHE}" "${need[@]}"
 fi
-vos_sha256_check "${SHA256}" "${SRC}"
+for i in "${!HOS_FILES[@]}"; do
+    vos_sha256_check "${HOS_SHA256[$i]}" "${HOS_CACHE}/${HOS_FILES[$i]}"
+    cp -f "${HOS_CACHE}/${HOS_FILES[$i]}" "${FONTS}/harmonyos-sans/${HOS_FILES[$i]}"
+done
 
-TMP="$(mktemp -d)"
-trap 'rm -r "${TMP}"' EXIT
-# A .deb is an ar archive; the files are in data.tar.xz
-(cd "${TMP}" && ar x "${SRC}" data.tar.xz && tar -xJf data.tar.xz \
-    ./usr/share/fonts/truetype/wqy/wqy-microhei.ttc ./usr/share/doc/fonts-wqy-microhei/copyright)
-cp -f "${TMP}/usr/share/fonts/truetype/wqy/wqy-microhei.ttc" "${OUT_DIR}/wqy-microhei.ttc"
-cp -f "${TMP}/usr/share/doc/fonts-wqy-microhei/copyright" "${OUT_DIR}/COPYRIGHT"
-echo "==> WenQuanYi Micro Hei installed in ${OUT_DIR}"
+fetch "${NEO_URL}" "${THIRD_PARTY}/LXGWNeoXiHei-v${NEO_VER}.ttf" "${NEO_SHA256}"
+fetch "${NEO_LICENSE_URL}" "${THIRD_PARTY}/LXGWNeoXiHei-v${NEO_VER}-LICENSE.md" "${NEO_LICENSE_SHA256}"
+cp -f "${THIRD_PARTY}/LXGWNeoXiHei-v${NEO_VER}.ttf" "${FONTS}/lxgw-neo-xihei/LXGWNeoXiHei.ttf"
+cp -f "${THIRD_PARTY}/LXGWNeoXiHei-v${NEO_VER}-LICENSE.md" "${FONTS}/lxgw-neo-xihei/LICENSE.md"
+
+echo "==> HarmonyOS Sans SC and LXGW Neo XiHei ${NEO_VER} installed in ${FONTS}"

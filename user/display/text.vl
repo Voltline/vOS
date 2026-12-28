@@ -20,8 +20,10 @@ extern "C" func vd_draw_glyph(pixels: rawptr<u32>, width: i32, height: i32, x: i
 extern "C" func vd_draw_text(pixels: rawptr<u32>, width: i32, height: i32, x: i32, y: i32, color: u32,
                              font: rawptr<void>, utf8: string) -> i32;
 
-// The fonts on the disk: Source Sans 3 for the interface, WenQuanYi Micro Hei for Chinese, Noto
-// Sans Mono for terminals and code, and Inconsolata as the other terminal font
+// The fonts on the disk: Source Sans 3 for the interface, Noto Sans Mono for terminals and code,
+// and Inconsolata as the other terminal font. Chinese is HarmonyOS Sans SC, in the weight of the
+// face it falls back from, or LXGW Neo XiHei: vd_font_file.c adds it after a program's own
+// fallbacks, as the chinese_font setting says. CJK is the default face.
 pub const SANS = "/usr/share/fonts/source-sans/SourceSans3-Regular.ttf";
 pub const SANS_MEDIUM = "/usr/share/fonts/source-sans/SourceSans3-Medium.ttf";
 pub const SANS_BOLD = "/usr/share/fonts/source-sans/SourceSans3-Semibold.ttf";
@@ -29,7 +31,7 @@ pub const MONO = "/usr/share/fonts/noto-mono/NotoSansMono-Regular.ttf";
 pub const MONO_BOLD = "/usr/share/fonts/noto-mono/NotoSansMono-Bold.ttf";
 pub const MONO_ALT = "/usr/share/fonts/inconsolata/Inconsolata-Regular.ttf";
 pub const MONO_ALT_BOLD = "/usr/share/fonts/inconsolata/Inconsolata-Bold.ttf";
-pub const CJK = "/usr/share/fonts/wqy/wqy-microhei.ttc";
+pub const CJK = "/usr/share/fonts/harmonyos-sans/HarmonyOS_Sans_SC_Regular.ttf";
 
 // The pixel size to open a font at so that it looks as large as the size asked for. Fonts draw
 // their letters at different sizes within the same em: Source Sans 3's capitals are 0.66 em

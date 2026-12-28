@@ -51,10 +51,11 @@ Vime's sky gradient and glow stay in Vime. Vime is an app; vOS is the system the
 Chosen by the user from rendered sheets:
 
 - **Interface: Source Sans 3** (Adobe, OFL), Regular, Medium and Semibold. Its letters are not squashed in height, and it stays clear at 11 pt. Its capitals are 0.66 em against most faces' 0.72, so `text.open` sets it 10% larger: a size means the same in every font.
-- **Chinese: WenQuanYi Micro Hei** (Apache 2.0 or GPLv3 with the font exception), the fallback for every face. It is neither tall and narrow, like Noto Sans CJK, nor wide.
+- **Chinese: HarmonyOS Sans SC**, Regular, Medium and Bold, the fallback for every face in the weight nearest that face's (`vd_font_file.c`), so bold titles have bold Chinese. It is neither tall and narrow, like Noto Sans CJK, nor wide. **LXGW Neo XiHei** (IPA licence, one weight) is the other choice, set in Settings, Appearance (`chinese_font`).
+- Huawei's licence lets HarmonyOS Sans be bundled unmodified, with its agreement kept beside the files and a notice in the software that it is used. The notice is in Settings, About, always, because the fonts are installed whichever is chosen; Appearance repeats it while HarmonyOS Sans is chosen.
 - **Terminal: Noto Sans Mono**, from Droid Sans Mono, by the designer of Andale Mono. **Inconsolata**, after Consolas, is the other choice, set in Settings, Appearance (`terminal_font`). It is set 15% larger.
 
-Fonts that were tried and turned down: Inter, Geist (letters squashed), IBM Plex Sans (weak at small sizes), Noto Sans CJK (too tall), Resource Han Rounded (too wide, unclear at small sizes), JetBrains Mono.
+Fonts that were tried and turned down: Inter, Geist (letters squashed), IBM Plex Sans (weak at small sizes), Noto Sans CJK (too tall), Resource Han Rounded (too wide, unclear at small sizes), WenQuanYi Micro Hei (no bold), JetBrains Mono.
 
 ## Not done yet
 

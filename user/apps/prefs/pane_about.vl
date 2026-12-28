@@ -15,7 +15,7 @@ pub class AboutPane extends rows.Pane {
     override func title() -> string { return "About"; }
     override func symbol() -> string { return "info"; }
     override func tint() -> u32 { return u32(0x8e8e96); }
-    override func keywords() -> string { return "version system computer name hostname memory processor cpu serial"; }
+    override func keywords() -> string { return "version system computer name hostname memory processor cpu serial fonts licence license harmonyos"; }
 
     override func shown() {
         let h, err = backend.hostname_get();
@@ -57,6 +57,13 @@ pub class AboutPane extends rows.Pane {
                 c.value_row("Memory", mem),
                 c.value_row("Display", f"{c.app.conn.width} × {c.app.conn.height} ({k}x)"),
             ]),
+            // Huawei's licence for HarmonyOS Sans asks for a notice in the software that it is used;
+            // it is installed whichever Chinese font is chosen, so the notice is always here
+            c.group([
+                c.value_row("Interface", "Source Sans 3"),
+                c.value_row("Chinese", "HarmonyOS Sans SC, LXGW Neo XiHei"),
+                c.value_row("Terminal", "Noto Sans Mono, Inconsolata"),
+            ], title: "Fonts", footer: "HarmonyOS Sans fonts are licensed from Huawei Device Co., Ltd. Licences: /usr/share/fonts"),
         ], spacing: 16);
     }
 }

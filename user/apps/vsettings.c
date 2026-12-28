@@ -127,6 +127,7 @@ static const struct setting_spec SCHEMA[] = {
     {"contrast",                ST_BOOL,       "false", "true|false", "theme, vdisplay, vprefs", 0, 0, 0.0, 0.0, 0},
     {"highlight",               ST_ENUM,       "accent", "accent|blue|purple|pink|red|orange|yellow|green|teal|graphite", "theme, visor, vprefs", 0, 0, 0.0, 0.0, 0},
     {"scroll_bars",             ST_ENUM,       "auto", "auto|always", "visor, vprefs", 0, 0, 0.0, 0.0, 0},
+    {"chinese_font",            ST_ENUM,       "harmonyos", "harmonyos|neo-xihei", "vd_font_file, vprefs", 0, 0, 0.0, 0.0, 0},
     {"terminal_font",           ST_ENUM,       "noto-mono", "noto-mono|inconsolata", "vterm, vprefs", 0, 0, 0.0, 0.0, 0},
     {"sidebar_icon_size",       ST_ENUM,       "medium", "small|medium|large", "visor, vprefs", 0, 0, 0.0, 0.0, 0},
 };

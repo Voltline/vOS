@@ -984,7 +984,7 @@ $(FREETYPE_LIB): toolchain/build_freetype.sh $(MUSL_LIBC) $(BUILTINS_LIB)
 $(FONTS_STAMP): toolchain/build_fonts.sh
 	./toolchain/build_fonts.sh
 
-CJK_FONT_STAMP := build/fonts/wqy/wqy-microhei.ttc
+CJK_FONT_STAMP := build/fonts/lxgw-neo-xihei/LXGWNeoXiHei.ttf
 $(CJK_FONT_STAMP): toolchain/build_cjk_font.sh
 	./toolchain/build_cjk_font.sh
 
@@ -1323,7 +1323,8 @@ $(DISK_IMG): $(USER_ELFS) $(USER_BF2_CLIENT_ELF) $(USER_ETC) $(USER_DIR)/bundles
 		--tree /usr/share/fonts/source-sans=build/fonts/source-sans \
 		--tree /usr/share/fonts/noto-mono=build/fonts/noto-mono \
 		--tree /usr/share/fonts/inconsolata=build/fonts/inconsolata \
-		--tree /usr/share/fonts/wqy=build/fonts/wqy \
+		--tree /usr/share/fonts/harmonyos-sans=build/fonts/harmonyos-sans \
+		--tree /usr/share/fonts/lxgw-neo-xihei=build/fonts/lxgw-neo-xihei \
 		--file /usr/lib/sdl2-examples/testsprite2=$(SDL_EXAMPLES)/testsprite2 \
 		--file /usr/lib/sdl2-examples/testdraw2=$(SDL_EXAMPLES)/testdraw2 \
 		--file /usr/lib/sdl2-examples/icon.bmp=$(SDL_EXAMPLES)/icon.bmp \

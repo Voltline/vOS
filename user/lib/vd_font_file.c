@@ -2,7 +2,9 @@
 // Fonts loaded from TrueType and OpenType files with FreeType + HarfBuzz shaping and fallback.
 // Programs that call vd_font_open() link with -lvosdisplay -lharfbuzz -lfreetype.
 
+#include <ctype.h>
 #include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -10,6 +12,7 @@
 #include FT_FREETYPE_H
 #include FT_DRIVER_H
 #include FT_MODULE_H
+#include FT_TRUETYPE_TABLES_H
 
 #include <hb.h>
 #include <hb-ft.h>
@@ -419,16 +422,89 @@ vd_font *vd_font_open(const char *path, int pixel_size)
     return f;
 }
 
-// The default fallback chain, CJK (WenQuanYi Micro Hei) then broad Unicode (DejaVu Sans), after any
-// fallbacks the program added. Opened only when the text needs a character the font lacks: most
-// text is Latin, and opening the CJK face costs time and memory in every program.
+// The Chinese font, the chinese_font setting: "neo-xihei" for LXGW Neo XiHei, else HarmonyOS
+// Sans SC. Read once per program from the system's desktop.conf, then the user's.
+#define CJK_HARMONYOS 0
+#define CJK_NEO_XIHEI 1
+
+static void read_chinese_font(const char *path, int *choice)
+{
+    FILE *fp = fopen(path, "r");
+    if (!fp) {
+        return;
+    }
+    char line[256];
+    while (fgets(line, sizeof(line), fp)) {
+        char *p = line;
+        while (isspace((unsigned char)*p)) {
+            p++;
+        }
+        if (strncmp(p, "chinese_font", 12) != 0) {
+            continue;
+        }
+        p += 12;
+        while (*p == ' ' || *p == '\t') {
+            p++;
+        }
+        if (*p != '=') {
+            continue;
+        }
+        p++;
+        while (*p == ' ' || *p == '\t') {
+            p++;
+        }
+        *choice = strncmp(p, "neo-xihei", 9) == 0 ? CJK_NEO_XIHEI : CJK_HARMONYOS;
+    }
+    fclose(fp);
+}
+
+static int chinese_font(void)
+{
+    static int choice = -1;
+    if (choice < 0) {
+        choice = CJK_HARMONYOS;
+        read_chinese_font("/etc/vos/desktop.conf", &choice);
+        const char *home = getenv("HOME");
+        if (home && *home) {
+            char path[512];
+            snprintf(path, sizeof(path), "%s/.config/vos/desktop.conf", home);
+            read_chinese_font(path, &choice);
+        }
+    }
+    return choice;
+}
+
+// The Chinese face for a primary face: HarmonyOS Sans in the weight nearest the primary's
+// (Regular, Medium from 500, Bold from 600), or LXGW Neo XiHei, which has one weight
+static const char *chinese_face_for(FT_Face primary)
+{
+    if (chinese_font() == CJK_NEO_XIHEI) {
+        return "/usr/share/fonts/lxgw-neo-xihei/LXGWNeoXiHei.ttf";
+    }
+    int weight = (primary->style_flags & FT_STYLE_FLAG_BOLD) ? 700 : 400;
+    TT_OS2 *os2 = (TT_OS2 *)FT_Get_Sfnt_Table(primary, FT_SFNT_OS2);
+    if (os2 && os2->usWeightClass > 0) {
+        weight = os2->usWeightClass;
+    }
+    if (weight >= 600) {
+        return "/usr/share/fonts/harmonyos-sans/HarmonyOS_Sans_SC_Bold.ttf";
+    }
+    if (weight >= 500) {
+        return "/usr/share/fonts/harmonyos-sans/HarmonyOS_Sans_SC_Medium.ttf";
+    }
+    return "/usr/share/fonts/harmonyos-sans/HarmonyOS_Sans_SC_Regular.ttf";
+}
+
+// The default fallback chain, Chinese (chinese_face_for) then broad Unicode (DejaVu Sans), after
+// any fallbacks the program added. Opened only when the text needs a character the font lacks:
+// most text is Latin, and opening the CJK face costs time and memory in every program.
 static void open_default_fallbacks(vd_font *f)
 {
-    static const char *const defaults[] = {
-        "/usr/share/fonts/wqy/wqy-microhei.ttc",
+    vd_font_data *d = (vd_font_data *)f->source;
+    const char *const defaults[] = {
+        chinese_face_for(d->faces[0].face),
         "/usr/share/fonts/dejavu/DejaVuSans.ttf",
     };
-    vd_font_data *d = (vd_font_data *)f->source;
     d->defaults_pending = 0;
     for (size_t i = 0; i < sizeof(defaults) / sizeof(defaults[0]); i++) {
         if (strcmp(d->path, defaults[i]) != 0) {
