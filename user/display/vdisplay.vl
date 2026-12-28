@@ -833,6 +833,7 @@ class Server {
     let stat_worst_flush: i64;
     let stat_late: i64;             // the latest the frame timer was handled, after it was due
     let timer_due: i64;
+    let frame_tick: i64;        // the frame clock: when the last frame was due, on a 60 Hz grid
     let cascade: int;
 
     // ---- setup ----
@@ -1147,9 +1148,15 @@ class Server {
             }
         }
         if (!wanted) { return; }
-        let wait = this.last_frame + FRAME_NS - sys.monotonic_ns();
-        if (wait < 1000000) { wait = 1000000; }
-        if (sys.timerfd_set(this.timer, wait, 0) == nil) { this.armed = true; this.timer_due = sys.monotonic_ns() + wait; }
+        // Frames keep to a grid of FRAME_NS from the last one, so that they do not drift later by
+        // the timer's lateness. After a pause, the next frame comes at once and starts a new grid.
+        let now = sys.monotonic_ns();
+        let due = this.frame_tick + FRAME_NS;
+        if (this.frame_tick == 0 || now - this.frame_tick > 2 * FRAME_NS) { due = now; }
+        while (due + FRAME_NS / 2 < now) { due += FRAME_NS; }
+        let wait = due - now;
+        if (wait < 50000) { wait = 50000; }
+        if (sys.timerfd_set(this.timer, wait, 0) == nil) { this.armed = true; this.timer_due = due; }
     }
 
     // ---- clients ----
@@ -3341,6 +3348,9 @@ class Server {
         }
         this.anim_last_ns = now_ns;
         this.last_frame = now_ns;
+        if (this.timer_due > 0 && now_ns - this.timer_due < FRAME_NS) { this.frame_tick = this.timer_due; }
+        else { this.frame_tick = now_ns; }
+        this.timer_due = 0;
         if (this.wp_fade < 1.0) {
             if (this.reduce_motion) { this.wp_fade = 1.0; }
             else {
@@ -3502,6 +3512,9 @@ class Server {
         // Callbacks of windows that are not shown are done too, so hidden clients keep running
         // Those of other sessions come at a tenth of the rate
         let now = this.now_ms();
+        // DONE also says when the next frame is due, for clients to sample their animations at
+        let next_us = (this.frame_tick + FRAME_NS - sys.monotonic_ns()) / 1000;
+        if (next_us < 0) { next_us = 0; }
         this.frame_no += 1;
         let slow = this.frame_no % 10 == 0;
         for fd in this.clients.keys() {
@@ -3510,7 +3523,7 @@ class Server {
                 let win = c.windows[id];
                 if (!slow && win.frame_waiting.len() > 0 && this.desk_for(win) != this.desk) { continue; }
                 for cb in win.frame_waiting {
-                    c.send(new proto.Message(cb, proto.DONE).arg(now));
+                    c.send(new proto.Message(cb, proto.DONE).arg(now).arg(int(FRAME_NS / 1000)).arg(int(next_us)));
                     c.send(new proto.Message(proto.DISPLAY, proto.DELETE_ID).arg(cb));
                 }
                 win.frame_waiting.clear();

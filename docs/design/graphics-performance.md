@@ -78,6 +78,8 @@ The baseline in this document will be the first `perf.py` run.
   Dock and Visor's animator drop their own timers and draw in answer to `DONE`, as PR #4 began.
 - Input that arrives between frames is merged into the next frame, never dropped.
 
+**Status (2026-12-28): G1 done.** vdisplay's frames keep to a 60 Hz grid, and `DONE` carries the period and the time until the next frame. `display.vl` gives clients `animation_time()`, `frame_wait_ms()` and `FrameClock`; vgreeter, the Dock, vedit, vfiles and Visor's animator (`App.on_frame()`) draw for the server's next frame instead of on their own 16 ms timers. Same run as G0a: frame interval P50 17.5 to 16.7 ms; while typing on the login screen, interval P95 23.7 to 19.6 ms and input to flush P95 32 to 29.7 ms. The C library does not read the new `DONE` arguments yet.
+
 ### G2. Retained layers in vdisplay
 
 - Each window is kept as a layer, and so is each frosted panel and its cached backdrop. Opening,

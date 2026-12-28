@@ -231,7 +231,7 @@ class Shell {
     let dock_hover_y: f64;          // and in points from its top
     let dock_bounce_app: string;
     let dock_bounce_t: f64;
-    let dock_last_t: f64;
+    let dock_clock: display.FrameClock;
     let dock_dirty: bool;           // keep changes until the Dock's own frame completes
     let reduce_motion: bool;
     let cur_scale: int;
@@ -1497,15 +1497,13 @@ class Shell {
     // ---- the main loop ----
 
     func run() -> error {
-        this.dock_last_t = anim.now_sec();
+        this.dock_clock = new display.FrameClock();
         this.started = true;
         while (true) {
             let wait = int((60 - std.time() % 60) * 1000);
-            if (this.dock_anim_active() && this.dock.ready_to_draw()) { wait = 16; }
+            wait = this.dock_clock.wait(this.dock, this.dock_anim_active(), wait);
             let events = try this.conn.events(wait);
-            let now_t = anim.now_sec();
-            let dt = now_t - this.dock_last_t;
-            this.dock_last_t = now_t;
+            let dt = this.dock_clock.dt(this.dock, this.dock_anim_active());
             let bar_dirty = false;
             for ev in events {
                 match ev {

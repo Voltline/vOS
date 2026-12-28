@@ -143,7 +143,7 @@ pub class Animator {
 
     func now() -> f64 {
         if (this.app == nil) { return this.clock; }
-        return anim.now_sec() * 1000.0;
+        return this.app.frame_time_ms();
     }
 
     func start(ms: int, curve: int, step: func(f64)) -> Animation {
@@ -156,7 +156,13 @@ pub class Animator {
         step(0.0);
         if (this.app != nil && this.timer == 0) {
             let me = this;
-            this.timer = this.app.every(16, func() { me.tick(); });
+            this.timer = 1;
+            this.app.on_frame(func() -> bool {
+                me.tick();
+                if (me.running.len() > 0) { return true; }
+                me.timer = 0;
+                return false;
+            });
         }
         return a;
     }
@@ -178,10 +184,6 @@ pub class Animator {
             }
         }
         this.running = live;
-        if (live.len() == 0 && this.timer != 0 && this.app != nil) {
-            this.app.cancel(this.timer);
-            this.timer = 0;
-        }
     }
 
     // Move the clock `ms` on and step what runs (without an application)

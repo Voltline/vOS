@@ -1727,24 +1727,23 @@ func start() -> error {
 
     let scroll_anim = new anim.Spring(0.0, anim.spring_snappy());
     scroll_anim.set_eps(0.5, 1.0);
-    let last_t = anim.now_sec();
+    let clock = new display.FrameClock();
     let ctx = new menu.ContextMenu(conn, fm.sans);
     let dirty = false;
 
     while (limit < 0 || std.time() - began < limit) {
         let wait = 250;
-        if (!scroll_anim.settled) { wait = 16; }
+        let animating = !scroll_anim.settled;
         if (limit >= 0) {
             let left = (limit - (std.time() - began)) * 1000;
             if (left <= 0) { break; }
             if (left < i64(wait)) { wait = int(left); }
         }
+        wait = clock.wait(win, animating, wait);
         let events = try conn.events(wait);
         let st: i32 = 0;
         unsafe { while (waitpid(-1, addr_of(st), 1) > 0) { } }
-        let now_t = anim.now_sec();
-        let dt = now_t - last_t;
-        last_t = now_t;
+        let dt = clock.dt(win, animating);
         for ev in events {
             match ev {
                 case Close(w) {

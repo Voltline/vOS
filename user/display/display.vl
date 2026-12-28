@@ -179,8 +179,21 @@ pub class Connection {
     let synced: map<int, bool>;
     let clipboard_requests: map<int, bool>;
     let packet: vector<byte>;          // reused by read_message; events own their decoded values
+    let frame_period_ns: i64;          // the server's frame clock, from the last DONE
+    let frame_due_ns: i64;             // when one of its frames is due
     let stats: ClientStats;            // with VD_STATS=1 in the environment, printed every 2 s
     let received_fds: vector<int>;
+
+    // When the server's next frame is due (monotonic ns): animations show at their value at
+    // this time. Before the first DONE, assumes 60 frames a second from now.
+    func next_frame_ns() -> i64 {
+        let now = sys.monotonic_ns();
+        let period = this.frame_period_ns;
+        if (period <= 0) { return now + i64(16666667); }
+        let due = this.frame_due_ns;
+        if (due < now) { due += ((now - due) / period + 1) * period; }
+        return due;
+    }
 
     func new_id() -> int {
         let id = this.next_id;
@@ -452,7 +465,17 @@ pub class Connection {
             let win = this.callbacks[obj];
             win.clear_frame_callback();
             if (this.stats != nil) { this.stats.frames += 1; }
-            this.pending.push(Event.Frame(window: win.id, time: r.next_int()));
+            let time = r.next_int();
+            if (r.more()) {
+                let period = i64(r.next_int()) * 1000;
+                let next = i64(r.next_int()) * 1000;
+                if (!r.bad && period > 0) {
+                    this.frame_period_ns = period;
+                    this.frame_due_ns = sys.monotonic_ns() + next;
+                }
+            }
+            win.frame_done = true;
+            this.pending.push(Event.Frame(window: win.id, time: time));
             return nil;
         }
         if (this.buffers.contains(obj)) {
@@ -566,6 +589,34 @@ pub struct Region {
     let h: int;
 }
 
+// Animation steps that follow the window server's frame clock, for a client's own loop:
+//     wait = clock.wait(win, animating, wait);    // before Connection.events(wait)
+//     let dt = clock.dt(win, animating);          // seconds to step the animations by
+// While animating, the client wakes when the window may draw for the server's next frame, and
+// the animations show their value at that frame's time.
+pub class FrameClock {
+    let last: f64;      // seconds of the monotonic clock, at the last step
+
+    func wait(win: Window, animating: bool, wait: int) -> int {
+        if (!animating) { return wait; }
+        let ms = win.frame_wait_ms();
+        if (ms < 0) { ms = 100; }   // until DONE, or 100 ms
+        if (wait < 0 || ms < wait) { return ms; }
+        return wait;
+    }
+
+    func dt(win: Window, animating: bool) -> f64 {
+        let t = f64(sys.monotonic_ns()) * 1e-9;
+        if (animating && win.ready_to_draw()) { t = f64(win.animation_time()) * 1e-9; }
+        if (this.last == 0.0) { this.last = t; }
+        if (t <= this.last) { return 0.0; }
+        let d = t - this.last;
+        this.last = t;
+        if (d > 0.1) { d = 0.1; }
+        return d;
+    }
+}
+
 // What a client did, for VD_STATS=1: commits, pixels sent, frame callbacks, input, and how
 // long after input the next commit came. Printed to stderr every 2 seconds while it is busy
 pub class ClientStats {
@@ -641,6 +692,7 @@ class Buffer {
 
 pub class Window {
     let conn: Connection;
+    let frame_done: bool;       // a Frame event came since the last animation_time()
     let id: int;
     let title: string;
     let width: int;
@@ -661,6 +713,23 @@ pub class Window {
 
     // Clients that can keep dirty state between event batches can skip drawing until
     // the previous submission has reached the screen.
+    // The time to sample animations at for the next present() (see Connection.next_frame_ns)
+    func animation_time() -> i64 {
+        this.frame_done = false;
+        return this.conn.next_frame_ns();
+    }
+
+    // How long an animating client should wait before it draws its next frame, in ms: none
+    // right after a Frame event, else until the server's next frame. Animations that wait this
+    // long and draw at animation_time() follow the server's clock instead of their own timer.
+    func frame_wait_ms() -> int {
+        if (!this.ready_to_draw()) { return -1; }
+        if (this.frame_done) { return 0; }
+        let ms = int((this.conn.next_frame_ns() - sys.monotonic_ns()) / 1000000);
+        if (ms < 1) { ms = 1; }
+        return ms;
+    }
+
     func ready_to_draw() -> bool {
         return !this.frame_pending && !this.waiting && this.conn.windows.contains(this.id);
     }

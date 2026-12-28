@@ -230,6 +230,9 @@ pub class Reader {
         }
     }
 
+    // Whether another argument follows (newer servers add arguments at the end)
+    func more() -> bool { return this.pos + 4 <= this.size; }
+
     func next_int() -> int {
         if (this.pos + 4 > this.size) { this.bad = true; return 0; }
         let v = this.data.span().read_i32(this.pos);

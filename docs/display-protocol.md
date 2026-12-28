@@ -182,7 +182,7 @@ Attach, damage, and frame requests take effect together at the next `COMMIT`.
 
 | Kind | Opcode | Message |
 |---|---|---|
-| Event | 0 | `DONE`, with the time in milliseconds, followed by `DELETE_ID` |
+| Event | 0 | `DONE`, with the time in milliseconds, followed by `DELETE_ID`. For a frame callback it also carries the frame period and the time until the server's next frame, both in microseconds (see "How a frame works") |
 | Event | 0 | `CLIPBOARD_DATA`, for a `GET_CLIPBOARD` callback: length, plus one descriptor (a sealed memfd holding the text) when length > 0, followed by `DELETE_ID` |
 
 ## Drag and drop
@@ -236,7 +236,9 @@ convert between paths and `text/uri-list`. In C, use `vd_start_drag`, `vd_drag_a
    1. It composites only the damaged parts of the screen into a back buffer: wallpaper, then windows from bottom to top with their decorations.
    2. It copies those parts to the mapped framebuffer.
    3. It sends the rectangle around them to the display with `VOSFB_FLUSH`, without waiting (`FBIOPAN_DISPLAY`, which sends the whole screen, on kernels without it).
-5. After the frame is on screen, the server sends `DONE` for each `FRAME` callback. A client that draws on each `DONE` runs at the display's rate, about 57 frames a second in QEMU. Windows that are not shown get `DONE` right away.
+5. After the frame is on screen, the server sends `DONE` for each `FRAME` callback. Windows that are not shown get `DONE` right away.
+
+The server is the only frame clock. Its frames keep to a grid of 1/60 s, so they do not drift later by the timer's lateness, and after a pause the next frame comes at once and starts a new grid. `DONE` says when the next frame is due. An animating client draws as soon as `DONE` arrives, with its animations at their value at that time, so that what it commits is shown in the next frame at the time it was drawn for. In `display.vl`, `Window.animation_time()` gives that time and `Window.frame_wait_ms()` how long to wait before drawing; `FrameClock` wraps both for a client's own loop, and Visor's animations use it through `App.on_frame()`.
 
 ## Frame trace
 

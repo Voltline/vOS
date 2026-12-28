@@ -464,6 +464,47 @@ pub class App {
     let ctx: menu.ContextMenu;         // the context menu, made on first use
     let ctx_parent: int;
     let ctx_chosen: func(int);
+    let tickers: vector<func() -> bool>;   // animations, stepped once a frame until they return false
+    let last_tick_ns: i64;
+
+    // Step `f` once for each frame of the window server until it returns false (for animations:
+    // read frame_time_ms() inside it for the time the frame is shown at)
+    func on_frame(f: func() -> bool) { this.tickers.push(f); }
+
+    // When the next frame is shown, in ms of the monotonic clock
+    func frame_time_ms() -> f64 { return f64(this.conn.next_frame_ns()) / 1000000.0; }
+
+    // How long to wait before stepping the animations: none once a window has its Frame event
+    // (draw at once, for the server's next frame); a frame's time if a window could draw but has
+    // no frame waiting (its last step showed nothing new); otherwise until DONE, or 100 ms
+    func frame_wait() -> int {
+        let since = sys.monotonic_ns() - this.last_tick_ns;
+        let ready = false;
+        for w in this.windows {
+            if (w.dw.ready_to_draw()) {
+                ready = true;
+                if (w.dw.frame_done) { return 0; }
+            }
+        }
+        let limit = i64(100000000);
+        if (ready) { limit = i64(15000000); }
+        let ms = int((limit - since) / 1000000);
+        if (ms < 1) { ms = 0; }
+        return ms;
+    }
+
+    func step_tickers() {
+        if (this.tickers.len() == 0) { return; }
+        if (this.frame_wait() > 0) { return; }
+        this.last_tick_ns = sys.monotonic_ns();
+        for w in this.windows { w.dw.frame_done = false; }
+        let live = vector<func() -> bool>();
+        let run = this.tickers;
+        this.tickers = [];
+        for f in run { if (f()) { live.push(f); } }
+        for f in this.tickers { live.push(f); }
+        this.tickers = live;
+    }
 
     // Open the context menu's font now (a sandboxed program, which cannot open files later)
     func prepare_context_menu() -> error {
@@ -643,6 +684,7 @@ pub class App {
         try this.flush();
         while (!this.loop.stopping && this.windows.len() > 0) {
             let limit = -1;
+            if (this.tickers.len() > 0) { limit = this.frame_wait(); }
             if (this.conn.pending.len() > 0) { limit = 0; }
             let readable = try this.loop.wait(this.conn.fd, limit);
             if (this.loop.stopping) { break; }
@@ -650,6 +692,7 @@ pub class App {
                 let events = try this.conn.events(0);
                 for ev in events { try this.dispatch(ev); }
             }
+            this.step_tickers();
             if (!this.loop.stopping) { try this.flush(); }
         }
         // A timer or menu can request quit while windows still own shared buffers.

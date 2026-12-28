@@ -507,7 +507,7 @@ class Greeter {
 
     // Advance every spring, but only redraw a picture when its displayed size changes.
     func step() -> int {
-        let now = sys.monotonic_ns();
+        let now = this.win.animation_time();
         let dt = 1.0 / 60.0;
         if (this.last_ns > 0) { dt = f64(now - this.last_ns) * 1e-9; }
         if (dt > 0.05) { dt = 0.05; }
@@ -692,7 +692,7 @@ class Greeter {
             }
             // DONE paces the animation. Buffer releases and input may wake us earlier.
             if (this.win.ready_to_draw()) {
-                if (this.moving()) { wait = 16; }
+                if (this.moving()) { wait = min(wait, this.win.frame_wait_ms()); }
                 else { this.last_ns = 0; }  // idle time is not part of the next key's animation
             }
             if (this.hidden) {
