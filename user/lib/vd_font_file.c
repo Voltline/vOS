@@ -419,13 +419,13 @@ vd_font *vd_font_open(const char *path, int pixel_size)
     return f;
 }
 
-// The default fallback chain, CJK (Noto Sans CJK SC) then broad Unicode (DejaVu Sans), after any
+// The default fallback chain, CJK (WenQuanYi Micro Hei) then broad Unicode (DejaVu Sans), after any
 // fallbacks the program added. Opened only when the text needs a character the font lacks: most
 // text is Latin, and opening the CJK face costs time and memory in every program.
 static void open_default_fallbacks(vd_font *f)
 {
     static const char *const defaults[] = {
-        "/usr/share/fonts/noto-cjk/NotoSansCJKsc-Regular.otf",
+        "/usr/share/fonts/wqy/wqy-microhei.ttc",
         "/usr/share/fonts/dejavu/DejaVuSans.ttf",
     };
     vd_font_data *d = (vd_font_data *)f->source;

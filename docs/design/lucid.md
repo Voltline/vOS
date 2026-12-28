@@ -46,8 +46,17 @@ Vime's sky gradient and glow stay in Vime. Vime is an app; vOS is the system the
 - **Sidebar.** The flat symbol tiles from before, with tints per pane and corners on the icon curve. The chosen row is a wash of the accent with `CORNER_INNER`, and its title stays in the text colour.
 - **Notification banner.** 360 wide. The app's own `.vicon` is 44 pt, 8 in from the top left. The app's display name is not upper-cased, with "now" on the right, the title in bold and two lines of text. The corner is concentric with the icon's tile.
 
+## Fonts
+
+Chosen by the user from rendered sheets:
+
+- **Interface: Source Sans 3** (Adobe, OFL), Regular, Medium and Semibold. Its letters are not squashed in height, and it stays clear at 11 pt. Its capitals are 0.66 em against most faces' 0.72, so `text.open` sets it 10% larger: a size means the same in every font.
+- **Chinese: WenQuanYi Micro Hei** (Apache 2.0 or GPLv3 with the font exception), the fallback for every face. It is neither tall and narrow, like Noto Sans CJK, nor wide.
+- **Terminal: Noto Sans Mono**, from Droid Sans Mono, by the designer of Andale Mono. **Inconsolata**, after Consolas, is the other choice, set in Settings, Appearance (`terminal_font`). It is set 15% larger.
+
+Fonts that were tried and turned down: Inter, Geist (letters squashed), IBM Plex Sans (weak at small sizes), Noto Sans CJK (too tall), Resource Han Rounded (too wide, unclear at small sizes), JetBrains Mono.
+
 ## Not done yet
 
 - A notification centre: banners have to be reviewable after they leave.
-- The fonts. The user does not like Inter or JetBrains Mono. A set of open-source UI and monospace fonts is to be put to them before anything changes.
 - Vime's springs as named curves in `anim.vl`. The motion tokens in `theme.vl` are still durations.

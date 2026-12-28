@@ -88,7 +88,7 @@ static const struct setting_spec SCHEMA[] = {
     {"autostart",               ST_STRING,     "",     "comma/colon commands or empty", "vsession", 0, 0, 0.0, 0.0, 1},
     {"autologin",               ST_IDENT,      "",     "username or empty", "vsession, vprefs", 0, 0, 0.0, 0.0, 1},
     {"appearance",              ST_ENUM,       "light", "light|dark|auto", "vdisplay, vshell, vprefs, visor", 0, 0, 0.0, 0.0, 0},
-    {"accent",                  ST_ENUM,       "blue", "blue|purple|pink|red|orange|yellow|green|graphite", "vprefs, visor, theme", 0, 0, 0.0, 0.0, 0},
+    {"accent",                  ST_ENUM,       "blue", "blue|purple|pink|red|orange|yellow|green|teal|graphite", "vprefs, visor, theme", 0, 0, 0.0, 0.0, 0},
     {"glass_level",             ST_ENUM,       "liquid", "solid|frosted|liquid_lite|liquid|0|1|2|3", "vdisplay, vprefs", 0, 0, 0.0, 0.0, 0},
     {"compositor",              ST_ENUM,       "auto", "auto|cpu", "vdisplay, vprefs", 0, 0, 0.0, 0.0, 0},
     {"reduce_motion",           ST_BOOL,       "false", "true|false", "vdisplay, vshell, vgreeter, vprefs, theme", 0, 0, 0.0, 0.0, 0},
@@ -125,8 +125,9 @@ static const struct setting_spec SCHEMA[] = {
     {"text_size",               ST_ENUM,       "default", "small|default|large|larger", "theme, visor, vprefs", 0, 0, 0.0, 0.0, 0},
     {"pointer_size",            ST_FLOAT,      "1.0",  "1.0..3.0", "vdisplay, vprefs", 0, 0, 1.0, 3.0, 0},
     {"contrast",                ST_BOOL,       "false", "true|false", "theme, vdisplay, vprefs", 0, 0, 0.0, 0.0, 0},
-    {"highlight",               ST_ENUM,       "accent", "accent|blue|purple|pink|red|orange|yellow|green|graphite", "theme, visor, vprefs", 0, 0, 0.0, 0.0, 0},
+    {"highlight",               ST_ENUM,       "accent", "accent|blue|purple|pink|red|orange|yellow|green|teal|graphite", "theme, visor, vprefs", 0, 0, 0.0, 0.0, 0},
     {"scroll_bars",             ST_ENUM,       "auto", "auto|always", "visor, vprefs", 0, 0, 0.0, 0.0, 0},
+    {"terminal_font",           ST_ENUM,       "noto-mono", "noto-mono|inconsolata", "vterm, vprefs", 0, 0, 0.0, 0.0, 0},
     {"sidebar_icon_size",       ST_ENUM,       "medium", "small|medium|large", "visor, vprefs", 0, 0, 0.0, 0.0, 0},
 };
 

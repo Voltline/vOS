@@ -84,8 +84,8 @@ DISPLAY_HEADER      := $(SYSROOT)/usr/include/vos_display.h
 DSP_HEADER          := $(SYSROOT)/usr/include/vos_dsp.h
 # FreeType and the DejaVu fonts, for text in window server clients
 FREETYPE_LIB        := $(SYSROOT)/usr/lib/libfreetype.a
-# Inter UI and JetBrains Mono monospace fonts (Phase 23 step G3)
-FONTS_STAMP         := build/fonts/inter/Inter-Regular.ttf
+# Source Sans 3 for the interface, Noto Sans Mono and Inconsolata for terminals (Lucid)
+FONTS_STAMP         := build/fonts/source-sans/SourceSans3-Regular.ttf
 SDL_EXAMPLES        := $(BUILD_DIR)/sdl-examples
 SDL_STAMP           := $(SDL_EXAMPLES)/testsprite2
 USER_FS_TEST_ELF    := $(BUILD_DIR)/user_fs_test.elf
@@ -984,7 +984,7 @@ $(FREETYPE_LIB): toolchain/build_freetype.sh $(MUSL_LIBC) $(BUILTINS_LIB)
 $(FONTS_STAMP): toolchain/build_fonts.sh
 	./toolchain/build_fonts.sh
 
-CJK_FONT_STAMP := build/fonts/noto-cjk/NotoSansCJKsc-Regular.otf
+CJK_FONT_STAMP := build/fonts/wqy/wqy-microhei.ttc
 $(CJK_FONT_STAMP): toolchain/build_cjk_font.sh
 	./toolchain/build_cjk_font.sh
 
@@ -1320,9 +1320,10 @@ $(DISK_IMG): $(USER_ELFS) $(USER_BF2_CLIENT_ELF) $(USER_ETC) $(USER_DIR)/bundles
 		--file /usr/lib/libfreetype.a=$(FREETYPE_LIB) \
 		--file /usr/lib/libharfbuzz.a=$(SYSROOT)/usr/lib/libharfbuzz.a \
 		--tree /usr/share/fonts/dejavu=build/fonts/dejavu \
-		--tree /usr/share/fonts/inter=build/fonts/inter \
-		--tree /usr/share/fonts/jetbrains-mono=build/fonts/jetbrains-mono \
-		--tree /usr/share/fonts/noto-cjk=build/fonts/noto-cjk \
+		--tree /usr/share/fonts/source-sans=build/fonts/source-sans \
+		--tree /usr/share/fonts/noto-mono=build/fonts/noto-mono \
+		--tree /usr/share/fonts/inconsolata=build/fonts/inconsolata \
+		--tree /usr/share/fonts/wqy=build/fonts/wqy \
 		--file /usr/lib/sdl2-examples/testsprite2=$(SDL_EXAMPLES)/testsprite2 \
 		--file /usr/lib/sdl2-examples/testdraw2=$(SDL_EXAMPLES)/testdraw2 \
 		--file /usr/lib/sdl2-examples/icon.bmp=$(SDL_EXAMPLES)/icon.bmp \

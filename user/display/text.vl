@@ -20,13 +20,26 @@ extern "C" func vd_draw_glyph(pixels: rawptr<u32>, width: i32, height: i32, x: i
 extern "C" func vd_draw_text(pixels: rawptr<u32>, width: i32, height: i32, x: i32, y: i32, color: u32,
                              font: rawptr<void>, utf8: string) -> i32;
 
-// The fonts on the disk: Inter for the interface, JetBrains Mono for terminals and code
-pub const SANS = "/usr/share/fonts/inter/Inter-Regular.ttf";
-pub const SANS_MEDIUM = "/usr/share/fonts/inter/Inter-Medium.ttf";
-pub const SANS_BOLD = "/usr/share/fonts/inter/Inter-SemiBold.ttf";
-pub const MONO = "/usr/share/fonts/jetbrains-mono/JetBrainsMono-Regular.ttf";
-pub const MONO_BOLD = "/usr/share/fonts/jetbrains-mono/JetBrainsMono-Bold.ttf";
-pub const CJK = "/usr/share/fonts/noto-cjk/NotoSansCJKsc-Regular.otf";
+// The fonts on the disk: Source Sans 3 for the interface, WenQuanYi Micro Hei for Chinese, Noto
+// Sans Mono for terminals and code, and Inconsolata as the other terminal font
+pub const SANS = "/usr/share/fonts/source-sans/SourceSans3-Regular.ttf";
+pub const SANS_MEDIUM = "/usr/share/fonts/source-sans/SourceSans3-Medium.ttf";
+pub const SANS_BOLD = "/usr/share/fonts/source-sans/SourceSans3-Semibold.ttf";
+pub const MONO = "/usr/share/fonts/noto-mono/NotoSansMono-Regular.ttf";
+pub const MONO_BOLD = "/usr/share/fonts/noto-mono/NotoSansMono-Bold.ttf";
+pub const MONO_ALT = "/usr/share/fonts/inconsolata/Inconsolata-Regular.ttf";
+pub const MONO_ALT_BOLD = "/usr/share/fonts/inconsolata/Inconsolata-Bold.ttf";
+pub const CJK = "/usr/share/fonts/wqy/wqy-microhei.ttc";
+
+// The pixel size to open a font at so that it looks as large as the size asked for. Fonts draw
+// their letters at different sizes within the same em: Source Sans 3's capitals are 0.66 em
+// high and Inconsolata's 0.62, where most faces' are about 0.72. Like CSS's font-size-adjust,
+// those two are opened larger, so a size means the same thing whichever font it is set in.
+pub func adjusted_size(path: string, pixel_size: int) -> int {
+    if (path.contains("/fonts/source-sans/")) { return (pixel_size * 110 + 50) / 100; }
+    if (path.contains("/fonts/inconsolata/")) { return (pixel_size * 115 + 50) / 100; }
+    return pixel_size;
+}
 
 pub class Font {
     let handle: rawptr<void>;
@@ -107,7 +120,7 @@ pub func open(path: string, pixel_size: int) -> (Font, error) {
     let handle: rawptr<void>;
     let addr: u64 = 0;
     unsafe {
-        handle = vd_font_open(path, i32(pixel_size));
+        handle = vd_font_open(path, i32(adjusted_size(path, pixel_size)));
         addr = u64(handle.addr());
     }
     if (addr == 0) { return nil, error(f"text: cannot open font {path} at {pixel_size} pixels"); }

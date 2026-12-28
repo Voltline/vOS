@@ -13,6 +13,7 @@ import proto;
 import text;
 import term;
 import menu;
+import settings;
 
 extern "C" func vd_pty_spawn(program: string, rows: i32, cols: i32, pid: rawptr<i32>) -> i32;
 extern "C" func vd_pty_resize(master: i32, rows: i32, cols: i32) -> i32;
@@ -926,8 +927,17 @@ func start() -> error {
     // Drawn pixel for pixel at the screen's scale
     let k = v.conn.scale;
     v.pad = PAD * k;
-    v.font = try text.open(text.MONO, size * k);
-    v.bold = try text.open(text.MONO_BOLD, size * k);
+    // The terminal font from Settings, Appearance (text.vl opens Inconsolata larger, so that the
+    // same size looks as large)
+    let conf = settings.load(os.env("HOME"));
+    let regular = text.MONO;
+    let bold = text.MONO_BOLD;
+    if (conf.contains("terminal_font") && conf["terminal_font"].trim() == "inconsolata") {
+        regular = text.MONO_ALT;
+        bold = text.MONO_ALT_BOLD;
+    }
+    v.font = try text.open(regular, size * k);
+    v.bold = try text.open(bold, size * k);
     v.cw = max(1, v.font.width("M"));
     v.chh = max(1, v.font.line_height());
     v.colors = palette();
