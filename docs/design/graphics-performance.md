@@ -147,8 +147,22 @@ usual dual-architecture `core`, `gui`, `users` and `gpu-desktop` smoke runs.
 
 ## Baseline (2026-12-28, `tests/perf.py`, software compositor)
 
-Measured via `python3 tests/perf.py` against `vdisplay` G0a (`e6ae537`). AArch64 HVF numbers are
+Measured via `python3 tests/perf.py` against `vdisplay` `32e186e` (G2 part 2, `I ... drag 0` /
+`R` / `K` trace lines) with updated `login_typing` (10 backspaces so `user_switch` logs in
+cleanly), `window_drag` (opens Settings via Dock and drags its title bar), and `menu_open`
+(opens the menu bar menu at `(80, 24)`). AArch64 HVF numbers at `2880x1800` (scale 2) are
 stored in `tests/perf-baseline.json`.
+
+| Scenario | Arch / Size | Frames | P95 frame time | Dropped | Input to flush P95 | Kernel flush P95 | Sent/frame |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `login_typing` | AArch64 HVF 2880x1800 | 100 | 0.90 ms | 0.00% | 31.23 ms | 1.01 ms | 235.5 KB |
+| `user_switch` | AArch64 HVF 2880x1800 | 25 | 9.77 ms | 0.00% | 33.36 ms | 0.53 ms | 3.18 MB |
+| `window_drag` | AArch64 HVF 2880x1800 | 35 | 11.99 ms | 44.12% | 19.21 ms | 1.25 ms | 7.11 MB |
+| `menu_open` | AArch64 HVF 2880x1800 | 7 | 7.80 ms | 16.67% | — | 0.86 ms | 732.1 KB |
+| `dock_hover` | AArch64 HVF 2880x1800 | 90 | 10.27 ms | 0.00% | 31.76 ms | 0.47 ms | 1.59 MB |
+| `scroll_apps` | AArch64 HVF 2880x1800 | 14 | 7.91 ms | 0.00% | — | 2.00 ms | 1.46 MB |
+
+Previous `1280x800` baseline (`e6ae537`, before `I ... drag 0` / G2 part 2):
 
 | Scenario | Arch | Frames | P95 frame time | Dropped | Input to flush P95 | Sent/frame |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -169,7 +183,8 @@ stored in `tests/perf-baseline.json`.
 
 Measured with `python3 tests/perf.py --arch aarch64 --size 1280x800` on Linux/WSL2 AArch64 TCG
 comparing the 2D software compositor (`virtio-gpu-device`) against the 3D Virgl compositor
-(`GPU_3D=1`, `virtio-gpu-gl-device`, `-display sdl,gl=on`, `DISPLAY=:0`).
+(`GPU_3D=1`, `virtio-gpu-gl-device`, `-display sdl,gl=on`, `DISPLAY=:0`). Always run 2D and 3D
+comparisons serially on the remote host because both contend for the same CPU cores.
 
 | Scenario | 2D P95 | 2D Dropped | 2D Input P95 | 3D P95 | 3D Dropped | 3D Input P95 | 3D Composed/frame |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

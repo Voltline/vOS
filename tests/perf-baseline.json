@@ -1,246 +1,247 @@
 {
   "arch": "aarch64",
+  "size": "2880x1800",
   "gpu": false,
-  "timestamp": "2026-12-28T03:18:20Z",
+  "timestamp": "2026-12-28T04:44:44Z",
   "scenarios": {
     "login_typing": {
-      "frames": 74,
-      "width": 1280,
-      "height": 800,
-      "scale": 1,
+      "frames": 100,
+      "width": 2880,
+      "height": 1800,
+      "scale": 2,
       "gpu": 0,
       "period_us": 16666,
       "frame_time_ms": {
-        "mean": 0.187,
-        "p50": 0.185,
-        "p95": 0.349,
-        "p99": 0.477,
-        "max": 0.514,
-        "compose_p95": 0.18,
-        "copy_p95": 0.052,
-        "flush_submit_p95": 0.073
+        "mean": 0.49,
+        "p50": 0.448,
+        "p95": 0.902,
+        "p99": 1.243,
+        "max": 1.589,
+        "compose_p95": 0.664,
+        "copy_p95": 0.164,
+        "flush_submit_p95": 0.075
       },
       "dropped_frames": 0,
-      "active_intervals": 73,
+      "active_intervals": 99,
       "dropped_pct": 0.0,
-      "input_responses": 30,
+      "input_responses": 40,
       "input_latency_ms": {
-        "p50": 26.934,
-        "p95": 33.929,
-        "p99": 36.411,
-        "max": 37.378
+        "p50": 24.097,
+        "p95": 31.233,
+        "p99": 31.969,
+        "max": 32.145
       },
       "bytes_per_frame": {
-        "composed_avg": 58880,
-        "composed_p95": 58880,
-        "sent_avg": 58880,
-        "sent_p95": 58880
+        "composed_avg": 235520,
+        "composed_p95": 235520,
+        "sent_avg": 235520,
+        "sent_p95": 235520
       },
       "kernel_flushes": {
-        "count": 0,
-        "p50_ms": 0.0,
-        "p95_ms": 0.0,
-        "pixels_avg": 0
+        "count": 150,
+        "p50_ms": 0.354,
+        "p95_ms": 1.009,
+        "pixels_avg": 1698918
       }
     },
     "user_switch": {
-      "frames": 42,
-      "width": 1280,
-      "height": 800,
-      "scale": 1,
+      "frames": 25,
+      "width": 2880,
+      "height": 1800,
+      "scale": 2,
       "gpu": 0,
       "period_us": 16666,
       "frame_time_ms": {
-        "mean": 0.173,
-        "p50": 0.128,
-        "p95": 0.52,
-        "p99": 0.86,
-        "max": 1.004,
-        "compose_p95": 0.433,
-        "copy_p95": 0.06,
-        "flush_submit_p95": 0.062
+        "mean": 2.338,
+        "p50": 0.449,
+        "p95": 9.769,
+        "p99": 22.64,
+        "max": 26.56,
+        "compose_p95": 9.261,
+        "copy_p95": 1.662,
+        "flush_submit_p95": 0.064
       },
-      "dropped_frames": 1,
-      "active_intervals": 41,
-      "dropped_pct": 2.44,
-      "input_responses": 9,
+      "dropped_frames": 0,
+      "active_intervals": 23,
+      "dropped_pct": 0.0,
+      "input_responses": 8,
       "input_latency_ms": {
-        "p50": 23.813,
-        "p95": 33.431,
-        "p99": 33.549,
-        "max": 33.579
+        "p50": 23.713,
+        "p95": 33.359,
+        "p99": 35.261,
+        "max": 35.736
       },
       "bytes_per_frame": {
-        "composed_avg": 155002,
-        "composed_p95": 58880,
-        "sent_avg": 155002,
-        "sent_p95": 58880
+        "composed_avg": 3176817,
+        "composed_p95": 20736000,
+        "sent_avg": 3176817,
+        "sent_p95": 20736000
       },
       "kernel_flushes": {
-        "count": 0,
-        "p50_ms": 0.0,
-        "p95_ms": 0.0,
-        "pixels_avg": 0
+        "count": 31,
+        "p50_ms": 0.254,
+        "p95_ms": 0.525,
+        "pixels_avg": 475161
       }
     },
     "window_drag": {
-      "frames": 5,
-      "width": 1280,
-      "height": 800,
-      "scale": 1,
+      "frames": 35,
+      "width": 2880,
+      "height": 1800,
+      "scale": 2,
       "gpu": 0,
       "period_us": 16666,
       "frame_time_ms": {
-        "mean": 17.249,
-        "p50": 0.18,
-        "p95": 43.488,
-        "p99": 43.813,
-        "max": 43.894,
-        "compose_p95": 43.199,
-        "copy_p95": 0.276,
-        "flush_submit_p95": 0.053
+        "mean": 6.279,
+        "p50": 2.476,
+        "p95": 11.993,
+        "p99": 12.581,
+        "max": 12.833,
+        "compose_p95": 10.903,
+        "copy_p95": 1.188,
+        "flush_submit_p95": 0.026
       },
-      "dropped_frames": 1,
-      "active_intervals": 3,
-      "dropped_pct": 33.33,
-      "input_responses": 36,
+      "dropped_frames": 15,
+      "active_intervals": 34,
+      "dropped_pct": 44.12,
+      "input_responses": 28,
       "input_latency_ms": {
-        "p50": 208.356,
-        "p95": 468.905,
-        "p99": 489.778,
-        "max": 489.783
+        "p50": 11.123,
+        "p95": 19.206,
+        "p99": 25.196,
+        "max": 27.066
       },
       "bytes_per_frame": {
-        "composed_avg": 1673728,
-        "composed_p95": 4096000,
-        "sent_avg": 1673728,
-        "sent_p95": 4096000
+        "composed_avg": 6793175,
+        "composed_p95": 8751232,
+        "sent_avg": 7108313,
+        "sent_p95": 10661069
       },
       "kernel_flushes": {
-        "count": 0,
-        "p50_ms": 0.0,
-        "p95_ms": 0.0,
-        "pixels_avg": 0
+        "count": 57,
+        "p50_ms": 0.941,
+        "p95_ms": 1.249,
+        "pixels_avg": 1656543
       }
     },
     "menu_open": {
-      "frames": 3,
-      "width": 1280,
-      "height": 800,
-      "scale": 1,
+      "frames": 7,
+      "width": 2880,
+      "height": 1800,
+      "scale": 2,
       "gpu": 0,
       "period_us": 16666,
       "frame_time_ms": {
-        "mean": 15.116,
-        "p50": 0.486,
-        "p95": 40.256,
-        "p99": 43.791,
-        "max": 44.675,
-        "compose_p95": 39.807,
-        "copy_p95": 0.383,
-        "flush_submit_p95": 0.068
+        "mean": 2.458,
+        "p50": 0.801,
+        "p95": 7.795,
+        "p99": 9.525,
+        "max": 9.958,
+        "compose_p95": 7.507,
+        "copy_p95": 0.46,
+        "flush_submit_p95": 0.042
       },
       "dropped_frames": 1,
-      "active_intervals": 2,
-      "dropped_pct": 50.0,
-      "input_responses": 12,
+      "active_intervals": 6,
+      "dropped_pct": 16.67,
+      "input_responses": 0,
       "input_latency_ms": {
-        "p50": 247.606,
-        "p95": 433.493,
-        "p99": 433.507,
-        "max": 433.51
+        "p50": 0.0,
+        "p95": 0.0,
+        "p99": 0.0,
+        "max": 0.0
       },
       "bytes_per_frame": {
-        "composed_avg": 1404587,
-        "composed_p95": 3692288,
-        "sent_avg": 1404587,
-        "sent_p95": 3692288
+        "composed_avg": 732069,
+        "composed_p95": 1342483,
+        "sent_avg": 732069,
+        "sent_p95": 1342483
       },
       "kernel_flushes": {
-        "count": 0,
-        "p50_ms": 0.0,
-        "p95_ms": 0.0,
-        "pixels_avg": 0
+        "count": 8,
+        "p50_ms": 0.278,
+        "p95_ms": 0.857,
+        "pixels_avg": 343369
       }
     },
     "dock_hover": {
-      "frames": 12,
-      "width": 1280,
-      "height": 800,
-      "scale": 1,
+      "frames": 90,
+      "width": 2880,
+      "height": 1800,
+      "scale": 2,
       "gpu": 0,
       "period_us": 16666,
       "frame_time_ms": {
-        "mean": 3.815,
-        "p50": 2.22,
-        "p95": 13.804,
-        "p99": 23.423,
-        "max": 25.828,
-        "compose_p95": 13.196,
-        "copy_p95": 0.713,
-        "flush_submit_p95": 0.118
+        "mean": 1.448,
+        "p50": 0.561,
+        "p95": 10.272,
+        "p99": 12.089,
+        "max": 13.486,
+        "compose_p95": 10.086,
+        "copy_p95": 0.316,
+        "flush_submit_p95": 0.023
       },
-      "dropped_frames": 10,
-      "active_intervals": 11,
-      "dropped_pct": 90.91,
-      "input_responses": 43,
+      "dropped_frames": 0,
+      "active_intervals": 89,
+      "dropped_pct": 0.0,
+      "input_responses": 44,
       "input_latency_ms": {
-        "p50": 66.358,
-        "p95": 214.432,
-        "p99": 237.015,
-        "max": 247.333
+        "p50": 21.895,
+        "p95": 31.757,
+        "p99": 34.341,
+        "max": 35.007
       },
       "bytes_per_frame": {
-        "composed_avg": 3086720,
-        "composed_p95": 4096000,
-        "sent_avg": 3086720,
-        "sent_p95": 4096000
+        "composed_avg": 1592182,
+        "composed_p95": 1595136,
+        "sent_avg": 1592182,
+        "sent_p95": 1595136
       },
       "kernel_flushes": {
-        "count": 0,
-        "p50_ms": 0.0,
-        "p95_ms": 0.0,
-        "pixels_avg": 0
+        "count": 90,
+        "p50_ms": 0.282,
+        "p95_ms": 0.467,
+        "pixels_avg": 397641
       }
     },
     "scroll_apps": {
-      "frames": 4,
-      "width": 1280,
-      "height": 800,
-      "scale": 1,
+      "frames": 14,
+      "width": 2880,
+      "height": 1800,
+      "scale": 2,
       "gpu": 0,
       "period_us": 16666,
       "frame_time_ms": {
-        "mean": 11.535,
-        "p50": 0.427,
-        "p95": 38.499,
-        "p99": 43.838,
-        "max": 45.173,
-        "compose_p95": 38.221,
-        "copy_p95": 0.214,
-        "flush_submit_p95": 0.261
+        "mean": 2.481,
+        "p50": 0.368,
+        "p95": 7.911,
+        "p99": 8.033,
+        "max": 8.064,
+        "compose_p95": 7.79,
+        "copy_p95": 0.138,
+        "flush_submit_p95": 0.011
       },
-      "dropped_frames": 1,
-      "active_intervals": 2,
-      "dropped_pct": 50.0,
-      "input_responses": 21,
+      "dropped_frames": 0,
+      "active_intervals": 13,
+      "dropped_pct": 0.0,
+      "input_responses": 0,
       "input_latency_ms": {
-        "p50": 238.561,
-        "p95": 475.9,
-        "p99": 484.55,
-        "max": 486.713
+        "p50": 0.0,
+        "p95": 0.0,
+        "p99": 0.0,
+        "max": 0.0
       },
       "bytes_per_frame": {
-        "composed_avg": 1068160,
-        "composed_p95": 3490432,
-        "sent_avg": 1068160,
-        "sent_p95": 3490432
+        "composed_avg": 1458533,
+        "composed_p95": 1530816,
+        "sent_avg": 1458533,
+        "sent_p95": 1530816
       },
       "kernel_flushes": {
-        "count": 0,
-        "p50_ms": 0.0,
-        "p95_ms": 0.0,
-        "pixels_avg": 0
+        "count": 31,
+        "p50_ms": 0.75,
+        "p95_ms": 1.995,
+        "pixels_avg": 763190
       }
     }
   }

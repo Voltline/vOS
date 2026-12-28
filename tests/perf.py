@@ -185,12 +185,27 @@ def send_wheel(qmp_sock, direction, steps=10, capture=None):
         time.sleep(0.04)
 
 
+def settings_dock_pos(width=1280, height=800):
+    scale = 2 if (width >= 2560 and height >= 1600) else 1
+    return (width // 2 + 292 * scale, height - 46 * scale)
+
+
+def settings_titlebar_pos(width=1280, height=800):
+    scale = 2 if (width >= 2560 and height >= 1600) else 1
+    return (width // 2 - 195 * scale, max(40 * scale, height // 2 - 292 * scale))
+
+
+def menu_bar_pos(width=1280, height=800):
+    scale = 2 if (width >= 2560 and height >= 1600) else 1
+    return (40 * scale, 12 * scale)
+
+
 def drive_scenario(name, qmp_sock, width=1280, height=800, capture=None):
     scale = 2 if (width >= 2560 and height >= 1600) else 1
     cx, cy = width // 2, height // 2
     if name == "login_typing":
         send_type(qmp_sock, "abcdef1234", delay=0.05, capture=capture)
-        send_type(qmp_sock, "\b\b\b\b\b", delay=0.04, capture=capture)
+        send_type(qmp_sock, "\b" * 10, delay=0.04, capture=capture)
     elif name == "user_switch":
         send_pointer(qmp_sock, cx, cy, width, height)
         send_type(qmp_sock, "vos\n", delay=0.05, capture=capture)
@@ -201,16 +216,17 @@ def drive_scenario(name, qmp_sock, width=1280, height=800, capture=None):
         # let it settle so that the next scenarios measure themselves, not the reveal
         time.sleep(3.0)
     elif name == "window_drag":
-        p0 = (width * 39 // 100, height * 32 // 100)
-        p1 = (width * 59 // 100, height * 42 // 100)
+        p0 = settings_titlebar_pos(width, height)
+        p1 = (p0[0] + 225 * scale, p0[1] + 82 * scale)
         send_drag(qmp_sock, p0, p1, steps=14, capture=capture, width=width, height=height)
         send_drag(qmp_sock, p1, p0, steps=14, capture=capture, width=width, height=height)
     elif name == "menu_open":
-        send_click(qmp_sock, 110 * scale, 12 * scale, btn="left", width=width, height=height)
+        mx, my = menu_bar_pos(width, height)
+        send_click(qmp_sock, mx, my, btn="left", width=width, height=height)
         time.sleep(0.2)
         if capture:
             capture()
-        send_click(qmp_sock, cx, cy, btn="right", width=width, height=height)
+        send_click(qmp_sock, width - 120 * scale, cy, btn="right", width=width, height=height)
         time.sleep(0.2)
         if capture:
             capture()
@@ -308,6 +324,9 @@ def run_selftest():
 
         assert parse_size("2880x1800") == (2880, 1800)
         assert parse_size("1280x800") == (1280, 800)
+        assert settings_dock_pos(2880, 1800) == (2024, 1708)
+        assert settings_titlebar_pos(2880, 1800) == (1050, 316)
+        assert menu_bar_pos(2880, 1800) == (80, 24)
         # Simulated fish echo containing marker text and ANSI escapes must not confuse capture.
         sim_raw = (
             "\x1b[32mvtrace report /tmp/x --json; echo __PERF_END_PERF_JSON_END__\x1b[0m\r\n"
@@ -527,16 +546,14 @@ def main():
                     if not logged_in:
                         send_pointer(qmp_sock, width // 2, height // 2, width, height)
                         send_type(qmp_sock, "vos\n", delay=0.05)
-                        time.sleep(1.2)
+                        time.sleep(3.5)
                         logged_in = True
                 elif sc == "user_switch":
                     logged_in = True
                 if sc == "window_drag":
-                    con.run_and_capture(
-                        "su - vos -c 'VOS_DISPLAY=/run/vos-display /usr/bin/vclock >/dev/null 2>&1 &' ; sleep 0.8",
-                        marker="WIN_READY",
-                        timeout=15.0,
-                    )
+                    sx, sy = settings_dock_pos(width, height)
+                    send_click(qmp_sock, sx, sy, btn="left", width=width, height=height)
+                    time.sleep(1.2)
                 elif sc == "scroll_apps":
                     con.run_and_capture(
                         "su - vos -c 'VOS_DISPLAY=/run/vos-display /usr/bin/vterm >/dev/null 2>&1 &' ; sleep 0.8",
