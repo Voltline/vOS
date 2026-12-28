@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
@@ -45,6 +46,8 @@
 #define MAX_PATH     256
 #define MAX_LINE     1024
 #define MAX_REPLY    8192
+
+#define CTRL_MAX_FDS 4 // Descriptors a control message may carry, all of them thrown away
 
 #define CMD_LIST    1
 #define CMD_STATUS  2
@@ -1069,20 +1072,83 @@ static void send_reply(int reply_fd, uint32_t code, const char *text)
     close(reply_fd);
 }
 
+// What came with a control message and is not a command: descriptors, and out-of-line memory that
+// the kernel has mapped here. Anyone who may write to the control port can send them, so nothing
+// of it may be kept.
+static void drop_extras(struct port_msg *m, const int32_t *fds)
+{
+    for (uint32_t i = 0; i < m->nfds && i < CTRL_MAX_FDS; i++) {
+        if (fds[i] >= 0) {
+            close(fds[i]);
+        }
+    }
+    m->nfds = 0;
+    if (m->region_len > 0 && m->region != 0) {
+        munmap((void *)(uintptr_t)m->region, (size_t)m->region_len);
+        m->region = 0;
+        m->region_len = 0;
+    }
+    if (m->reply >= 0) {
+        close(m->reply);
+        m->reply = -1;
+    }
+}
+
+// Take a message off the control port. Returns CTRL_GOT with a command to serve, CTRL_DROPPED for
+// a message that was thrown away, and CTRL_NONE when the queue holds nothing. A message too large
+// for the buffer is read into the larger one and thrown away: left in the queue it would make
+// poll() report the port readable for ever, and launchd would spin on it.
+#define CTRL_GOT     0
+#define CTRL_DROPPED 1
+#define CTRL_NONE    2
+
+static int recv_ctrl(struct port_msg *req, char *buf, size_t cap, int32_t *fds)
+{
+    *req = port_msg_init(0, buf, 0);
+    req->capacity = (uint32_t)(cap - 1);
+    req->fds = (uint64_t)(uintptr_t)fds;
+    req->fd_capacity = CTRL_MAX_FDS;
+    if (port_recv(ctrl_fd, req, PORT_NONBLOCK, 0) == 0) {
+        return CTRL_GOT;
+    }
+    if (errno != EMSGSIZE) {
+        return CTRL_NONE;
+    }
+    static char waste[PORT_INLINE_MAX];
+    struct port_msg big = port_msg_init(0, waste, 0);
+    big.capacity = sizeof(waste);
+    big.fds = (uint64_t)(uintptr_t)fds;
+    big.fd_capacity = CTRL_MAX_FDS;
+    if (port_recv(ctrl_fd, &big, PORT_NONBLOCK, 0) == 0) {
+        drop_extras(&big, fds);
+    }
+    return CTRL_DROPPED;
+}
+
 static void handle_ctrl_messages(void)
 {
     for (int n = 0; n < 32; n++) {
         char req_buf[256];
-        struct port_msg req = port_msg_init(0, req_buf, 0);
-        req.capacity = sizeof(req_buf) - 1;
-        if (port_recv(ctrl_fd, &req, PORT_NONBLOCK, 0) != 0) {
+        int32_t req_fds[CTRL_MAX_FDS];
+        struct port_msg req;
+        int got = recv_ctrl(&req, req_buf, sizeof(req_buf), req_fds);
+        if (got == CTRL_NONE) {
             break;
+        }
+        if (got == CTRL_DROPPED) {
+            continue;
         }
         if (req.size >= sizeof(req_buf)) {
             req.size = sizeof(req_buf) - 1;
         }
         req_buf[req.size] = '\0';
         char *arg = trim(req_buf);
+        for (uint32_t i = 0; i < req.nfds && i < CTRL_MAX_FDS; i++) {
+            close(req_fds[i]); // A command carries no descriptors
+        }
+        if (req.region_len > 0 && req.region != 0) {
+            munmap((void *)(uintptr_t)req.region, (size_t)req.region_len);
+        }
 
         char reply[MAX_REPLY];
         reply[0] = '\0';
