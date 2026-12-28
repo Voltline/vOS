@@ -13,6 +13,7 @@ import proto;
 import text;
 import term;
 import menu;
+import i18n;
 import settings;
 
 extern "C" func vd_pty_spawn(program: string, rows: i32, cols: i32, pid: rawptr<i32>) -> i32;
@@ -74,6 +75,7 @@ func palette() -> vector<u32> {
 }
 
 class Vterm {
+    let tr: i18n.Catalog;           // the user's language
     let pad: int;       // around the cells, in pixels
     let conn: display.Connection;
     let win: display.Window;
@@ -470,14 +472,14 @@ class Vterm {
     }
 
     func open_context_menu(x: int, y: int) {
-        let copy = menu.item_key("Copy", "Ctrl+Shift+C", MENU_COPY);
-        if (!this.sel_on) { copy = menu.item_disabled("Copy", MENU_COPY); }
+        let copy = menu.item_key(this.tr.t("Copy"), "Ctrl+Shift+C", MENU_COPY);
+        if (!this.sel_on) { copy = menu.item_disabled(this.tr.t("Copy"), MENU_COPY); }
         this.ctx.open(this.win, x, y, [
             copy,
-            menu.item_key("Paste", "Ctrl+Shift+V", MENU_PASTE),
+            menu.item_key(this.tr.t("Paste"), "Ctrl+Shift+V", MENU_PASTE),
             menu.separator(),
-            menu.item("Clear", MENU_CLEAR),
-            menu.item("Reset", MENU_RESET),
+            menu.item(this.tr.t("Clear"), MENU_CLEAR),
+            menu.item(this.tr.t("Reset"), MENU_RESET),
         ]);
     }
 
@@ -921,6 +923,7 @@ func start() -> error {
         }
     }
     let v = new Vterm();
+    v.tr = i18n.load(os.env("HOME"));
     v.conn = try display.connect();
     defer v.conn.close();
     v.output = vector<byte>(65536, 0);
@@ -946,7 +949,7 @@ func start() -> error {
     v.t = new term.Terminal(cols, rows);
     v.win = try v.conn.create_window(cols * v.cw + 2 * v.pad, rows * v.chh + 2 * v.pad, "vterm");
     try v.win.set_scale(k);
-    try v.win.set_menus(MENUS);
+    try v.win.set_menus(v.tr.menus(MENUS));
     let _ = v.win.set_cursor(proto.CURSOR_TEXT);
     let pid: i32 = 0;
     let master: i32 = -1;

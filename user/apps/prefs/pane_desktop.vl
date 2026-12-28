@@ -81,13 +81,13 @@ pub class DesktopPane extends rows.Pane {
             let wp = this.wallpapers[i];
             cards.push(ui.view(func() -> kit.View {
                 let s = new pane_appearance.Swatch();
-                s.label = wp.name;
+                s.label = c.t(wp.name);
                 s.top = wp.top;
                 s.bot = wp.bot;
                 s.accent = wp.accent;
                 s.chosen = func() -> bool { return me.wallpaper.peek() == wp.path; };
                 s.choose = func() {
-                    if (c.save("wallpaper", wp.path, f"Wallpaper set to {wp.name}")) { me.wallpaper.set(wp.path); }
+                    if (c.save("wallpaper", wp.path, c.tr.f("Wallpaper set to %1", [c.t(wp.name)]))) { me.wallpaper.set(wp.path); }
                 };
                 return s;
             }).id(f"wallpaper {wp.path}").frame(height: 96).grow());
@@ -99,7 +99,7 @@ pub class DesktopPane extends rows.Pane {
             c.group([
                 c.slider_row("Size", this.dock, func() {
                     let v = me.dock_points();
-                    let _ = c.save("dock_size", f"{v}", f"Dock size set to {v} pt");
+                    let _ = c.save("dock_size", f"{v}", c.tr.f("Dock size set to %1 pt", [f"{v}"]));
                 }, low: "Small", high: "Large"),
                 c.switch_row("Magnification", this.magnify, func() {
                     let v = "0.00";

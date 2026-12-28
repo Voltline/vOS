@@ -17,6 +17,7 @@ import vector;
 import image;
 import settings;
 import theme;
+import i18n;
 
 const CTX_OPEN      = 1;
 const CTX_OPEN_EDIT = 2;
@@ -370,6 +371,7 @@ class Rect {
 }
 
 class FileManager {
+    let tr: i18n.Catalog;           // the user's language
     let conn: display.Connection;
     let vicons: vicon.Cache;        // file icons
     let home: string;
@@ -519,7 +521,7 @@ class FileManager {
         while (target.len() > 1 && ends_with(target, "/")) { target = target.substr(0, target.len() - 1); }
         let names, err = os.list_dir(target);
         if (err != nil) {
-            this.status_note = f"Cannot open {target}: {err}";
+            this.status_note = this.tr.f("Cannot open %1: %2", [f"{target}", f"{err}"]);
             return;
         }
         if (push_hist && this.cwd.len() > 0 && this.cwd != target) {
@@ -556,13 +558,13 @@ class FileManager {
             e.is_exec = st.is_file() && (st.mode & 73) != 0;
             e.size = st.size;
             e.mtime = st.mtime;
-            e.kind = file_kind_label(name, e.is_dir, link, e.is_exec);
+            e.kind = this.tr.t(file_kind_label(name, e.is_dir, link, e.is_exec));
             list.push(e);
         }
         this.all_entries = list;
         this.apply_filter_and_sort("");
         let title = base_name(target);
-        if (title == "/") { title = "Files - /"; } else { title = f"Files - {title}"; }
+        title = this.tr.t("Files") + " - " + title;
         let _ = this.win.set_title(title);
     }
 
@@ -576,7 +578,7 @@ class FileManager {
         }
         if (n < 0) {
             unsafe { free(ptr); }
-            this.status_note = f"Cannot list {label}";
+            this.status_note = this.tr.f("Cannot list %1", [f"{label}"]);
             return;
         }
         let text_out = "";
@@ -598,7 +600,7 @@ class FileManager {
         this.scroll = 0;
         this.selected = -1;
         this.last_click_idx = -1;
-        this.status_note = "Sandboxed";
+        this.status_note = this.tr.t("Sandboxed");
         this.ql_open = false;
         let names = text_out.split("\n");
         let list: vector<Entry> = [];
@@ -623,13 +625,13 @@ class FileManager {
             e.is_exec = false;
             e.size = sz;
             e.mtime = mt;
-            e.kind = file_kind_label(name, e.is_dir, e.is_link, false);
+            e.kind = this.tr.t(file_kind_label(name, e.is_dir, e.is_link, false));
             list.push(e);
         }
         this.all_entries = list;
         this.apply_filter_and_sort("");
         let title = base_name(label);
-        if (title == "/") { title = "Files - /"; } else { title = f"Files - {title}"; }
+        title = this.tr.t("Files") + " - " + title;
         let _ = this.win.set_title(title);
     }
 
@@ -641,12 +643,12 @@ class FileManager {
                 let sub_fd = -1;
                 unsafe { sub_fd = int(vos_cap_openat_dir(i32(this.cur_dir_fd), e.name)); }
                 if (sub_fd < 0) {
-                    this.status_note = f"Cannot open {e.name}";
+                    this.status_note = this.tr.f("Cannot open %1", [f"{e.name}"]);
                 } else {
                     this.load_cap_dir(sub_fd, e.path, true);
                 }
             } else {
-                this.status_note = "Sandboxed: external launch disabled";
+                this.status_note = this.tr.t("Sandboxed: external launch disabled");
             }
             return;
         }
@@ -656,9 +658,9 @@ class FileManager {
             let err = berr;
             if (err == nil) { err = bundle.launch(b, vector<string>()); }
             if (err != nil) {
-                this.status_note = f"Launch failed: {err}";
+                this.status_note = this.tr.f("Launch failed: %1", [f"{err}"]);
             } else {
-                this.status_note = f"Opened {b.name}";
+                this.status_note = this.tr.f("Opened %1", [f"{b.name}"]);
             }
             return;
         }
@@ -670,18 +672,18 @@ class FileManager {
             let pid: i32 = 0;
             unsafe { pid = vos_cap_spawn_vview_fd(e.path, e.name); }
             if (pid < 0) {
-                this.status_note = f"Launch failed: {e.name}";
+                this.status_note = this.tr.f("Launch failed: %1", [f"{e.name}"]);
             } else {
-                this.status_note = f"Opened {e.name}";
+                this.status_note = this.tr.f("Opened %1", [f"{e.name}"]);
             }
             return;
         }
         let cmd = ["vterm", "-e", "vim", e.path];
         let _, err = os.start(cmd, nil, nil);
         if (err != nil) {
-            this.status_note = f"Launch failed: {err}";
+            this.status_note = this.tr.f("Launch failed: %1", [f"{err}"]);
         } else {
-            this.status_note = f"Opened {e.name}";
+            this.status_note = this.tr.f("Opened %1", [f"{e.name}"]);
         }
     }
 
@@ -777,7 +779,7 @@ class FileManager {
         this.ql_lines = vector<string>();
         this.ql_scroll = 0;
         if (e.is_dir) {
-            this.ql_meta = f"Folder  |  {fmt_mtime(e.mtime)}";
+            this.ql_meta = this.tr.t("Folder") + f"  |  {fmt_mtime(e.mtime)}";
             return;
         }
         this.ql_meta = f"{e.kind}  |  {fmt_size(e.size)}  |  {fmt_mtime(e.mtime)}";
@@ -794,12 +796,12 @@ class FileManager {
                     return;
                 }
             }
-            this.ql_lines.push("(Unable to decode image preview)");
+            this.ql_lines.push(this.tr.t("(Unable to decode image preview)"));
             return;
         }
         let bytes, berr = this.read_entry_bytes(e, 65536);
         if (berr != nil) {
-            this.ql_lines.push(f"(Cannot read file: {berr})");
+            this.ql_lines.push(this.tr.f("(Cannot read file: %1)", [f"{berr}"]));
             return;
         }
         let probe = imin(512, bytes.len());
@@ -808,7 +810,7 @@ class FileManager {
             if (int(bytes[i]) == 0) { is_bin = true; break; }
         }
         if (is_bin) {
-            this.ql_lines.push("(Binary file — no text preview)");
+            this.ql_lines.push(this.tr.t("(Binary file — no text preview)"));
             return;
         }
         let txt = string(bytes.span());
@@ -940,11 +942,12 @@ class FileManager {
             else { err = copy_tree(src, dest); }
             if (err != nil) { failed = f"{err}"; } else { done += 1; }
         }
-        let verb = "Copied";
-        if (action == proto.DND_MOVE) { verb = "Moved"; }
-        if (failed != "") { this.status_note = f"{verb} {done}; {failed}"; }
-        else if (done == 1) { this.status_note = f"{verb} 1 item to {base_name(dir)}"; }
-        else { this.status_note = f"{verb} {done} items to {base_name(dir)}"; }
+        let moved = action == proto.DND_MOVE;
+        if (failed != "") {
+            if (moved) { this.status_note = this.tr.f("Moved %1; %2", [f"{done}", this.tr.t(failed)]); }
+            else { this.status_note = this.tr.f("Copied %1; %2", [f"{done}", this.tr.t(failed)]); }
+        } else if (moved) { this.status_note = this.tr.f("Moved %1 items to %2", [f"{done}", base_name(dir)]); }
+        else { this.status_note = this.tr.f("Copied %1 items to %2", [f"{done}", base_name(dir)]); }
         if (done > 0 && dir == this.cwd) { this.reload(); }
         return done > 0;
     }
@@ -1046,7 +1049,7 @@ class FileManager {
     func draw_sidebar(c: paint.Canvas, h: int) {
         c.round_rect(0, 0, SIDEBAR_W, h, 0.0, COL_SIDEBAR, 255);
         c.round_rect(SIDEBAR_W - 1, 0, 1, h, 0.0, COL_BORDER, 255);
-        let _ = c.text(this.small, 14, 14, COL_MUTED, 255, "FAVORITES");
+        let _ = c.text(this.small, 14, 14, COL_MUTED, 255, this.tr.t("FAVORITES"));
         let y = 38;
         for (let i = 0; i < this.favorites.len(); i += 1) {
             let fav = this.favorites[i];
@@ -1094,7 +1097,7 @@ class FileManager {
             let _ = this.draw_sym(c, "search", mid_x + 9, 13, 13, u32(0xff5c5c66));
             let sshow = this.search_query;
             let sfg = COL_TEXT;
-            if (sshow.len() == 0) { sshow = "Search..."; sfg = COL_MUTED; }
+            if (sshow.len() == 0) { sshow = this.tr.t("Search..."); sfg = COL_MUTED; }
             let ty = 8 + (24 - c.line_height(this.small)) / 2;
             let _ = c.text(this.small, mid_x + 27, ty, sfg, 255, trunc_text(c, this.small, sshow, box_w - 36));
         } else {
@@ -1105,8 +1108,8 @@ class FileManager {
         }
 
         let view_sym = "grid";
-        let view_fb = "Icon";
-        if (this.icon_view) { view_sym = "list"; view_fb = "List"; }
+        let view_fb = this.tr.t("Icon");
+        if (this.icon_view) { view_sym = "list"; view_fb = this.tr.t("List"); }
         this.draw_sym_button(c, this.btn_view, view_sym, view_fb, false, true);
         let hid_sym = "eye-off";
         if (this.show_hidden) { hid_sym = "eye"; }
@@ -1220,7 +1223,7 @@ class FileManager {
         let chev = "chevron-down";
         if (this.sort_asc) { chev = "chevron-up"; }
         let hcol = [cx + 38, size_x, kind_x, date_x];
-        let hlbl = ["Name", "Size", "Kind", "Date Modified"];
+        let hlbl = [this.tr.t("Name"), this.tr.t("Size"), this.tr.t("Kind"), this.tr.t("Date Modified")];
         for (let col = 0; col < 4; col += 1) {
             let fg = COL_MUTED;
             if (this.sort_col == col) { fg = COL_TEXT; }
@@ -1273,11 +1276,11 @@ class FileManager {
         let sy = h - STATUS_H;
         c.round_rect(SIDEBAR_W, sy, w - SIDEBAR_W, STATUS_H, 0.0, COL_TOOLBAR, 255);
         c.round_rect(SIDEBAR_W, sy, w - SIDEBAR_W, 1, 0.0, COL_BORDER, 255);
-        let msg = f"{this.entries.len()} items";
-        if (this.entries.len() == 1) { msg = "1 item"; }
+        let msg = this.tr.f("%1 items", [f"{this.entries.len()}"]);
+        if (this.entries.len() == 1) { msg = this.tr.t("1 item"); }
         if (this.selected >= 0 && this.selected < this.entries.len()) {
             let e = this.entries[this.selected];
-            if (e.is_dir) { msg = f"{msg}  -  {e.name} (Folder)"; }
+            if (e.is_dir) { msg = f"{msg}  -  {e.name} (" + this.tr.t("Folder") + ")"; }
             else { msg = f"{msg}  -  {e.name} ({fmt_size(e.size)}, {e.kind})"; }
         }
         if (this.status_note.len() > 0) {
@@ -1640,10 +1643,12 @@ func start() -> error {
     let k = conn.scale;
     let win_w = imin(DEFAULT_W * k, imax(MIN_W * k, conn.width - 80 * k));
     let win_h = imin(DEFAULT_H * k, imax(MIN_H * k, conn.height - 120 * k));
-    let win = try conn.create_window(win_w, win_h, "Files");
+    let tr = i18n.load(os.env("HOME"));
+    let win = try conn.create_window(win_w, win_h, tr.t("Files"));
     try win.set_scale(k);
 
     let fm = new FileManager();
+    fm.tr = tr;
     fm.vicons = new vicon.Cache();
     fm.home = os.env("HOME");
     fm.conn = conn;
@@ -1654,11 +1659,11 @@ func start() -> error {
     fm.small = try text.open(text.SANS, 11 * k);
     fm.mono = try text.open(text.MONO, 12 * k);
     fm.favorites = [
-        new Favorite("Home", home),
-        new Favorite("Root", "/"),
-        new Favorite("Temp", "/tmp"),
-        new Favorite("Config", "/etc"),
-        new Favorite("Wallpapers", "/usr/share/vos/wallpapers"),
+        new Favorite(tr.t("Home"), home),
+        new Favorite(tr.t("Root"), "/"),
+        new Favorite(tr.t("Temp"), "/tmp"),
+        new Favorite(tr.t("Config"), "/etc"),
+        new Favorite(tr.t("Wallpapers"), "/usr/share/vos/wallpapers"),
     ];
     fm.cwd = "";
     fm.history = [];
@@ -1817,7 +1822,7 @@ func start() -> error {
                             unsafe { let _ = vos_cap_spawn_vview_fd(e.path, e.name); }
                         } else if (cid == CTX_COPY_PATH && fm.selected >= 0) {
                             let _ = conn.set_clipboard(fm.entries[fm.selected].path);
-                            fm.status_note = "Path copied";
+                            fm.status_note = fm.tr.t("Path copied");
                             dirty = true;
                         } else if (cid == CTX_TOGGLE_VIEW) {
                             fm.icon_view = !fm.icon_view; fm.clamp_scroll(); scroll_anim.snap(f64(fm.scroll)); dirty = true;
@@ -1835,18 +1840,18 @@ func start() -> error {
                         if (idx >= 0) {
                             fm.selected = idx;
                             dirty = true;
-                            items.push(menu.item("Open", CTX_OPEN));
+                            items.push(menu.item(fm.tr.t("Open"), CTX_OPEN));
                             if (!fm.entries[idx].is_dir) {
-                                items.push(menu.item("Open in vedit", CTX_OPEN_EDIT));
-                                if (fm.entries[idx].is_img) { items.push(menu.item("Open in vview", CTX_OPEN_VIEW)); }
+                                items.push(menu.item(fm.tr.t("Open in vedit"), CTX_OPEN_EDIT));
+                                if (fm.entries[idx].is_img) { items.push(menu.item(fm.tr.t("Open in vview"), CTX_OPEN_VIEW)); }
                             }
                             items.push(menu.separator());
-                            items.push(menu.item("Copy Path", CTX_COPY_PATH));
+                            items.push(menu.item(fm.tr.t("Copy Path"), CTX_COPY_PATH));
                         } else {
-                            items.push(menu.item("Toggle Icon / List View", CTX_TOGGLE_VIEW));
-                            items.push(menu.item("Show / Hide Hidden Files", CTX_TOGGLE_HIDDEN));
+                            items.push(menu.item(fm.tr.t("Toggle Icon / List View"), CTX_TOGGLE_VIEW));
+                            items.push(menu.item(fm.tr.t("Show / Hide Hidden Files"), CTX_TOGGLE_HIDDEN));
                             items.push(menu.separator());
-                            items.push(menu.item("Open Terminal", CTX_OPEN_TERM));
+                            items.push(menu.item(fm.tr.t("Open Terminal"), CTX_OPEN_TERM));
                         }
                         ctx.open(win, x, y, items);
                     } else if (button == proto.BTN_LEFT && pressed) {

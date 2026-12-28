@@ -25,6 +25,7 @@ import text;
 import paint;
 import settings;
 import anim;
+import i18n;
 import menu;
 import vicon;
 import theme;
@@ -272,6 +273,7 @@ class Shell {
     let alert_hot: int;
     let alert_down: int;            // the button pressed, until its release
     let banners: vector<Banner>;    // the notifications on screen, top first
+    let tr: i18n.Catalog;           // the user's language: read again when the settings change
     let notes: vector<Note>;        // the notification centre's, oldest first
     let unread: bool;               // some came since the centre was last opened: a dot by the clock
     let centre: display.Window;     // the open centre, else nil
@@ -506,9 +508,9 @@ class Shell {
     func label_of(app: string) -> string {
         if (app == "vshell") { return "vOS"; }     // its About window
         for item in this.pinned {
-            if (item.app_id == app) { return item.label; }
+            if (item.app_id == app) { return this.tr.t(item.label); }
         }
-        if (app.len() == 0) { return "Untitled"; }
+        if (app.len() == 0) { return this.tr.t("Untitled"); }
         return app.substr(0, 1).to_upper() + app.substr(1, app.len() - 1);
     }
 
@@ -845,21 +847,21 @@ class Shell {
         let item = this.items[i];
         let mine = this.windows_of(item.app_id);
         let items: vector<menu.MenuItem> = [];
-        if (item.command.len() > 0) { items.push(menu.item("New Window", CTX_NEW_WINDOW)); }
+        if (item.command.len() > 0) { items.push(menu.item(this.tr.t("New Window"), CTX_NEW_WINDOW)); }
         if (mine.len() > 0) {
             let all_min = true;
             for t in mine {
                 if ((t.state & proto.TOPLEVEL_MINIMIZED) == 0) { all_min = false; }
             }
-            if (all_min) { items.push(menu.item("Restore", CTX_SHOW)); }
-            else { items.push(menu.item("Show", CTX_SHOW)); }
+            if (all_min) { items.push(menu.item(this.tr.t("Restore"), CTX_SHOW)); }
+            else { items.push(menu.item(this.tr.t("Show"), CTX_SHOW)); }
         }
         items.push(menu.separator());
-        if (item.pinned) { items.push(menu.item("Remove from Dock", CTX_REMOVE)); }
-        else { items.push(menu.item("Keep in Dock", CTX_KEEP)); }
+        if (item.pinned) { items.push(menu.item(this.tr.t("Remove from Dock"), CTX_REMOVE)); }
+        else { items.push(menu.item(this.tr.t("Keep in Dock"), CTX_KEEP)); }
         if (mine.len() > 0) {
             items.push(menu.separator());
-            items.push(menu.item("Quit", CTX_QUIT));
+            items.push(menu.item(this.tr.t("Quit"), CTX_QUIT));
         }
         this.ctx_item = item;
         this.ctx.open(this.dock, x, y, items);
@@ -870,12 +872,12 @@ class Shell {
         this.close_popup();
         this.ctx_item = nil;
         let items: vector<menu.MenuItem> = [
-            menu.item("New Folder", CTX_NEW_FOLDER),
+            menu.item(this.tr.t("New Folder"), CTX_NEW_FOLDER),
             menu.separator(),
-            menu.item("Change Wallpaper\xe2\x80\xa6", CTX_WALLPAPER),
-            menu.item("Display Settings\xe2\x80\xa6", CTX_DISPLAY),
+            menu.item(this.tr.t("Change Wallpaper\xe2\x80\xa6"), CTX_WALLPAPER),
+            menu.item(this.tr.t("Display Settings\xe2\x80\xa6"), CTX_DISPLAY),
             menu.separator(),
-            menu.item("Open Terminal", CTX_TERMINAL)];
+            menu.item(this.tr.t("Open Terminal"), CTX_TERMINAL)];
         this.ctx.open(this.bar, x, y, items);
     }
 
@@ -883,7 +885,7 @@ class Shell {
         let item = this.ctx_item;
         if (id < 0) { return; }
         this.ctx_item = nil;
-        if (id == CTX_NEW_FOLDER) { new_folder(); }
+        if (id == CTX_NEW_FOLDER) { new_folder(this.tr); }
         else if (id == CTX_WALLPAPER) { start_program(["vprefs", "--pane", "wallpaper"]); }
         else if (id == CTX_DISPLAY) { start_program(["vprefs", "--pane", "display"]); }
         else if (id == CTX_TERMINAL) { start_program(["vterm"]); }
@@ -1216,7 +1218,7 @@ class Shell {
         let k = this.conn.scale;
         let w = 280;
         let h = 170;
-        let win = try this.conn.create_window(w * k, h * k, "About vOS");
+        let win = try this.conn.create_window(w * k, h * k, this.tr.t("About vOS"));
         try win.set_scale(k);
         let c = this.canvas(w, h);
         c.clear(u32(0xfff3f3f5));
@@ -1225,9 +1227,9 @@ class Shell {
         c.line(f64(w / 2), 58.0, f64(w / 2) + 13.0, 34.0, 6.0, u32(0xececee), 255);
         let title = "vOS";
         let _ = c.text(this.bold, (w - c.text_width(this.bold, title)) / 2, 88, INK, 255, title);
-        let line1 = "A POSIX system written in C and vLang";
+        let line1 = this.tr.t("A POSIX system written in C and vLang");
         let _ = c.text(this.sans, (w - c.text_width(this.sans, line1)) / 2, 112, u32(0x55575c), 255, line1);
-        let line2 = "RISC-V 64 and AArch64";
+        let line2 = this.tr.t("RISC-V 64 and AArch64");
         let _ = c.text(this.sans, (w - c.text_width(this.sans, line2)) / 2, 132, u32(0x55575c), 255, line2);
         win.pixels().span().copy_from(c.px.span());
         try win.present();
@@ -1263,7 +1265,7 @@ class Shell {
         let y = ALERT_H - 16 - ALERT_BTN_H;
         let close_w = 0;
         if (this.alert_offers_close()) {
-            close_w = this.bold.width(f"Close {this.alert_name}") / this.conn.scale + 28;
+            close_w = this.bold.width(this.tr.f("Close %1", [this.alert_name])) / this.conn.scale + 28;
         }
         let other_w = this.sans.width(this.alert_dismiss_label()) / this.conn.scale + 28;
         if (other_w < 84) { other_w = 84; }
@@ -1274,8 +1276,8 @@ class Shell {
     }
 
     func alert_dismiss_label() -> string {
-        if (this.alert_offers_close()) { return "Not Now"; }
-        return "OK";
+        if (this.alert_offers_close()) { return this.tr.t("Not Now"); }
+        return this.tr.t("OK");
     }
 
     func alert_button_at(x: int, y: int) -> int {
@@ -1300,14 +1302,14 @@ class Shell {
             c.fill(39 + i * 8, 31, 3, 5, u32(0xffffffff));
             c.fill(39 + i * 8, 60, 3, 5, u32(0xffffffff));
         }
-        let title = "Your system is running low on memory";
-        if (this.alert_level >= 2) { title = "Your system is out of memory"; }
+        let title = this.tr.t("Your system is running low on memory");
+        if (this.alert_level >= 2) { title = this.tr.t("Your system is out of memory"); }
         let _ = c.text(this.bold, 88, 24, INK, 255, title);
         let grey = u32(0x5c5c66);
-        let free = f"{this.alert_avail_kb / 1024} MB of {this.alert_total_kb / 1024} MB is free.";
-        let body = f"Close programs you do not need. {free}";
+        let free = this.tr.f("%1 MB of %2 MB is free.", [f"{this.alert_avail_kb / 1024}", f"{this.alert_total_kb / 1024}"]);
+        let body = this.tr.f("Close programs you do not need. %1", [free]);
         if (this.alert_offers_close()) {
-            body = f"{this.alert_name} is using {this.alert_rss_kb / 1024} MB. Closing it frees that memory; anything it has not saved is lost. {free}";
+            body = this.tr.f("%1 is using %2 MB. Closing it frees that memory; anything it has not saved is lost. %3", [this.alert_name, f"{this.alert_rss_kb / 1024}", free]);
         }
         let y = 46;
         for l in this.wrap(c, this.sans, body, w - 88 - 20) {
@@ -1320,7 +1322,7 @@ class Shell {
             let primary = (i == ALERT_CLOSE) || !this.alert_offers_close();
             let label = this.alert_dismiss_label();
             let font = this.sans;
-            if (i == ALERT_CLOSE) { label = f"Close {this.alert_name}"; font = this.bold; }
+            if (i == ALERT_CLOSE) { label = this.tr.f("Close %1", [this.alert_name]); font = this.bold; }
             let fill = u32(0xffffff);
             let ink = INK;
             if (primary) { fill = ACCENT; ink = u32(0xffffff); }
@@ -1427,9 +1429,9 @@ class Shell {
     // How long ago, for a row: "now", "5m ago", "2h ago", else the time of day
     func ago(n: Note) -> string {
         let s = int(this.now_s() - n.at_s);
-        if (s < 60) { return "now"; }
-        if (s < 3600) { return f"{s / 60}m ago"; }
-        if (s < 6 * 3600) { return f"{s / 3600}h ago"; }
+        if (s < 60) { return this.tr.t("now"); }
+        if (s < 3600) { return this.tr.f("%1m ago", [f"{s / 60}"]); }
+        if (s < 6 * 3600) { return this.tr.f("%1h ago", [f"{s / 3600}"]); }
         return std.format_time(n.wall, "%H:%M");
     }
 
@@ -1454,9 +1456,9 @@ class Shell {
             c.round_rect(1, 1, w - 2, h - 2, theme.concentric(r, 1.0), u32(0xf6f6f8), 214);
         }
         let hy = (CENTRE_HEAD - c.line_height(this.bold)) / 2 + 2;
-        let _ = c.text(this.bold, 14, hy, ink, 255, "Notifications");
+        let _ = c.text(this.bold, 14, hy, ink, 255, this.tr.t("Notifications"));
         if (this.notes.len() > 0) {
-            let label = "Clear All";
+            let label = this.tr.t("Clear All");
             let lw = c.text_width(this.sans, label);
             let lx = w - 14 - lw;
             if (this.centre_hover == CENTRE_CLEAR) {
@@ -1464,7 +1466,7 @@ class Shell {
             }
             let _ = c.text(this.sans, lx, hy, ACCENT, 255, label);
         } else {
-            let e = "No Notifications";
+            let e = this.tr.t("No Notifications");
             let _ = c.text(this.sans, (w - c.text_width(this.sans, e)) / 2, CENTRE_HEAD + (CENTRE_EMPTY - 10 - c.line_height(this.sans)) / 2, grey, 255, e);
         }
         let shown = min(this.notes.len() - this.centre_top, this.centre_rows_max());
@@ -1638,8 +1640,8 @@ class Shell {
 
     // The name to show for a program: its Dock label when it has one ("Terminal" for vterm)
     func app_label(app: string) -> string {
-        for it in this.pinned { if (it.app_id == app && it.label.len() > 0) { return it.label; } }
-        for it in this.items { if (it.app_id == app && it.label.len() > 0) { return it.label; } }
+        for it in this.pinned { if (it.app_id == app && it.label.len() > 0) { return this.tr.t(it.label); } }
+        for it in this.items { if (it.app_id == app && it.label.len() > 0) { return this.tr.t(it.label); } }
         return app;
     }
 
@@ -1677,7 +1679,7 @@ class Shell {
         }
         let tx = BANNER_PAD + BANNER_ICON + 10;
         let tw = w - tx - 16;
-        let when = "now";
+        let when = this.tr.t("now");
         let ww = c.text_width(this.sans, when);
         let _ = c.text(this.sans, w - 16 - ww, 10, grey, 255, when);
         let _ = c.text(this.sans, tx, 10, grey, 255, this.fit(c, this.sans, this.app_label(b.app), tw - ww - 8));
@@ -1762,7 +1764,7 @@ class Shell {
         c.round_rect(14, 6, 14, 14, theme.icon_corner(14.0), INK, 230);
         c.line(17.5, 10.0, 21.0, 16.5, 2.0, u32(0xf2f2f4), 255);
         c.line(21.0, 16.5, 24.5, 10.0, 2.0, u32(0xf2f2f4), 255);
-        let app = "Desktop";
+        let app = this.tr.t("Desktop");
         for h in this.windows.keys() {
             if ((this.windows[h].state & proto.TOPLEVEL_FOCUSED) != 0) { app = this.label_of(this.windows[h].app_id); }
         }
@@ -1772,9 +1774,9 @@ class Shell {
         this.menu_owner = this.focused_handle();
         let system = new Menu();
         system.title = "";
-        system.items = [menu_item("About vOS", SYS_ABOUT), menu_item("", -1), menu_item("Lock Screen", SYS_LOCK),
-                        menu_item("Switch User\xe2\x80\xa6", SYS_SWITCH), menu_item("Log Out", SYS_LOG_OUT), menu_item("", -1),
-                        menu_item("Restart", SYS_RESTART), menu_item("Shut Down", SYS_SHUT_DOWN)];
+        system.items = [menu_item(this.tr.t("About vOS"), SYS_ABOUT), menu_item("", -1), menu_item(this.tr.t("Lock Screen"), SYS_LOCK),
+                        menu_item(this.tr.t("Switch User\xe2\x80\xa6"), SYS_SWITCH), menu_item(this.tr.t("Log Out"), SYS_LOG_OUT), menu_item("", -1),
+                        menu_item(this.tr.t("Restart"), SYS_RESTART), menu_item(this.tr.t("Shut Down"), SYS_SHUT_DOWN)];
         system.x = 6;
         system.w = 30;
         this.menus = [system];
@@ -1795,7 +1797,7 @@ class Shell {
         }
         let now = std.time();
         this.minute = now / 60;
-        let clock = std.format_time(now, "%a %b %e  %H:%M");
+        let clock = this.tr.clock(now, false);
         this.clock_x = w - 14 - c.text_width(this.sans, clock);
         if (this.centre != nil) {
             c.round_rect(this.clock_x - 8, 3, w - this.clock_x - 6 + 8, BAR_H - 6, theme.CAPSULE, u32(0x000000), 36);
@@ -1909,14 +1911,15 @@ class Shell {
         }
         if (tip >= 0 && tip < this.items.len()) {
             let item = this.items[tip];
-            let tw = c.text_width(this.sans, item.label) + 18;
+            let tip = this.tr.t(item.label);
+            let tw = c.text_width(this.sans, tip) + 18;
             let th = 22;
             let tx = int(item.lx + item.ls * 0.5) - tw / 2;
             if (tx < 2) { tx = 2; }
             if (tx + tw > w - 2) { tx = w - 2 - tw; }
             let ty = max(2, int(base - item.ls) - th - 6);
             c.round_rect(tx, ty, tw, th, theme.CAPSULE, u32(0x222226), 195);
-            let _ = c.text(this.sans, tx + 9, ty + (th - c.line_height(this.sans)) / 2, u32(0xffffff), 245, item.label);
+            let _ = c.text(this.sans, tx + 9, ty + (th - c.line_height(this.sans)) / 2, u32(0xffffff), 245, tip);
         }
         if (!c.borrowed) { this.dock.pixels().span().copy_from(c.px.span()); }
         return this.dock.present();
@@ -1975,6 +1978,12 @@ class Shell {
                             if (!scale_changed) { let _ = this.reload_icon_fonts(); }
                         }
                         this.reduce_motion = settings.parse_bool(conf["reduce_motion"], false);
+                        let lang = i18n.language_of(conf);
+                        if (lang != this.tr.language) {
+                            this.tr = i18n.for_language(lang);
+                            this.close_centre();
+                            this.ctx.close();
+                        }
                         let dark = dark_appearance(conf);
                         if (dark != this.dark) {
                             this.dark = dark;
@@ -2176,14 +2185,14 @@ func start_program(args: vector<string>) {
 
 // Makes "untitled folder" (or "untitled folder 2", 3, ...) on the Desktop, or in the home
 // directory when there is no Desktop folder
-func new_folder() {
+func new_folder(tr: i18n.Catalog) {
     let home = os.env("HOME");
     if (home.len() == 0) { home = "/"; }
     let dir = home + "/Desktop";
     if (!os.is_dir(dir)) { dir = home; }
     for (let n = 1; n < 1000; n += 1) {
-        let name = "untitled folder";
-        if (n > 1) { name = f"untitled folder {n}"; }
+        let name = tr.t("untitled folder");
+        if (n > 1) { name = tr.f("untitled folder %1", [f"{n}"]); }
         let path = dir + "/" + name;
         if (os.exists(path)) { continue; }
         let err = os.mkdir(path);
@@ -2431,6 +2440,7 @@ func start() -> error {
     s.timezone = "";
     let _ = s.sync_timezone();
     let conf = settings.load(os.env("HOME"));
+    s.tr = i18n.for_language(i18n.language_of(conf));
     s.reduce_motion = settings.parse_bool(conf["reduce_motion"], false);
     s.vicons = new vicon.Cache();
     s.dark = dark_appearance(conf);

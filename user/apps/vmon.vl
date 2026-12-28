@@ -10,6 +10,7 @@ import proto;
 import text;
 import paint;
 import theme;
+import i18n;
 
 const DEFAULT_W = 740;
 const DEFAULT_H = 500;
@@ -184,6 +185,7 @@ class CpuSample {
 }
 
 class Monitor {
+    let tr: i18n.Catalog;           // the user's language
     let conn: display.Connection;
     let win: display.Window;
     let title_font: text.Font;
@@ -490,8 +492,8 @@ class Monitor {
     func draw_header(c: paint.Canvas, w: int) {
         c.round_rect(0, 0, w, HEADER_H, 0.0, COL_HEADER, 255);
         c.round_rect(0, HEADER_H - 1, w, 1, 0.0, COL_BORDER, 255);
-        let _ = c.text(this.title_font, 18, 10, COL_TEXT, 255, "Activity Monitor");
-        let sub = f"Up {fmt_uptime(this.uptime_sec)}  |  Load {this.load_str}  |  {this.procs.len()} procs";
+        let _ = c.text(this.title_font, 18, 10, COL_TEXT, 255, this.tr.t("Activity Monitor"));
+        let sub = this.tr.f("Up %1  |  Load %2  |  %3 procs", [fmt_uptime(this.uptime_sec), this.load_str, f"{this.procs.len()}"]);
         let _ = c.text(this.small, 18, 32, COL_MUTED, 255, trunc_text(c, this.small, sub, w - SEG_W - 40));
 
         // 3-tab segmented control
@@ -503,7 +505,7 @@ class Monitor {
         let sy = (HEADER_H - sh) / 2;
         let sr = theme.capsule(f64(sh));
         c.round_rect(sx, sy, sw, sh, sr, COL_SEG_BG, 255);
-        let labels = ["Overview", "Processes", "Kernel"];
+        let labels = [this.tr.t("Overview"), this.tr.t("Processes"), this.tr.t("Kernel")];
         let tw = (sw - 4) / 3;
         for (let i = 0; i < 3; i += 1) {
             let tx = sx + 2 + i * tw;
@@ -529,7 +531,7 @@ class Monitor {
 
         // Card 1: CPU Activity
         this.draw_card(c, x0, y0, cw, ch);
-        let _ = c.text(this.bold, x0 + 14, y0 + 12, COL_TEXT, 255, "CPU Activity");
+        let _ = c.text(this.bold, x0 + 14, y0 + 12, COL_TEXT, 255, this.tr.t("CPU Activity"));
         let cpu_s = f"{this.cpu_pct}%";
         let _ = c.text(this.title_font, x0 + cw - 14 - c.text_width(this.title_font, cpu_s), y0 + 10, COL_BLUE, 255, cpu_s);
         let cores = imin(this.core_pcts.len(), 4);
@@ -549,7 +551,7 @@ class Monitor {
 
         // Card 2: Memory & Page Cache
         this.draw_card(c, x1, y0, cw, ch);
-        let _ = c.text(this.bold, x1 + 14, y0 + 12, COL_TEXT, 255, "Memory & Cache");
+        let _ = c.text(this.bold, x1 + 14, y0 + 12, COL_TEXT, 255, this.tr.t("Memory & Cache"));
         let mem_s = f"{fmt_mib(this.mem_used_kb)} / {fmt_mib(this.mem_total_kb)}";
         let _ = c.text(this.small, x1 + cw - 14 - c.text_width(this.small, mem_s), y0 + 13, COL_TEXT, 255, mem_s);
         // Stacked bar: Active (blue) + Page Cache (teal) + Free (gray)
@@ -567,14 +569,14 @@ class Monitor {
         if (used_w > 0) {
             c.round_rect(x1 + 14, y0 + 36, imin(sbw, imax(6, used_w)), 12, 6.0, COL_BLUE, 255);
         }
-        let leg = f"Active {fmt_mib(this.mem_used_kb)}   Cache {fmt_mib(this.mem_cache_kb)}   Free {fmt_mib(this.mem_free_kb)}";
+        let leg = this.tr.f("Active %1   Cache %2   Free %3", [fmt_mib(this.mem_used_kb), fmt_mib(this.mem_cache_kb), fmt_mib(this.mem_free_kb)]);
         let _ = c.text(this.small, x1 + 14, y0 + 54, COL_MUTED, 255, trunc_text(c, this.small, leg, cw - 28));
         let mc_y = y0 + 74;
         this.draw_chart(c, x1 + 12, mc_y, cw - 24, imax(40, y0 + ch - 12 - mc_y), this.mem_hist, 100, COL_BLUE, this.cache_hist, COL_TEAL);
 
         // Card 3: Disk & VFS I/O
         this.draw_card(c, x0, y1, cw, ch);
-        let _ = c.text(this.bold, x0 + 14, y1 + 12, COL_TEXT, 255, "Disk & VFS I/O");
+        let _ = c.text(this.bold, x0 + 14, y1 + 12, COL_TEXT, 255, this.tr.t("Disk & VFS I/O"));
         let rate_s = f"R {fmt_rate(this.read_kbps)}  W {fmt_rate(this.write_kbps)}";
         let _ = c.text(this.small, x0 + cw - 14 - c.text_width(this.small, rate_s), y1 + 13, COL_ORANGE, 255, rate_s);
         let chits = kv_get(this.fs_kv, "cache_hits");
@@ -590,8 +592,8 @@ class Monitor {
 
         // Card 4: Top Processes
         this.draw_card(c, x1, y1, cw, ch);
-        let _ = c.text(this.bold, x1 + 14, y1 + 12, COL_TEXT, 255, "Top Processes");
-        let lnk = "All ->";
+        let _ = c.text(this.bold, x1 + 14, y1 + 12, COL_TEXT, 255, this.tr.t("Top Processes"));
+        let lnk = this.tr.t("All ->");
         let _ = c.text(this.medium, x1 + cw - 14 - c.text_width(this.medium, lnk), y1 + 12, COL_BLUE, 255, lnk);
         let max_rss: i64 = 1024;
         if (this.procs.len() > 0 && this.procs[0].rss_kb > max_rss) { max_rss = this.procs[0].rss_kb; }
@@ -627,9 +629,9 @@ class Monitor {
         if (this.sort_by_pid) { pid_hdr = "PID *"; }
         else { rss_hdr = "RSS *"; }
         let _ = c.text(this.bold, cx + 14, cy + 8, COL_TEXT, 255, pid_hdr);
-        let _ = c.text(this.bold, cx + 76, cy + 8, COL_TEXT, 255, "Name");
-        let _ = c.text(this.bold, cx + cw - 208, cy + 8, COL_TEXT, 255, "State");
-        let _ = c.text(this.bold, cx + cw - 142, cy + 8, COL_TEXT, 255, "Threads");
+        let _ = c.text(this.bold, cx + 76, cy + 8, COL_TEXT, 255, this.tr.t("Name"));
+        let _ = c.text(this.bold, cx + cw - 208, cy + 8, COL_TEXT, 255, this.tr.t("State"));
+        let _ = c.text(this.bold, cx + cw - 142, cy + 8, COL_TEXT, 255, this.tr.t("Threads"));
         let _ = c.text(this.bold, cx + cw - 16 - c.text_width(this.bold, rss_hdr), cy + 8, COL_TEXT, 255, rss_hdr);
 
         let row_h = 22;
@@ -655,12 +657,12 @@ class Monitor {
             let _ = c.text(this.mono, cx + cw - 16 - c.text_width(this.mono, rs), ry + 4, COL_TEXT, 255, rs);
         }
 
-        let foot = f"{this.procs.len()} processes, {this.procs_running} running   |   Click PID or RSS header to sort   |   Scroll to browse";
+        let foot = this.tr.f("%1 processes, %2 running   |   Click PID or RSS header to sort   |   Scroll to browse", [f"{this.procs.len()}", f"{this.procs_running}"]);
         let _ = c.text(this.small, cx + 2, h - 22, COL_MUTED, 255, trunc_text(c, this.small, foot, cw));
     }
 
     func draw_kv_row(c: paint.Canvas, x: int, y: int, w: int, k: string, v: string, accent: u32) {
-        let _ = c.text(this.sans, x, y, COL_MUTED, 255, k);
+        let _ = c.text(this.sans, x, y, COL_MUTED, 255, this.tr.t(k));
         let _ = c.text(this.mono, x + w - c.text_width(this.mono, v), y, accent, 255, v);
     }
 
@@ -678,7 +680,7 @@ class Monitor {
 
         // MM & Huge Pages
         this.draw_card(c, x0, y0, cw, ch);
-        let _ = c.text(this.bold, x0 + 14, y0 + 12, COL_TEXT, 255, "Memory & Huge Pages");
+        let _ = c.text(this.bold, x0 + 14, y0 + 12, COL_TEXT, 255, this.tr.t("Memory & Huge Pages"));
         let ry = y0 + 38;
         this.draw_kv_row(c, x0 + 14, ry, rw, "Kernel 2 MiB pages", f"{kv_get(this.mm_kv, "kernel_huge_pages")}", COL_BLUE); ry += step;
         this.draw_kv_row(c, x0 + 14, ry, rw, "User huge active", f"{kv_get(this.mm_kv, "user_huge_active")}", COL_TEXT); ry += step;
@@ -689,7 +691,7 @@ class Monitor {
 
         // Hardware ASIDs
         this.draw_card(c, x1, y0, cw, ch);
-        let _ = c.text(this.bold, x1 + 14, y0 + 12, COL_TEXT, 255, "Hardware ASIDs & Scheduler");
+        let _ = c.text(this.bold, x1 + 14, y0 + 12, COL_TEXT, 255, this.tr.t("Hardware ASIDs & Scheduler"));
         ry = y0 + 38;
         let asw = kv_get(this.asid_kv, "switches");
         let av = kv_get(this.asid_kv, "flushes_avoided");
@@ -702,7 +704,7 @@ class Monitor {
 
         // vFS Journal & Cache
         this.draw_card(c, x0, y1, cw, ch);
-        let _ = c.text(this.bold, x0 + 14, y1 + 12, COL_TEXT, 255, "vFS Journal & Caches");
+        let _ = c.text(this.bold, x0 + 14, y1 + 12, COL_TEXT, 255, this.tr.t("vFS Journal & Caches"));
         ry = y1 + 38;
         let chits = kv_get(this.fs_kv, "cache_hits");
         let cmiss = kv_get(this.fs_kv, "cache_misses");
@@ -717,7 +719,7 @@ class Monitor {
 
         // Async VirtIO-blk
         this.draw_card(c, x1, y1, cw, ch);
-        let _ = c.text(this.bold, x1 + 14, y1 + 12, COL_TEXT, 255, "VirtIO-blk (Async)");
+        let _ = c.text(this.bold, x1 + 14, y1 + 12, COL_TEXT, 255, this.tr.t("VirtIO-blk (Async)"));
         ry = y1 + 38;
         let rah = kv_get(this.blk_kv, "ra_hits");
         let ram = kv_get(this.blk_kv, "ra_misses");
@@ -817,10 +819,12 @@ func start() -> error {
     let k = conn.scale;
     let win_w = imin(DEFAULT_W * k, imax(MIN_W * k, conn.width - 80 * k));
     let win_h = imin(DEFAULT_H * k, imax(MIN_H * k, conn.height - 120 * k));
-    let win = try conn.create_window(win_w, win_h, "Activity Monitor");
+    let tr = i18n.load(os.env("HOME"));
+    let win = try conn.create_window(win_w, win_h, tr.t("Activity Monitor"));
     try win.set_scale(k);
 
     let m = new Monitor();
+    m.tr = tr;
     m.conn = conn;
     m.win = win;
     m.scale_k = k;

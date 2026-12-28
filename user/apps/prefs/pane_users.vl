@@ -396,7 +396,7 @@ pub class UsersPane extends rows.Pane {
     func submit_delete_user(name: string) {
         if (this.confirm_delete.peek() != name) {
             this.confirm_delete.set(name);
-            this.ctx.say(f"Click Confirm Delete to remove {name}", false);
+            this.ctx.say(this.ctx.tr.f("Click Confirm Delete to remove %1", [f"{name}"]), false);
             return;
         }
         let rm = 0;
@@ -453,7 +453,7 @@ pub class UsersPane extends rows.Pane {
                 let btn_title = "Edit";
                 if (u.name == sel_name) { btn_title = "Selected"; }
                 let captured = u;
-                row_items.push(ui.button(btn_title) func() { me.select_user(captured); }.disabled(u.name == sel_name));
+                row_items.push(ui.button(c.t(btn_title)) func() { me.select_user(captured); }.disabled(u.name == sel_name));
             }
             rows_.push(ui.hstack(row_items, spacing: 10, padding: 8));
         }
@@ -465,9 +465,9 @@ pub class UsersPane extends rows.Pane {
             c.group(rows_, title: "Accounts"),
             c.group([
                 ui.hstack([
-                    ui.field(this.old_pw, placeholder: "Current password", secure: true).grow(),
-                    ui.field(this.new_pw, placeholder: "New password", secure: true) func(s: string) { me.submit_password(); }.grow(),
-                    ui.button("Change", primary: true) func() { me.submit_password(); },
+                    ui.field(this.old_pw, placeholder: this.ctx.t("Current password"), secure: true).grow(),
+                    ui.field(this.new_pw, placeholder: this.ctx.t("New password"), secure: true) func(s: string) { me.submit_password(); }.grow(),
+                    ui.button(this.ctx.t("Change"), primary: true) func() { me.submit_password(); },
                 ], spacing: 10, padding: 8),
             ], title: "Change My Password"),
         ];
@@ -475,8 +475,8 @@ pub class UsersPane extends rows.Pane {
         if (sel_user != nil && (c.is_root || sel_user.uid == this.my_uid)) {
             let prof_rows = vector<ui.Node>();
             prof_rows.push(ui.hstack([
-                ui.field(this.edit_full, placeholder: "Full name") func(s: string) { me.submit_full_name(); }.grow(),
-                ui.button("Save Name", primary: true) func() { me.submit_full_name(); },
+                ui.field(this.edit_full, placeholder: this.ctx.t("Full name")) func(s: string) { me.submit_full_name(); }.grow(),
+                ui.button(this.ctx.t("Save Name"), primary: true) func() { me.submit_full_name(); },
             ], spacing: 10, padding: 8));
 
             let swatch_nodes = vector<ui.Node>();
@@ -493,13 +493,13 @@ pub class UsersPane extends rows.Pane {
                 }).id(f"pic {picture_label(pic_path)}").frame(width: 38, height: 38));
             }
             swatch_nodes.push(ui.spacer());
-            swatch_nodes.push(ui.button("Reset") func() { me.submit_picture(""); });
+            swatch_nodes.push(ui.button(this.ctx.t("Reset")) func() { me.submit_picture(""); });
             prof_rows.push(ui.hstack(swatch_nodes, spacing: 8, padding: 8));
 
             if (sel_user.uid >= 1000 && (c.is_root || this.admins.contains(this.my_name()))) {
                 if (!c.is_root) {
                     prof_rows.push(ui.hstack([
-                        ui.field(this.admin_pw, placeholder: "Administrator password", secure: true).grow(),
+                        ui.field(this.admin_pw, placeholder: this.ctx.t("Administrator password"), secure: true).grow(),
                     ], spacing: 10, padding: 8));
                 }
                 prof_rows.push(c.switch_row("Allow user to administer this computer", this.sel_is_admin, func() {
@@ -507,24 +507,24 @@ pub class UsersPane extends rows.Pane {
                 }, detail: "Membership in the wheel group (doas)"));
             }
             if (c.is_root && sel_user.uid >= 1000) {
-                prof_rows.push(c.switch_row("Remove Home Directory", this.remove_home, detail: f"Delete /home/{sel_user.name} along with the account"));
+                prof_rows.push(c.switch_row("Remove Home Directory", this.remove_home, detail: c.tr.f("Delete /home/%1 along with the account", [f"{sel_user.name}"])));
                 let del_label = "Delete User";
                 let del_name = sel_user.name;
                 if (this.confirm_delete.get() == del_name) { del_label = "Confirm Delete"; }
-                prof_rows.push(c.button_row(f"Account {del_name}", del_label, func() {
+                prof_rows.push(c.button_row(c.tr.f("Account %1", [f"{del_name}"]), del_label, func() {
                     me.submit_delete_user(del_name);
                 }));
             }
-            parts.push(c.group(prof_rows, title: f"Profile: {sel_user.name}", footer: "Choose a picture for the login screen."));
+            parts.push(c.group(prof_rows, title: c.tr.f("Profile: %1", [f"{sel_user.name}"]), footer: "Choose a picture for the login screen."));
         }
 
         if (c.is_root) {
             parts.push(c.group([
                 ui.hstack([
-                    ui.field(this.add_name, placeholder: "user name").grow(),
-                    ui.field(this.add_full, placeholder: "Full name").grow(),
-                    ui.field(this.add_pw, placeholder: "Password", secure: true) func(s: string) { me.submit_add_user(); }.grow(),
-                    ui.button("Add", primary: true) func() { me.submit_add_user(); },
+                    ui.field(this.add_name, placeholder: this.ctx.t("user name")).grow(),
+                    ui.field(this.add_full, placeholder: this.ctx.t("Full name")).grow(),
+                    ui.field(this.add_pw, placeholder: this.ctx.t("Password"), secure: true) func(s: string) { me.submit_add_user(); }.grow(),
+                    ui.button(this.ctx.t("Add"), primary: true) func() { me.submit_add_user(); },
                 ], spacing: 10, padding: 8),
             ], title: "Add User"));
         }

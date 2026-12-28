@@ -11,6 +11,7 @@ import paint;
 import theme;
 import anim;
 import menu;
+import i18n;
 import sys;
 
 const DEFAULT_W = 740;
@@ -82,6 +83,7 @@ func one_line(s: string) -> string {
 }
 
 class Editor {
+    let tr: i18n.Catalog;           // the user's language
     let conn: display.Connection;
     let win: display.Window;
     let mono: text.Font;
@@ -128,10 +130,13 @@ class Editor {
     func win_h() -> int { return this.win.height / this.conn.scale; }
     func text_area_h() -> int { return imax(20, this.win_h() - TOOLBAR_H - STATUS_H); }
 
+    // The document's name: its file's, or "Untitled"
+    func name() -> string { return this.tr.t(base_name(this.path)); }
+
     func update_title() {
         let star = "";
         if (this.dirty) { star = "*"; }
-        let _ = this.win.set_title(f"{star}{base_name(this.path)} - vedit");
+        let _ = this.win.set_title(f"{star}{this.name()} - vedit");
     }
 
     func new_doc() {
@@ -142,14 +147,14 @@ class Editor {
         this.cur_c = 0;
         this.sel_on = false;
         this.scroll_y = 0;
-        this.status = "New document";
+        this.status = this.tr.t("New document");
         this.update_title();
     }
 
     func load_file(p: string) {
         let data, err = os.read_file(p);
         if (err != nil) {
-            this.status = f"Cannot open {p}: {err}";
+            this.status = this.tr.f("Cannot open %1: %2", [f"{p}", f"{err}"]);
             return;
         }
         this.lines = [];
@@ -167,7 +172,7 @@ class Editor {
         this.cur_c = 0;
         this.sel_on = false;
         this.scroll_y = 0;
-        this.status = f"Opened {p}";
+        this.status = this.tr.f("Opened %1", [f"{p}"]);
         this.update_title();
     }
 
@@ -175,7 +180,7 @@ class Editor {
         if (p.len() == 0) {
             this.prompt_mode = 2;
             this.prompt_text = "/tmp/untitled.txt";
-            this.status = "Enter path to save";
+            this.status = this.tr.t("Enter path to save");
             return;
         }
         let buf = "";
@@ -185,12 +190,12 @@ class Editor {
         }
         let err = os.write_file(p, buf);
         if (err != nil) {
-            this.status = f"Save failed: {err}";
+            this.status = this.tr.f("Save failed: %1", [f"{err}"]);
             return;
         }
         this.path = p;
         this.dirty = false;
-        this.status = f"Saved {p}";
+        this.status = this.tr.f("Saved %1", [f"{p}"]);
         this.update_title();
     }
 
@@ -269,7 +274,7 @@ class Editor {
         let s = this.selected_text();
         if (s.len() > 0) {
             let _ = this.conn.set_clipboard(s);
-            this.status = f"Copied {s.len()} chars";
+            this.status = this.tr.f("Copied %1 chars", [f"{s.len()}"]);
         }
     }
 
@@ -278,7 +283,7 @@ class Editor {
         if (s.len() > 0) {
             let _ = this.conn.set_clipboard(s);
             let _ = this.delete_selection();
-            this.status = f"Cut {s.len()} chars";
+            this.status = this.tr.f("Cut %1 chars", [f"{s.len()}"]);
         }
     }
 
@@ -426,7 +431,7 @@ class Editor {
             let old = this.path;
             this.load_file(paths[0]);
             if (this.path != paths[0]) { return false; }    // load_file failed and kept the old text
-            if (was_dirty) { this.status = f"Opened {paths[0]}; unsaved changes to {base_name(old)} were dropped"; }
+            if (was_dirty) { this.status = this.tr.f("Opened %1; unsaved changes to %2 were dropped", [f"{paths[0]}", f"{base_name(old)}"]); }
             this.prompt_mode = 0;
             return true;
         }
@@ -460,7 +465,7 @@ class Editor {
             else if (l > l1) { l -= l1 - l0; }
         }
         this.insert_at(l, c, data);
-        this.status = f"Dropped {data.len()} chars";
+        this.status = this.tr.f("Dropped %1 chars", [f"{data.len()}"]);
         return true;
     }
 
@@ -471,7 +476,7 @@ class Editor {
         if (item == MENU_OPEN) {
             this.prompt_mode = 1;
             this.prompt_text = this.path;
-            this.status = "Enter path to open";
+            this.status = this.tr.t("Enter path to open");
             return true;
         }
         if (item == MENU_SAVE) { this.save_file(this.path); return true; }
@@ -566,8 +571,8 @@ class Editor {
         c.round_rect(0, 0, w, TOOLBAR_H, 0.0, COL_BAR, 255);
         c.round_rect(0, TOOLBAR_H - 1, w, 1, 0.0, COL_BORDER, 255);
         if (this.prompt_mode != 0) {
-            let lbl = "Open:";
-            if (this.prompt_mode == 2) { lbl = "Save As:"; }
+            let lbl = this.tr.t("Open:");
+            if (this.prompt_mode == 2) { lbl = this.tr.t("Save As:"); }
             let _ = c.text(this.sans, 12, 9, COL_TEXT, 255, lbl);
             let px = 72;
             let pw = imax(80, w - px - 14);
@@ -576,7 +581,8 @@ class Editor {
             c.round_rect(px + 2, 8, pw - 4, 18, theme.CAPSULE, COL_BG, 255);
             let _ = c.text(this.mono, px + 11, 8, COL_TEXT, 255, this.prompt_text + "|");
         } else {
-            let labels = ["New", "Open", "Save", "Cut", "Copy", "Paste"];
+            let labels = vector<string>();
+            for l in ["New", "Open", "Save", "Cut", "Copy", "Paste"] { labels.push(this.tr.t(l)); }
             for (let i = 0; i < labels.len(); i += 1) {
                 let bx = 10 + i * 58;
                 c.round_rect(bx, 6, 52, 22, theme.CAPSULE, COL_BTN, 255);
@@ -591,8 +597,8 @@ class Editor {
         c.round_rect(0, sy, w, STATUS_H, 0.0, COL_BAR, 255);
         c.round_rect(0, sy, w, 1, 0.0, COL_BORDER, 255);
         let mark = "";
-        if (this.dirty) { mark = " (modified)"; }
-        let left = f"{base_name(this.path)}{mark}   Ln {this.cur_l + 1}, Col {this.cur_c + 1}   {this.lines.len()} lines";
+        if (this.dirty) { mark = this.tr.t(" (modified)"); }
+        let left = this.name() + mark + "   " + this.tr.f("Ln %1, Col %2", [f"{this.cur_l + 1}", f"{this.cur_c + 1}"]) + "   " + this.tr.f("%1 lines", [f"{this.lines.len()}"]);
         if (this.status.len() > 0) { left = f"{left}   |   {this.status}"; }
         let sty = sy + (STATUS_H - c.line_height(this.small)) / 2;
         let _ = c.text(this.small, 10, sty, COL_MUTED, 255, left);
@@ -770,9 +776,10 @@ func start() -> error {
     let k = conn.scale;
     let win_w = imin(DEFAULT_W * k, imax(MIN_W * k, conn.width - 80 * k));
     let win_h = imin(DEFAULT_H * k, imax(MIN_H * k, conn.height - 120 * k));
-    let win = try conn.create_window(win_w, win_h, "Untitled - vedit");
+    let tr = i18n.load(os.env("HOME"));
+    let win = try conn.create_window(win_w, win_h, tr.t("Untitled") + " - vedit");
     try win.set_scale(k);
-    try win.set_menus(
+    try win.set_menus(tr.menus(
         "File\tNew\t1\n" +
         "File\tOpen...\t2\n" +
         "File\tSave\t3\n" +
@@ -783,9 +790,10 @@ func start() -> error {
         "Edit\tPaste\t12\n" +
         "Edit\t-\t0\n" +
         "Edit\tSelect All\t13\n"
-    );
+    ));
 
     let ed = new Editor();
+    ed.tr = tr;
     ed.conn = conn;
     ed.win = win;
     ed.mono = try text.open(text.MONO, 13 * k);
@@ -848,7 +856,7 @@ func start() -> error {
                 case Clipboard(txt) {
                     if (txt.len() > 0) {
                         ed.insert_text(txt);
-                        ed.status = f"Pasted {txt.len()} chars";
+                        ed.status = ed.tr.f("Pasted %1 chars", [f"{txt.len()}"]);
                         scroll_anim.snap(f64(ed.scroll_y));
                         dirty = true;
                     }
@@ -878,13 +886,13 @@ func start() -> error {
                     if (w != win.id) { continue; }
                     if (button == proto.BTN_RIGHT && pressed) {
                         let items = [
-                            menu.item_key("Cut", "Ctrl+X", MENU_CUT),
-                            menu.item_key("Copy", "Ctrl+C", MENU_COPY),
-                            menu.item_key("Paste", "Ctrl+V", MENU_PASTE),
+                            menu.item_key(ed.tr.t("Cut"), "Ctrl+X", MENU_CUT),
+                            menu.item_key(ed.tr.t("Copy"), "Ctrl+C", MENU_COPY),
+                            menu.item_key(ed.tr.t("Paste"), "Ctrl+V", MENU_PASTE),
                             menu.separator(),
-                            menu.item_key("Select All", "Ctrl+A", MENU_SELECT_ALL),
+                            menu.item_key(ed.tr.t("Select All"), "Ctrl+A", MENU_SELECT_ALL),
                             menu.separator(),
-                            menu.item_key("Save", "Ctrl+S", MENU_SAVE),
+                            menu.item_key(ed.tr.t("Save"), "Ctrl+S", MENU_SAVE),
                         ];
                         ctx.open(win, x, y, items);
                     } else if (button == proto.BTN_LEFT) {

@@ -97,7 +97,7 @@ pub class SoundPane extends rows.Pane {
             c.say(f"{err}", true);
         } else {
             c.reload();
-            c.say(f"Output volume set to {pct}%", false);
+            c.say(c.tr.f("Output volume set to %1%", [f"{pct}"]), false);
         }
     }
 
@@ -125,9 +125,9 @@ pub class SoundPane extends rows.Pane {
         let name = this.selected_alert();
         let err = backend.play_sound(name);
         if (err != nil) {
-            c.say(f"Could not play {name}: {err}", true);
+            c.say(c.tr.f("Could not play %1: %2", [f"{name}", f"{err}"]), true);
         } else {
-            c.say(f"Playing {name}", false);
+            c.say(c.tr.f("Playing %1", [f"{name}"]), false);
         }
     }
 
@@ -142,7 +142,7 @@ pub class SoundPane extends rows.Pane {
         return ui.vstack([
             c.header(this, "Output volume and alert sounds"),
             c.group([
-                c.slider_row(f"Output Volume ({pct}%)", this.vol, func() {
+                c.slider_row(c.tr.f("Output Volume (%1%)", [f"{pct}"]), this.vol, func() {
                     me.apply_volume();
                 }, low: "0%", high: "100%"),
                 c.switch_row("Mute", this.mute, func() {
@@ -152,7 +152,7 @@ pub class SoundPane extends rows.Pane {
             c.group([
                 c.popup_row("Alert Sound", this.sounds, this.alert_idx, func() {
                     let name = me.selected_alert();
-                    if (c.save("alert_sound", name, f"Alert sound set to {name}")) {
+                    if (c.save("alert_sound", name, c.tr.f("Alert sound set to %1", [f"{name}"]))) {
                         let _ = backend.play_sound(name);
                     }
                 }, detail: "Played for alerts and notifications"),

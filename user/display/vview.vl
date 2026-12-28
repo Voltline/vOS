@@ -14,6 +14,7 @@ import proto;
 import paint;
 import image;
 import menu;
+import i18n;
 import visor.core as vc;
 import visor.kit as kit;
 
@@ -107,6 +108,7 @@ func wallpaper_helper(req: os.File, ack: os.File) {
 
 // The picture, fitted or at actual size; drops and the context menu
 class ImageView extends kit.View {
+    let tr: i18n.Catalog;           // the user's language
     let img: image.Image;
     let path: string;           // the file shown, "" when unknown (a bare --fd or the sample)
     let cap_ok: bool;           // in capability mode: files arrive only as descriptors
@@ -305,12 +307,12 @@ class ImageView extends kit.View {
     }
 
     override func context_items(x: int, y: int) -> vector<menu.MenuItem> {
-        let actual = menu.item("Actual Size", MENU_ACTUAL);
-        let fit = menu.item("Fit Window", MENU_FIT);
-        if (this.mode == MODE_ACTUAL) { actual = menu.item_disabled("Actual Size", MENU_ACTUAL); }
-        else { fit = menu.item_disabled("Fit Window", MENU_FIT); }
-        let wall = menu.item("Set as Wallpaper", MENU_WALLPAPER);
-        if (this.path.len() == 0 || this.helper_req == nil) { wall = menu.item_disabled("Set as Wallpaper", MENU_WALLPAPER); }
+        let actual = menu.item(this.tr.t("Actual Size"), MENU_ACTUAL);
+        let fit = menu.item(this.tr.t("Fit Window"), MENU_FIT);
+        if (this.mode == MODE_ACTUAL) { actual = menu.item_disabled(this.tr.t("Actual Size"), MENU_ACTUAL); }
+        else { fit = menu.item_disabled(this.tr.t("Fit Window"), MENU_FIT); }
+        let wall = menu.item(this.tr.t("Set as Wallpaper"), MENU_WALLPAPER);
+        if (this.path.len() == 0 || this.helper_req == nil) { wall = menu.item_disabled(this.tr.t("Set as Wallpaper"), MENU_WALLPAPER); }
         return [actual, fit, menu.separator(), wall];
     }
 
@@ -418,6 +420,7 @@ func start() -> error {
         h = max(1, h * scale / 4096);
     }
     let v = new ImageView();
+    v.tr = i18n.load(os.env("HOME"));
     v.img = img;
     v.path = img_path;
     v.cap_ok = cap_ok;

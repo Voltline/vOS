@@ -76,12 +76,12 @@ pub class StoragePane extends rows.Pane {
         let c = this.ctx;
         if (running) {
             let _, err = backend.service_stop(name);
-            if (err != nil) { c.say(f"Could not stop {name}: {err}", true); }
-            else { c.say(f"Stopped {name}", false); }
+            if (err != nil) { c.say(c.tr.f("Could not stop %1: %2", [f"{name}", f"{err}"]), true); }
+            else { c.say(c.tr.f("Stopped %1", [f"{name}"]), false); }
         } else {
             let _, err = backend.service_start(name);
-            if (err != nil) { c.say(f"Could not start {name}: {err}", true); }
-            else { c.say(f"Started {name}", false); }
+            if (err != nil) { c.say(c.tr.f("Could not start %1: %2", [f"{name}", f"{err}"]), true); }
+            else { c.say(c.tr.f("Started %1", [f"{name}"]), false); }
         }
         this.reload_data();
     }
@@ -100,7 +100,7 @@ pub class StoragePane extends rows.Pane {
                 if (m.total_kb > i64(0)) {
                     let frac = f64(m.used_kb) / f64(m.total_kb);
                     let pct = int((m.used_kb * i64(100)) / m.total_kb);
-                    let detail = f"{m.device} ({m.fstype}) · {fmt_kb(m.avail_kb)} available";
+                    let detail = f"{m.device} ({m.fstype}) · " + c.tr.f("%1 free", [fmt_kb(m.avail_kb)]);
                     let summary = f"{fmt_kb(m.used_kb)} / {fmt_kb(m.total_kb)} ({pct}%)";
                     let captured_frac = frac;
                     let bar = ui.view(func() -> kit.View {
@@ -119,7 +119,7 @@ pub class StoragePane extends rows.Pane {
                         bar,
                     ], spacing: 4, padding: 8));
                 } else {
-                    mount_rows.push(c.value_row(m.target, f"{m.fstype} (virtual)"));
+                    mount_rows.push(c.value_row(m.target, c.tr.f("%1 (virtual)", [f"{m.fstype}"])));
                 }
             }
         }
@@ -133,9 +133,9 @@ pub class StoragePane extends rows.Pane {
                 let s = ss[i];
                 let detail = s.state;
                 if (s.pid > 0) { detail = f"{detail} · pid {s.pid}"; }
-                if (s.mode != "") { detail = f"{detail} · {s.mode}"; }
-                if (s.restarts > 0) { detail = f"{detail} · restarts {s.restarts}"; }
-                if (!s.enabled) { detail = f"{detail} · disabled"; }
+                if (s.mode != "") { detail = detail + " · " + c.t(s.mode); }
+                if (s.restarts > 0) { detail = detail + " · " + c.tr.f("restarts %1", [f"{s.restarts}"]); }
+                if (!s.enabled) { detail = detail + " · " + c.t("disabled"); }
 
                 let running = s.state == "running";
                 if (c.is_root) {
@@ -149,7 +149,7 @@ pub class StoragePane extends rows.Pane {
                 } else {
                     let st_col = c.pal.secondary;
                     if (running) { st_col = c.pal.green; }
-                    svc_rows.push(c.row(s.name, ui.text(s.state, size: 12, secondary: !running).colored(st_col), detail: detail));
+                    svc_rows.push(c.row(s.name, ui.text(c.t(s.state), size: 12, secondary: !running).colored(st_col), detail: detail));
                 }
             }
         }

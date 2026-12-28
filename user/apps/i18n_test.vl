@@ -1,0 +1,53 @@
+// FILE: user/apps/i18n_test.vl
+// The interface's languages (i18n.vl): the language setting's spellings, the catalog's format,
+// the installed Chinese catalog, arguments, menu specs and dates. Prints "[TEST] i18n_test: PASS"
+// or what failed.
+
+import os;
+import i18n;
+
+func fail(msg: string) {
+    eprintln(f"[TEST] i18n_test: FAIL: {msg}");
+    os.exit(1);
+}
+
+func expect(what: string, got: string, want: string) {
+    if (got != want) { fail(f"{what}: got '{got}', want '{want}'"); }
+}
+
+func main() -> int {
+    expect("zh", i18n.normalise("zh"), i18n.CHINESE);
+    expect("zh_CN", i18n.normalise("zh_CN.UTF-8"), i18n.CHINESE);
+    expect("zh-Hans", i18n.normalise("zh-Hans"), i18n.CHINESE);
+    expect("en_GB", i18n.normalise("en_GB"), i18n.ENGLISH);
+    expect("empty", i18n.normalise(""), i18n.ENGLISH);
+
+    // Pairs apart by blank lines; notes skipped; \n in a translation is a line break
+    let m = map<string, string>();
+    i18n.parse_into("# a note\nOpen\n打开\n\nTwo lines\n第一行\\n第二行\n\n# end\n", m);
+    expect("pair", m["Open"], "打开");
+    expect("break", m["Two lines"], "第一行\n第二行");
+    if (m.len() != 2) { fail(f"parsed {m.len()} pairs, want 2"); }
+
+    // English needs no catalog and leaves everything alone
+    let en = i18n.for_language("en");
+    expect("en t", en.t("Shut Down"), "Shut Down");
+    expect("en f", en.f("%1 items", ["3"]), "3 items");
+    expect("en clock", en.clock(0, false).substr(0, 3), "Thu");
+
+    // The installed catalog
+    let zh = i18n.for_language("zh-Hans");
+    if (zh.strings.len() < 400) { fail(f"the Chinese catalog has {zh.strings.len()} strings"); }
+    expect("zh t", zh.t("Shut Down"), "关机");
+    expect("zh missing", zh.t("No Such String 42"), "No Such String 42");
+    expect("zh f", zh.f("Copied %1 items to %2", ["3", "文稿"]), "已将 3 项拷贝到“文稿”");
+    expect("zh f order", zh.f("%1 MB of %2 MB is free.", ["5", "64"]), "64 MB 中有 5 MB 可用。");
+    expect("zh menus", zh.menus("File\tOpen...\t2\nEdit\tCopy\t11"), "文件\t打开…\t2\n编辑\t拷贝\t11\n");
+    // 1970-01-01 was a Thursday
+    expect("zh date", zh.date(0), "1月1日");
+    expect("zh weekday", zh.weekday(0), "周四");
+    expect("zh long date", zh.long_date(0), "1月1日 星期四");
+    if (i18n.native_name("zh-Hans") != "简体中文") { fail("native name"); }
+    println("[TEST] i18n_test: PASS");
+    return 0;
+}

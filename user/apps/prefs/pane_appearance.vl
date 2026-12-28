@@ -140,13 +140,13 @@ pub class AppearancePane extends rows.Pane {
             let sheen = i >= 2;
             swatches.push(ui.view(func() -> kit.View {
                 let s = new Swatch();
-                s.label = name;
+                s.label = c.t(name);
                 s.top = top;
                 s.bot = bot;
                 s.glass = sheen;
                 s.chosen = func() -> bool { return me.glass.peek() == value; };
                 s.choose = func() {
-                    if (c.save("glass_level", value, f"Glass set to {name}")) { me.glass.set(value); }
+                    if (c.save("glass_level", value, c.tr.f("Glass set to %1", [c.t(name)]))) { me.glass.set(value); }
                 };
                 return s;
             }).id(f"glass {value}").frame(height: 84).grow());

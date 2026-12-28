@@ -111,6 +111,7 @@ CORE_COMMANDS = [
     "calc 6 x 7",
     "/usr/vos/bin/anim_test",
     "/usr/vos/bin/text_test",
+    "/usr/vos/bin/i18n_test",
     "/usr/vos/bin/vector_test",
     "/usr/vos/bin/sysctl_test",
     "/usr/vos/bin/settings_test",
@@ -128,6 +129,7 @@ CORE_REQUIRED = [
     "[TEST] vlang_hello: PASS",
     "[TEST] anim_test: PASS",
     "[TEST] text_test: PASS",
+    "[TEST] i18n_test: PASS",
     "[TEST] vector_test: PASS",
     "[TEST] sysctl_test: PASS",
     "[TEST] settings_test: PASS",
@@ -1328,7 +1330,7 @@ GUI_REQUIRED = ["DISPLAY_TRACED", "[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[T
                 "INFO: Video driver: vosdisplay", "GREETER=2vos", "vshell: ready", "vclock: ready", "DOCK=minimized,restored", "MENU=opened,closed",
                 "vshell: memory alert 2 sleep", "MEMALERT=closed,gone",
                 "vshell: notification from Smoke: Build finished", "BANNER=shown,gone,centre,closed",
-                "visor_hello: ready", "VISOR=42", "visor_kitdemo: vos, Wi-Fi off, volume 60%, saved 0", "KITSHOT=ok", "visor_todo: 2 items (milk, eggs), 1 done, draft ''", "TODOSHOT=ok", "vprefs: 13 panes, built true, 'scroll' finds 2, current password 'abc'", "PREFSSHOT=ok", "vview: Sample 480x320 (cap)", "vview: actual size",
+                "visor_hello: ready", "VISOR=42", "visor_kitdemo: vos, Wi-Fi off, volume 60%, saved 0", "KITSHOT=ok", "visor_todo: 2 items (milk, eggs), 1 done, draft ''", "TODOSHOT=ok", "vprefs: 14 panes, built true, 'scroll' finds 2, current password 'abc'", "PREFSSHOT=ok", "vview: Sample 480x320 (cap)", "vview: actual size",
                 "WSEND"]
 GUI_GROUPS = {"gui"}
 
@@ -1633,7 +1635,7 @@ PREFS_COMMANDS = [
     (PROMPT, "mkdir -p /tmp/vprefs-check/.config/vos; HOME=/tmp/vprefs-check vprefs --check; echo VPREFS_CHECK=$?\n"),
     (PROMPT, "exit\n"),
 ]
-PREFS_REQUIRED = ["[TEST] prefs_smoke_test: PASS", "PREFS_RC=0", "vprefs: check ok 7 panes", "VPREFS_CHECK=0"]
+PREFS_REQUIRED = ["[TEST] prefs_smoke_test: PASS", "PREFS_RC=0", "vprefs: check ok 8 panes", "VPREFS_CHECK=0"]
 
 # ===== Python 3.13 & base libraries (Phase 32) =====
 _PORT_LOCAL = threading.local()

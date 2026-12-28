@@ -55,7 +55,7 @@ pub class PointerPane extends rows.Pane {
             c.group([
                 c.slider_row("Tracking Speed", this.speed, func() {
                     let v = int(me.speed.peek() * 100.0 + 0.5);
-                    let _ = c.save("pointer_speed", fixed2(me.speed.peek()), f"Tracking speed set to {v}%");
+                    let _ = c.save("pointer_speed", fixed2(me.speed.peek()), c.tr.f("Tracking speed set to %1%", [f"{v}"]));
                 }, low: "Slow", high: "Fast"),
                 c.switch_row("Pointer Acceleration", this.accel, func() {
                     let _ = c.save_bool("pointer_accel", me.accel.peek(), "");
@@ -63,11 +63,11 @@ pub class PointerPane extends rows.Pane {
                 c.segmented_row("Primary Button", buttons, this.primary, func() {
                     let v = "left";
                     if (me.primary.peek() == 1) { v = "right"; }
-                    let _ = c.save("primary_button", v, f"Primary button is the {v} one");
+                    let _ = c.save("primary_button", v, c.tr.f("Primary button is the %1 one", [f"{v}"]));
                 }),
                 c.slider_row("Double-Click Speed", this.dbl, func() {
                     let ms = dbl_ms(me.dbl.peek());
-                    let _ = c.save("double_click_ms", f"{ms}", f"Two clicks within {ms} ms are a double click");
+                    let _ = c.save("double_click_ms", f"{ms}", c.tr.f("Two clicks within %1 ms are a double click", [f"{ms}"]));
                 }, low: "Slow", high: "Fast"),
                 c.switch_row("Natural Scrolling", this.mouse, func() {
                     let _ = c.save_bool("scroll_natural_mouse", me.mouse.peek(), "");

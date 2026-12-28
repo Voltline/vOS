@@ -5,10 +5,15 @@
 // A pane is a class extending Pane, in a file of its own (prefs/pane_<id>.vl), listed in
 // vprefs.vl. Its body() returns a Visor description built from header(), group() and the rows;
 // a row whose backend is missing is drawn with unavailable() instead of a control.
+//
+// The rows show their words in the user's language: header(), group() and every row pass the
+// labels, details, choices and status lines they are given through ctx.tr, so a pane writes them
+// in English and translates only what it shows some other way (a sentence it builds, ui.text).
 
 import os;
 import std;
 import sys;
+import i18n;
 import menu;
 import settings;
 import theme;
@@ -38,10 +43,13 @@ pub class Ctx {
     let pal: theme.Palette;
     let icons: vicon.Cache;
     let host: kit.Host;
+    let tr: i18n.Catalog;           // the user's language
+
+    func t(s: string) -> string { return this.tr.t(s); }
 
     // A line under the pane: what the last change did
     func say(msg: string, err: bool) {
-        this.status.set(msg);
+        this.status.set(this.t(msg));
         this.status_err.set(err);
     }
 
@@ -82,7 +90,7 @@ pub class Ctx {
     // Saves one setting with vsettings, has the desktop reload it, and says `done`
     func save(key: string, value: string, done: string) -> bool {
         if (!run_cmd(["vsettings", "set", key, value])) {
-            this.say(f"Could not save {key}", true);
+            this.say(this.tr.f("Could not save %1", [key]), true);
             return false;
         }
         this.reload();
@@ -116,8 +124,8 @@ pub class Ctx {
         let sym = p.symbol();
         let tint = p.tint();
         let parts = vector<ui.Node>();
-        parts.push(ui.title(p.title(), size: 20));
-        if (subtitle != "") { parts.push(ui.text(subtitle, size: 12, secondary: true)); }
+        parts.push(ui.title(this.t(p.title()), size: 20));
+        if (subtitle != "") { parts.push(ui.text(this.t(subtitle), size: 12, secondary: true)); }
         return ui.hstack([
             ui.view(func() -> kit.View { return new Tile(me, sym, tint); }).id(f"tile {sym} {tint}").frame(width: 44, height: 44),
             ui.vstack(parts, spacing: 2, align: kit.START).grow(),
@@ -127,22 +135,22 @@ pub class Ctx {
     // A group of rows on one rounded card, with an optional heading above and note below
     func group(rows: vector<ui.Node>, title: string = "", footer: string = "") -> ui.Node {
         let parts = vector<ui.Node>();
-        if (title != "") { parts.push(ui.text(title, size: 12, bold: true, secondary: true)); }
+        if (title != "") { parts.push(ui.text(this.t(title), size: 12, bold: true, secondary: true)); }
         let inner = vector<ui.Node>();
         for (let i = 0; i < rows.len(); i += 1) {
             if (i > 0) { inner.push(ui.separator()); }
             inner.push(rows[i]);
         }
         parts.push(ui.vstack(inner, spacing: 0, padding: 4).background(this.pal.content, radius: theme.CORNER_OUTER));
-        if (footer != "") { parts.push(ui.text(footer, size: 11, secondary: true)); }
+        if (footer != "") { parts.push(ui.text(this.t(footer), size: 11, secondary: true)); }
         return ui.vstack(parts, spacing: 6);
     }
 
     // A label (and a smaller line under it) with a control at the end
     func row(label: string, trailing: ui.Node, detail: string = "") -> ui.Node {
         let left = vector<ui.Node>();
-        left.push(ui.text(label));
-        if (detail != "") { left.push(ui.text(detail, size: 11, secondary: true)); }
+        left.push(ui.text(this.t(label)));
+        if (detail != "") { left.push(ui.text(this.t(detail), size: 11, secondary: true)); }
         let parts = vector<ui.Node>();
         parts.push(ui.vstack(left, spacing: 2, align: kit.START).grow());
         if (trailing != nil) { parts.push(trailing); }
@@ -151,7 +159,7 @@ pub class Ctx {
 
     // A row that only shows a value
     func value_row(label: string, value: string) -> ui.Node {
-        return this.row(label, ui.text(value, secondary: true));
+        return this.row(label, ui.text(this.t(value), secondary: true));
     }
 
     // A switch
@@ -173,9 +181,9 @@ pub class Ctx {
     // A slider between two words
     func slider_row(label: string, value: ui.State<f64>, changed: func() = nil, low: string = "", high: string = "") -> ui.Node {
         let parts = vector<ui.Node>();
-        if (low != "") { parts.push(ui.text(low, size: 11, secondary: true)); }
+        if (low != "") { parts.push(ui.text(this.t(low), size: 11, secondary: true)); }
         parts.push(ui.slider(value, changed).frame(width: 170));
-        if (high != "") { parts.push(ui.text(high, size: 11, secondary: true)); }
+        if (high != "") { parts.push(ui.text(this.t(high), size: 11, secondary: true)); }
         return this.row(label, ui.hstack(parts, spacing: 8));
     }
 
@@ -191,12 +199,13 @@ pub class Ctx {
     // Two to five choices side by side. Every segment is as wide as the widest name and 12 on
     // either side, so no name is cut or runs into the next; when that makes the control wider
     // than SEGMENTED_MAX, the choices go into a pop-up button instead.
-    func segmented_row(label: string, names: vector<string>, chosen: ui.State<int>, changed: func() = nil, detail: string = "") -> ui.Node {
+    func segmented_row(label: string, english: vector<string>, chosen: ui.State<int>, changed: func() = nil, detail: string = "") -> ui.Node {
+        let names = this.ts(english);
         let n = names.len();
         let widest = 0;
         for nm in names { widest = imax(widest, this.text_w(nm)); }
         let width = n * (widest + 24) + 2 * SEG_INSET;
-        if (width > SEGMENTED_MAX) { return this.popup_row(label, names, chosen, changed, detail: detail); }
+        if (width > SEGMENTED_MAX) { return this.popup_row(label, english, chosen, changed, detail: detail); }
         let state = chosen;
         let _ = chosen.get();
         let seg = ui.view(func() -> kit.View {
@@ -213,7 +222,8 @@ pub class Ctx {
     }
 
     // A button showing the choice, opening a menu of all of them
-    func popup_row(label: string, names: vector<string>, chosen: ui.State<int>, changed: func() = nil, detail: string = "") -> ui.Node {
+    func popup_row(label: string, english: vector<string>, chosen: ui.State<int>, changed: func() = nil, detail: string = "") -> ui.Node {
+        let names = this.ts(english);
         let state = chosen;
         let _ = chosen.get();
         let pop = ui.view(func() -> kit.View {
@@ -230,16 +240,23 @@ pub class Ctx {
     }
 
     func button_row(label: string, title: string, action: func(), detail: string = "", primary: bool = false) -> ui.Node {
-        return this.row(label, ui.button(title, primary: primary, action: action), detail: detail);
+        return this.row(label, ui.button(this.t(title), primary: primary, action: action), detail: detail);
     }
 
     // A row for a setting this system cannot change yet: greyed, with why
     func unavailable(label: string, why: string) -> ui.Node {
-        return this.row(label, ui.text("Not available", size: 11, secondary: true), detail: why);
+        return this.row(label, ui.text(this.t("Not available"), size: 11, secondary: true), detail: why);
     }
 
     // A small line of explanation between groups
-    func note(s: string) -> ui.Node { return ui.text(s, size: 11, secondary: true); }
+    func note(s: string) -> ui.Node { return ui.text(this.t(s), size: 11, secondary: true); }
+
+    // Each of `list` translated
+    func ts(list: vector<string>) -> vector<string> {
+        let out = vector<string>();
+        for s in list { out.push(this.t(s)); }
+        return out;
+    }
 }
 
 // ---- panes ----
@@ -264,7 +281,7 @@ pub class Pane {
     func matches(q: string) -> bool {
         let s = q.trim().to_lower();
         if (s == "") { return true; }
-        let hay = (this.title() + " " + this.keywords() + " " + this.id()).to_lower();
+        let hay = (this.title() + " " + this.ctx.t(this.title()) + " " + this.keywords() + " " + this.ctx.t(this.keywords()) + " " + this.id()).to_lower();
         return hay.find(s) >= 0;
     }
 }
@@ -476,7 +493,7 @@ pub class SidebarRow extends kit.View {
         p.ox = saved_x;
         p.oy = saved_y;
         let f = this.font(13, on);
-        p.text(f, 5 + s + 9, (h - this.line_height(f)) / 2, t.text, this.pane.title());
+        p.text(f, 5 + s + 9, (h - this.line_height(f)) / 2, t.text, this.ctx.t(this.pane.title()));
     }
 
     override func pointer_down(button: int, x: int, y: int) -> bool {

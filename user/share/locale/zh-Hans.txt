@@ -1,0 +1,1568 @@
+# vOS in Simplified Chinese (i18n.vl): the English, then the Chinese, the pairs apart by a
+# blank line. %1, %2 ... are what the program fills in. Words as in macOS's Chinese where it has them.
+
+# The shell: menu bar, Dock, notifications
+
+Untitled
+未命名
+
+New Window
+新建窗口
+
+Restore
+恢复
+
+Show
+显示
+
+Remove from Dock
+从程序坞中移除
+
+Keep in Dock
+在程序坞中保留
+
+Quit
+退出
+
+New Folder
+新建文件夹
+
+Change Wallpaper…
+更换墙纸…
+
+Display Settings…
+显示器设置…
+
+Open Terminal
+打开终端
+
+About vOS
+关于 vOS
+
+A POSIX system written in C and vLang
+用 C 和 vLang 写成的 POSIX 系统
+
+RISC-V 64 and AArch64
+RISC-V 64 与 AArch64
+
+Close %1
+关闭“%1”
+
+Not Now
+以后再说
+
+OK
+好
+
+Your system is running low on memory
+系统内存不足
+
+Your system is out of memory
+系统内存已耗尽
+
+%1 MB of %2 MB is free.
+%2 MB 中有 %1 MB 可用。
+
+Close programs you do not need. %1
+请关闭不需要的程序。%1
+
+%1 is using %2 MB. Closing it frees that memory; anything it has not saved is lost. %3
+“%1”正在使用 %2 MB。关闭它可以释放这些内存，但它未存储的内容会丢失。%3
+
+now
+现在
+
+%1m ago
+%1 分钟前
+
+%1h ago
+%1 小时前
+
+Notifications
+通知
+
+Clear All
+全部清除
+
+No Notifications
+没有通知
+
+Desktop
+桌面
+
+Lock Screen
+锁定屏幕
+
+Switch User…
+切换用户…
+
+Log Out
+退出登录
+
+Restart
+重新启动
+
+Shut Down
+关机
+
+untitled folder
+未命名文件夹
+
+untitled folder %1
+未命名文件夹 %1
+
+Terminal
+终端
+
+Clock
+时钟
+
+Preview
+预览
+
+Files
+文件
+
+Settings
+设置
+
+Editor
+文本编辑
+
+Activity Monitor
+活动监视器
+
+Calculator
+计算器
+
+System Settings
+系统设置
+
+# The login window
+
+Logging in…
+正在登录…
+
+Locked
+已锁定
+
+Enter Password
+输入密码
+
+Enter Password to Unlock
+输入密码以解锁
+
+Incorrect password
+密码不正确
+
+The session manager is not running
+会话管理器未运行
+
+The session manager went away
+会话管理器已退出
+
+# Files
+
+Cannot open %1: %2
+无法打开“%1”：%2
+
+Cannot list %1
+无法列出“%1”
+
+Sandboxed
+沙盒中
+
+Cannot open %1
+无法打开“%1”
+
+Sandboxed: external launch disabled
+沙盒中：不能打开其他程序
+
+Launch failed: %1
+打开失败：%1
+
+Opened %1
+已打开“%1”
+
+Folder
+文件夹
+
+Link
+链接
+
+Image
+图像
+
+Icon
+图标
+
+Shader
+着色器
+
+C Source
+C 源代码
+
+Script
+脚本
+
+Text
+文本
+
+Archive
+归档
+
+Program
+程序
+
+File
+文件
+
+(Unable to decode image preview)
+（无法解码图像预览）
+
+(Cannot read file: %1)
+（无法读取文件：%1）
+
+(Binary file — no text preview)
+（二进制文件，没有文本预览）
+
+Moved %1; %2
+已移动 %1 项；%2
+
+Copied %1; %2
+已拷贝 %1 项；%2
+
+Moved %1 items to %2
+已将 %1 项移到“%2”
+
+Copied %1 items to %2
+已将 %1 项拷贝到“%2”
+
+cannot put a folder into itself
+不能把文件夹放进它自己
+
+FAVORITES
+个人收藏
+
+Search...
+搜索…
+
+List
+列表
+
+Name
+名称
+
+Size
+大小
+
+Kind
+种类
+
+Date Modified
+修改日期
+
+%1 items
+%1 项
+
+1 item
+1 项
+
+Home
+个人
+
+Root
+根目录
+
+Temp
+临时
+
+Config
+配置
+
+Wallpapers
+墙纸
+
+Path copied
+已拷贝路径
+
+Open
+打开
+
+Open in vedit
+用 vedit 打开
+
+Open in vview
+用 vview 打开
+
+Copy Path
+拷贝路径
+
+Toggle Icon / List View
+切换图标 / 列表显示
+
+Show / Hide Hidden Files
+显示 / 隐藏隐藏文件
+
+# The editor
+
+New document
+新文稿
+
+Enter path to save
+输入存储路径
+
+Save failed: %1
+存储失败：%1
+
+Saved %1
+已存储“%1”
+
+Copied %1 chars
+已拷贝 %1 个字符
+
+Cut %1 chars
+已剪切 %1 个字符
+
+Opened %1; unsaved changes to %2 were dropped
+已打开“%1”；“%2”未存储的更改已丢弃
+
+Dropped %1 chars
+已放入 %1 个字符
+
+Enter path to open
+输入要打开的路径
+
+Open:
+打开：
+
+Save As:
+存储为：
+
+ (modified)
+（已修改）
+
+Ln %1, Col %2
+第 %1 行，第 %2 列
+
+%1 lines
+%1 行
+
+Pasted %1 chars
+已粘贴 %1 个字符
+
+Cut
+剪切
+
+Copy
+拷贝
+
+Paste
+粘贴
+
+Select All
+全选
+
+Save
+存储
+
+New
+新建
+
+Open...
+打开…
+
+Edit
+编辑
+
+Clear
+清除
+
+Reset
+复位
+
+Shell
+终端
+
+# Preview
+
+Actual Size
+实际大小
+
+Fit Window
+适合窗口
+
+Set as Wallpaper
+设为墙纸
+
+# Activity Monitor
+
+Up %1  |  Load %2  |  %3 procs
+已运行 %1  |  负载 %2  |  %3 个进程
+
+Overview
+概览
+
+Processes
+进程
+
+Kernel
+内核
+
+CPU Activity
+CPU 活动
+
+Memory & Cache
+内存与缓存
+
+Active %1   Cache %2   Free %3
+使用中 %1   缓存 %2   可用 %3
+
+Disk & VFS I/O
+磁盘与 VFS 读写
+
+Top Processes
+占用最多的进程
+
+All ->
+全部 ->
+
+State
+状态
+
+Threads
+线程
+
+%1 processes, %2 running   |   Click PID or RSS header to sort   |   Scroll to browse
+%1 个进程，%2 个正在运行   |   点按 PID 或 RSS 栏排序   |   滚动浏览
+
+Memory & Huge Pages
+内存与大页
+
+Hardware ASIDs & Scheduler
+硬件 ASID 与调度器
+
+vFS Journal & Caches
+vFS 日志与缓存
+
+Kernel 2 MiB pages
+内核 2 MiB 页
+
+Context switches
+上下文切换
+
+Total forks
+fork 总数
+
+Journal version
+日志版本
+
+Generation
+代数
+
+TLB flushes avoided
+免去的 TLB 刷新
+
+# Settings: shared
+
+Search
+搜索
+
+No Results
+无结果
+
+Could not save %1
+无法存储 %1
+
+Not available
+不可用
+
+On
+开
+
+Off
+关
+
+Unknown
+未知
+
+None
+无
+
+# About
+
+About
+关于本机
+
+version system computer name hostname memory processor cpu serial fonts licence license harmonyos
+版本 系统 电脑 名称 主机名 内存 处理器 字体 许可
+
+1 core
+1 个核心
+
+%1 cores
+%1 个核心
+
+System
+系统
+
+Processor
+处理器
+
+Memory
+内存
+
+Display
+显示器
+
+Interface
+界面
+
+Chinese
+中文
+
+Fonts
+字体
+
+HarmonyOS Sans fonts are licensed from Huawei Device Co., Ltd. Licences: /usr/share/fonts
+HarmonyOS Sans 字体由华为终端有限公司授权使用。许可协议：/usr/share/fonts
+
+# Accessibility
+
+Accessibility
+辅助功能
+
+reduce motion animation transparency contrast vision larger text font size pointer cursor size
+减弱动态效果 动画 透明度 对比度 视觉 文字大小 指针 光标
+
+Make the desktop easier to see and use
+让桌面更易看清、更好用
+
+Reduce Motion
+减弱动态效果
+
+Fades instead of zooms and springs
+以淡入淡出代替缩放和弹动
+
+Reduce Transparency
+降低透明度
+
+Solid menus, Dock and menu bar
+菜单、程序坞和菜单栏不透明
+
+Increase Contrast
+增强对比度
+
+Darker text, lines and window edges
+文字、线条和窗口边缘更深
+
+Text Size
+文字大小
+
+Small
+小
+
+Default
+默认
+
+Large
+大
+
+Larger
+更大
+
+Other programs follow on restart
+其他程序重新打开后跟随
+
+Pointer Size
+指针大小
+
+Normal
+正常
+
+Text and Pointer
+文字与指针
+
+The pointer grows up to the 64-pixel hardware cursor: 2.6 times at 1x, 1.3 times at 2x
+指针最大可放大到 64 像素的硬件光标：1x 时为 2.6 倍，2x 时为 1.3 倍
+
+# Appearance
+
+Appearance
+外观
+
+dark light mode accent colour color glass transparency theme highlight selection scroll bars terminal font monospace chinese harmonyos lxgw
+深色 浅色 模式 强调色 颜色 玻璃 透明 主题 高亮 选择 滚动条 终端 字体 等宽 中文 鸿蒙 霞鹜
+
+Accent Colour
+强调色
+
+Blue
+蓝色
+
+Purple
+紫色
+
+Pink
+粉色
+
+Red
+红色
+
+Orange
+橙色
+
+Green
+绿色
+
+Teal
+青色
+
+Graphite
+石墨色
+
+HarmonyOS Sans fonts are licensed from Huawei Device Co., Ltd.
+HarmonyOS Sans 字体由华为终端有限公司授权使用。
+
+Chinese Font
+中文字体
+
+LXGW Neo XiHei
+霞鹜新晰黑
+
+Programs opened after a change use it
+更改后打开的程序会使用
+
+Terminal Font
+终端字体
+
+New Terminal windows use it
+新的终端窗口会使用
+
+Solid
+不透明
+
+Frosted
+磨砂
+
+Liquid Lite
+轻液态
+
+Liquid
+液态
+
+Glass set to %1
+玻璃已设为“%1”
+
+How windows, menus and controls look
+窗口、菜单和控件的样子
+
+Light
+浅色
+
+Dark
+深色
+
+Auto
+自动
+
+Auto is dark from 19:00 to 07:00
+自动模式在 19:00 至 07:00 为深色
+
+Highlight Colour
+高亮颜色
+
+Selected rows and text
+选中的行和文字
+
+Show Scroll Bars
+显示滚动条
+
+When Scrolling
+滚动时
+
+Always
+始终
+
+Glass Material
+玻璃材质
+
+Used by the menu bar, the Dock, menus and Visor controls.
+用于菜单栏、程序坞、菜单和 Visor 控件。
+
+# Desktop & Dock
+
+Desktop & Dock
+桌面与程序坞
+
+wallpaper background picture dock size icons magnification magnify zoom
+墙纸 背景 图片 程序坞 大小 图标 放大
+
+Dusk
+黄昏
+
+Aurora
+极光
+
+Ocean
+海洋
+
+Dawn
+黎明
+
+Wallpaper set to %1
+墙纸已设为“%1”
+
+The picture behind your windows and the Dock below them
+窗口后面的图片和下方的程序坞
+
+Wallpaper
+墙纸
+
+Dock size set to %1 pt
+程序坞大小已设为 %1 pt
+
+Magnification
+放大
+
+Icons grow under the pointer
+指针下的图标会放大
+
+Magnification Amount
+放大程度
+
+Dock
+程序坞
+
+You can also drag the Dock's top edge, or scroll over it.
+也可以拖移程序坞的上边缘，或在它上面滚动。
+
+# Displays
+
+Displays
+显示器
+
+display screen resolution scale retina hidpi gpu compositor monitor night colour color warm shift
+显示器 屏幕 分辨率 缩放 视网膜 GPU 合成 夜览 色温
+
+  (current)
+（当前）
+
+  (preferred)
+（推荐）
+
+Resolution
+分辨率
+
+Modes
+模式
+
+%1 available
+%1 个可用
+
+Built-in display
+内建显示器
+
+Interface Scale
+界面缩放
+
+Now %1x
+当前为 %1x
+
+Scale saved; it applies when the desktop reloads
+缩放已存储，桌面重新载入后生效
+
+Night Colour
+夜览
+
+Shifts the colours of the screen to the warmer end of the spectrum after dark
+天黑后把屏幕颜色调向色谱中较暖的一端
+
+GPU Compositing
+GPU 合成
+
+Draws windows and glass on the graphics card when it has 3D
+显卡支持 3D 时用它绘制窗口和玻璃
+
+Schedule
+时间表
+
+Sunset to Sunrise
+日落到日出
+
+Custom
+自定
+
+Sunset to sunrise is 19:00 to 07:00
+日落到日出为 19:00 至 07:00
+
+From
+从
+
+To
+到
+
+Colour Temperature
+色温
+
+Less Warm
+较冷
+
+More Warm
+较暖
+
+# Keyboard
+
+Keyboard
+键盘
+
+key repeat delay shortcuts typing layout input source language
+按键重复 延迟 快捷键 打字 布局 输入源 语言
+
+Layout
+布局
+
+No layouts are installed
+没有安装布局
+
+Layout set to %1
+布局已设为“%1”
+
+Typing, layouts and keyboard shortcuts
+打字、键盘布局和快捷键
+
+Key Repeat Rate
+按键重复速率
+
+Keys repeat %1 times a second
+按键每秒重复 %1 次
+
+Slow
+慢
+
+Fast
+快
+
+Delay Until Repeat
+重复前延迟
+
+Keys start repeating after %1 ms
+按住 %1 毫秒后开始重复
+
+Long
+长
+
+Short
+短
+
+Try It
+试一试
+
+Hold a key down here
+在这里按住一个键
+
+Key Repeat
+按键重复
+
+Input
+输入
+
+Layouts are read from /usr/share/vos/keymaps.
+布局读取自 /usr/share/vos/keymaps。
+
+Switch Windows
+切换窗口
+
+Switch Windows Backwards
+反向切换窗口
+
+Close Window
+关闭窗口
+
+Copy Instead of Moving (while dragging)
+拷贝而非移动（拖移时）
+
+Shortcuts
+快捷键
+
+U.S.
+美式英文
+
+British
+英式英文
+
+German
+德文
+
+French
+法文
+
+Spanish
+西班牙文
+
+Italian
+意大利文
+
+Swiss German
+瑞士德文
+
+Nordic
+北欧
+
+Swedish
+瑞典文
+
+Norwegian
+挪威文
+
+Danish
+丹麦文
+
+Finnish
+芬兰文
+
+Portuguese
+葡萄牙文
+
+Brazilian
+巴西葡萄牙文
+
+Japanese
+日文
+
+# Language & Region
+
+Language & Region
+语言与地区
+
+language region chinese english locale translation
+语言 地区 中文 英文 翻译
+
+The language of menus, windows and messages
+菜单、窗口和信息所用的语言
+
+Language
+语言
+
+Language changed. Programs that are open use it when they open again.
+语言已更改。已打开的程序重新打开后使用新的语言。
+
+Menus, windows and messages
+菜单、窗口和信息
+
+The login window uses the language of the user it shows.
+登录窗口使用它所显示的用户的语言。
+
+# Lock Screen & Login
+
+Never
+永不
+
+1 minute
+1 分钟
+
+5 minutes
+5 分钟
+
+15 minutes
+15 分钟
+
+30 minutes
+30 分钟
+
+1 hour
+1 小时
+
+List of users
+用户列表
+
+Name and password
+名称和密码
+
+Lock Screen & Login
+锁定屏幕与登录
+
+login password lock sleep automatic autologin greeter
+登录 密码 锁定 睡眠 自动登录
+
+Could not save login items: %1
+无法存储登录项：%1
+
+Could not update automatic login: %1
+无法更新自动登录：%1
+
+Automatic login disabled
+已停用自动登录
+
+Automatic login set to %1
+自动登录已设为 %1
+
+Added login item: %1
+已添加登录项：%1
+
+Removed login item
+已移除登录项
+
+Automatic Login
+自动登录
+
+Sign in as root to change automatic login.
+以 root 身份登录才能更改自动登录。
+
+Login Window Shows
+登录窗口显示
+
+Login window style updated
+登录窗口样式已更新
+
+No login items
+没有登录项
+
+Remove
+移除
+
+Command to run at login (e.g. vclock)
+登录时运行的命令（例如 vclock）
+
+Add
+添加
+
+How the screen locks and who logs in
+屏幕如何锁定、谁可以登录
+
+Lock Screen After
+多久后锁定屏幕
+
+Idle lock set to %1
+闲置锁定已设为 %1
+
+Require Password After Sleep
+睡眠后需要密码
+
+Lock password requirement updated
+锁定密码要求已更新
+
+Ask for your password when waking or unlocking
+唤醒或解锁时要求输入密码
+
+Idle lock timing is honoured by the window server.
+闲置锁定由窗口服务器执行。
+
+Login Window
+登录窗口
+
+Login Items
+登录项
+
+Commands in ~/.config/vos/autostart run when your session starts.
+~/.config/vos/autostart 中的命令会在会话开始时运行。
+
+# Network
+
+Network
+网络
+
+ethernet ip address dhcp dns router internet wifi hostname
+以太网 IP 地址 DHCP DNS 路由器 互联网 无线 主机名
+
+Could not read network status: %1
+无法读取网络状态：%1
+
+DHCP failed: %1
+DHCP 失败：%1
+
+Configured IPv4 via DHCP
+已通过 DHCP 配置 IPv4
+
+Enter an IPv4 address in CIDR form (e.g. 10.0.2.15/24)
+请按 CIDR 格式输入 IPv4 地址（例如 10.0.2.15/24）
+
+Static IP failed: %1
+静态 IP 失败：%1
+
+Applied static address %1
+已使用静态地址 %1
+
+Enter one or more DNS server addresses
+请输入一个或多个 DNS 服务器地址
+
+Could not save DNS: %1
+无法存储 DNS：%1
+
+DNS servers updated
+DNS 服务器已更新
+
+Enter a hostname
+请输入主机名
+
+Could not rename computer: %1
+无法给电脑重新命名：%1
+
+Hostname set to %1
+主机名已设为 %1
+
+Ethernet
+以太网
+
+Status
+状态
+
+Unavailable
+不可用
+
+Disconnected
+未连接
+
+Connected
+已连接
+
+Not assigned
+未分配
+
+IP Address
+IP 地址
+
+Subnet Mask
+子网掩码
+
+Router
+路由器
+
+Configure IPv4
+配置 IPv4
+
+Manual
+手动
+
+Address/Prefix (e.g. 10.0.2.15/24)
+地址/前缀（例如 10.0.2.15/24）
+
+Apply
+应用
+
+Refresh
+刷新
+
+Network status refreshed
+网络状态已刷新
+
+Save DNS
+存储 DNS
+
+DNS Servers
+DNS 服务器
+
+Sign in as root to edit network settings.
+以 root 身份登录才能编辑网络设置。
+
+Rename
+重新命名
+
+Hostname
+主机名
+
+Network interfaces, addresses and DNS
+网络接口、地址和 DNS
+
+Computer Name
+电脑名称
+
+Loopback
+回环
+
+# Mouse & Trackpad
+
+Mouse & Trackpad
+鼠标与触控板
+
+mouse trackpad scroll natural direction pointer speed tracking acceleration primary button left handed double click
+鼠标 触控板 滚动 自然 方向 指针 速度 跟踪 加速 主按钮 左手 双击
+
+Left
+左
+
+Right
+右
+
+Pointing devices
+指针设备
+
+Tracking Speed
+跟踪速度
+
+Tracking speed set to %1%
+跟踪速度已设为 %1%
+
+Pointer Acceleration
+指针加速
+
+The pointer goes further when the mouse moves quickly
+鼠标移动得快时指针走得更远
+
+Primary Button
+主按钮
+
+Primary button is the %1 one
+主按钮为%1键
+
+Double-Click Speed
+连按速度
+
+Two clicks within %1 ms are a double click
+%1 毫秒内的两次点按算作连按
+
+Natural Scrolling
+自然滚动
+
+Content moves the way the wheel turns
+内容随滚轮转动的方向移动
+
+Mouse
+鼠标
+
+Speed and acceleration do not apply to tablets, which follow the host pointer.
+速度和加速不适用于数位板，它跟随宿主机的指针。
+
+Content tracks your fingers
+内容跟随手指移动
+
+Trackpad
+触控板
+
+left
+左
+
+right
+右
+
+# Sound
+
+Sound
+声音
+
+volume mute speaker alert output audio
+音量 静音 扬声器 提示音 输出 音频
+
+Output volume set to %1%
+输出音量已设为 %1%
+
+Output muted
+输出已静音
+
+Output unmuted
+输出已取消静音
+
+Could not play %1: %2
+无法播放“%1”：%2
+
+Playing %1
+正在播放“%1”
+
+Volume and mute are applied live through the mixer.
+音量和静音会通过混音器即时生效。
+
+No audio mixer device detected; settings are saved for next boot.
+未检测到混音器设备；设置会在下次启动时生效。
+
+Output volume and alert sounds
+输出音量和提示音
+
+Output Volume (%1%)
+输出音量（%1%）
+
+Mute
+静音
+
+Output
+输出
+
+Alert Sound
+提示音
+
+Alert sound set to %1
+提示音已设为“%1”
+
+Played for alerts and notifications
+用于提醒和通知
+
+Test Sound
+试听
+
+Play the selected alert sound
+播放所选的提示音
+
+Play Interface Sounds
+播放界面音效
+
+Interface sounds updated
+界面音效已更新
+
+Login, trash and screenshot effects
+登录、废纸篓和截屏的音效
+
+Sound Effects
+音效
+
+# Storage & Services
+
+Storage & Services
+储存空间与服务
+
+disk space mount launchd daemon service start stop
+磁盘 空间 挂载 后台 服务 启动 停止
+
+Could not stop %1: %2
+无法停止 %1：%2
+
+Stopped %1
+已停止 %1
+
+Could not start %1: %2
+无法启动 %1：%2
+
+Started %1
+已启动 %1
+
+Mounts
+挂载点
+
+No filesystems reported
+没有报告文件系统
+
+%1 (virtual)
+%1（虚拟）
+
+Services
+服务
+
+No launchd services reported
+launchd 没有报告服务
+
+restarts %1
+重启 %1 次
+
+Start
+启动
+
+Stop
+停止
+
+Storage and services refreshed
+储存空间与服务已刷新
+
+Managed by launchd.
+由 launchd 管理。
+
+Sign in as root to start or stop services.
+以 root 身份登录才能启动或停止服务。
+
+Disks and the services that run in the background
+磁盘和在后台运行的服务
+
+Storage
+储存空间
+
+Background Services
+后台服务
+
+%1 free
+可用 %1
+
+disabled
+已停用
+
+running
+正在运行
+
+stopped
+已停止
+
+exited
+已退出
+
+failed
+失败
+
+starting
+正在启动
+
+# Date & Time
+
+Date & Time
+日期与时间
+
+date time clock zone timezone ntp
+日期 时间 时钟 时区 网络时间
+
+State: %1
+状态：%1
+
+last sync %1
+上次同步 %1
+
+Could not update NTP: %1
+无法更新网络时间：%1
+
+Network time enabled (%1)
+已启用网络时间（%1）
+
+Network time disabled
+已停用网络时间
+
+Enter a date and time (YYYY-MM-DD HH:MM:SS)
+请输入日期和时间（YYYY-MM-DD HH:MM:SS）
+
+Could not set date: %1
+无法设定日期：%1
+
+System clock set to %1
+系统时钟已设为 %1
+
+Time zone set to %1
+时区已设为 %1
+
+Could not set the time zone: %1
+无法设定时区：%1
+
+24-Hour Clock
+24 小时制
+
+Clock format updated
+时钟格式已更新
+
+Set Date & Time Automatically
+自动设定日期与时间
+
+Save Server
+存储服务器
+
+Set Date
+设定日期
+
+On (%1)
+开（%1）
+
+Network Time (NTP)
+网络时间（NTP）
+
+Sign in as root to change system date or NTP.
+以 root 身份登录才能更改系统日期或网络时间。
+
+Current Time Zone
+当前时区
+
+Search time zones…
+搜索时区…
+
+Time Zone
+时区
+
+synced
+已同步
+
+syncing
+正在同步
+
+# Users & Groups
+
+Users & Groups
+用户与群组
+
+user account password login name picture admin
+用户 账户 密码 登录 名称 头像 管理员
+
+Session daemon unavailable
+会话服务不可用
+
+Session connection closed
+会话连接已关闭
+
+Enter your administrator password first
+请先输入管理员密码
+
+Enter the current and the new password
+请输入当前密码和新密码
+
+Click Confirm Delete to remove %1
+点按“确认删除”以移除 %1
+
+A user name and a password are needed
+需要用户名和密码
+
+Users
+用户
+
+Loading…
+正在载入…
+
+ · Admin
+ · 管理员
+
+ · Logged in
+ · 已登录
+
+Selected
+已选择
+
+The people who use this computer
+使用这台电脑的人
+
+Accounts
+账户
+
+Current password
+当前密码
+
+New password
+新密码
+
+Change
+更改
+
+Change My Password
+更改我的密码
+
+Full name
+全名
+
+Save Name
+存储名称
+
+Administrator password
+管理员密码
+
+Allow user to administer this computer
+允许用户管理这台电脑
+
+Membership in the wheel group (doas)
+加入 wheel 群组（doas）
+
+Remove Home Directory
+移除个人目录
+
+Delete /home/%1 along with the account
+删除账户时一并删除 /home/%1
+
+Delete User
+删除用户
+
+Confirm Delete
+确认删除
+
+Account %1
+账户 %1
+
+Profile: %1
+个人资料：%1
+
+Choose a picture for the login screen.
+为登录屏幕选择一张图片。
+
+user name
+用户名
+
+Password
+密码
+
+Add User
+添加用户

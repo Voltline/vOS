@@ -92,7 +92,7 @@ pub class DisplaysPane extends rows.Pane {
         let mode_rows = vector<ui.Node>();
         mode_rows.push(c.value_row("Resolution", f"{conn.width} × {conn.height}"));
         if (this.modes.len() > 1) {
-            mode_rows.push(c.value_row("Modes", f"{this.modes.len()} available"));
+            mode_rows.push(c.value_row("Modes", c.tr.f("%1 available", [f"{this.modes.len()}"])));
         }
         return ui.vstack([
             c.header(this, "Built-in display"),

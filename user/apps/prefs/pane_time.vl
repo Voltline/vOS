@@ -89,8 +89,8 @@ pub class TimePane extends rows.Pane {
         if (err == nil) {
             this.ntp_on.set(st.enabled);
             if (st.server != "") { this.ntp_server.set(st.server); }
-            let d = f"State: {st.state}";
-            if (st.last_sync > 0) { d = f"{d} · last sync {st.last_sync}"; }
+            let d = this.ctx.tr.f("State: %1", [this.ctx.t(st.state)]);
+            if (st.last_sync > 0) { d = d + " · " + this.ctx.tr.f("last sync %1", [f"{st.last_sync}"]); }
             this.ntp_detail.set(d);
         } else {
             this.ntp_detail.set("Unavailable");
@@ -121,14 +121,14 @@ pub class TimePane extends rows.Pane {
         let srv = this.ntp_server.peek().trim();
         let st, err = backend.ntp_set(on, srv);
         if (err != nil) {
-            c.say(f"Could not update NTP: {err}", true);
+            c.say(c.tr.f("Could not update NTP: %1", [f"{err}"]), true);
         } else {
             this.ntp_on.set(st.enabled);
             if (st.server != "") { this.ntp_server.set(st.server); }
-            let d = f"State: {st.state}";
-            if (st.last_sync > 0) { d = f"{d} · last sync {st.last_sync}"; }
+            let d = this.ctx.tr.f("State: %1", [this.ctx.t(st.state)]);
+            if (st.last_sync > 0) { d = d + " · " + this.ctx.tr.f("last sync %1", [f"{st.last_sync}"]); }
             this.ntp_detail.set(d);
-            if (st.enabled) { c.say(f"Network time enabled ({st.server})", false); }
+            if (st.enabled) { c.say(c.tr.f("Network time enabled (%1)", [f"{st.server}"]), false); }
             else { c.say("Network time disabled", false); }
         }
     }
@@ -142,11 +142,11 @@ pub class TimePane extends rows.Pane {
         }
         let d, err = backend.date_set(spec);
         if (err != nil) {
-            c.say(f"Could not set date: {err}", true);
+            c.say(c.tr.f("Could not set date: %1", [f"{err}"]), true);
         } else {
             if (d.iso != "") { this.manual_date.set(d.iso); }
             this.tick();
-            c.say(f"System clock set to {d.iso}", false);
+            c.say(c.tr.f("System clock set to %1", [f"{d.iso}"]), false);
         }
     }
 
@@ -160,10 +160,10 @@ pub class TimePane extends rows.Pane {
             settings.apply_timezone(updated);
             this.zone_name.set(updated);
             this.ctx.reload();
-            this.ctx.say(f"Time zone set to {updated}", false);
+            this.ctx.say(this.ctx.tr.f("Time zone set to %1", [f"{updated}"]), false);
             this.tick();
         } else {
-            this.ctx.say(f"Could not set the time zone: {err}", true);
+            this.ctx.say(this.ctx.tr.f("Could not set the time zone: %1", [f"{err}"]), true);
         }
     }
 
@@ -182,18 +182,18 @@ pub class TimePane extends rows.Pane {
                 me.save_ntp();
             }, detail: this.ntp_detail.get()));
             dt_rows.push(ui.hstack([
-                ui.field(this.ntp_server, placeholder: "pool.ntp.org") func(s: string) { me.save_ntp(); }.grow(),
-                ui.button("Save Server") func() { me.save_ntp(); },
+                ui.field(this.ntp_server, placeholder: this.ctx.t("pool.ntp.org")) func(s: string) { me.save_ntp(); }.grow(),
+                ui.button(this.ctx.t("Save Server")) func() { me.save_ntp(); },
             ], spacing: 10, padding: 8));
             if (!this.ntp_on.get()) {
                 dt_rows.push(ui.hstack([
-                    ui.field(this.manual_date, placeholder: "YYYY-MM-DD HH:MM:SS") func(s: string) { me.apply_date(); }.grow(),
-                    ui.button("Set Date", primary: true) func() { me.apply_date(); },
+                    ui.field(this.manual_date, placeholder: this.ctx.t("YYYY-MM-DD HH:MM:SS")) func(s: string) { me.apply_date(); }.grow(),
+                    ui.button(this.ctx.t("Set Date"), primary: true) func() { me.apply_date(); },
                 ], spacing: 10, padding: 8));
             }
         } else {
             let ntp_sum = "Off";
-            if (this.ntp_on.get()) { ntp_sum = f"On ({this.ntp_server.get()})"; }
+            if (this.ntp_on.get()) { ntp_sum = this.ctx.tr.f("On (%1)", [this.ntp_server.get()]); }
             dt_rows.push(c.value_row("Network Time (NTP)", ntp_sum));
             dt_foot = "Sign in as root to change system date or NTP.";
         }
@@ -205,7 +205,7 @@ pub class TimePane extends rows.Pane {
             c.group([
                 c.value_row("Current Time Zone", this.zone_name.get()),
                 ui.hstack([
-                    ui.field(this.zone_filter, placeholder: "Search time zones…").grow(),
+                    ui.field(this.zone_filter, placeholder: this.ctx.t("Search time zones…")).grow(),
                 ], spacing: 8, padding: 8),
                 ui.list(filtered, this.zone) func() { me.set_zone(); }.frame(height: 220),
             ], title: "Time Zone"),

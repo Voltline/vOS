@@ -1,0 +1,142 @@
+// i18n - the system's interface in the user's language. The `language` setting (desktop.conf, or
+// VOS_LANGUAGE over it) picks a catalog, /usr/share/vos/locale/<language>.txt; English needs none.
+// A program loads one Catalog when it starts and asks it for each string it shows:
+//
+//     let tr = i18n.load(os.env("HOME"));
+//     ui.button(tr.t("Cancel"))
+//     tr.f("%1 items", [str(n)])          // %1, %2 ... in the translation take the arguments
+//
+// A catalog is pairs of lines, the English then the translation, the pairs apart by a blank line;
+// lines starting with # are notes. A string the catalog lacks shows in English.
+
+import os;
+import std;
+import settings;
+
+pub const ENGLISH = "en";
+pub const CHINESE = "zh-Hans";
+pub const DIR = "/usr/share/vos/locale";
+
+pub class Catalog {
+    let language: string;
+    let strings: map<string, string>;
+
+    // The translation of `s`, or `s` itself
+    func t(s: string) -> string {
+        if (this.strings.contains(s)) { return this.strings[s]; }
+        return s;
+    }
+
+    // t(s) with %1, %2 ... replaced by args, in order
+    func f(s: string, args: vector<string>) -> string {
+        let out = this.t(s);
+        for (let i = args.len(); i >= 1; i -= 1) { out = out.replace(f"%{i}", args[i - 1]); }
+        return out;
+    }
+
+    // A program's menus for the menu bar ("Menu\tItem\tid" lines) with the menus and items
+    // translated
+    func menus(spec: string) -> string {
+        let out = "";
+        for line in spec.split("\n") {
+            if (line.len() == 0) { continue; }
+            let f = line.split("\t");
+            if (f.len() < 3) { out += line + "\n"; continue; }
+            out += this.t(f[0]) + "\t" + this.t(f[1]);
+            for (let i = 2; i < f.len(); i += 1) { out += "\t" + f[i]; }
+            out += "\n";
+        }
+        return out;
+    }
+
+    func chinese() -> bool { return this.language == CHINESE; }
+
+    // A date and time as the menu bar shows it: "Mon Dec 28  10:04", or "12月28日 周一  10:04"
+    func clock(t: int, seconds: bool) -> string {
+        let hm = "%H:%M";
+        if (seconds) { hm = "%H:%M:%S"; }
+        if (!this.chinese()) { return std.format_time(t, "%a %b %e  " + hm); }
+        return this.date(t) + " " + this.weekday(t) + "  " + std.format_time(t, hm);
+    }
+
+    // The date in full, as the login window shows it: "Monday, December 28", or "12月28日 星期一"
+    func long_date(t: int) -> string {
+        if (!this.chinese()) { return std.format_time(t, "%A, %B %e"); }
+        return this.date(t) + " 星期" + this.weekday(t).substr(3, 3);
+    }
+
+    // The day of the month: "Dec 28", or "12月28日"
+    func date(t: int) -> string {
+        if (!this.chinese()) { return std.format_time(t, "%b %e"); }
+        let m, _ = parse_int(std.format_time(t, "%m"));
+        let d, _ = parse_int(std.format_time(t, "%d"));
+        return f"{m}月{d}日";
+    }
+
+    // The day of the week: "Mon", or "周一"
+    func weekday(t: int) -> string {
+        if (!this.chinese()) { return std.format_time(t, "%a"); }
+        let names = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+        let w, err = parse_int(std.format_time(t, "%w"));
+        if (err != nil || w < 0 || w > 6) { return ""; }
+        return names[int(w)];
+    }
+}
+
+// The language in the settings `conf`: en or zh-Hans
+pub func language_of(conf: map<string, string>) -> string {
+    let env = os.env("VOS_LANGUAGE");
+    if (env.len() > 0) { return normalise(env); }
+    if (conf.contains("language")) { return normalise(conf["language"]); }
+    return ENGLISH;
+}
+
+// zh, zh_CN, zh-CN and zh-Hans are all Simplified Chinese; anything else is English
+pub func normalise(s: string) -> string {
+    let l = s.trim().to_lower();
+    if (l == "zh" || l.substr(0, 3) == "zh-" || l.substr(0, 3) == "zh_") { return CHINESE; }
+    return ENGLISH;
+}
+
+// The catalog for the user whose home is `home` ("" for the system's language)
+pub func load(home: string) -> Catalog {
+    return for_language(language_of(settings.load(home)));
+}
+
+pub func for_language(language: string) -> Catalog {
+    let c = new Catalog();
+    c.language = normalise(language);
+    c.strings = map<string, string>();
+    if (c.language == ENGLISH) { return c; }
+    let text, err = os.read_file(f"{DIR}/{c.language}.txt");
+    if (err != nil) { return c; }
+    parse_into(text, c.strings);
+    return c;
+}
+
+// Adds the pairs in a catalog's text to `into`
+pub func parse_into(text: string, into: map<string, string>) {
+    let pending = "";
+    let have = false;
+    for raw in text.split("\n") {
+        let line = raw;
+        if (line.len() > 0 && line.substr(line.len() - 1, 1) == "\r") { line = line.substr(0, line.len() - 1); }
+        if (line.len() == 0) { have = false; continue; }
+        if (line.substr(0, 1) == "#") { continue; }
+        if (!have) {
+            pending = line.replace("\\n", "\n");
+            have = true;
+        } else {
+            into[pending] = line.replace("\\n", "\n");
+            have = false;
+        }
+    }
+}
+
+// The languages a user can choose: the setting's value and its name in its own language
+pub func choices() -> vector<string> { return [ENGLISH, CHINESE]; }
+
+pub func native_name(language: string) -> string {
+    if (normalise(language) == CHINESE) { return "简体中文"; }
+    return "English";
+}

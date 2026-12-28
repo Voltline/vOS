@@ -1,0 +1,15 @@
+vicon 1
+# Symbol: language, a Latin A beside a Chinese 文 (drawn in one colour, chosen when it is drawn)
+grid 24
+path M2.5 19.5 L6.75 6 L11 19.5
+  stroke 1.75 #000
+path M4.1 14.8 L9.4 14.8
+  stroke 1.75 #000
+path M17.25 3.8 L17.25 6
+  stroke 1.75 #000
+path M13 7.6 L21.5 7.6
+  stroke 1.75 #000
+path M14.6 9.2 Q16.2 15.4 21.5 19.8
+  stroke 1.75 #000
+path M19.9 9.2 Q18.3 15.4 13 19.8
+  stroke 1.75 #000

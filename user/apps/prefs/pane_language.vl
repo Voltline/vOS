@@ -1,0 +1,50 @@
+// Language & Region: the language of the desktop's menus, windows and messages (i18n.vl)
+
+import i18n;
+import visor.ui as ui;
+import rows;
+
+pub class LanguagePane extends rows.Pane {
+    let lang: ui.State<int>;        // an index into i18n.choices()
+
+    override func id() -> string { return "language"; }
+    override func title() -> string { return "Language & Region"; }
+    override func symbol() -> string { return "language"; }
+    override func tint() -> u32 { return u32(0x2474f5); }
+    override func keywords() -> string { return "language region chinese english locale translation"; }
+
+    override func setup() { this.lang = ui.state(this.ctx.cx, 0); }
+
+    override func shown() {
+        let now = i18n.normalise(this.ctx.setting("language"));
+        let all = i18n.choices();
+        this.lang.set(0);
+        for (let i = 0; i < all.len(); i += 1) { if (all[i] == now) { this.lang.set(i); } }
+    }
+
+    override func check() -> string { return this.ctx.check_keys(["language", "zh-Hans", "en"]); }
+
+    override func body() -> ui.Node {
+        let c = this.ctx;
+        let me = this;
+        // Each language by its own name, as a reader of it would look for it; the pop-up's names
+        // are not translated
+        let names = vector<string>();
+        for l in i18n.choices() { names.push(i18n.native_name(l)); }
+        return ui.vstack([
+            c.header(this, "The language of menus, windows and messages"),
+            c.group([
+                c.popup_row("Language", names, this.lang, func() {
+                    let v = i18n.choices()[me.lang.peek()];
+                    if (c.save("language", v, "")) {
+                        // The new words show at once here; other programs take them when they
+                        // open, the menu bar and the Dock now
+                        c.tr = i18n.for_language(v);
+                        c.look.set(c.look.peek() + 1);
+                        c.say("Language changed. Programs that are open use it when they open again.", false);
+                    }
+                }, detail: "Menus, windows and messages"),
+            ], footer: "The login window uses the language of the user it shows."),
+        ], spacing: 16);
+    }
+}

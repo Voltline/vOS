@@ -146,7 +146,7 @@ int main(void)
         "pointer_speed", "pointer_accel", "primary_button", "double_click_ms",
         "dock_magnify", "dock_position", "dock_autohide", "dock_recent", "minimize_effect",
         "night_colour", "night_from", "night_to", "night_warmth", "resolution",
-        "text_size", "pointer_size", "contrast", "highlight", "scroll_bars", "chinese_font", "terminal_font", "sidebar_icon_size",
+        "text_size", "pointer_size", "contrast", "highlight", "scroll_bars", "chinese_font", "terminal_font", "sidebar_icon_size", "language",
         NULL
     };
     int count = 0;
@@ -155,8 +155,8 @@ int main(void)
             count++;
         }
     }
-    if (count != 48) {
-        fprintf(stderr, "settings_test: expected 48 keys, got %d\n", count);
+    if (count != 49) {
+        fprintf(stderr, "settings_test: expected 49 keys, got %d\n", count);
         cleanup_home();
         return 1;
     }
@@ -244,6 +244,8 @@ int main(void)
     fail |= expect_set_reject("terminal_font", "comic-sans");
     fail |= expect_set_ok("chinese_font", "neo-xihei", "neo-xihei");
     fail |= expect_set_reject("chinese_font", "wqy");
+    fail |= expect_set_ok("language", "zh-Hans", "zh-Hans");
+    fail |= expect_set_reject("language", "klingon");
     fail |= expect_set_ok("accent", "teal", "teal");
 
     cleanup_home();

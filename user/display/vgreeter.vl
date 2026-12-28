@@ -15,6 +15,7 @@ import vector;
 import vicon;
 import image;
 import anim;
+import i18n;
 import theme;
 
 // vsession (docs/display-protocol.md, "Sessions"), on object 1
@@ -74,7 +75,8 @@ class Greeter {
     let released: bool;
     let release_at: i64;
     let password: vector<byte>;
-    let message: string;            // under the password field
+    let message: string;            // under the password field, in English (shown through tr())
+    let catalogs: map<string, i18n.Catalog>;   // each user's language, by name
     let busy: bool;                 // waiting for AUTHENTICATE's answer
     let minute: i64;
     let hover: int;                 // the button under the pointer: 0 none, 1 Restart, 2 Shut Down
@@ -154,6 +156,7 @@ class Greeter {
             if (this.selected >= 0 && this.selected < this.users.len()) { previous = this.users[this.selected].name; }
             this.users = this.incoming;
             this.pics = map<string, vector<u32>>();     // a picture may have changed
+            this.catalogs = map<string, i18n.Catalog>();    // and a language
             this.incoming = [];
             this.selected = this.pick(previous);
             return true;
@@ -406,10 +409,23 @@ class Greeter {
         return px;
     }
 
+    // The language of the user the window shows (each user's own settings), else the system's
+    func tr() -> i18n.Catalog {
+        let name = "";
+        if (this.users.len() > 0 && this.selected >= 0 && this.selected < this.users.len()) { name = this.users[this.selected].name; }
+        if (this.catalogs.contains(name)) { return this.catalogs[name]; }
+        let home = "";
+        if (name == "root") { home = "/root"; } else if (name != "") { home = "/home/" + name; }
+        let c = i18n.load(home);
+        this.catalogs[name] = c;
+        return c;
+    }
+
     func field_note() -> string {
-        if (this.message != "") { return this.message; }
-        if (this.busy) { return "Logging in…"; }
-        if (this.locked != "") { return "Locked"; }
+        let tr = this.tr();
+        if (this.message != "") { return tr.t(this.message); }
+        if (this.busy) { return tr.t("Logging in…"); }
+        if (this.locked != "") { return tr.t("Locked"); }
         return "";
     }
 
@@ -428,8 +444,8 @@ class Greeter {
         let n = this.password.len();
         let caret_x = fx + 14;
         if (n == 0 && this.gone.len() == 0) {
-            let hint = "Enter Password";
-            if (this.locked != "") { hint = "Enter Password to Unlock"; }
+            let hint = this.tr().t("Enter Password");
+            if (this.locked != "") { hint = this.tr().t("Enter Password to Unlock"); }
             let _ = c.text(this.small, fx + 14, fy + (FIELD_H - c.line_height(this.small)) / 2, u32(WHITE), int(140.0 * a), hint);
         } else {
             let shown = min(this.dots.len(), MAX_DOTS);
@@ -607,7 +623,7 @@ class Greeter {
         let ca = ce;
         if (!band) {
             let now = std.time();
-            let day = std.format_time(now, "%A, %B %e");
+            let day = this.tr().long_date(now);
             let time = std.format_time(now, "%H:%M");
             let _ = c.text(this.date, (w - c.text_width(this.date, day)) / 2, h / 8 + drop, u32(WHITE), int(230.0 * ca), day);
             let _ = c.text(this.clock, (w - c.text_width(this.clock, time)) / 2, h / 8 + 26 + drop, u32(WHITE), int(235.0 * ca), time);
@@ -658,12 +674,12 @@ class Greeter {
         if (parts != PICTURES && this.selected >= 0) {
             this.paint_field(c, w, ay + AVATAR + 50, ue);
         } else if (parts != PICTURES && this.message != "") {
-            let _ = c.text(this.small, (w - c.text_width(this.small, this.message)) / 2, ay + AVATAR + 50, u32(WHITE), 200, this.message);
+            let _ = c.text(this.small, (w - c.text_width(this.small, this.tr().t(this.message))) / 2, ay + AVATAR + 50, u32(WHITE), 200, this.tr().t(this.message));
         }
 
         // Restart and Shut Down
         let by = h - 96;
-        let labels: vector<string> = ["Restart", "Shut Down"];
+        let labels: vector<string> = [this.tr().t("Restart"), this.tr().t("Shut Down")];
         for (let b = 0; b < 2 && !band; b += 1) {
             let cx = f64(w / 2 - 50 + b * 100);
             let cy = f64(by) + f64(POWER) / 2.0;
@@ -891,6 +907,7 @@ func start() -> error {
     let conn = try display.connect();
     let g = new Greeter();
     g.pics = map<string, vector<u32>>();
+    g.catalogs = map<string, i18n.Catalog>();
     g.conn = conn;
     let k = conn.scale;
     g.clock = try text.open(text.SANS_BOLD, 84 * k);

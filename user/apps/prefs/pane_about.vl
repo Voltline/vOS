@@ -44,7 +44,7 @@ pub class AboutPane extends rows.Pane {
         let name = this.host;
         if (name == "") { name = "vOS"; }
         let cores = "Unknown";
-        if (this.cpus == 1) { cores = "1 core"; } else if (this.cpus > 1) { cores = f"{this.cpus} cores"; }
+        if (this.cpus == 1) { cores = "1 core"; } else if (this.cpus > 1) { cores = c.tr.f("%1 cores", [f"{this.cpus}"]); }
         let mem = "Unknown";
         if (this.mem_kb > 0) { mem = f"{(this.mem_kb + 512) / 1024} MB"; }
         let k = c.app.conn.scale;

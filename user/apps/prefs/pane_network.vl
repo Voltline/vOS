@@ -76,7 +76,7 @@ pub class NetworkPane extends rows.Pane {
             this.apply_info(ni);
         } else {
             this.loaded.set(false);
-            this.ctx.say(f"Could not read network status: {err}", true);
+            this.ctx.say(this.ctx.tr.f("Could not read network status: %1", [f"{err}"]), true);
         }
         let h, herr = backend.hostname_get();
         if (herr == nil) { this.hostname.set(h); }
@@ -95,7 +95,7 @@ pub class NetworkPane extends rows.Pane {
             if (iface == "") { iface = "eth0"; }
             let ni, err = backend.net_dhcp(iface);
             if (err != nil) {
-                c.say(f"DHCP failed: {err}", true);
+                c.say(c.tr.f("DHCP failed: %1", [f"{err}"]), true);
             } else {
                 this.apply_info(ni);
                 c.say("Configured IPv4 via DHCP", false);
@@ -115,10 +115,10 @@ pub class NetworkPane extends rows.Pane {
         }
         let ni, err = backend.net_static(iface, addr, gw);
         if (err != nil) {
-            c.say(f"Static IP failed: {err}", true);
+            c.say(c.tr.f("Static IP failed: %1", [f"{err}"]), true);
         } else {
             this.apply_info(ni);
-            c.say(f"Applied static address {addr}", false);
+            c.say(c.tr.f("Applied static address %1", [f"{addr}"]), false);
         }
     }
 
@@ -131,7 +131,7 @@ pub class NetworkPane extends rows.Pane {
         }
         let saved, err = backend.net_dns(list);
         if (err != nil) {
-            c.say(f"Could not save DNS: {err}", true);
+            c.say(c.tr.f("Could not save DNS: %1", [f"{err}"]), true);
         } else {
             let cur = this.info.peek();
             cur.dns = saved;
@@ -150,10 +150,10 @@ pub class NetworkPane extends rows.Pane {
         }
         let updated, err = backend.hostname_set(h);
         if (err != nil) {
-            c.say(f"Could not rename computer: {err}", true);
+            c.say(c.tr.f("Could not rename computer: %1", [f"{err}"]), true);
         } else {
             this.hostname.set(updated);
-            c.say(f"Hostname set to {updated}", false);
+            c.say(c.tr.f("Hostname set to %1", [f"{updated}"]), false);
         }
     }
 
@@ -174,7 +174,7 @@ pub class NetworkPane extends rows.Pane {
             let status_detail = "";
             if (ni.mac != "" && ni.mtu > 0) { status_detail = f"MAC {ni.mac} · MTU {ni.mtu}"; }
             else if (ni.mac != "") { status_detail = f"MAC {ni.mac}"; }
-            eth_rows.push(c.row("Status", ui.text(status_txt, size: 13, secondary: !ni.up), detail: status_detail));
+            eth_rows.push(c.row("Status", ui.text(c.t(status_txt), size: 13, secondary: !ni.up), detail: status_detail));
 
             let ip_txt = "Not assigned";
             if (ni.addr != "") {
@@ -193,9 +193,9 @@ pub class NetworkPane extends rows.Pane {
                 }));
                 if (this.mode_idx.get() == 1) {
                     eth_rows.push(ui.hstack([
-                        ui.field(this.cidr, placeholder: "Address/Prefix (e.g. 10.0.2.15/24)").grow(),
-                        ui.field(this.gateway, placeholder: "Router").grow(),
-                        ui.button("Apply", primary: true) func() { me.apply_static(); },
+                        ui.field(this.cidr, placeholder: this.ctx.t("Address/Prefix (e.g. 10.0.2.15/24)")).grow(),
+                        ui.field(this.gateway, placeholder: this.ctx.t("Router")).grow(),
+                        ui.button(this.ctx.t("Apply"), primary: true) func() { me.apply_static(); },
                     ], spacing: 10, padding: 8));
                 }
             } else {
@@ -214,7 +214,7 @@ pub class NetworkPane extends rows.Pane {
         if (c.is_root) {
             dns_rows.push(ui.hstack([
                 ui.field(this.dns_text, placeholder: "1.1.1.1 8.8.8.8") func(s: string) { me.save_dns(); }.grow(),
-                ui.button("Save DNS", primary: true) func() { me.save_dns(); },
+                ui.button(this.ctx.t("Save DNS"), primary: true) func() { me.save_dns(); },
             ], spacing: 10, padding: 8));
         } else {
             let ds = join_words(ni.dns);
@@ -226,8 +226,8 @@ pub class NetworkPane extends rows.Pane {
         let host_rows = vector<ui.Node>();
         if (c.is_root) {
             host_rows.push(ui.hstack([
-                ui.field(this.hostname, placeholder: "vos") func(s: string) { me.rename_host(); }.grow(),
-                ui.button("Rename") func() { me.rename_host(); },
+                ui.field(this.hostname, placeholder: this.ctx.t("vos")) func(s: string) { me.rename_host(); }.grow(),
+                ui.button(this.ctx.t("Rename")) func() { me.rename_host(); },
             ], spacing: 10, padding: 8));
         } else {
             let h = this.hostname.get();

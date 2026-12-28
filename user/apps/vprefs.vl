@@ -5,7 +5,7 @@
 // Usage: vprefs [--seconds N] [--pane <id>] [--test] | --check
 // --check needs no display: each pane saves its settings the way it does and reads them back
 // (then puts them back), printing "vprefs: check ok N panes" or what failed
-//   ids: network sound appearance accessibility desktop displays lockscreen users keyboard
+//   ids: network sound appearance accessibility desktop displays lockscreen users language keyboard
 //        pointer time storage about (and wallpaper, display: the old names)
 
 import os;
@@ -30,6 +30,8 @@ import pane_pointer;
 import pane_time;
 import pane_storage;
 import pane_about;
+import pane_language;
+import i18n;
 
 extern "C" func geteuid() -> u32;
 
@@ -79,7 +81,7 @@ class Prefs {
         let q = this.search.get();
         let _ = this.pane.get();
         let items = vector<ui.Node>();
-        items.push(ui.field(this.search, placeholder: "Search"));
+        items.push(ui.field(this.search, placeholder: c.t("Search")));
         items.push(ui.space(height: 4));
         let g = 0;
         let shown_any = false;
@@ -101,7 +103,7 @@ class Prefs {
                 return r;
             }).id(f"pane {p.id()}").frame(height: ROW_H));
         }
-        if (!shown_any) { items.push(ui.text("No Results", size: 12, secondary: true, align: kit.CENTER)); }
+        if (!shown_any) { items.push(ui.text(c.t("No Results"), size: 12, secondary: true, align: kit.CENTER)); }
         items.push(ui.spacer());
         return ui.vstack(items, spacing: 1, padding: 10).frame(width: SIDEBAR_W).background(c.pal.sidebar);
     }
@@ -131,10 +133,12 @@ func check_all() -> int {
     let c = new rows.Ctx();
     c.home = os.env("HOME");
     if (c.home == "") { c.home = "/root"; }
+    c.tr = i18n.load(c.home);
     let panes: vector<rows.Pane> = [
         new pane_appearance.AppearancePane(), new pane_accessibility.AccessibilityPane(),
         new pane_desktop.DesktopPane(), new pane_displays.DisplaysPane(),
         new pane_keyboard.KeyboardPane(), new pane_pointer.PointerPane(), new pane_about.AboutPane(),
+        new pane_language.LanguagePane(),
     ];
     let bad = 0;
     for p in panes {
@@ -175,6 +179,7 @@ func start() -> error {
     c.cx = ui.context();
     c.home = os.env("HOME");
     if (c.home == "") { c.home = "/root"; }
+    c.tr = i18n.load(c.home);
     let euid: u32 = 1;
     unsafe { euid = geteuid(); }
     c.is_root = euid == u32(0);
@@ -201,6 +206,7 @@ func start() -> error {
     p.add(new pane_lockscreen.LockScreenPane());
     p.add(p.users);
     p.group();
+    p.add(new pane_language.LanguagePane());
     p.add(new pane_keyboard.KeyboardPane());
     p.add(new pane_pointer.PointerPane());
     p.group();
@@ -217,7 +223,7 @@ func start() -> error {
     let k = app.conn.scale;
     let w = rows.imin(DEFAULT_W, rows.imax(MIN_W, app.conn.width / k - 80));
     let h = rows.imin(DEFAULT_H, rows.imax(MIN_H, app.conn.height / k - 120));
-    let root = try ui.window(c.cx, app, w, h, "System Settings") func() -> ui.Node { return p.body(); };
+    let root = try ui.window(c.cx, app, w, h, c.t("System Settings")) func() -> ui.Node { return p.body(); };
     let host = root.host.get();
     host.win.set_min_size(MIN_W, MIN_H);
     c.host = host;

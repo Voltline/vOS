@@ -42,6 +42,7 @@ USER_FBTEST_ELF     := $(BUILD_DIR)/user_fbtest.elf
 USER_SDL_DEMO_ELF   := $(BUILD_DIR)/user_sdl_demo.elf
 # The window server (Phase 20 step 3), its client libraries, and demo clients
 DISPLAY_SRC         := $(wildcard $(USER_DIR)/display/*.vl)
+LOCALE_FILES        := $(wildcard $(USER_DIR)/share/locale/*.txt)
 ICON_FILES          := $(wildcard $(USER_DIR)/share/icons/*.vicon $(USER_DIR)/share/icons/symbols/*.vicon $(USER_DIR)/share/pictures/*.vicon)
 USER_VDISPLAY_ELF   := $(BUILD_DIR)/user_vdisplay.elf
 USER_WSDEMO_ELF     := $(BUILD_DIR)/user_wsdemo.elf
@@ -138,6 +139,7 @@ USER_PREFS_BACKEND_TEST_ELF := $(BUILD_DIR)/user_prefs_backend_test.elf
 USER_PREFS_SMOKE_TEST_ELF := $(BUILD_DIR)/user_prefs_smoke_test.elf
 USER_ANIM_TEST_ELF  := $(BUILD_DIR)/user_anim_test.elf
 USER_TEXT_TEST_ELF  := $(BUILD_DIR)/user_text_test.elf
+USER_I18N_TEST_ELF  := $(BUILD_DIR)/user_i18n_test.elf
 USER_HTTPS_TEST_ELF := $(BUILD_DIR)/user_https_test.elf
 USER_WS_TEST_ELF    := $(BUILD_DIR)/user_ws_test.elf
 # vLang's protoc plugin (host), and what it generates for the guest's tests (needs protoc on the host)
@@ -417,6 +419,7 @@ USER_ELFS := \
 	$(USER_PREFS_SMOKE_TEST_ELF) \
 	$(USER_ANIM_TEST_ELF) \
 	$(USER_TEXT_TEST_ELF) \
+	$(USER_I18N_TEST_ELF) \
 	$(USER_HTTPS_TEST_ELF) \
 	$(USER_WS_TEST_ELF) \
 	$(USER_VECTOR_TEST_ELF) \
@@ -841,6 +844,10 @@ $(USER_TEXT_TEST_ELF): $(USER_DIR)/apps/text_test.vl $(DISPLAY_SRC) $(DISPLAY_LI
 	@mkdir -p $(dir $@)
 	$(VLANG_VOS) -I $(USER_DIR)/display $(USER_DIR)/apps/text_test.vl -o $@ -lvosdisplay $(TEXT_LIBS)
 
+$(USER_I18N_TEST_ELF): $(USER_DIR)/apps/i18n_test.vl $(DISPLAY_SRC) $(VLANGRT_LIB) $(VLANGC)
+	@mkdir -p $(dir $@)
+	$(VLANG_VOS) -I $(USER_DIR)/display $(USER_DIR)/apps/i18n_test.vl -o $@
+
 $(USER_HTTPS_TEST_ELF): $(USER_DIR)/apps/https_test.vl $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
 	$(VLANG_VOS) $(USER_DIR)/apps/https_test.vl -o $@ -lssl -lcrypto
@@ -1212,7 +1219,7 @@ $(BUILD_DIR)/user_%.elf: $(USER_DIR)/apps/%.vl $(USER_DIR)/apps/cli.vl $(VLANGRT
 $(USER_VLANGC_ELF): $(LLVM_CORE_LIB) $(VLANG_COMPILER_SRC)
 	./toolchain/build_vlangc_target.sh $@
 
-$(DISK_IMG): $(USER_ELFS) $(USER_BF2_CLIENT_ELF) $(USER_ETC) $(USER_DIR)/bundles/Lens.app/Info toolchain/mkvfs.py $(MIMALLOC_A) $(MIMALLOC_SO) $(ICON_FILES) $(KEYMAPS_SRC) $(PYTHON_STAMP) $(CA_CERTS_STAMP) $(CJK_FONT_STAMP) $(TEST_TLS_STAMP)
+$(DISK_IMG): $(USER_ELFS) $(USER_BF2_CLIENT_ELF) $(USER_ETC) $(USER_DIR)/bundles/Lens.app/Info toolchain/mkvfs.py $(MIMALLOC_A) $(MIMALLOC_SO) $(ICON_FILES) $(LOCALE_FILES) $(KEYMAPS_SRC) $(PYTHON_STAMP) $(CA_CERTS_STAMP) $(CJK_FONT_STAMP) $(TEST_TLS_STAMP)
 	python3 toolchain/mkvfs.py -o $@ --size-mb 768 --inodes 16384 \
 		--file /sbin/init=$(USER_INIT_ELF) \
 		--file /sbin/launchd=$(USER_LAUNCHD_ELF) \
@@ -1298,6 +1305,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_BF2_CLIENT_ELF) $(USER_ETC) $(USER_DIR)/bundles
 		--mode /usr/bin/desktop=0755 \
 		--tree /usr/share/vos/keymaps=$(USER_DIR)/display/keymaps \
 		--tree /usr/share/vos/icons=$(USER_DIR)/share/icons \
+		--tree /usr/share/vos/locale=$(USER_DIR)/share/locale \
 		--tree /usr/share/vos/pictures=$(USER_DIR)/share/pictures \
 		--file /usr/vos/bin/wsdemo=$(USER_WSDEMO_ELF) \
 		--file /usr/vos/bin/wshello=$(USER_WSHELLO_ELF) \
@@ -1378,6 +1386,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_BF2_CLIENT_ELF) $(USER_ETC) $(USER_DIR)/bundles
 		--file /usr/vos/bin/prefs_smoke_test=$(USER_PREFS_SMOKE_TEST_ELF) \
 		--file /usr/vos/bin/anim_test=$(USER_ANIM_TEST_ELF) \
 		--file /usr/vos/bin/text_test=$(USER_TEXT_TEST_ELF) \
+		--file /usr/vos/bin/i18n_test=$(USER_I18N_TEST_ELF) \
 		--file /usr/vos/bin/https_test=$(USER_HTTPS_TEST_ELF) \
 		--file /usr/vos/bin/ws_test=$(USER_WS_TEST_ELF) \
 		$(BF2_DISK_FILES) \

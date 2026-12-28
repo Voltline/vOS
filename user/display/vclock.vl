@@ -5,6 +5,7 @@
 import os;
 import std;
 import settings;
+import i18n;
 import visor.core as vc;
 import visor.kit as kit;
 import visor.ui as ui;
@@ -74,6 +75,7 @@ func min(a: int, b: int) -> int { if (a < b) { return a; } return b; }
 
 // What changes with the second: the face to draw again, the date, the time zone
 class Clock {
+    let tr: i18n.Catalog;           // the user's language
     let face: Face;
     let date: ui.State<string>;
     let home: string;
@@ -95,7 +97,7 @@ class Clock {
         if (now == this.shown) { return; }
         this.shown = now;
         if (this.face != nil) { this.face.invalidate(); }
-        let d = std.format_time(now, "%A, %B %e");
+        let d = this.tr.long_date(now);
         if (d != this.date.peek()) { this.date.set(d); }
     }
 }
@@ -114,11 +116,12 @@ func start() -> error {
     let cx = ui.context();
     let clock = new Clock();
     clock.home = os.env("HOME");
+    clock.tr = i18n.load(clock.home);
     clock.zone = settings.current_timezone(clock.home);
     settings.apply_timezone(clock.zone);
     clock.zone_checked = std.time();
-    clock.date = ui.state(cx, std.format_time(std.time(), "%A, %B %e"));
-    let root = try ui.window(cx, app, SIZE, SIZE + DATE_H, "Clock") func() -> ui.Node {
+    clock.date = ui.state(cx, clock.tr.long_date(std.time()));
+    let root = try ui.window(cx, app, SIZE, SIZE + DATE_H, clock.tr.t("Clock")) func() -> ui.Node {
         return ui.vstack([
             ui.view(func() -> kit.View {
                 clock.face = new Face();

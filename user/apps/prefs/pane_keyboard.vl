@@ -54,7 +54,7 @@ pub class KeyboardPane extends rows.Pane {
             layout_row = c.popup_row("Layout", names, this.layout, func() {
                 let i = me.layout.peek();
                 if (i < 0 || i >= me.layouts.len()) { return; }
-                let _ = c.save("keyboard_layout", me.layouts[i], f"Layout set to {layout_title(me.layouts[i])}");
+                let _ = c.save("keyboard_layout", me.layouts[i], c.tr.f("Layout set to %1", [c.t(layout_title(me.layouts[i]))]));
             });
         }
         return ui.vstack([
@@ -62,13 +62,13 @@ pub class KeyboardPane extends rows.Pane {
             c.group([
                 c.slider_row("Key Repeat Rate", this.rate, func() {
                     let hz = rate_hz(me.rate.peek());
-                    let _ = c.save("key_repeat_rate_hz", f"{hz}", f"Keys repeat {hz} times a second");
+                    let _ = c.save("key_repeat_rate_hz", f"{hz}", c.tr.f("Keys repeat %1 times a second", [f"{hz}"]));
                 }, low: "Slow", high: "Fast"),
                 c.slider_row("Delay Until Repeat", this.delay, func() {
                     let ms = delay_ms(me.delay.peek());
-                    let _ = c.save("key_repeat_delay_ms", f"{ms}", f"Keys start repeating after {ms} ms");
+                    let _ = c.save("key_repeat_delay_ms", f"{ms}", c.tr.f("Keys start repeating after %1 ms", [f"{ms}"]));
                 }, low: "Long", high: "Short"),
-                c.row("Try It", ui.field(this.test, placeholder: "Hold a key down here").frame(width: 220)),
+                c.row("Try It", ui.field(this.test, placeholder: this.ctx.t("Hold a key down here")).frame(width: 220)),
             ], title: "Key Repeat"),
             c.group([layout_row], title: "Input", footer: "Layouts are read from /usr/share/vos/keymaps."),
             c.group([
