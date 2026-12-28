@@ -348,6 +348,18 @@ conn.set_clipboard("copied text");
 conn.request_clipboard();       // The text comes back as a Clipboard event
 ```
 
+The vLang client creates a shared buffer on the first `present()` after a resize.
+Handle allocation errors there. The client can keep two buffers in flight and
+one outstanding frame callback per window. If both buffers are busy, the next
+release submits the accumulated damage. A call without explicit damage covers
+the entire canvas.
+
+For expensive drawing, keep a dirty flag across event batches and draw once
+when `win.ready_to_draw()` is true. A busy connection can return several batches
+in succession. Match each input event to its window ID, since an earlier event in
+the same batch may have closed a popup. `win.destroy()` cancels its pending frame
+callback. `conn.close()` releases the remaining windows and their shared mappings.
+
 ### C
 
 ```c

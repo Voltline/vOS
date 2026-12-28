@@ -178,6 +178,8 @@ pub class Connection {
     let pending: vector<Event>;
     let synced: map<int, bool>;
     let clipboard_requests: map<int, bool>;
+    let packet: vector<byte>;          // reused by read_message; events own their decoded values
+    let received_fds: vector<int>;
 
     func new_id() -> int {
         let id = this.next_id;
@@ -190,6 +192,7 @@ pub class Connection {
     }
 
     func create_window(width: int, height: int, title: string) -> (Window, error) {
+        if (width < 1 || height < 1) { return nil, error("display: bad window size"); }
         let win = new Window();
         win.conn = this;
         win.id = this.new_id();
@@ -229,8 +232,9 @@ pub class Connection {
     // Asks for the clipboard's text; it comes back as a Clipboard event
     func request_clipboard() -> error {
         let id = this.new_id();
+        try this.send(new proto.Message(proto.DISPLAY, proto.GET_CLIPBOARD).arg(id));
         this.clipboard_requests[id] = true;
-        return this.send(new proto.Message(proto.DISPLAY, proto.GET_CLIPBOARD).arg(id));
+        return nil;
     }
 
     // From now on, Toplevel and ToplevelGone events tell of every client's normal windows
@@ -316,24 +320,28 @@ pub class Connection {
 
     // Waits up to timeout_ms (-1: forever, 0: not at all) for events and returns them
     func events(timeout_ms: int) -> (vector<Event>, error) {
+        if (this.fd < 0) { return [], error("display: connection is closed"); }
         let deadline: i64 = -1;
-        if (timeout_ms >= 0) { deadline = sys.monotonic_ns() + i64(timeout_ms) * 1000000; }
+        if (timeout_ms > 0) { deadline = sys.monotonic_ns() + i64(timeout_ms) * 1000000; }
+        let fds: vector<sys.PollFd> = [sys.PollFd(fd: this.fd, events: sys.POLLIN, revents: 0)];
         // Messages such as buffer releases produce no event; wait on until the deadline
         while (this.pending.len() == 0) {
-            let wait = -1;
+            let wait = timeout_ms;
             if (deadline >= 0) {
                 let left = (deadline - sys.monotonic_ns()) / 1000000;
                 wait = 0;
                 if (left > 0) { wait = int(left); }
             }
-            let fds: vector<sys.PollFd> = [sys.PollFd(fd: this.fd, events: sys.POLLIN, revents: 0)];
             let ready = try sys.poll(fds.span(), wait);
             if (ready == 0) { break; }
-            while (ready > 0) {
+            // Give timers, drawing and other descriptors a turn under continuous input.
+            // Unread packets keep the socket readable for the next call.
+            for (let i = 0; i < 64; i += 1) {
+                if (i > 0 && try sys.poll(fds.span(), 0) == 0) { break; }
                 try this.read_message();
                 fds[0].revents = 0;
-                ready = try sys.poll(fds.span(), 0);
             }
+            if (timeout_ms == 0 || (deadline >= 0 && sys.monotonic_ns() >= deadline)) { break; }
         }
         let out = this.pending;
         this.pending = [];
@@ -344,15 +352,20 @@ pub class Connection {
     func roundtrip() -> error {
         let id = this.new_id();
         this.synced[id] = false;
+        defer { this.synced.erase(id); }
         try this.send(new proto.Message(proto.DISPLAY, proto.SYNC).arg(id));
         while (!this.synced[id]) { try this.read_message(); }
-        this.synced.erase(id);
         return nil;
     }
 
     func read_message() -> error {
-        let buf = vector<byte>(proto.MAX_MESSAGE, 0);
-        let fds = vector<int>(4, -1);
+        if (this.packet.len() == 0) {
+            this.packet = vector<byte>(proto.MAX_MESSAGE, 0);
+            this.received_fds = vector<int>(4, -1);
+        }
+        let buf = this.packet;
+        let fds = this.received_fds;
+        fds.span().fill(-1);
         let n, count = try sys.recv_fds(this.fd, buf.span(), fds.span());
         let err: error = nil;
         if (n == 0) { err = error("display: the window server closed the connection"); }
@@ -440,7 +453,7 @@ pub class Connection {
             for b in win.bufs {
                 if (b.id == obj) { b.busy = false; }
             }
-            if (win.waiting) { try win.present(); }
+            if (win.waiting) { try win.submit(); }
             return nil;
         }
         if (!this.windows.contains(obj)) { return nil; }
@@ -519,7 +532,19 @@ pub class Connection {
     }
 
     func close() {
+        if (this.fd < 0) { return; }
         let _ = sys.close(this.fd);
+        this.fd = -1;
+        // No more releases or frame completions can arrive on this connection.
+        for id in this.windows.keys() { let _ = this.windows[id].destroy(); }
+        for id in this.clipboard_requests.keys() { this.clipboard_requests.erase(id); }
+        for ev in this.pending {
+            match ev {
+                case DragDrop(_, _, _, _, _, _, fd) { if (fd >= 0) { let _ = sys.close(fd); } }
+                default { }
+            }
+        }
+        this.pending.clear();
     }
 }
 
@@ -534,18 +559,17 @@ pub struct Region {
 // A buffer shared with the window server
 class Buffer {
     let id: int;
-    let memfd: int;
     let shared: sys.Mapping;
     let busy: bool;             // attached and not released by the server yet
     let stale: vector<int>;     // x, y, w, h of what changed in the canvas since it was filled
+    let full: bool;             // new buffer or the whole canvas has changed
 
     func mark(x: int, y: int, w: int, h: int, width: int, height: int) {
-        if (this.stale.len() >= 4 * 32) {
+        if (this.full) { return; }
+        if (this.stale.len() >= 4 * 32 || (x == 0 && y == 0 && w == width && h == height)) {
             this.stale.clear();
-            x = 0;
-            y = 0;
-            w = width;
-            h = height;
+            this.full = true;
+            return;
         }
         this.stale.push(x);
         this.stale.push(y);
@@ -561,7 +585,7 @@ pub class Window {
     let width: int;
     let height: int;
     let canvas: vector<u32>;
-    // One buffer, and a second made the first time present() finds the first still held: the
+    // Allocate on first present(), then a second buffer if the first is still held. The
     // canvas goes to whichever is free, so present() never waits for the server
     let bufs: vector<Buffer>;
     let waiting: bool;          // present() was called while both were held
@@ -569,16 +593,38 @@ pub class Window {
     let alpha: bool;            // the canvas has premultiplied alpha
     let frame_callback: int;    // id in conn.callbacks while a frame is pending
     let damage: vector<int>;    // x, y, w, h of each damaged rectangle since the last present
+    let marked: bool;           // explicit damage for this present, excluding a queued submission
 
     // The canvas: width * height pixels, row by row
     func pixels() -> vector<u32> { return this.canvas; }
 
+    // Clients that can keep dirty state between event batches can skip drawing until
+    // the previous submission has reached the screen.
+    func ready_to_draw() -> bool {
+        return !this.frame_pending && !this.waiting && this.conn.windows.contains(this.id);
+    }
+
     // Marks part of the canvas as changed; present() without damage sends the whole window
     func damage_rect(x: int, y: int, w: int, h: int) {
+        this.marked = true;
+        if (this.full_damage()) { return; }
+        if (x == 0 && y == 0 && w == this.width && h == this.height) { this.damage.clear(); }
+        // Terminal rows arrive in order. Join adjacent bands without expanding the damaged area.
+        let i = this.damage.len() - 4;
+        if (i >= 0 && this.damage[i] == x && this.damage[i + 2] == w
+                && this.damage[i + 1] + this.damage[i + 3] == y && this.damage[i + 3] > 0 && h > 0) {
+            this.damage[i + 3] += h;
+            return;
+        }
         this.damage.push(x);
         this.damage.push(y);
         this.damage.push(w);
         this.damage.push(h);
+    }
+
+    func full_damage() -> bool {
+        return this.damage.len() == 4 && this.damage[0] == 0 && this.damage[1] == 0
+            && this.damage[2] == this.width && this.damage[3] == this.height;
     }
 
     func clear_frame_callback() {
@@ -591,6 +637,14 @@ pub class Window {
     // Shows the canvas; the window gets a Frame event when it is on screen. If the server still
     // holds both buffers, the copy happens as soon as it lets one go.
     func present() -> error {
+        if (!this.conn.windows.contains(this.id)) { return error("display: window is closed"); }
+        if (!this.marked) { this.damage_rect(0, 0, this.width, this.height); }
+        this.marked = false;
+        return this.submit();
+    }
+
+    // A buffer release retries the same submission without declaring new damage.
+    func submit() -> error {
         let c = this.conn;
         let b: Buffer = nil;
         for x in this.bufs {
@@ -598,14 +652,12 @@ pub class Window {
         }
         if (b == nil && this.bufs.len() < 2) {
             b = try this.new_buffer();
-            b.mark(0, 0, this.width, this.height, this.width, this.height);
         }
         if (b == nil) {
             this.waiting = true;
             return nil;
         }
         this.waiting = false;
-        if (this.damage.len() == 0) { this.damage_rect(0, 0, this.width, this.height); }
         // The buffer gets what changed since it was last filled: this frame's damage and, for the
         // other buffer's frames since, theirs
         for x in this.bufs {
@@ -616,9 +668,15 @@ pub class Window {
         }
         unsafe {
             let dst = rawptr<u32>(b.shared.addr).as_span(this.width * this.height);
-            this.copy_rects(dst, b.stale);
-            this.copy_rects(dst, this.damage);
+            // A single full copy also covers any damage accumulated while this buffer was busy.
+            if (b.full || this.full_damage()) {
+                dst.copy_from(this.canvas.span());
+            } else {
+                this.copy_rects(dst, b.stale);
+                this.copy_rects(dst, this.damage);
+            }
         }
+        b.full = false;
         b.stale.clear();
         try c.send(new proto.Message(this.id, proto.WINDOW_ATTACH).arg(b.id));
         for (let i = 0; i + 3 < this.damage.len(); i += 4) {
@@ -655,28 +713,33 @@ pub class Window {
         let c = this.conn;
         let b = new Buffer();
         let size = i64(this.width) * i64(this.height) * 4;
-        b.memfd = try sys.memfd_create(f"window-{this.id}", sys.MFD_ALLOW_SEALING);
-        try sys.ftruncate(b.memfd, size);
-        try sys.add_seals(b.memfd, sys.F_SEAL_SHRINK | sys.F_SEAL_GROW);
-        b.shared = try sys.mmap(b.memfd, size, sys.PROT_READ | sys.PROT_WRITE, sys.MAP_SHARED, 0);
+        let fd = try sys.memfd_create(f"window-{this.id}", sys.MFD_ALLOW_SEALING);
+        // The mapping and the descriptor sent to the server hold their own references.
+        defer { let _ = sys.close(fd); }
+        try sys.ftruncate(fd, size);
+        try sys.add_seals(fd, sys.F_SEAL_SHRINK | sys.F_SEAL_GROW);
+        b.shared = try sys.mmap(fd, size, sys.PROT_READ | sys.PROT_WRITE, sys.MAP_SHARED, 0);
         b.id = c.new_id();
+        let err = c.send(new proto.Message(proto.DISPLAY, proto.CREATE_BUFFER).arg(b.id).arg(this.width).arg(this.height)
+            .arg(this.width * 4).arg(this.format()).fd(fd));
+        if (err != nil) { b.shared.unmap(); return nil, err; }
+        b.full = true;
         c.buffers[b.id] = this;
-        try c.send(new proto.Message(proto.DISPLAY, proto.CREATE_BUFFER).arg(b.id).arg(this.width).arg(this.height)
-            .arg(this.width * 4).arg(this.format()).fd(b.memfd));
         this.bufs.push(b);
         return b, nil;
     }
 
     func drop_buffers() -> error {
         let c = this.conn;
+        let err: error = nil;
         for b in this.bufs {
-            try c.send(new proto.Message(b.id, proto.BUFFER_DESTROY));
+            if (c.fd >= 0 && err == nil) { err = c.send(new proto.Message(b.id, proto.BUFFER_DESTROY)); }
             c.buffers.erase(b.id);
             b.shared.unmap();
-            let _ = sys.close(b.memfd);
         }
         this.bufs.clear();
-        return nil;
+        this.waiting = false;
+        return err;
     }
 
     // Changes the size of the canvas (cleared to black); call present() to show it
@@ -686,8 +749,8 @@ pub class Window {
         this.width = width;
         this.height = height;
         this.canvas = vector<u32>(width * height, u32(0));
-        let _ = try this.new_buffer();
         this.damage.clear();
+        this.marked = false;
         return nil;
     }
 
@@ -766,12 +829,15 @@ pub class Window {
 
     func destroy() -> error {
         let c = this.conn;
-        try c.send(new proto.Message(this.id, proto.WINDOW_DESTROY));
+        if (!c.windows.contains(this.id)) { return nil; }
+        let err: error = nil;
+        if (c.fd >= 0) { err = c.send(new proto.Message(this.id, proto.WINDOW_DESTROY)); }
         // The server may discard this window before sending DONE.
         this.clear_frame_callback();
-        try this.drop_buffers();
         c.windows.erase(this.id);
-        return nil;
+        let dropped = this.drop_buffers();
+        if (err != nil) { return err; }
+        return dropped;
     }
 }
 
@@ -781,8 +847,9 @@ pub func connect() -> (Connection, error) {
     let c = new Connection();
     c.fd = fd;
     c.next_id = 2;
-    try c.send(new proto.Message(proto.DISPLAY, proto.HELLO).arg(proto.VERSION));
-    while (c.width == 0) { try c.read_message(); }
+    let err = c.send(new proto.Message(proto.DISPLAY, proto.HELLO).arg(proto.VERSION));
+    while (err == nil && c.width == 0) { err = c.read_message(); }
+    if (err != nil) { c.close(); return nil, err; }
     return c, nil;
 }
 
