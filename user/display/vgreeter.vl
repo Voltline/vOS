@@ -232,8 +232,7 @@ class Greeter {
     }
 
     func start_intro() {
-        this.intro_t = 0.0;
-        if (this.reduce_motion) { this.intro_t = 1.0; }
+        this.intro_t = 0.0;     // under Reduce Motion too: it then only fades, briefly
         this.last_ns = 0;
     }
 
@@ -278,7 +277,7 @@ class Greeter {
             this.password.push(byte(ch));
             // A dot is there at once, at most of its size, and settles in a tenth of a second:
             // what is typed must show in the next frame, not grow into it
-            let d = new anim.Spring(0.7, anim.spring_response(0.10, 0.90));
+            let d = new anim.Spring(0.7, anim.spring_appear());
             if (this.reduce_motion) { d.snap(1.0); } else { d.set_target(1.0); }
             this.dots.push(d);
             this.message = "";
@@ -348,7 +347,7 @@ class Greeter {
         if (i == this.selected) { want = AVATAR; }
         let name = this.users[i].name;
         if (!this.sizes.contains(name)) {
-            this.sizes[name] = new anim.Spring(f64(want), anim.spring_response(0.20, 0.92));
+            this.sizes[name] = new anim.Spring(f64(want), anim.spring_focus()).pixels();
         }
         let sp = this.sizes[name];
         if (this.reduce_motion) { sp.snap(f64(want)); } else { sp.set_target(f64(want)); }
@@ -517,7 +516,9 @@ class Greeter {
         let full = 0;
         let field = 0;
         if (this.intro_t < 1.0) {
-            this.intro_t += dt / (f64(theme.EMPHASIZED_MS) / 1000.0 * 1.6);
+            let dur = f64(theme.EMPHASIZED_MS) / 1000.0 * 1.6;
+            if (this.reduce_motion) { dur = f64(theme.REDUCED_MS) / 1000.0 * 1.25; }
+            this.intro_t += dt / dur;
             if (this.intro_t > 1.0) { this.intro_t = 1.0; }
             full = SCREEN;
         }
@@ -601,6 +602,7 @@ class Greeter {
         let ce = anim.bezier_eval(anim.decelerate(), clamp01(this.intro_t * 1.25));
         let ue = anim.bezier_eval(anim.decelerate(), clamp01(this.intro_t * 1.25 - 0.25));
         let drop = int((1.0 - ce) * -28.0);
+        if (this.reduce_motion) { drop = 0; }
         let ca = ce;
         if (!band) {
             let now = std.time();
@@ -610,6 +612,7 @@ class Greeter {
             let _ = c.text(this.clock, (w - c.text_width(this.clock, time)) / 2, h / 8 + 26 + drop, u32(WHITE), int(235.0 * ca), time);
         }
         let rise = int((1.0 - ue) * 18.0);
+        if (this.reduce_motion) { rise = 0; }
 
         let ay = this.avatar_y(h) + rise;
         for (let i = 0; i < shown.len(); i += 1) {

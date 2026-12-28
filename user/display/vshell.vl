@@ -376,10 +376,13 @@ class Shell {
         item.slide = new_spring(0.0, anim.spring_smooth(), 0.25, 1.0, rm);
         item.slide_y = new_spring(0.0, anim.spring_smooth(), 0.25, 1.0, rm);
         // At start-up icons are simply there; later ones grow into the Dock
+        // (under Reduce Motion they do not grow, but still fade in)
         let start = 1.0;
         if (this.started && !rm) { start = 0.0; }
+        let fade_start = 1.0;
+        if (this.started) { fade_start = 0.0; }
         item.presence = new_spring(start, anim.spring_smooth(), 0.01, 0.05, rm);
-        item.fade = new_spring(start, anim.spring_smooth(), 0.01, 0.05, rm);
+        item.fade = new_spring(fade_start, anim.spring_smooth(), 0.01, 0.05, rm).fade();
         item.presence.set_target(1.0);
         item.fade.set_target(1.0);
         return item;

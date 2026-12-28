@@ -68,6 +68,20 @@ pub func spring_snappy() -> SpringSpec { return spring_response(0.22, 0.88); }
 pub func spring_smooth() -> SpringSpec { return spring_response(0.30, 1.00); }
 pub func spring_bouncy() -> SpringSpec { return spring_response(0.36, 0.68); }
 pub func spring_dock() -> SpringSpec { return spring_response(0.18, 0.82); }
+// Something appearing at once and settling (the login screen's password dots)
+pub func spring_appear() -> SpringSpec { return spring_response(0.10, 0.90); }
+// A change of emphasis (the chosen user's picture growing)
+pub func spring_focus() -> SpringSpec { return spring_response(0.20, 0.92); }
+// A slow fade with no overshoot (a dropped item's picture fading out)
+pub func spring_fade() -> SpringSpec { return spring_response(0.40, 1.00); }
+
+// The shared motion rules, used by vdisplay, Visor, vgreeter and vshell:
+// - A spring of a value from 0 to 1 (opacity, progress) settles when it is within 0.001 of its
+//   target at under 0.01 a second; one in pixels should call pixels() to settle within a
+//   quarter pixel. A settled spring is not sampled again: step() returns at once.
+// - Under Reduce Motion, a spring that moves or scales something jumps to its target, and one
+//   marked fade() goes there in a straight line over REDUCED_S: movement becomes a short fade.
+pub const REDUCED_S: f64 = 0.16;    // theme.REDUCED_MS
 
 pub class Spring {
     let value: f64;
@@ -78,6 +92,7 @@ pub class Spring {
     let eps_v: f64;
     let settled: bool;
     let reduce_motion: bool;
+    let fades: bool;        // an opacity: under Reduce Motion it fades instead of jumping
 
     Spring(initial: f64, spec: SpringSpec) {
         this.value = initial;
@@ -95,6 +110,18 @@ pub class Spring {
         this.eps_v = eps_v;
     }
 
+    // A value in pixels: settles within a quarter pixel, at under 4 pixels a second
+    func pixels() -> Spring {
+        this.set_eps(0.25, 4.0);
+        return this;
+    }
+
+    // An opacity or other fade: under Reduce Motion it still fades, briefly
+    func fade() -> Spring {
+        this.fades = true;
+        return this;
+    }
+
     func snap(v: f64) {
         this.value = v;
         this.target = v;
@@ -104,8 +131,16 @@ pub class Spring {
 
     // Interruptible retargeting: updates target while preserving current position & velocity.
     func set_target(t: f64) {
-        if (this.reduce_motion) {
+        if (this.reduce_motion && !this.fades) {
             this.snap(t);
+            return;
+        }
+        if (this.reduce_motion) {
+            // A straight line there over REDUCED_S, at a speed kept in velocity
+            this.target = t;
+            this.velocity = fabs(t - this.value) / REDUCED_S;
+            this.settled = fabs(t - this.value) < this.eps;
+            if (this.settled) { this.value = t; }
             return;
         }
         if (fabs(t - this.target) < this.eps * 0.25 && this.settled && fabs(this.value - t) < this.eps) {
@@ -121,11 +156,25 @@ pub class Spring {
 
     func step(dt_in: f64) -> f64 {
         if (this.settled) { return this.value; }
-        if (this.reduce_motion) {
+        if (this.reduce_motion && !this.fades) {
             this.snap(this.target);
             return this.value;
         }
         let dt = clamp(dt_in, 0.0, 0.05);
+        if (this.reduce_motion) {
+            let left = this.target - this.value;
+            let speed = this.velocity;
+            if (speed <= 0.0) { speed = fabs(left) / REDUCED_S; }
+            let d = speed * dt;
+            if (fabs(left) <= d || fabs(left) < this.eps) {
+                this.snap(this.target);
+            } else if (left > 0.0) {
+                this.value += d;
+            } else {
+                this.value -= d;
+            }
+            return this.value;
+        }
         if (dt <= 0.0) { return this.value; }
 
         let x0 = this.value - this.target;

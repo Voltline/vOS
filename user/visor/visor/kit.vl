@@ -23,6 +23,8 @@ import proto;
 import visor.core as vc;
 import menu;
 import theme;
+import settings;
+import os;
 
 func max(a: int, b: int) -> int { if (a > b) { return a; } return b; }
 func min(a: int, b: int) -> int { if (a < b) { return a; } return b; }
@@ -140,6 +142,7 @@ pub class Animator {
     let running: vector<Animation>;
     let timer: int;
     let clock: f64;
+    let reduce_motion: bool;    // the desktop's Reduce Motion: animations are short
 
     func now() -> f64 {
         if (this.app == nil) { return this.clock; }
@@ -149,7 +152,9 @@ pub class Animator {
     func start(ms: int, curve: int, step: func(f64)) -> Animation {
         let a = new Animation();
         a.start = this.now();
-        a.duration = f64(max(1, ms));
+        let d = ms;
+        if (this.reduce_motion && d > theme.REDUCED_MS) { d = theme.REDUCED_MS; }
+        a.duration = f64(max(1, d));
         a.curve = curve;
         a.step = step;
         this.running.push(a);
@@ -169,8 +174,10 @@ pub class Animator {
 
     func tick() {
         let t = this.now();
-        let live = vector<Animation>();
-        for a in this.running {
+        // Keeps the ones still running in place, without a new list each frame
+        let n = 0;
+        for (let i = 0; i < this.running.len(); i += 1) {
+            let a = this.running[i];
             if (a.finished) { continue; }
             let x = (t - a.start) / a.duration;
             if (x > 1.0) { x = 1.0; }
@@ -180,10 +187,12 @@ pub class Animator {
                 let d = a.done;
                 if (d != nil) { d(); }
             } else {
-                live.push(a);
+                this.running[n] = a;
+                n += 1;
             }
         }
-        this.running = live;
+        // (one a callback started was pushed past the end, and the loop came to it too)
+        this.running.resize(n);
     }
 
     // Move the clock `ms` on and step what runs (without an application)
@@ -198,7 +207,12 @@ pub class Animator {
     }
 }
 
-pub func animator() -> Animator { return new Animator(); }
+// An animator that follows the desktop's Reduce Motion setting (the user's, else the system's)
+pub func animator() -> Animator {
+    let a = new Animator();
+    a.reduce_motion = theme.reduce_motion(settings.load(os.env("HOME")));
+    return a;
+}
 
 // Draws in one view's coordinates: Host moves the origin to the view and clips to it
 pub class Painter {

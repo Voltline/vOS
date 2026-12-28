@@ -1772,8 +1772,7 @@ class Server {
         if (!win.mapped) {
             win.mapped = true;
             if (this.splash && (win.role == proto.ROLE_GREETER || win.normal())) { this.end_splash(); }
-            if (this.reduce_motion) { win.open_t = 1.0; }
-            else { win.open_t = 0.08; }
+            win.open_t = 0.08;     // a fade, also under Reduce Motion
             let d = this.desk_for(win);
             if (win.normal()) {
                 d.stack.push(win);
@@ -1877,7 +1876,7 @@ class Server {
         if (uid == this.active) { return; }
         // The picture of the screen as it is, for the transition (not from the boot screen)
         let from_img = vector<u32>();
-        if (!this.reduce_motion && this.active != ALL_SESSIONS) { from_img = this.screen_snapshot(); }
+        if (this.active != ALL_SESSIONS) { from_img = this.screen_snapshot(); }
         let _ = this.close_menus(nil);
         this.set_focus(nil);
         this.stop_repeat();
@@ -1963,6 +1962,12 @@ class Server {
             tr.hold_until = sys.monotonic_ns() + i64(4000000000);
             if (!tr.hold) { this.begin_reveal(); }
         }
+        if (this.reduce_motion) {
+            // No growing or shrinking: a short cross-fade
+            tr.dur = theme_s(theme.REDUCED_MS);
+            tr.s1 = 1.0;
+            tr.curve = anim.ease_in_out();
+        }
         this.trans = tr;
         this.add_damage(Rect(x: 0, y: 0, w: this.width, h: this.height));
     }
@@ -2039,11 +2044,6 @@ class Server {
         this.draw_splash_full();
         let img = this.splash_img;
         this.splash_img = [];
-        if (this.reduce_motion) {
-            this.splash = false;
-            this.add_damage(Rect(x: 0, y: 0, w: this.width, h: this.height));
-            return;
-        }
         this.begin_transition(img, false);
     }
 
@@ -2073,7 +2073,7 @@ class Server {
     // After log in: the menu bar slides down, the Dock rises, the windows come in one by one
     func begin_reveal() {
         for p in this.desk.panels {
-            if (!p.mapped) { continue; }
+            if (!p.mapped || this.reduce_motion) { continue; }    // Reduce Motion: no slides
             if (p.role == proto.ROLE_MENU_BAR) { p.slide_from = -p.height; }
             else if (p.role == proto.ROLE_DOCK) { p.slide_from = p.height; }
             else { continue; }
@@ -2088,6 +2088,7 @@ class Server {
             if (!win.mapped || win.minimized) { continue; }
             win.open_t = 0.08;
             win.open_delay = 0.12 + 0.05 * f64(n);
+            if (this.reduce_motion) { win.open_delay = 0.0; }   // all at once
             n += 1;
         }
     }
@@ -2190,7 +2191,9 @@ class Server {
 
     func minimize(win: Window) {
         if (!win.normal() || !win.mapped || win.minimized || this.desk_for(win) != this.desk) { return; }
-        if (!this.reduce_motion) {
+        if (this.reduce_motion) {
+            this.fade_ghost(win, false);
+        } else {
             // Into the Dock, shrinking as it goes and fading at the end
             let g = this.ghost_of(win, true);
             g.to = this.dock_spot(g.iw, g.ih);
@@ -2215,7 +2218,9 @@ class Server {
         if (win.minimized) {
             win.minimized = false;
             this.desk.stack.push(win);
-            if (!this.reduce_motion) {
+            if (this.reduce_motion) {
+                this.fade_ghost(win, true);
+            } else {
                 // Out of the Dock to where it was
                 let g = this.ghost_of(win, true);
                 g.to = g.from;
@@ -2820,10 +2825,10 @@ class Server {
             hy = h / 2;
         }
         dnd_build(d, icon, w, h, clamp(hx, 0, w), clamp(hy, 0, h), this.m.scale, this.title_font);
-        d.x = new anim.Spring(f64(this.px), anim.spring_snappy());
-        d.y = new anim.Spring(f64(this.py), anim.spring_snappy());
+        d.x = new anim.Spring(f64(this.px), anim.spring_snappy()).pixels();
+        d.y = new anim.Spring(f64(this.py), anim.spring_snappy()).pixels();
         d.scale = new anim.Spring(0.82, anim.spring_bouncy());
-        d.alpha = new anim.Spring(1.0, anim.spring_response(0.40, 1.0));
+        d.alpha = new anim.Spring(1.0, anim.spring_fade()).fade();
         for s in [d.x, d.y, d.scale, d.alpha] { s.reduce_motion = this.reduce_motion; }
         d.scale.set_target(1.0);
         d.action = this.dnd_preferred(actions);
@@ -3095,9 +3100,10 @@ class Server {
 
     // A closing window shrinks a little and fades; the login screen grows away instead
     func ghost_closing(win: Window) {
-        if (this.reduce_motion || !win.mapped || win.minimized || win.ghost_hide) { return; }
+        if (!win.mapped || win.minimized || win.ghost_hide) { return; }
         if (this.desk_for(win) != this.desk || win.frosted()) { return; }   // no blur in a snapshot
         if (!win.normal() && win.role != proto.ROLE_GREETER) { return; }
+        if (this.reduce_motion) { this.fade_ghost(win, false); return; }
         let g = this.ghost_of(win, true);
         let s = 0.92;
         if (win.role == proto.ROLE_GREETER) { s = 1.08; g.dur = 0.38; }
@@ -3105,6 +3111,25 @@ class Server {
         let h = int(f64(g.from.h) * s);
         g.to = Rect(x: g.from.x + (g.from.w - w) / 2, y: g.from.y + (g.from.h - h) / 2, w: w, h: h);
         g.a1 = 0.0;
+        this.ghosts.push(g);
+        this.add_damage(g.from);
+    }
+
+    // Reduce Motion: a picture of the window that fades out (or in, revealing the window) where
+    // it is
+    func fade_ghost(win: Window, fade_in: bool) {
+        let g = this.ghost_of(win, true);
+        g.to = g.from;
+        g.dur = theme_s(theme.REDUCED_MS);
+        g.curve = anim.ease_in_out();
+        if (fade_in) {
+            g.a0 = 0.0;
+            g.a1 = 1.0;
+            g.reveal = win;
+            win.ghost_hide = true;
+        } else {
+            g.a1 = 0.0;
+        }
         this.ghosts.push(g);
         this.add_damage(g.from);
     }
@@ -3223,10 +3248,11 @@ class Server {
         sw.x = (this.width - sw.iw) / 2;
         sw.y = (this.height - sw.ih) / 2;
         sw.scale = new anim.Spring(0.94, anim.spring_snappy());
-        sw.alpha = new anim.Spring(0.0, anim.spring_smooth());
+        sw.alpha = new anim.Spring(0.0, anim.spring_smooth()).fade();
+        sw.scale.reduce_motion = this.reduce_motion;
+        sw.alpha.reduce_motion = this.reduce_motion;
         sw.scale.set_target(1.0);
         sw.alpha.set_target(1.0);
-        if (this.reduce_motion) { sw.scale.snap(1.0); sw.alpha.snap(1.0); }
         this.sw = sw;
         this.build_switcher();
         sw.shown = this.switcher_rect();
@@ -3317,8 +3343,7 @@ class Server {
         }
         sw.closing = true;
         sw.alpha.set_target(0.0);
-        sw.scale.set_target(0.97);
-        if (this.reduce_motion) { this.add_damage(sw.shown); this.sw = nil; }
+        if (!this.reduce_motion) { sw.scale.set_target(0.97); }
     }
 
     func step_switcher(dt: f64) {

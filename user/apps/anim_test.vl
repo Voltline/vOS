@@ -71,5 +71,29 @@ func main() {
     rm.set_target(42.0);
     if (!rm.settled || fabs(rm.value - 42.0) > 1e-9) { fail("reduce_motion did not snap"); }
 
+    // 6. Under Reduce Motion a fade goes to its target in a straight line over REDUCED_S
+    let fd = new anim.Spring(0.0, anim.spring_smooth()).fade();
+    fd.reduce_motion = true;
+    fd.set_target(1.0);
+    if (fd.settled) { fail("reduce_motion fade settled at once"); }
+    let _ = fd.step(anim.REDUCED_S / 4.0);     // steps are at most 0.05 s
+    let _ = fd.step(anim.REDUCED_S / 4.0);
+    if (fabs(fd.value - 0.5) > 0.01) { fail(f"reduce_motion fade not halfway: {fd.value}"); }
+    let _ = fd.step(anim.REDUCED_S / 4.0);
+    let _ = fd.step(anim.REDUCED_S / 4.0 + 0.001);
+    if (!fd.settled || fd.value != 1.0) { fail("reduce_motion fade did not end"); }
+
+    // 7. A spring in pixels settles within a quarter pixel, in fewer steps than one in units
+    let px = new anim.Spring(0.0, anim.spring_snappy()).pixels();
+    let un = new anim.Spring(0.0, anim.spring_snappy());
+    px.set_target(400.0);
+    un.set_target(400.0);
+    let npx = 0;
+    let nun = 0;
+    while (!px.settled && npx < 1000) { let _ = px.step(1.0 / 60.0); npx += 1; }
+    while (!un.settled && nun < 1000) { let _ = un.step(1.0 / 60.0); nun += 1; }
+    if (!px.settled || px.value != 400.0) { fail("pixel spring did not settle"); }
+    if (npx >= nun) { fail(f"pixel spring took {npx} frames, unit spring {nun}"); }
+
     println("[TEST] anim_test: PASS");
 }

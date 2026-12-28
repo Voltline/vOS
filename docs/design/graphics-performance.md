@@ -142,6 +142,8 @@ On AArch64 HVF at 2880x1800, the desktop already meets the targets. Dragging a w
   and vshell.
 - Reduce Motion turns transforms into short fades everywhere.
 
+**G6 done (2026-12-28).** The rules are written once at the top of `anim.vl`. A spring of a 0..1 value settles within 0.001; one in pixels calls `pixels()` and settles within a quarter pixel (the drag-and-drop picture, the login screen's pictures), so it stops sooner instead of creeping by fractions of a pixel. A settled spring returns at once from `step()`. The springs that were written as numbers in place now have names (`spring_appear`, `spring_focus`, `spring_fade`). Under Reduce Motion a spring that moves or scales jumps to its target and one marked `fade()` goes there in a straight line over 160 ms (`REDUCED_MS`), and Visor's animator shortens every animation to 160 ms. Where Reduce Motion used to cut, it now fades: windows open with their fade, close and minimize and come back from the Dock as a 160 ms fade in place, session changes and the end of the boot screen are a 160 ms cross-fade without growing or shrinking, the login screen comes in by fading only, the menu bar and Dock do not slide in after login, the window switcher fades in and out without scaling, and new Dock icons fade in without growing. Visor's animator no longer makes a new list each frame.
+
 ## Order and checks
 
 G0 comes first, and nothing else lands without numbers. Then G1. After that, G2, G3 and G4 go in
