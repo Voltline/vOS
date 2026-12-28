@@ -15,12 +15,15 @@ Usage:
 import argparse
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
 import time
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VTRACE_SRC = os.path.join(REPO_ROOT, "user", "apps", "vtrace.c")
@@ -98,29 +101,63 @@ def qmp_call(sock_path, *commands):
     return results[1:]
 
 
-def send_pointer(qmp_sock, x, y):
-    qmp_call(qmp_sock, _events(*_pointer(x, y)))
+def parse_size(spec):
+    parts = spec.lower().split("x")
+    if len(parts) != 2:
+        raise ValueError(f"invalid size '{spec}', expected WxH (e.g. 2880x1800)")
+    w, h = int(parts[0]), int(parts[1])
+    if w < 640 or h < 480 or w > 3840 or h > 2400:
+        raise ValueError(f"size {w}x{h} out of range (640x480 .. 3840x2400)")
+    return w, h
 
 
-def send_click(qmp_sock, x, y, btn="left"):
-    qmp_call(qmp_sock, _events(*_pointer(x, y)))
+def strip_ansi(text):
+    return _ANSI_RE.sub("", text)
+
+
+def extract_between_markers(raw, start_marker, end_marker):
+    """Extract stripped lines strictly between the last start_marker line and end_marker line."""
+    lines = [strip_ansi(ln).strip("\r") for ln in raw.replace("\r\n", "\n").split("\n")]
+    end_idx = None
+    for i in range(len(lines) - 1, -1, -1):
+        if lines[i].strip() == end_marker:
+            end_idx = i
+            break
+    if end_idx is None:
+        return None
+    start_idx = None
+    for i in range(end_idx - 1, -1, -1):
+        if lines[i].strip() == start_marker:
+            start_idx = i
+            break
+    if start_idx is None:
+        return None
+    return "\n".join(lines[start_idx + 1:end_idx])
+
+
+def send_pointer(qmp_sock, x, y, width=1280, height=800):
+    qmp_call(qmp_sock, _events(*_pointer(x, y, width, height)))
+
+
+def send_click(qmp_sock, x, y, btn="left", width=1280, height=800):
+    qmp_call(qmp_sock, _events(*_pointer(x, y, width, height)))
     time.sleep(0.03)
     qmp_call(qmp_sock, _events(_button(True, btn)))
     time.sleep(0.04)
     qmp_call(qmp_sock, _events(_button(False, btn)))
 
 
-def send_drag(qmp_sock, start, end, steps=12, capture=None):
+def send_drag(qmp_sock, start, end, steps=12, capture=None, width=1280, height=800):
     sx, sy = start
     ex, ey = end
-    send_pointer(qmp_sock, sx, sy)
+    send_pointer(qmp_sock, sx, sy, width, height)
     time.sleep(0.03)
     qmp_call(qmp_sock, _events(_button(True)))
     for i in range(1, steps + 1):
         t = i / float(steps)
         x = int(sx + (ex - sx) * t)
         y = int(sy + (ey - sy) * t)
-        send_pointer(qmp_sock, x, y)
+        send_pointer(qmp_sock, x, y, width, height)
         if capture:
             capture()
         time.sleep(0.025)
@@ -148,42 +185,50 @@ def send_wheel(qmp_sock, direction, steps=10, capture=None):
         time.sleep(0.04)
 
 
-def drive_scenario(name, qmp_sock, capture=None):
+def drive_scenario(name, qmp_sock, width=1280, height=800, capture=None):
+    scale = 2 if (width >= 2560 and height >= 1600) else 1
+    cx, cy = width // 2, height // 2
     if name == "login_typing":
         send_type(qmp_sock, "abcdef1234", delay=0.05, capture=capture)
         send_type(qmp_sock, "\b\b\b\b\b", delay=0.04, capture=capture)
     elif name == "user_switch":
-        send_pointer(qmp_sock, 640, 400)
+        send_pointer(qmp_sock, cx, cy, width, height)
         send_type(qmp_sock, "vos\n", delay=0.05, capture=capture)
         time.sleep(0.6)
         if capture:
             capture()
     elif name == "window_drag":
-        send_drag(qmp_sock, (500, 260), (760, 340), steps=14, capture=capture)
-        send_drag(qmp_sock, (760, 340), (500, 260), steps=14, capture=capture)
+        p0 = (width * 39 // 100, height * 32 // 100)
+        p1 = (width * 59 // 100, height * 42 // 100)
+        send_drag(qmp_sock, p0, p1, steps=14, capture=capture, width=width, height=height)
+        send_drag(qmp_sock, p1, p0, steps=14, capture=capture, width=width, height=height)
     elif name == "menu_open":
-        send_click(qmp_sock, 110, 12, btn="left")
+        send_click(qmp_sock, 110 * scale, 12 * scale, btn="left", width=width, height=height)
         time.sleep(0.2)
         if capture:
             capture()
-        send_click(qmp_sock, 640, 400, btn="right")
+        send_click(qmp_sock, cx, cy, btn="right", width=width, height=height)
         time.sleep(0.2)
         if capture:
             capture()
-        send_click(qmp_sock, 20, 400, btn="left")
+        send_click(qmp_sock, 20 * scale, cy, btn="left", width=width, height=height)
     elif name == "dock_hover":
-        for x in range(420, 860, 20):
-            send_pointer(qmp_sock, x, 765)
+        dy = height - 35 * scale
+        x0 = max(20, cx - 220 * scale)
+        x1 = min(width - 20, cx + 220 * scale)
+        step = 20 * scale
+        for x in range(x0, x1, step):
+            send_pointer(qmp_sock, x, dy, width, height)
             if capture:
                 capture()
             time.sleep(0.025)
-        for x in range(860, 420, -20):
-            send_pointer(qmp_sock, x, 765)
+        for x in range(x1, x0, -step):
+            send_pointer(qmp_sock, x, dy, width, height)
             if capture:
                 capture()
             time.sleep(0.025)
     elif name == "scroll_apps":
-        send_pointer(qmp_sock, 640, 400)
+        send_pointer(qmp_sock, cx, cy, width, height)
         send_wheel(qmp_sock, "down", steps=10, capture=capture)
         send_wheel(qmp_sock, "up", steps=10, capture=capture)
     else:
@@ -257,11 +302,23 @@ def run_selftest():
         warns = compare_reports("window_drag", worse, rep)
         assert len(warns) == 1 and "frame_time_ms.p95" in warns[0], warns
         assert compare_reports("window_drag", rep, rep) == []
+
+        assert parse_size("2880x1800") == (2880, 1800)
+        assert parse_size("1280x800") == (1280, 800)
+        # Simulated fish echo containing marker text and ANSI escapes must not confuse capture.
+        sim_raw = (
+            "\x1b[32mvtrace report /tmp/x --json; echo __PERF_END_PERF_JSON_END__\x1b[0m\r\n"
+            "__PERF_START_PERF_JSON_END__\r\n"
+            "\x1b[0m{\"frames\": 3}\r\n"
+            "__PERF_END_PERF_JSON_END__\r\n"
+        )
+        extracted = extract_between_markers(sim_raw, "__PERF_START_PERF_JSON_END__", "__PERF_END_PERF_JSON_END__")
+        assert extracted is not None and json.loads(extracted) == {"frames": 3}, extracted
     print("[TEST] perf.py selftest: PASS")
     return 0
 
 
-def qemu_cmd(kernel, disk, arch, gpu, qmp_sock):
+def qemu_cmd(kernel, disk, arch, gpu, qmp_sock, width=1280, height=800):
     if arch == "aarch64":
         accel = "hvf" if sys.platform == "darwin" else "tcg"
         cpu = "host" if accel == "hvf" else "cortex-a76"
@@ -285,7 +342,7 @@ def qemu_cmd(kernel, disk, arch, gpu, qmp_sock):
         "-device", "virtio-net-device,netdev=net0",
         "-netdev", "user,id=net0",
         "-device", "virtio-rng-device",
-        "-device", gpu_dev,
+        "-device", f"{gpu_dev},xres={width},yres={height}",
         "-device", "virtio-keyboard-device",
         "-device", "virtio-tablet-device",
         "-qmp", f"unix:{qmp_sock},server=on,wait=off",
@@ -316,18 +373,45 @@ class SerialConsole:
                 time.sleep(0.01)
         return False
 
+    def wait_line(self, marker, timeout=60.0):
+        deadline = time.time() + timeout
+        scan_pos = 0
+        while time.time() < deadline:
+            nl = self.buf.find("\n", scan_pos)
+            while nl >= 0:
+                line = strip_ansi(self.buf[scan_pos:nl]).strip("\r").strip()
+                scan_pos = nl + 1
+                if line == marker:
+                    return True
+                nl = self.buf.find("\n", scan_pos)
+            if self.proc.poll() is not None:
+                return False
+            ch = self.proc.stdout.read(1)
+            if ch:
+                self.buf += ch.decode("utf-8", errors="replace")
+            else:
+                time.sleep(0.01)
+        return False
+
     def send_cmd(self, cmd):
         self.buf = ""
         self.proc.stdin.write((cmd + "\n").encode("utf-8"))
         self.proc.stdin.flush()
 
     def run_and_capture(self, cmd, marker="PERF_DONE", timeout=30.0):
-        # Print marker via printf split so the echoed command line never matches early.
-        m_left, m_right = marker[:4], marker[4:]
-        self.send_cmd(f"{cmd}; printf '\\n{m_left}%s\\n' '{m_right}'")
-        if not self.wait_for("\n" + marker, timeout=timeout):
-            raise TimeoutError(f"timed out waiting for '{marker}' after: {cmd}")
-        return self.buf
+        # Emit unique start/end markers via split printf so fish/bash echoed command lines
+        # never match early or pollute captured output.
+        start_m = f"__PERF_START_{marker}__"
+        end_m = f"__PERF_END_{marker}__"
+        s_l, s_r = start_m[:10], start_m[10:]
+        e_l, e_r = end_m[:10], end_m[10:]
+        self.send_cmd(f"printf '\\n{s_l}%s\\n' '{s_r}'; {cmd}; printf '\\n{e_l}%s\\n' '{e_r}'")
+        if not self.wait_line(end_m, timeout=timeout):
+            raise TimeoutError(f"timed out waiting for '{end_m}' after: {cmd}")
+        body = extract_between_markers(self.buf, start_m, end_m)
+        if body is None:
+            raise RuntimeError(f"missing start marker '{start_m}' for: {cmd}")
+        return body
 
 
 def make_video_capturer(qmp_sock, video_dir, scenario):
@@ -374,6 +458,7 @@ def main():
     ap.add_argument("kernel", nargs="?", help="Kernel ELF/image path")
     ap.add_argument("disk", nargs="?", help="Disk image path")
     ap.add_argument("--arch", choices=["riscv64", "aarch64"], default="aarch64")
+    ap.add_argument("--size", help="Framebuffer size WxH (default: 2880x1800 on aarch64, 1280x800 on riscv64)")
     ap.add_argument("--gpu", action="store_true", help="Use virtio-gpu-gl-device (GPU_3D=1)")
     ap.add_argument("--scenario", action="append", choices=SCENARIOS, help="Scenario(s) to run")
     ap.add_argument("--json", dest="json_out", help="Write results JSON to this path")
@@ -389,6 +474,8 @@ def main():
     if not args.kernel or not args.disk:
         ap.error("kernel and disk are required unless --selftest is given")
 
+    size_spec = args.size or ("2880x1800" if args.arch == "aarch64" else "1280x800")
+    width, height = parse_size(size_spec)
     chosen = args.scenario or list(SCENARIOS)
     baseline_data = {}
     if os.path.exists(args.baseline):
@@ -404,7 +491,7 @@ def main():
             env.setdefault("SDL_VIDEODRIVER", "x11")
             env.setdefault("DISPLAY", ":0")
         proc = subprocess.Popen(
-            qemu_cmd(args.kernel, args.disk, args.arch, args.gpu, qmp_sock),
+            qemu_cmd(args.kernel, args.disk, args.arch, args.gpu, qmp_sock, width, height),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             env=env, bufsize=0,
         )
@@ -419,12 +506,12 @@ def main():
             if not con.wait_for("Welcome to vOS", timeout=15.0):
                 raise RuntimeError("no login welcome banner")
             time.sleep(0.5)
-            con.send_cmd("exec bash -l")
-            if not con.wait_for("# ", timeout=15.0):
-                raise RuntimeError("no bash prompt")
+            con.send_cmd("exec sh")
+            time.sleep(0.2)
+            con.run_and_capture("echo READY", marker="SHELL_OK", timeout=15.0)
             # Wait for vdisplay and vsession sockets to come up
             con.run_and_capture(
-                "for i in $(seq 1 40); do test -S /run/vos-display && test -S /run/vos-session && break; sleep 0.25; done; "
+                "i=0; while [ $i -lt 40 ]; do test -S /run/vos-display && test -S /run/vos-session && break; sleep 0.25; i=$((i+1)); done; "
                 "test -S /run/vos-display && test -S /run/vos-session && echo DESKTOP_UP",
                 marker="DESKTOP_UP",
                 timeout=30.0,
@@ -435,7 +522,7 @@ def main():
             for sc in chosen:
                 if sc in ("window_drag", "menu_open", "dock_hover", "scroll_apps"):
                     if not logged_in:
-                        send_pointer(qmp_sock, 640, 400)
+                        send_pointer(qmp_sock, width // 2, height // 2, width, height)
                         send_type(qmp_sock, "vos\n", delay=0.05)
                         time.sleep(1.2)
                         logged_in = True
@@ -456,7 +543,7 @@ def main():
                 trace_file = f"/tmp/perf_{sc}.trace"
                 con.run_and_capture("vtrace display start", timeout=15.0)
                 cap, vstate = make_video_capturer(qmp_sock, args.video, sc)
-                drive_scenario(sc, qmp_sock, capture=cap)
+                drive_scenario(sc, qmp_sock, width=width, height=height, capture=cap)
                 time.sleep(0.25)
                 finalize_video(args.video, sc, vstate)
                 con.run_and_capture(f"vtrace display stop {trace_file}", timeout=20.0)
@@ -491,6 +578,7 @@ def main():
     results.pop("__logged_in__", None)
     payload = {
         "arch": args.arch,
+        "size": f"{width}x{height}",
         "gpu": bool(args.gpu),
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "scenarios": results,
