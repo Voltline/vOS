@@ -94,6 +94,11 @@ uint32_t virtio_gpu_num_capsets(void);
 uint32_t virtio_gpu_3d_cmd(paddr_t req_pa, uint32_t req_len, paddr_t resp_pa, uint32_t resp_len);
 uint32_t virtio_gpu_3d_cmd2(paddr_t req1_pa, uint32_t req1_len, paddr_t req2_pa, uint32_t req2_len,
                             paddr_t resp_pa, uint32_t resp_len);
+int virtio_gpu_3d_async_acquire(void);
+void virtio_gpu_3d_async_submit(int slot, paddr_t req1_pa, uint32_t req1_len,
+                                paddr_t req2_pa, uint32_t req2_len,
+                                paddr_t resp_pa, uint32_t resp_len, uint64_t fence_id);
+void virtio_gpu_3d_wait_fence(uint64_t fence_id);
 void virtio_input_init(void);
 int virtio_input_count(void);
 void virtio_snd_init(void);

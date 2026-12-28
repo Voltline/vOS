@@ -76,6 +76,8 @@ struct vt_virgl_dev {
     uint32_t ncmd;
     struct vosgpu_caps caps;
     uint64_t pending_fence; /* the last submitted command buffer, not yet waited for (0: none) */
+    uint64_t batch_seq;
+    uint64_t completed_batch_seq;
 };
 
 struct vt_virgl_buf {
@@ -84,6 +86,7 @@ struct vt_virgl_buf {
     size_t mapped_size;
     size_t size;
     bool dirty;
+    uint64_t used_batch;
 };
 
 struct vt_virgl_tex {
@@ -96,6 +99,7 @@ struct vt_virgl_tex {
     bool dirty;
     bool part;                  // only the rectangle below of level 0 is dirty
     int dx0, dy0, dx1, dy1;
+    uint64_t used_batch;
 };
 
 struct vt_virgl_smp {
@@ -133,11 +137,17 @@ static bool cmd_flush(struct vt_virgl_dev *g)
     struct vosgpu_submit sub = {0};
     sub.cmd_ptr = (uint64_t)(uintptr_t)g->cmd;
     sub.size_bytes = g->ncmd * 4u;
+    if (g->caps.features & VOSGPU_CAP_ASYNC_SUBMIT) {
+        sub.flags = VOSGPU_SUBMIT_ASYNC;
+    }
     int rc = ioctl(g->fd, VOSGPU_SUBMIT_3D, &sub);
     g->ncmd = 0;
     /* No wait here: the commands run while the CPU goes on. wait_gpu() waits before anything
      * that needs their results or touches memory they may still read */
-    if (rc == 0 && sub.fence_out) g->pending_fence = sub.fence_out;
+    if (rc == 0) {
+        g->batch_seq++;
+        if (sub.fence_out) g->pending_fence = sub.fence_out;
+    }
     return rc == 0;
 }
 
@@ -146,6 +156,20 @@ static void wait_gpu(struct vt_virgl_dev *g)
     if (!g->pending_fence) return;
     ioctl(g->fd, VOSGPU_WAIT_FENCE, &g->pending_fence);
     g->pending_fence = 0;
+    if (g->batch_seq > 1) {
+        g->completed_batch_seq = g->batch_seq - 1;
+    }
+}
+
+static void wait_for_resource(struct vt_virgl_dev *g, uint64_t used_batch)
+{
+    if (used_batch == 0) return;
+    if (used_batch == g->batch_seq && g->ncmd > 0) {
+        cmd_flush(g);
+    }
+    if (used_batch > g->completed_batch_seq) {
+        wait_gpu(g);
+    }
 }
 
 static bool cmd_reserve(struct vt_virgl_dev *g, uint32_t words)
@@ -292,6 +316,8 @@ void *vt_virgl_create(void)
     g->fd = fd;
     g->next_handle = 1;
     g->caps = caps;
+    g->batch_seq = 1;
+    g->completed_batch_seq = 0;
     return g;
 }
 
@@ -300,6 +326,7 @@ void vt_virgl_destroy(void *gp)
     struct vt_virgl_dev *g = gp;
     if (!g) return;
     cmd_flush(g);
+    wait_gpu(g);
     close(g->fd);
     free(g);
 }
@@ -358,7 +385,7 @@ static bool sync_buffer(struct vt_virgl_dev *g, const vitra_buffer *bc)
     }
     struct vt_virgl_buf *gb = b->gpu;
     if (gb->dirty) {
-        wait_gpu(g);   /* commands still queued may read the backing */
+        wait_for_resource(g, gb->used_batch);   /* commands still queued may read the backing */
         memcpy(gb->mapped, b->data, b->size);
         struct vosgpu_transfer tr = {0};
         tr.res_id = gb->res_id;
@@ -367,7 +394,6 @@ static bool sync_buffer(struct vt_virgl_dev *g, const vitra_buffer *bc)
         tr.d = 1;
         tr.stride = (uint32_t)b->size;
         tr.layer_stride = (uint32_t)b->size;
-        wait_gpu(g);
         if (ioctl(g->fd, VOSGPU_TRANSFER_TO_HOST, &tr) != 0) {
             return false;
         }
@@ -430,6 +456,7 @@ vitra_result vt_virgl_flush(vitra_texture *t, int x, int y, int w, int h)
     if (x + w > t->width) w = t->width - x;
     if (y + h > t->height) h = t->height - y;
     if (w <= 0 || h <= 0) return VITRA_OK;
+    if (g->ncmd > 0) cmd_flush(g);
     struct vosgpu_rect r = {((struct vt_virgl_tex *)t->gpu)->res_id, (uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h};
     return ioctl(g->fd, VOSGPU_FLUSH, &r) == 0 ? VITRA_OK : VITRA_ERROR_DEVICE_LOST;
 }
@@ -506,7 +533,7 @@ static bool ensure_tex(struct vt_virgl_dev *g, const vitra_texture *tc, bool upl
         size_t pitch = (size_t)t->width * t->bpp;
         if (x1 > x0 && y1 > y0 && pitch * (size_t)t->height <= gt->mapped_size) {
             size_t row = (size_t)(x1 - x0) * t->bpp;
-            wait_gpu(g);
+            wait_for_resource(g, gt->used_batch);
             for (int y = y0; y < y1; y++) {
                 size_t off = (size_t)y * pitch + (size_t)x0 * t->bpp;
                 memcpy(gt->mapped + off, t->data + off, row);
@@ -521,7 +548,6 @@ static bool ensure_tex(struct vt_virgl_dev *g, const vitra_texture *tc, bool upl
             tr.h = (uint32_t)(y1 - y0);
             tr.d = 1;
             tr.offset = (uint64_t)y0 * pitch + (uint64_t)x0 * t->bpp;
-            wait_gpu(g);
             if (ioctl(g->fd, VOSGPU_TRANSFER_TO_HOST, &tr) != 0) {
                 return false;
             }
@@ -530,12 +556,12 @@ static bool ensure_tex(struct vt_virgl_dev *g, const vitra_texture *tc, bool upl
         gt->part = false;
     }
     if (upload && gt->dirty && t->samples == 1 && !vt_format_is_depth(t->format)) {
+        wait_for_resource(g, gt->used_batch);
         for (int lvl = 0; lvl < t->levels; lvl++) {
             uint32_t lw = (uint32_t)t->lw[lvl];
             uint32_t lh = (uint32_t)t->lh[lvl];
             size_t bytes = (size_t)lw * lh * t->bpp;
             if (bytes > gt->mapped_size) break;
-            wait_gpu(g);
             memcpy(gt->mapped, t->data + t->offset[lvl], bytes);
             struct vosgpu_transfer tr = {0};
             tr.res_id = gt->res_id;
@@ -545,7 +571,6 @@ static bool ensure_tex(struct vt_virgl_dev *g, const vitra_texture *tc, bool upl
             tr.w = lw;
             tr.h = lh;
             tr.d = 1;
-            wait_gpu(g);
             if (ioctl(g->fd, VOSGPU_TRANSFER_TO_HOST, &tr) != 0) {
                 return false;
             }
@@ -903,6 +928,8 @@ vitra_result vt_virgl_run_pass(vitra_device *dev, vt_pass *p)
     bool ib_valid = false;
     uint32_t tex_sv[VITRA_MAX_TEXTURES], tex_ss[VITRA_MAX_TEXTURES];
     uint32_t tex_count = UINT32_MAX;
+    const void *ub_ptr[VITRA_MAX_UNIFORM_SLOTS] = {0};
+    uint32_t ub_size[VITRA_MAX_UNIFORM_SLOTS] = {0};
     for (uint32_t i = 0; i < p->ndraws; i++) {
         const vt_draw *dr = &p->draws[i];
         struct vt_virgl_pipe *gp = ensure_pipe(g, dr->pipeline);
@@ -1013,6 +1040,11 @@ vitra_result vt_virgl_run_pass(vitra_device *dev, vt_pass *p)
         for (int slot = 0; slot < VITRA_MAX_UNIFORM_SLOTS; slot++) {
             if (!dr->bindings.uniforms[slot] || dr->uniform_size[slot] == 0) continue;
             uint32_t bytes = dr->uniform_size[slot];
+            if (ub_ptr[slot] != NULL && ub_size[slot] == bytes &&
+                (ub_ptr[slot] == dr->bindings.uniforms[slot] ||
+                 memcmp(ub_ptr[slot], dr->bindings.uniforms[slot], bytes) == 0)) {
+                continue;
+            }
             uint32_t ndw = ((bytes + 15u) / 16u) * 4u;
             for (int st = 0; st < 2; st++) {
                 if (!cmd_reserve(g, 3u + ndw)) return VITRA_ERROR_DEVICE_LOST;
@@ -1024,6 +1056,8 @@ vitra_result vt_virgl_run_pass(vitra_device *dev, vt_pass *p)
                 memcpy(dst, dr->bindings.uniforms[slot], bytes);
                 g->ncmd += ndw;
             }
+            ub_ptr[slot] = dr->bindings.uniforms[slot];
+            ub_size[slot] = bytes;
         }
 
         // Textures & samplers
@@ -1064,6 +1098,19 @@ vitra_result vt_virgl_run_pass(vitra_device *dev, vt_pass *p)
         // Draw
         uint32_t mode = dr->pipeline->d.topology == VITRA_TRIANGLE_STRIP ? PIPE_PRIM_TRIANGLE_STRIP : PIPE_PRIM_TRIANGLES;
         if (!cmd_reserve(g, 13)) return VITRA_ERROR_DEVICE_LOST;
+        for (uint32_t s = 0; s < nvb; s++) {
+            if (dr->vb[s] && dr->vb[s]->gpu) {
+                ((struct vt_virgl_buf *)dr->vb[s]->gpu)->used_batch = g->batch_seq;
+            }
+        }
+        if (dr->call.indexed && dr->ib && dr->ib->gpu) {
+            ((struct vt_virgl_buf *)dr->ib->gpu)->used_batch = g->batch_seq;
+        }
+        for (uint32_t slot = 0; slot < ntex; slot++) {
+            if (dr->bindings.tex[slot] && dr->bindings.tex[slot]->gpu) {
+                ((struct vt_virgl_tex *)dr->bindings.tex[slot]->gpu)->used_batch = g->batch_seq;
+            }
+        }
         emit(g, VIRGL_CMD0(VIRGL_CCMD_DRAW_VBO, 0, 12));
         emit(g, dr->call.first);
         emit(g, dr->call.count);
@@ -1094,6 +1141,10 @@ vitra_result vt_virgl_run_pass(vitra_device *dev, vt_pass *p)
         emit(g, 0u); emit(g, 0u); emit(g, 0u);
         emit(g, (uint32_t)pd->color->width); emit(g, (uint32_t)pd->color->height); emit(g, 1u);
     }
+
+    if (pd->color && pd->color->gpu) ((struct vt_virgl_tex *)pd->color->gpu)->used_batch = g->batch_seq;
+    if (pd->depth && pd->depth->gpu) ((struct vt_virgl_tex *)pd->depth->gpu)->used_batch = g->batch_seq;
+    if (pd->resolve && pd->resolve->gpu) ((struct vt_virgl_tex *)pd->resolve->gpu)->used_batch = g->batch_seq;
 
     if (!cmd_flush(g)) {
         return VITRA_ERROR_DEVICE_LOST;

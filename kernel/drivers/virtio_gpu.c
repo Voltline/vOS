@@ -227,6 +227,7 @@ struct vosfb_cursor_pos {
 // Control queue (size 64) descriptor layout:
 //   0..11:  GPU_SYNC_SLOTS (4) x 3 descriptors per synchronous command (req1 + [req2] + resp)
 //   16..47: GPU_FLUSH_SLOTS (8) x 4 descriptors per async frame flush (xfer + resp, flush + resp)
+//   48..53: GPU_3D_ASYNC_SLOTS (2) x 3 descriptors per async 3D submit (req1 + req2 + resp)
 #define GPU_SYNC_SLOTS      4U
 #define GPU_SYNC_DESC_BASE  0U
 #define GPU_SYNC_DESCS      3U
@@ -239,6 +240,10 @@ struct vosfb_cursor_pos {
 #define GPU_FLUSH_DESC_BASE 16U
 #define GPU_FLUSH_DESCS     4U
 #define GPU_FLUSH_STRIDE    256U // xfer(0) + xfer_resp(64) + flush(128) + flush_resp(192)
+
+#define GPU_3D_ASYNC_SLOTS     2U
+#define GPU_3D_ASYNC_DESC_BASE 48U
+#define GPU_3D_ASYNC_DESCS     3U
 
 struct gpu_sync_slot {
     bool in_use;
@@ -254,11 +259,19 @@ struct gpu_flush_slot {
     bool done;
 };
 
+struct gpu_3d_async_slot {
+    uint64_t fence_id;
+    uint64_t submit_ns;
+    bool done;
+};
+
 struct gpu_wakes {
     uint32_t sync_mask;
     bool sync_slot;
     bool flush_seq;
     bool flush_slot;
+    bool gpu3d_slot;
+    bool gpu3d_fence;
     bool cursor;
     bool display;
 };
@@ -288,6 +301,12 @@ static struct spinlock gpu_q_lock = SPINLOCK_INIT("virtio_gpu");
 
 static struct gpu_sync_slot sync_slots[GPU_SYNC_SLOTS];
 static struct gpu_flush_slot flush_slots[GPU_FLUSH_SLOTS];
+static struct gpu_3d_async_slot gpu3d_async_slots[GPU_3D_ASYNC_SLOTS];
+static uint32_t gpu3d_async_head;
+static uint32_t gpu3d_async_tail;
+static uint64_t gpu3d_completed_fence;
+static int gpu3d_async_slot_wait;
+static int gpu3d_fence_wait;
 static int sync_slot_wait;
 static int flush_slot_wait;
 static int cursor_wait;
@@ -336,7 +355,8 @@ static bool can_sleep_locked(void)
 
 static bool any_wakes(const struct gpu_wakes *w)
 {
-    return w->sync_mask || w->sync_slot || w->flush_seq || w->flush_slot || w->cursor || w->display;
+    return w->sync_mask || w->sync_slot || w->flush_seq || w->flush_slot ||
+           w->gpu3d_slot || w->gpu3d_fence || w->cursor || w->display;
 }
 
 static void deliver_wakes(const struct gpu_wakes *w)
@@ -356,6 +376,12 @@ static void deliver_wakes(const struct gpu_wakes *w)
     }
     if (w->flush_slot) {
         proc_wakeup(&flush_slot_wait);
+    }
+    if (w->gpu3d_slot) {
+        proc_wakeup(&gpu3d_async_slot_wait);
+    }
+    if (w->gpu3d_fence) {
+        proc_wakeup(&gpu3d_fence_wait);
     }
     if (w->cursor) {
         proc_wakeup(&cursor_wait);
@@ -417,6 +443,10 @@ static void reap_locked(struct gpu_wakes *wakes)
             if (flush_slots[s].remaining == 0) {
                 flush_slots[s].done = true;
             }
+        } else if (id >= GPU_3D_ASYNC_DESC_BASE &&
+                   id < GPU_3D_ASYNC_DESC_BASE + GPU_3D_ASYNC_SLOTS * GPU_3D_ASYNC_DESCS) {
+            uint32_t s = (id - GPU_3D_ASYNC_DESC_BASE) / GPU_3D_ASYNC_DESCS;
+            gpu3d_async_slots[s].done = true;
         }
     }
     while (flush_head != flush_tail) {
@@ -432,6 +462,20 @@ static void reap_locked(struct gpu_wakes *wakes)
         flush_head++;
         wakes->flush_seq = true;
         wakes->flush_slot = true;
+    }
+    while (gpu3d_async_head != gpu3d_async_tail) {
+        uint32_t s = gpu3d_async_head % GPU_3D_ASYNC_SLOTS;
+        if (!gpu3d_async_slots[s].done) {
+            break;
+        }
+        gpu3d_async_slots[s].done = false;
+        uint64_t fid = gpu3d_async_slots[s].fence_id;
+        record_flush_time_locked((uint32_t)fid, 0U, gpu3d_async_slots[s].submit_ns,
+                                 monotonic_ns(), VOSFB_FLUSH_TIME_3D);
+        __atomic_store_n(&gpu3d_completed_fence, fid, __ATOMIC_RELEASE);
+        gpu3d_async_head++;
+        wakes->gpu3d_slot = true;
+        wakes->gpu3d_fence = true;
     }
     while (virtq_pop(&cursorq, &id, NULL)) {
         if (cursor_inflight > 0) {
@@ -1004,7 +1048,7 @@ void virtio_gpu_init(void)
         !virtio_mmio_queue(&gpu, 0, 64, &ctrlq) || !virtio_mmio_queue(&gpu, 1, 16, &cursorq)) {
         return;
     }
-    if (ctrlq.size < GPU_FLUSH_DESC_BASE + GPU_FLUSH_SLOTS * GPU_FLUSH_DESCS) {
+    if (ctrlq.size < GPU_3D_ASYNC_DESC_BASE + GPU_3D_ASYNC_SLOTS * GPU_3D_ASYNC_DESCS) {
         return;
     }
     uint32_t dev_feats = virtio_mmio_device_features(&gpu);
@@ -1125,6 +1169,100 @@ uint32_t virtio_gpu_3d_cmd2(paddr_t req1_pa, uint32_t req1_len, paddr_t req2_pa,
                             paddr_t resp_pa, uint32_t resp_len)
 {
     return submit_sync_pa(req1_pa, req1_len, req2_pa, req2_len, resp_pa, resp_len);
+}
+
+int virtio_gpu_3d_async_acquire(void)
+{
+    struct gpu_wakes wakes = {0};
+    spin_lock(&gpu_q_lock);
+    while (gpu3d_async_tail - gpu3d_async_head >= GPU_3D_ASYNC_SLOTS) {
+        reap_locked(&wakes);
+        if (gpu3d_async_tail - gpu3d_async_head < GPU_3D_ASYNC_SLOTS) {
+            break;
+        }
+        if (any_wakes(&wakes)) {
+            struct gpu_wakes pending = wakes;
+            memset(&wakes, 0, sizeof(wakes));
+            spin_unlock(&gpu_q_lock);
+            deliver_wakes(&pending);
+            spin_lock(&gpu_q_lock);
+            continue;
+        }
+        if (can_sleep_locked()) {
+            proc_sleep(&gpu3d_async_slot_wait, &gpu_q_lock, 0, false);
+        } else {
+            spin_unlock(&gpu_q_lock);
+            __asm__ __volatile__("" ::: "memory");
+            spin_lock(&gpu_q_lock);
+        }
+    }
+    int slot = (int)(gpu3d_async_tail % GPU_3D_ASYNC_SLOTS);
+    spin_unlock(&gpu_q_lock);
+    if (any_wakes(&wakes)) {
+        deliver_wakes(&wakes);
+    }
+    return slot;
+}
+
+void virtio_gpu_3d_async_submit(int slot, paddr_t req1_pa, uint32_t req1_len,
+                                paddr_t req2_pa, uint32_t req2_len,
+                                paddr_t resp_pa, uint32_t resp_len, uint64_t fence_id)
+{
+    spin_lock(&gpu_q_lock);
+    gpu3d_async_slots[slot].fence_id = fence_id;
+    gpu3d_async_slots[slot].submit_ns = monotonic_ns();
+    gpu3d_async_slots[slot].done = false;
+    gpu3d_async_tail++;
+    uint16_t head = (uint16_t)(GPU_3D_ASYNC_DESC_BASE + (uint32_t)slot * GPU_3D_ASYNC_DESCS);
+    chain3(head, req1_pa, req1_len, req2_pa, req2_len, resp_pa, resp_len);
+    spin_unlock(&gpu_q_lock);
+    virtio_mmio_notify(&gpu, 0);
+}
+
+static bool fence_pending_locked(uint64_t target)
+{
+    if (target == 0 || gpu3d_async_head == gpu3d_async_tail) {
+        return false;
+    }
+    uint32_t oldest = gpu3d_async_head % GPU_3D_ASYNC_SLOTS;
+    if ((int64_t)(gpu3d_async_slots[oldest].fence_id - target) > 0) {
+        return false;
+    }
+    return (int64_t)(gpu3d_completed_fence - target) < 0;
+}
+
+void virtio_gpu_3d_wait_fence(uint64_t fence_id)
+{
+    if (fence_id == 0) {
+        return;
+    }
+    struct gpu_wakes wakes = {0};
+    spin_lock(&gpu_q_lock);
+    while (fence_pending_locked(fence_id)) {
+        reap_locked(&wakes);
+        if (!fence_pending_locked(fence_id)) {
+            break;
+        }
+        if (any_wakes(&wakes)) {
+            struct gpu_wakes pending = wakes;
+            memset(&wakes, 0, sizeof(wakes));
+            spin_unlock(&gpu_q_lock);
+            deliver_wakes(&pending);
+            spin_lock(&gpu_q_lock);
+            continue;
+        }
+        if (can_sleep_locked()) {
+            proc_sleep(&gpu3d_fence_wait, &gpu_q_lock, 0, false);
+        } else {
+            spin_unlock(&gpu_q_lock);
+            __asm__ __volatile__("" ::: "memory");
+            spin_lock(&gpu_q_lock);
+        }
+    }
+    spin_unlock(&gpu_q_lock);
+    if (any_wakes(&wakes)) {
+        deliver_wakes(&wakes);
+    }
 }
 
 // A GPU compositor renders into a 3D resource and shows it directly, without copying it

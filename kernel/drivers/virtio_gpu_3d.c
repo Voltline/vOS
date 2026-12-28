@@ -34,6 +34,8 @@
 #define VOSGPU_CAP_CTX_INIT         (1U << 1)
 #define VOSGPU_CAP_ASYNC_SUBMIT     (1U << 2)
 #define VOSGPU_RES_FLAG_BLOB        (1U << 0)
+#define VOSGPU_SUBMIT_ASYNC         (1U << 0)
+#define GPU3D_ASYNC_SLOTS           2U
 #define VIRTIO_GPU_BLOB_MEM_GUEST   1U
 #define VIRTIO_GPU_BLOB_FLAG_MAPPABLE 1U
 #define CMD_CTX_DESTROY             0x0201U
@@ -257,6 +259,7 @@ struct gpu3d_ctx {
 };
 
 static bool gpu3d_ready;
+static bool gpu3d_async_ready;
 // Sleeping mutex serializing shared 3D scratch buffers and command ordering.
 // Lock order: gpu3d_io_lock never nests with ctx->lock (ctx->lock is a leaf spinlock).
 static struct mutex gpu3d_io_lock = MUTEX_INIT("virtio_gpu_3d");
@@ -264,6 +267,8 @@ static paddr_t req_pa;
 static paddr_t resp_pa;
 static paddr_t submit_pa;
 static paddr_t entries_pa;
+static paddr_t async_ctrl_pa;
+static paddr_t async_submit_pa[GPU3D_ASYNC_SLOTS];
 static uint32_t next_ctx_id = 1;
 static uint32_t next_res_id = GPU3D_MIN_RES_ID;
 static uint64_t next_fence_id = 1;
@@ -357,6 +362,29 @@ void virtio_gpu_3d_init(void)
         printf("[INIT] VirtIO-GPU 3D: scratch allocation failed\n");
         return;
     }
+    async_ctrl_pa = alloc_pages_try(1);
+    bool async_ok = (async_ctrl_pa != 0);
+    for (uint32_t i = 0; i < GPU3D_ASYNC_SLOTS; i++) {
+        if (async_ok) {
+            async_submit_pa[i] = alloc_pages_try(GPU3D_SUBMIT_PAGES);
+            if (!async_submit_pa[i]) {
+                async_ok = false;
+            }
+        }
+    }
+    if (!async_ok) {
+        for (uint32_t i = 0; i < GPU3D_ASYNC_SLOTS; i++) {
+            if (async_submit_pa[i]) {
+                free_pages(async_submit_pa[i], GPU3D_SUBMIT_PAGES);
+                async_submit_pa[i] = 0;
+            }
+        }
+        if (async_ctrl_pa) {
+            free_page(async_ctrl_pa);
+            async_ctrl_pa = 0;
+        }
+    }
+    gpu3d_async_ready = async_ok;
     mutex_lock(&gpu3d_io_lock);
     query_caps_locked();
     mutex_unlock(&gpu3d_io_lock);
@@ -762,6 +790,14 @@ static int ioctl_set_scanout(struct gpu3d_ctx *ctx, struct process *p, vaddr_t a
     return err;
 }
 
+static uint64_t ctx_last_fence(struct gpu3d_ctx *ctx)
+{
+    spin_lock(&ctx->lock);
+    uint64_t f = ctx->last_fence;
+    spin_unlock(&ctx->lock);
+    return f;
+}
+
 static int ioctl_flush(struct gpu3d_ctx *ctx, struct process *p, vaddr_t arg)
 {
     struct vosgpu_rect r;
@@ -777,6 +813,7 @@ static int ioctl_flush(struct gpu3d_ctx *ctx, struct process *p, vaddr_t arg)
     if (r.res_id != active) {
         return -EINVAL;
     }
+    virtio_gpu_3d_wait_fence(ctx_last_fence(ctx));
     int slot = -1;
     if (!res_pin(ctx, r.res_id, &slot, NULL)) {
         return -ENOENT;
@@ -804,9 +841,11 @@ static int ioctl_res_destroy(struct gpu3d_ctx *ctx, struct process *p, vaddr_t a
         proc_sleep(&ctx->res_wait, &ctx->lock, 0, false);
     }
     saved = ctx->res[slot];
+    uint64_t last_f = ctx->last_fence;
     memset(&ctx->res[slot], 0, sizeof(saved));
     spin_unlock(&ctx->lock);
 
+    virtio_gpu_3d_wait_fence(last_f);
     scanout_release(ctx, saved.res_id);
     res_destroy_host(ctx->ctx_id, saved.res_id);
     res_free_pages(&saved);
@@ -877,6 +916,10 @@ static int ioctl_transfer(struct gpu3d_ctx *ctx, struct process *p, vaddr_t arg,
         return -EINVAL;
     }
 
+    if (from_host) {
+        virtio_gpu_3d_wait_fence(ctx_last_fence(ctx));
+    }
+
     mutex_lock(&gpu3d_io_lock);
     uint64_t fence = from_host ? alloc_fence_id_locked() : 0;
     struct cmd_transfer_3d *req = (struct cmd_transfer_3d *)(uintptr_t)req_pa;
@@ -916,35 +959,55 @@ static int ioctl_submit_3d(struct gpu3d_ctx *ctx, struct process *p, vaddr_t arg
     if (sub.size_bytes == 0 || (sub.size_bytes & 3U) != 0 || sub.size_bytes > GPU3D_SUBMIT_MAX) {
         return -EINVAL;
     }
-    void *kbuf = kmalloc(sub.size_bytes);
-    if (!kbuf) {
-        return -ENOMEM;
-    }
-    if (!copy_from_user(p->root_pt, kbuf, (vaddr_t)sub.cmd_ptr, sub.size_bytes)) {
-        kfree(kbuf);
-        return -EFAULT;
+
+    uint64_t fence = 0;
+    if ((sub.flags & VOSGPU_SUBMIT_ASYNC) && gpu3d_async_ready) {
+        mutex_lock(&gpu3d_io_lock);
+        int slot = virtio_gpu_3d_async_acquire();
+        if (!copy_from_user(p->root_pt, (void *)(uintptr_t)async_submit_pa[slot],
+                            (vaddr_t)sub.cmd_ptr, sub.size_bytes)) {
+            mutex_unlock(&gpu3d_io_lock);
+            return -EFAULT;
+        }
+        fence = alloc_fence_id_locked();
+        paddr_t r_pa = async_ctrl_pa + (paddr_t)slot * 256U;
+        paddr_t rp_pa = r_pa + 128U;
+        struct cmd_submit_3d *req = (struct cmd_submit_3d *)(uintptr_t)r_pa;
+        struct gpu_hdr *resp = (struct gpu_hdr *)(uintptr_t)rp_pa;
+        init_hdr(&req->hdr, CMD_SUBMIT_3D, ctx->ctx_id, fence);
+        req->size = sub.size_bytes;
+        req->padding = 0;
+        memset(resp, 0, sizeof(*resp));
+        virtio_gpu_3d_async_submit(slot, r_pa, sizeof(*req),
+                                   async_submit_pa[slot], sub.size_bytes,
+                                   rp_pa, sizeof(*resp), fence);
+        mutex_unlock(&gpu3d_io_lock);
+    } else {
+        mutex_lock(&gpu3d_io_lock);
+        if (!copy_from_user(p->root_pt, (void *)(uintptr_t)submit_pa,
+                            (vaddr_t)sub.cmd_ptr, sub.size_bytes)) {
+            mutex_unlock(&gpu3d_io_lock);
+            return -EFAULT;
+        }
+        fence = alloc_fence_id_locked();
+        struct cmd_submit_3d *req = (struct cmd_submit_3d *)(uintptr_t)req_pa;
+        struct gpu_hdr *resp = (struct gpu_hdr *)(uintptr_t)resp_pa;
+        init_hdr(&req->hdr, CMD_SUBMIT_3D, ctx->ctx_id, fence);
+        req->size = sub.size_bytes;
+        req->padding = 0;
+        memset(resp, 0, sizeof(*resp));
+        uint64_t t0 = monotonic_ns();
+        uint32_t r = virtio_gpu_3d_cmd2(req_pa, sizeof(*req), submit_pa, sub.size_bytes,
+                                        resp_pa, sizeof(*resp));
+        uint64_t t1 = monotonic_ns();
+        mutex_unlock(&gpu3d_io_lock);
+
+        if (r != RESP_OK_NODATA) {
+            return -EIO;
+        }
+        virtio_gpu_record_flush_time((uint32_t)fence, 0U, t0, t1, 1U /* VOSFB_FLUSH_TIME_3D */);
     }
 
-    mutex_lock(&gpu3d_io_lock);
-    memcpy((void *)(uintptr_t)submit_pa, kbuf, sub.size_bytes);
-    uint64_t fence = alloc_fence_id_locked();
-    struct cmd_submit_3d *req = (struct cmd_submit_3d *)(uintptr_t)req_pa;
-    struct gpu_hdr *resp = (struct gpu_hdr *)(uintptr_t)resp_pa;
-    init_hdr(&req->hdr, CMD_SUBMIT_3D, ctx->ctx_id, fence);
-    req->size = sub.size_bytes;
-    req->padding = 0;
-    memset(resp, 0, sizeof(*resp));
-    uint64_t t0 = monotonic_ns();
-    uint32_t r = virtio_gpu_3d_cmd2(req_pa, sizeof(*req), submit_pa, sub.size_bytes,
-                                    resp_pa, sizeof(*resp));
-    uint64_t t1 = monotonic_ns();
-    mutex_unlock(&gpu3d_io_lock);
-    kfree(kbuf);
-
-    if (r != RESP_OK_NODATA) {
-        return -EIO;
-    }
-    virtio_gpu_record_flush_time((uint32_t)fence, 0U, t0, t1, 1U /* VOSFB_FLUSH_TIME_3D */);
     spin_lock(&ctx->lock);
     if (fence > ctx->last_fence) {
         ctx->last_fence = fence;
@@ -970,6 +1033,9 @@ static int gpu3d_ioctl(struct vnode *vn, unsigned long req, vaddr_t arg)
         if (virtio_gpu_has_ctx_init()) {
             cached_caps.features |= VOSGPU_CAP_CTX_INIT;
         }
+        if (gpu3d_async_ready) {
+            cached_caps.features |= VOSGPU_CAP_ASYNC_SUBMIT;
+        }
         return copy_to_user(p->root_pt, arg, &cached_caps, sizeof(cached_caps)) ? 0 : -EFAULT;
     case VOSGPU_RES_CREATE:
         return ioctl_res_create(ctx, p, arg);
@@ -986,7 +1052,7 @@ static int gpu3d_ioctl(struct vnode *vn, unsigned long req, vaddr_t arg)
         if (!copy_from_user(p->root_pt, &fence, arg, sizeof(fence))) {
             return -EFAULT;
         }
-        // Commands run synchronously on the control queue today, so every returned fence is done.
+        virtio_gpu_3d_wait_fence(fence);
         return 0;
     }
     case VOSGPU_SET_SCANOUT:
@@ -1026,6 +1092,7 @@ static void gpu3d_release(struct vnode *vn)
 {
     struct gpu3d_ctx *ctx = (struct gpu3d_ctx *)vn->priv;
     if (ctx) {
+        virtio_gpu_3d_wait_fence(ctx->last_fence);
         scanout_release(ctx, 0);
         for (int i = 0; i < (int)GPU3D_MAX_RES; i++) {
             if (ctx->res[i].in_use) {
