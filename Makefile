@@ -126,6 +126,8 @@ USER_VSYSCTL_ELF    := $(BUILD_DIR)/user_vsysctl.elf
 USER_VSNTPD_ELF     := $(BUILD_DIR)/user_vsntpd.elf
 USER_SYSCTL_TEST_ELF := $(BUILD_DIR)/user_sysctl_test.elf
 USER_SETTINGS_TEST_ELF := $(BUILD_DIR)/user_settings_test.elf
+USER_KEYMAP_TEST_ELF := $(BUILD_DIR)/user_keymap_test.elf
+KEYMAPS_SRC := $(wildcard $(USER_DIR)/display/keymaps/*.map)
 USER_VFILES_ELF     := $(BUILD_DIR)/user_vfiles.elf
 USER_VPREFS_ELF     := $(BUILD_DIR)/user_vprefs.elf
 USER_PREFS_BACKEND_TEST_ELF := $(BUILD_DIR)/user_prefs_backend_test.elf
@@ -392,6 +394,7 @@ USER_ELFS := \
 	$(USER_VSNTPD_ELF) \
 	$(USER_SYSCTL_TEST_ELF) \
 	$(USER_SETTINGS_TEST_ELF) \
+	$(USER_KEYMAP_TEST_ELF) \
 	$(USER_VFILES_ELF) \
 	$(USER_VPREFS_ELF) \
 	$(USER_PREFS_BACKEND_TEST_ELF) \
@@ -778,6 +781,10 @@ $(USER_SETTINGS_TEST_ELF): $(USER_DIR)/apps/settings_test.c $(MUSL_LIBC) $(BUILT
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -o $@
 
+$(USER_KEYMAP_TEST_ELF): $(USER_DIR)/apps/keymap_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -o $@
+
 $(USER_VFILES_ELF): $(USER_DIR)/apps/vfiles.vl $(VOS_CAP_FFI_OBJ) $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
 	$(VLANG_VOS) -I $(USER_DIR)/display $(USER_DIR)/apps/vfiles.vl -o $@ $(VOS_CAP_FFI_OBJ) -lvosdisplay -lfreetype
@@ -1084,7 +1091,7 @@ $(BUILD_DIR)/user_%.elf: $(USER_DIR)/apps/%.vl $(USER_DIR)/apps/cli.vl $(VLANGRT
 $(USER_VLANGC_ELF): $(LLVM_CORE_LIB) $(VLANG_COMPILER_SRC)
 	./toolchain/build_vlangc_target.sh $@
 
-$(DISK_IMG): $(USER_ELFS) $(USER_ETC) $(USER_DIR)/bundles/Lens.app/Info toolchain/mkvfs.py $(MIMALLOC_A) $(MIMALLOC_SO) $(ICON_FILES)
+$(DISK_IMG): $(USER_ELFS) $(USER_ETC) $(USER_DIR)/bundles/Lens.app/Info toolchain/mkvfs.py $(MIMALLOC_A) $(MIMALLOC_SO) $(ICON_FILES) $(KEYMAPS_SRC)
 	python3 toolchain/mkvfs.py -o $@ --size-mb 512 \
 		--file /sbin/init=$(USER_INIT_ELF) \
 		--file /sbin/launchd=$(USER_LAUNCHD_ELF) \
@@ -1167,7 +1174,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) $(USER_DIR)/bundles/Lens.app/Info toolchai
 		--file /usr/bin/vview=$(USER_VVIEW_ELF) \
 		--file /usr/bin/desktop=$(USER_DIR)/display/desktop \
 		--mode /usr/bin/desktop=0755 \
-		--file /usr/share/vos/keymaps/us.map=$(USER_DIR)/display/keymaps/us.map \
+		--tree /usr/share/vos/keymaps=$(USER_DIR)/display/keymaps \
 		--tree /usr/share/vos/icons=$(USER_DIR)/share/icons \
 		--tree /usr/share/vos/pictures=$(USER_DIR)/share/pictures \
 		--file /usr/vos/bin/wsdemo=$(USER_WSDEMO_ELF) \
@@ -1235,6 +1242,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) $(USER_DIR)/bundles/Lens.app/Info toolchai
 		--file /usr/sbin/vsntpd=$(USER_VSNTPD_ELF) \
 		--file /usr/vos/bin/sysctl_test=$(USER_SYSCTL_TEST_ELF) \
 		--file /usr/vos/bin/settings_test=$(USER_SETTINGS_TEST_ELF) \
+		--file /usr/vos/bin/keymap_test=$(USER_KEYMAP_TEST_ELF) \
 		--file /usr/bin/vfiles=$(USER_VFILES_ELF) \
 		--file /usr/bin/vprefs=$(USER_VPREFS_ELF) \
 		--file /usr/vos/bin/prefs_backend_test=$(USER_PREFS_BACKEND_TEST_ELF) \
