@@ -350,6 +350,12 @@ class Window {
     let slide_delay: f64;
     let slide_from: int;               // its offset from its place when the slide starts, pixels
     let ghost_hide: bool;              // a Ghost stands in for it until the ghost lands
+    // A frosted panel's last blurred backdrop: what is behind fr_rect, already frosted. While
+    // nothing behind it changes, new content in the panel is drawn over this instead of blurring
+    // the whole panel again (the login screen covers the screen, and typing changes a little)
+    let fr_cache: vector<u32>;
+    let fr_rect: Rect;
+    let fr_level: int;                 // the glass level it was blurred at, -1 for none
 
     func normal() -> bool { return this.role == proto.ROLE_NORMAL; }
 
@@ -720,6 +726,8 @@ class Server {
 
     let cursor_shape: int;          // shown now, -1 before the first
     let cursor_cache: map<int, vector<u32>>;   // scaled cursor images, by shape * 16 + scale
+    let cursor_hot_x: int;          // the shown image's hot spot, in pixels
+    let cursor_hot_y: int;
     let min_width: int;             // the display's size at start, which it never goes below
     let min_height: int;
 
@@ -732,6 +740,10 @@ class Server {
     // Tables for drawing
     // Scratch buffers for frost(), kept between frames and grown when a panel needs more
     let fr_orig: vector<u32>;
+    // Content that frosted panels changed since the last frame, kept apart from `damage`: it
+    // does not change what is behind them
+    let panel_damage: vector<Rect>;
+    let panel_damage_win: vector<Window>;
     let fr_red: vector<int>;
     let fr_green: vector<int>;
     let fr_blue: vector<int>;
@@ -872,6 +884,8 @@ class Server {
             let key = shape * 16 + this.m.scale;
             if (!this.cursor_cache.contains(key)) { this.cursor_cache[key] = cursor_image(shape, this.m.scale); }
             let image = this.cursor_cache[key];
+            this.cursor_hot_x = int(image[0]);
+            this.cursor_hot_y = int(image[1]);
             unsafe { _, _ = sys.ioctl(this.fbfd, VOSFB_CURSOR_IMAGE, image.span().raw_ptr().addr()); }
         }
         this.move_cursor();
@@ -880,7 +894,9 @@ class Server {
     func move_cursor() {
         let visible = 1;
         if (this.cursor_shape == proto.CURSOR_NONE) { visible = 0; }
-        let pos = CursorPos(x: i32(this.px), y: i32(this.py), visible: u32(visible));
+        // The image's top left corner, as Linux guests send it: QEMU's cocoa display places the
+        // image there and does not apply the hot spot itself
+        let pos = CursorPos(x: i32(this.px - this.cursor_hot_x), y: i32(this.py - this.cursor_hot_y), visible: u32(visible));
         unsafe { _, _ = sys.ioctl(this.fbfd, VOSFB_CURSOR_MOVE, addr_of(pos).addr()); }
     }
 
@@ -1607,7 +1623,13 @@ class Server {
                 }
                 if (win.mapped && !win.minimized) {
                     let cr = win.content();
-                    this.add_damage(Rect(x: cr.x + r.x * f, y: cr.y + r.y * f, w: r.w * f, h: r.h * f));
+                    let dr = Rect(x: cr.x + r.x * f, y: cr.y + r.y * f, w: r.w * f, h: r.h * f);
+                    if (win.frosted()) {
+                        this.panel_damage.push(dr);
+                        this.panel_damage_win.push(win);
+                    } else {
+                        this.add_damage(dr);
+                    }
                 }
             }
         }
@@ -3233,6 +3255,31 @@ class Server {
         this.step_splash(dt);
         this.step_switcher(dt);
         this.step_dnd(dt);
+        // A frosted panel's own new content over a backdrop that has not changed: the backdrop
+        // comes from its cache. Anything else goes the long way, blurring all of the panel
+        let quick: vector<Rect> = [];
+        let quick_win: vector<Window> = [];
+        for (let i = 0; i < this.panel_damage.len(); i += 1) {
+            let p = this.panel_damage_win[i];
+            let r = this.panel_damage[i].intersect(p.outer());
+            if (r.empty()) { continue; }
+            if (!this.gpu && this.backdrop_unchanged(p) && p.fr_rect.covers(r)) {
+                quick.push(r);
+                quick_win.push(p);
+            } else {
+                this.add_damage(r);
+            }
+        }
+        this.panel_damage.clear();
+        this.panel_damage_win.clear();
+        // The long way may have come to pass for a panel after all
+        let qi = 0;
+        while (qi < quick.len()) {
+            if (this.backdrop_unchanged(quick_win[qi])) { qi += 1; continue; }
+            this.add_damage(quick[qi]);
+            quick.erase(qi);
+            quick_win.erase(qi);
+        }
         if (this.damage.len() > 0 && this.gpu) {
             let t0 = this.last_frame;
             for r in this.damage { this.compose(r); }
@@ -3241,7 +3288,7 @@ class Server {
             this.present_gpu(t0);
             this.damage.clear();
         }
-        if (this.damage.len() > 0) {
+        if (this.damage.len() > 0 || quick.len() > 0) {
             let w = this.width;
             let t0 = this.last_frame;
             // A frosted panel shows a blur of what is behind it, so all of it is drawn again when
@@ -3266,7 +3313,18 @@ class Server {
                 }
                 if (o.empty() || !hit) { continue; }
                 this.frost(p, o);
+                this.keep_backdrop(p, o);
                 this.compose_window(p, o);
+            }
+            for (let i = 0; i < quick.len(); i += 1) {
+                let r = quick[i];
+                let p = quick_win[i];
+                let fr = p.fr_rect;
+                for (let y = r.y; y < r.y + r.h; y += 1) {
+                    this.back.span(y * w + r.x, r.w).copy_from(p.fr_cache.span((y - fr.y) * fr.w + r.x - fr.x, r.w));
+                }
+                this.compose_window(p, r);
+                this.damage.push(r);
             }
             this.draw_ghosts();
             this.draw_switcher();
@@ -3469,6 +3527,39 @@ class Server {
 
     // Draw what is in r into the back buffer. Parts of r that a window covers completely start
     // at that window, without the wallpaper and the windows below it.
+    // Whether a frosted panel's cached backdrop still holds: blurred at this glass level for
+    // where the panel is, and nothing that changes this frame is near enough to show in the blur
+    func backdrop_unchanged(p: Window) -> bool {
+        if (p.fr_level != this.glass_level || p.fr_cache.len() == 0) { return false; }
+        let o = p.outer().intersect(Rect(x: 0, y: 0, w: this.width, h: this.height));
+        if (o.x != p.fr_rect.x || o.y != p.fr_rect.y || o.w != p.fr_rect.w || o.h != p.fr_rect.h) { return false; }
+        let m = 32 * this.m.scale;
+        let around = Rect(x: o.x - m, y: o.y - m, w: o.w + 2 * m, h: o.h + 2 * m);
+        for d in this.damage {
+            if (!d.intersect(around).empty()) { return false; }
+        }
+        // Panels below it are part of what it blurs; one of another desk is not shown at all
+        for q in this.desk.panels {
+            if (q == p) { return true; }
+            if (q.frosted() && !q.outer().intersect(around).empty()) { return false; }
+        }
+        return false;
+    }
+
+    // Keeps what frost() made behind panel p, when it is the whole panel
+    func keep_backdrop(p: Window, o: Rect) {
+        let full = p.outer().intersect(Rect(x: 0, y: 0, w: this.width, h: this.height));
+        p.fr_level = -1;
+        if (o.x != full.x || o.y != full.y || o.w != full.w || o.h != full.h) { return; }
+        if (p.fr_cache.len() != o.w * o.h) { p.fr_cache = vector<u32>(o.w * o.h, u32(0)); }
+        let w = this.width;
+        for (let y = o.y; y < o.y + o.h; y += 1) {
+            p.fr_cache.span((y - o.y) * o.w, o.w).copy_from(this.back.span(y * w + o.x, o.w));
+        }
+        p.fr_rect = o;
+        p.fr_level = this.glass_level;
+    }
+
     func compose(r: Rect) {
         let parts: vector<Rect> = [r];
         let limits: vector<int> = [this.desk.stack.len()];   // windows from here up do not cover the part
