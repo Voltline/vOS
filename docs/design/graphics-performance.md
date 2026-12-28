@@ -1,0 +1,121 @@
+# Graphics Performance (Phase 31, plan of 2026-12-28)
+
+The desktop looks right but does not yet feel smooth. Typing on the login screen and switching
+users still feel uneven after 9c9b3b4, and until that fix the frosted login screen cost about
+90 ms a frame. This phase makes smoothness something we measure and keep, rather than something we
+fix case by case.
+
+## What we know
+
+- Almost all desktop testing so far used software compositing. `GPU_3D` defaults to 0, so the
+  Vitra/Virgl compositor (U7) only runs in the opt-in `gpu-desktop` smoke group. Vitra itself has
+  not been measured on the desktop, so it cannot be blamed yet.
+- At 2880x1800 one full RGBA buffer is about 20 MB. A full screen at 60 fps through one copy is
+  about 1.2 GB/s. Today a changed pixel can be copied up to four times: from the client's canvas
+  into its shared buffer, from the shared buffer into vdisplay's copy of the window, then into the
+  back buffer, then into the scanout buffer. After that it is transferred to the host.
+- Several programs pace themselves with their own 16 ms timers: vgreeter, the Dock in vshell, and
+  Visor's animator. vdisplay has its own 16.7 ms frame timer and sends frame callbacks after it
+  composes. Nothing ties these clocks together, so frames can come out twice as often as needed,
+  or arrive one tick late. PR #4 started fixing this: clients now draw only once the previous
+  frame has completed.
+- `vdisplay --stats` reports averages and the worst frame every 2 seconds. It has no
+  percentiles, no dropped-frame count and no input-to-screen latency, so "is it 60 fps now?" has
+  no answer yet.
+- Animations change pixels that already exist: window open and close, menu fades, session
+  transitions, avatar size. Yet clients usually draw every frame of them again.
+
+## Targets
+
+These are measured inside the guest on the AArch64 desktop (HVF, 2880x1800 at 2x). RISC-V TCG is
+tracked with the same harness but not held to these numbers.
+
+| Scenario | P95 frame time | Dropped frames | Input to flush, P95 |
+| --- | --- | --- | --- |
+| Typing on the login screen | ≤ 16.7 ms | < 1% | ≤ 25 ms |
+| Switching users and logging in | ≤ 16.7 ms | < 2% | — |
+| Dragging and resizing a window | ≤ 16.7 ms | < 1% | ≤ 25 ms |
+| Opening a menu or context menu | ≤ 16.7 ms | < 1% | ≤ 33 ms |
+| Dock hover and magnification | ≤ 16.7 ms | < 1% | ≤ 25 ms |
+| Scrolling in Terminal and Files | ≤ 16.7 ms | < 2% | ≤ 25 ms |
+
+A frame counts as dropped when the interval between two presents during an animation is over
+1.5 times the frame period. The host's own display (QEMU cocoa or SDL) adds latency we cannot see
+from inside. We also record a host screen capture of each scenario, to judge by eye.
+
+## Steps
+
+### G0. Measurement (first, both tracks)
+
+- **Frame log in vdisplay**: a ring of records, one per frame, holding these times: frame start,
+  compose, copy, flush submit, flush complete. It also records the pixels composed and
+  transferred, the clients that committed, and for each input event the time it arrived and the
+  frame that first showed the client's response. Turned on with `vdisplay --trace`, or with a
+  `TRACE` request at run time, and written to `/run/vdisplay.trace`.
+- **Client side**: `display.vl` counts commits, frame callbacks waited for, and the time between
+  an event and the commit that answers it. Visor counts views redrawn per frame.
+- **Kernel side**: timestamps when virtio-gpu starts and completes a flush, and when a fence
+  completes on the 3D path. They are reported with the flush completion `vdisplay` already gets.
+- **`vtrace`**: a host and guest tool that turns a trace into P50, P95 and P99 frame times, the
+  dropped-frame rate, input latency, and bytes copied per frame.
+- **`tests/perf.py`**: drives the six scenarios above through QMP on both architectures, and
+  optionally with `GPU_3D=1`. It writes JSON, compares it with a stored baseline, and can record
+  a video. The first run's numbers go in this document as the baseline.
+
+### G1. One frame clock
+
+- vdisplay is the only clock. It wakes only when something changed or animates, and the `DONE`
+  for a frame carries its presentation time and the expected time of the next frame.
+- Clients sample animations at the time `DONE` gives, not at the time they wake. vgreeter, the
+  Dock and Visor's animator drop their own timers and draw in answer to `DONE`, as PR #4 began.
+- Input that arrives between frames is merged into the next frame, never dropped.
+
+### G2. Retained layers in vdisplay
+
+- Each window is kept as a layer, and so is each frosted panel and its cached backdrop. Opening,
+  closing, minimizing, menu fades and scales, and session transitions transform and blend layers.
+  The client does not draw during them.
+- The frosted backdrop cache (9c9b3b4) extends to the menu bar and the Dock. When only a little
+  changes behind a panel, only that part is blurred again.
+- The login screen moves its pictures and field as layers, so a change of user is a cross-fade
+  and a slide, not a repaint. This is where the motion redesign the user asked for happens:
+  stiffer springs, dots that appear at once, and a quicker choice of user.
+
+### G3. Fewer copies
+
+- **vdisplay**: composes straight from the client's shared buffer, holding it until composing is
+  done, instead of first copying it into vdisplay's own copy of the window.
+- **Scanout**: double buffering with a page flip, so the back buffer is shown instead of copied
+  (K4 began this). On the 3D path, host-visible (blob) resources where QEMU supports them.
+- **Visor**: draws into the free shared buffer directly when one is free, instead of drawing into
+  a canvas and copying it.
+
+### G4. The Vitra/Virgl path
+
+- Measure the GPU compositor with the G0 harness: texture uploads, waits on fences, how draws are
+  batched, and the blur passes.
+- Fix what is found, then decide per host whether `make run-gui` should use `GPU_3D=1` by default.
+  That means Linux with SDL and GL, and checking whether QEMU on macOS can use virgl with cocoa.
+
+### G5. vLang in hot paths
+
+- Count heap allocations and reference-count operations per frame in vdisplay and Visor. A
+  runtime counter can be read from the trace.
+- Remove allocations made every frame, such as temporary vectors in the compose and poll loops
+  and closures made per event. Look at whether the compiler can keep more values on the stack
+  (K7, the borrow analysis).
+
+### G6. The animation system
+
+- Finished springs and curves stop at once: there are clear settle thresholds, and nothing is
+  sampled once it is at rest.
+- One shared definition of motion in `theme.vl` and `anim.vl`, used by vdisplay, Visor, vgreeter
+  and vshell.
+- Reduce Motion turns transforms into short fades everywhere.
+
+## Order and checks
+
+G0 comes first, and nothing else lands without numbers. Then G1. After that, G2, G3 and G4 go in
+parallel, while G5 and G6 run alongside them. Each step ends with the `perf.py` numbers against the
+baseline in this document, a video of the scenario that changed for the user to review, and the
+usual dual-architecture `core`, `gui`, `users` and `gpu-desktop` smoke runs.
