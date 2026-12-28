@@ -125,6 +125,7 @@ USER_VSETTINGS_ELF  := $(BUILD_DIR)/user_vsettings.elf
 USER_VSYSCTL_ELF    := $(BUILD_DIR)/user_vsysctl.elf
 USER_VSNTPD_ELF     := $(BUILD_DIR)/user_vsntpd.elf
 USER_SYSCTL_TEST_ELF := $(BUILD_DIR)/user_sysctl_test.elf
+USER_SETTINGS_TEST_ELF := $(BUILD_DIR)/user_settings_test.elf
 USER_VFILES_ELF     := $(BUILD_DIR)/user_vfiles.elf
 USER_VPREFS_ELF     := $(BUILD_DIR)/user_vprefs.elf
 USER_PREFS_BACKEND_TEST_ELF := $(BUILD_DIR)/user_prefs_backend_test.elf
@@ -390,6 +391,7 @@ USER_ELFS := \
 	$(USER_VSYSCTL_ELF) \
 	$(USER_VSNTPD_ELF) \
 	$(USER_SYSCTL_TEST_ELF) \
+	$(USER_SETTINGS_TEST_ELF) \
 	$(USER_VFILES_ELF) \
 	$(USER_VPREFS_ELF) \
 	$(USER_PREFS_BACKEND_TEST_ELF) \
@@ -769,6 +771,10 @@ $(USER_VSNTPD_ELF): $(USER_DIR)/apps/vsntpd.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -o $@
 
 $(USER_SYSCTL_TEST_ELF): $(USER_DIR)/apps/sysctl_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -o $@
+
+$(USER_SETTINGS_TEST_ELF): $(USER_DIR)/apps/settings_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -o $@
 
@@ -1228,6 +1234,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) $(USER_DIR)/bundles/Lens.app/Info toolchai
 		--symlink /usr/bin/vsysctl=/usr/sbin/vsysctl \
 		--file /usr/sbin/vsntpd=$(USER_VSNTPD_ELF) \
 		--file /usr/vos/bin/sysctl_test=$(USER_SYSCTL_TEST_ELF) \
+		--file /usr/vos/bin/settings_test=$(USER_SETTINGS_TEST_ELF) \
 		--file /usr/bin/vfiles=$(USER_VFILES_ELF) \
 		--file /usr/bin/vprefs=$(USER_VPREFS_ELF) \
 		--file /usr/vos/bin/prefs_backend_test=$(USER_PREFS_BACKEND_TEST_ELF) \
