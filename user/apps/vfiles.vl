@@ -1628,6 +1628,7 @@ func start() -> error {
     if (root_name.len() == 0) { root_name = start_dir; }
 
     let conn = try display.connect();
+    defer conn.close();
     let k = conn.scale;
     let win_w = imin(DEFAULT_W * k, imax(MIN_W * k, conn.width - 80 * k));
     let win_h = imin(DEFAULT_H * k, imax(MIN_H * k, conn.height - 120 * k));
@@ -1722,6 +1723,7 @@ func start() -> error {
     scroll_anim.set_eps(0.5, 1.0);
     let last_t = anim.now_sec();
     let ctx = new menu.ContextMenu(conn, fm.sans);
+    let dirty = false;
 
     while (limit < 0 || std.time() - began < limit) {
         let wait = 250;
@@ -1734,7 +1736,6 @@ func start() -> error {
         let events = try conn.events(wait);
         let st: i32 = 0;
         unsafe { while (waitpid(-1, addr_of(st), 1) > 0) { } }
-        let dirty = false;
         let now_t = anim.now_sec();
         let dt = now_t - last_t;
         last_t = now_t;
@@ -1742,10 +1743,10 @@ func start() -> error {
             match ev {
                 case Close(w) {
                     if (ctx.owns(w)) { ctx.close(); }
-                    else { return nil; }
+                    else if (w == win.id) { return nil; }
                 }
                 case Configure(w, cw, ch) {
-                    if (ctx.owns(w)) { continue; }
+                    if (w != win.id) { continue; }
                     let nw = imax(MIN_W * k, cw);
                     let nh = imax(MIN_H * k, ch);
                     if (nw != win.width || nh != win.height) {
@@ -1757,7 +1758,7 @@ func start() -> error {
                 }
                 case PointerMotion(w, x, y) {
                     if (ctx.owns(w)) { ctx.on_motion(x, y); }
-                    else if (fm.pressing) {
+                    else if (w == win.id && fm.pressing) {
                         // Past 5 points from the press, the item is being dragged
                         let dx = x / k - fm.press_x;
                         let dy = y / k - fm.press_y;
@@ -1816,6 +1817,7 @@ func start() -> error {
                         }
                         continue;
                     }
+                    if (w != win.id) { continue; }
                     if (button == proto.BTN_RIGHT && pressed && !fm.cap_mode) {
                         let idx = fm.hit_item(x / k, y / k);
                         let items = vector<menu.MenuItem>();
@@ -1850,7 +1852,8 @@ func start() -> error {
                         fm.pressing = false;
                     }
                 }
-                case Scroll(_, _, dy) {
+                case Scroll(w, _, dy) {
+                    if (w != win.id) { continue; }
                     if (fm.ql_open) {
                         fm.ql_scroll = imax(0, fm.ql_scroll - dy * 3);
                         if (fm.ql_scroll >= fm.ql_lines.len()) {
@@ -1874,7 +1877,7 @@ func start() -> error {
                         }
                         continue;
                     }
-                    if (pressed) {
+                    if (w == win.id && pressed) {
                         if (fm.handle_key(code, ch, mods)) {
                             scroll_anim.snap(f64(fm.scroll));
                             dirty = true;
@@ -1892,7 +1895,7 @@ func start() -> error {
                 dirty = true;
             }
         }
-        if (dirty) { try fm.draw(); }
+        if (dirty && win.ready_to_draw()) { try fm.draw(); dirty = false; }
     }
     return nil;
 }

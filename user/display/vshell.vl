@@ -232,7 +232,7 @@ class Shell {
     let dock_bounce_app: string;
     let dock_bounce_t: f64;
     let dock_last_t: f64;
-    let dock_dirty: bool;           // pointer handling changed what the Dock shows
+    let dock_dirty: bool;           // keep changes until the Dock's own frame completes
     let reduce_motion: bool;
     let cur_scale: int;
     let timezone: string;
@@ -971,7 +971,8 @@ class Shell {
                 let yfb = this.d_h() - py;
                 this.apply_dock_size(this.dock_resize_start_size + (yfb - this.dock_resize_start_yfb), false);
                 this.update_dock_targets();
-                return this.draw_dock();
+                this.dock_dirty = true;
+                return nil;
             }
             if (this.dragging) {
                 this.drag_motion(c, fy);
@@ -1500,13 +1501,12 @@ class Shell {
         this.started = true;
         while (true) {
             let wait = int((60 - std.time() % 60) * 1000);
-            if (this.dock_anim_active()) { wait = 16; }
+            if (this.dock_anim_active() && this.dock.ready_to_draw()) { wait = 16; }
             let events = try this.conn.events(wait);
             let now_t = anim.now_sec();
             let dt = now_t - this.dock_last_t;
             this.dock_last_t = now_t;
             let bar_dirty = false;
-            let dock_dirty = false;
             for ev in events {
                 match ev {
                     case Toplevel(handle, state, app, title) {
@@ -1517,7 +1517,7 @@ class Shell {
                         t.title = title;
                         this.windows[handle] = t;
                         bar_dirty = true;
-                        dock_dirty = true;
+                        this.dock_dirty = true;
                     }
                     case ToplevelMenus(handle, menus) {
                         this.app_menus[handle] = menus;
@@ -1527,7 +1527,7 @@ class Shell {
                         this.windows.erase(handle);
                         if (this.app_menus.contains(handle)) { this.app_menus.erase(handle); }
                         bar_dirty = true;
-                        dock_dirty = true;
+                        this.dock_dirty = true;
                     }
                     case Screen(width, _) {
                         let conf = settings.load(os.env("HOME"));
@@ -1561,11 +1561,11 @@ class Shell {
                         }
                         this.update_dock_targets();
                         bar_dirty = true;
-                        dock_dirty = true;
+                        this.dock_dirty = true;
                     }
                     case Close(win) {
                         // The window server closes menus on a click elsewhere or Escape
-                        if (this.ctx.owns(win)) { this.ctx.close(); this.ctx_item = nil; dock_dirty = true; }
+                        if (this.ctx.owns(win)) { this.ctx.close(); this.ctx_item = nil; this.dock_dirty = true; }
                         if (this.popup != nil && win == this.popup.id) { this.close_popup(); bar_dirty = true; }
                         if (this.about != nil && win == this.about.id) {
                             let _ = this.about.destroy();
@@ -1582,7 +1582,7 @@ class Shell {
                         if (win == this.dock.id && this.dock_hovering && !this.dragging) {
                             this.dock_hovering = false;
                             this.update_dock_targets();
-                            dock_dirty = true;
+                            this.dock_dirty = true;
                         }
                         if (this.ctx.owns(win) && this.ctx.hover >= 0) {
                             this.ctx.hover = -1;
@@ -1646,7 +1646,7 @@ class Shell {
                         if (win == this.dock.id && dy != 0 && !this.dragging) {
                             this.apply_dock_size(this.dock_size + dy * 4, true);
                             this.update_dock_targets();
-                            dock_dirty = true;
+                            this.dock_dirty = true;
                         }
                     }
                     case DragEnter(w, x, y, _, _, _, mimes) {
@@ -1673,18 +1673,20 @@ class Shell {
                     default { }
                 }
             }
-            if (this.dock_dirty) { dock_dirty = true; this.dock_dirty = false; }
             if (std.time() / 60 != this.minute) {
                 let _ = this.sync_timezone();
                 bar_dirty = true;
             }
             if (this.update_items()) {
                 this.update_dock_targets();
-                dock_dirty = true;
+                this.dock_dirty = true;
             }
-            if (this.step_dock_anims(dt)) { dock_dirty = true; }
+            if (this.step_dock_anims(dt)) { this.dock_dirty = true; }
             if (bar_dirty) { try this.draw_bar(); }
-            if (dock_dirty) { try this.draw_dock(); }
+            if (this.dock_dirty && this.dock.ready_to_draw()) {
+                try this.draw_dock();
+                this.dock_dirty = false;
+            }
             // Programs the Dock started
             let status: i32 = 0;
             unsafe {
