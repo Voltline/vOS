@@ -19,6 +19,7 @@ Requests are `ioctl()`s on the open node (`<vos_drv.h>`):
 | Request | Argument | What |
 | --- | --- | --- |
 | `UDRV_INFO` | `struct udrv_info` out | Bus (1: VirtIO-MMIO), device and vendor id, transport version (1 legacy, 2 modern), slot, interrupt line, bytes of registers, page size |
+
 | `UDRV_READ` | `struct udrv_reg` in/out | Read `width` (1, 2, 4) bytes at `offset`, a multiple of `width`, below `reg_size` |
 | `UDRV_WRITE` | `struct udrv_reg` in | Write them; the kernel orders earlier stores to DMA memory before the register write |
 | `UDRV_IRQ` | `struct udrv_irq` in | Post message `id` to the send right `port_fd` on each interrupt; `port_fd` -1 stops |
@@ -27,6 +28,11 @@ Requests are `ioctl()`s on the open node (`<vos_drv.h>`):
 Registers go through requests rather than a mapping because on AArch64 QEMU places 32 VirtIO slots
 of 512 bytes in a few pages: mapping one device's page would hand out its neighbours. Devices with a
 page of their own can be mapped later without changing the requests.
+
+`reg_size` is the window the device really decodes: 0x200, the registers (0x100) and the
+configuration space after them. A slot can be further apart than that (0x1000 on RISC-V) and the
+device answers nothing in between, so a read there would fault in the kernel. Every offset below
+`reg_size` can be read, and an offset at or above it is `EINVAL`, wrapping offsets included.
 
 **Interrupts.** The kernel's handler acknowledges the VirtIO interrupt (`InterruptStatus` into
 `InterruptACK`), so a slow driver cannot cause an interrupt storm, and posts a short message: word 0
