@@ -127,3 +127,23 @@ G0 comes first, and nothing else lands without numbers. Then G1. After that, G2,
 parallel, while G5 and G6 run alongside them. Each step ends with the `perf.py` numbers against the
 baseline in this document, a video of the scenario that changed for the user to review, and the
 usual dual-architecture `core`, `gui`, `users` and `gpu-desktop` smoke runs.
+
+## Baseline (2026-12-28, `tests/perf.py`, software compositor)
+
+Measured via `python3 tests/perf.py` against `vdisplay` G0a (`e6ae537`). AArch64 HVF numbers are
+stored in `tests/perf-baseline.json`.
+
+| Scenario | Arch | Frames | P95 frame time | Dropped | Input to flush P95 | Sent/frame |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `login_typing` | AArch64 HVF | 74 | 0.35 ms | 0.00% | 33.93 ms | 58.9 KB |
+| `user_switch` | AArch64 HVF | 42 | 0.52 ms | 2.44% | 33.43 ms | 155.0 KB |
+| `window_drag` | AArch64 HVF | 5 | 43.49 ms | 33.33% | 468.90 ms | 1.67 MB |
+| `menu_open` | AArch64 HVF | 3 | 40.26 ms | 50.00% | 433.49 ms | 1.40 MB |
+| `dock_hover` | AArch64 HVF | 12 | 13.80 ms | 90.91% | 214.43 ms | 3.09 MB |
+| `scroll_apps` | AArch64 HVF | 4 | 38.50 ms | 50.00% | 475.90 ms | 1.07 MB |
+| `login_typing` | RISC-V TCG | 71 | 7.97 ms | 0.00% | 31.73 ms | 627.5 KB |
+| `user_switch` | RISC-V TCG | 41 | 1.57 ms | 7.50% | 55.02 ms | 164.9 KB |
+| `window_drag` | RISC-V TCG | 4 | 158.26 ms | 100.00% | 448.64 ms | 1.07 MB |
+| `menu_open` | RISC-V TCG | 3 | 168.59 ms | 100.00% | 419.30 ms | 1.40 MB |
+| `dock_hover` | RISC-V TCG | 11 | 161.43 ms | 90.00% | 215.24 ms | 2.99 MB |
+| `scroll_apps` | RISC-V TCG | 4 | 160.11 ms | 100.00% | 455.58 ms | 1.07 MB |

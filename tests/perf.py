@@ -322,8 +322,10 @@ class SerialConsole:
         self.proc.stdin.flush()
 
     def run_and_capture(self, cmd, marker="PERF_DONE", timeout=30.0):
-        self.send_cmd(f"{cmd}; echo {marker}")
-        if not self.wait_for(marker, timeout=timeout):
+        # Print marker via printf split so the echoed command line never matches early.
+        m_left, m_right = marker[:4], marker[4:]
+        self.send_cmd(f"{cmd}; printf '\\n{m_left}%s\\n' '{m_right}'")
+        if not self.wait_for("\n" + marker, timeout=timeout):
             raise TimeoutError(f"timed out waiting for '{marker}' after: {cmd}")
         return self.buf
 
@@ -413,15 +415,49 @@ def main():
             con.send_cmd("root")
             if not con.wait_for("Password:", timeout=15.0):
                 raise RuntimeError("no password prompt")
-            con.send_cmd("")
+            con.send_cmd("vos")
+            if not con.wait_for("Welcome to vOS", timeout=15.0):
+                raise RuntimeError("no login welcome banner")
+            time.sleep(0.5)
+            con.send_cmd("exec bash -l")
             if not con.wait_for("# ", timeout=15.0):
-                raise RuntimeError("no root shell prompt")
+                raise RuntimeError("no bash prompt")
+            # Wait for vdisplay and vsession sockets to come up
+            con.run_and_capture(
+                "for i in $(seq 1 40); do test -S /run/vos-display && test -S /run/vos-session && break; sleep 0.25; done; "
+                "test -S /run/vos-display && test -S /run/vos-session && echo DESKTOP_UP",
+                marker="DESKTOP_UP",
+                timeout=30.0,
+            )
+            time.sleep(1.5)
 
+            logged_in = False
             for sc in chosen:
+                if sc in ("window_drag", "menu_open", "dock_hover", "scroll_apps"):
+                    if not logged_in:
+                        send_pointer(qmp_sock, 640, 400)
+                        send_type(qmp_sock, "vos\n", delay=0.05)
+                        time.sleep(1.2)
+                        logged_in = True
+                elif sc == "user_switch":
+                    logged_in = True
+                if sc == "window_drag":
+                    con.run_and_capture(
+                        "su - vos -c 'VOS_DISPLAY=/run/vos-display /usr/bin/vclock >/dev/null 2>&1 &' ; sleep 0.8",
+                        marker="WIN_READY",
+                        timeout=15.0,
+                    )
+                elif sc == "scroll_apps":
+                    con.run_and_capture(
+                        "su - vos -c 'VOS_DISPLAY=/run/vos-display /usr/bin/vterm >/dev/null 2>&1 &' ; sleep 0.8",
+                        marker="TERM_READY",
+                        timeout=15.0,
+                    )
                 trace_file = f"/tmp/perf_{sc}.trace"
                 con.run_and_capture("vtrace display start", timeout=15.0)
                 cap, vstate = make_video_capturer(qmp_sock, args.video, sc)
                 drive_scenario(sc, qmp_sock, capture=cap)
+                time.sleep(0.25)
                 finalize_video(args.video, sc, vstate)
                 con.run_and_capture(f"vtrace display stop {trace_file}", timeout=20.0)
                 out = con.run_and_capture(f"vtrace report {trace_file} --json", marker="PERF_JSON_END", timeout=20.0)
@@ -452,6 +488,7 @@ def main():
                 proc.kill()
                 proc.wait(timeout=5)
 
+    results.pop("__logged_in__", None)
     payload = {
         "arch": args.arch,
         "gpu": bool(args.gpu),

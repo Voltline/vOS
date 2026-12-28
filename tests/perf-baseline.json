@@ -1,0 +1,247 @@
+{
+  "arch": "aarch64",
+  "gpu": false,
+  "timestamp": "2026-12-28T03:18:20Z",
+  "scenarios": {
+    "login_typing": {
+      "frames": 74,
+      "width": 1280,
+      "height": 800,
+      "scale": 1,
+      "gpu": 0,
+      "period_us": 16666,
+      "frame_time_ms": {
+        "mean": 0.187,
+        "p50": 0.185,
+        "p95": 0.349,
+        "p99": 0.477,
+        "max": 0.514,
+        "compose_p95": 0.18,
+        "copy_p95": 0.052,
+        "flush_submit_p95": 0.073
+      },
+      "dropped_frames": 0,
+      "active_intervals": 73,
+      "dropped_pct": 0.0,
+      "input_responses": 30,
+      "input_latency_ms": {
+        "p50": 26.934,
+        "p95": 33.929,
+        "p99": 36.411,
+        "max": 37.378
+      },
+      "bytes_per_frame": {
+        "composed_avg": 58880,
+        "composed_p95": 58880,
+        "sent_avg": 58880,
+        "sent_p95": 58880
+      },
+      "kernel_flushes": {
+        "count": 0,
+        "p50_ms": 0.0,
+        "p95_ms": 0.0,
+        "pixels_avg": 0
+      }
+    },
+    "user_switch": {
+      "frames": 42,
+      "width": 1280,
+      "height": 800,
+      "scale": 1,
+      "gpu": 0,
+      "period_us": 16666,
+      "frame_time_ms": {
+        "mean": 0.173,
+        "p50": 0.128,
+        "p95": 0.52,
+        "p99": 0.86,
+        "max": 1.004,
+        "compose_p95": 0.433,
+        "copy_p95": 0.06,
+        "flush_submit_p95": 0.062
+      },
+      "dropped_frames": 1,
+      "active_intervals": 41,
+      "dropped_pct": 2.44,
+      "input_responses": 9,
+      "input_latency_ms": {
+        "p50": 23.813,
+        "p95": 33.431,
+        "p99": 33.549,
+        "max": 33.579
+      },
+      "bytes_per_frame": {
+        "composed_avg": 155002,
+        "composed_p95": 58880,
+        "sent_avg": 155002,
+        "sent_p95": 58880
+      },
+      "kernel_flushes": {
+        "count": 0,
+        "p50_ms": 0.0,
+        "p95_ms": 0.0,
+        "pixels_avg": 0
+      }
+    },
+    "window_drag": {
+      "frames": 5,
+      "width": 1280,
+      "height": 800,
+      "scale": 1,
+      "gpu": 0,
+      "period_us": 16666,
+      "frame_time_ms": {
+        "mean": 17.249,
+        "p50": 0.18,
+        "p95": 43.488,
+        "p99": 43.813,
+        "max": 43.894,
+        "compose_p95": 43.199,
+        "copy_p95": 0.276,
+        "flush_submit_p95": 0.053
+      },
+      "dropped_frames": 1,
+      "active_intervals": 3,
+      "dropped_pct": 33.33,
+      "input_responses": 36,
+      "input_latency_ms": {
+        "p50": 208.356,
+        "p95": 468.905,
+        "p99": 489.778,
+        "max": 489.783
+      },
+      "bytes_per_frame": {
+        "composed_avg": 1673728,
+        "composed_p95": 4096000,
+        "sent_avg": 1673728,
+        "sent_p95": 4096000
+      },
+      "kernel_flushes": {
+        "count": 0,
+        "p50_ms": 0.0,
+        "p95_ms": 0.0,
+        "pixels_avg": 0
+      }
+    },
+    "menu_open": {
+      "frames": 3,
+      "width": 1280,
+      "height": 800,
+      "scale": 1,
+      "gpu": 0,
+      "period_us": 16666,
+      "frame_time_ms": {
+        "mean": 15.116,
+        "p50": 0.486,
+        "p95": 40.256,
+        "p99": 43.791,
+        "max": 44.675,
+        "compose_p95": 39.807,
+        "copy_p95": 0.383,
+        "flush_submit_p95": 0.068
+      },
+      "dropped_frames": 1,
+      "active_intervals": 2,
+      "dropped_pct": 50.0,
+      "input_responses": 12,
+      "input_latency_ms": {
+        "p50": 247.606,
+        "p95": 433.493,
+        "p99": 433.507,
+        "max": 433.51
+      },
+      "bytes_per_frame": {
+        "composed_avg": 1404587,
+        "composed_p95": 3692288,
+        "sent_avg": 1404587,
+        "sent_p95": 3692288
+      },
+      "kernel_flushes": {
+        "count": 0,
+        "p50_ms": 0.0,
+        "p95_ms": 0.0,
+        "pixels_avg": 0
+      }
+    },
+    "dock_hover": {
+      "frames": 12,
+      "width": 1280,
+      "height": 800,
+      "scale": 1,
+      "gpu": 0,
+      "period_us": 16666,
+      "frame_time_ms": {
+        "mean": 3.815,
+        "p50": 2.22,
+        "p95": 13.804,
+        "p99": 23.423,
+        "max": 25.828,
+        "compose_p95": 13.196,
+        "copy_p95": 0.713,
+        "flush_submit_p95": 0.118
+      },
+      "dropped_frames": 10,
+      "active_intervals": 11,
+      "dropped_pct": 90.91,
+      "input_responses": 43,
+      "input_latency_ms": {
+        "p50": 66.358,
+        "p95": 214.432,
+        "p99": 237.015,
+        "max": 247.333
+      },
+      "bytes_per_frame": {
+        "composed_avg": 3086720,
+        "composed_p95": 4096000,
+        "sent_avg": 3086720,
+        "sent_p95": 4096000
+      },
+      "kernel_flushes": {
+        "count": 0,
+        "p50_ms": 0.0,
+        "p95_ms": 0.0,
+        "pixels_avg": 0
+      }
+    },
+    "scroll_apps": {
+      "frames": 4,
+      "width": 1280,
+      "height": 800,
+      "scale": 1,
+      "gpu": 0,
+      "period_us": 16666,
+      "frame_time_ms": {
+        "mean": 11.535,
+        "p50": 0.427,
+        "p95": 38.499,
+        "p99": 43.838,
+        "max": 45.173,
+        "compose_p95": 38.221,
+        "copy_p95": 0.214,
+        "flush_submit_p95": 0.261
+      },
+      "dropped_frames": 1,
+      "active_intervals": 2,
+      "dropped_pct": 50.0,
+      "input_responses": 21,
+      "input_latency_ms": {
+        "p50": 238.561,
+        "p95": 475.9,
+        "p99": 484.55,
+        "max": 486.713
+      },
+      "bytes_per_frame": {
+        "composed_avg": 1068160,
+        "composed_p95": 3490432,
+        "sent_avg": 1068160,
+        "sent_p95": 3490432
+      },
+      "kernel_flushes": {
+        "count": 0,
+        "p50_ms": 0.0,
+        "p95_ms": 0.0,
+        "pixels_avg": 0
+      }
+    }
+  }
+}
