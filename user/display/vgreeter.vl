@@ -276,7 +276,9 @@ class Greeter {
         }
         if (ch >= 32 && ch < 127 && this.password.len() < 120) {
             this.password.push(byte(ch));
-            let d = new anim.Spring(0.0, anim.spring_bouncy());
+            // A dot is there at once, at most of its size, and settles in a tenth of a second:
+            // what is typed must show in the next frame, not grow into it
+            let d = new anim.Spring(0.7, anim.spring_response(0.10, 0.90));
             if (this.reduce_motion) { d.snap(1.0); } else { d.set_target(1.0); }
             this.dots.push(d);
             this.message = "";
@@ -346,7 +348,7 @@ class Greeter {
         if (i == this.selected) { want = AVATAR; }
         let name = this.users[i].name;
         if (!this.sizes.contains(name)) {
-            this.sizes[name] = new anim.Spring(f64(want), anim.spring_smooth());
+            this.sizes[name] = new anim.Spring(f64(want), anim.spring_response(0.20, 0.92));
         }
         let sp = this.sizes[name];
         if (this.reduce_motion) { sp.snap(f64(want)); } else { sp.set_target(f64(want)); }
@@ -616,9 +618,10 @@ class Greeter {
             let cx = f64(row + i * (AVATAR + 40) + AVATAR / 2);
             let r = f64(size) / 2.0;
             let cy = f64(ay + AVATAR) - r;
-            let alpha = 255;
-            if (shown[i] != this.selected) { alpha = 150; }
-            alpha = int(f64(alpha) * ue);
+            // Brightness follows the size, so a change of user is one motion and not a jump
+            // in brightness followed by a slow change in size
+            let grown = clamp01(f64(size - AVATAR * 3 / 4) / f64(AVATAR / 4));
+            let alpha = int((150.0 + 105.0 * grown) * ue);
             c.disc(cx, cy + 2.0, r + 1.0, u32(0x000000), 50);
             let pic = this.picture(u.name, size * k);
             if (pic.len() > 0) {

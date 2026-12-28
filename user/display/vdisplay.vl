@@ -804,6 +804,9 @@ class Server {
     // Content that frosted panels changed since the last frame, kept apart from `damage`: it
     // does not change what is behind them
     let panel_damage: vector<Rect>;
+    // Parts drawn again only because a layer over everything changes (a fading screen of a
+    // session transition): what is under it has not changed, so frosted panels keep their blur
+    let overlay_damage: vector<Rect>;
     let panel_damage_win: vector<Window>;
     let fr_red: vector<int>;
     let fr_green: vector<int>;
@@ -2066,7 +2069,7 @@ class Server {
             } else {
                 tr.t += dt / tr.dur;
                 if (tr.t >= 1.0) { this.trans = nil; }
-                this.add_damage(full);
+                this.overlay_damage = [full];
             }
         }
         for p in this.desk.panels {
@@ -3373,7 +3376,13 @@ class Server {
             if (p.mapped && p.open_t > 0.0 && p.open_t < 1.0) {
                 p.open_t += dt / theme_s(theme.QUICK_MS);
                 if (p.open_t >= 1.0) { p.open_t = 1.0; }
-                this.add_damage(p.bounds());
+                // A frosted panel fades its content in over a blur that stays as it is
+                if (p.frosted()) {
+                    this.panel_damage.push(p.outer());
+                    this.panel_damage_win.push(p);
+                } else {
+                    this.add_damage(p.bounds());
+                }
             }
         }
         this.step_ghosts(dt);
@@ -3406,6 +3415,36 @@ class Server {
             quick.erase(qi);
             quick_win.erase(qi);
         }
+        if (this.gpu || this.overlay_damage.len() > 0 && this.no_frosted_panels()) {
+            for r in this.overlay_damage { this.add_damage(r); }
+            this.overlay_damage.clear();
+        }
+        // Frosted panels under the overlay: from their cache when nothing behind them changed,
+        // else the long way
+        let over_quick: vector<Rect> = [];
+        let over_win: vector<Window> = [];
+        if (this.overlay_damage.len() > 0) {
+            let screen = Rect(x: 0, y: 0, w: this.width, h: this.height);
+            for p in this.desk.panels {
+                if (!p.frosted()) { continue; }
+                let o = p.outer().intersect(screen);
+                if (o.empty()) { continue; }
+                let parts: vector<Rect> = [];
+                for r in this.overlay_damage {
+                    let x = r.intersect(o);
+                    if (!x.empty()) { parts.push(x); }
+                }
+                if (parts.len() == 0) { continue; }
+                if (this.backdrop_unchanged(p)) {
+                    for x in parts {
+                        over_quick.push(x);
+                        over_win.push(p);
+                    }
+                } else {
+                    this.add_damage(o);
+                }
+            }
+        }
         if (this.damage.len() > 0 && this.gpu) {
             let t0 = this.last_frame;
             for r in this.damage { this.compose(r); }
@@ -3418,7 +3457,7 @@ class Server {
             }
             this.damage.clear();
         }
-        if (this.damage.len() > 0 || quick.len() > 0) {
+        if (this.damage.len() > 0 || quick.len() > 0 || this.overlay_damage.len() > 0) {
             let w = this.width;
             let t0 = this.last_frame;
             // A frosted panel shows a blur of what is behind it, so all of it is drawn again when
@@ -3446,6 +3485,22 @@ class Server {
                 this.keep_backdrop(p, o);
                 this.compose_window(p, o);
             }
+            // The overlay's parts: the scene without frosted panels, then those from their cache
+            // (a panel the long way already drew is skipped: its parts are in damage)
+            for r in this.overlay_damage {
+                let covered = false;
+                for d in this.damage { if (d.covers(r)) { covered = true; } }
+                // A frosted panel from its cache that covers it all (the login screen) and has no
+                // window over it: the scene under it is not seen
+                for (let i = 0; i < over_quick.len(); i += 1) {
+                    if (over_quick[i].covers(r) && this.nothing_over(over_win[i], r)) { covered = true; }
+                }
+                if (!covered) { this.compose(r); }
+            }
+            for (let i = 0; i < over_quick.len(); i += 1) {
+                quick.push(over_quick[i]);
+                quick_win.push(over_win[i]);
+            }
             for (let i = 0; i < quick.len(); i += 1) {
                 let r = quick[i];
                 let p = quick_win[i];
@@ -3456,6 +3511,8 @@ class Server {
                 this.compose_window(p, r);
                 this.damage.push(r);
             }
+            for r in this.overlay_damage { this.add_damage(r); }
+            this.overlay_damage.clear();
             this.draw_ghosts();
             this.draw_switcher();
             this.draw_dnd();
@@ -3718,6 +3775,21 @@ class Server {
 
     // Draw what is in r into the back buffer. Parts of r that a window covers completely start
     // at that window, without the wallpaper and the windows below it.
+    // Whether no window or panel above p shows in r
+    func nothing_over(p: Window, r: Rect) -> bool {
+        let above = false;
+        for q in this.desk.panels {
+            if (q == p) { above = true; continue; }
+            if (above && q.mapped && !q.outer().intersect(r).empty()) { return false; }
+        }
+        return true;
+    }
+
+    func no_frosted_panels() -> bool {
+        for p in this.desk.panels { if (p.mapped && p.frosted()) { return false; } }
+        return true;
+    }
+
     // Whether a frosted panel's cached backdrop still holds: blurred at this glass level for
     // where the panel is, and nothing that changes this frame is near enough to show in the blur
     func backdrop_unchanged(p: Window) -> bool {
@@ -4491,7 +4563,9 @@ class Server {
     func set_wallpaper(path: string) {
         if (path == this.wallpaper_path) { return; }
         let had_wp = (this.wallpaper.len() == this.width * this.height && this.width > 0);
-        if (had_wp && !this.reduce_motion) {
+        // A splash or a session transition already fades the whole screen: no second fade under it
+        // (which would also blur the login screen's backdrop again every frame)
+        if (had_wp && !this.reduce_motion && !this.splash && this.trans == nil) {
             this.old_wallpaper = vector<u32>(this.wallpaper.len(), u32(0));
             this.old_wallpaper.span().copy_from(this.wallpaper.span());
             this.wp_fade = 0.0;

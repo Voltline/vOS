@@ -91,6 +91,19 @@ The baseline in this document will be the first `perf.py` run.
   and a slide, not a repaint. This is where the motion redesign the user asked for happens:
   stiffer springs, dots that appear at once, and a quicker choice of user.
 
+**Status (2026-12-28): G2 part 1 done.** The login screen's slow frames were blurs of a backdrop that had not changed:
+- A session transition (the splash fading out, a change of session) marked the whole screen as changed every frame. It now marks it as overlay damage: the scene is composed again under the fading layer, but frosted panels keep their cached blur.
+- A frosted panel's fade-in now redraws only its content over the cache.
+- No wallpaper crossfade runs under a splash or transition, since those already fade the whole screen.
+
+Coming in after boot, the frames went from P95 80 ms to 18.6 ms; only the first blur of the new wallpaper is left (one frame of about 140 ms).
+
+The motion redesign of the login screen, first part:
+- Typed dots show at once at 70 % of their size and settle in 0.1 s; they used to grow from nothing with a bounce.
+- A change of user is one stiffer spring (0.20 s), and a picture's brightness follows its size.
+
+Left for G2: blurring again only the changed part behind the menu bar and Dock, and the open, close and minimize animations as layer transforms where they still ask the client to draw.
+
 ### G3. Fewer copies
 
 - **vdisplay**: composes straight from the client's shared buffer, holding it until composing is
