@@ -324,6 +324,57 @@ static int test_disk_swap(void)
     return 0;
 }
 
+// A swap area holds committed pages too, so turning one on must raise the commitment limit:
+// map 8 MiB at a time until mmap gives up, with and without a swap area, and compare.
+#define COMMIT_CHUNK (8UL * 1024UL * 1024UL)
+#define COMMIT_SLOTS 192
+
+static size_t commit_chunks(void **slots, size_t max)
+{
+    size_t n = 0;
+    while (n < max) {
+        void *p = mmap(NULL, COMMIT_CHUNK, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) {
+            break;
+        }
+        slots[n++] = p;
+    }
+    return n;
+}
+
+static int test_commit_counts_swap(void)
+{
+    static void *slots[COMMIT_SLOTS];
+    size_t before = commit_chunks(slots, COMMIT_SLOTS);
+    for (size_t i = 0; i < before; i++) {
+        CHECK(munmap(slots[i], COMMIT_CHUNK) == 0);
+    }
+    // The limit has to be what stops it, not the array.
+    CHECK(before > 0 && before < COMMIT_SLOTS);
+
+    unlink(SWAP_FILE);
+    int fd = open(SWAP_FILE, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    CHECK(fd >= 0);
+    static uint8_t zero[64 * 1024];
+    memset(zero, 0, sizeof(zero));
+    for (size_t i = 0; i < (32UL * 1024UL * 1024UL) / sizeof(zero); i++) {
+        CHECK(write(fd, zero, sizeof(zero)) == (ssize_t)sizeof(zero));
+    }
+    close(fd);
+    CHECK(syscall(SYS_swapon, SWAP_FILE, 0) == 0);
+
+    size_t after = commit_chunks(slots, COMMIT_SLOTS);
+    for (size_t i = 0; i < after; i++) {
+        CHECK(munmap(slots[i], COMMIT_CHUNK) == 0);
+    }
+    printf("swap_test: commit %zu -> %zu chunks of 8 MiB with 32 MiB of swap\n", before, after);
+    CHECK(syscall(SYS_swapoff, SWAP_FILE) == 0);
+    unlink(SWAP_FILE);
+    CHECK(after >= before + 3);
+    return 0;
+}
+
 static int test_huge_split_reclaim(void)
 {
     const size_t bytes = 4UL * 1024UL * 1024UL;
@@ -388,6 +439,10 @@ int main(int argc, char **argv)
     if (test_disk_swap() != 0) {
         unlink(SWAP_FILE);
         unlink(BAD_SWAP);
+        return 1;
+    }
+    if (test_commit_counts_swap() != 0) {
+        unlink(SWAP_FILE);
         return 1;
     }
     if (test_huge_split_reclaim() != 0) {
