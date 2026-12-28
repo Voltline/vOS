@@ -52,7 +52,7 @@ pub class StoragePane extends rows.Pane {
     override func id() -> string { return "storage"; }
     override func title() -> string { return "Storage & Services"; }
     override func symbol() -> string { return "disk"; }
-    override func tint() -> u32 { return u32(0x8e8e93); }
+    override func tint() -> u32 { return u32(0x8e8e96); }
     override func keywords() -> string { return "disk space mount launchd daemon service start stop"; }
 
     override func setup() {

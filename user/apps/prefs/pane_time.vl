@@ -22,7 +22,7 @@ pub class TimePane extends rows.Pane {
     override func id() -> string { return "time"; }
     override func title() -> string { return "Date & Time"; }
     override func symbol() -> string { return "clock"; }
-    override func tint() -> u32 { return u32(0x0a84ff); }
+    override func tint() -> u32 { return u32(0x2474f5); }
     override func keywords() -> string { return "date time clock zone timezone ntp"; }
 
     override func setup() {

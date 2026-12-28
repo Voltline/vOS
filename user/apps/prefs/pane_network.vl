@@ -40,7 +40,7 @@ pub class NetworkPane extends rows.Pane {
     override func id() -> string { return "network"; }
     override func title() -> string { return "Network"; }
     override func symbol() -> string { return "globe"; }
-    override func tint() -> u32 { return u32(0x0a84ff); }
+    override func tint() -> u32 { return u32(0x2474f5); }
     override func keywords() -> string { return "ethernet ip address dhcp dns router internet wifi hostname"; }
 
     override func setup() {

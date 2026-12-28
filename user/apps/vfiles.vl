@@ -1121,7 +1121,9 @@ class FileManager {
         this.path_segs = [];
 
         let parts = this.cwd.split("/");
-        let segs_label: vector<string> = ["/"];
+        // The root is the disk, named like the system; segments are joined by chevrons, not
+        // slashes, so the root's "/" is not shown twice
+        let segs_label: vector<string> = ["vOS"];
         let segs_path: vector<string> = ["/"];
         let acc = "";
         for part in parts {
@@ -1136,22 +1138,24 @@ class FileManager {
         let ty = py + (PATHBAR_H - c.line_height(this.small)) / 2;
         for (let i = 0; i < segs_label.len(); i += 1) {
             if (i > 0) {
-                let sep_w = c.text_width(this.small, "/");
-                if (x + sep_w + 8 >= max_x) { break; }
-                let _ = c.text(this.small, x + 2, ty, COL_MUTED, 180, "/");
-                x += sep_w + 6;
+                if (x + 14 >= max_x) { break; }
+                let mx = f64(x) + 5.0;
+                let my = f64(py) + f64(PATHBAR_H) / 2.0;
+                c.line(mx - 1.5, my - 3.5, mx + 1.5, my, 1.3, COL_MUTED, 200);
+                c.line(mx + 1.5, my, mx - 1.5, my + 3.5, 1.3, COL_MUTED, 200);
+                x += 12;
             }
             let lbl = segs_label[i];
-            let lw = c.text_width(this.small, lbl) + 8;
+            let lw = c.text_width(this.small, lbl) + 16;
             if (x + lw > max_x) { break; }
             let is_last = (i == segs_label.len() - 1);
             let fg = COL_MUTED;
             if (is_last) { fg = COL_TEXT; }
             let rc = new Rect(x, py + 3, lw, PATHBAR_H - 6);
             if (is_last) {
-                c.round_rect(rc.x, rc.y, rc.w, rc.h, 4.0, u32(0xffffff), 220);
+                c.round_rect(rc.x, rc.y, rc.w, rc.h, theme.CAPSULE, u32(0xffffff), 220);
             }
-            let _ = c.text(this.small, x + 4, ty, fg, 255, lbl);
+            let _ = c.text(this.small, x + 8, ty, fg, 255, lbl);
             this.path_segs.push(new PathSeg(lbl, segs_path[i], rc));
             x += lw + 2;
         }

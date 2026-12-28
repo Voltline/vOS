@@ -3400,7 +3400,7 @@ class Server {
             for (let x = 0; x < lw; x += 1) {
                 let a = int((cov[y * lw + x] >> 8) & 255);
                 if (a == 0) { continue; }
-                let src = (u32(a) << 24) | scale_argb(u32(0x1d1d1f), a + (a >> 7));
+                let src = (u32(a) << 24) | scale_argb(u32(0x1a1a1e), a + (a >> 7));
                 let d = (ly + y) * sw.iw + lx + x;
                 sw.img[d] = over_argb(src, sw.img[d]);
             }
@@ -3824,7 +3824,7 @@ class Server {
             if (p.role == proto.ROLE_MENU || p.role == proto.ROLE_NOTIFICATION) { bevel = 12 * k; }
             unsafe {
                 gc_add_glass(i32(x0), i32(y0), i32(x1), i32(y1), corner_r, i32(bevel), i32(k), i32(card),
-                             i32(this.glass_level), i32(menubar));
+                             i32(this.panel_glass(p)), i32(menubar));
             }
             // The blur reaches this far into the scene around the plate
             let pad = 24 * k;
@@ -4059,10 +4059,10 @@ class Server {
     // empty when nothing behind it changed, or when it must be blurred whole
     func partial_frost_rect(p: Window) -> Rect {
         let none = Rect(x: 0, y: 0, w: 0, h: 0);
-        if (this.gpu || this.glass_level == GLASS_SOLID) { return none; }
+        if (this.gpu || this.panel_glass(p) == GLASS_SOLID) { return none; }
         let screen = Rect(x: 0, y: 0, w: this.width, h: this.height);
         let o = p.outer().intersect(screen);
-        if (o.empty() || p.fr_raw_level != this.glass_level || p.fr_level != this.glass_level) { return none; }
+        if (o.empty() || p.fr_raw_level != this.panel_glass(p) || p.fr_level != this.panel_glass(p)) { return none; }
         if (p.fr_rect.x != o.x || p.fr_rect.y != o.y || p.fr_rect.w != o.w || p.fr_rect.h != o.h) { return none; }
         if (p.fr_raw.len() != p.fr_raw_rect.w * p.fr_raw_rect.h || !p.fr_raw_rect.covers(o)) { return none; }
         // Panels below it are part of what it blurs: those must not have changed
@@ -4074,9 +4074,9 @@ class Server {
         let reach = 18 * k;
         let d = 4 * k;
         let passes = 3;
-        if (this.glass_level != GLASS_FROSTED) { reach = 4 * k; d = 2 * k; passes = 1; }
+        if (this.panel_glass(p) != GLASS_FROSTED) { reach = 4 * k; d = 2 * k; passes = 1; }
         let pad = passes * reach + 2 * d;
-        if (this.glass_level == GLASS_LIQUID) { pad += 26 * k; }
+        if (this.panel_glass(p) == GLASS_LIQUID) { pad += 26 * k; }
         let changed = none;
         for r in this.damage {
             let x = r.intersect(p.fr_raw_rect);
@@ -4133,7 +4133,7 @@ class Server {
     // Whether a frosted panel's cached backdrop still holds: blurred at this glass level for
     // where the panel is, and nothing that changes this frame is near enough to show in the blur
     func backdrop_unchanged(p: Window) -> bool {
-        if (p.fr_level != this.glass_level || p.fr_cache.len() == 0) { return false; }
+        if (p.fr_level != this.panel_glass(p) || p.fr_cache.len() == 0) { return false; }
         let o = p.outer().intersect(Rect(x: 0, y: 0, w: this.width, h: this.height));
         if (o.x != p.fr_rect.x || o.y != p.fr_rect.y || o.w != p.fr_rect.w || o.h != p.fr_rect.h) { return false; }
         let m = 32 * this.m.scale;
@@ -4160,7 +4160,7 @@ class Server {
             p.fr_cache.span((y - o.y) * o.w, o.w).copy_from(this.back.span(y * w + o.x, o.w));
         }
         p.fr_rect = o;
-        p.fr_level = this.glass_level;
+        p.fr_level = this.panel_glass(p);
     }
 
     func compose(r: Rect) {
@@ -4237,6 +4237,17 @@ class Server {
     // are never touched and outer corners retain exact 256-level anti-aliased coverage.
     // The glass plate of a translucent panel: left, top, right and bottom (exclusive) in pixels,
     // and the corner radius (0 for the square menu bar)
+    // The glass under a panel. Menus and banners carry text over whatever is behind them, so
+    // they are never clearer than frosted: a sharp backdrop would show the text under the menu
+    // through it.
+    func panel_glass(p: Window) -> int {
+        let lvl = this.glass_level;
+        if ((p.role == proto.ROLE_MENU || p.role == proto.ROLE_NOTIFICATION) && lvl > GLASS_FROSTED) {
+            return GLASS_FROSTED;
+        }
+        return lvl;
+    }
+
     func glass_box(p: Window) -> (int, int, int, int, f64) {
         let k = this.m.scale;
         let cr = p.content();
@@ -4251,7 +4262,10 @@ class Server {
             let lift = settings.dock_lift(this.dock_size) * k;
             top_y = cr.y + max(0, p.height - plate_h - lift);
             bot_y_excl = cr.y + p.height - lift;
-            r_want = f64(plate_h) * 0.30 * 1.8;
+            // vshell's DOCK_CORNER: the corner reaches just under half the plate's height, so the
+            // glass and vshell's plate on it are the same G2 shape (half or more would make vshell
+            // draw a round-ended capsule over a squarer glass)
+            r_want = f64(plate_h) * 0.27 * 1.8;
         } else if (p.role == proto.ROLE_MENU) {
             r_want = theme.CORNER_OUTER * 1.8 * f64(k);
         } else if (p.role == proto.ROLE_NOTIFICATION) {
@@ -4271,7 +4285,7 @@ class Server {
     }
 
     func frost(p: Window, o_in: Rect) {
-        let lvl = this.glass_level;
+        let lvl = this.panel_glass(p);
         let k = this.m.scale;
         let w = this.width;
         let h = this.height;
@@ -4467,6 +4481,19 @@ class Server {
                             cov = int((dist_in + 0.5) * 256.0 + 0.5);
                             if (cov <= 0) { continue; }
                             if (cov > 256) { cov = 256; }
+                        }
+                        else {
+                            // Deeper in, measure along concentric levels, so the bevel's inner
+                            // edge follows the plate's corner
+                            let sxn = 1.0;
+                            if (dx_l < dx_r) { sxn = -1.0; }
+                            let syn = 1.0;
+                            if (dy_top < dy_bot) { syn = -1.0; }
+                            let mx = 0.0;
+                            let my = 0.0;
+                            dist_in, mx, my = concentric_depth(f64(min(dx_l, dx_r)) + 0.5, f64(min(dy_top, dy_bot)) + 0.5, corner_r, bevel_f);
+                            nx = mx * sxn;
+                            ny = my * syn;
                         }
                     } else if (in_y_bevel || dx_l < bevel_i || dx_r < bevel_i) {
                         let m = min(min(dx_l, dx_r), min(dy_top, dy_bot));
@@ -5015,6 +5042,50 @@ class Server {
 // Sorts pairs [a0, b0, a1, b1, ...] by start and merges overlapping ones, in place
 // Distance inside (>= 0 inside, < 0 outside) and unit outward normal for a rounded rectangle
 // whose corners are G2 cubic superellipses (|u|^3 + |v|^3 = 1), matching paint.vl exactly.
+// How deep a point lies inside a plate with G2 corners of reach r, measured along concentric
+// levels: the outline d in from the edge has corners of reach r - 1.66 d, Lucid's rule for nested
+// corners, so a band of constant depth (the glass's bevel) has an inner edge whose corner follows
+// the outer one. ex and ey are the distances to the nearer vertical and horizontal edges; the
+// answer is at most maxd. Also the outward normal's magnitudes along x and y.
+func concentric_depth(ex: f64, ey: f64, r: f64, maxd: f64) -> (f64, f64, f64) {
+    if (concentric_inside(ex, ey, r, maxd)) { return maxd, 0.0, 0.0; }
+    let lo = 0.0;
+    let hi = maxd;
+    for (let i = 0; i < 12; i += 1) {
+        let mid = (lo + hi) * 0.5;
+        if (concentric_inside(ex, ey, r, mid)) { lo = mid; } else { hi = mid; }
+    }
+    let rd = r - 1.66 * lo;
+    if (rd < 0.01) {
+        if (ex < ey) { return lo, 1.0, 0.0; }
+        return lo, 0.0, 1.0;
+    }
+    let c = lo + rd;
+    let u = fmax(0.0, c - ex) / rd;
+    let v = fmax(0.0, c - ey) / rd;
+    if (u <= 0.0 && v <= 0.0) {
+        if (ex < ey) { return lo, 1.0, 0.0; }
+        return lo, 0.0, 1.0;
+    }
+    let g = 0.0;
+    unsafe { g = sqrt(u * u * u * u + v * v * v * v); }
+    return lo, u * u / g, v * v / g;
+}
+
+func fmin(a: f64, b: f64) -> f64 { if (a < b) { return a; } return b; }
+
+func fmax(a: f64, b: f64) -> f64 { if (a > b) { return a; } return b; }
+
+func concentric_inside(ex: f64, ey: f64, r: f64, d: f64) -> bool {
+    if (ex < d || ey < d) { return false; }
+    let rd = r - 1.66 * d;
+    if (rd < 0.01) { return true; }
+    let c = d + rd;
+    let u = fmax(0.0, c - ex) / rd;
+    let v = fmax(0.0, c - ey) / rd;
+    return u * u * u + v * v * v <= 1.0;
+}
+
 func superellipse_dist(px: f64, py: f64, x0: f64, y0: f64, x1: f64, y1: f64, r: f64) -> (f64, f64, f64) {
     let dx = 0.0;
     let sx = 0.0;
@@ -5080,6 +5151,9 @@ func merge_spans(s: vector<int>) {
 func fill_rr(img: vector<u32>, iw: int, ih: int, x0: int, y0: int, w: int, h: int, r: f64, color: u32, a: int) {
     let rr = r;
     let half = f64(min(w, h)) / 2.0;
+    // Asked for a capsule: round ends, as paint.vl draws them (superellipse corners meeting in
+    // the middle would look flat)
+    let capsule = rr >= half && w != h;
     if (rr > half) { rr = half; }
     let fx0 = f64(x0);
     let fy0 = f64(y0);
@@ -5088,6 +5162,7 @@ func fill_rr(img: vector<u32>, iw: int, ih: int, x0: int, y0: int, w: int, h: in
     for (let y = max(0, y0); y < min(ih, y0 + h); y += 1) {
         for (let x = max(0, x0); x < min(iw, x0 + w); x += 1) {
             let d, _nx, _ny = superellipse_dist(f64(x) + 0.5, f64(y) + 0.5, fx0, fy0, fx1, fy1, rr);
+            if (capsule) { d = stadium_dist(f64(x) + 0.5, f64(y) + 0.5, fx0, fy0, fx1, fy1); }
             let cov = d + 0.5;
             if (cov <= 0.0) { continue; }
             if (cov > 1.0) { cov = 1.0; }
@@ -5096,6 +5171,21 @@ func fill_rr(img: vector<u32>, iw: int, ih: int, x0: int, y0: int, w: int, h: in
             img[y * iw + x] = over_argb(src, img[y * iw + x]);
         }
     }
+}
+
+// How far inside a capsule (round ends along its longer side) a point lies
+func stadium_dist(px: f64, py: f64, x0: f64, y0: f64, x1: f64, y1: f64) -> f64 {
+    let w = x1 - x0;
+    let h = y1 - y0;
+    let r = h / 2.0;
+    if (h > w) { r = w / 2.0; }
+    let cx = fmax(x0 + r, fmin(px, x1 - r));
+    let cy = fmax(y0 + r, fmin(py, y1 - r));
+    let dx = px - cx;
+    let dy = py - cy;
+    let d = 0.0;
+    unsafe { d = sqrt(dx * dx + dy * dy); }
+    return r - d;
 }
 
 // Premultiplied ARGB times k / 256

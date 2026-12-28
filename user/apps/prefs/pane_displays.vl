@@ -48,7 +48,7 @@ pub class DisplaysPane extends rows.Pane {
     override func id() -> string { return "displays"; }
     override func title() -> string { return "Displays"; }
     override func symbol() -> string { return "display"; }
-    override func tint() -> u32 { return u32(0x0a84ff); }
+    override func tint() -> u32 { return u32(0x2474f5); }
     override func keywords() -> string { return "display screen resolution scale retina hidpi gpu compositor monitor night colour color warm shift"; }
 
     override func setup() {

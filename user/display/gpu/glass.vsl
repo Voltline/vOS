@@ -64,6 +64,32 @@ func fs_main() -> vec4 {
         let sy: f32 = 1.0;
         if (dt < db) { sy = -1.0; }
         n = vec2(u * u / g * sx, v * v / g * sy);
+        if (dist > 0.5) {
+            // Deeper in, measure along concentric levels (the outline d in has corners of reach
+            // r - 1.66 d), so the bevel's inner edge follows the plate's corner
+            let ex: f32 = min(dl, dr);
+            let ey: f32 = min(dt, db);
+            let lo: f32 = 0.0;
+            let hi: f32 = max(Glass.shape.y, 1.0);
+            for (let i: i32 = 0; i < 12; i = i + 1) {
+                let mid: f32 = (lo + hi) * 0.5;
+                let rd: f32 = r - 1.66 * mid;
+                let ins: f32 = 1.0;
+                if (ex < mid || ey < mid) { ins = 0.0; }
+                if (ins > 0.5 && rd > 0.01) {
+                    let cu: f32 = max(mid + rd - ex, 0.0) / rd;
+                    let cv: f32 = max(mid + rd - ey, 0.0) / rd;
+                    if (cu * cu * cu + cv * cv * cv > 1.0) { ins = 0.0; }
+                }
+                if (ins > 0.5) { lo = mid; } else { hi = mid; }
+            }
+            dist = lo;
+            let rl: f32 = max(r - 1.66 * lo, 0.01);
+            let lu: f32 = max(lo + rl - ex, 0.0) / rl;
+            let lv: f32 = max(lo + rl - ey, 0.0) / rl;
+            let lg: f32 = sqrt(lu * lu * lu * lu + lv * lv * lv * lv);
+            if (lg > 0.0001) { n = vec2(lu * lu / lg * sx, lv * lv / lg * sy); }
+        }
     }
     if (card < 0.5) {
         dist = db;

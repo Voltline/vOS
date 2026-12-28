@@ -35,7 +35,7 @@ pub class LockScreenPane extends rows.Pane {
     override func id() -> string { return "lockscreen"; }
     override func title() -> string { return "Lock Screen & Login"; }
     override func symbol() -> string { return "lock"; }
-    override func tint() -> u32 { return u32(0x1d1d1f); }
+    override func tint() -> u32 { return u32(0x1a1a1e); }
     override func keywords() -> string { return "login password lock sleep automatic autologin greeter"; }
 
     override func setup() {

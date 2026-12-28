@@ -18,7 +18,7 @@ pub class KeyboardPane extends rows.Pane {
     override func id() -> string { return "keyboard"; }
     override func title() -> string { return "Keyboard"; }
     override func symbol() -> string { return "keyboard"; }
-    override func tint() -> u32 { return u32(0x8e8e93); }
+    override func tint() -> u32 { return u32(0x8e8e96); }
     override func keywords() -> string { return "key repeat delay shortcuts typing layout input source language"; }
 
     override func setup() {

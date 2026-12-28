@@ -251,7 +251,7 @@ pub class Pane {
     func id() -> string { return ""; }           // for --pane and searching
     func title() -> string { return ""; }
     func symbol() -> string { return "gear"; }   // a name in /usr/share/vos/icons/symbols
-    func tint() -> u32 { return u32(0x8e8e93); } // the colour of its sidebar tile
+    func tint() -> u32 { return u32(0x8e8e96); } // the colour of its sidebar tile
     func keywords() -> string { return ""; }     // words that find it in the search field
     func setup() { }                             // once, with ctx set: make its states
     func shown() { }                             // each time it is chosen

@@ -17,8 +17,9 @@ import menu;
 extern "C" func vd_pty_spawn(program: string, rows: i32, cols: i32, pid: rawptr<i32>) -> i32;
 extern "C" func vd_pty_resize(master: i32, rows: i32, cols: i32) -> i32;
 extern "C" func waitpid(pid: i32, status: rawptr<i32>, options: i32) -> i32;
+extern "C" func sqrt(x: f64) -> f64;
 
-const PAD = 4;
+const PAD = 10;
 
 // The menus vterm shows in the menu bar
 const MENU_NEW_WINDOW = 1;
@@ -27,12 +28,13 @@ const MENU_PASTE = 3;
 const MENU_CLEAR = 4;           // the context menu's own items
 const MENU_RESET = 5;
 const MENUS = "Shell\tNew Window\t1\nEdit\tCopy\t2\nEdit\tPaste\t3";
-const FG = 0xd8d8d8;
-const BG = 0x1c1f24;
-const CURSOR = 0xd8d8d8;
-const SELECTION = 0x3a5f8f;
-const SCROLLBAR = 0x7a8290;
-const DROP_RING = 0x3b8eea;     // around the window while a drop would land here
+// Lucid's dark greys, neutral, and its accent colours made light enough for a dark background
+const FG = 0xe4e4e8;
+const BG = 0x1c1c1f;
+const CURSOR = 0xc9c9cf;
+const SELECTION = 0x2e4a79;     // the dark accent 4a8eff at 40%
+const SCROLLBAR = 0x8e8e96;
+const DROP_RING = 0x4a8eff;     // around the window while a drop would land here
 const CLICK_NS = 400000000;     // Clicks closer than this make a double or triple click
 const WHEEL_LINES = 3;
 
@@ -47,10 +49,18 @@ func is_modifier(code: int) -> bool {
            code == 58 || code == 125 || code == 126;
 }
 
+// c over under, a of 255 of it
+func blend_px(under: u32, c: u32, a: int) -> u32 {
+    let r = (int((c >> 16) & u32(0xff)) * a + int((under >> 16) & u32(0xff)) * (255 - a)) / 255;
+    let g = (int((c >> 8) & u32(0xff)) * a + int((under >> 8) & u32(0xff)) * (255 - a)) / 255;
+    let b = (int(c & u32(0xff)) * a + int(under & u32(0xff)) * (255 - a)) / 255;
+    return u32((r << 16) | (g << 8) | b);
+}
+
 func palette() -> vector<u32> {
     let p: vector<u32> = [
-        u32(0x1c1f24), u32(0xcd3131), u32(0x0dbc79), u32(0xe5e510), u32(0x2472c8), u32(0xbc3fbc), u32(0x11a8cd), u32(0xe5e5e5),
-        u32(0x666666), u32(0xf14c4c), u32(0x23d18b), u32(0xf5f543), u32(0x3b8eea), u32(0xd670d6), u32(0x29b8db), u32(0xffffff)];
+        u32(0x1c1c1f), u32(0xf0605a), u32(0x3cc463), u32(0xf5a524), u32(0x4a8eff), u32(0xa48bff), u32(0x2fbfcc), u32(0xe4e4e8),
+        u32(0x6b6b73), u32(0xff7b75), u32(0x5ad87e), u32(0xffc04d), u32(0x74a8ff), u32(0xbba6ff), u32(0x5fd6e0), u32(0xffffff)];
     let levels: vector<int> = [0, 95, 135, 175, 215, 255];
     for (let i = 0; i < 216; i += 1) {
         p.push(u32((levels[i / 36] << 16) | (levels[(i / 6) % 6] << 8) | levels[i % 6]));
@@ -156,7 +166,7 @@ class Vterm {
         this.win.damage_rect(w - r, 0, r, h);
     }
 
-    // A thin bar in the right margin while the view is scrolled back
+    // A thin capsule in the right margin while the view is scrolled back
     func draw_scrollbar(px: vector<u32>, w: int, h: int) {
         let t = this.t;
         let total = t.history_count + t.rows;
@@ -164,10 +174,28 @@ class Vterm {
         let size = max(8, track * t.rows / total);
         let first = t.history_count - this.view;   // The top visible line
         let top = this.pad + (track - size) * first / max(1, total - t.rows);
-        let x = w - this.pad + 1;
-        if (x + 2 > w) { return; }
-        for (let y = top; y < top + size && y < h; y += 1) { px.span(y * w + x, 2).fill(u32(SCROLLBAR)); }
-        this.win.damage_rect(x, 0, 2, h);
+        let bw = max(2, this.pad / 2);
+        let x = w - this.pad + (this.pad - bw) / 2;
+        if (x + bw > w) { return; }
+        let half = f64(bw) / 2.0;
+        let cx = f64(x) + half;
+        for (let y = top; y < top + size && y < h; y += 1) {
+            for (let i = 0; i < bw; i += 1) {
+                // Round ends: how far the pixel is inside the capsule, as coverage
+                let py = f64(y) + 0.5;
+                let qx = f64(x + i) + 0.5 - cx;
+                let qy = 0.0;
+                if (py < f64(top) + half) { qy = f64(top) + half - py; }
+                else if (py > f64(top + size) - half) { qy = py - (f64(top + size) - half); }
+                let d = 0.0;
+                unsafe { d = sqrt(qx * qx + qy * qy); }
+                let cov = half - d + 0.5;
+                if (cov <= 0.0) { continue; }
+                if (cov > 1.0) { cov = 1.0; }
+                px[y * w + x + i] = blend_px(px[y * w + x + i], u32(SCROLLBAR), int(cov * 200.0));
+            }
+        }
+        this.win.damage_rect(x, 0, bw, h);
     }
 
     func draw_row(px: vector<u32>, w: int, h: int, y: int) {

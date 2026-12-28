@@ -125,7 +125,7 @@ pub class UsersPane extends rows.Pane {
     override func id() -> string { return "users"; }
     override func title() -> string { return "Users & Groups"; }
     override func symbol() -> string { return "users"; }
-    override func tint() -> u32 { return u32(0x0a84ff); }
+    override func tint() -> u32 { return u32(0x2474f5); }
     override func keywords() -> string { return "user account password login name picture admin"; }
 
     override func setup() {

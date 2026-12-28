@@ -993,7 +993,7 @@ def greeter_login(_port: int) -> str:
 def vt_check(_port: int) -> str:
     """vterm shows the red block its program printed, and passes typed keys to the program."""
     def red(at):
-        return sum(at(x, y) == "cd3131" for x in range(0, 1280, 4) for y in range(0, 800, 4))
+        return sum(at(x, y) == "f0605a" for x in range(0, 1280, 4) for y in range(0, 800, 4))
     at = _screen_until(lambda at: red(at) > 40)
     shown = "red" if red(at) > 40 else f"missing:{red(at)}"
     _type("vterm-in\n")
@@ -1019,7 +1019,7 @@ def cube_check(_port: int) -> str:
 def htop_check(_port: int) -> str:
     """htop in vterm draws its function bar in colour (black on cyan), so ncurses has colour pairs."""
     def cyan(at):
-        return sum(at(x, y) == "11a8cd" for x in range(0, 1280, 2) for y in range(0, 800, 4))
+        return sum(at(x, y) == "2fbfcc" for x in range(0, 1280, 2) for y in range(0, 800, 4))
     at = _screen_until(lambda at: cyan(at) > 300)
     shown = "colour" if cyan(at) > 300 else f"missing:{cyan(at)}"
     return f"echo HTOP={shown}; kill $!; wait $! 2>/dev/null; " \
@@ -1036,11 +1036,11 @@ def _wheel_up(steps: int) -> None:
 def sb_check(_port: int) -> str:
     """Scrollback, selection, and the clipboard: wheel up, double-click a number that is only in
     the scrollback (the screen shows 78-100), and paste it with the middle button into cat."""
-    bg = "1c1f24"
+    bg = "1c1c1f"
 
     def corner(at):
         """The top left of the terminal's background, or None while htop's window still shows."""
-        if any(at(x, y) == "11a8cd" for x in range(0, 1280, 8) for y in range(0, 800, 8)):
+        if any(at(x, y) == "2fbfcc" for x in range(0, 1280, 8) for y in range(0, 800, 8)):
             return None
         for y in range(0, 800, 4):
             xs = [x for x in range(0, 1280, 4) if at(x, y) == bg]

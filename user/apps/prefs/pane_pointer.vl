@@ -16,7 +16,7 @@ pub class PointerPane extends rows.Pane {
     override func id() -> string { return "pointer"; }
     override func title() -> string { return "Mouse & Trackpad"; }
     override func symbol() -> string { return "mouse"; }
-    override func tint() -> u32 { return u32(0x8e8e93); }
+    override func tint() -> u32 { return u32(0x8e8e96); }
     override func keywords() -> string {
         return "mouse trackpad scroll natural direction pointer speed tracking acceleration primary button left handed double click";
     }

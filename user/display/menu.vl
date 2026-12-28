@@ -147,7 +147,7 @@ pub class ContextMenu {
         c.scale = k;
         c.clear(0);
         c.round_rect(0, 0, this.width, this.height, theme.CORNER_OUTER, u32(0x000000), 26);
-        c.round_rect(1, 1, this.width - 2, this.height - 2, theme.concentric(theme.CORNER_OUTER, 1.0), u32(0xf6f6f8), 188);
+        c.round_rect(1, 1, this.width - 2, this.height - 2, theme.concentric(theme.CORNER_OUTER, 1.0), u32(0xf6f6f8), 214);
         let y = PAD;
         let lh = c.line_height(this.font);
         for (let i = 0; i < this.items.len(); i += 1) {
