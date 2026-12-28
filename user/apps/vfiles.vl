@@ -15,6 +15,7 @@ import menu;
 import vicon;
 import vector;
 import image;
+import settings;
 
 const CTX_OPEN      = 1;
 const CTX_OPEN_EDIT = 2;
@@ -54,7 +55,7 @@ const LIST_HDR_H = 24;
 const ROW_H = 26;
 const ICON_CELL_W = 96;
 const ICON_CELL_H = 88;
-const DBLCLICK_MS: i64 = 450;
+const DBLCLICK_MS: i64 = 400;
 
 // Evdev key codes
 const KEY_ESC = 1;
@@ -398,6 +399,7 @@ class FileManager {
     let status_note: string;
     let last_click_idx: int;
     let last_click_ms: i64;
+    let dblclick_ms: i64;
     let btn_back: Rect;
     let btn_fwd: Rect;
     let btn_up: Rect;
@@ -1482,7 +1484,7 @@ class FileManager {
             return true;
         }
         let now = std.clock_ms();
-        if (idx == this.last_click_idx && now - this.last_click_ms <= DBLCLICK_MS) {
+        if (idx == this.last_click_idx && now - this.last_click_ms <= this.dblclick_ms) {
             this.last_click_idx = -1;
             this.open_entry(idx);
         } else {
@@ -1672,6 +1674,10 @@ func start() -> error {
     fm.status_note = "";
     fm.last_click_idx = -1;
     fm.last_click_ms = 0;
+    let fm_home = os.env("HOME");
+    let fm_conf = settings.load(fm_home);
+    fm.dblclick_ms = i64(settings.double_click_ms(fm_conf));
+    if (fm.dblclick_ms <= i64(0)) { fm.dblclick_ms = DBLCLICK_MS; }
     fm.path_segs = [];
     fm.hdr_name = new Rect(0, 0, 0, 0);
     fm.hdr_size = new Rect(0, 0, 0, 0);
