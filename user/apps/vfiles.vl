@@ -16,6 +16,7 @@ import vicon;
 import vector;
 import image;
 import settings;
+import theme;
 
 const CTX_OPEN      = 1;
 const CTX_OPEN_EDIT = 2;
@@ -70,17 +71,17 @@ const KEY_RIGHT = 106;
 const KEY_DOWN = 108;
 
 // Palette
-const COL_SIDEBAR: u32 = 0xeceef2;
-const COL_TOOLBAR: u32 = 0xf7f7f9;
+const COL_SIDEBAR: u32 = 0xe8e8ec;
+const COL_TOOLBAR: u32 = 0xf6f6f8;
 const COL_CONTENT: u32 = 0xffffff;
-const COL_ALT_ROW: u32 = 0xf6f7fa;
-const COL_BORDER: u32 = 0xd8dbe2;
-const COL_TEXT: u32 = 0x1d1d1f;
-const COL_MUTED: u32 = 0x6e737c;
-const COL_ACCENT: u32 = 0x0a6eff;
-const COL_ACCENT_SOFT: u32 = 0xdce8fc;
-const COL_BTN: u32 = 0xe7eaf0;
-const COL_BTN_ON: u32 = 0xd4e4fd;
+const COL_ALT_ROW: u32 = 0xf7f7f9;
+const COL_BORDER: u32 = 0xdedee3;
+const COL_TEXT: u32 = 0x1a1a1e;
+const COL_MUTED: u32 = 0x5c5c66;
+const COL_ACCENT: u32 = 0x2474f5;
+const COL_ACCENT_SOFT: u32 = 0xd8e6fd;
+const COL_BTN: u32 = 0xe8e8ec;
+const COL_BTN_ON: u32 = 0xd3e3fd;
 const COL_FOLDER_TOP: u32 = 0x6cb8ff;
 const COL_FOLDER_BOT: u32 = 0x2f86eb;
 const COL_IMAGE_TOP: u32 = 0x62d2a2;
@@ -873,7 +874,7 @@ class FileManager {
         let lbl = trunc_text(c, this.small, e.name, w - 14);
         let tw = c.text_width(this.small, lbl);
         let tx = (w - tw) / 2;
-        c.round_rect(tx - 5, 50, tw + 10, 18, 5.0, COL_ACCENT, 255);
+        c.round_rect(tx - 5, 50, tw + 10, 18, theme.CAPSULE, COL_ACCENT, 255);
         let _ = c.text(this.small, tx, 50 + (18 - c.line_height(this.small)) / 2, u32(0xffffff), 255, lbl);
         let drag = new display.Drag(proto.DND_COPY | proto.DND_MOVE)
             .offer("text/uri-list", display.uri_list([e.path]))
@@ -1032,8 +1033,8 @@ class FileManager {
         let bg = COL_BTN;
         let fg = COL_TEXT;
         if (active) { bg = COL_BTN_ON; fg = COL_ACCENT; }
-        if (!enabled) { fg = u32(0xa5aab4); }
-        c.round_rect(rc.x, rc.y, rc.w, rc.h, 6.0, bg, 255);
+        if (!enabled) { fg = u32(0x8e8e96); }
+        c.round_rect(rc.x, rc.y, rc.w, rc.h, theme.CAPSULE, bg, 255);
         let argb = u32(0xff000000) | fg;
         if (!this.draw_sym(c, sym, rc.x + (rc.w - 15) / 2, rc.y + (rc.h - 15) / 2, 15, argb)) {
             let tx = rc.x + (rc.w - c.text_width(this.medium, fallback)) / 2;
@@ -1051,10 +1052,10 @@ class FileManager {
             let fav = this.favorites[i];
             let active = this.cwd == fav.path;
             if (i == this.drop_fav) {
-                c.round_rect(6, y - 2, SIDEBAR_W - 12, 30, 7.0, COL_ACCENT, 255);
+                c.round_rect(6, y - 2, SIDEBAR_W - 12, 30, theme.concentric(theme.CORNER_INNER, -2.0), COL_ACCENT, 255);
             }
             if (active || i == this.drop_fav) {
-                c.round_rect(8, y, SIDEBAR_W - 16, 26, 6.0, COL_ACCENT_SOFT, 255);
+                c.round_rect(8, y, SIDEBAR_W - 16, 26, theme.CORNER_INNER, COL_ACCENT_SOFT, 255);
             }
             let fg = COL_TEXT;
             let dot = COL_MUTED;
@@ -1086,15 +1087,16 @@ class FileManager {
         let mid_max = imax(40, this.btn_view.x - mid_x - 10);
         if (this.search_active) {
             let box_w = imax(60, mid_max);
-            c.round_rect(mid_x, 8, box_w, 24, 6.0, u32(0xffffff), 255);
-            c.round_rect(mid_x, 8, box_w, 1, 0.0, COL_ACCENT, 180);
-            c.round_rect(mid_x, 31, box_w, 1, 0.0, COL_ACCENT, 180);
-            let _ = this.draw_sym(c, "search", mid_x + 6, 13, 13, u32(0xff6e737c));
+            // A capsule field with a two-point accent ring, the field concentric inside it
+            let fr = theme.capsule(24.0);
+            c.round_rect(mid_x, 8, box_w, 24, fr, COL_ACCENT, 255);
+            c.round_rect(mid_x + 2, 10, box_w - 4, 20, theme.concentric(fr, 2.0), u32(0xffffff), 255);
+            let _ = this.draw_sym(c, "search", mid_x + 9, 13, 13, u32(0xff5c5c66));
             let sshow = this.search_query;
             let sfg = COL_TEXT;
             if (sshow.len() == 0) { sshow = "Search..."; sfg = COL_MUTED; }
             let ty = 8 + (24 - c.line_height(this.small)) / 2;
-            let _ = c.text(this.small, mid_x + 24, ty, sfg, 255, trunc_text(c, this.small, sshow, box_w - 30));
+            let _ = c.text(this.small, mid_x + 27, ty, sfg, 255, trunc_text(c, this.small, sshow, box_w - 36));
         } else {
             let title = base_name(this.cwd);
             if (title == "/") { title = "/"; }
@@ -1114,7 +1116,7 @@ class FileManager {
 
     func draw_pathbar(c: paint.Canvas, w: int) {
         let py = TOOLBAR_H;
-        c.round_rect(SIDEBAR_W, py, w - SIDEBAR_W, PATHBAR_H, 0.0, u32(0xf2f3f6), 255);
+        c.round_rect(SIDEBAR_W, py, w - SIDEBAR_W, PATHBAR_H, 0.0, u32(0xf3f3f5), 255);
         c.round_rect(SIDEBAR_W, py + PATHBAR_H - 1, w - SIDEBAR_W, 1, 0.0, COL_BORDER, 255);
         this.path_segs = [];
 
@@ -1182,13 +1184,13 @@ class FileManager {
                 let e = this.entries[i];
                 let sel = i == this.selected;
                 if (sel) {
-                    c.round_rect(cx + 6, row_y + 1, cw - 12, ROW_H - 2, 5.0, COL_ACCENT, 255);
+                    c.round_rect(cx + 6, row_y + 1, cw - 12, ROW_H - 2, theme.CORNER_INNER, COL_ACCENT, 255);
                 } else if (i % 2 == 1) {
                     c.round_rect(cx, row_y, cw, ROW_H, 0.0, COL_ALT_ROW, 255);
                 }
                 if (i == this.drop_idx) {
-                    c.round_rect(cx + 4, row_y, cw - 8, ROW_H, 6.0, COL_ACCENT, 255);
-                    c.round_rect(cx + 6, row_y + 2, cw - 12, ROW_H - 4, 5.0, COL_ACCENT_SOFT, 255);
+                    c.round_rect(cx + 4, row_y, cw - 8, ROW_H, theme.concentric(theme.CORNER_INNER, -2.0), COL_ACCENT, 255);
+                    c.round_rect(cx + 6, row_y + 2, cw - 12, ROW_H - 4, theme.CORNER_INNER, COL_ACCENT_SOFT, 255);
                 }
                 let fg = COL_TEXT;
                 let mg = COL_MUTED;
@@ -1208,7 +1210,7 @@ class FileManager {
         }
 
         // Column header drawn over scrolled rows
-        c.round_rect(cx, cy, cw, LIST_HDR_H, 0.0, u32(0xfafbfc), 255);
+        c.round_rect(cx, cy, cw, LIST_HDR_H, 0.0, u32(0xfafafb), 255);
         c.round_rect(cx, cy + LIST_HDR_H - 1, cw, 1, 0.0, COL_BORDER, 255);
         let hy = cy + (LIST_HDR_H - c.line_height(this.small)) / 2;
         let chev = "chevron-down";
@@ -1243,11 +1245,11 @@ class FileManager {
             let e = this.entries[i];
             let sel = i == this.selected;
             if (sel) {
-                c.round_rect(cell_x + 4, cell_y + 2, ICON_CELL_W - 8, ICON_CELL_H - 6, 8.0, COL_ACCENT_SOFT, 255);
+                c.round_rect(cell_x + 4, cell_y + 2, ICON_CELL_W - 8, ICON_CELL_H - 6, theme.CORNER_INNER, COL_ACCENT_SOFT, 255);
             }
             if (i == this.drop_idx) {
-                c.round_rect(cell_x + 2, cell_y, ICON_CELL_W - 4, ICON_CELL_H - 2, 9.0, COL_ACCENT, 255);
-                c.round_rect(cell_x + 4, cell_y + 2, ICON_CELL_W - 8, ICON_CELL_H - 6, 8.0, COL_ACCENT_SOFT, 255);
+                c.round_rect(cell_x + 2, cell_y, ICON_CELL_W - 4, ICON_CELL_H - 2, theme.concentric(theme.CORNER_INNER, -2.0), COL_ACCENT, 255);
+                c.round_rect(cell_x + 4, cell_y + 2, ICON_CELL_W - 8, ICON_CELL_H - 6, theme.CORNER_INNER, COL_ACCENT_SOFT, 255);
             }
             this.draw_entry_icon(c, e, cell_x + (ICON_CELL_W - 44) / 2, cell_y + 10, 44, 38, 6.0);
             let lbl = trunc_text(c, this.small, e.name, ICON_CELL_W - 12);
@@ -1255,7 +1257,7 @@ class FileManager {
             let tx = cell_x + (ICON_CELL_W - tw) / 2;
             let fg = COL_TEXT;
             if (sel) {
-                c.round_rect(tx - 5, cell_y + 54, tw + 10, 18, 4.0, COL_ACCENT, 255);
+                c.round_rect(tx - 5, cell_y + 54, tw + 10, 18, theme.CAPSULE, COL_ACCENT, 255);
                 fg = u32(0xffffff);
             }
             let ty = cell_y + 54 + (18 - c.line_height(this.small)) / 2;
@@ -1291,11 +1293,11 @@ class FileManager {
         this.ql_card_rect = new Rect(cx, cy, cw, ch);
         this.ql_close_rect = new Rect(cx + cw - 34, cy + 10, 24, 24);
 
-        c.round_rect(cx, cy, cw, ch, 12.0, u32(0xffffff), 255);
+        c.round_rect(cx, cy, cw, ch, theme.CORNER_OUTER, u32(0xffffff), 255);
         c.round_rect(cx, cy + 44, cw, 1, 0.0, COL_BORDER, 255);
         let t_ty = cy + (44 - c.line_height(this.bold)) / 2;
         let _ = c.text(this.bold, cx + 16, t_ty, COL_TEXT, 255, trunc_text(c, this.bold, this.ql_title, cw - 64));
-        c.round_rect(this.ql_close_rect.x, this.ql_close_rect.y, 24, 24, 6.0, COL_BTN, 255);
+        c.round_rect(this.ql_close_rect.x, this.ql_close_rect.y, 24, 24, theme.CAPSULE, COL_BTN, 255);
         if (!this.draw_sym(c, "close", this.ql_close_rect.x + 5, this.ql_close_rect.y + 5, 14, u32(0xff1d1d1f))) {
             let _ = c.text(this.medium, this.ql_close_rect.x + 7, this.ql_close_rect.y + 4, COL_TEXT, 255, "X");
         }

@@ -6,13 +6,14 @@ import display;
 import proto;
 import paint;
 import text;
+import theme;
 
 pub const ITEM_H = 22;
 pub const SEP_H = 9;
 pub const PAD = 5;
-pub const INK = 0x1d1d1f;
+pub const INK = 0x1a1a1e;
 pub const MUTED = 0x76767a;
-pub const ACCENT = 0x2f6fe0;
+pub const ACCENT = 0x2474f5;
 
 pub const KEY_ESC = 1;
 pub const KEY_ENTER = 28;
@@ -145,8 +146,8 @@ pub class ContextMenu {
         let c = paint.on_pixels(this.win.pixels(), this.width * k, this.height * k);
         c.scale = k;
         c.clear(0);
-        c.round_rect(0, 0, this.width, this.height, 8.0, u32(0x000000), 26);
-        c.round_rect(1, 1, this.width - 2, this.height - 2, 7.0, u32(0xf4f6fa), 96);
+        c.round_rect(0, 0, this.width, this.height, theme.CORNER_OUTER, u32(0x000000), 26);
+        c.round_rect(1, 1, this.width - 2, this.height - 2, theme.concentric(theme.CORNER_OUTER, 1.0), u32(0xf6f6f8), 188);
         let y = PAD;
         let lh = c.line_height(this.font);
         for (let i = 0; i < this.items.len(); i += 1) {
@@ -162,7 +163,7 @@ pub class ContextMenu {
                     text_a = 170;
                 }
                 if (i == this.hover && it.enabled) {
-                    c.round_rect(5, y, this.width - 10, ITEM_H, 5.0, u32(ACCENT), 255);
+                    c.round_rect(5, y, this.width - 10, ITEM_H, theme.CORNER_INNER, u32(ACCENT), 255);
                     text_col = u32(0xffffff);
                     text_a = 255;
                 }

@@ -38,6 +38,12 @@ pub const CENTER = 1;
 pub const END = 2;
 pub const FILL = 3;
 
+// theme.vl's corner rules, for the classes whose `theme` field hides the module
+func capsule_radius(h: f64) -> f64 { return theme.capsule(h); }
+func inset_radius(r: f64, d: f64) -> f64 { return theme.concentric(r, d); }
+
+const FIELD_PAD = 12;   // text inside a capsule field starts this far in, about half its height
+
 // evdev key codes
 pub const KEY_ESCAPE = 1;
 pub const KEY_BACKSPACE = 14;
@@ -258,9 +264,11 @@ pub class Painter {
 
     // A rounded rectangle with a one-point border
     func bordered(x: int, y: int, w: int, h: int, radius: f64, fill: u32, border: u32) {
-        this.round_rect(x, y, w, h, radius, border, 255);
-        let r = radius - 1.0;
-        if (r < 0.0) { r = 0.0; }
+        let rr = radius;
+        let most = capsule_radius(f64(min(w, h)));
+        if (rr > most) { rr = most; }
+        this.round_rect(x, y, w, h, rr, border, 255);
+        let r = inset_radius(rr, 1.0);   // the fill's corner follows the border's
         this.round_rect(x + 1, y + 1, w - 2, h - 2, r, fill, 255);
     }
 
@@ -1243,7 +1251,7 @@ pub class Button extends View {
 
     override func measure() -> Size {
         let f = this.font(0, false);
-        return Size(w: max(64, this.text_width(f, this.title) + 28), h: 28);
+        return Size(w: max(64, this.text_width(f, this.title) + 36), h: 28);
     }
 
     override func focusable() -> bool { return this.enabled; }
@@ -1257,15 +1265,15 @@ pub class Button extends View {
         if (this.primary) {
             let fill = t.accent;
             if (this.pressed) { fill = t.accent_pressed; }
-            p.round_rect(0, 0, w, h, 7.0, fill, 255);
+            p.round_rect(0, 0, w, h, theme.CAPSULE, fill, 255);
             fg = u32(0xffffff);
         } else {
             let fill = t.control;
             if (this.pressed) { fill = t.control_pressed; }
-            p.bordered(0, 0, w, h, 7.0, fill, t.border);
+            p.bordered(0, 0, w, h, theme.CAPSULE, fill, t.border);
         }
         if (!this.enabled) { fg = t.secondary; }
-        if (this.is_focused()) { p.round_rect(0, 0, w, h, 7.0, t.accent, 70); }
+        if (this.is_focused()) { p.round_rect(0, 0, w, h, theme.CAPSULE, t.accent, 70); }
         let f = this.font(0, this.primary);
         let tw = this.text_width(f, this.title);
         p.text(f, (w - tw) / 2, (h - this.line_height(f)) / 2, fg, this.title);
@@ -1350,7 +1358,7 @@ pub class Checkbox extends View {
             if (this.pressed) { fill = t.control_pressed; }
             p.bordered(0, y, 16, 16, 4.0, fill, t.border);
         }
-        if (this.is_focused()) { p.round_rect(-2, y - 2, 20, 20, 5.0, t.accent, 60); }
+        if (this.is_focused()) { p.round_rect(-2, y - 2, 20, 20, theme.concentric(4.0, -2.0), t.accent, 60); }
         let f = this.font(0, false);
         p.text(f, 24, (this.frame.h - this.line_height(f)) / 2, t.text, this.title);
     }
@@ -1411,9 +1419,9 @@ pub class Slider extends View {
         let t = p.theme;
         let x0, len = this.track();
         let cy = this.frame.h / 2;
-        p.round_rect(x0, cy - 2, len, 4, 2.0, t.border, 255);
+        p.round_rect(x0, cy - 2, len, 4, theme.CAPSULE, t.border, 255);
         let at = x0 + int(f64(len) * this.value + 0.5);
-        p.round_rect(x0, cy - 2, at - x0, 4, 2.0, t.accent, 255);
+        p.round_rect(x0, cy - 2, at - x0, 4, theme.CAPSULE, t.accent, 255);
         if (this.is_focused()) { p.disc(f64(at), f64(cy), 11.0, t.accent, 60); }
         p.disc(f64(at), f64(cy), 8.5, t.border, 255);
         p.disc(f64(at), f64(cy), 7.5, u32(0xffffff), 255);
@@ -1561,7 +1569,7 @@ pub class TextField extends View {
 
     // Keep the caret inside the field
     func follow(f: tx.Font) {
-        let inner = this.frame.w - 16;
+        let inner = this.frame.w - 2 * FIELD_PAD;
         let x = this.caret_x(f);
         if (x - this.scroll_x > inner) { this.scroll_x = x - inner; }
         if (x - this.scroll_x < 0) { this.scroll_x = x; }
@@ -1575,24 +1583,25 @@ pub class TextField extends View {
         let focused = this.is_focused();
         let border = t.border;
         if (focused) { border = t.accent; }
-        p.bordered(0, 0, w, h, 6.0, t.control, border);
-        if (focused) { p.round_rect(0, 0, w, h, 6.0, t.accent, 40); p.round_rect(2, 2, w - 4, h - 4, 4.0, t.control, 255); }
+        // A capsule; focused, a two-point ring of the accent with the field inside it
+        p.bordered(0, 0, w, h, theme.CAPSULE, t.control, border);
+        if (focused) { p.round_rect(0, 0, w, h, theme.CAPSULE, t.accent, 255); p.round_rect(2, 2, w - 4, h - 4, theme.concentric(theme.capsule(f64(h)), 2.0), t.control, 255); }
         let f = this.font(0, false);
         this.follow(f);
         let lh = this.line_height(f);
         let ty = (h - lh) / 2;
         if (this.text == "" && !focused) {
-            p.text(f, 8, ty, t.secondary, this.placeholder);
+            p.text(f, FIELD_PAD, ty, t.secondary, this.placeholder);
             return;
         }
         if (focused && this.has_selection()) {
-            let x0 = 8 + this.text_width(f, this.shown().substr(0, this.sel_from())) - this.scroll_x;
-            let x1 = 8 + this.text_width(f, this.shown().substr(0, this.sel_to())) - this.scroll_x;
+            let x0 = FIELD_PAD + this.text_width(f, this.shown().substr(0, this.sel_from())) - this.scroll_x;
+            let x1 = FIELD_PAD + this.text_width(f, this.shown().substr(0, this.sel_to())) - this.scroll_x;
             p.fill(x0, ty, x1 - x0, lh, t.selection);
         }
-        p.text(f, 8 - this.scroll_x, ty, t.text, this.shown());
+        p.text(f, FIELD_PAD - this.scroll_x, ty, t.text, this.shown());
         if (focused && !this.has_selection()) {
-            let cx = 8 + this.caret_x(f) - this.scroll_x;
+            let cx = FIELD_PAD + this.caret_x(f) - this.scroll_x;
             p.fill(cx, ty, 1, lh, t.accent);
         }
     }
@@ -1610,7 +1619,7 @@ pub class TextField extends View {
     // The caret goes to the character boundary nearest x
     func place_caret(x: int) {
         let f = this.font(0, false);
-        let want = x - 8 + this.scroll_x;
+        let want = x - FIELD_PAD + this.scroll_x;
         let best = 0;
         let best_d = 1 << 30;
         let i = 0;
@@ -1774,7 +1783,7 @@ pub class ScrollView extends View {
         let a = 90;
         if (!p.theme.scroll_always) { a = int(90.0 * this.bar + 0.5); }
         if (a <= 0) { return; }
-        p.round_rect(this.frame.w - 7, y + 2, 4, h - 4, 2.0, p.theme.scrollbar, a);
+        p.round_rect(this.frame.w - 7, y + 2, 4, h - 4, theme.CAPSULE, p.theme.scrollbar, a);
     }
 }
 
@@ -1867,7 +1876,7 @@ pub class ListView extends View {
                     bg = t.accent;
                     fg = u32(0xffffff);
                 }
-                p.round_rect(4, y + 1, this.frame.w - 8, this.row_h - 2, 5.0, bg, 255);
+                p.round_rect(4, y + 1, this.frame.w - 8, this.row_h - 2, theme.CORNER_INNER, bg, 255);
             }
             p.text(f, 12, y + (this.row_h - this.line_height(f)) / 2, fg, this.items[i]);
         }

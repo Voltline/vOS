@@ -1,9 +1,9 @@
-// theme - the desktop's design tokens: colours for the light and dark appearance, the accent
+// theme - the desktop's design tokens (the Lucid design language, docs/design/lucid.md): colours for the light and dark appearance, the accent
 // colour, corner radii, spacing, type sizes and motion timings. Visor's controls, the shell and
 // the window server all read them here, so a setting changes them everywhere at once.
 //
 // Settings (desktop.conf): appearance = light | dark | auto (dark from 19:00 to 07:00),
-// accent = blue | purple | pink | red | orange | yellow | green | graphite,
+// accent = blue | purple | pink | red | orange | green | teal | graphite,
 // highlight = accent | one of the accent names (the selection colour), contrast = true | false,
 // text_size = small | default | large | larger, scroll_bars = auto | always.
 
@@ -36,20 +36,22 @@ pub class Palette {
     let contrast: bool;         // Increase Contrast: stronger text, lines and outlines
 }
 
-pub const ACCENTS = "blue purple pink red orange yellow green graphite";
+pub const ACCENTS = "blue purple pink red orange green teal graphite";
 
-// The accent colour by name, in the light (dark = false) or dark appearance
+// The accent colour by name, in the light (dark = false) or dark appearance. Blue is Vime's brand
+// blue and the others come from Vime's celebration sweep, so the two read as one family. "yellow",
+// an accent of earlier releases, is taken as orange.
 pub func accent_color(name: string, dark: bool) -> u32 {
     let n = name.trim();
-    if (n == "purple") { if (dark) { return u32(0xbf5af2); } return u32(0xaf52de); }
-    if (n == "pink") { if (dark) { return u32(0xff375f); } return u32(0xff2d55); }
-    if (n == "red") { if (dark) { return u32(0xff453a); } return u32(0xff3b30); }
-    if (n == "orange") { if (dark) { return u32(0xff9f0a); } return u32(0xff9500); }
-    if (n == "yellow") { if (dark) { return u32(0xffd60a); } return u32(0xf5b800); }
-    if (n == "green") { if (dark) { return u32(0x30d158); } return u32(0x28b446); }
-    if (n == "graphite") { if (dark) { return u32(0x98989d); } return u32(0x8e8e93); }
-    if (dark) { return u32(0x0a84ff); }
-    return u32(0x007aff);
+    if (n == "purple") { if (dark) { return u32(0x9a80ff); } return u32(0x7c5cf2); }
+    if (n == "pink") { if (dark) { return u32(0xf06aae); } return u32(0xe0529c); }
+    if (n == "red") { if (dark) { return u32(0xff7a72); } return u32(0xf0605a); }
+    if (n == "orange" || n == "yellow") { if (dark) { return u32(0xffb84a); } return u32(0xf5a524); }
+    if (n == "green") { if (dark) { return u32(0x4cc46c); } return u32(0x2fa84f); }
+    if (n == "teal") { if (dark) { return u32(0x3cbfcc); } return u32(0x119aa8); }
+    if (n == "graphite") { if (dark) { return u32(0x9a9aa2); } return u32(0x6b6b73); }
+    if (dark) { return u32(0x4a8eff); }
+    return u32(0x2474f5);
 }
 
 // a * k + b * (256 - k) per channel, k in 0..256
@@ -66,42 +68,43 @@ pub func palette(dark: bool, accent: string) -> Palette {
     p.dark = dark;
     p.accent = accent_color(accent, dark);
     p.accent_text = u32(0xffffff);
-    if (accent.trim() == "yellow") { p.accent_text = u32(0x1d1d1f); }
+    // Lucid's greys are neutral: no blue or warm cast, so that only the accent, status colours
+    // and the user's own content carry colour
     if (!dark) {
-        p.window = u32(0xf5f5f7);
+        p.window = u32(0xf3f3f5);
         p.content = u32(0xffffff);
-        p.sidebar = u32(0xe8e8ed);
-        p.text = u32(0x1d1d1f);
-        p.secondary = u32(0x6e6e73);
-        p.tertiary = u32(0xaeaeb2);
-        p.separator = u32(0xd8d8dc);
-        p.border = u32(0xc7c7cc);
+        p.sidebar = u32(0xe8e8ec);
+        p.text = u32(0x1a1a1e);
+        p.secondary = u32(0x5c5c66);
+        p.tertiary = u32(0x8e8e96);
+        p.separator = u32(0xdedee3);
+        p.border = u32(0xc9c9cf);
         p.control = u32(0xffffff);
-        p.control_pressed = u32(0xe3e3e8);
+        p.control_pressed = u32(0xe4e4e8);
         p.accent_pressed = mix(u32(0x000000), p.accent, 40);
-        p.selection = mix(p.accent, u32(0xffffff), 52);
-        p.red = u32(0xff3b30);
-        p.orange = u32(0xff9500);
-        p.yellow = u32(0xffcc00);
-        p.green = u32(0x34c759);
+        p.selection = mix(p.accent, u32(0xffffff), 44);
+        p.red = u32(0xe5484d);
+        p.orange = u32(0xf5a524);
+        p.yellow = u32(0xf5c400);
+        p.green = u32(0x2fa84f);
         p.shadow_alpha = 64;
     } else {
-        p.window = u32(0x1e1e1e);
-        p.content = u32(0x2a2a2c);
-        p.sidebar = u32(0x262628);
-        p.text = u32(0xf5f5f7);
-        p.secondary = u32(0x98989d);
-        p.tertiary = u32(0x636366);
-        p.separator = u32(0x38383a);
-        p.border = u32(0x545458);
-        p.control = u32(0x3a3a3c);
-        p.control_pressed = u32(0x48484a);
+        p.window = u32(0x18181b);
+        p.content = u32(0x1f1f22);
+        p.sidebar = u32(0x232326);
+        p.text = u32(0xf2f2f5);
+        p.secondary = u32(0xa8a8b0);
+        p.tertiary = u32(0x6e6e76);
+        p.separator = u32(0x38383d);
+        p.border = u32(0x4a4a50);
+        p.control = u32(0x2c2c30);
+        p.control_pressed = u32(0x3a3a3f);
         p.accent_pressed = mix(u32(0xffffff), p.accent, 48);
-        p.selection = mix(p.accent, u32(0x1e1e1e), 90);
-        p.red = u32(0xff453a);
-        p.orange = u32(0xff9f0a);
+        p.selection = mix(p.accent, u32(0x18181b), 80);
+        p.red = u32(0xff6369);
+        p.orange = u32(0xffb84a);
         p.yellow = u32(0xffd60a);
-        p.green = u32(0x30d158);
+        p.green = u32(0x4cc46c);
         p.shadow_alpha = 110;
     }
     return p;
@@ -133,10 +136,10 @@ pub func from_settings(conf: map<string, string>, hour: int) -> Palette {
 // Selections in another colour than the accent (the highlight colour setting)
 pub func with_highlight(p: Palette, name: string) {
     let c = accent_color(name, p.dark);
-    let k = 52;
-    if (p.dark) { k = 90; }
+    let k = 44;
+    if (p.dark) { k = 80; }
     if (p.contrast) { k += 40; }
-    if (p.dark) { p.selection = mix(c, u32(0x1e1e1e), k); }
+    if (p.dark) { p.selection = mix(c, u32(0x18181b), k); }
     else { p.selection = mix(c, u32(0xffffff), k); }
 }
 
@@ -148,7 +151,7 @@ pub func with_contrast(p: Palette) {
     p.tertiary = mix(p.text, p.tertiary, 90);
     p.separator = mix(p.text, p.separator, 70);
     p.border = mix(p.text, p.border, 110);
-    if (p.dark) { p.selection = mix(p.accent, u32(0x1e1e1e), 130); }
+    if (p.dark) { p.selection = mix(p.accent, u32(0x18181b), 130); }
     else { p.selection = mix(p.accent, u32(0xffffff), 90); }
 }
 
@@ -169,10 +172,38 @@ pub func scroll_bars_always(conf: map<string, string>) -> bool {
 
 // ---- sizes, in points ----
 
-pub const RADIUS_SMALL = 5;     // checkboxes, small buttons
-pub const RADIUS_CONTROL = 7;   // buttons, fields, pop-up menus
-pub const RADIUS_CARD = 10;     // grouped rows, popovers, menus
-pub const RADIUS_SHEET = 14;    // sheets and alerts
+// Corners. Every corner is G2-continuous: a quarter superellipse |u|^3 + |v|^3 = 1 (paint.vl,
+// vector.vl). The numbers below are what Canvas.round_rect and Painter.round_rect take; such a
+// corner reaches 1.8 times that along each edge. There are two radii, the capsule, and the app
+// icon's curvature; anything else is derived from them with concentric().
+//
+// Visual concentricity: when one rounded rectangle sits inside another, their corners share a
+// centre of curvature. For this corner that centre lies 0.603 of the reach from each edge, so a
+// corner `inset` points inside one of radius r has radius r - 0.922 * inset (in reach,
+// R - 1.66 * inset). The inner shape need not be centred; its corner must follow the outer one.
+pub const CORNER_OUTER = 12.2;  // reach 22: windows, cards, grouped rows, menus, popovers, alerts
+pub const CORNER_INNER = 7.8;   // reach 14: what sits 5 inside an outer corner (menu items,
+                                // selected rows, thumbnails); 12.2 - 0.922 * 5
+pub const CAPSULE = 1000.0;     // half the height: buttons, fields, switches, segments, badges
+pub const INSET = 5;            // how far things sit inside an outer corner
+
+// The radius of a corner `inset` points inside a corner of radius `outer`, so that the two are
+// concentric; never below 0
+pub func concentric(outer: f64, inset: f64) -> f64 {
+    let r = outer - 0.922 * inset;
+    if (r < 0.0) { return 0.0; }
+    return r;
+}
+
+// The radius that makes a shape `h` points high a capsule. Give this, not CAPSULE, to a capsule
+// that has something inside it, so that the inner corner can be made concentric with it: two
+// capsules one inside the other are not concentric (a switch's knob is a little squarer than its
+// track).
+pub func capsule(h: f64) -> f64 { return h / 3.6; }
+
+// The radius of an app icon's or a symbol tile's corner, `side` points wide: the icon artwork's
+// curvature (a reach of 300 on an 824 tile), so that every icon on the desktop matches
+pub func icon_corner(side: f64) -> f64 { return side * 300.0 / 824.0 / 1.8; }
 
 pub const SPACE_XS = 4;
 pub const SPACE_S = 8;

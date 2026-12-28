@@ -164,7 +164,7 @@ void gc_add_glass(int x0, int y0, int x1, int y1, double corner, int bevel, int 
     g->card = card ? 1.0f : 0.0f;
     g->level = (float)level;
     g->menubar = menubar ? 1.0f : 0.0f;
-    g->sat = level == 2 ? 1.14f : level == 3 ? 1.18f : 1.0f;
+    g->sat = 1.0f; // Lucid's glass is neutral: no saturation boost (glass.vsl no longer reads it)
 }
 
 // Night colour: every pixel shown is multiplied by (r, g, b), each 0..1; all 1 turns it off.

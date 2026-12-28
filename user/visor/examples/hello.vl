@@ -34,7 +34,7 @@ class Hello implements vc.Content {
         let w = this.win.width;
         let h = this.win.height;
         // Sidebar, under the window's buttons, and the main area
-        c.fill(0, 0, SIDEBAR, h, u32(0xffe9e9ee));
+        c.fill(0, 0, SIDEBAR, h, u32(0xffe8e8ec));
         c.fill(SIDEBAR, 0, 1, h, u32(0xffd0d0d6));
         c.fill(SIDEBAR + 1, 0, w - SIDEBAR - 1, h, u32(0xffffffff));
         let items: vector<string> = ["Overview", "Windows", "Timers", "Drawing"];

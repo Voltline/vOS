@@ -9,6 +9,7 @@ import display;
 import proto;
 import text;
 import paint;
+import theme;
 
 const DEFAULT_W = 740;
 const DEFAULT_H = 500;
@@ -31,21 +32,22 @@ const TAB_PROCS = 1;
 const TAB_KERNEL = 2;
 
 // Palette (light macOS Activity Monitor theme)
-const COL_BG: u32 = 0xf4f5f8;
+const COL_BG: u32 = 0xf3f3f5;
 const COL_HEADER: u32 = 0xffffff;
 const COL_CARD: u32 = 0xffffff;
-const COL_BORDER: u32 = 0xdbe0e8;
-const COL_GRID: u32 = 0xebeff5;
-const COL_TEXT: u32 = 0x1d1d1f;
-const COL_MUTED: u32 = 0x6e737c;
-const COL_SEG_BG: u32 = 0xebedf2;
-const COL_BLUE: u32 = 0x0a6eff;
+const COL_BORDER: u32 = 0xdedee3;
+const COL_GRID: u32 = 0xececef;
+const COL_TEXT: u32 = 0x1a1a1e;
+const COL_MUTED: u32 = 0x5c5c66;
+const COL_SEG_BG: u32 = 0xe4e4e8;
+const SEG_W = 284;    // the tab control: three segments of 93, wide enough for "Processes"
+const COL_BLUE: u32 = 0x2474f5;
 const COL_TEAL: u32 = 0x19a79c;
 const COL_ORANGE: u32 = 0xf08c2b;
 const COL_GREEN: u32 = 0x22a355;
 const COL_RED: u32 = 0xd64541;
 const COL_PURPLE: u32 = 0x6d5bd0;
-const COL_BAR_BG: u32 = 0xe9ecf2;
+const COL_BAR_BG: u32 = 0xe8e8ec;
 
 func imin(a: int, b: int) -> int { if (a < b) { return a; } return b; }
 func imax(a: int, b: int) -> int { if (a > b) { return a; } return b; }
@@ -425,16 +427,16 @@ class Monitor {
     // ---- drawing helpers ----
 
     func draw_card(c: paint.Canvas, x: int, y: int, w: int, h: int) {
-        c.round_rect(x, y + 1, w, h, 10.0, u32(0x000000), 12);
-        c.round_rect(x, y, w, h, 10.0, COL_BORDER, 255);
-        c.round_rect(x + 1, y + 1, w - 2, h - 2, 9.0, COL_CARD, 255);
+        c.round_rect(x, y + 1, w, h, theme.CORNER_OUTER, u32(0x000000), 12);
+        c.round_rect(x, y, w, h, theme.CORNER_OUTER, COL_BORDER, 255);
+        c.round_rect(x + 1, y + 1, w - 2, h - 2, theme.concentric(theme.CORNER_OUTER, 1.0), COL_CARD, 255);
     }
 
     func draw_chart(c: paint.Canvas, x: int, y: int, w: int, h: int,
                     data: vector<int>, max_v: int, color: u32,
                     data2: vector<int>, color2: u32) {
         if (w < 20 || h < 20) { return; }
-        c.round_rect(x, y, w, h, 6.0, u32(0xf8f9fc), 255);
+        c.round_rect(x, y, w, h, theme.CORNER_INNER, u32(0xf7f7f9), 255);
         for (let g = 1; g <= 3; g += 1) {
             let gy = y + (h * g) / 4;
             c.round_rect(x + 4, gy, w - 8, 1, 0.0, COL_GRID, 255);
@@ -476,12 +478,12 @@ class Monitor {
     }
 
     func draw_bar(c: paint.Canvas, x: int, y: int, w: int, h: int, pct: int, color: u32) {
-        c.round_rect(x, y, w, h, f64(h) * 0.5, COL_BAR_BG, 255);
+        c.round_rect(x, y, w, h, theme.CAPSULE, COL_BAR_BG, 255);
         let fw = (w * pct) / 100;
         if (fw > 0) {
             if (fw < h) { fw = h; }
             if (fw > w) { fw = w; }
-            c.round_rect(x, y, fw, h, f64(h) * 0.5, color, 255);
+            c.round_rect(x, y, fw, h, theme.CAPSULE, color, 255);
         }
     }
 
@@ -490,21 +492,24 @@ class Monitor {
         c.round_rect(0, HEADER_H - 1, w, 1, 0.0, COL_BORDER, 255);
         let _ = c.text(this.title_font, 18, 10, COL_TEXT, 255, "Activity Monitor");
         let sub = f"Up {fmt_uptime(this.uptime_sec)}  |  Load {this.load_str}  |  {this.procs.len()} procs";
-        let _ = c.text(this.small, 18, 32, COL_MUTED, 255, trunc_text(c, this.small, sub, w - 270));
+        let _ = c.text(this.small, 18, 32, COL_MUTED, 255, trunc_text(c, this.small, sub, w - SEG_W - 40));
 
         // 3-tab segmented control
-        let sw = 234;
+        // A capsule slot with equal segments wide enough for the longest name; the chosen one's
+        // thumb sits 2 inside, its corners concentric with the slot's
+        let sw = SEG_W;
         let sh = 28;
         let sx = w - 18 - sw;
         let sy = (HEADER_H - sh) / 2;
-        c.round_rect(sx, sy, sw, sh, 7.0, COL_SEG_BG, 255);
+        let sr = theme.capsule(f64(sh));
+        c.round_rect(sx, sy, sw, sh, sr, COL_SEG_BG, 255);
         let labels = ["Overview", "Processes", "Kernel"];
-        let tw = sw / 3;
+        let tw = (sw - 4) / 3;
         for (let i = 0; i < 3; i += 1) {
-            let tx = sx + i * tw;
+            let tx = sx + 2 + i * tw;
             let fg = COL_MUTED;
             if (this.tab == i) {
-                c.round_rect(tx + 2, sy + 2, tw - 4, sh - 4, 5.5, COL_CARD, 255);
+                c.round_rect(tx, sy + 2, tw, sh - 4, theme.concentric(sr, 2.0), COL_CARD, 255);
                 fg = COL_TEXT;
             }
             let lw = c.text_width(this.medium, labels[i]);
@@ -615,7 +620,7 @@ class Monitor {
         this.draw_card(c, cx, cy, cw, ch);
 
         // Column header
-        c.round_rect(cx + 1, cy + 1, cw - 2, 28, 9.0, u32(0xf8f9fc), 255);
+        c.round_rect(cx + 1, cy + 1, cw - 2, 28, theme.concentric(theme.CORNER_OUTER, 1.0), u32(0xf7f7f9), 255);
         c.round_rect(cx + 1, cy + 28, cw - 2, 1, 0.0, COL_BORDER, 255);
         let pid_hdr = "PID";
         let rss_hdr = "RSS";
@@ -636,14 +641,14 @@ class Monitor {
             let p = this.procs[this.proc_scroll + i];
             let ry = cy + 32 + i * row_h;
             if (i % 2 == 1) {
-                c.round_rect(cx + 2, ry, cw - 4, row_h, 0.0, u32(0xf9fafd), 255);
+                c.round_rect(cx + 2, ry, cw - 4, row_h, 0.0, u32(0xfafafb), 255);
             }
             let _ = c.text(this.mono, cx + 14, ry + 4, COL_MUTED, 255, f"{p.pid}");
             let _ = c.text(this.sans, cx + 76, ry + 4, COL_TEXT, 255, trunc_text(c, this.sans, p.name, cw - 300));
             let scol = COL_MUTED;
             if (p.state == "R") { scol = COL_GREEN; }
             else if (p.state == "Z") { scol = COL_RED; }
-            c.round_rect(cx + cw - 204, ry + 4, 22, 14, 4.0, scol, 36);
+            c.round_rect(cx + cw - 204, ry + 4, 22, 14, theme.CAPSULE, scol, 36);
             let _ = c.text(this.small, cx + cw - 197, ry + 4, scol, 255, p.state);
             let _ = c.text(this.mono, cx + cw - 122, ry + 4, COL_MUTED, 255, f"{p.threads}");
             let rs = fmt_mib(p.rss_kb);
@@ -743,12 +748,12 @@ class Monitor {
         let w = this.win_w();
         let h = this.win_h();
         // Tab segmented control
-        let sw = 234;
+        let sw = SEG_W;
         let sh = 28;
         let sx = w - 18 - sw;
         let sy = (HEADER_H - sh) / 2;
         if (px >= sx && px < sx + sw && py >= sy && py < sy + sh) {
-            let next = (px - sx) / (sw / 3);
+            let next = imin(2, imax(0, (px - sx - 2) / ((sw - 4) / 3)));
             if (next >= 0 && next <= 2 && next != this.tab) {
                 this.tab = next;
                 return true;

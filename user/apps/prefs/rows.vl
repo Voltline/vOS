@@ -133,7 +133,7 @@ pub class Ctx {
             if (i > 0) { inner.push(ui.separator()); }
             inner.push(rows[i]);
         }
-        parts.push(ui.vstack(inner, spacing: 0, padding: 4).background(this.pal.content, radius: 10.0));
+        parts.push(ui.vstack(inner, spacing: 0, padding: 4).background(this.pal.content, radius: theme.CORNER_OUTER));
         if (footer != "") { parts.push(ui.text(footer, size: 11, secondary: true)); }
         return ui.vstack(parts, spacing: 6);
     }
@@ -179,11 +179,26 @@ pub class Ctx {
         return this.row(label, ui.hstack(parts, spacing: 8));
     }
 
-    // Two to five choices side by side
+    // The width of `s` in vprefs' control text (12 points), an estimate before there is a window
+    func text_w(s: string) -> int {
+        if (this.host != nil) {
+            let f = this.host.font(12, false);
+            if (f != nil) { return f.width(s) / imax(1, this.host.scale); }
+        }
+        return s.len() * 7;
+    }
+
+    // Two to five choices side by side. Every segment is as wide as the widest name and 12 on
+    // either side, so no name is cut or runs into the next; when that makes the control wider
+    // than SEGMENTED_MAX, the choices go into a pop-up button instead.
     func segmented_row(label: string, names: vector<string>, chosen: ui.State<int>, changed: func() = nil, detail: string = "") -> ui.Node {
+        let n = names.len();
+        let widest = 0;
+        for nm in names { widest = imax(widest, this.text_w(nm)); }
+        let width = n * (widest + 24) + 2 * SEG_INSET;
+        if (width > SEGMENTED_MAX) { return this.popup_row(label, names, chosen, changed, detail: detail); }
         let state = chosen;
         let _ = chosen.get();
-        let n = names.len();
         let seg = ui.view(func() -> kit.View {
             let v = new Segmented();
             v.names = names;
@@ -193,7 +208,7 @@ pub class Ctx {
                 if (changed != nil) { changed(); }
             };
             return v;
-        }).id(f"segments {label}").frame(width: 76 * n, height: 24);
+        }).id(f"segments {label}").frame(width: width, height: 28);
         return this.row(label, seg, detail: detail);
     }
 
@@ -210,7 +225,7 @@ pub class Ctx {
                 if (changed != nil) { changed(); }
             };
             return v;
-        }).id(f"popup {label}").frame(width: 180, height: 24);
+        }).id(f"popup {label}").frame(width: 180, height: 28);
         return this.row(label, pop, detail: detail);
     }
 
@@ -256,7 +271,8 @@ pub class Pane {
 
 // ---- views ----
 
-// A coloured rounded tile with a white symbol: the sidebar's and the header's pane icons
+// A coloured tile with a white symbol: the sidebar's and the header's pane icons. Its corner has
+// the app icons' curvature.
 pub class Tile extends kit.View {
     let ctx: Ctx;
     let sym: string;
@@ -270,7 +286,7 @@ pub class Tile extends kit.View {
 
     override func draw(p: kit.Painter) {
         let s = imin(this.frame.w, this.frame.h);
-        let r = f64(s) * 0.26;
+        let r = theme.icon_corner(f64(s));
         p.shaded(0, 0, s, s, r, lighten(this.tint, 28), this.tint, 255);
         let k = p.c.scale;
         let g = s * 64 / 100;
@@ -281,7 +297,8 @@ pub class Tile extends kit.View {
     }
 }
 
-// An on/off switch: a pill with a knob
+// An on/off switch: a capsule track with a knob 2 inside it on every side, its corners concentric
+// with the track's
 pub class Switch extends kit.View {
     let is_on: func() -> bool;
     let flip: func();
@@ -292,12 +309,15 @@ pub class Switch extends kit.View {
         let w = this.frame.w;
         let h = this.frame.h;
         let on = this.is_on();
-        if (on) { p.round_rect(0, 0, w, h, f64(h) / 2.0, t.accent, 255); }
-        else { p.round_rect(0, 0, w, h, f64(h) / 2.0, t.border, 255); }
-        let kx = 2 + h / 2 - 1;
-        if (on) { kx = w - h / 2 - 1; }
-        p.disc(f64(kx), f64(h) / 2.0 + 0.6, f64(h) / 2.0 - 2.0, u32(0x000000), 40);
-        p.disc(f64(kx), f64(h) / 2.0, f64(h) / 2.0 - 2.0, u32(0xffffff), 255);
+        let r = theme.capsule(f64(h));
+        if (on) { p.round_rect(0, 0, w, h, r, t.accent, 255); }
+        else { p.round_rect(0, 0, w, h, r, t.border, 255); }
+        let k = h - 2 * SEG_INSET;
+        let kx = SEG_INSET;
+        if (on) { kx = w - SEG_INSET - k; }
+        let kr = theme.concentric(r, f64(SEG_INSET));
+        p.round_rect(kx, SEG_INSET + 1, k, k, kr, u32(0x000000), 34);
+        p.round_rect(kx, SEG_INSET, k, k, kr, u32(0xffffff), 255);
     }
 
     override func pointer_down(button: int, x: int, y: int) -> bool {
@@ -333,19 +353,23 @@ pub class Segmented extends kit.View {
         let w = this.frame.w;
         let h = this.frame.h;
         let n = imax(1, this.names.len());
-        p.round_rect(0, 0, w, h, 7.0, t.control_pressed, 255);
+        // A capsule slot; the chosen segment is a thumb SEG_INSET inside it, concentric with it
+        let r = theme.capsule(f64(h));
+        p.round_rect(0, 0, w, h, r, t.control_pressed, 255);
         let sel = this.chosen();
-        let f = this.font(12, false);
+        let inner = w - 2 * SEG_INSET;
+        let kr = theme.concentric(r, f64(SEG_INSET));
         for (let i = 0; i < n; i += 1) {
-            let x0 = i * w / n;
-            let x1 = (i + 1) * w / n;
+            let x0 = SEG_INSET + i * inner / n;
+            let x1 = SEG_INSET + (i + 1) * inner / n;
             if (i == sel) {
-                p.round_rect(x0 + 2, 2, x1 - x0 - 4, h - 4, 6.0, t.control, 255);
-                p.round_rect(x0 + 2, h - 3, x1 - x0 - 4, 1, 0.5, u32(0x000000), 18);
+                p.round_rect(x0, SEG_INSET + 1, x1 - x0, h - 2 * SEG_INSET, kr, u32(0x000000), 22);
+                p.round_rect(x0, SEG_INSET, x1 - x0, h - 2 * SEG_INSET, kr, t.control, 255);
             } else if (i > 0 && i - 1 != sel) {
-                p.fill(x0, 6, 1, h - 12, t.separator);
+                p.fill(x0, 8, 1, h - 16, t.separator);
             }
             let s = this.names[i];
+            let f = this.font(12, i == sel);
             let tw = this.text_width(f, s);
             let fg = t.secondary;
             if (i == sel) { fg = t.text; }
@@ -355,7 +379,8 @@ pub class Segmented extends kit.View {
 
     func at(x: int) -> int {
         let n = imax(1, this.names.len());
-        return imax(0, imin(n - 1, x * n / imax(1, this.frame.w)));
+        let inner = imax(1, this.frame.w - 2 * SEG_INSET);
+        return imax(0, imin(n - 1, (x - SEG_INSET) * n / inner));
     }
 
     override func pointer_down(button: int, x: int, y: int) -> bool {
@@ -383,19 +408,24 @@ pub class PopUp extends kit.View {
         let t = p.theme;
         let w = this.frame.w;
         let h = this.frame.h;
-        p.bordered(0, 0, w, h, 6.0, t.control, t.border);
+        // A capsule with the choice, and the chevrons on an accent capsule at the end, concentric
+        // with the button's
+        let r = theme.capsule(f64(h));
+        p.bordered(0, 0, w, h, r, t.control, t.border);
         let f = this.font(12, false);
         let i = this.chosen();
         let s = "—";
         if (i >= 0 && i < this.names.len()) { s = this.names[i]; }
-        while (s.len() > 1 && this.text_width(f, s) > w - 34) { s = s.substr(0, s.len() - 2); }
-        p.text(f, 9, (h - this.line_height(f)) / 2, t.text, s);
-        let cx = f64(w - 13);
+        while (s.len() > 1 && this.text_width(f, s) > w - 44) { s = s.substr(0, s.len() - 2); }
+        p.text(f, 14, (h - this.line_height(f)) / 2, t.text, s);
+        let k = h - 2 * POP_INSET;
+        p.round_rect(w - POP_INSET - k, POP_INSET, k, k, theme.concentric(r, f64(POP_INSET)), t.accent, 255);
+        let cx = f64(w - POP_INSET) - f64(k) / 2.0;
         let cy = f64(h) / 2.0;
-        p.line(cx - 3.5, cy - 2.0, cx, cy - 5.0, 1.4, t.secondary, 255);
-        p.line(cx, cy - 5.0, cx + 3.5, cy - 2.0, 1.4, t.secondary, 255);
-        p.line(cx - 3.5, cy + 2.0, cx, cy + 5.0, 1.4, t.secondary, 255);
-        p.line(cx, cy + 5.0, cx + 3.5, cy + 2.0, 1.4, t.secondary, 255);
+        p.line(cx - 3.0, cy - 1.5, cx, cy - 4.5, 1.5, u32(0xffffff), 255);
+        p.line(cx, cy - 4.5, cx + 3.0, cy - 1.5, 1.5, u32(0xffffff), 255);
+        p.line(cx - 3.0, cy + 1.5, cx, cy + 4.5, 1.5, u32(0xffffff), 255);
+        p.line(cx, cy + 4.5, cx + 3.0, cy + 1.5, 1.5, u32(0xffffff), 255);
     }
 
     override func pointer_down(button: int, x: int, y: int) -> bool {
@@ -434,21 +464,20 @@ pub class SidebarRow extends kit.View {
         let w = this.frame.w;
         let h = this.frame.h;
         let on = this.chosen();
-        if (on) { p.round_rect(0, 0, w, h, 6.0, t.accent, 255); }
-        let s = 20;
+        // Chosen: a wash of the accent with the inner corner, the title in the text colour
+        if (on) { p.round_rect(0, 0, w, h, theme.CORNER_INNER, t.selection, 255); }
+        let s = 22;
         let tile = new Tile(this.ctx, this.pane.symbol(), this.pane.tint());
         tile.frame = vc.rect(0, 0, s, s);
         let saved_x = p.ox;
         let saved_y = p.oy;
-        p.ox += 6;
+        p.ox += 5;
         p.oy += (h - s) / 2;
         tile.draw(p);
         p.ox = saved_x;
         p.oy = saved_y;
-        let f = this.font(13, false);
-        let fg = t.text;
-        if (on) { fg = u32(0xffffff); }
-        p.text(f, 6 + s + 8, (h - this.line_height(f)) / 2, fg, this.pane.title());
+        let f = this.font(13, on);
+        p.text(f, 5 + s + 9, (h - this.line_height(f)) / 2, t.text, this.pane.title());
     }
 
     override func pointer_down(button: int, x: int, y: int) -> bool {
@@ -465,6 +494,10 @@ pub class SidebarRow extends kit.View {
 }
 
 // ---- small helpers ----
+
+const SEG_INSET = 2;        // a segmented control's thumb and a switch's knob inside the track
+const POP_INSET = 4;        // the chevrons' capsule inside a pop-up button
+const SEGMENTED_MAX = 300;  // wider than this, segments become a pop-up button
 
 pub func imin(a: int, b: int) -> int { if (a < b) { return a; } return b; }
 pub func imax(a: int, b: int) -> int { if (a > b) { return a; } return b; }

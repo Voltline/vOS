@@ -22,10 +22,11 @@ pub class Swatch extends kit.View {
         let w = this.frame.w;
         let h = this.frame.h - 20;
         let on = this.chosen();
-        if (on) { p.round_rect(0, 0, w, h, 11.0, t.accent, 255); }
-        p.shaded(3, 3, w - 6, h - 6, 8.0, this.top, this.bot, 255);
+        // A thumbnail with the inner corner; chosen, a ring of the accent 3 outside it, concentric
+        if (on) { p.round_rect(0, 0, w, h, theme.concentric(theme.CORNER_INNER, -3.0), t.accent, 255); }
+        p.shaded(3, 3, w - 6, h - 6, theme.CORNER_INNER, this.top, this.bot, 255);
         if (this.accent != u32(0)) { p.disc(f64(w) * 0.72, f64(h) * 0.34, f64(h) * 0.12, this.accent, 210); }
-        if (this.glass) { p.round_rect(10, h / 2, w - 20, h / 3, 6.0, u32(0xffffff), 120); }
+        if (this.glass) { p.round_rect(10, h / 2, w - 20, h / 3, theme.CAPSULE, u32(0xffffff), 120); }
         let f = this.font(12, on);
         let tw = this.text_width(f, this.label);
         let fg = t.secondary;
@@ -98,8 +99,9 @@ pub class AppearancePane extends rows.Pane {
         let me = this;
         let glass_names = ["Solid", "Frosted", "Liquid Lite", "Liquid"];
         let glass_values = ["solid", "frosted", "liquid_lite", "liquid"];
-        let tops: vector<u32> = [0xd8dce4, 0xdce6f5, 0xbfd8ff, 0x7cb9ff];
-        let bots: vector<u32> = [0xc2c7d1, 0xe8edf5, 0xe2d4ff, 0xa8e0ff];
+        // The glass is neutral, so the swatches are greys: from solid to clearer
+        let tops: vector<u32> = [0xd6d6db, 0xe2e2e6, 0xeeeef1, 0xf8f8fa];
+        let bots: vector<u32> = [0xd6d6db, 0xcfcfd5, 0xd9d9de, 0xe4e4e8];
         let swatches = vector<ui.Node>();
         for (let i = 0; i < 4; i += 1) {
             let name = glass_names[i];

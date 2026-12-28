@@ -188,7 +188,7 @@ pub class LockScreenPane extends rows.Pane {
         let item_rows = vector<ui.Node>();
         let items = this.login_items.get();
         if (items.len() == 0) {
-            item_rows.push(c.note("No login items"));
+            item_rows.push(c.row("No login items", nil));
         } else {
             for (let i = 0; i < items.len(); i += 1) {
                 let it = items[i];

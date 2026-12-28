@@ -63,8 +63,8 @@ func run_vsettings(args: vector<string>) {
     let _, _ = os.run(args);
 }
 
-const INK: u32 = 0x1d1d1f;
-const ACCENT: u32 = 0x2f6fe0;   // the highlighted menu item
+const INK: u32 = 0x1a1a1e;
+const ACCENT: u32 = 0x2474f5;   // the highlighted menu item: Lucid's default accent
 
 // Menus, in points
 const ITEM_H = 22;
@@ -91,8 +91,13 @@ const SESSION_KILL_APP = 10;    // pid: vsession ends that program (the user's o
 // The low-memory alert
 const ALERT_W = 380;
 // Notification banners: their size in points, how long they stay, and how many show at once
-const BANNER_W = 340;
-const BANNER_H = 78;
+const BANNER_W = 360;
+const BANNER_H = 84;            // two lines of text; at least 2 * BANNER_R
+const BANNER_ICON = 44;         // the app's icon, BANNER_PAD from the top left corner
+const BANNER_PAD = 8;
+// The banner's corner, concentric with the icon's tile: the tile is 824/1024 of the icon and sits
+// 100/1024 in, so its corner is theme.icon_corner(35.4) at 8 + 4.3 from the banner's edge
+const BANNER_R = 18.5;          // reach 33.3
 const BANNER_GAP = 10;
 const BANNER_MARGIN = 12;
 const BANNER_SECONDS = 5.0;
@@ -953,8 +958,8 @@ class Shell {
         let w = this.popup_w;
         let h = this.popup_h;
         let c = this.canvas_on(this.popup, w, h);
-        c.round_rect(0, 0, w, h, 8.0, u32(0x000000), 28);
-        c.round_rect(1, 1, w - 2, h - 2, 7.0, u32(0xf4f6fa), 96);
+        c.round_rect(0, 0, w, h, theme.CORNER_OUTER, u32(0x000000), 28);
+        c.round_rect(1, 1, w - 2, h - 2, theme.concentric(theme.CORNER_OUTER, 1.0), u32(0xf6f6f8), 188);
         let y = MENU_PAD;
         let items = this.menus[this.open_menu].items;
         for (let i = 0; i < items.len(); i += 1) {
@@ -966,7 +971,7 @@ class Shell {
             }
             let color = INK;
             if (i == this.hover) {
-                c.round_rect(5, y, w - 10, ITEM_H, 2.5, ACCENT, 255);
+                c.round_rect(5, y, w - 10, ITEM_H, theme.CORNER_INNER, ACCENT, 255);
                 color = u32(0xffffff);
             }
             let _ = c.text(this.sans, 14, y + (ITEM_H - c.line_height(this.sans)) / 2, color, 255, item.label);
@@ -1178,8 +1183,8 @@ class Shell {
         let win = try this.conn.create_window(w * k, h * k, "About vOS");
         try win.set_scale(k);
         let c = this.canvas(w, h);
-        c.clear(u32(0xffececee));
-        c.round_rect(w / 2 - 28, 18, 56, 56, 13.0, INK, 255);
+        c.clear(u32(0xfff3f3f5));
+        c.round_rect(w / 2 - 28, 18, 56, 56, theme.icon_corner(56.0), INK, 255);
         c.line(f64(w / 2) - 13.0, 34.0, f64(w / 2), 58.0, 6.0, u32(0xececee), 255);
         c.line(f64(w / 2), 58.0, f64(w / 2) + 13.0, 34.0, 6.0, u32(0xececee), 255);
         let title = "vOS";
@@ -1250,11 +1255,11 @@ class Shell {
         let w = ALERT_W;
         let h = ALERT_H;
         let c = this.canvas(w, h);
-        c.clear(u32(0xffececee));
+        c.clear(u32(0xfff3f3f5));
         // A memory chip with its pins, amber
-        let amber = u32(0xe8930c);
-        c.round_rect(26, 26, 44, 44, 10.0, amber, 255);
-        c.round_rect(36, 36, 24, 24, 4.0, u32(0xffffff), 235);
+        let amber = u32(0xf5a524);
+        c.round_rect(26, 26, 44, 44, theme.icon_corner(44.0), amber, 255);
+        c.round_rect(36, 36, 24, 24, theme.concentric(theme.icon_corner(44.0), 10.0), u32(0xffffff), 235);
         for (let i = 0; i < 3; i += 1) {
             c.fill(39 + i * 8, 31, 3, 5, u32(0xffffffff));
             c.fill(39 + i * 8, 60, 3, 5, u32(0xffffffff));
@@ -1262,7 +1267,7 @@ class Shell {
         let title = "Your system is running low on memory";
         if (this.alert_level >= 2) { title = "Your system is out of memory"; }
         let _ = c.text(this.bold, 88, 24, INK, 255, title);
-        let grey = u32(0x55575c);
+        let grey = u32(0x5c5c66);
         let free = f"{this.alert_avail_kb / 1024} MB of {this.alert_total_kb / 1024} MB is free.";
         let body = f"Close programs you do not need. {free}";
         if (this.alert_offers_close()) {
@@ -1285,11 +1290,11 @@ class Shell {
             if (primary) { fill = ACCENT; ink = u32(0xffffff); }
             let dim = 255;
             if (this.alert_down == i) { dim = 205; }
-            if (!primary) { c.round_rect(bx, by, bw, bh, 6.0, u32(0xc4c5ca), 255); }
+            if (!primary) { c.round_rect(bx, by, bw, bh, theme.CAPSULE, u32(0xc9c9cf), 255); }
             let inset = 1;
             if (primary) { inset = 0; }
-            c.round_rect(bx + inset, by + inset, bw - 2 * inset, bh - 2 * inset, 6.0 - f64(inset), fill, dim);
-            if (this.alert_hot == i && this.alert_down != i) { c.round_rect(bx, by, bw, bh, 6.0, u32(0xffffff), 30); }
+            c.round_rect(bx + inset, by + inset, bw - 2 * inset, bh - 2 * inset, theme.concentric(theme.capsule(f64(bh)), f64(inset)), fill, dim);
+            if (this.alert_hot == i && this.alert_down != i) { c.round_rect(bx, by, bw, bh, theme.CAPSULE, u32(0xffffff), 30); }
             let tw = c.text_width(font, label);
             let _ = c.text(font, bx + (bw - tw) / 2, by + (bh - c.line_height(font)) / 2, ink, 255, label);
         }
@@ -1428,37 +1433,60 @@ class Shell {
         return nil;
     }
 
+    // The name to show for a program: its Dock label when it has one ("Terminal" for vterm)
+    func app_label(app: string) -> string {
+        for it in this.pinned { if (it.app_id == app && it.label.len() > 0) { return it.label; } }
+        for it in this.items { if (it.app_id == app && it.label.len() > 0) { return it.label; } }
+        return app;
+    }
+
+    // A banner (Lucid): the app's own icon in the top left corner, BANNER_PAD in, with the
+    // banner's corner concentric with the icon tile's; the app's name and "now", the title, and
+    // two lines of text. The plate under it is the compositor's neutral glass.
     func draw_banner(b: Banner) -> error {
         let w = BANNER_W;
         let h = BANNER_H;
+        let k = this.conn.scale;
         let c = this.canvas_on(b.win, w, h);
         let ink = INK;
-        let grey = u32(0x55575c);
+        let grey = u32(0x44444c);
+        let r = BANNER_R;
+        let ri = theme.concentric(r, 1.0);
         if (this.dark) {
-            c.round_rect(0, 0, w, h, 14.0, u32(0xffffff), 36);
-            c.round_rect(1, 1, w - 2, h - 2, 13.0, u32(0x2c2c30), 150);
-            ink = u32(0xf2f2f4);
-            grey = u32(0xb4b5ba);
+            c.round_rect(0, 0, w, h, r, u32(0xffffff), 30);
+            c.round_rect(1, 1, w - 2, h - 2, ri, u32(0x222226), 170);
+            ink = u32(0xf2f2f5);
+            grey = u32(0xc8c8d0);
         } else {
-            c.round_rect(0, 0, w, h, 14.0, u32(0x000000), 28);
-            c.round_rect(1, 1, w - 2, h - 2, 13.0, u32(0xf6f7fa), 120);
+            c.round_rect(0, 0, w, h, r, u32(0x000000), 30);
+            c.round_rect(1, 1, w - 2, h - 2, ri, u32(0xf6f6f8), 190);
         }
-        if (b.hover) { c.round_rect(1, 1, w - 2, h - 2, 13.0, u32(0xffffff), 26); }
-        // The app's initial on an accent tile
-        c.round_rect(14, 14, 36, 36, 9.0, ACCENT, 255);
-        let initial = "?";
-        if (b.app.len() > 0) { initial = b.app.substr(0, 1).to_upper(); }
-        let iw = c.text_width(this.bold, initial);
-        let _ = c.text(this.bold, 14 + (36 - iw) / 2, 14 + (36 - c.line_height(this.bold)) / 2, u32(0xffffff), 255, initial);
-        let tx = 62;
-        let tw = w - tx - 14;
-        let _ = c.text(this.sans, tx, 10, grey, 255, this.fit(c, this.sans, b.app.to_upper(), tw));
+        if (b.hover) { c.round_rect(1, 1, w - 2, h - 2, ri, u32(0xffffff), 26); }
+        let path = vicon.find(b.app, "");
+        let ic: vicon.Icon = nil;
+        if (path.len() > 0) { ic = this.vicons.icon(path); }
+        if (ic != nil) {
+            ic.draw(c.px, c.w, c.h, f64(BANNER_PAD * k), f64(BANNER_PAD * k), f64(BANNER_ICON * k), this.dark);
+        } else {
+            let side = f64(BANNER_ICON) * 824.0 / 1024.0;
+            let at = BANNER_PAD + int(f64(BANNER_ICON) * 100.0 / 1024.0 + 0.5);
+            c.round_rect(at, at, int(side), int(side), theme.icon_corner(side), ACCENT, 255);
+        }
+        let tx = BANNER_PAD + BANNER_ICON + 10;
+        let tw = w - tx - 16;
+        let when = "now";
+        let ww = c.text_width(this.sans, when);
+        let _ = c.text(this.sans, w - 16 - ww, 10, grey, 255, when);
+        let _ = c.text(this.sans, tx, 10, grey, 255, this.fit(c, this.sans, this.app_label(b.app), tw - ww - 8));
         let _ = c.text(this.bold, tx, 27, ink, 255, this.fit(c, this.bold, b.title, tw));
         let lines = this.wrap(c, this.sans, b.body, tw);
         if (lines.len() > 0) {
-            let first = lines[0];
-            if (lines.len() > 1) { first = this.fit(c, this.sans, first + " " + lines[1], tw); }
-            let _ = c.text(this.sans, tx, 45, grey, 255, first);
+            let _ = c.text(this.sans, tx, 45, ink, 230, lines[0]);
+        }
+        if (lines.len() > 1) {
+            let rest = lines[1];
+            for (let i = 2; i < lines.len(); i += 1) { rest = rest + " " + lines[i]; }
+            let _ = c.text(this.sans, tx, 62, ink, 230, this.fit(c, this.sans, rest, tw));
         }
         if (!c.borrowed) { b.win.pixels().span().copy_from(c.px.span()); }
         return b.win.present();
@@ -1524,11 +1552,11 @@ class Shell {
     func draw_bar() -> error {
         let w = this.bar.width / this.conn.scale;
         let c = this.canvas_on(this.bar, w, BAR_H);
-        // Translucent crystal glass over the window server's blur/refraction
-        c.round_rect(0, 0, w, BAR_H, 0.0, u32(0xf4f6fa), 82);
+        // A neutral veil over the window server's glass
+        c.round_rect(0, 0, w, BAR_H, 0.0, u32(0xf6f6f8), 150);
         c.round_rect(0, BAR_H - 1, w, 1, 0.0, u32(0xffffff), 90);
         // The vOS mark: a rounded square with a "v" cut from it
-        c.round_rect(14, 6, 14, 14, 4.0, INK, 230);
+        c.round_rect(14, 6, 14, 14, theme.icon_corner(14.0), INK, 230);
         c.line(17.5, 10.0, 21.0, 16.5, 2.0, u32(0xf2f2f4), 255);
         c.line(21.0, 16.5, 24.5, 10.0, 2.0, u32(0xf2f2f4), 255);
         let app = "Desktop";
@@ -1558,7 +1586,7 @@ class Shell {
         for (let i = 0; i < this.menus.len(); i += 1) {
             let m = this.menus[i];
             if (this.popup != nil && this.open_menu == i) {
-                c.round_rect(m.x, 3, m.w, BAR_H - 6, 3.0, u32(0x000000), 36);
+                c.round_rect(m.x, 3, m.w, BAR_H - 6, theme.CAPSULE, u32(0x000000), 36);
             }
             if (i > 0) { let _ = c.text(this.sans, m.x + 8, ty, INK, 255, m.title); }
         }
@@ -1678,7 +1706,7 @@ class Shell {
             if (tx < 2) { tx = 2; }
             if (tx + tw > w - 2) { tx = w - 2 - tw; }
             let ty = max(2, int(base - item.ls) - th - 6);
-            c.round_rect(tx, ty, tw, th, 7.0, u32(0x1e2028), 195);
+            c.round_rect(tx, ty, tw, th, theme.CAPSULE, u32(0x222226), 195);
             let _ = c.text(this.sans, tx + 9, ty + (th - c.line_height(this.sans)) / 2, u32(0xffffff), 245, item.label);
         }
         if (!c.borrowed) { this.dock.pixels().span().copy_from(c.px.span()); }

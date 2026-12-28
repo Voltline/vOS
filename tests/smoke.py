@@ -767,7 +767,7 @@ def _screen_until(ready) -> tuple:
 
 
 # The light appearance's blue accent (theme.vl), which Visor's controls fill with
-ACCENT = "007aff"
+ACCENT = "2474f5"
 
 
 def todo_shot(_port: int) -> str:
@@ -790,11 +790,11 @@ def prefs_shot(_port: int) -> str:
     def has(at, color):
         return any(at(x, y) == color for x in range(0, 1280, 4) for y in range(0, 800, 4))
     time.sleep(1.5)
-    at = _screen_until(lambda at: has(at, "e8e8ed") and has(at, "f5f5f7"))
+    at = _screen_until(lambda at: has(at, "e8e8ec") and has(at, "f3f3f5"))
     keep = os.environ.get("VOS_SMOKE_SHOTS")
     if keep:
         shutil.copy(os.path.join(os.path.dirname(QMP_PATH), "ws.ppm"), os.path.join(keep, "prefs.ppm"))
-    ok = "ok" if has(at, "e8e8ed") and has(at, "f5f5f7") else "missing"
+    ok = "ok" if has(at, "e8e8ec") and has(at, "f3f3f5") else "missing"
     return f"echo PREFSSHOT={ok}\n"
 
 
@@ -813,11 +813,11 @@ def kit_shot(_port: int) -> str:
     With VOS_SMOKE_SHOTS set to a directory, the screen is kept there as kitdemo.ppm."""
     def has(at, color):
         return any(at(x, y) == color for x in range(0, 1280, 4) for y in range(0, 800, 4))
-    at = _screen_until(lambda at: has(at, "e9e9ee") and has(at, ACCENT))
+    at = _screen_until(lambda at: has(at, "e8e8ec") and has(at, ACCENT))
     keep = os.environ.get("VOS_SMOKE_SHOTS")
     if keep:
         shutil.copy(os.path.join(os.path.dirname(QMP_PATH), "ws.ppm"), os.path.join(keep, "kitdemo.ppm"))
-    ok = "ok" if has(at, "e9e9ee") and has(at, ACCENT) else "missing"
+    ok = "ok" if has(at, "e8e8ec") and has(at, ACCENT) else "missing"
     return f"echo KITSHOT={ok}\n"
 
 
@@ -1133,7 +1133,7 @@ def dock_check(_port: int) -> str:
     state = "minimized,restored" if shown > 300 and hidden < 20 and back > 300 else f"bad:{shown},{hidden},{back}"
     # The system menu: a press on the vOS mark opens it, the pointer over "About vOS" highlights
     # that item, and Escape closes it again
-    accent = "2f6fe0"
+    accent = "2474f5"
 
     def lit(at):
         return sum(at(x, y) == accent for x in range(0, 300, 2) for y in range(26, 200, 2))
@@ -1156,7 +1156,7 @@ def dock_check(_port: int) -> str:
 def memory_alert(_port: int) -> str:
     """The shell's low-memory alert: its blue "Close sleep" button ends the program it names. With
     VOS_SMOKE_SHOTS set to a directory, the screen with the alert is kept there as memalert.ppm."""
-    accent = "2f6fe0"
+    accent = "2474f5"
     pts = []
     for _ in range(4):
         at = _screen_until(lambda at: any(at(x, y) == accent for x in range(0, 1280, 6) for y in range(26, 760, 6)))
@@ -1183,18 +1183,18 @@ def memory_alert(_port: int) -> str:
 
 def notification_check(_port: int) -> str:
     """vshell's notification banner: vnotify's banner slides in at the top right under the menu bar
-    (its app tile is the accent blue), and a click on it sends it away. With VOS_SMOKE_SHOTS set,
-    the screen with the banner is kept there as banner.ppm."""
-    accent = "2f6fe0"
+    (its title and text are in the ink colour), and a click on it sends it away. With
+    VOS_SMOKE_SHOTS set, the screen with the banner is kept there as banner.ppm."""
+    ink = "1a1a1e"
 
     def tile(at):
-        return sum(at(x, y) == accent for x in range(900, 1280, 2) for y in range(26, 140, 2))
-    at = _screen_until(lambda at: tile(at) > 200)
+        return sum(at(x, y) == ink for x in range(900, 1280, 1) for y in range(30, 140, 1))
+    at = _screen_until(lambda at: tile(at) > 40)
     time.sleep(0.6)     # done sliding
-    at = _screen_until(lambda at: tile(at) > 200)
+    at = _screen_until(lambda at: tile(at) > 40)
     shown = tile(at)
     keep = os.environ.get("VOS_SMOKE_SHOTS")
-    if keep and shown > 200:
+    if keep and shown > 40:
         shutil.copy(os.path.join(os.path.dirname(QMP_PATH), "ws.ppm"), os.path.join(keep, "banner.ppm"))
     qmp(_pointer(1098, 77))
     time.sleep(0.3)
@@ -1202,7 +1202,7 @@ def notification_check(_port: int) -> str:
     time.sleep(0.1)
     qmp(_button(False))
     at = _screen_until(lambda at: tile(at) == 0)
-    state = ("shown" if shown > 200 else f"none:{shown}") + ("," + ("gone" if tile(at) == 0 else "stayed"))
+    state = ("shown" if shown > 40 else f"none:{shown}") + ("," + ("gone" if tile(at) == 0 else "stayed"))
     return f"echo BANNER={state}; kill %1; wait; echo WSEND\n"
 
 

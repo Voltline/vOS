@@ -102,14 +102,15 @@ const REPEAT_NS: i64 = 33000000;
 const DOUBLE_CLICK_MS = 400;
 const DND_FINISH_NS: i64 = 5000000000;  // how long a target may take to answer DRAG_DROP
 
-const COLOR_TITLE_TOP: u32 = 0xe9e7e9;      // focused title bar, a slight gradient
-const COLOR_TITLE_BOTTOM: u32 = 0xd5d3d5;
-const COLOR_TITLE: u32 = 0xf4f4f4;          // unfocused
-const COLOR_TITLE_LINE: u32 = 0xb9b9b9;     // between title bar and content
-const COLOR_TITLE_LINE_OFF: u32 = 0xdcdcdc;
-const COLOR_TEXT_FOCUS: u32 = 0x3b3b3b;
-const COLOR_TEXT: u32 = 0xa9a9a9;
-const COLOR_EMPTY: u32 = 0xececec;
+// Lucid's neutral greys: a flat title bar, no gradient
+const COLOR_TITLE_TOP: u32 = 0xebebee;      // focused title bar
+const COLOR_TITLE_BOTTOM: u32 = 0xebebee;
+const COLOR_TITLE: u32 = 0xf6f6f8;          // unfocused
+const COLOR_TITLE_LINE: u32 = 0xd2d2d7;     // between title bar and content
+const COLOR_TITLE_LINE_OFF: u32 = 0xe2e2e6;
+const COLOR_TEXT_FOCUS: u32 = 0x2e2e33;
+const COLOR_TEXT: u32 = 0x8e8e96;
+const COLOR_EMPTY: u32 = 0xf3f3f5;
 const COLOR_OFF: u32 = 0xd8d8d8;            // buttons of unfocused windows
 const COLOR_OFF_EDGE: u32 = 0xc3c3c3;
 
@@ -2119,7 +2120,7 @@ class Server {
             }
         }
         let b = this.splash_bar();
-        let rad = f64(b.h) / 2.0;
+        let rad = f64(b.h);   // a capsule
         fill_rr(this.back, w, this.height, b.x, b.y, b.w, b.h, rad, u32(0xffffff), 46);
         let done = max(b.h, int(f64(b.w) * p));
         fill_rr(this.back, w, this.height, b.x, b.y, done, b.h, rad, u32(0xffffff), 230);
@@ -3354,8 +3355,10 @@ class Server {
         let tile = (sw.iw - 2 * pad) / n;
         let box_h = tile * 2 / 3;
         sw.img = vector<u32>(sw.iw * sw.ih, u32(0));
-        fill_rr(sw.img, sw.iw, sw.ih, 0, 0, sw.iw, sw.ih, f64(18 * s), u32(0xf4f4f7), 222);
-        fill_rr(sw.img, sw.iw, sw.ih, pad + sw.sel * tile, pad - 6 * s, tile, box_h + 12 * s, f64(12 * s), u32(0x1d1d1f), 30);
+        // The plate and the chosen window's box, 10 inside it: corners concentric (reach 30, and
+        // 30 - 1.66 * 10)
+        fill_rr(sw.img, sw.iw, sw.ih, 0, 0, sw.iw, sw.ih, 30.0 * f64(s), u32(0xf6f6f8), 222);
+        fill_rr(sw.img, sw.iw, sw.ih, pad + sw.sel * tile, pad - 6 * s, tile, box_h + 12 * s, 13.4 * f64(s), u32(0x1a1a1e), 30);
         for (let i = 0; i < n; i += 1) {
             let tw = sw.tw[i];
             let th = sw.th[i];
@@ -4222,13 +4225,14 @@ class Server {
         return superellipse_dist(px, py, x0, y0, x1, y1, r);
     }
 
-    // 4-tier Liquid Glass backdrop material for translucent panels (menu bar, Dock, menus, lenses):
+    // 4-tier glass backdrop material for translucent panels (menu bar, Dock, menus, lenses):
     //   0 (solid)       : opaque flat neutral fill with smooth AA corners
-    //   1 (frosted)     : wide 3-pass Gaussian blur + soft milky lift
-    //   2 (liquid_lite) : 50% sharp + 50% light blur + subtle vibrance + meniscus + smooth rim
-    //   3 (liquid)      : crystal-clear Liquid Glass (82% sharp + 18% micro-blur across the flat
-    //                     interior with zero distortion, seamlessly transitioning into smooth
-    //                     bilinear G2 SDF edge-bevel refraction + chromatic R/B dispersion)
+    //   1 (frosted)     : wide 3-pass Gaussian blur + a neutral milky lift
+    //   2 (liquid_lite) : 50% sharp + 50% light blur + an even neutral rim
+    //   3 (liquid)      : 82% sharp + 18% micro-blur across the flat interior, bending in along
+    //                     the G2 edge bevel, all channels alike
+    // The material is neutral (Lucid): no saturation boost, no colour fringes, no tinted or
+    // graded light, so a panel's colour comes from what is behind it alone.
     // All rim highlights are folded inside frost() BEFORE compose_window() so icons/text/buttons
     // are never touched and outer corners retain exact 256-level anti-aliased coverage.
     // The glass plate of a translucent panel: left, top, right and bottom (exclusive) in pixels,
@@ -4249,9 +4253,9 @@ class Server {
             bot_y_excl = cr.y + p.height - lift;
             r_want = f64(plate_h) * 0.30 * 1.8;
         } else if (p.role == proto.ROLE_MENU) {
-            r_want = 8.0 * 1.8 * f64(k);
+            r_want = theme.CORNER_OUTER * 1.8 * f64(k);
         } else if (p.role == proto.ROLE_NOTIFICATION) {
-            r_want = 14.0 * 1.8 * f64(k);
+            r_want = 18.5 * 1.8 * f64(k);  // vshell's BANNER_R: concentric with the app icon
         } else if (p.role == proto.ROLE_LENS) {
             r_want = 36.0 * 1.8 * f64(k);
         }
@@ -4289,7 +4293,7 @@ class Server {
         let corner_r_i = int(corner_r) + 2;
 
         if (lvl == GLASS_SOLID) {
-            let fill = u32(0xeaecef);
+            let fill = u32(0xe9e9ec);
             for (let y = o.y; y < o.y + o.h; y += 1) {
                 let py = f64(y) + 0.5;
                 let dy_t = y - top_y;
@@ -4440,10 +4444,6 @@ class Server {
         let rim_w = 1.6 * f64(k);
         let rim_soft = 4.5 * f64(k);
         let bar_rim = 2.0 * f64(k);
-        let sat_pct = 100;
-        if (lvl == GLASS_LIQUID_LITE) { sat_pct = 114; }
-        else if (lvl == GLASS_LIQUID) { sat_pct = 118; }
-        let span_y = max(1, bot_y_excl - top_y);
 
         for (let y = o.y; y < o.y + o.h; y += 1) {
             let py = f64(y) + 0.5;
@@ -4451,10 +4451,6 @@ class Server {
             let dy_bot = bot_y_excl - 1 - y;
             let in_y_bevel = (dy_top < bevel_i || dy_bot < bevel_i);
             let in_y_corner = (dy_top < corner_r_i || dy_bot < corner_r_i);
-            let meniscus = 0;
-            if (lvl >= GLASS_LIQUID_LITE && y >= top_y && y < bot_y_excl) {
-                meniscus = 9 - ((y - top_y) * 14) / span_y;
-            }
             for (let x = o.x; x < o.x + o.w; x += 1) {
                 let cov = 256;
                 let dist_in = bevel_f;
@@ -4507,7 +4503,7 @@ class Server {
                 if (lvl == GLASS_FROSTED) {
                     rr = min(255, rr + 22);
                     gg = min(255, gg + 22);
-                    bb = min(255, bb + 24);
+                    bb = min(255, bb + 22);
                 } else if (lvl == GLASS_LIQUID_LITE) {
                     let px_c = orig[(y - e.y) * e.w + (x - e.x)];
                     let pr = int((px_c >> 16) & 0xff);
@@ -4525,15 +4521,9 @@ class Server {
                         let f = 1.0 - di * inv_bezel;
                         let f2 = f * f;
                         let push = 20.0 * f64(k) * f2;
-                        let disp = 2.6 * f64(k) * f;
                         let gx = f64(x - e.x) - nx * push;
                         let gy = f64(y - e.y) - ny * push;
-                        let _g = 0;
-                        let _b = 0;
-                        let _r = 0;
-                        pr, _g, _b = sample_bilinear(orig, e.w, e.h, gx + nx * disp, gy + ny * disp);
-                        _r, pg, _b = sample_bilinear(orig, e.w, e.h, gx, gy);
-                        _r, _g, pb = sample_bilinear(orig, e.w, e.h, gx - nx * disp, gy - ny * disp);
+                        pr, pg, pb = sample_bilinear(orig, e.w, e.h, gx, gy);
                     } else {
                         let px_c = orig[(y - e.y) * e.w + (x - e.x)];
                         pr = int((px_c >> 16) & 0xff);
@@ -4568,31 +4558,21 @@ class Server {
                 }
 
                 if (lvl >= GLASS_LIQUID_LITE) {
-                    let luma = (rr * 3 + gg * 6 + bb) / 10;
-                    rr = luma + ((rr - luma) * sat_pct) / 100 + meniscus;
-                    gg = luma + ((gg - luma) * sat_pct) / 100 + meniscus;
-                    bb = luma + ((bb - luma) * sat_pct) / 100 + meniscus + 2;
+                    // One even, neutral rim just inside the edge
                     let spec = 0;
                     if (is_card && dist_in < rim_soft) {
-                        let diag = nx * ny;
-                        let side = 0.45;
-                        if (diag > 0.0) { side = 0.48 + diag * 0.85; }
-                        else if (ny < -0.5) { side = 0.80; }
-                        else if (nx < -0.5) { side = 0.65; }
                         let d_off = di - 0.35 * f64(k);
                         if (d_off < 0.0) { d_off = 0.0; }
                         let t_outer = 1.0 - d_off / rim_w;
                         if (t_outer < 0.0) { t_outer = 0.0; }
-                        let t_inner = 1.0 - di / rim_soft;
-                        if (t_inner < 0.0) { t_inner = 0.0; }
-                        spec = int((t_outer * t_outer * 72.0 + t_inner * t_inner * 22.0) * side);
+                        spec = int(t_outer * t_outer * 40.0);
                     } else if (p.role == proto.ROLE_MENU_BAR && dist_in < bar_rim) {
                         let t = 1.0 - di / bar_rim;
                         if (t > 0.0) { spec = int(t * t * 44.0); }
                     }
                     rr = max(0, min(255, rr + spec));
                     gg = max(0, min(255, gg + spec));
-                    bb = max(0, min(255, bb + spec + (spec / 8)));
+                    bb = max(0, min(255, bb + spec));
                 }
 
                 let glass_px = u32((rr << 16) | (gg << 8) | bb);
@@ -5095,27 +5075,20 @@ func merge_spans(s: vector<int>) {
 }
 
 // Paints a rounded rectangle of color at alpha a (0..255) over a premultiplied image
+// Fills a rounded rectangle into img with G2 corners, quarter superellipses reaching r pixels
+// along each edge (r is clamped to half the shorter side, which makes a capsule)
 func fill_rr(img: vector<u32>, iw: int, ih: int, x0: int, y0: int, w: int, h: int, r: f64, color: u32, a: int) {
-    let hw = f64(w) / 2.0;
-    let hh = f64(h) / 2.0;
+    let rr = r;
+    let half = f64(min(w, h)) / 2.0;
+    if (rr > half) { rr = half; }
+    let fx0 = f64(x0);
+    let fy0 = f64(y0);
+    let fx1 = f64(x0 + w);
+    let fy1 = f64(y0 + h);
     for (let y = max(0, y0); y < min(ih, y0 + h); y += 1) {
         for (let x = max(0, x0); x < min(iw, x0 + w); x += 1) {
-            let qx = f64(x - x0) + 0.5 - hw;
-            let qy = f64(y - y0) + 0.5 - hh;
-            if (qx < 0.0) { qx = -qx; }
-            if (qy < 0.0) { qy = -qy; }
-            qx = qx - (hw - r);
-            qy = qy - (hh - r);
-            let ox = qx;
-            let oy = qy;
-            if (ox < 0.0) { ox = 0.0; }
-            if (oy < 0.0) { oy = 0.0; }
-            let inner = qx;
-            if (qy > inner) { inner = qy; }
-            if (inner > 0.0) { inner = 0.0; }
-            let d = 0.0;
-            unsafe { d = sqrt(ox * ox + oy * oy) + inner - r; }
-            let cov = 0.5 - d;
+            let d, _nx, _ny = superellipse_dist(f64(x) + 0.5, f64(y) + 0.5, fx0, fy0, fx1, fy1, rr);
+            let cov = d + 0.5;
             if (cov <= 0.0) { continue; }
             if (cov > 1.0) { cov = 1.0; }
             let aa = int(f64(a) * cov + 0.5);

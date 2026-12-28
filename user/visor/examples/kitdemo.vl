@@ -101,7 +101,7 @@ func run() -> error {
     let side = kit.vstack(6);
     side.fixed_w = 180;
     side.padding = 10;
-    side.set_background(u32(0xe9e9ee));
+    side.set_background(u32(0xe8e8ec));
     side.add(kit.box(1, 26));
     let nav = kit.list(["General", "Network", "About"], func(i: int) { d.show(i); });
     nav.flex = 1;

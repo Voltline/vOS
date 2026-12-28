@@ -8,6 +8,7 @@ import display;
 import proto;
 import text;
 import paint;
+import theme;
 import anim;
 import menu;
 import sys;
@@ -51,14 +52,14 @@ const MOD_CTRL  = 2;
 
 // Palette
 const COL_BG: u32      = 0xffffff;
-const COL_GUTTER: u32  = 0xf5f6f9;
-const COL_BAR: u32     = 0xf3f4f7;
-const COL_BORDER: u32  = 0xd8dbe2;
-const COL_TEXT: u32    = 0x1d1d1f;
-const COL_MUTED: u32   = 0x767b85;
-const COL_SEL: u32     = 0xb4d5fe;
-const COL_ACCENT: u32  = 0x0a6eff;
-const COL_BTN: u32     = 0xe5e8ef;
+const COL_GUTTER: u32  = 0xf6f6f8;
+const COL_BAR: u32     = 0xf3f3f5;
+const COL_BORDER: u32  = 0xdedee3;
+const COL_TEXT: u32    = 0x1a1a1e;
+const COL_MUTED: u32   = 0x5c5c66;
+const COL_SEL: u32     = 0xbcd4fc;
+const COL_ACCENT: u32  = 0x2474f5;
+const COL_BTN: u32     = 0xe8e8ec;
 
 func imin(a: int, b: int) -> int { if (a < b) { return a; } return b; }
 func imax(a: int, b: int) -> int { if (a > b) { return a; } return b; }
@@ -354,7 +355,7 @@ class Editor {
         let w = imin(max_w, imax(40, probe.text_width(this.small, label) + 24));
         let c = new paint.Canvas(w * k, h * k);
         c.scale = k;
-        c.round_rect(0, 0, w, h, 12.0, COL_ACCENT, 235);
+        c.round_rect(0, 0, w, h, theme.CAPSULE, COL_ACCENT, 235);
         let _ = c.text(this.small, 12, (h - c.line_height(this.small)) / 2, u32(0xffffff), 255, label);
         let drag = new display.Drag(proto.DND_COPY | proto.DND_MOVE)
             .offer("text/plain;charset=utf-8", s)
@@ -570,14 +571,15 @@ class Editor {
             let _ = c.text(this.sans, 12, 9, COL_TEXT, 255, lbl);
             let px = 72;
             let pw = imax(80, w - px - 14);
-            c.round_rect(px, 6, pw, 22, 5.0, COL_ACCENT, 255);
-            c.round_rect(px + 1, 7, pw - 2, 20, 4.0, COL_BG, 255);
-            let _ = c.text(this.mono, px + 6, 8, COL_TEXT, 255, this.prompt_text + "|");
+            let fr = theme.capsule(22.0);
+            c.round_rect(px, 6, pw, 22, fr, COL_ACCENT, 255);
+            c.round_rect(px + 2, 8, pw - 4, 18, theme.concentric(fr, 2.0), COL_BG, 255);
+            let _ = c.text(this.mono, px + 11, 8, COL_TEXT, 255, this.prompt_text + "|");
         } else {
             let labels = ["New", "Open", "Save", "Cut", "Copy", "Paste"];
             for (let i = 0; i < labels.len(); i += 1) {
                 let bx = 10 + i * 58;
-                c.round_rect(bx, 6, 52, 22, 5.0, COL_BTN, 255);
+                c.round_rect(bx, 6, 52, 22, theme.CAPSULE, COL_BTN, 255);
                 let tx = bx + (52 - c.text_width(this.small, labels[i])) / 2;
                 let ty = 6 + (22 - c.line_height(this.small)) / 2;
                 let _ = c.text(this.small, tx, ty, COL_TEXT, 255, labels[i]);

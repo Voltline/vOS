@@ -4,6 +4,7 @@ import visor.kit as kit;
 import visor.ui as ui;
 import rows;
 import backend;
+import theme;
 
 func fmt_kb(kb: i64) -> string {
     if (kb >= i64(1048576)) {
@@ -28,7 +29,7 @@ class UsageBar extends kit.View {
         let h = 8;
         let y = (this.frame.h - h) / 2;
         if (w <= 0) { return; }
-        p.round_rect(0, y, w, h, 4.0, t.border, 160);
+        p.round_rect(0, y, w, h, theme.CAPSULE, t.border, 160);
         let f = this.fraction;
         if (f < 0.0) { f = 0.0; }
         if (f > 1.0) { f = 1.0; }
@@ -37,9 +38,9 @@ class UsageBar extends kit.View {
             if (fw < 6) { fw = 6; }
             if (fw > w) { fw = w; }
             let col = t.accent;
-            if (f > 0.92) { col = u32(0xff3b30); }
-            else if (f > 0.80) { col = u32(0xff9f0a); }
-            p.round_rect(0, y, fw, h, 4.0, col, 255);
+            if (f > 0.92) { col = u32(0xe5484d); }
+            else if (f > 0.80) { col = u32(0xf5a524); }
+            p.round_rect(0, y, fw, h, theme.CAPSULE, col, 255);
         }
     }
 }
