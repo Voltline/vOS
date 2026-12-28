@@ -1045,6 +1045,15 @@ int mm_fault(struct mm *mm, vaddr_t va, int access, int *code)
         if (anon_freed >= 8) {
             continue;
         }
+        // Compression did not give enough back. A swap area is there to be used before anything
+        // is killed, so write pages out to it (decision 3 of Phase 27: reclaim, compress, swap,
+        // and only then choose a victim).
+        if (swap_disk_active()) {
+            anon_freed = mm_reclaim_anon(256, true);
+            if (anon_freed >= 8) {
+                continue;
+            }
+        }
         size_t free_before = pmm_free_pages();
         int vpid = 0;
         size_t vrss = 0;
@@ -2377,7 +2386,13 @@ static size_t reclaim_anon_one_mm(struct mm *mm, size_t max, bool prefer_disk,
                     aged++;
                     *pte = pte_make(pa, pf & ~PTE_A);
                     need_flush = true;
-                    continue;
+                    // A page in use is only aged, so that the next sweep can take it. The last
+                    // attempt before a process is killed takes it now: two sweeps of a large
+                    // address space are slower than a program that keeps allocating, and paging
+                    // a page that is in use out to swap beats killing its process.
+                    if (!prefer_disk || age_only) {
+                        continue;
+                    }
                 }
                 if (age_only) continue;
                 unsigned stype = 0;
