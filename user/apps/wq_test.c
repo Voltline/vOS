@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "vos_wq.h"
@@ -234,6 +235,80 @@ static int test_wake_timeout_exit(void)
     return 0;
 }
 
+// 4. One process holds only its share of the worker table: its own registrations stop at the
+// share with EAGAIN, and another process can still register while it holds them.
+#define SHARE_THREADS 48
+
+struct t4_ctx {
+    int wq;
+    int registered;
+    int refused;
+    int other_errno;
+    volatile int release;
+};
+
+static void *t4_worker(void *arg)
+{
+    struct t4_ctx *c = arg;
+    int rc = wq_ctl(c->wq, WQ_CTL_REGISTER, 0);
+    if (rc == 0) {
+        __atomic_add_fetch(&c->registered, 1, __ATOMIC_RELAXED);
+    } else if (errno == EAGAIN) {
+        __atomic_add_fetch(&c->refused, 1, __ATOMIC_RELAXED);
+    } else {
+        __atomic_store_n(&c->other_errno, errno, __ATOMIC_RELAXED);
+    }
+    while (!__atomic_load_n(&c->release, __ATOMIC_ACQUIRE)) {
+        usleep(2000);
+    }
+    if (rc == 0) {
+        wq_ctl(c->wq, WQ_CTL_UNREGISTER, 0);
+    }
+    return NULL;
+}
+
+static int test_per_process_share(void)
+{
+    struct t4_ctx ctx = {.wq = wq_create(2, WQ_CLOEXEC)};
+    CHECK(ctx.wq >= 0);
+    pthread_attr_t attr;
+    CHECK(pthread_attr_init(&attr) == 0);
+    CHECK(pthread_attr_setstacksize(&attr, 64 * 1024) == 0);
+    pthread_t t[SHARE_THREADS];
+    int made = 0;
+    for (; made < SHARE_THREADS; made++) {
+        if (pthread_create(&t[made], &attr, t4_worker, &ctx) != 0) {
+            break;
+        }
+    }
+    CHECK(made > 32);
+    while (__atomic_load_n(&ctx.registered, __ATOMIC_RELAXED) +
+               __atomic_load_n(&ctx.refused, __ATOMIC_RELAXED) <
+           made) {
+        usleep(5000);
+    }
+    CHECK(__atomic_load_n(&ctx.other_errno, __ATOMIC_RELAXED) == 0);
+    CHECK(ctx.registered <= 32 && ctx.refused == made - ctx.registered && ctx.refused > 0);
+
+    // Another process still gets its own share while this one holds the table
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        int wq = wq_create(1, 0);
+        _exit(wq >= 0 && wq_ctl(wq, WQ_CTL_REGISTER, 0) == 0 ? 0 : 1);
+    }
+    int status = 0;
+    CHECK(waitpid(child, &status, 0) == child);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    __atomic_store_n(&ctx.release, 1, __ATOMIC_RELEASE);
+    for (int i = 0; i < made; i++) {
+        pthread_join(t[i], NULL);
+    }
+    close(ctx.wq);
+    return 0;
+}
+
 int main(void)
 {
     if (test_concurrency_wake() != 0) {
@@ -243,6 +318,9 @@ int main(void)
         return 1;
     }
     if (test_wake_timeout_exit() != 0) {
+        return 1;
+    }
+    if (test_per_process_share() != 0) {
         return 1;
     }
     printf("[TEST] wq_test: PASS\n");

@@ -15,6 +15,10 @@
 #include "workqueue.h"
 
 #define WQ_MAX_WORKERS 256U
+// The table is the whole system's. One process may hold only a share of it, so that a program with
+// many threads cannot keep every other program (the pools of vLang's spawn among them) from
+// registering a worker. A pool's target is the hart count, and the kernel supports 8 harts.
+#define WQ_MAX_PER_PROC 32U
 
 enum wq_worker_state {
     WQW_UNUSED = 0,
@@ -43,6 +47,7 @@ struct workqueue {
 struct wq_worker {
     struct wq_worker *next;
     int tid;
+    int tgid; // Whose share this slot is
     uint8_t state;
     struct workqueue *wq;
 };
@@ -61,6 +66,18 @@ static struct wq_worker *wq_find_worker_locked(int tid)
         if (w->tid == tid) return w;
     }
     return NULL;
+}
+
+// Slots this process holds (proc_lock held)
+static uint32_t wq_worker_count_locked(int tgid)
+{
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < WQ_MAX_WORKERS; i++) {
+        if (wq_workers[i].state != WQW_UNUSED && wq_workers[i].tgid == tgid) {
+            n++;
+        }
+    }
+    return n;
 }
 
 // Called with proc_lock held.
@@ -112,6 +129,7 @@ static void wq_unregister_locked(struct wq_worker *w)
     *link = w->next;
     w->next = NULL;
     w->tid = 0;
+    w->tgid = 0;
     w->state = WQW_UNUSED;
     w->wq = NULL;
     __atomic_sub_fetch(&wq_active_workers, 1, __ATOMIC_RELEASE);
@@ -326,6 +344,10 @@ static long sys_wq_ctl_impl(int fd, int op, uint64_t arg)
             }
             wq_unregister_locked(w);
         } else {
+            if (wq_worker_count_locked(proc_current()->tgid) >= WQ_MAX_PER_PROC) {
+                ret = -EAGAIN; // This process holds its share of the table already
+                break;
+            }
             w = wq_alloc_worker_locked();
             if (!w) {
                 ret = -ENOSPC;
@@ -336,6 +358,7 @@ static long sys_wq_ctl_impl(int fd, int op, uint64_t arg)
         w->next = *head;
         *head = w;
         w->tid = tid;
+        w->tgid = proc_current()->tgid;
         w->state = WQW_RUNNING;
         w->wq = wq;
         wq->registered++;

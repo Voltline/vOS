@@ -33,6 +33,11 @@ sleep or wake only searches one bucket.
 When a registered worker thread exits without unregistering, the kernel automatically removes it and
 rebalances concurrency if `running < target`.
 
+The worker table holds 256 threads for the whole system, and one process may register at most 32 of
+them (`WQ_CTL_REGISTER` answers `EAGAIN` beyond that, `ENOSPC` when the table itself is full). A
+program with many threads therefore cannot keep other programs, the pools of vLang's `spawn` among
+them, from registering a worker.
+
 ## vLang's spawn pool
 
 vLang's runtime, built for vOS (`-DVLANG_VOS` in `toolchain/build_vlangrt.sh`), runs `spawn` tasks on
