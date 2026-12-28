@@ -109,6 +109,8 @@ pub class UsersPane extends rows.Pane {
     let add_pw: ui.State<string>;
     let selected_user: ui.State<string>;
     let edit_full: ui.State<string>;
+    let sel_is_admin: ui.State<bool>;
+    let admin_pw: ui.State<string>;
     let remove_home: ui.State<bool>;
     let confirm_delete: ui.State<string>;
     let pictures: vector<string>;
@@ -136,6 +138,8 @@ pub class UsersPane extends rows.Pane {
         this.add_pw = ui.state(cx, "");
         this.selected_user = ui.state(cx, "");
         this.edit_full = ui.state(cx, "");
+        this.sel_is_admin = ui.state(cx, false);
+        this.admin_pw = ui.state(cx, "");
         this.remove_home = ui.state(cx, false);
         this.confirm_delete = ui.state(cx, "");
         this.pictures = [];
@@ -267,6 +271,7 @@ pub class UsersPane extends rows.Pane {
             if (u.name == sel) {
                 found = true;
                 this.edit_full.set(u.full_name);
+                this.sel_is_admin.set(this.admins.contains(u.name));
                 break;
             }
             if (u.uid == this.my_uid) {
@@ -280,6 +285,7 @@ pub class UsersPane extends rows.Pane {
         if (!found && fallback != "") {
             this.selected_user.set(fallback);
             this.edit_full.set(fallback_full);
+            this.sel_is_admin.set(this.admins.contains(fallback));
         }
     }
 
@@ -317,6 +323,7 @@ pub class UsersPane extends rows.Pane {
             this.add_name.set("");
             this.add_full.set("");
             this.add_pw.set("");
+            this.admin_pw.set("");
             this.confirm_delete.set("");
             this.avatar_cache = map<string, vector<u32>>();
             this.load_admins();
@@ -324,13 +331,43 @@ pub class UsersPane extends rows.Pane {
         } else if (r.opcode == backend.EV_SESSION_ERROR) {
             let _ = r.next_int();
             this.ctx.say(r.next_text(), true);
+            let sel = this.selected_user.peek();
+            this.sel_is_admin.set(this.admins.contains(sel));
         }
     }
 
     func select_user(u: backend.UserInfo) {
         this.selected_user.set(u.name);
         this.edit_full.set(u.full_name);
+        this.sel_is_admin.set(this.admins.contains(u.name));
         this.confirm_delete.set("");
+    }
+
+    func submit_admin() {
+        let target = this.selected_user.peek();
+        if (target == "") { return; }
+        let want = this.sel_is_admin.peek();
+        let pw = "";
+        if (!this.ctx.is_root) {
+            pw = this.admin_pw.peek();
+            if (pw == "") {
+                this.sel_is_admin.set(this.admins.contains(target));
+                this.ctx.say("Enter your administrator password first", true);
+                return;
+            }
+        }
+        let flag = 0;
+        if (want) { flag = 1; }
+        this.send_sess(new proto.Message(proto.DISPLAY, backend.SESS_SET_ADMIN)
+            .arg(flag).text(target).text(pw));
+    }
+
+    func my_name() -> string {
+        let list = this.users.peek();
+        for u in list {
+            if (u.uid == this.my_uid) { return u.name; }
+        }
+        return "";
     }
 
     func submit_password() {
@@ -459,6 +496,16 @@ pub class UsersPane extends rows.Pane {
             swatch_nodes.push(ui.button("Reset") func() { me.submit_picture(""); });
             prof_rows.push(ui.hstack(swatch_nodes, spacing: 8, padding: 8));
 
+            if (sel_user.uid >= 1000 && (c.is_root || this.admins.contains(this.my_name()))) {
+                if (!c.is_root) {
+                    prof_rows.push(ui.hstack([
+                        ui.field(this.admin_pw, placeholder: "Administrator password", secure: true).grow(),
+                    ], spacing: 10, padding: 8));
+                }
+                prof_rows.push(c.switch_row("Allow user to administer this computer", this.sel_is_admin, func() {
+                    me.submit_admin();
+                }, detail: "Membership in the wheel group (doas)"));
+            }
             if (c.is_root && sel_user.uid >= 1000) {
                 prof_rows.push(c.switch_row("Remove Home Directory", this.remove_home, detail: f"Delete /home/{sel_user.name} along with the account"));
                 let del_label = "Delete User";

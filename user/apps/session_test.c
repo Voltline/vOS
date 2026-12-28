@@ -34,6 +34,7 @@
 #define SESS_DELETE_USER     11
 #define SESS_SET_FULL_NAME   12
 #define SESS_SET_USER_PICTURE 13
+#define SESS_SET_ADMIN        14
 
 #define EV_USER              0
 #define EV_AUTH_OK           1
@@ -491,6 +492,78 @@ int main(void)
     m_init(&m, SESS_DELETE_USER);
     m_str(&m, "root");
     CHECK(m_send(fd, &m) == 0 && m_recv(fd, buf, &op) >= PROTO_HEADER && op == EV_SESSION_ERROR);
+
+    // 12b. F4: SESS_SET_ADMIN (grant/revoke wheel, auth checks, last-admin guard).
+    m_init(&m, SESS_SET_ADMIN);
+    m_i32(&m, 1);
+    m_str(&m, "stest");
+    m_str(&m, "");
+    CHECK(m_send(fd, &m) == 0);
+    CHECK(m_recv(fd, buf, &op) >= PROTO_HEADER && op == EV_OP_OK);
+
+    // Wheel member with wrong password must be rejected.
+    pid_t apw = fork();
+    CHECK(apw >= 0);
+    if (apw == 0) {
+        if (setgid(100) != 0 || setuid(stest_uid) != 0) {
+            _exit(2);
+        }
+        int cfd = connect_sock();
+        if (cfd < 0) _exit(3);
+        struct msg cm;
+        uint8_t cb[PROTO_MAX];
+        uint16_t cop = 0;
+        m_init(&cm, SESS_SET_ADMIN);
+        m_i32(&cm, 0);
+        m_str(&cm, "stest");
+        m_str(&cm, "wrong-pw");
+        if (m_send(cfd, &cm) != 0 || m_recv(cfd, cb, &cop) < PROTO_HEADER || cop != EV_SESSION_ERROR) {
+            _exit(4);
+        }
+        close(cfd);
+        _exit(0);
+    }
+    CHECK(waitpid(apw, &status, 0) == apw && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    // Revoke admin from stest as root.
+    m_init(&m, SESS_SET_ADMIN);
+    m_i32(&m, 0);
+    m_str(&m, "stest");
+    m_str(&m, "");
+    CHECK(m_send(fd, &m) == 0);
+    CHECK(m_recv(fd, buf, &op) >= PROTO_HEADER && op == EV_OP_OK);
+
+    // Non-admin user must be denied.
+    pid_t nadm = fork();
+    CHECK(nadm >= 0);
+    if (nadm == 0) {
+        if (setgid(100) != 0 || setuid(stest_uid) != 0) {
+            _exit(2);
+        }
+        int cfd = connect_sock();
+        if (cfd < 0) _exit(3);
+        struct msg cm;
+        uint8_t cb[PROTO_MAX];
+        uint16_t cop = 0;
+        m_init(&cm, SESS_SET_ADMIN);
+        m_i32(&cm, 1);
+        m_str(&cm, "stest");
+        m_str(&cm, "stest-pass");
+        if (m_send(cfd, &cm) != 0 || m_recv(cfd, cb, &cop) < PROTO_HEADER || cop != EV_SESSION_ERROR) {
+            _exit(4);
+        }
+        close(cfd);
+        _exit(0);
+    }
+    CHECK(waitpid(nadm, &status, 0) == nadm && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    // Last-admin guard: vos is the only remaining wheel member and cannot be removed.
+    m_init(&m, SESS_SET_ADMIN);
+    m_i32(&m, 0);
+    m_str(&m, "vos");
+    m_str(&m, "");
+    CHECK(m_send(fd, &m) == 0);
+    CHECK(m_recv(fd, buf, &op) >= PROTO_HEADER && op == EV_SESSION_ERROR);
 
     m_init(&m, SESS_DELETE_USER);
     m_str(&m, "stest");

@@ -1,5 +1,6 @@
 root:x:0:
 tty:x:5:
+wheel:x:10:vos
 video:x:44:vos
 input:x:105:vos
 users:x:100:vos

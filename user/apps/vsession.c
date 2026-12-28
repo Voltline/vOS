@@ -65,6 +65,7 @@
 #define SESS_DELETE_USER      11
 #define SESS_SET_FULL_NAME    12
 #define SESS_SET_USER_PICTURE 13
+#define SESS_SET_ADMIN        14
 
 #define USER_PIC_DIR          "/var/lib/vos/users"
 #define MAX_PIC_PNG_BYTES     (4 * 1024 * 1024)
@@ -606,6 +607,142 @@ static bool remove_user_from_shadow(const char *username)
     }
     fclose(in);
     if (fflush(out) != 0 || fclose(out) != 0 || rename(tmp, "/etc/shadow") != 0) {
+        unlink(tmp);
+        return false;
+    }
+    return true;
+}
+
+static bool user_in_group(const char *group_name, const char *username)
+{
+    FILE *in = fopen("/etc/group", "r");
+    if (!in) {
+        return false;
+    }
+    size_t glen = strlen(group_name);
+    char line[512];
+    bool found = false;
+    while (fgets(line, sizeof(line), in)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        if (strncmp(line, group_name, glen) != 0 || line[glen] != ':') {
+            continue;
+        }
+        char *last = strrchr(line, ':');
+        if (!last || !last[1]) {
+            break;
+        }
+        char *save = NULL;
+        for (char *tok = strtok_r(last + 1, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
+            if (strcmp(tok, username) == 0) {
+                found = true;
+                break;
+            }
+        }
+        break;
+    }
+    fclose(in);
+    return found;
+}
+
+static int count_group_members(const char *group_name)
+{
+    FILE *in = fopen("/etc/group", "r");
+    if (!in) {
+        return 0;
+    }
+    size_t glen = strlen(group_name);
+    char line[512];
+    char seen[64][64];
+    int count = 0;
+    while (fgets(line, sizeof(line), in)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        if (strncmp(line, group_name, glen) != 0 || line[glen] != ':') {
+            continue;
+        }
+        char *last = strrchr(line, ':');
+        if (!last || !last[1]) {
+            break;
+        }
+        char *save = NULL;
+        for (char *tok = strtok_r(last + 1, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
+            if (!tok[0] || !getpwnam(tok)) {
+                continue;
+            }
+            bool dup = false;
+            for (int i = 0; i < count; i++) {
+                if (strcmp(seen[i], tok) == 0) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup && count < 64) {
+                snprintf(seen[count], sizeof(seen[count]), "%s", tok);
+                count++;
+            }
+        }
+        break;
+    }
+    fclose(in);
+    return count;
+}
+
+static bool set_user_in_group(const char *group_name, int gid, const char *username, bool add)
+{
+    char tmp[128];
+    FILE *in = fopen("/etc/group", "r");
+    if (!in) {
+        return false;
+    }
+    FILE *out = open_unique_temp("/etc/group", 0644, tmp, sizeof(tmp));
+    if (!out) {
+        fclose(in);
+        return false;
+    }
+    size_t glen = strlen(group_name);
+    bool seen_group = false;
+    char line[512];
+    while (fgets(line, sizeof(line), in)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        if (strncmp(line, group_name, glen) == 0 && line[glen] == ':') {
+            seen_group = true;
+            char *last = strrchr(line, ':');
+            if (!last) {
+                fprintf(out, "%s\n", line);
+                continue;
+            }
+            *last = '\0';
+            char members[512];
+            snprintf(members, sizeof(members), "%s", last + 1);
+            fprintf(out, "%s:", line);
+            bool first = true;
+            bool present = false;
+            char *save = NULL;
+            for (char *tok = strtok_r(members, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
+                if (!tok[0]) {
+                    continue;
+                }
+                if (strcmp(tok, username) == 0) {
+                    present = true;
+                    if (!add) {
+                        continue;
+                    }
+                }
+                fprintf(out, "%s%s", first ? "" : ",", tok);
+                first = false;
+            }
+            if (add && !present) {
+                fprintf(out, "%s%s", first ? "" : ",", username);
+            }
+            fprintf(out, "\n");
+            continue;
+        }
+        fprintf(out, "%s\n", line);
+    }
+    fclose(in);
+    if (!seen_group && add) {
+        fprintf(out, "%s:x:%d:%s\n", group_name, gid, username);
+    }
+    if (fflush(out) != 0 || fclose(out) != 0 || rename(tmp, "/etc/group") != 0) {
         unlink(tmp);
         return false;
     }
@@ -1761,6 +1898,61 @@ static void handle_request(struct client *c, const uint8_t *buf, size_t size)
         msg_init(&m, PROTO_DISPLAY_OBJ, EV_OP_OK);
         msg_i32(&m, (int32_t)target_uid);
         msg_str(&m, "picture updated");
+        msg_send(c->fd, &m);
+        break;
+    }
+    case SESS_SET_ADMIN: {
+        int32_t is_admin = 0;
+        char name[64];
+        char password[256] = {0};
+        if (off + 4 > size) {
+            send_error(c->fd, 1, "bad admin request");
+            return;
+        }
+        is_admin = (int32_t)read_u32_le(buf + off);
+        off += 4;
+        if (!read_str(buf, size, &off, name, sizeof(name)) ||
+            (is_admin != 0 && is_admin != 1)) {
+            send_error(c->fd, 1, "bad admin request");
+            return;
+        }
+        (void)read_str(buf, size, &off, password, sizeof(password));
+        if (c->uid != 0) {
+            struct passwd *caller = getpwuid(c->uid);
+            if (!caller || !user_in_group("wheel", caller->pw_name)) {
+                send_error(c->fd, 2, "Administrator authentication required");
+                return;
+            }
+            if (!password[0] || !verify_password(caller->pw_name, password)) {
+                send_error(c->fd, 2, "Incorrect password");
+                return;
+            }
+        }
+        if (!valid_username(name)) {
+            send_error(c->fd, 1, "invalid user name");
+            return;
+        }
+        struct passwd *pw = getpwnam(name);
+        if (!pw) {
+            send_error(c->fd, 1, "user not found");
+            return;
+        }
+        if (pw->pw_uid < 1000) {
+            send_error(c->fd, 2, "Cannot change administrator status for system accounts");
+            return;
+        }
+        if (!is_admin && user_in_group("wheel", name) && count_group_members("wheel") <= 1) {
+            send_error(c->fd, 2, "Cannot remove the last administrator");
+            return;
+        }
+        if (!set_user_in_group("wheel", 10, name, is_admin != 0)) {
+            send_error(c->fd, 3, "failed to update wheel group");
+            return;
+        }
+        struct msg_buf m;
+        msg_init(&m, PROTO_DISPLAY_OBJ, EV_OP_OK);
+        msg_i32(&m, (int32_t)pw->pw_uid);
+        msg_str(&m, is_admin ? "Administrator enabled" : "Administrator removed");
         msg_send(c->fd, &m);
         break;
     }

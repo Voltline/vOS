@@ -301,6 +301,7 @@ Translation rules:
 | 11 | `DELETE_USER` | name, remove_home (optional i32) | root only; rejects uid < 1000, ends active session, updates `/etc/{passwd,shadow,group}`, removes pictures, clears matching `autologin=` (replies `OP_OK` or `SESSION_ERROR`) |
 | 12 | `SET_FULL_NAME` | name, full_name | self or root; updates GECOS field in `/etc/passwd` atomically (replies `OP_OK` or `SESSION_ERROR`) |
 | 13 | `SET_USER_PICTURE` | name, src_path | self or root; `""` clears, otherwise copies a readable PNG (≤ 4 MiB) or `.vicon` (≤ 256 KiB) to `/var/lib/vos/users/<name>.{png,vicon}` (mode `0644`) (replies `OP_OK` or `SESSION_ERROR`) |
+| 14 | `SET_ADMIN` | is_admin (i32 0/1), name, password (optional for root) | root, or a `wheel` member authenticating with their own password; updates `wheel` group membership (`doas.conf` checks `:wheel`) and refuses to remove the last administrator (replies `OP_OK` or `SESSION_ERROR`) |
 
 If `autologin=<name>` is set in `/etc/vos/desktop.conf` (and `--autologin` is not passed), `vsession` starts that user's session directly at boot and falls back to `vgreeter` if the user does not exist. `vgreeter` loads `/var/lib/vos/users/<name>.png` first, then `<name>.vicon`, then a built-in picture from `/usr/share/vos/pictures/`.
 

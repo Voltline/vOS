@@ -32,6 +32,7 @@ pub const SESS_ADD_USER = 9;
 pub const SESS_DELETE_USER = 11;
 pub const SESS_SET_FULL_NAME = 12;
 pub const SESS_SET_USER_PICTURE = 13;
+pub const SESS_SET_ADMIN = 14;
 
 pub const EV_USER = 0;
 pub const EV_SHOW_LOGIN = 3;
@@ -652,6 +653,13 @@ pub class SessionClient {
         return this.request_op(m);
     }
 
+    func set_admin(name: string, is_admin: bool, password: string) -> (int, error) {
+        let flag = 0;
+        if (is_admin) { flag = 1; }
+        let m = new proto.Message(1, SESS_SET_ADMIN).arg(flag).text(name).text(password);
+        return this.request_op(m);
+    }
+
     func change_password(old_pw: string, new_pw: string) -> (int, error) {
         let m = new proto.Message(1, SESS_CHANGE_PASSWORD).text(old_pw).text(new_pw);
         return this.request_op(m);
@@ -681,6 +689,11 @@ pub func user_set_full_name(name: string, full_name: string) -> (int, error) {
 pub func user_set_picture(name: string, src_path: string) -> (int, error) {
     let c = new SessionClient(DEFAULT_SESSION_SOCK);
     return c.set_picture(name, src_path);
+}
+
+pub func user_set_admin(name: string, is_admin: bool, password: string) -> (int, error) {
+    let c = new SessionClient(DEFAULT_SESSION_SOCK);
+    return c.set_admin(name, is_admin, password);
 }
 
 pub func user_change_password(old_pw: string, new_pw: string) -> (int, error) {
