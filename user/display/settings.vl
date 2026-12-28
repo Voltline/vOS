@@ -77,6 +77,56 @@ pub func parse_dock_size(s: string) -> int {
     return v;
 }
 
+// A whole number in [low, high]; `fallback` when the text is not one
+pub func parse_int_in(s: string, low: int, high: int, fallback: int) -> int {
+    let n, err = parse_int(s.trim());
+    if (err != nil) { return fallback; }
+    let v = int(n);
+    if (v < low) { return low; }
+    if (v > high) { return high; }
+    return v;
+}
+
+// A decimal number such as 0.35 or 2, in [low, high]; `fallback` when the text is not one
+pub func parse_num_in(s: string, low: f64, high: f64, fallback: f64) -> f64 {
+    let t = s.trim();
+    if (t.len() == 0) { return fallback; }
+    let v = f64(0.0);
+    let scale = f64(0.0);       // 0 before the point, then 0.1, 0.01, ...
+    let digits = 0;
+    let neg = false;
+    for (let i = 0; i < t.len(); i += 1) {
+        let ch = t.char_at(i);
+        if (i == 0 && ch == '-') { neg = true; continue; }
+        if (ch == '.' && scale == 0.0) { scale = 0.1; continue; }
+        if (ch < '0' || ch > '9') { return fallback; }
+        let d = f64(ch - '0');
+        if (scale == 0.0) { v = v * 10.0 + d; } else { v += d * scale; scale = scale / 10.0; }
+        digits += 1;
+    }
+    if (digits == 0) { return fallback; }
+    if (neg) { v = -v; }
+    if (v < low) { return low; }
+    if (v > high) { return high; }
+    return v;
+}
+
+// Typing and pointing, read by the window server (keys as in docs/settings.md)
+pub const DEFAULT_LAYOUT = "us";
+pub const KEYMAP_DIR = "/usr/share/vos/keymaps";
+pub func key_repeat_delay_ms(conf: map<string, string>) -> int { return parse_int_in(conf["key_repeat_delay_ms"], 150, 2000, 500); }
+pub func key_repeat_rate_hz(conf: map<string, string>) -> int { return parse_int_in(conf["key_repeat_rate_hz"], 2, 60, 30); }
+pub func keyboard_layout(conf: map<string, string>) -> string {
+    let v = conf["keyboard_layout"].trim();
+    // A plain name: no paths
+    if (v.len() == 0 || v.contains("/") || v.contains(".")) { return DEFAULT_LAYOUT; }
+    return v;
+}
+pub func pointer_speed(conf: map<string, string>) -> f64 { return parse_num_in(conf["pointer_speed"], 0.0, 1.0, 0.5); }
+pub func pointer_accel(conf: map<string, string>) -> bool { return parse_bool(conf["pointer_accel"], true); }
+pub func left_handed(conf: map<string, string>) -> bool { return conf["primary_button"].trim() == "right"; }
+pub func double_click_ms(conf: map<string, string>) -> int { return parse_int_in(conf["double_click_ms"], 200, 900, 400); }
+
 // Shared macOS-proportioned Dock geometry helpers (all in points)
 pub func dock_pad_top(icon: int) -> int { return (icon * 21 + 50) / 100; }
 pub func dock_pad_bot(icon: int) -> int { return (icon * 27 + 50) / 100; }

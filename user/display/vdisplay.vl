@@ -733,6 +733,15 @@ class Server {
 
     let repeat_timer: int;
     let repeat_code: int;           // key held for repeating, -1 for none
+    let repeat_delay_ns: i64;       // from the settings: before the first repeat, and between
+    let repeat_ns: i64;
+    let layout_name: string;        // the keyboard layout loaded from the settings, "" for --keymap's
+    let pointer_gain: f64;          // relative pointer motion: speed and whether it accelerates
+    let pointer_accel: bool;
+    let rel_fx: f64;                // the fractions of a pixel the gain left over
+    let rel_fy: f64;
+    let left_handed: bool;          // the right button is the primary one
+    let double_click_ms: int;
 
     let m: Metrics;
     let scale_option: int;          // --scale, 0 to choose from the screen's size
@@ -979,6 +988,11 @@ class Server {
     func start(layout: string, splash: bool) -> error {
         this.m = new Metrics(1);
         this.keys = new keymap.Keymap();
+        this.repeat_delay_ns = REPEAT_DELAY_NS;
+        this.repeat_ns = REPEAT_NS;
+        this.pointer_gain = 1.0;
+        this.pointer_accel = true;
+        this.double_click_ms = DOUBLE_CLICK_MS;
         let kerr = this.keys.load(layout);
         if (kerr != nil) { eprintln("vdisplay: no keyboard layout:", kerr); }
         this.epfd = try sys.epoll_create();
@@ -2281,7 +2295,13 @@ class Server {
             let value = s.read_i32(at + 20);
             if (type == EV_SYN) { this.pointer_frame(); }
             else if (type == EV_KEY) {
-                if (code >= proto.BTN_LEFT && code < proto.BTN_LEFT + 8) { this.pointer_frame(); this.button(code, value != 0); }
+                if (code >= proto.BTN_LEFT && code < proto.BTN_LEFT + 8) {
+                    let b = code;
+                    if (this.left_handed && b == proto.BTN_LEFT) { b = proto.BTN_RIGHT; }
+                    else if (this.left_handed && b == proto.BTN_RIGHT) { b = proto.BTN_LEFT; }
+                    this.pointer_frame();
+                    this.button(b, value != 0);
+                }
                 else { this.key(code, value); }
             } else if (type == EV_REL) {
                 if (code == REL_X) { this.rel_dx += value; this.moved = true; }
@@ -2333,8 +2353,21 @@ class Server {
     func pointer_frame() {
         if (!this.moved) { return; }
         this.moved = false;
-        this.px = max(0, min(this.width - 1, this.px + this.rel_dx));
-        this.py = max(0, min(this.height - 1, this.py + this.rel_dy));
+        // Relative motion: scaled by the speed, and faster the faster the mouse moves
+        let g = this.pointer_gain;
+        if (this.pointer_accel && (this.rel_dx != 0 || this.rel_dy != 0)) {
+            let v = sqrt(f64(this.rel_dx * this.rel_dx + this.rel_dy * this.rel_dy));
+            if (v > 32.0) { v = 32.0; }
+            g = g * (0.7 + v / 20.0);
+        }
+        let fx = f64(this.rel_dx) * g + this.rel_fx;
+        let fy = f64(this.rel_dy) * g + this.rel_fy;
+        let mx = int(fx);
+        let my = int(fy);
+        this.rel_fx = fx - f64(mx);
+        this.rel_fy = fy - f64(my);
+        this.px = max(0, min(this.width - 1, this.px + mx));
+        this.py = max(0, min(this.height - 1, this.py + my));
         this.rel_dx = 0;
         this.rel_dy = 0;
         this.move_cursor();
@@ -2457,7 +2490,7 @@ class Server {
                     this.drag_edges = win.edges(this.px, this.py);
                 } else {
                     let now = sys.monotonic_ns();
-                    if (this.last_click_win == win && now - this.last_click < i64(DOUBLE_CLICK_MS) * 1000000) {
+                    if (this.last_click_win == win && now - this.last_click < i64(this.double_click_ms) * 1000000) {
                         this.last_click_win = nil;
                         this.zoom(win);
                     } else {
@@ -2574,7 +2607,7 @@ class Server {
         this.focus.client.send(new proto.Message(this.focus.id, proto.KEY).arg(code).arg(p).arg(ch).arg(this.keys.mods));
         if (pressed && !is_mod) {
             this.repeat_code = code;
-            let _ = sys.timerfd_set(this.repeat_timer, REPEAT_DELAY_NS, REPEAT_NS);
+            let _ = sys.timerfd_set(this.repeat_timer, this.repeat_delay_ns, this.repeat_ns);
         }
     }
 
@@ -4212,6 +4245,33 @@ class Server {
 
     // A dusk gradient, deep blue above and violet to rose below, with a soft band of light
     // sweeping across it
+    // Key repeat, the layout, pointer speed and acceleration, the primary button, double clicks
+    func apply_input_prefs(conf: map<string, string>) {
+        this.repeat_delay_ns = i64(settings.key_repeat_delay_ms(conf)) * 1000000;
+        this.repeat_ns = i64(1000000000) / i64(settings.key_repeat_rate_hz(conf));
+        // Speed 0..1 is a gain from 0.4 to 2.5, 1 in the middle
+        let sp = settings.pointer_speed(conf);
+        this.pointer_gain = 0.4 + sp * 0.3 + sp * sp * 1.8;
+        this.pointer_accel = settings.pointer_accel(conf);
+        this.left_handed = settings.left_handed(conf);
+        this.double_click_ms = settings.double_click_ms(conf);
+        let want = conf["keyboard_layout"].trim();
+        if (want.len() > 0) {
+            let name = settings.keyboard_layout(conf);
+            if (name != this.layout_name) {
+                let k = new keymap.Keymap();
+                let err = k.load(f"{settings.KEYMAP_DIR}/{name}.map");
+                if (err != nil) {
+                    eprintln(f"vdisplay: no keyboard layout {name}:", err);
+                } else {
+                    k.mods = this.keys.mods;
+                    this.keys = k;
+                    this.layout_name = name;
+                }
+            }
+        }
+    }
+
     func apply_conf_prefs(conf: map<string, string>) {
         // compositor = cpu keeps the GPU out of it; auto and gpu use one when there is one
         let want_gpu = conf["compositor"].trim() != "cpu";
@@ -4225,6 +4285,7 @@ class Server {
         let glass_changed = (new_glass != this.glass_level);
         this.glass_level = new_glass;
         this.reduce_motion = settings.parse_bool(conf["reduce_motion"], false);
+        this.apply_input_prefs(conf);
         let base_nat = settings.parse_bool(conf["scroll_natural"], true);
         if (conf["scroll_natural_mouse"].len() > 0) {
             this.scroll_natural_mouse = settings.parse_bool(conf["scroll_natural_mouse"], base_nat);

@@ -1,26 +1,137 @@
-// Keyboard: key repeat and shortcuts (the settings come with D4b)
+// Keyboard: key repeat, the layout, and the window server's shortcuts
 
+import os;
 import visor.ui as ui;
+import settings;
 import rows;
 
+extern "C" func log(x: f64) -> f64;
+extern "C" func exp(x: f64) -> f64;
+
 pub class KeyboardPane extends rows.Pane {
+    let rate: ui.State<f64>;        // 0..1 along the slider, see rate_hz
+    let delay: ui.State<f64>;       // 0 long .. 1 short, see delay_ms
+    let layout: ui.State<int>;
+    let layouts: vector<string>;    // file names in KEYMAP_DIR, without .map
+    let test: ui.State<string>;
+
     override func id() -> string { return "keyboard"; }
     override func title() -> string { return "Keyboard"; }
     override func symbol() -> string { return "keyboard"; }
     override func tint() -> u32 { return u32(0x8e8e93); }
-    override func keywords() -> string { return "key repeat delay shortcuts typing layout"; }
+    override func keywords() -> string { return "key repeat delay shortcuts typing layout input source language"; }
+
+    override func setup() {
+        this.rate = ui.state(this.ctx.cx, f64(0.8));
+        this.delay = ui.state(this.ctx.cx, f64(0.77));
+        this.layout = ui.state(this.ctx.cx, 0);
+        this.test = ui.state(this.ctx.cx, "");
+        this.layouts = [];
+    }
+
+    override func shown() {
+        let conf = this.ctx.conf();
+        this.rate.set(rate_pos(settings.key_repeat_rate_hz(conf)));
+        this.delay.set(delay_pos(settings.key_repeat_delay_ms(conf)));
+        this.layouts = available_layouts();
+        let cur = settings.keyboard_layout(conf);
+        let at = 0;
+        for (let i = 0; i < this.layouts.len(); i += 1) {
+            if (this.layouts[i] == cur) { at = i; }
+        }
+        this.layout.set(at);
+    }
 
     override func body() -> ui.Node {
         let c = this.ctx;
+        let me = this;
+        let names = vector<string>();
+        for l in this.layouts { names.push(layout_title(l)); }
+        let layout_row = c.unavailable("Layout", "No layouts are installed");
+        if (names.len() > 0) {
+            layout_row = c.popup_row("Layout", names, this.layout, func() {
+                let i = me.layout.peek();
+                if (i < 0 || i >= me.layouts.len()) { return; }
+                let _ = c.save("keyboard_layout", me.layouts[i], f"Layout set to {layout_title(me.layouts[i])}");
+            });
+        }
         return ui.vstack([
-            c.header(this, "Typing and keyboard shortcuts"),
+            c.header(this, "Typing, layouts and keyboard shortcuts"),
             c.group([
-                c.unavailable("Key Repeat Rate", "Coming with the window server's input settings"),
-                c.unavailable("Delay Until Repeat", "Coming with the window server's input settings"),
-            ]),
+                c.slider_row("Key Repeat Rate", this.rate, func() {
+                    let hz = rate_hz(me.rate.peek());
+                    let _ = c.save("key_repeat_rate_hz", f"{hz}", f"Keys repeat {hz} times a second");
+                }, low: "Slow", high: "Fast"),
+                c.slider_row("Delay Until Repeat", this.delay, func() {
+                    let ms = delay_ms(me.delay.peek());
+                    let _ = c.save("key_repeat_delay_ms", f"{ms}", f"Keys start repeating after {ms} ms");
+                }, low: "Long", high: "Short"),
+                c.row("Try It", ui.field(this.test, placeholder: "Hold a key down here").frame(width: 220)),
+            ], title: "Key Repeat"),
+            c.group([layout_row], title: "Input", footer: "Layouts are read from /usr/share/vos/keymaps."),
             c.group([
                 c.value_row("Switch Windows", "Alt Tab"),
+                c.value_row("Switch Windows Backwards", "Alt Shift Tab"),
+                c.value_row("Close Window", "Alt F4"),
+                c.value_row("Copy Instead of Moving (while dragging)", "Alt"),
             ], title: "Shortcuts"),
         ], spacing: 16);
     }
+}
+
+// The slider runs along a logarithmic scale: 2 to 60 repeats a second
+func rate_hz(pos: f64) -> int {
+    let v = 0.0;
+    unsafe { v = 2.0 * exp(pos * log(30.0)); }
+    return int(v + 0.5);
+}
+func rate_pos(hz: int) -> f64 {
+    let v = 0.0;
+    unsafe { v = log(f64(hz) / 2.0) / log(30.0); }
+    return clamp01(v);
+}
+// 1500 ms at the long end, 200 at the short end
+func delay_ms(pos: f64) -> int { return int(1500.0 - clamp01(pos) * 1300.0 + 0.5); }
+func delay_pos(ms: int) -> f64 { return clamp01((1500.0 - f64(ms)) / 1300.0); }
+
+func clamp01(x: f64) -> f64 {
+    if (x < 0.0) { return 0.0; }
+    if (x > 1.0) { return 1.0; }
+    return x;
+}
+
+// The installed layouts, U.S. first, then by name
+func available_layouts() -> vector<string> {
+    let out = vector<string>();
+    let names, err = os.list_dir(settings.KEYMAP_DIR);
+    if (err != nil) { return out; }
+    let found = vector<string>();
+    for n in names {
+        if (n.len() > 4 && n.find(".map") == n.len() - 4) { found.push(n.substr(0, n.len() - 4)); }
+    }
+    for n in found { if (n == settings.DEFAULT_LAYOUT) { out.push(n); } }
+    // A plain insertion sort: there are a handful
+    let rest = vector<string>();
+    for n in found {
+        if (n == settings.DEFAULT_LAYOUT) { continue; }
+        let i = rest.len();
+        rest.push(n);
+        while (i > 0 && layout_title(rest[i - 1]) > layout_title(n)) { rest[i] = rest[i - 1]; i -= 1; }
+        rest[i] = n;
+    }
+    for n in rest { out.push(n); }
+    return out;
+}
+
+// The name a layout's file stands for
+func layout_title(name: string) -> string {
+    let known = "us:U.S. uk:British de:German fr:French es:Spanish it:Italian ch:Swiss German "
+              + "nordic:Nordic se:Swedish no:Norwegian dk:Danish fi:Finnish dvorak:Dvorak colemak:Colemak "
+              + "pt:Portuguese br:Brazilian jp:Japanese";
+    for pair in known.split(" ") {
+        let p = pair.split(":");
+        if (p.len() == 2 && p[0] == name) { return p[1]; }
+    }
+    if (name.len() == 0) { return name; }
+    return name.substr(0, 1).to_upper() + name.substr(1, name.len() - 1);
 }

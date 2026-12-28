@@ -1,4 +1,5 @@
-// Mouse & Trackpad: scroll direction for each, pointer speed (with D4b)
+// Mouse & Trackpad: tracking speed and acceleration, the primary button, double-click speed, and
+// the scroll direction for each kind of device
 
 import visor.ui as ui;
 import settings;
@@ -7,16 +8,27 @@ import rows;
 pub class PointerPane extends rows.Pane {
     let mouse: ui.State<bool>;
     let pad: ui.State<bool>;
+    let speed: ui.State<f64>;
+    let accel: ui.State<bool>;
+    let primary: ui.State<int>;     // 0 left, 1 right
+    let dbl: ui.State<f64>;         // 0 slow .. 1 fast, see dbl_ms
 
     override func id() -> string { return "pointer"; }
     override func title() -> string { return "Mouse & Trackpad"; }
     override func symbol() -> string { return "mouse"; }
     override func tint() -> u32 { return u32(0x8e8e93); }
-    override func keywords() -> string { return "mouse trackpad scroll natural direction pointer speed tracking"; }
+    override func keywords() -> string {
+        return "mouse trackpad scroll natural direction pointer speed tracking acceleration primary button left handed double click";
+    }
 
     override func setup() {
-        this.mouse = ui.state(this.ctx.cx, true);
-        this.pad = ui.state(this.ctx.cx, true);
+        let cx = this.ctx.cx;
+        this.mouse = ui.state(cx, true);
+        this.pad = ui.state(cx, true);
+        this.speed = ui.state(cx, f64(0.5));
+        this.accel = ui.state(cx, true);
+        this.primary = ui.state(cx, 0);
+        this.dbl = ui.state(cx, f64(0.5));
     }
 
     override func shown() {
@@ -24,19 +36,41 @@ pub class PointerPane extends rows.Pane {
         let base = settings.parse_bool(conf["scroll_natural"], true);
         this.mouse.set(settings.parse_bool(conf["scroll_natural_mouse"], base));
         this.pad.set(settings.parse_bool(conf["scroll_natural_trackpad"], base));
+        this.speed.set(settings.pointer_speed(conf));
+        this.accel.set(settings.pointer_accel(conf));
+        let p = 0;
+        if (settings.left_handed(conf)) { p = 1; }
+        this.primary.set(p);
+        this.dbl.set(dbl_pos(settings.double_click_ms(conf)));
     }
 
     override func body() -> ui.Node {
         let c = this.ctx;
         let me = this;
+        let buttons: vector<string> = ["Left", "Right"];
         return ui.vstack([
             c.header(this, "Pointing devices"),
             c.group([
+                c.slider_row("Tracking Speed", this.speed, func() {
+                    let v = int(me.speed.peek() * 100.0 + 0.5);
+                    let _ = c.save("pointer_speed", fixed2(me.speed.peek()), f"Tracking speed set to {v}%");
+                }, low: "Slow", high: "Fast"),
+                c.switch_row("Pointer Acceleration", this.accel, func() {
+                    let _ = c.save_bool("pointer_accel", me.accel.peek(), "");
+                }, detail: "The pointer goes further when the mouse moves quickly"),
+                c.segmented_row("Primary Button", buttons, this.primary, func() {
+                    let v = "left";
+                    if (me.primary.peek() == 1) { v = "right"; }
+                    let _ = c.save("primary_button", v, f"Primary button is the {v} one");
+                }),
+                c.slider_row("Double-Click Speed", this.dbl, func() {
+                    let ms = dbl_ms(me.dbl.peek());
+                    let _ = c.save("double_click_ms", f"{ms}", f"Two clicks within {ms} ms are a double click");
+                }, low: "Slow", high: "Fast"),
                 c.switch_row("Natural Scrolling", this.mouse, func() {
                     let _ = c.save_bool("scroll_natural_mouse", me.mouse.peek(), "");
                 }, detail: "Content moves the way the wheel turns"),
-                c.unavailable("Tracking Speed", "Coming with the window server's input settings"),
-            ], title: "Mouse"),
+            ], title: "Mouse", footer: "Speed and acceleration do not apply to tablets, which follow the host pointer."),
             c.group([
                 c.switch_row("Natural Scrolling", this.pad, func() {
                     let _ = c.save_bool("scroll_natural_trackpad", me.pad.peek(), "");
@@ -44,4 +78,21 @@ pub class PointerPane extends rows.Pane {
             ], title: "Trackpad"),
         ], spacing: 16);
     }
+}
+
+// 900 ms at the slow end, 200 at the fast end
+func dbl_ms(pos: f64) -> int {
+    let p = pos;
+    if (p < 0.0) { p = 0.0; }
+    if (p > 1.0) { p = 1.0; }
+    return int(900.0 - p * 700.0 + 0.5);
+}
+func dbl_pos(ms: int) -> f64 { return (900.0 - f64(ms)) / 700.0; }
+
+// 0.5 as "0.50"
+func fixed2(x: f64) -> string {
+    let n = int(x * 100.0 + 0.5);
+    let frac = n % 100;
+    if (frac < 10) { return f"{n / 100}.0{frac}"; }
+    return f"{n / 100}.{frac}";
 }
