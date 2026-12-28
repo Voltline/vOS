@@ -9,15 +9,28 @@
 
 import struct
 import sys
+import time
+import urllib.error
 import urllib.request
 import zlib
 
 UA = {"User-Agent": "vos-build"}
 
 
+def open_url(req):
+    # Tried up to five times: a TLS handshake or a read can fail once and work the next time
+    for attempt in range(5):
+        try:
+            return urllib.request.urlopen(req, timeout=60)
+        except (urllib.error.URLError, OSError) as e:
+            if attempt == 4:
+                raise SystemExit(f"zip_fetch: {req.full_url}: {e}")
+            time.sleep(2)
+
+
 def get(url, first, last):
     req = urllib.request.Request(url, headers=dict(UA, Range=f"bytes={first}-{last}"))
-    with urllib.request.urlopen(req, timeout=60) as r:
+    with open_url(req) as r:
         if r.status != 206:
             raise SystemExit(f"zip_fetch: {url} does not serve byte ranges")
         return r.read()
@@ -28,7 +41,7 @@ def main():
         raise SystemExit("usage: zip_fetch.py URL OUT_DIR MEMBER...")
     url, out, want = sys.argv[1], sys.argv[2], sys.argv[3:]
     req = urllib.request.Request(url, headers=dict(UA, Range="bytes=0-0"))
-    with urllib.request.urlopen(req, timeout=60) as r:
+    with open_url(req) as r:
         size = int(r.headers["Content-Range"].split("/")[1])
     tail = get(url, max(0, size - 65558), size - 1)
     end = tail.rfind(b"PK\x05\x06")
