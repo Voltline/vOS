@@ -85,6 +85,11 @@ The arguments follow:
 | 17 | `MEMORY_PRESSURE` | level (1 low, 2 critical), available KiB, total KiB, pid, its KiB, its name: memory runs low and pid uses the most (root only: `vsession` sends it); passed on as `MEMORY_LOW` |
 | 18 | `TRACE` | mode (1 starts, clearing the log; 0 stops), path: the frame log; on stop it is written to path when path is not empty (root only). See "Frame trace" |
 | 19 | `NOTIFY` | app name, title, body: a notification, passed on as `NOTIFICATION`. See "Notifications" |
+| 20 | `IM_BIND` | the sender becomes the input method of its user's windows. See "Input methods" |
+| 21 | `IM_KEY_DONE` | serial, handled: the input method's answer to `IM_KEY` |
+| 22 | `IM_PREEDIT` | context, text, cursor begin, cursor end: the text being composed in that window (empty: none); the cursor in bytes of the text, -1 for none |
+| 23 | `IM_COMMIT` | context, text: text for that window to insert, in place of the preedit |
+| 24 | `IM_DELETE_SURROUNDING` | context, bytes before, bytes after the window's cursor to delete |
 
 The formats are `XRGB8888` (1) and `ARGB8888` (2, premultiplied alpha, blended over what is behind). The descriptor of `CREATE_BUFFER` must be a memfd sealed with `F_SEAL_SHRINK` and at least `stride * height` bytes long. The seal keeps the server's mapping from losing pages while it reads them.
 
@@ -107,6 +112,11 @@ The formats are `XRGB8888` (1) and `ARGB8888` (2, premultiplied alpha, blended o
 | 7 | `DESKTOP_BUTTON` | button, pressed, x, y (screen pixels): a press on the bare desktop, to the clients with a menu bar window, for the desktop's context menu |
 | 8 | `MEMORY_LOW` | as `MEMORY_PRESSURE`, to the clients with a menu bar window in the shown session |
 | 9 | `NOTIFICATION` | uid, pid, app name, title, body: a client's `NOTIFY`, to the clients with a menu bar window in its user's session |
+| 10 | `IM_ACTIVATE` | context, purpose, app id: to the input method, when a window of its user that takes text gets the keyboard. The context is the window's handle |
+| 11 | `IM_DEACTIVATE` | context: it lost the keyboard, stopped taking text, or closed |
+| 12 | `IM_KEY` | serial, context, code, pressed (0, 1, 2 for a repeat), character, modifiers: a key for that window; answer with `IM_KEY_DONE` |
+| 13 | `IM_CURSOR` | context, x, y, width, height: the window's text cursor, in screen pixels |
+| 14 | `IM_SURROUNDING` | context, text, cursor, anchor: the text around the window's cursor (offsets in bytes); not for terminals |
 
 The error codes are:
 
@@ -140,11 +150,14 @@ The error codes are:
 | 8 | `SET_CURSOR` | shape over the content: arrow 0, text 1, hand 2, none 3 |
 | 9 | `MINIMIZE` | |
 | 10 | `SET_SCALE` | pixels per point the buffers are drawn at, 1 to 4 (1 at first) |
-| 11 | `MOVE` | x, y on the screen, in pixels: places a menu, lens or notification (roles 4, 5 and 6) |
+| 11 | `MOVE` | x, y on the screen, in pixels: places a menu, lens, notification or candidate window (roles 4, 5, 6 and 7) |
 | 12 | `SET_MENUS` | the program's menus for the menu bar: one item per line, "menu title TAB item label TAB item id"; the label "-" is a separator |
 | 13 | `SET_ANCHOR` | parent window id, rel_x, rel_y (pixels relative to parent content origin): anchors a menu (role 4 only), flipping/clamping away from screen edges and bars |
 | 14 | `SET_STYLE` | flags, before the window is first shown. Full-size content 1: the content fills the whole frame, title bar included; the server draws only the close, minimize, and zoom buttons over its top strip, and no title. Configure sizes are then the frame's size. |
 | 15 | `SET_DRAG_REGIONS` | count (at most 16), then x, y, width, height of each, in buffer pixels: where a press moves the window and a double click zooms it, for full-size content. With none (the default) it is the strip as high as a title bar along the top; presses elsewhere go to the program. |
+| 16 | `TEXT_INPUT` | on (1) or off (0), purpose: normal 0, terminal 1, password 2. While on and the window has the keyboard, its keys go to the input method first (never for a password). See "Input methods" |
+| 17 | `TEXT_CURSOR` | x, y, width, height of the text cursor, in buffer pixels of the content: the input method puts its candidates there |
+| 18 | `TEXT_SURROUNDING` | text, cursor, anchor: the text around the cursor, offsets in bytes |
 
 Attach, damage, and frame requests take effect together at the next `COMMIT`.
 
@@ -169,6 +182,9 @@ Attach, damage, and frame requests take effect together at the next `COMMIT`.
 | 12 | `DRAG_LEAVE` | |
 | 13 | `DRAG_DROP` | x, y, action, mime, length, plus a sealed memfd with the data when length > 0 and a read-only file descriptor or nothing |
 | 14 | `DRAG_ENDED` | accepted, action: to the source window, when its drag is over |
+| 15 | `PREEDIT` | text, cursor begin, cursor end: the input method's text being composed, to draw at the cursor, underlined, without changing the text (empty: none) |
+| 16 | `COMMIT_TEXT` | text: insert it at the cursor, in place of the preedit |
+| 17 | `DELETE_SURROUNDING` | before, after: delete that many bytes around the cursor |
 
 - `CONFIGURE` is the size the user dragged the window to. The client answers by committing a buffer of that size.
 - `CLOSE` asks the client to close the window. The client decides what to do.
@@ -271,6 +287,43 @@ A client sends `NOTIFY` (display request 19: app name, title, body) to show a no
 `vshell` shows each as a banner at the top right, under the menu bar: a window with `ROLE_NOTIFICATION = 6`, which goes over the normal windows and lenses but under menus and the greeter, is placed with `MOVE` (it may stand out past the right edge, so it can slide in), is frosted like a menu with 14-point corners, and never takes the keyboard. A banner slides in from the right, stays 5 seconds (while the pointer is over it, until two seconds after it leaves), and slides out; a click dismisses it. Up to three show at once, newest at the bottom; a fourth sends the oldest away, and the rest move up. Under Reduce Motion they appear and go without sliding.
 
 `ROLE_LENS = 5` is a draggable, borderless floating panel that uses the same Liquid Glass material pipeline as the Dock. Left-button drags move it smoothly across the desktop, right-button presses are delivered to the client (for context menus), transparent corner pixels pass clicks through, and it takes keyboard focus when clicked so `Esc` or `q` can close it.
+
+## Input methods
+
+An input method turns keys into text a keyboard cannot type directly: pinyin into Chinese, romaji
+into kana and kanji, jamo into Hangul. It is a client like any other that sends `IM_BIND`; it then
+serves the windows of its own user (root's serves root's). A second bind for the same user replaces
+the first. The input method of vOS is fcitx5, with a frontend of its own for this protocol; `imdemo`
+is a small one for tests.
+
+- **Taking text.** A window that takes text sends `TEXT_INPUT` with on and a purpose, and keeps
+  `TEXT_CURSOR` up to date (and `TEXT_SURROUNDING` where it can). Visor's text fields, `vedit` and
+  `vterm` do this. A password field sends purpose 2: its keys never reach an input method.
+- **Activation.** When such a window has the keyboard, its user's input method gets `IM_ACTIVATE`
+  with the window's handle as the context, then `IM_SURROUNDING` and `IM_CURSOR` (in screen pixels,
+  again whenever the cursor or the window moves). When it loses the keyboard, stops taking text or
+  closes, the input method gets `IM_DEACTIVATE`, and the window an empty `PREEDIT`.
+- **Keys.** Each key for the window, presses, repeats and releases alike, goes to the input method
+  as `IM_KEY` with a serial, after the server's own shortcuts (Alt+Tab, Alt+F4, Escape for menus).
+  The input method answers `IM_KEY_DONE`: handled keys stop there, others go on to the window as
+  `KEY`. Keys keep their order: while one waits for its answer, the keys after it wait too. A key
+  not answered in 300 ms goes to the window as not handled, and so do the waiting keys of an input
+  method that disconnects.
+- **Text.** `IM_PREEDIT`, `IM_COMMIT` and `IM_DELETE_SURROUNDING` reach the window named by the
+  context as `PREEDIT`, `COMMIT_TEXT` and `DELETE_SURROUNDING`, only while it is the active
+  context of that input method; text is cut to 1000 bytes. The window draws the preedit at its
+  cursor, underlined, and replaces it with the next commit.
+- **Candidates.** The input method shows them in its own window with `ROLE_CANDIDATE = 7`: no
+  frame, over everything including menus, placed with `MOVE` (kept on the screen), frosted like a
+  menu, and never given the keyboard or focus.
+
+From vLang, a window calls `set_text_input(on, purpose)`, `set_text_cursor(x, y, w, h)` and
+`set_text_surrounding(text, cursor, anchor)`, and gets `Event.Preedit`, `Event.CommitText` and
+`Event.DeleteSurrounding`; an input method calls `conn.im_bind()`, gets `Event.ImActivate`,
+`ImDeactivate`, `ImKey`, `ImCursor` and `ImSurrounding`, and answers with `im_key_done`,
+`im_preedit`, `im_commit` and `im_delete_surrounding`. A Visor view takes text by returning a
+purpose from `text_purpose()` and implementing `text_cursor()`, `preedit()`, `commit_text()` and
+`delete_surrounding()`.
 
 ## HiDPI
 

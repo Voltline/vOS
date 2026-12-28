@@ -538,6 +538,14 @@ pub class View {
     func key_down(code: int, ch: int, mods: int) -> bool { return false; }
     func cursor() -> int { return proto.CURSOR_ARROW; }
 
+    // Text input. A view that takes text returns what for (proto.TEXT_*), and while it has the
+    // focus its keys go through the input method, which answers with these; -1 takes none
+    func text_purpose() -> int { return -1; }
+    func text_cursor() -> vc.Rect { return vc.rect(0, 0, 0, 0); }   // the caret, in the view's points
+    func preedit(text: string, cursor_begin: int, cursor_end: int) { }
+    func commit_text(text: string) { }
+    func delete_surrounding(before: int, after: int) { }
+
     // Drag and drop: a view that wants a drag coming over it calls d.accept() and returns true;
     // it keeps the drag until it leaves the window or is dropped
     func drag_enter(d: Drag) -> bool { return false; }
@@ -820,6 +828,25 @@ pub class Host implements vc.Content {
                 }
             }
         }
+        this.update_text_input();
+    }
+
+    // Tells the window server whether the focused view takes text, and where its caret is
+    func update_text_input() {
+        if (this.win == nil || this.win.dw == nil) { return; }
+        let v = this.focus;
+        let purpose = -1;
+        if (v != nil && !v.hidden) { purpose = v.text_purpose(); }
+        if (purpose < 0) {
+            let _ = this.win.dw.set_text_input(false, 0);
+            return;
+        }
+        let _ = this.win.dw.set_text_input(true, purpose);
+        let ox, oy, inside = v.origin();
+        if (!inside) { return; }
+        let r = v.text_cursor();
+        let k = this.scale;
+        let _ = this.win.dw.set_text_cursor((ox + r.x) * k, (oy + r.y) * k, r.w * k, r.h * k);
     }
 
     func draw(c: paint.Canvas, dirty: vc.Rect) {
@@ -876,6 +903,7 @@ pub class Host implements vc.Content {
         this.focus = v;
         if (old != nil) { old.focus_changed(false); }
         if (v != nil) { v.focus_changed(true); }
+        this.update_text_input();
     }
 
     func collect_focusable(v: View, out: vector<View>) {
@@ -1008,6 +1036,9 @@ pub class Host implements vc.Content {
             case PointerUp(b, x, y) { this.pointer_up(b, x, y); }
             case Scroll(dx, dy) { this.scroll_at(this.pointer_x, this.pointer_y, dx, dy); }
             case KeyDown(code, ch, mods) { return this.key_down(code, ch, mods); }
+            case Preedit(t, b, en) { if (this.focus != nil) { this.focus.preedit(t, b, en); } }
+            case CommitText(t) { if (this.focus != nil) { this.focus.commit_text(t); } }
+            case DeleteSurrounding(before, after) { if (this.focus != nil) { this.focus.delete_surrounding(before, after); } }
             case Menu(item) {
                 let f = this.on_menu;
                 if (f != nil) { f(item); }
@@ -1550,10 +1581,16 @@ pub class TextField extends View {
     let on_change: func(string);
     let on_submit: func(string);
     let secure: bool;       // a password: shown as one * per byte, not copied
+    let pre: string;        // the input method's text being composed, shown at the caret
+    let pre_at: int;        // its cursor, in bytes of pre
 
-    // What is drawn and measured: the text, or as many *s as it has bytes (so offsets match)
+    // What is drawn and measured: the text with the preedit at the caret, or as many *s as the
+    // text has bytes (so offsets match)
     func shown() -> string {
-        if (!this.secure) { return this.text; }
+        if (!this.secure) {
+            if (this.pre == "") { return this.text; }
+            return this.text.substr(0, this.caret) + this.pre + this.text.substr(this.caret, -1);
+        }
         let out = "";
         for (let i = 0; i < this.text.len(); i += 1) { out += "*"; }
         return out;
@@ -1604,7 +1641,46 @@ pub class TextField extends View {
     override func first_focus() -> bool { return true; }
     override func cursor() -> int { return proto.CURSOR_TEXT; }
 
-    func caret_x(f: tx.Font) -> int { return this.text_width(f, this.shown().substr(0, this.caret)); }
+    func caret_x(f: tx.Font) -> int { return this.text_width(f, this.shown().substr(0, this.caret + this.pre_cursor())); }
+
+    // Where the caret is inside the preedit, in bytes
+    func pre_cursor() -> int {
+        if (this.pre == "") { return 0; }
+        if (this.pre_at < 0 || this.pre_at > this.pre.len()) { return this.pre.len(); }
+        return this.pre_at;
+    }
+
+    override func text_purpose() -> int {
+        if (this.secure) { return proto.TEXT_PASSWORD; }
+        return proto.TEXT_NORMAL;
+    }
+
+    override func text_cursor() -> vc.Rect {
+        let f = this.font(0, false);
+        let lh = this.line_height(f);
+        return vc.rect(FIELD_PAD + this.caret_x(f) - this.scroll_x, (this.frame.h - lh) / 2, 1, lh);
+    }
+
+    override func preedit(text: string, cursor_begin: int, cursor_end: int) {
+        if (this.has_selection() && text != "") { this.insert(""); }
+        this.pre = text;
+        this.pre_at = cursor_begin;
+        this.invalidate();
+    }
+
+    override func commit_text(text: string) {
+        this.pre = "";
+        this.insert(text);
+    }
+
+    override func delete_surrounding(before: int, after: int) {
+        let from = max(0, this.caret - before);
+        let to = min(this.text.len(), this.caret + after);
+        this.text = this.text.substr(0, from) + this.text.substr(to, -1);
+        this.caret = from;
+        this.anchor = from;
+        this.changed();
+    }
 
     // Keep the caret inside the field
     func follow(f: tx.Font) {
@@ -1639,6 +1715,12 @@ pub class TextField extends View {
             p.fill(x0, ty, x1 - x0, lh, t.selection);
         }
         p.text(f, FIELD_PAD - this.scroll_x, ty, t.text, this.shown());
+        if (this.pre != "") {
+            // The text being composed, underlined
+            let px0 = FIELD_PAD + this.text_width(f, this.shown().substr(0, this.caret)) - this.scroll_x;
+            let pw = this.text_width(f, this.pre);
+            p.fill(px0, ty + lh - 1, pw, 1, t.text);
+        }
         if (focused && !this.has_selection()) {
             let cx = FIELD_PAD + this.caret_x(f) - this.scroll_x;
             p.fill(cx, ty, 1, lh, t.accent);

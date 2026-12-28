@@ -284,6 +284,12 @@ pub enum Event {
     // Handled means accepted. file_fd: a descriptor the source opened for a dropped file, or -1;
     // read it while handling the event, Visor closes it afterwards.
     Drop(x: int, y: int, action: int, mime: string, data: string, file_fd: int),
+    // From the input method, for the focused view that takes text (View.text_purpose()): text being
+    // composed (empty: none; cursor in bytes, -1 for none), text to insert, bytes around the
+    // cursor to delete
+    Preedit(text: string, cursor_begin: int, cursor_end: int),
+    CommitText(text: string),
+    DeleteSurrounding(before: int, after: int),
 }
 
 // What a window shows: Visor asks it to draw the parts that changed and gives it the events
@@ -411,6 +417,9 @@ pub class Window {
                 else { e = Event.KeyUp(code: code, ch: ch, mods: mods); }
             }
             case Menu(_, item) { e = Event.Menu(item: item); }
+            case Preedit(_, t, b, en) { e = Event.Preedit(text: t, cursor_begin: b, cursor_end: en); }
+            case CommitText(_, t) { e = Event.CommitText(text: t); }
+            case DeleteSurrounding(_, before, after) { e = Event.DeleteSurrounding(before: before, after: after); }
             case DragEnter(_, x, y, actions, action, _, mimes) {
                 e = Event.DragEnter(x: x / k, y: y / k, actions: actions, action: action, mimes: mimes);
             }

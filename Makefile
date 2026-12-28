@@ -46,6 +46,7 @@ LOCALE_FILES        := $(wildcard $(USER_DIR)/share/locale/*.txt)
 ICON_FILES          := $(wildcard $(USER_DIR)/share/icons/*.vicon $(USER_DIR)/share/icons/symbols/*.vicon $(USER_DIR)/share/pictures/*.vicon)
 USER_VDISPLAY_ELF   := $(BUILD_DIR)/user_vdisplay.elf
 USER_WSDEMO_ELF     := $(BUILD_DIR)/user_wsdemo.elf
+USER_IMDEMO_ELF     := $(BUILD_DIR)/user_imdemo.elf
 USER_WSHELLO_ELF    := $(BUILD_DIR)/user_wshello.elf
 VITRA_LIB           := $(SYSROOT)/usr/lib/libvitra.a
 VITRA_HEADERS       := $(SYSROOT)/usr/include/vitra.h $(SYSROOT)/usr/include/vitra_math.h
@@ -357,6 +358,7 @@ USER_ELFS := \
 	$(USER_SDL_DEMO_ELF) \
 	$(USER_VDISPLAY_ELF) \
 	$(USER_WSDEMO_ELF) \
+	$(USER_IMDEMO_ELF) \
 	$(USER_WSHELLO_ELF) \
 	$(USER_VTERM_ELF) \
 	$(USER_VSHELL_ELF) \
@@ -985,6 +987,10 @@ $(USER_WSDEMO_ELF): $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
 	$(VLANG_VOS) $(USER_DIR)/display/wsdemo.vl -o $@ -lvosdisplay $(TEXT_LIBS)
 
+$(USER_IMDEMO_ELF): $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
+	@mkdir -p $(dir $@)
+	$(VLANG_VOS) $(USER_DIR)/display/imdemo.vl -o $@ -lvosdisplay $(TEXT_LIBS)
+
 $(FREETYPE_LIB): toolchain/build_freetype.sh $(MUSL_LIBC) $(BUILTINS_LIB)
 	./toolchain/build_freetype.sh
 
@@ -1308,6 +1314,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_BF2_CLIENT_ELF) $(USER_ETC) $(USER_DIR)/bundles
 		--tree /usr/share/vos/locale=$(USER_DIR)/share/locale \
 		--tree /usr/share/vos/pictures=$(USER_DIR)/share/pictures \
 		--file /usr/vos/bin/wsdemo=$(USER_WSDEMO_ELF) \
+		--file /usr/vos/bin/imdemo=$(USER_IMDEMO_ELF) \
 		--file /usr/vos/bin/wshello=$(USER_WSHELLO_ELF) \
 		--file /usr/lib/libvosdisplay.a=$(DISPLAY_LIB) \
 		--file /usr/lib/libvitra.a=$(VITRA_LIB) \

@@ -91,6 +91,8 @@ class Vterm {
     let output: vector<byte>;     // scratch space reused for each PTY wakeup
     let full_redraw: bool;
     let cursor_row: int;      // Where the cursor was last drawn
+    let pre: string;          // the input method's text being composed, over the cells at the cursor
+    let pre_row: int;         // the row it was drawn on, -1 for none
 
     // Scrollback: how many lines up from the live screen the view is
     let view: int;
@@ -151,6 +153,7 @@ class Vterm {
             if (!full) { this.win.damage_rect(0, this.pad + y * this.chh, w, this.chh); }
         }
         this.cursor_row = t.cy;
+        if (this.pre != "" && this.view == 0) { this.draw_preedit(px, w, h); }
         if (this.view > 0) { this.draw_scrollbar(px, w, h); }
         if (this.drop_on) { this.draw_drop_ring(px, w, h); }
     }
@@ -199,6 +202,43 @@ class Vterm {
             }
         }
         this.win.damage_rect(x, 0, bw, h);
+    }
+
+    // The preedit from the cursor on, underlined, in cells of its own (wrapping is not needed:
+    // what does not fit is cut at the right edge)
+    func draw_preedit(px: vector<u32>, w: int, h: int) {
+        let t = this.t;
+        let top = this.pad + t.cy * this.chh;
+        if (top + this.chh > h) { return; }
+        let left = this.pad + t.cx * this.cw;
+        let right = this.pad + t.cols * this.cw;
+        let cps = decode_utf8(this.pre);
+        let x = left;
+        for cp in cps {
+            let cw = this.cw * max(1, term.char_width(cp));
+            if (x + cw > right) { break; }
+            for (let row = top; row < top + this.chh; row += 1) { px.span(row * w + x, cw).fill(u32(BG)); }
+            let _ = this.font.draw_char(px, w, h, x, top, u32(FG), cp);
+            x += cw;
+        }
+        if (x > left) { px.span((top + this.font.ascent() + 1) * w + left, x - left).fill(u32(FG)); }
+        this.pre_row = t.cy;
+        this.win.damage_rect(0, top, w, this.chh);
+    }
+
+    // Tells the input method where the cursor cell is
+    func update_text_input() {
+        let t = this.t;
+        let _ = this.win.set_text_input(true, proto.TEXT_TERMINAL);
+        let _ = this.win.set_text_cursor(this.pad + t.cx * this.cw, this.pad + t.cy * this.chh, this.cw, this.chh);
+    }
+
+    func set_preedit(text: string) {
+        if (text == this.pre) { return; }
+        if (this.pre_row >= 0 && this.pre_row < this.t.rows) { this.t.touch(this.pre_row); }
+        this.t.touch(this.t.cy);
+        this.pre = text;
+        this.pre_row = -1;
     }
 
     func draw_row(px: vector<u32>, w: int, h: int, y: int) {
@@ -259,6 +299,7 @@ class Vterm {
         for d in this.t.dirty { if (d) { any = true; } }
         if (!any) { return nil; }
         this.render();
+        this.update_text_input();
         return this.win.present();
     }
 
@@ -769,6 +810,13 @@ class Vterm {
                                 if (focused) { this.write("\x1b[I".bytes()); } else { this.write("\x1b[O".bytes()); }
                             }
                         }
+                        case Preedit(w, text, _, _) { if (w == this.win.id) { this.set_preedit(text); } }
+                        case CommitText(w, text) {
+                            if (w != this.win.id) { continue; }
+                            this.set_preedit("");
+                            if (this.view > 0) { this.view = 0; this.full_redraw = true; }
+                            this.write(text.bytes());
+                        }
                         case Key(w, code, pressed, ch, mods) {
                             if (ctx.owns(w)) {
                                 let id = ctx.on_key(code, pressed);
@@ -862,6 +910,26 @@ func max(a: int, b: int) -> int { if (a > b) { return a; } return b; }
 
 // Box drawing (U+2500-U+257F, the light and heavy lines) and full blocks drawn to fill the cell,
 // so that lines join across cells; false for characters left to the font
+func decode_utf8(s: string) -> vector<int> {
+    let out = vector<int>();
+    let i = 0;
+    while (i < s.len()) {
+        let b = int(s[i]);
+        let n = 0;
+        let cp = b;
+        if (b >= 0xf0) { n = 3; cp = b & 0x07; }
+        else if (b >= 0xe0) { n = 2; cp = b & 0x0f; }
+        else if (b >= 0xc0) { n = 1; cp = b & 0x1f; }
+        i += 1;
+        for (let j = 0; j < n && i < s.len(); j += 1) {
+            cp = (cp << 6) | (int(s[i]) & 0x3f);
+            i += 1;
+        }
+        out.push(cp);
+    }
+    return out;
+}
+
 func draw_box(px: vector<u32>, w: int, left: int, top: int, cw: int, chh: int, c: int, color: u32) -> bool {
     if (c == 0x2588) {
         for (let y = top; y < top + chh; y += 1) { px.span(y * w + left, cw).fill(color); }
@@ -923,6 +991,8 @@ func start() -> error {
         }
     }
     let v = new Vterm();
+    v.pre = "";
+    v.pre_row = -1;
     v.tr = i18n.load(os.env("HOME"));
     v.conn = try display.connect();
     defer v.conn.close();

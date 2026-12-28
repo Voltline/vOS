@@ -1,0 +1,369 @@
+// imdemo - a small input method, for trying the window server's input method protocol
+//
+//     imdemo [--test SECONDS]
+//
+// It binds as the input method of its user's windows and turns typed pinyin into the few
+// characters of its own table: letters compose (shown at the cursor, underlined), Space or 1
+// takes the first candidate, 2..9 another, Enter the letters as they are, Backspace takes one
+// back, Escape drops them. Keys it does not want (any while nothing is composed, except letters)
+// go to the window. The candidates show in a ROLE_CANDIDATE window under the text cursor.
+//
+// With --test it also opens a window that takes text and prints "IMTEST ..." for what it gets
+// (commits as code points, so a serial console shows them), and exits after SECONDS. The real
+// input method is fcitx5 with the vOS frontend (docs/input-methods.md).
+
+import os;
+import sys;
+import std;
+import display;
+import proto;
+import text;
+import paint;
+import theme;
+
+const KEY_ESC = 1;
+const KEY_1 = 2;
+const KEY_9 = 10;
+const KEY_BACKSPACE = 14;
+const KEY_ENTER = 28;
+const KEY_SPACE = 57;
+
+// Pinyin, then its candidates, best first
+const TABLE = "ni\t你 泥 拟 尼\n" +
+              "hao\t好 号 毫 豪\n" +
+              "nihao\t你好 拟好\n" +
+              "zhong\t中 种 重 钟\n" +
+              "wen\t文 问 闻 稳\n" +
+              "zhongwen\t中文\n" +
+              "shi\t是 时 事 十 识\n" +
+              "jie\t界 节 接 解\n" +
+              "shijie\t世界 视界\n";
+
+func min(a: int, b: int) -> int { if (a < b) { return a; } return b; }
+func max(a: int, b: int) -> int { if (a > b) { return a; } return b; }
+
+func hex4(v: int) -> string {
+    let digits = "0123456789ABCDEF";
+    let out = "";
+    let n = v;
+    for (let i = 0; i < 4 || n > 0; i += 1) {
+        out = digits.substr(n & 15, 1) + out;
+        n = n >> 4;
+    }
+    return out;
+}
+
+func decode_utf8(s: string) -> vector<int> {
+    let out = vector<int>();
+    let i = 0;
+    while (i < s.len()) {
+        let b = int(s[i]);
+        let n = 0;
+        let cp = b;
+        if (b >= 0xf0) { n = 3; cp = b & 0x07; }
+        else if (b >= 0xe0) { n = 2; cp = b & 0x0f; }
+        else if (b >= 0xc0) { n = 1; cp = b & 0x1f; }
+        i += 1;
+        for (let j = 0; j < n && i < s.len(); j += 1) {
+            cp = (cp << 6) | (int(s[i]) & 0x3f);
+            i += 1;
+        }
+        out.push(cp);
+    }
+    return out;
+}
+
+class Ime {
+    let conn: display.Connection;
+    let table: map<string, vector<string>>;
+    let ctx: int;           // the active context (a window's handle), -1 for none
+    let typed: string;      // the letters composed so far
+    let cands: vector<string>;
+    let cx: int;            // the text cursor, screen pixels
+    let cy: int;
+    let ch: int;
+    let panel: display.Window;
+    let font: text.Font;
+    let small: text.Font;
+
+    func load() {
+        this.table = map<string, vector<string>>();
+        for line in TABLE.split("\n") {
+            let tab = line.find("\t");
+            if (tab < 0) { continue; }
+            this.table[line.substr(0, tab)] = line.substr(tab + 1, -1).split(" ");
+        }
+    }
+
+    // The candidates for the letters: the whole of them, else the longest syllable they start with
+    func lookup() {
+        this.cands = vector<string>();
+        if (this.typed == "") { return; }
+        if (this.table.contains(this.typed)) {
+            for c in this.table[this.typed] { this.cands.push(c); }
+            return;
+        }
+        for (let n = this.typed.len() - 1; n > 0; n -= 1) {
+            let head = this.typed.substr(0, n);
+            if (this.table.contains(head)) {
+                for c in this.table[head] { this.cands.push(c + this.typed.substr(n, -1)); }
+                return;
+            }
+        }
+    }
+
+    func update() {
+        this.lookup();
+        let _ = this.conn.im_preedit(this.ctx, this.typed, this.typed.len(), this.typed.len());
+        this.show_panel();
+    }
+
+    func commit(s: string) {
+        this.typed = "";
+        this.cands = vector<string>();
+        let _ = this.conn.im_preedit(this.ctx, "", -1, -1);
+        let _ = this.conn.im_commit(this.ctx, s);
+        this.show_panel();
+        println(f"imdemo: commit {s.len()} bytes");
+    }
+
+    func reset() {
+        this.typed = "";
+        this.cands = vector<string>();
+        this.show_panel();
+    }
+
+    // true: the key was the input method's
+    func key(code: int, pressed: int, ch: int, mods: int) -> bool {
+        let plain = (mods & (proto.MOD_CTRL | proto.MOD_ALT)) == 0;
+        let composing = this.typed != "";
+        if (pressed == 0) { return composing; }
+        if (plain && ch >= 'a' && ch <= 'z') {
+            let b: vector<byte> = [byte(ch)];
+            this.typed += string(b.span());
+            this.update();
+            return true;
+        }
+        if (!composing) { return false; }
+        if (code == KEY_SPACE || (code >= KEY_1 && code <= KEY_9)) {
+            let i = 0;
+            if (code != KEY_SPACE) { i = code - KEY_1; }
+            if (i < this.cands.len()) { this.commit(this.cands[i]); }
+            else if (code == KEY_SPACE) { this.commit(this.typed); }
+            return true;
+        }
+        if (code == KEY_ENTER) { this.commit(this.typed); return true; }
+        if (code == KEY_BACKSPACE) {
+            this.typed = this.typed.substr(0, this.typed.len() - 1);
+            this.update();
+            return true;
+        }
+        if (code == KEY_ESC) {
+            this.typed = "";
+            this.update();
+            return true;
+        }
+        return true;    // nothing else gets past letters being composed
+    }
+
+    // The candidates in a frosted card under the cursor, the first one in the accent colour
+    func show_panel() {
+        if (this.cands.len() == 0) {
+            if (this.panel != nil) { let _ = this.panel.destroy(); this.panel = nil; }
+            return;
+        }
+        let k = this.conn.scale;
+        if (this.font == nil) {
+            let f, err = text.open(text.SANS, 15 * k);
+            if (err != nil) { f, err = text.builtin(1); }
+            this.font = f;
+            let s, err2 = text.open(text.SANS, 11 * k);
+            if (err2 != nil) { s = f; }
+            this.small = s;
+        }
+        let probe = paint.on_pixels(vector<u32>(1, 0), 1, 1);
+        probe.scale = k;
+        let pad = 6;
+        let gap = 14;
+        let w = pad * 2;
+        let labels = vector<string>();
+        for (let i = 0; i < this.cands.len(); i += 1) {
+            labels.push(f"{i + 1}");
+            w += probe.text_width(this.small, labels[i]) + 4 + probe.text_width(this.font, this.cands[i]) + gap;
+        }
+        let h = 32;
+        if (this.panel != nil && (this.panel.width != w * k || this.panel.height != h * k)) {
+            let _ = this.panel.destroy();
+            this.panel = nil;
+        }
+        if (this.panel == nil) {
+            let win, err = this.conn.create_window(w * k, h * k, "candidates");
+            if (err != nil) { eprintln("imdemo:", err); return; }
+            let _ = win.set_scale(k);
+            let _ = win.set_role(proto.ROLE_CANDIDATE);
+            let _ = win.set_alpha(true);
+            this.panel = win;
+        }
+        let _ = this.panel.move(this.cx, this.cy + this.ch + 4 * k);
+        let c = paint.on_pixels(this.panel.pixels(), w * k, h * k);
+        c.scale = k;
+        c.clear(0);
+        c.round_rect(0, 0, w, h, theme.CORNER_OUTER, u32(0x000000), 26);
+        c.round_rect(1, 1, w - 2, h - 2, theme.concentric(theme.CORNER_OUTER, 1.0), u32(0xf6f6f8), 214);
+        let x = pad + 4;
+        for (let i = 0; i < this.cands.len(); i += 1) {
+            let lw = c.text_width(this.small, labels[i]);
+            let cw = c.text_width(this.font, this.cands[i]);
+            if (i == 0) { c.round_rect(x - 5, 4, lw + 4 + cw + 10, h - 8, theme.CORNER_INNER, u32(0x2474f5), 255); }
+            let ink = u32(0x1a1a1e);
+            let dim = u32(0x6e6e73);
+            if (i == 0) { ink = u32(0xffffff); dim = u32(0xdfe8ff); }
+            let _ = c.text(this.small, x, (h - c.line_height(this.small)) / 2 + 1, dim, 255, labels[i]);
+            let _ = c.text(this.font, x + lw + 4, (h - c.line_height(this.font)) / 2, ink, 255, this.cands[i]);
+            x += lw + 4 + cw + gap;
+        }
+        if (!c.borrowed) { this.panel.pixels().span().copy_from(c.px.span()); }
+        this.panel.damage_rect(0, 0, this.panel.width, this.panel.height);
+        let _ = this.panel.present();
+        println(f"imdemo: candidates {this.cands.len()} at {this.cx},{this.cy + this.ch}");
+    }
+
+    func handle(e: display.Event) {
+        match e {
+            case ImActivate(ctx, purpose, app) {
+                this.ctx = ctx;
+                this.reset();
+                println(f"imdemo: activate {app} purpose {purpose}");
+            }
+            case ImDeactivate(ctx) {
+                if (ctx == this.ctx) { this.ctx = -1; this.reset(); }
+            }
+            case ImCursor(ctx, x, y, _, h) {
+                this.cx = x;
+                this.cy = y;
+                this.ch = h;
+                println(f"imdemo: cursor {x},{y} height {h}");
+                if (this.panel != nil) { this.show_panel(); }
+            }
+            case ImSurrounding(_, t, at, _) { println(f"imdemo: surrounding {t.len()} bytes, cursor {at}"); }
+            case ImKey(serial, ctx, code, pressed, ch, mods) {
+                let used = false;
+                if (ctx == this.ctx) { used = this.key(code, pressed, ch, mods); }
+                let _ = this.conn.im_key_done(serial, used);
+            }
+            default { }
+        }
+    }
+}
+
+// The --test window: a strip that shows what it was given
+class Probe {
+    let conn: display.Connection;
+    let win: display.Window;
+    let font: text.Font;
+    let text: string;
+    let pre: string;
+
+    func draw() {
+        let k = this.conn.scale;
+        let c = paint.on_pixels(this.win.pixels(), this.win.width, this.win.height);
+        c.scale = k;
+        c.clear(paint.premul(u32(0xffffff), 255));
+        let tw = c.text_width(this.font, this.text);
+        let _ = c.text(this.font, 12, 14, u32(0x1a1a1e), 255, this.text);
+        if (this.pre != "") {
+            let _ = c.text(this.font, 12 + tw, 14, u32(0x1a1a1e), 255, this.pre);
+            c.round_rect(12 + tw, 14 + c.line_height(this.font), c.text_width(this.font, this.pre), 1, 0.0, u32(0x1a1a1e), 255);
+        }
+        if (!c.borrowed) { this.win.pixels().span().copy_from(c.px.span()); }
+        this.win.full_damage();
+        let _ = this.win.present();
+        let x = 12 + tw + c.text_width(this.font, this.pre);
+        let _ = this.win.set_text_cursor(x * k, 14 * k, 2 * k, c.line_height(this.font) * k);
+    }
+
+    func handle(e: display.Event) {
+        match e {
+            case Preedit(_, t, _, _) {
+                this.pre = t;
+                println(f"IMTEST PREEDIT {t}");
+                this.draw();
+            }
+            case CommitText(_, t) {
+                this.pre = "";
+                this.text += t;
+                let cps = "";
+                for cp in decode_utf8(t) { cps += " U+" + hex4(cp); }
+                println(f"IMTEST COMMIT{cps}");
+                let _ = this.win.set_text_surrounding(this.text, this.text.len(), this.text.len());
+                this.draw();
+            }
+            case DeleteSurrounding(_, b, a) { println(f"IMTEST DELETE {b} {a}"); }
+            case Key(_, code, pressed, _, _) { if (pressed) { println(f"IMTEST KEY {code}"); } }
+            case Focus(_, f) { println(f"IMTEST FOCUS {f}"); }
+            default { }
+        }
+    }
+}
+
+func run() -> error {
+    let args = os.args();
+    let seconds = -1;
+    for (let i = 1; i < args.len(); i += 1) {
+        if (args[i] == "--test" && i + 1 < args.len()) { let n, _ = parse_int(args[i + 1]); seconds = int(n); i += 1; }
+        else { return error("usage: imdemo [--test SECONDS]"); }
+    }
+    let ime = new Ime();
+    ime.conn = try display.connect();
+    defer ime.conn.close();
+    ime.ctx = -1;
+    ime.typed = "";
+    ime.cands = vector<string>();
+    ime.load();
+    try ime.conn.im_bind();
+    let _ = try ime.conn.roundtrip();
+    println("imdemo: bound");
+
+    let probe: Probe = nil;
+    if (seconds >= 0) {
+        probe = new Probe();
+        probe.conn = try display.connect();
+        probe.text = "";
+        probe.pre = "";
+        let k = probe.conn.scale;
+        let f, err = text.open(text.SANS, 15 * k);
+        if (err != nil) { f, err = text.builtin(1); }
+        probe.font = f;
+        let win, werr = probe.conn.create_window(360 * k, 60 * k, "imtest");
+        if (werr != nil) { return werr; }
+        probe.win = win;
+        let _ = win.set_scale(k);
+        let _ = win.set_app_id("imtest");
+        try win.set_text_input(true, proto.TEXT_NORMAL);
+        probe.draw();
+        println("IMTEST READY");
+    }
+    let began = std.time();
+    let fds: vector<sys.PollFd> = [sys.PollFd(fd: ime.conn.fd, events: sys.POLLIN, revents: 0)];
+    if (probe != nil) { fds.push(sys.PollFd(fd: probe.conn.fd, events: sys.POLLIN, revents: 0)); }
+    while (seconds < 0 || std.time() - began < i64(seconds)) {
+        for (let i = 0; i < fds.len(); i += 1) { fds[i].revents = 0; }
+        let _ = try sys.poll(fds.span(), 250);
+        if (fds[0].revents != 0) {
+            let events = try ime.conn.events(0);
+            for e in events { ime.handle(e); }
+        }
+        if (probe != nil && fds[1].revents != 0) {
+            let events = try probe.conn.events(0);
+            for e in events { probe.handle(e); }
+        }
+    }
+    if (probe != nil) { probe.conn.close(); }
+    return nil;
+}
+
+func main() -> int {
+    let err = run();
+    if (err != nil) { eprintln("imdemo:", err); return 1; }
+    return 0;
+}

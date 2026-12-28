@@ -119,6 +119,7 @@ const KEY_LISTEN: u64 = 1;
 const KEY_TIMER: u64 = 2;
 const KEY_FB: u64 = 3;
 const KEY_REPEAT: u64 = 4;
+const KEY_IM: u64 = 5;
 const KEY_INPUT: u64 = 100;
 const KEY_CLIENT: u64 = 1000;
 
@@ -348,6 +349,13 @@ class Window {
     let frame_requests: vector<int>;   // callbacks of the next commit
     let frame_waiting: vector<int>;    // callbacks of committed content, done at the next frame
     let menus: string;                 // for the menu bar, from WINDOW_SET_MENUS
+    // Text input (WINDOW_TEXT_*): whether its keys go to the input method, and what it said
+    let text_on: bool;
+    let text_purpose: int;
+    let text_cursor: Rect;             // in buffer pixels of the content
+    let text_around: string;
+    let text_at: int;
+    let text_anchor: int;
     let full: bool;                    // STYLE_FULL_CONTENT: the content fills the frame
     let drags: vector<Rect>;           // its drag regions, in buffer pixels (empty: the title strip)
     let open_t: f64;                   // 0..1 open fade-in animation progress
@@ -379,7 +387,7 @@ class Window {
     // Panels drawn as a rounded glass card
     func card() -> bool {
         return this.role == proto.ROLE_DOCK || this.role == proto.ROLE_MENU || this.role == proto.ROLE_LENS ||
-               this.role == proto.ROLE_NOTIFICATION;
+               this.role == proto.ROLE_NOTIFICATION || this.role == proto.ROLE_CANDIDATE;
     }
 
     // Screen pixels per buffer pixel: buffers drawn for a lower scale than the screen's are
@@ -628,6 +636,19 @@ class Input {
 
 // A snapshot of a window flying from one rectangle to another while it closes, minimizes into
 // the Dock, comes back, or zooms; `reveal` is shown again once it lands
+// A key the input method has not answered yet (IM_KEY); later keys wait behind it
+class PendingKey {
+    let serial: int;
+    let win: Window;
+    let code: int;
+    let pressed: int;
+    let ch: int;
+    let mods: int;
+    let at_ns: i64;
+    let done: bool;
+    let handled: bool;
+}
+
 class Ghost {
     let img: vector<u32>;
     let iw: int;
@@ -811,6 +832,15 @@ class Server {
     let cursor_hot_y: int;
     let min_width: int;             // the display's size at start, which it never goes below
     let min_height: int;
+
+    // The input methods, by the uid whose windows they serve, and their keys in flight
+    let ims: map<int, Client>;
+    let im_keys: vector<PendingKey>;
+    let im_serial: int;
+    let im_timer: int;
+    let im_ctx: Window;             // the window the input method was last told is active
+    let im_client: Client;          // and which input method was told
+    let im_rect: Rect;              // the cursor it was last told, in screen pixels
 
     let repeat_timer: int;
     let repeat_code: int;           // key held for repeating, -1 for none
@@ -1120,6 +1150,8 @@ class Server {
         this.repeat_timer = try sys.timerfd_create(sys.TFD_NONBLOCK);
         try sys.epoll_ctl(this.epfd, sys.EPOLL_CTL_ADD, this.repeat_timer, u32(sys.EPOLLIN), KEY_REPEAT);
         this.repeat_code = -1;
+        this.im_timer = try sys.timerfd_create(sys.TFD_NONBLOCK);
+        try sys.epoll_ctl(this.epfd, sys.EPOLL_CTL_ADD, this.im_timer, u32(sys.EPOLLIN), KEY_IM);
         this.next_handle = 1;
         // The system's settings until a user's session is shown
         this.wp_fade = 1.0;
@@ -1178,10 +1210,15 @@ class Server {
                     _, _ = sys.read(this.repeat_timer, this.tick.span());
                     this.repeat_key();
                 }
+                else if (key == KEY_IM) {
+                    _, _ = sys.read(this.im_timer, this.tick.span());
+                    this.im_flush(true);
+                }
                 else if (key >= KEY_CLIENT) { this.client_readable(int(key - KEY_CLIENT)); }
                 else if (key >= KEY_INPUT) { this.input_readable(this.inputs[int(key - KEY_INPUT)]); }
             }
             this.reap();
+            this.im_sync();
             this.schedule();
         }
         return nil;
@@ -1297,6 +1334,7 @@ class Server {
         }
         for fd in gone {
             let c = this.clients[fd];
+            this.im_gone(c);
             for id in c.windows.keys() { this.destroy_window(c.windows[id]); }
             let _ = sys.epoll_ctl(this.epfd, sys.EPOLL_CTL_DEL, fd, u32(0), u64(0));
             let _ = sys.close(fd);
@@ -1415,6 +1453,41 @@ class Server {
                 let body = r.next_text();
                 if (r.bad) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad notification"); return; }
                 this.notify(c, cut_text(app, 64), cut_text(title, 200), cut_text(body, 2000));
+            } else if (r.opcode == proto.IM_BIND) {
+                if (c.uid < 0) { c.error(obj, proto.ERR_INVALID_REQUEST, "an input method must have a uid"); return; }
+                if (this.ims.contains(c.uid) && this.ims[c.uid] != c) { this.im_gone(this.ims[c.uid]); }
+                this.ims[c.uid] = c;
+                println(f"vdisplay: input method bound for uid {c.uid}");
+            } else if (r.opcode == proto.IM_KEY_DONE) {
+                let serial = r.next_int();
+                let handled = r.next_int() != 0;
+                if (r.bad) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad key answer"); return; }
+                for k in this.im_keys {
+                    if (k.serial == serial) { k.done = true; k.handled = handled; }
+                }
+                this.im_flush(false);
+            } else if (r.opcode == proto.IM_PREEDIT || r.opcode == proto.IM_COMMIT || r.opcode == proto.IM_DELETE_SURROUNDING) {
+                let ctx = r.next_int();
+                let m: proto.Message = nil;
+                if (r.opcode == proto.IM_PREEDIT) {
+                    let t = r.next_text();
+                    let b = r.next_int();
+                    let e = r.next_int();
+                    if (!r.bad) { m = new proto.Message(0, proto.PREEDIT).text(cut_text(t, 1000)).arg(b).arg(e); }
+                } else if (r.opcode == proto.IM_COMMIT) {
+                    let t = r.next_text();
+                    if (!r.bad) { m = new proto.Message(0, proto.COMMIT_TEXT).text(cut_text(t, 1000)); }
+                } else {
+                    let before = r.next_int();
+                    let after = r.next_int();
+                    if (!r.bad) { m = new proto.Message(0, proto.DELETE_SURROUNDING).arg(max(0, before)).arg(max(0, after)); }
+                }
+                if (r.bad) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad input method request"); return; }
+                // Only to the window of its user that has the keyboard and takes text
+                let win = this.im_ctx;
+                if (win == nil || win.handle != ctx || this.im_client != c || !this.ims.contains(c.uid) || this.ims[c.uid] != c) { return; }
+                m.data.span().write_u32(0, u32(win.id));
+                win.client.send(m);
             } else if (r.opcode == proto.START_DRAG) {
                 let wid = r.next_int();
                 let actions = r.next_int();
@@ -1524,7 +1597,7 @@ class Server {
             this.announce(win);
         } else if (r.opcode == proto.WINDOW_SET_ROLE) {
             let role = r.next_int();
-            if (r.bad || role < proto.ROLE_NORMAL || role > proto.ROLE_NOTIFICATION) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad role"); return; }
+            if (r.bad || role < proto.ROLE_NORMAL || role > proto.ROLE_CANDIDATE) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad role"); return; }
             if (role == proto.ROLE_GREETER && c.uid != 0) { c.error(obj, proto.ERR_INVALID_REQUEST, "only root shows a greeter"); return; }
             if (win.mapped) { c.error(obj, proto.ERR_INVALID_REQUEST, "the role must be set before the window is shown"); return; }
             win.role = role;
@@ -1543,8 +1616,9 @@ class Server {
         } else if (r.opcode == proto.WINDOW_MOVE) {
             let x = r.next_int();
             let y = r.next_int();
-            if (r.bad || (win.role != proto.ROLE_MENU && win.role != proto.ROLE_LENS && win.role != proto.ROLE_NOTIFICATION)) {
-                c.error(obj, proto.ERR_INVALID_REQUEST, "only menus, lenses and notifications move themselves");
+            if (r.bad || (win.role != proto.ROLE_MENU && win.role != proto.ROLE_LENS && win.role != proto.ROLE_NOTIFICATION &&
+                          win.role != proto.ROLE_CANDIDATE)) {
+                c.error(obj, proto.ERR_INVALID_REQUEST, "only menus, lenses, notifications and candidates move themselves");
                 return;
             }
             if (win.mapped) { this.add_damage(win.bounds()); }
@@ -1594,6 +1668,30 @@ class Server {
             if (r.bad) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad menus"); return; }
             win.menus = text;
             this.announce(win);
+        } else if (r.opcode == proto.WINDOW_TEXT_INPUT) {
+            let on = r.next_int();
+            let purpose = r.next_int();
+            if (r.bad || purpose < proto.TEXT_NORMAL || purpose > proto.TEXT_PASSWORD) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad text input"); return; }
+            win.text_on = on != 0;
+            win.text_purpose = purpose;
+        } else if (r.opcode == proto.WINDOW_TEXT_CURSOR) {
+            let x = r.next_int();
+            let y = r.next_int();
+            let w = r.next_int();
+            let h = r.next_int();
+            if (r.bad) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad text cursor"); return; }
+            win.text_cursor = Rect(x: x, y: y, w: max(0, w), h: max(0, h));
+        } else if (r.opcode == proto.WINDOW_TEXT_SURROUNDING) {
+            let t = r.next_text();
+            let at = r.next_int();
+            let anchor = r.next_int();
+            if (r.bad) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad surrounding text"); return; }
+            win.text_around = cut_text(t, 2000);
+            win.text_at = at;
+            win.text_anchor = anchor;
+            if (win == this.im_ctx && this.im_client != nil) {
+                this.im_client.send(new proto.Message(proto.DISPLAY, proto.IM_SURROUNDING).arg(win.handle).text(win.text_around).arg(at).arg(anchor));
+            }
         } else if (r.opcode == proto.WINDOW_SET_SCALE) {
             let n = r.next_int();
             if (r.bad || n < 1 || n > 4) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad scale"); return; }
@@ -1721,6 +1819,11 @@ class Server {
     }
 
     func destroy_window(win: Window) {
+        if (win == this.im_ctx) {
+            if (this.im_client != nil) { this.im_client.send(new proto.Message(proto.DISPLAY, proto.IM_DEACTIVATE).arg(win.handle)); }
+            this.im_ctx = nil;
+            this.im_client = nil;
+        }
         this.dnd_window_gone(win);
         this.ghost_closing(win);
         for g in this.ghosts { if (g.reveal == win) { g.reveal = nil; } }
@@ -1876,7 +1979,7 @@ class Server {
     // ---- the shell's bars ----
 
     func place_panel(win: Window) {
-        if (win.role == proto.ROLE_MENU) {
+        if (win.role == proto.ROLE_MENU || win.role == proto.ROLE_CANDIDATE) {
             // Where the program put it, but on the screen
             win.x = max(0, min(win.x, this.width - win.width));
             win.y = max(0, min(win.y, this.height - win.height));
@@ -2825,8 +2928,7 @@ class Server {
         if (pressed && !is_mod) { ch = this.keys.translate(code); }
         let p = 0;
         if (pressed) { p = 1; }
-        this.focus.client.send(new proto.Message(this.focus.id, proto.KEY).arg(code).arg(p).arg(ch).arg(this.keys.mods));
-        this.trace_input(this.focus.client, "key");
+        this.deliver_key(code, p, ch, this.keys.mods);
         if (pressed && !is_mod) {
             this.repeat_code = code;
             let _ = sys.timerfd_set(this.repeat_timer, this.repeat_delay_ns, this.repeat_ns);
@@ -2837,8 +2939,134 @@ class Server {
     func repeat_key() {
         if (this.repeat_code < 0 || this.focus == nil) { this.stop_repeat(); return; }
         let ch = this.keys.translate(this.repeat_code);
-        this.focus.client.send(new proto.Message(this.focus.id, proto.KEY).arg(this.repeat_code).arg(2).arg(ch).arg(this.keys.mods));
-        this.trace_input(this.focus.client, "key");
+        this.deliver_key(this.repeat_code, 2, ch, this.keys.mods);
+    }
+
+    // ---- input methods ----
+
+    // The input method serving the window, or nil: its user's, for a window taking text
+    func im_for(win: Window) -> Client {
+        if (win == nil || !win.text_on || win.text_purpose == proto.TEXT_PASSWORD || win.client.dead) { return nil; }
+        if (!this.ims.contains(win.client.uid)) { return nil; }
+        let im = this.ims[win.client.uid];
+        if (im.dead) { return nil; }
+        return im;
+    }
+
+    // A key for the focused window: through its input method when it has one (in order behind the
+    // keys still waiting for an answer), else straight to it
+    func deliver_key(code: int, pressed: int, ch: int, mods: int) {
+        let win = this.focus;
+        let im = this.im_for(win);
+        if (im == nil && this.im_keys.len() == 0) {
+            win.client.send(new proto.Message(win.id, proto.KEY).arg(code).arg(pressed).arg(ch).arg(mods));
+            this.trace_input(win.client, "key");
+            return;
+        }
+        let k = new PendingKey();
+        k.win = win;
+        k.code = code;
+        k.pressed = pressed;
+        k.ch = ch;
+        k.mods = mods;
+        k.at_ns = sys.monotonic_ns();
+        if (im == nil) {
+            k.done = true;
+        } else {
+            this.im_sync();
+            this.im_serial += 1;
+            k.serial = this.im_serial;
+            im.send(new proto.Message(proto.DISPLAY, proto.IM_KEY).arg(k.serial).arg(win.handle).arg(code).arg(pressed).arg(ch).arg(mods));
+        }
+        if (this.im_keys.len() == 0) { let _ = sys.timerfd_set(this.im_timer, i64(proto.IM_KEY_TIMEOUT_MS) * 1000000, 0); }
+        this.im_keys.push(k);
+        this.im_flush(false);
+    }
+
+    // Sends on the answered keys at the front of the queue that the input method did not take;
+    // `late`: also those waiting longer than IM_KEY_TIMEOUT_MS, as not taken
+    func im_flush(late: bool) {
+        let now = sys.monotonic_ns();
+        let limit = i64(proto.IM_KEY_TIMEOUT_MS) * 1000000;
+        let n = 0;
+        while (n < this.im_keys.len()) {
+            let k = this.im_keys[n];
+            if (!k.done) {
+                if (!late || now - k.at_ns < limit) { break; }
+                eprintln("vdisplay: the input method did not answer a key in time");
+            }
+            if (!k.handled && k.win == this.focus && k.win != nil && !k.win.client.dead) {
+                k.win.client.send(new proto.Message(k.win.id, proto.KEY).arg(k.code).arg(k.pressed).arg(k.ch).arg(k.mods));
+                this.trace_input(k.win.client, "key");
+            }
+            n += 1;
+        }
+        if (n > 0) {
+            let rest = vector<PendingKey>();
+            for (let i = n; i < this.im_keys.len(); i += 1) { rest.push(this.im_keys[i]); }
+            this.im_keys = rest;
+        }
+        if (this.im_keys.len() == 0) {
+            let _ = sys.timerfd_set(this.im_timer, 0, 0);
+        } else {
+            let left = limit - (now - this.im_keys[0].at_ns);
+            if (left < 1000000) { left = 1000000; }
+            let _ = sys.timerfd_set(this.im_timer, left, 0);
+        }
+    }
+
+    // Tells the input methods which window takes text now and where its cursor is; after each
+    // wakeup, so focus changes, session switches and moves all reach them
+    func im_sync() {
+        let win = this.focus;
+        let im = this.im_for(win);
+        if (win != this.im_ctx || im != this.im_client) {
+            if (this.im_ctx != nil && this.im_client != nil && !this.im_client.dead) {
+                this.im_client.send(new proto.Message(proto.DISPLAY, proto.IM_DEACTIVATE).arg(this.im_ctx.handle));
+                // What it was composing there is gone
+                if (!this.im_ctx.client.dead) { this.im_ctx.client.send(new proto.Message(this.im_ctx.id, proto.PREEDIT).text("").arg(-1).arg(-1)); }
+            }
+            this.im_ctx = nil;
+            this.im_client = nil;
+            if (im != nil) {
+                this.im_ctx = win;
+                this.im_client = im;
+                this.im_rect = Rect(x: -1, y: -1, w: -1, h: -1);
+                im.send(new proto.Message(proto.DISPLAY, proto.IM_ACTIVATE).arg(win.handle).arg(win.text_purpose).text(win.app_id));
+                if (win.text_purpose != proto.TEXT_TERMINAL) {
+                    im.send(new proto.Message(proto.DISPLAY, proto.IM_SURROUNDING).arg(win.handle).text(win.text_around).arg(win.text_at).arg(win.text_anchor));
+                }
+            }
+        }
+        if (this.im_ctx == nil) { return; }
+        let cr = this.im_ctx.content();
+        let f = this.im_ctx.factor();
+        let tc = this.im_ctx.text_cursor;
+        let r = Rect(x: cr.x + tc.x * f, y: cr.y + tc.y * f, w: tc.w * f, h: tc.h * f);
+        if (r.x != this.im_rect.x || r.y != this.im_rect.y || r.w != this.im_rect.w || r.h != this.im_rect.h) {
+            this.im_rect = r;
+            this.im_client.send(new proto.Message(proto.DISPLAY, proto.IM_CURSOR).arg(this.im_ctx.handle).arg(r.x).arg(r.y).arg(r.w).arg(r.h));
+        }
+    }
+
+    // A client left: if it was an input method, its keys go on as not taken
+    func im_gone(c: Client) {
+        let was = false;
+        for uid in this.ims.keys() {
+            if (this.ims[uid] == c) { was = true; }
+        }
+        if (!was) { return; }
+        let keep = map<int, Client>();
+        for uid in this.ims.keys() { if (this.ims[uid] != c) { keep[uid] = this.ims[uid]; } }
+        this.ims = keep;
+        for k in this.im_keys { if (!k.done) { k.done = true; k.handled = false; } }
+        this.im_flush(false);
+        if (this.im_client == c) {
+            if (this.im_ctx != nil && !this.im_ctx.client.dead) { this.im_ctx.client.send(new proto.Message(this.im_ctx.id, proto.PREEDIT).text("").arg(-1).arg(-1)); }
+            this.im_ctx = nil;
+            this.im_client = nil;
+        }
+        println("vdisplay: input method gone");
     }
 
     func stop_repeat() {
@@ -3821,7 +4049,7 @@ class Server {
             let menubar = 0;
             if (p.role == proto.ROLE_MENU_BAR) { menubar = 1; }
             let bevel = 20 * k;
-            if (p.role == proto.ROLE_MENU || p.role == proto.ROLE_NOTIFICATION) { bevel = 12 * k; }
+            if (p.role == proto.ROLE_MENU || p.role == proto.ROLE_NOTIFICATION || p.role == proto.ROLE_CANDIDATE) { bevel = 12 * k; }
             unsafe {
                 gc_add_glass(i32(x0), i32(y0), i32(x1), i32(y1), corner_r, i32(bevel), i32(k), i32(card),
                              i32(this.panel_glass(p)), i32(menubar));
@@ -4242,7 +4470,7 @@ class Server {
     // through it.
     func panel_glass(p: Window) -> int {
         let lvl = this.glass_level;
-        if ((p.role == proto.ROLE_MENU || p.role == proto.ROLE_NOTIFICATION) && lvl > GLASS_FROSTED) {
+        if ((p.role == proto.ROLE_MENU || p.role == proto.ROLE_NOTIFICATION || p.role == proto.ROLE_CANDIDATE) && lvl > GLASS_FROSTED) {
             return GLASS_FROSTED;
         }
         return lvl;
@@ -4266,7 +4494,7 @@ class Server {
             // glass and vshell's plate on it are the same G2 shape (half or more would make vshell
             // draw a round-ended capsule over a squarer glass)
             r_want = f64(plate_h) * 0.27 * 1.8;
-        } else if (p.role == proto.ROLE_MENU) {
+        } else if (p.role == proto.ROLE_MENU || p.role == proto.ROLE_CANDIDATE) {
             r_want = theme.CORNER_OUTER * 1.8 * f64(k);
         } else if (p.role == proto.ROLE_NOTIFICATION) {
             r_want = 18.5 * 1.8 * f64(k);  // vshell's BANNER_R: concentric with the app icon
@@ -4452,7 +4680,7 @@ class Server {
         }
 
         let bevel_i = 20 * k;
-        if (p.role == proto.ROLE_MENU || p.role == proto.ROLE_NOTIFICATION) { bevel_i = 12 * k; }
+        if (p.role == proto.ROLE_MENU || p.role == proto.ROLE_NOTIFICATION || p.role == proto.ROLE_CANDIDATE) { bevel_i = 12 * k; }
         let bevel_f = f64(bevel_i);
         let inv_bezel = 1.0 / max(1.0, bevel_f);
         let rim_w = 1.6 * f64(k);

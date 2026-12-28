@@ -1223,6 +1223,20 @@ def notification_check(_port: int) -> str:
     return f"echo BANNER={state}; kill %1; wait; echo WSEND\n"
 
 
+def im_check(_port: int) -> str:
+    """The input method protocol: imdemo's test window takes text through imdemo. Typed pinyin is
+    composed (PREEDIT), Space and a digit commit candidates, and Enter with nothing composed goes
+    past the input method to the window."""
+    time.sleep(0.5)
+    _type("nihao ")
+    time.sleep(0.5)
+    _type("shi2")
+    time.sleep(0.5)
+    _type("\n")
+    time.sleep(1)
+    return "kill %2; sleep 1; kill %1; wait; echo IM\"\"END\n"
+
+
 WS_HELLO = [  # A C client built in vOS against <vos_display.h> and libvosdisplay.a
     "#include <stdio.h>",
     "#include <vos_display.h>",
@@ -1302,6 +1316,8 @@ GUI_COMMANDS = [
     ("visor_kitdemo: ready", kit_shot),
     ("visor_todo: ready", todo_shot),
     ("vprefs: ready", prefs_shot),
+    (PROMPT, "vdisplay & sleep 2; imdemo --test 40 & sleep 4; echo IM\"\"READY\n"),
+    ("IMREADY\r\n", im_check),
     (PROMPT, "vdisplay & sleep 2; vview --seconds 30 & sleep 4; echo VV\"\"READY\n"),
     ("VVREADY\r\n", vview_menu),
     # Files over a folder of each kind of file, for its icons (kept as files.ppm for review)
@@ -1330,7 +1346,9 @@ GUI_REQUIRED = ["DISPLAY_TRACED", "[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[T
                 "INFO: Video driver: vosdisplay", "GREETER=2vos", "vshell: ready", "vclock: ready", "DOCK=minimized,restored", "MENU=opened,closed",
                 "vshell: memory alert 2 sleep", "MEMALERT=closed,gone",
                 "vshell: notification from Smoke: Build finished", "BANNER=shown,gone,centre,closed",
-                "visor_hello: ready", "VISOR=42", "visor_kitdemo: vos, Wi-Fi off, volume 60%, saved 0", "KITSHOT=ok", "visor_todo: 2 items (milk, eggs), 1 done, draft ''", "TODOSHOT=ok", "vprefs: 14 panes, built true, 'scroll' finds 2, current password 'abc'", "PREFSSHOT=ok", "vview: Sample 480x320 (cap)", "vview: actual size",
+                "visor_hello: ready", "VISOR=42", "visor_kitdemo: vos, Wi-Fi off, volume 60%, saved 0", "KITSHOT=ok", "visor_todo: 2 items (milk, eggs), 1 done, draft ''", "TODOSHOT=ok", "vprefs: 14 panes, built true, 'scroll' finds 2, current password 'abc'", "PREFSSHOT=ok",
+                "imdemo: bound", "IMTEST READY", "imdemo: activate imtest purpose 0", "imdemo: cursor", "IMTEST PREEDIT nihao",
+                "imdemo: candidates", "IMTEST COMMIT U+4F60 U+597D", "IMTEST COMMIT U+65F6", "IMTEST KEY 28", "IMEND", "vview: Sample 480x320 (cap)", "vview: actual size",
                 "WSEND"]
 GUI_GROUPS = {"gui"}
 

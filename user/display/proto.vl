@@ -40,6 +40,14 @@ pub const MEMORY_PRESSURE = 17; // level (1 low, 2 critical), available KiB, tot
                                 // memory runs low (root only, from vsession); passed on as MEMORY_LOW
 pub const NOTIFY = 19;          // app name, title, body: a notification, passed on as NOTIFICATION to the
                                 // shell of the sender's session
+// The input method (docs/display-protocol.md, "Input methods"): one program per user session
+// takes the keys of windows that ask for text input, and answers each
+pub const IM_BIND = 20;         // the sender becomes the input method of its user's windows (IM_* events)
+pub const IM_KEY_DONE = 21;     // serial, handled: the answer to an IM_KEY; a key not handled goes to the window
+pub const IM_PREEDIT = 22;      // context, text, cursor begin, cursor end: the text being composed, shown at
+                                // the window's cursor (empty: none); the cursor in bytes, -1 for none
+pub const IM_COMMIT = 23;       // context, text: text for the window to insert (it replaces the preedit)
+pub const IM_DELETE_SURROUNDING = 24;   // context, bytes before, bytes after the window's cursor to delete
 
 // Display events
 pub const WELCOME = 0;          // version, screen width, screen height, scale (screen pixels per point)
@@ -55,6 +63,20 @@ pub const MEMORY_LOW = 8;       // as MEMORY_PRESSURE: to the clients that show 
                                 // which offer to close the program using the most memory
 pub const NOTIFICATION = 9;     // uid, pid, app name, title, body: a NOTIFY, to the clients that show a menu
                                 // bar in the sender's session (the shown one for root's)
+
+// Input method events, to the bound input method. A context is a window's handle.
+pub const IM_ACTIVATE = 10;     // context, purpose (TEXT_*), app id: a window that takes text has the keyboard
+pub const IM_DEACTIVATE = 11;   // context: it lost the keyboard or stopped taking text
+pub const IM_KEY = 12;          // serial, context, evdev code, pressed (0, 1, 2 repeat), character, modifiers:
+                                // answer with IM_KEY_DONE; keys wait in order meanwhile (IM_KEY_TIMEOUT_MS)
+pub const IM_CURSOR = 13;       // context, x, y, width, height: the window's text cursor, in screen pixels
+pub const IM_SURROUNDING = 14;  // context, text, cursor, anchor: the text around the window's cursor (bytes)
+pub const IM_KEY_TIMEOUT_MS = 300;  // keys not answered by then go to the window
+
+// What a window's text is for (WINDOW_TEXT_INPUT)
+pub const TEXT_NORMAL = 0;
+pub const TEXT_TERMINAL = 1;    // a terminal: no surrounding text, commits are typed
+pub const TEXT_PASSWORD = 2;    // keys skip the input method
 
 // State bits of TOPLEVEL
 pub const TOPLEVEL_FOCUSED = 1;
@@ -90,6 +112,10 @@ pub const WINDOW_SET_DRAG_REGIONS = 15; // count, then x, y, width, height of ea
 pub const STYLE_FULL_CONTENT = 1;   // the content fills the frame, title bar included: the server
                                     // draws only the three buttons over it
 pub const DRAG_REGIONS_MAX = 16;
+pub const WINDOW_TEXT_INPUT = 16;   // on (1) or off, purpose (TEXT_*): while the window has the keyboard, its
+                                    // keys go to the input method first (TEXT_PASSWORD: never)
+pub const WINDOW_TEXT_CURSOR = 17;  // x, y, width, height of the text cursor, in buffer pixels of the content
+pub const WINDOW_TEXT_SURROUNDING = 18; // text, cursor, anchor: the text around the cursor, offsets in bytes
 
 // Window roles. The shell's bars have no frame, stay above other windows, never take the
 // keyboard, and keep normal windows out of the screen edge they sit on.
@@ -102,6 +128,8 @@ pub const ROLE_MENU = 4;        // a menu over everything, placed with WINDOW_MO
 pub const ROLE_LENS = 5;        // a draggable borderless Liquid Glass floating window
 pub const ROLE_NOTIFICATION = 6; // a notification banner over the windows, placed with WINDOW_MOVE (it may
                                  // stand out past the right edge, to slide in); never takes the keyboard
+pub const ROLE_CANDIDATE = 7;   // the input method's candidates, over everything, placed with WINDOW_MOVE by
+                                // the text cursor; never takes the keyboard
 
 // Cursor shapes
 pub const CURSOR_ARROW = 0;
@@ -126,6 +154,10 @@ pub const DRAG_LEAVE = 12;
 pub const DRAG_DROP = 13;       // x, y, action, mime, length; fds: sealed memfd with the data (length > 0),
                                 // then the first file's descriptor when the source gave one
 pub const DRAG_ENDED = 14;      // to the source: accepted, action
+pub const PREEDIT = 15;         // text, cursor begin, cursor end: the input method's text being composed, to
+                                // draw at the cursor, underlined (empty: none); cursor in bytes, -1 for none
+pub const COMMIT_TEXT = 16;     // text: insert it at the cursor, in place of the preedit
+pub const DELETE_SURROUNDING = 17;  // before, after: delete that many bytes around the cursor
 
 // Drag actions
 pub const DND_COPY = 1;

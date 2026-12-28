@@ -57,6 +57,18 @@ pub enum Event {
                                                         // rss_kb of it; to programs with a menu bar window
     Notification(uid: int, pid: int, app: string, title: string, body: string),
                                                         // a program's notify(), to the shell of its session
+    // Text input, to a window that called set_text_input(true, ...): what the input method composes
+    // (shown at the cursor, underlined; empty: none; cursor in bytes, -1 for none), what it commits,
+    // and how many bytes around the cursor to delete
+    Preedit(window: int, text: string, cursor_begin: int, cursor_end: int),
+    CommitText(window: int, text: string),
+    DeleteSurrounding(window: int, before: int, after: int),
+    // To an input method, after im_bind(): ctx is the window's handle
+    ImActivate(ctx: int, purpose: int, app_id: string),
+    ImDeactivate(ctx: int),
+    ImKey(serial: int, ctx: int, code: int, pressed: int, ch: int, mods: int),  // answer with im_key_done()
+    ImCursor(ctx: int, x: int, y: int, w: int, h: int),     // screen pixels
+    ImSurrounding(ctx: int, text: string, cursor: int, anchor: int),
 }
 
 // What a drag carries: start one with Connection.start_drag()
@@ -285,6 +297,28 @@ pub class Connection {
         return this.send(new proto.Message(proto.DISPLAY, proto.NOTIFY).text(app).text(title).text(body));
     }
 
+    // ---- being the input method (docs/display-protocol.md, "Input methods") ----
+
+    func im_bind() -> error { return this.send(new proto.Message(proto.DISPLAY, proto.IM_BIND)); }
+
+    func im_key_done(serial: int, handled: bool) -> error {
+        let h = 0;
+        if (handled) { h = 1; }
+        return this.send(new proto.Message(proto.DISPLAY, proto.IM_KEY_DONE).arg(serial).arg(h));
+    }
+
+    func im_preedit(ctx: int, text: string, cursor_begin: int, cursor_end: int) -> error {
+        return this.send(new proto.Message(proto.DISPLAY, proto.IM_PREEDIT).arg(ctx).text(text).arg(cursor_begin).arg(cursor_end));
+    }
+
+    func im_commit(ctx: int, text: string) -> error {
+        return this.send(new proto.Message(proto.DISPLAY, proto.IM_COMMIT).arg(ctx).text(text));
+    }
+
+    func im_delete_surrounding(ctx: int, before: int, after: int) -> error {
+        return this.send(new proto.Message(proto.DISPLAY, proto.IM_DELETE_SURROUNDING).arg(ctx).arg(before).arg(after));
+    }
+
     // Asks another program's window to close, as its close button would (for docks)
     func close_toplevel(handle: int) -> error {
         return this.send(new proto.Message(proto.DISPLAY, proto.CLOSE_TOPLEVEL).arg(handle));
@@ -464,6 +498,30 @@ pub class Connection {
                 let app = r.next_text();
                 let title = r.next_text();
                 this.pending.push(Event.Notification(uid: uid, pid: pid, app: app, title: title, body: r.next_text()));
+            } else if (r.opcode == proto.IM_ACTIVATE) {
+                let ctx = r.next_int();
+                let purpose = r.next_int();
+                this.pending.push(Event.ImActivate(ctx: ctx, purpose: purpose, app_id: r.next_text()));
+            } else if (r.opcode == proto.IM_DEACTIVATE) {
+                this.pending.push(Event.ImDeactivate(ctx: r.next_int()));
+            } else if (r.opcode == proto.IM_KEY) {
+                let serial = r.next_int();
+                let ctx = r.next_int();
+                let code = r.next_int();
+                let pressed = r.next_int();
+                let ch = r.next_int();
+                this.pending.push(Event.ImKey(serial: serial, ctx: ctx, code: code, pressed: pressed, ch: ch, mods: r.next_int()));
+            } else if (r.opcode == proto.IM_CURSOR) {
+                let ctx = r.next_int();
+                let x = r.next_int();
+                let y = r.next_int();
+                let w = r.next_int();
+                this.pending.push(Event.ImCursor(ctx: ctx, x: x, y: y, w: w, h: r.next_int()));
+            } else if (r.opcode == proto.IM_SURROUNDING) {
+                let ctx = r.next_int();
+                let t = r.next_text();
+                let at = r.next_int();
+                this.pending.push(Event.ImSurrounding(ctx: ctx, text: t, cursor: at, anchor: r.next_int()));
             } else if (r.opcode == proto.SCREEN) {
                 this.width = r.next_int();
                 this.height = r.next_int();
@@ -575,6 +633,15 @@ pub class Connection {
             let pressed = r.next_int() != 0;
             let ch = r.next_int();
             this.pending.push(Event.Key(window: id, code: code, pressed: pressed, ch: ch, mods: r.next_int()));
+        } else if (op == proto.PREEDIT) {
+            let t = r.next_text();
+            let b = r.next_int();
+            this.pending.push(Event.Preedit(window: id, text: t, cursor_begin: b, cursor_end: r.next_int()));
+        } else if (op == proto.COMMIT_TEXT) {
+            this.pending.push(Event.CommitText(window: id, text: r.next_text()));
+        } else if (op == proto.DELETE_SURROUNDING) {
+            let before = r.next_int();
+            this.pending.push(Event.DeleteSurrounding(window: id, before: before, after: r.next_int()));
         }
         return nil;
     }
@@ -714,6 +781,12 @@ class Buffer {
 
 pub class Window {
     let conn: Connection;
+    let text_on: bool;          // set_text_input's, to send only changes
+    let text_purpose: int;
+    let tc_x: int;              // set_text_cursor's
+    let tc_y: int;
+    let tc_w: int;
+    let tc_h: int;
     let frame_done: bool;       // a Frame event came since the last animation_time()
     let id: int;
     let title: string;
@@ -966,6 +1039,32 @@ pub class Window {
     // "menu title\titem label\tid" ("-" as the label for a separator). A choice comes as Event.Menu.
     func set_menus(menus: string) -> error {
         return this.conn.send(new proto.Message(this.id, proto.WINDOW_SET_MENUS).text(menus));
+    }
+
+    // Text input: while on, the window's keys go to the input method first, which answers with
+    // Preedit, CommitText and DeleteSurrounding events. purpose: proto.TEXT_*
+    func set_text_input(on: bool, purpose: int) -> error {
+        if (on == this.text_on && purpose == this.text_purpose) { return nil; }
+        this.text_on = on;
+        this.text_purpose = purpose;
+        let v = 0;
+        if (on) { v = 1; }
+        return this.conn.send(new proto.Message(this.id, proto.WINDOW_TEXT_INPUT).arg(v).arg(purpose));
+    }
+
+    // Where the text cursor is, in buffer pixels: the input method puts its candidates there
+    func set_text_cursor(x: int, y: int, w: int, h: int) -> error {
+        if (x == this.tc_x && y == this.tc_y && w == this.tc_w && h == this.tc_h) { return nil; }
+        this.tc_x = x;
+        this.tc_y = y;
+        this.tc_w = w;
+        this.tc_h = h;
+        return this.conn.send(new proto.Message(this.id, proto.WINDOW_TEXT_CURSOR).arg(x).arg(y).arg(w).arg(h));
+    }
+
+    // The text around the cursor, offsets in bytes (input methods use it to predict)
+    func set_text_surrounding(text: string, cursor: int, anchor: int) -> error {
+        return this.conn.send(new proto.Message(this.id, proto.WINDOW_TEXT_SURROUNDING).text(text).arg(cursor).arg(anchor));
     }
 
     func minimize() -> error {
