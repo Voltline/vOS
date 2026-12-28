@@ -75,7 +75,7 @@ class Vterm {
     let pid: int;
     let colors: vector<u32>;
     let focused: bool;
-    let frame_pending: bool;
+    let output: vector<byte>;     // scratch space reused for each PTY wakeup
     let full_redraw: bool;
     let cursor_row: int;      // Where the cursor was last drawn
 
@@ -222,13 +222,13 @@ class Vterm {
         }
     }
 
-    func present() {
-        if (this.frame_pending) { return; }
+    func present() -> error {
+        if (!this.win.ready_to_draw()) { return nil; }
         let any = this.full_redraw || (this.cursor_row != this.t.cy && this.view == 0);
         for d in this.t.dirty { if (d) { any = true; } }
-        if (!any) { return; }
+        if (!any) { return nil; }
         this.render();
-        if (this.win.present() == nil) { this.frame_pending = true; }
+        return this.win.present();
     }
 
     // ===== The program =====
@@ -271,11 +271,15 @@ class Vterm {
     }
 
     func read_output() -> bool {
-        let buf = vector<byte>(65536, 0);
+        let buf = this.output;
         // A bounded amount per wakeup, so a flood of output still lets the window update
         for (let round = 0; round < 16; round += 1) {
             let n, err = sys.read(this.master, buf.span());
-            if (err != nil) { return err.kind() == sys.Kind.WOULD_BLOCK || err.kind() == sys.Kind.INTERRUPTED; }
+            if (err != nil) {
+                // A short burst normally ends here. Still publish the last complete OSC title.
+                if (err.kind() == sys.Kind.WOULD_BLOCK || err.kind() == sys.Kind.INTERRUPTED) { break; }
+                return false;
+            }
             if (n == 0) { return false; }
             this.t.feed(buf.span(0, n));
             if (this.t.reply.len() > 0) {
@@ -720,14 +724,14 @@ class Vterm {
                 let ctx = this.ctx;
                 for e in events {
                     match e {
-                        case Configure(w, width, height) { if (!ctx.owns(w)) { this.resize(width, height); } }
-                        case Menu(_, item) { this.menu(item); }
+                        case Configure(w, width, height) { if (w == this.win.id) { this.resize(width, height); } }
+                        case Menu(w, item) { if (w == this.win.id) { this.menu(item); } }
                         case Close(w) {
                             if (ctx.owns(w)) { ctx.close(); }
-                            else { return nil; }
+                            else if (w == this.win.id) { return nil; }
                         }
                         case Focus(w, focused) {
-                            if (ctx.owns(w)) { continue; }
+                            if (w != this.win.id) { continue; }
                             this.focused = focused;
                             this.t.touch(this.t.cy);
                             if (this.t.focus_events) {
@@ -738,15 +742,15 @@ class Vterm {
                             if (ctx.owns(w)) {
                                 let id = ctx.on_key(code, pressed);
                                 if (id >= 0) { this.menu(id); }
-                            } else {
+                            } else if (w == this.win.id) {
                                 this.key(code, pressed, ch, mods);
                             }
                         }
-                        case Frame(w, _) { if (!ctx.owns(w)) { this.frame_pending = false; } }
-                        case PointerEnter(w, x, y) { if (!ctx.owns(w)) { this.pointer_x = x; this.pointer_y = y; } }
+                        case PointerEnter(w, x, y) { if (w == this.win.id) { this.pointer_x = x; this.pointer_y = y; } }
                         case PointerLeave(_) { }
                         case PointerMotion(w, x, y) {
                             if (ctx.owns(w)) { ctx.on_motion(x, y); continue; }
+                            if (w != this.win.id) { continue; }
                             this.pointer_x = x;
                             this.pointer_y = y;
                             this.pointer_motion(x, y);
@@ -757,12 +761,13 @@ class Vterm {
                                 if (id >= 0) { this.menu(id); }
                                 continue;
                             }
+                            if (w != this.win.id) { continue; }
                             if (pressed && ctx.is_open()) { ctx.close(); }
                             // The right button is the program's while it reports the mouse
                             if (button == proto.BTN_RIGHT && pressed && !this.reporting()) { this.open_context_menu(x, y); }
                             else { this.pointer_button(button, pressed, x, y); }
                         }
-                        case Scroll(_, _, dy) { this.wheel(dy, this.pointer_x, this.pointer_y); }
+                        case Scroll(w, _, dy) { if (w == this.win.id) { this.wheel(dy, this.pointer_x, this.pointer_y); } }
                         case Clipboard(text) { if (text != "") { this.paste(text); } }
                         case DragEnter(w, _, _, actions, action, _, mimes) {
                             if (w != this.win.id) { continue; }
@@ -788,7 +793,7 @@ class Vterm {
                     }
                 }
             }
-            this.present();
+            try this.present();
         }
         return nil;
     }
@@ -888,6 +893,8 @@ func start() -> error {
     }
     let v = new Vterm();
     v.conn = try display.connect();
+    defer v.conn.close();
+    v.output = vector<byte>(65536, 0);
     // Drawn pixel for pixel at the screen's scale
     let k = v.conn.scale;
     v.pad = PAD * k;
@@ -910,7 +917,7 @@ func start() -> error {
     v.master = int(master);
     v.pid = int(pid);
     v.full_redraw = true;
-    v.present();
+    try v.present();
     let err = v.run();
     let status: i32 = 0;
     unsafe { let _ = waitpid(pid, addr_of(status), 1); }

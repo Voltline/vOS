@@ -764,6 +764,7 @@ func start() -> error {
     }
 
     let conn = try display.connect();
+    defer conn.close();
     let k = conn.scale;
     let win_w = imin(DEFAULT_W * k, imax(MIN_W * k, conn.width - 80 * k));
     let win_h = imin(DEFAULT_H * k, imax(MIN_H * k, conn.height - 120 * k));
@@ -807,6 +808,7 @@ func start() -> error {
     scroll_anim.set_eps(0.5, 1.0);
     let last_t = anim.now_sec();
     let ctx = new menu.ContextMenu(conn, ed.sans);
+    let dirty = false;
 
     while (limit < 0 || std.time() - began < limit) {
         let wait = 250;
@@ -817,7 +819,6 @@ func start() -> error {
             if (left < i64(wait)) { wait = int(left); }
         }
         let events = try conn.events(wait);
-        let dirty = false;
         let now_t = anim.now_sec();
         let dt = now_t - last_t;
         last_t = now_t;
@@ -825,10 +826,10 @@ func start() -> error {
             match ev {
                 case Close(w) {
                     if (ctx.owns(w)) { ctx.close(); }
-                    else { return nil; }
+                    else if (w == win.id) { return nil; }
                 }
                 case Configure(w, cw, ch) {
-                    if (ctx.owns(w)) { continue; }
+                    if (w != win.id) { continue; }
                     let nw = imax(MIN_W * k, cw);
                     let nh = imax(MIN_H * k, ch);
                     if (nw != win.width || nh != win.height) {
@@ -838,7 +839,8 @@ func start() -> error {
                         dirty = true;
                     }
                 }
-                case Menu(_, item) {
+                case Menu(w, item) {
+                    if (w != win.id) { continue; }
                     if (item == MENU_QUIT) { return nil; }
                     if (ed.run_menu(item)) { dirty = true; }
                 }
@@ -852,6 +854,7 @@ func start() -> error {
                 }
                 case PointerMotion(w, x, y) {
                     if (ctx.owns(w)) { ctx.on_motion(x, y); continue; }
+                    if (w != win.id) { continue; }
                     if (ed.press_in_sel) {
                         // Past 5 points from the press, the selection is being dragged
                         let dx = x / k - ed.press_x;
@@ -871,6 +874,7 @@ func start() -> error {
                         if (cid >= 0 && ed.run_menu(cid)) { dirty = true; }
                         continue;
                     }
+                    if (w != win.id) { continue; }
                     if (button == proto.BTN_RIGHT && pressed) {
                         let items = [
                             menu.item_key("Cut", "Ctrl+X", MENU_CUT),
@@ -951,7 +955,8 @@ func start() -> error {
                     scroll_anim.snap(f64(ed.scroll_y));
                     dirty = true;
                 }
-                case Scroll(_, _, dy) {
+                case Scroll(w, _, dy) {
+                    if (w != win.id) { continue; }
                     let target = scroll_anim.target - f64(dy * ed.line_h * 3);
                     let max_y = f64(imax(0, ed.lines.len() * ed.line_h - imax(1, ed.win_h() - TOOLBAR_H - STATUS_H)));
                     if (target < 0.0) { target = 0.0; }
@@ -964,7 +969,7 @@ func start() -> error {
                         if (cid >= 0 && ed.run_menu(cid)) { dirty = true; }
                         continue;
                     }
-                    if (pressed) {
+                    if (w == win.id && pressed) {
                         let changed, quit = ed.handle_key(code, ch, mods);
                         if (quit) { return nil; }
                         if (changed) {
@@ -988,7 +993,7 @@ func start() -> error {
             let _ = ed.drop_fade.step(dt);
             dirty = true;
         }
-        if (dirty) { try ed.draw(); }
+        if (dirty && win.ready_to_draw()) { try ed.draw(); dirty = false; }
     }
     return nil;
 }
