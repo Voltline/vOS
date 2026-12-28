@@ -108,6 +108,8 @@ On AArch64 HVF at 2880x1800, the desktop already meets the targets. Dragging a w
 
 ### G3. Fewer copies
 
+**G3a deferred by measurement (2026-12-28).** vdisplay's copy of a client's damaged pixels in `commit()` takes 75-110 µs per frame on AArch64 HVF at 2880x1800 (VD_STATS `commit_us`), against 1-9 ms of composing. Visor already copies only the damaged rectangles into the free buffer. Composing straight from the shared buffer would mean holding client buffers and repainting by buffer age, for about 1% of a frame, so it waits until the numbers say otherwise.
+
 - **vdisplay**: composes straight from the client's shared buffer, holding it until composing is
   done, instead of first copying it into vdisplay's own copy of the window.
 - **Scanout**: double buffering with a page flip, so the back buffer is shown instead of copied
@@ -123,6 +125,8 @@ On AArch64 HVF at 2880x1800, the desktop already meets the targets. Dragging a w
   That means Linux with SDL and GL, and checking whether QEMU on macOS can use virgl with cocoa.
 
 ### G5. vLang in hot paths
+
+**G5b (2026-12-28).** Trace `A frame allocs frees` lines (vLang `std.alloc_counters()`, turned on with the trace) and `allocs_per_commit` in `VD_STATS=1` client output. vdisplay allocated 88 times per frame (median; P95 152) while dragging a window and opening menus; now 34 (P95 54). The loop's read buffers, timer reads and poll array are kept, `render()`'s lists are kept between frames, the map loops that run every wakeup no longer copy the keys, and a protocol message reserves its bytes at once (8 allocations -> 4). What is left is mostly reading requests. Clients: vshell makes 70-96 allocations per commit and vgreeter 45-55, about 10 µs of a frame; with reference counting there are no collector pauses, so that is left as it is.
 
 - Count heap allocations and reference-count operations per frame in vdisplay and Visor. A
   runtime counter can be read from the trace.
@@ -230,3 +234,5 @@ timed out.
   (110.28 vs 71.10 ms) due to full-screen passes and synchronous submit+flush. **Keep `GPU_3D=0` as
   the default on Linux until the `gpucomp.c` dirty-rect/blur/async-flush items above land**, then
   re-measure with `tests/perf.py --gpu`.
+
+**Follow-ups done (2026-12-28).** The GPU compositor now draws only the rectangle that changed (a scissor, the output texture kept between frames), except for the first frame. A change to a panel's own content (the Dock's icons growing on hover) only redraws the top layer: the scene and its blur stay. When the blur must be made again, only the panels it changed for are redrawn, not the union of every panel (the menu bar and the Dock together were the whole screen). Trace `F` lines on the GPU path now split the CPU's part (compose) from gpucomp's frame (flush), and `K` lines carry the device's flush and fence times. On the remote AArch64 TCG machine at 1280x800 with `--gpu`: `dock_hover` frame P95 102 ms -> 24 ms, input P95 275 ms -> 60 ms, composed 3.3 MB -> 39 KB per frame. The smoke group `gpu-desktop` now hovers over the Dock before it compares the GPU's picture with the CPU's, and they still match exactly. `GPU_3D` stays off by default: macOS QEMU has no virgl, and on Linux small frames still pay the synchronous submit.

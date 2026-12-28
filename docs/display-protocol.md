@@ -245,13 +245,14 @@ The server is the only frame clock. Its frames keep to a grid of 1/60 s, so they
 To measure smoothness, the server can log each frame. A root client starts the log with `TRACE 1` and stops it with `TRACE 0 path`, which writes the log to `path`. `vdisplay --trace PATH` logs from the start and rewrites `PATH` every 5 seconds. The log keeps the last 120000 lines. It is text, one record per line, with fields separated by one space. Times are in microseconds of `CLOCK_MONOTONIC`.
 
 - `M key value`: metadata at the top: `width`, `height`, `scale`, `gpu` (0 or 1), `period_us`.
-- `F frame start compose copy flush composed_px sent_px commits`: a frame was presented. `start` is absolute; `compose`, `copy` and `flush` are how long each took. On the GPU path the whole frame counts as compose. `composed_px` is the number of pixels composed, `sent_px` the number of pixels flushed to the device, and `commits` the number of client commits the frame contains.
+- `F frame start compose copy flush composed_px sent_px commits`: a frame was presented. `start` is absolute; `compose`, `copy` and `flush` are how long each took. On the GPU path, compose is the CPU part (the scene and the top layer) and flush is the GPU compositor's frame: submitting it, waiting for it and flushing it to the screen. `composed_px` is the number of pixels composed, `sent_px` the number of pixels flushed to the device, and `commits` the number of client commits the frame contains.
 - `I seq time kind pid`: input was delivered to a client: `kind` is `key`, `button`, `motion`, `scroll` or `resize`, and `pid` is the receiving process. Input the server answers itself has `pid` 0 and `kind` `drag` (moving a window, or a drag and drop), and the next frame answers it.
 - `C frame pid window px`: a commit that goes into `frame`, with its damaged pixels.
+- `A frame allocs frees`: heap allocations and frees on vdisplay's thread from the end of the previous traced frame to this one (vLang `std.alloc_counters()`, turned on when tracing starts). Not written for the first frame.
 - `K seq submit done px`: a flush or 3D fence the device completed (from `VOSFB_FLUSH_TIMES`): when it was submitted and done, and the pixels flushed.
 - `R seq frame`: the first frame that contains a commit made by that client after input `seq`, if that commit came within 200 ms (input that changes nothing on screen gets no `R`). The latency from input to screen is that frame's `start` plus `compose`, `copy` and `flush`, minus the input's `time`.
 
-A client started with `VD_STATS=1` in its environment prints its own counts to stderr every 2 seconds while it commits: commits, kilopixels sent, frame callbacks, input events, and the average and longest time from input to the next commit. From C, use `vd_trace(conn, mode, path)`; from vLang, `conn.trace(mode, path)`.
+A client started with `VD_STATS=1` in its environment prints its own counts to stderr every 2 seconds while it commits: commits, kilopixels sent, frame callbacks, input events, the average and longest time from input to the next commit, and (vLang clients) heap allocations per commit on the drawing thread. From C, use `vd_trace(conn, mode, path)`; from vLang, `conn.trace(mode, path)`.
 
 ## Menus and frosted glass
 

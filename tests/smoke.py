@@ -1514,6 +1514,13 @@ def gpu_login(_port: int) -> str:
     time.sleep(2)
     _type("vos\n")
     time.sleep(10)          # The session, its Dock and menu bar, and the GPU's first frames
+    # Over the Dock and away: its icons grow and shrink back, which the GPU draws in the top
+    # layer alone and only where it changed; the picture compared below must come out whole
+    for x in range(420, 860, 20):
+        qmp(_pointer(x, 775))
+        time.sleep(0.03)
+    qmp(_pointer(640, 300))
+    time.sleep(3)
     return "busybox ps -o user,comm | busybox grep -q 'vos *vshell' && echo GPUSESSION=up; echo GPUSHOT1\n"
 
 

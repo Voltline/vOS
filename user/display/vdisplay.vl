@@ -9,6 +9,7 @@
 
 import os;
 import sys;
+import std;
 import proto;
 import keymap;
 import text;
@@ -529,9 +530,13 @@ class Trace {
     let answered: vector<int>;  // input answered by a commit in the frame being made
     let path: string;           // --trace: written here every few seconds
     let written_ns: i64;
+    let allocs: i64;            // the thread's allocation counters when the last frame was traced
+    let frees: i64;
+    let times: vector<byte>;    // VOSFB_FLUSH_TIMES' answer
 
     func start(w: int, h: int, scale: int, gpu: bool) {
         this.on = true;
+        std.set_counters(true);     // for the A lines
         this.lines = [];
         this.frame = 0;
         this.seq = 0;
@@ -816,6 +821,18 @@ class Server {
     // Parts drawn again only because a layer over everything changes (a fading screen of a
     // session transition): what is under it has not changed, so frosted panels keep their blur
     let overlay_damage: vector<Rect>;
+    let top_damage: vector<Rect>;
+    let gpu_t_cpu: i64;
+    let tick: vector<byte>;         // timer reads
+    let rbuf: vector<byte>;         // client messages, one at a time
+    let rfds: vector<int>;
+    let rpoll: vector<sys.PollFd>;
+    let rv_quick: vector<Rect>;     // render()'s lists, kept so that frames do not allocate them
+    let rv_quick_win: vector<Window>;
+    let rv_over_quick: vector<Rect>;
+    let rv_over_win: vector<Window>;
+    let rv_part_win: vector<Window>;
+    let rv_part_out: vector<Rect>;             // GPU: when the CPU's part of the frame ended   // GPU: panel content that changed, over a scene that did not
     let panel_damage_win: vector<Window>;
     let fr_red: vector<int>;
     let fr_green: vector<int>;
@@ -1104,22 +1121,25 @@ class Server {
 
     func run() -> error {
         let events = vector<sys.EpollEvent>(32, sys.EpollEvent(events: u32(0), data: u64(0)));
+        // Buffers every wakeup uses, made once
+        this.tick = vector<byte>(8, 0);
+        this.rbuf = vector<byte>(proto.MAX_MESSAGE, 0);
+        this.rfds = vector<int>(8, -1);
+        this.rpoll = [sys.PollFd(fd: 0, events: sys.POLLIN, revents: 0)];
         while (true) {
             let n = try sys.epoll_wait(this.epfd, events.span(), -1);
             for (let i = 0; i < n; i += 1) {
                 let key = events[i].data;
                 if (key == KEY_LISTEN) { this.accept(); }
                 else if (key == KEY_TIMER) {
-                    let tick = vector<byte>(8, 0);
-                    _, _ = sys.read(this.timer, tick.span());
+                    _, _ = sys.read(this.timer, this.tick.span());
                     this.armed = false;
                     if (this.stats && sys.monotonic_ns() - this.timer_due > this.stat_late) { this.stat_late = sys.monotonic_ns() - this.timer_due; }
                     this.render();
                 }
                 else if (key == KEY_FB) { this.display_changed(); }
                 else if (key == KEY_REPEAT) {
-                    let tick = vector<byte>(8, 0);
-                    _, _ = sys.read(this.repeat_timer, tick.span());
+                    _, _ = sys.read(this.repeat_timer, this.tick.span());
                     this.repeat_key();
                 }
                 else if (key >= KEY_CLIENT) { this.client_readable(int(key - KEY_CLIENT)); }
@@ -1153,9 +1173,9 @@ class Server {
     func schedule() {
         if (this.armed) { return; }
         let wanted = this.damage.len() > 0 || this.has_active_anims();
-        for fd in this.clients.keys() {
+        for fd in this.clients {
             let c = this.clients[fd];
-            for id in c.windows.keys() {
+            for id in c.windows {
                 if (c.windows[id].frame_waiting.len() > 0) { wanted = true; }
             }
         }
@@ -1194,11 +1214,12 @@ class Server {
         let c = this.clients[fd];
         // A client's present() is several messages (attach, damage, frame, commit): take all that
         // are waiting, up to 64, in one wakeup, with one buffer
-        let buf = vector<byte>(proto.MAX_MESSAGE, 0);
-        let fds = vector<int>(8, -1);
+        let buf = this.rbuf;
+        let fds = this.rfds;
         for (let round = 0; round < 64 && !c.dead; round += 1) {
             if (round > 0) {
-                let more: vector<sys.PollFd> = [sys.PollFd(fd: fd, events: sys.POLLIN, revents: 0)];
+                let more = this.rpoll;
+                more[0] = sys.PollFd(fd: fd, events: sys.POLLIN, revents: 0);
                 let ready, perr = sys.poll(more.span(), 0);
                 if (perr != nil || ready <= 0 || (more[0].revents & sys.POLLIN) == 0) { break; }
             }
@@ -1217,8 +1238,14 @@ class Server {
     }
 
     func reap() {
+        // Every wakeup comes here: look before making the list
+        let any = false;
+        for fd in this.clients {
+            if (this.clients[fd].dead) { any = true; }
+        }
+        if (!any) { return; }
         let gone: vector<int> = [];
-        for fd in this.clients.keys() {
+        for fd in this.clients {
             if (this.clients[fd].dead) { gone.push(fd); }
         }
         for fd in gone {
@@ -3403,13 +3430,18 @@ class Server {
         this.step_dnd(dt);
         // A frosted panel's own new content over a backdrop that has not changed: the backdrop
         // comes from its cache. Anything else goes the long way, blurring all of the panel
-        let quick: vector<Rect> = [];
-        let quick_win: vector<Window> = [];
+        let quick = this.rv_quick;   // kept between frames: no allocation
+        quick.clear();
+        let quick_win = this.rv_quick_win;   // kept between frames: no allocation
+        quick_win.clear();
         for (let i = 0; i < this.panel_damage.len(); i += 1) {
             let p = this.panel_damage_win[i];
             let r = this.panel_damage[i].intersect(p.outer());
             if (r.empty()) { continue; }
-            if (!this.gpu && this.backdrop_unchanged(p) && p.fr_rect.covers(r)) {
+            if (this.gpu) {
+                // On the GPU a panel's content is in the top layer: the scene and its blur stay
+                this.top_damage.push(r);
+            } else if (this.backdrop_unchanged(p) && p.fr_rect.covers(r)) {
                 quick.push(r);
                 quick_win.push(p);
             } else {
@@ -3432,8 +3464,10 @@ class Server {
         }
         // Frosted panels under the overlay: from their cache when nothing behind them changed,
         // else the long way
-        let over_quick: vector<Rect> = [];
-        let over_win: vector<Window> = [];
+        let over_quick = this.rv_over_quick;   // kept between frames: no allocation
+        over_quick.clear();
+        let over_win = this.rv_over_win;   // kept between frames: no allocation
+        over_win.clear();
         if (this.overlay_damage.len() > 0) {
             let screen = Rect(x: 0, y: 0, w: this.width, h: this.height);
             for p in this.desk.panels {
@@ -3456,15 +3490,18 @@ class Server {
                 }
             }
         }
-        if (this.damage.len() > 0 && this.gpu) {
+        if ((this.damage.len() > 0 || this.top_damage.len() > 0) && this.gpu) {
             let t0 = this.last_frame;
             for r in this.damage { this.compose(r); }
             if (this.splash) { this.draw_splash(this.splash_p); }
             this.draw_transition();
             this.present_gpu(t0);
             if (this.trace.on) {
+                // compose: the scene and the top layer on the CPU; flush: gpucomp's frame
                 let done = sys.monotonic_ns();
-                this.trace_frame(t0, done - t0, 0, 0, this.damage, i64(0));
+                let cpu = this.gpu_t_cpu;
+                if (cpu < t0 || cpu > done) { cpu = done; }
+                this.trace_frame(t0, cpu - t0, 0, done - cpu, this.damage, i64(0));
             }
             this.damage.clear();
         }
@@ -3474,8 +3511,10 @@ class Server {
             // A frosted panel shows a blur of what is behind it, so it is drawn again when any of
             // that changes, after everything else: only the part near the change when its raw
             // copy holds, else all of it
-            let part_win: vector<Window> = [];
-            let part_out: vector<Rect> = [];
+            let part_win = this.rv_part_win;   // kept between frames: no allocation
+            part_win.clear();
+            let part_out = this.rv_part_out;   // kept between frames: no allocation
+            part_out.clear();
             for p in this.desk.panels {
                 if (!p.frosted()) { continue; }
                 let out = this.partial_frost_rect(p);
@@ -3592,6 +3631,10 @@ class Server {
             }
             this.damage.clear();
         }
+        // The lists keep their room, not the windows
+        this.rv_quick_win.clear();
+        this.rv_over_win.clear();
+        this.rv_part_win.clear();
         if (this.stats) { this.report_stats(); }
         // Callbacks of windows that are not shown are done too, so hidden clients keep running
         // Those of other sessions come at a tenth of the rate
@@ -3601,9 +3644,9 @@ class Server {
         if (next_us < 0) { next_us = 0; }
         this.frame_no += 1;
         let slow = this.frame_no % 10 == 0;
-        for fd in this.clients.keys() {
+        for fd in this.clients {
             let c = this.clients[fd];
-            for id in c.windows.keys() {
+            for id in c.windows {
                 let win = c.windows[id];
                 if (!slow && win.frame_waiting.len() > 0 && this.desk_for(win) != this.desk) { continue; }
                 for cb in win.frame_waiting {
@@ -3628,6 +3671,7 @@ class Server {
         }
         unsafe { gc_clear_glass(); }
         let blur_dirty = false;
+        let blur_hit = Rect(x: 0, y: 0, w: 0, h: 0);    // the panels whose blur changed
         for p in this.desk.panels {
             if (!p.frosted()) { continue; }
             let x0, y0, x1, y1, corner_r = this.glass_box(p);
@@ -3646,29 +3690,44 @@ class Server {
             let pad = 24 * k;
             let around = Rect(x: x0 - pad, y: y0 - pad, w: x1 - x0 + 2 * pad, h: y1 - y0 + 2 * pad);
             for d in this.damage {
-                if (!d.intersect(around).empty()) { blur_dirty = true; }
+                if (!d.intersect(around).empty()) {
+                    blur_dirty = true;
+                    blur_hit = blur_hit.join(p.outer().intersect(screen_rect));
+                }
             }
         }
         if (blur_dirty) {
             unsafe { gc_blur_dirty(); }
-            for p in this.desk.panels {
-                if (p.frosted()) { all = all.join(p.outer().intersect(screen_rect)); }
+            all = all.join(blur_hit);
+        }
+        // The top layer is drawn again where the scene changed and where only panel content did
+        let tops: vector<Rect> = [];
+        for r in this.damage { tops.push(r); }
+        for r in this.top_damage {
+            let inside = false;
+            for d in this.damage { if (d.covers(r)) { inside = true; } }
+            if (!inside) {
+                tops.push(r);
+                all = all.join(r);
             }
         }
+        this.top_damage.clear();
         // The top layer over black, then over white: the difference is how much each pixel lets through
-        for r in this.damage {
+        for r in tops {
             for (let y = r.y; y < r.y + r.h; y += 1) {
                 this.top_b.span(y * w + r.x, r.w).fill(u32(0));
                 this.top_w.span(y * w + r.x, r.w).fill(u32(0x00ffffff));
             }
         }
         let scene = this.back;
+        let scene_damage = this.damage;
+        this.damage = tops;     // the overlays draw where the top layer is drawn
         for (let pass = 0; pass < 2; pass += 1) {
             if (pass == 0) { this.back = this.top_b; } else { this.back = this.top_w; }
             for p in this.desk.panels {
                 if (!p.frosted()) { continue; }
                 let o = p.outer().intersect(screen_rect);
-                for r in this.damage {
+                for r in tops {
                     let q = o.intersect(r);
                     if (!q.empty()) { this.compose_window(p, q); }
                 }
@@ -3678,7 +3737,8 @@ class Server {
             this.draw_dnd();
         }
         this.back = scene;
-        for r in this.damage {
+        this.damage = scene_damage;
+        for r in tops {
             for (let y = r.y; y < r.y + r.h; y += 1) {
                 let row = y * w;
                 for (let x = r.x; x < r.x + r.w; x += 1) {
@@ -3694,6 +3754,7 @@ class Server {
             unsafe { gc_touch_top(i32(r.x), i32(r.y), i32(r.w), i32(r.h)); }
         }
         let t1 = sys.monotonic_ns();
+        this.gpu_t_cpu = t1;
         let flip = 0;
         if (this.gpu_flip) { flip = 1; }
         let ok = 0;
@@ -3765,7 +3826,12 @@ class Server {
         tr.frame += 1;
         let px = i64(0);
         for r in damage { px += i64(r.w * r.h); }
+        // Allocations since the last traced frame, before this one's lines add theirs
+        let a, fr, _, _ = std.alloc_counters();
+        let na = a - tr.allocs;
+        let nf = fr - tr.frees;
         tr.add(f"F {tr.frame} {start / 1000} {compose / 1000} {copy / 1000} {flush / 1000} {px} {sent} {tr.commits}");
+        if (tr.allocs > 0) { tr.add(f"A {tr.frame} {na} {nf}"); }
         for s in tr.answered { tr.add(f"R {s} {tr.frame}"); }
         this.trace_flush_times();
         tr.answered.clear();
@@ -3775,13 +3841,17 @@ class Server {
             let err = tr.write(this.trace_path);
             if (err != nil) { eprintln("vdisplay: trace:", err); }
         }
+        let a2, f2, _, _ = std.alloc_counters();
+        tr.allocs = a2;
+        tr.frees = f2;
     }
 
     // The device's flush and fence times since the last frame, as K lines (kernels without
     // VOSFB_FLUSH_TIMES fail the ioctl, and there are none)
     func trace_flush_times() {
         if (this.fbfd < 0) { return; }
-        let buf = vector<byte>(8 + 64 * 32, byte(0));
+        if (this.trace.times.len() == 0) { this.trace.times = vector<byte>(8 + 64 * 32, byte(0)); }
+        let buf = this.trace.times;
         let ok = false;
         unsafe {
             let _, err = sys.ioctl(this.fbfd, VOSFB_FLUSH_TIMES, buf.span().raw_ptr().addr());

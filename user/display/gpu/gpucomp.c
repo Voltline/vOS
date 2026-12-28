@@ -248,7 +248,18 @@ int gc_frame(int x, int y, int w, int h, int flip)
         }
     }
 
-    begin(gc.out, VITRA_LOAD_DONT_CARE, gc.copy, gc.w, gc.h);
+    // Only the rectangle that changed is drawn again: the rest of the output keeps the last
+    // frame (until it is first shown, all of it is drawn)
+    int whole = !gc.shown || (x <= 0 && y <= 0 && x + w >= gc.w && y + h >= gc.h);
+    if (whole) {
+        x = 0;
+        y = 0;
+        w = gc.w;
+        h = gc.h;
+    }
+    int sy = flip ? gc.h - y - h : y;  // the rectangle in the output texture's rows
+    begin(gc.out, whole ? VITRA_LOAD_DONT_CARE : VITRA_LOAD_KEEP, gc.copy, gc.w, gc.h);
+    if (!whole) vitra_cmd_set_scissor(gc.list, x, sy, w, h);
     quad(gc.scene, gc.nearest, -1.0f, yt, 1.0f, -yt, gc.w, gc.h, 0.0f);
     if (gc.nglass > 0) {
         vitra_cmd_set_pipeline(gc.list, gc.glass);
@@ -274,13 +285,8 @@ int gc_frame(int x, int y, int w, int h, int flip)
     if (!gc.shown) {
         if (vitra_texture_scanout(gc.dev, gc.out) != VITRA_OK) return 0;
         gc.shown = 1;
-        x = 0;
-        y = 0;
-        w = gc.w;
-        h = gc.h;
     }
-    if (flip) y = gc.h - y - h;
-    return vitra_texture_flush(gc.out, x, y, w, h) == VITRA_OK;
+    return vitra_texture_flush(gc.out, x, sy, w, h) == VITRA_OK;
 }
 
 // What the renderer is, for the log

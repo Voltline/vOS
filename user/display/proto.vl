@@ -166,9 +166,10 @@ pub class Message {
     let fds: vector<int>;
 
     Message(object: int, opcode: int) {
-        this.data = [];
+        // Room for the header and a few arguments at once: most messages then allocate only
+        // the message and its bytes (fds stays the empty zero value unless fd() is called)
+        this.data.reserve(32);
         this.data.resize(HEADER, 0);
-        this.fds = [];
         let s = this.data.span();
         s.write_u32(0, u32(object));
         s.write_u16(4, u16(opcode));

@@ -102,8 +102,14 @@ func run() -> error {
         let _, _ = proc.wait();
         return error("temp vsession socket did not appear");
     }
+    // The socket appears when vsession binds it, a moment before it listens: try again
     let sc = new backend.SessionClient(sock);
     let users, uerr = sc.list_users();
+    for (let i = 0; i < 40 && uerr != nil; i += 1) {
+        std.sleep_ms(50);
+        sc = new backend.SessionClient(sock);
+        users, uerr = sc.list_users();
+    }
     if (uerr != nil || users.len() < 2) {
         let _ = proc.kill(15);
         let _, _ = proc.wait();
