@@ -251,6 +251,48 @@ static int flushtimes(void)
     return 0;
 }
 
+static int flip(void)
+{
+    struct fb_var_screeninfo var;
+    struct fb_fix_screeninfo fix;
+    int fd = fb_open(&var, &fix);
+
+    struct vosfb_flip q = {.flags = VOSFB_FLIP_QUERY};
+    CHECK(ioctl(fd, VOSFB_FLIP, &q) == 0);
+    CHECK(q.buffer == 0U || q.buffer == 1U);
+    CHECK(q.buf_stride >= var.xres * var.yres * 4U);
+    CHECK(fix.smem_len >= q.buf_stride * 2U);
+
+    uint8_t *fb = mmap(NULL, (size_t)q.buf_stride * 2U, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    CHECK(fb != MAP_FAILED);
+
+    struct vosfb_flush_times *ft = calloc(1, sizeof(*ft));
+    CHECK(ft != NULL);
+    CHECK(ioctl(fd, VOSFB_FLUSH_TIMES, ft) == 0);
+
+    uint32_t orig_buf = q.buffer;
+    uint32_t alt_buf = orig_buf ^ 1U;
+    memset(fb + (size_t)alt_buf * q.buf_stride, 0x20, (size_t)var.xres * 64U * 4U);
+
+    struct vosfb_flip f1 = {.buffer = alt_buf, .x = 0, .y = 0, .w = var.xres, .h = 64, .flags = 0};
+    CHECK(ioctl(fd, VOSFB_FLIP, &f1) == 0);
+    CHECK(f1.buffer == alt_buf && f1.seq > 0);
+
+    CHECK(ioctl(fd, VOSFB_FLUSH_TIMES, ft) == 0);
+    CHECK(ft->count >= 1);
+
+    // Flip back to original buffer cleanly.
+    struct vosfb_flip f2 = {.buffer = orig_buf, .x = 0, .y = 0, .w = 0, .h = 0, .flags = 0};
+    CHECK(ioctl(fd, VOSFB_FLIP, &f2) == 0);
+    CHECK(f2.buffer == orig_buf);
+
+    free(ft);
+    munmap(fb, (size_t)q.buf_stride * 2U);
+    close(fd);
+    printf("[TEST] fbtest flip: PASS\n");
+    return 0;
+}
+
 static int has_bit(const uint8_t *bits, int n)
 {
     return (bits[n / 8] >> (n % 8)) & 1;
@@ -339,6 +381,9 @@ int main(int argc, char **argv)
     }
     if (strcmp(cmd, "flushtimes") == 0) {
         return flushtimes();
+    }
+    if (strcmp(cmd, "flip") == 0) {
+        return flip();
     }
     if (strcmp(cmd, "input") == 0) {
         return input(argc > 2 ? atoi(argv[2]) : 10);

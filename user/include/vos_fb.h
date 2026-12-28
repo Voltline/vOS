@@ -72,3 +72,17 @@ struct vosfb_flush_times {
     uint32_t dropped;    // Out: entries overwritten since last call
     struct vosfb_flush_time entries[VOSFB_MAX_FLUSH_TIMES];
 };
+
+// Double-buffered scanout page flip between buffer 0 and buffer 1 in /dev/fb0.
+#define VOSFB_FLIP        0x5616UL
+#define VOSFB_FLIP_ASYNC  (1U << 0)
+#define VOSFB_FLIP_QUERY  (1U << 1)
+
+struct vosfb_flip {
+    uint32_t buffer;        // In: target buffer 0 or 1; Out: active buffer
+    uint32_t x, y, w, h;    // In: damaged rect (w==0 || h==0 => full frame)
+    uint32_t flags;         // In: VOSFB_FLIP_*
+    uint32_t seq;           // Out: assigned sequence number
+    uint32_t completed_seq; // Out: latest completed seq
+    uint32_t buf_stride;    // Out: byte offset of buffer 1 in /dev/fb0 mmap (page-aligned)
+};

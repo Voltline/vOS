@@ -27,7 +27,15 @@
 #define CMD_RESOURCE_DETACH_BACKING 0x0107U
 #define CMD_GET_CAPSET_INFO         0x0108U
 #define CMD_GET_CAPSET              0x0109U
+#define CMD_RESOURCE_CREATE_BLOB    0x010cU
 #define CMD_CTX_CREATE              0x0200U
+
+#define VOSGPU_CAP_BLOB             (1U << 0)
+#define VOSGPU_CAP_CTX_INIT         (1U << 1)
+#define VOSGPU_CAP_ASYNC_SUBMIT     (1U << 2)
+#define VOSGPU_RES_FLAG_BLOB        (1U << 0)
+#define VIRTIO_GPU_BLOB_MEM_GUEST   1U
+#define VIRTIO_GPU_BLOB_FLAG_MAPPABLE 1U
 #define CMD_CTX_DESTROY             0x0201U
 #define CMD_CTX_ATTACH_RESOURCE     0x0202U
 #define CMD_CTX_DETACH_RESOURCE     0x0203U
@@ -153,6 +161,17 @@ struct vosgpu_caps {
     uint32_t virgl_version;
     uint32_t num_capsets;
     uint32_t max_capset_size;
+    uint32_t features;
+};
+
+struct cmd_resource_create_blob {
+    struct gpu_hdr hdr;
+    uint32_t resource_id;
+    uint32_t blob_mem;
+    uint32_t blob_flags;
+    uint32_t nr_entries;
+    uint64_t blob_id;
+    uint64_t size;
 };
 
 struct vosgpu_res_create {
@@ -589,32 +608,6 @@ static int ioctl_res_create(struct gpu3d_ctx *ctx, struct process *p, vaddr_t ar
     mutex_lock(&gpu3d_io_lock);
     struct gpu_hdr *resp = (struct gpu_hdr *)(uintptr_t)resp_pa;
 
-    struct cmd_resource_create_3d *c3 = (struct cmd_resource_create_3d *)(uintptr_t)req_pa;
-    init_hdr(&c3->hdr, CMD_RESOURCE_CREATE_3D, 0, 0);
-    c3->resource_id = res_id;
-    c3->target = rc.target;
-    c3->format = rc.format;
-    c3->bind = rc.bind;
-    c3->width = rc.width;
-    c3->height = rc.height;
-    c3->depth = rc.depth;
-    c3->array_size = tmp.array_size;
-    c3->last_level = rc.last_level;
-    c3->nr_samples = rc.nr_samples;
-    c3->flags = rc.flags;
-    c3->padding = 0;
-    memset(resp, 0, sizeof(*resp));
-    uint32_t r = virtio_gpu_3d_cmd(req_pa, sizeof(*c3), resp_pa, sizeof(*resp));
-    if (r != RESP_OK_NODATA) {
-        mutex_unlock(&gpu3d_io_lock);
-        res_free_pages(&tmp);
-        spin_lock(&ctx->lock);
-        memset(&ctx->res[slot], 0, sizeof(ctx->res[slot]));
-        spin_unlock(&ctx->lock);
-        return -EIO;
-    }
-
-    struct cmd_attach_backing_hdr *ab = (struct cmd_attach_backing_hdr *)(uintptr_t)req_pa;
     struct gpu_mem_entry *ents = (struct gpu_mem_entry *)(uintptr_t)entries_pa;
     uint32_t nents = 0;
     if (tmp.contiguous) {
@@ -630,25 +623,74 @@ static int ioctl_res_create(struct gpu3d_ctx *ctx, struct process *p, vaddr_t ar
         }
         nents = (uint32_t)tmp.nr_pages;
     }
-    init_hdr(&ab->hdr, CMD_RESOURCE_ATTACH_BACKING, 0, 0);
-    ab->resource_id = res_id;
-    ab->nr_entries = nents;
-    memset(resp, 0, sizeof(*resp));
-    r = virtio_gpu_3d_cmd2(req_pa, sizeof(*ab), entries_pa, nents * (uint32_t)sizeof(*ents),
-                           resp_pa, sizeof(*resp));
-    if (r != RESP_OK_NODATA) {
-        struct cmd_resource_unref *un = (struct cmd_resource_unref *)(uintptr_t)req_pa;
-        init_hdr(&un->hdr, CMD_RESOURCE_UNREF, 0, 0);
-        un->resource_id = res_id;
-        un->padding = 0;
+
+    bool created_blob = false;
+    if ((rc.flags & VOSGPU_RES_FLAG_BLOB) && virtio_gpu_has_blob()) {
+        struct cmd_resource_create_blob *cb = (struct cmd_resource_create_blob *)(uintptr_t)req_pa;
+        init_hdr(&cb->hdr, CMD_RESOURCE_CREATE_BLOB, ctx->ctx_id, 0);
+        cb->resource_id = res_id;
+        cb->blob_mem = VIRTIO_GPU_BLOB_MEM_GUEST;
+        cb->blob_flags = VIRTIO_GPU_BLOB_FLAG_MAPPABLE;
+        cb->nr_entries = nents;
+        cb->blob_id = 0;
+        cb->size = (uint64_t)tmp.backing_size;
         memset(resp, 0, sizeof(*resp));
-        virtio_gpu_3d_cmd(req_pa, sizeof(*un), resp_pa, sizeof(*resp));
-        mutex_unlock(&gpu3d_io_lock);
-        res_free_pages(&tmp);
-        spin_lock(&ctx->lock);
-        memset(&ctx->res[slot], 0, sizeof(ctx->res[slot]));
-        spin_unlock(&ctx->lock);
-        return -EIO;
+        uint32_t br = virtio_gpu_3d_cmd2(req_pa, sizeof(*cb),
+                                         entries_pa, nents * (uint32_t)sizeof(struct gpu_mem_entry),
+                                         resp_pa, sizeof(*resp));
+        if (br == RESP_OK_NODATA) {
+            created_blob = true;
+        }
+    }
+
+    uint32_t r = RESP_OK_NODATA;
+    if (!created_blob) {
+        struct cmd_resource_create_3d *c3 = (struct cmd_resource_create_3d *)(uintptr_t)req_pa;
+        init_hdr(&c3->hdr, CMD_RESOURCE_CREATE_3D, 0, 0);
+        c3->resource_id = res_id;
+        c3->target = rc.target;
+        c3->format = rc.format;
+        c3->bind = rc.bind;
+        c3->width = rc.width;
+        c3->height = rc.height;
+        c3->depth = rc.depth;
+        c3->array_size = tmp.array_size;
+        c3->last_level = rc.last_level;
+        c3->nr_samples = rc.nr_samples;
+        c3->flags = rc.flags & ~VOSGPU_RES_FLAG_BLOB;
+        c3->padding = 0;
+        memset(resp, 0, sizeof(*resp));
+        r = virtio_gpu_3d_cmd(req_pa, sizeof(*c3), resp_pa, sizeof(*resp));
+        if (r != RESP_OK_NODATA) {
+            mutex_unlock(&gpu3d_io_lock);
+            res_free_pages(&tmp);
+            spin_lock(&ctx->lock);
+            memset(&ctx->res[slot], 0, sizeof(ctx->res[slot]));
+            spin_unlock(&ctx->lock);
+            return -EIO;
+        }
+
+        struct cmd_attach_backing_hdr *ab = (struct cmd_attach_backing_hdr *)(uintptr_t)req_pa;
+        init_hdr(&ab->hdr, CMD_RESOURCE_ATTACH_BACKING, 0, 0);
+        ab->resource_id = res_id;
+        ab->nr_entries = nents;
+        memset(resp, 0, sizeof(*resp));
+        r = virtio_gpu_3d_cmd2(req_pa, sizeof(*ab), entries_pa, nents * (uint32_t)sizeof(*ents),
+                               resp_pa, sizeof(*resp));
+        if (r != RESP_OK_NODATA) {
+            struct cmd_resource_unref *un = (struct cmd_resource_unref *)(uintptr_t)req_pa;
+            init_hdr(&un->hdr, CMD_RESOURCE_UNREF, 0, 0);
+            un->resource_id = res_id;
+            un->padding = 0;
+            memset(resp, 0, sizeof(*resp));
+            virtio_gpu_3d_cmd(req_pa, sizeof(*un), resp_pa, sizeof(*resp));
+            mutex_unlock(&gpu3d_io_lock);
+            res_free_pages(&tmp);
+            spin_lock(&ctx->lock);
+            memset(&ctx->res[slot], 0, sizeof(ctx->res[slot]));
+            spin_unlock(&ctx->lock);
+            return -EIO;
+        }
     }
 
     struct cmd_ctx_resource *att = (struct cmd_ctx_resource *)(uintptr_t)req_pa;
@@ -921,6 +963,13 @@ static int gpu3d_ioctl(struct vnode *vn, unsigned long req, vaddr_t arg)
     }
     switch (req) {
     case VOSGPU_GET_CAPS:
+        cached_caps.features = 0U;
+        if (virtio_gpu_has_blob()) {
+            cached_caps.features |= VOSGPU_CAP_BLOB;
+        }
+        if (virtio_gpu_has_ctx_init()) {
+            cached_caps.features |= VOSGPU_CAP_CTX_INIT;
+        }
         return copy_to_user(p->root_pt, arg, &cached_caps, sizeof(cached_caps)) ? 0 : -EFAULT;
     case VOSGPU_RES_CREATE:
         return ioctl_res_create(ctx, p, arg);

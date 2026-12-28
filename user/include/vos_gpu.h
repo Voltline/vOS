@@ -22,11 +22,17 @@ extern "C" {
 // Sends a rectangle of the resource on the screen to the display
 #define VOSGPU_FLUSH              0x5628UL
 
+#define VOSGPU_CAP_BLOB           (1U << 0)
+#define VOSGPU_CAP_CTX_INIT       (1U << 1)
+#define VOSGPU_CAP_ASYNC_SUBMIT   (1U << 2)
+#define VOSGPU_RES_FLAG_BLOB      (1U << 0)
+
 struct vosgpu_caps {
     uint32_t has_virgl;
     uint32_t virgl_version;
     uint32_t num_capsets;
     uint32_t max_capset_size;
+    uint32_t features;
 };
 
 struct vosgpu_res_create {

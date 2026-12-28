@@ -140,3 +140,29 @@ struct vosfb_flush_times {
 Each call returns the oldest-to-newest entries accumulated since the last drain and resets the
 ring (`count = 0`, `dropped = 0`). When more than 64 completions occur between drains, the oldest
 entries are overwritten and `dropped` counts them.
+
+### `VOSFB_FLIP` (`0x5616UL`)
+
+Double-buffered scanout page flip between buffer `0` (`FB_RESOURCE`) and buffer `1`
+(`FB_RESOURCE_BACK`). `/dev/fb0` exposes `yres_virtual = 2 * yres` and `smem_len = 2 * buf_stride`
+where `buf_stride = align_up(xres * yres * 4, PAGE_SIZE)`.
+
+```c
+#define VOSFB_FLIP        0x5616UL
+#define VOSFB_FLIP_ASYNC  (1U << 0)
+#define VOSFB_FLIP_QUERY  (1U << 1)
+
+struct vosfb_flip {
+    uint32_t buffer;        // In: target buffer 0 or 1; Out: active buffer
+    uint32_t x, y, w, h;    // In: damaged rect (w==0 || h==0 => full frame)
+    uint32_t flags;         // In: VOSFB_FLIP_*
+    uint32_t seq;           // Out: assigned sequence number
+    uint32_t completed_seq; // Out: latest completed seq
+    uint32_t buf_stride;    // Out: byte offset of buffer 1 in /dev/fb0 mmap (page-aligned)
+};
+```
+
+Pass `VOSFB_FLIP_QUERY` to inspect the active buffer and `buf_stride` without flipping. When
+flipping to the inactive buffer, the driver transfers the damaged rectangle (or the full frame on
+first flip), switches scanout 0 to the target resource via `SET_SCANOUT`, flushes it, and records
+the timing in `VOSFB_FLUSH_TIMES`.
