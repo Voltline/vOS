@@ -1,29 +1,45 @@
-// Accessibility: motion and transparency
+// Accessibility: motion, transparency, contrast, text size and the pointer's size
 
 import visor.ui as ui;
 import settings;
 import rows;
 
+func text_sizes() -> vector<string> { return ["small", "default", "large", "larger"]; }
+
 pub class AccessibilityPane extends rows.Pane {
     let motion: ui.State<bool>;
     let solid: ui.State<bool>;
+    let contrast: ui.State<bool>;
+    let text: ui.State<int>;
+    let pointer: ui.State<f64>;     // 0..1 over pointer sizes 1.0 .. 3.0
 
     override func id() -> string { return "accessibility"; }
     override func title() -> string { return "Accessibility"; }
     override func symbol() -> string { return "accessibility"; }
     override func tint() -> u32 { return u32(0x0a84ff); }
-    override func keywords() -> string { return "reduce motion animation transparency contrast vision"; }
+    override func keywords() -> string { return "reduce motion animation transparency contrast vision larger text font size pointer cursor size"; }
 
     override func setup() {
         this.motion = ui.state(this.ctx.cx, false);
         this.solid = ui.state(this.ctx.cx, false);
+        this.contrast = ui.state(this.ctx.cx, false);
+        this.text = ui.state(this.ctx.cx, 1);
+        this.pointer = ui.state(this.ctx.cx, f64(0.0));
     }
 
     override func shown() {
         let c = this.ctx;
         this.motion.set(settings.parse_bool(c.setting("reduce_motion"), false));
         this.solid.set(c.setting("glass_level") == "solid");
+        this.contrast.set(settings.parse_bool(c.setting("contrast"), false));
+        let t = c.setting("text_size");
+        this.text.set(1);
+        for (let i = 0; i < text_sizes().len(); i += 1) { if (text_sizes()[i] == t) { this.text.set(i); } }
+        let ps = settings.parse_num_in(c.setting("pointer_size"), 1.0, 3.0, 1.0);
+        this.pointer.set((ps - 1.0) / 2.0);
     }
+
+    override func check() -> string { return this.ctx.check_keys(["reduce_motion", "true", "false", "contrast", "true", "false", "text_size", "large", "default", "pointer_size", "2.0", "1.0"]); }
 
     override func body() -> ui.Node {
         let c = this.ctx;
@@ -39,7 +55,21 @@ pub class AccessibilityPane extends rows.Pane {
                     if (me.solid.peek()) { v = "solid"; }
                     let _ = c.save("glass_level", v, "");
                 }, detail: "Solid menus, Dock and menu bar"),
+                c.switch_row("Increase Contrast", this.contrast, func() {
+                    if (c.save_bool("contrast", me.contrast.peek(), "")) { c.refresh_palette(); }
+                }, detail: "Darker text, lines and window edges"),
             ], title: "Display"),
+            c.group([
+                c.segmented_row("Text Size", ["Small", "Default", "Large", "Larger"], this.text, func() {
+                    if (c.save("text_size", text_sizes()[me.text.peek()], "")) { c.refresh_palette(); }
+                }, detail: "In Visor programs; others follow when they start again"),
+                c.slider_row("Pointer Size", this.pointer, func() {
+                    let v = 1.0 + me.pointer.peek() * 2.0;
+                    let n = int(v * 10.0 + 0.5);
+                    let _ = c.save("pointer_size", f"{n / 10}.{n % 10}", "");
+                }, low: "Normal", high: "Large"),
+                c.note("The pointer grows up to the 64-pixel hardware cursor: about 2.6 times on a 1x screen, 1.3 times at 2x."),
+            ], title: "Text and Pointer"),
         ], spacing: 16);
     }
 }

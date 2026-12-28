@@ -1,4 +1,4 @@
-// Desktop & Dock: the wallpaper, the Dock's size
+// Desktop & Dock: the wallpaper, the Dock's size and magnification
 
 import visor.kit as kit;
 import visor.ui as ui;
@@ -26,12 +26,14 @@ pub class DesktopPane extends rows.Pane {
     let wallpapers: vector<Wallpaper>;
     let wallpaper: ui.State<string>;
     let dock: ui.State<f64>;
+    let magnify: ui.State<bool>;
+    let mag: ui.State<f64>;         // dock_magnify, 0..1
 
     override func id() -> string { return "desktop"; }
     override func title() -> string { return "Desktop & Dock"; }
     override func symbol() -> string { return "dock"; }
     override func tint() -> u32 { return u32(0x5856d6); }
-    override func keywords() -> string { return "wallpaper background picture dock size icons"; }
+    override func keywords() -> string { return "wallpaper background picture dock size icons magnification magnify zoom"; }
 
     override func setup() {
         this.wallpapers = [
@@ -42,6 +44,8 @@ pub class DesktopPane extends rows.Pane {
         ];
         this.wallpaper = ui.state(this.ctx.cx, "");
         this.dock = ui.state(this.ctx.cx, f64(0.0));
+        this.magnify = ui.state(this.ctx.cx, true);
+        this.mag = ui.state(this.ctx.cx, f64(0.55));
     }
 
     override func shown() {
@@ -49,6 +53,16 @@ pub class DesktopPane extends rows.Pane {
         this.wallpaper.set(conf["wallpaper"]);
         let size = settings.parse_dock_size(conf["dock_size"]);
         this.dock.set(f64(size - settings.MIN_DOCK_SIZE) / f64(settings.MAX_DOCK_SIZE - settings.MIN_DOCK_SIZE));
+        let m = settings.dock_magnification(conf) - 1.0;
+        this.magnify.set(m > 0.001);
+        if (m > 0.001) { this.mag.set(m); } else { this.mag.set(f64(0.55)); }
+    }
+
+    func mag_text() -> string {
+        let n = int(this.mag.peek() * 100.0 + 0.5);
+        let frac = n % 100;
+        if (frac < 10) { return f"{n / 100}.0{frac}"; }
+        return f"{n / 100}.{frac}";
     }
 
     func dock_points() -> int {
@@ -56,6 +70,8 @@ pub class DesktopPane extends rows.Pane {
         let v = settings.MIN_DOCK_SIZE + int(this.dock.peek() * f64(span) + 0.5);
         return rows.imax(settings.MIN_DOCK_SIZE, rows.imin(settings.MAX_DOCK_SIZE, v));
     }
+
+    override func check() -> string { return this.ctx.check_keys(["dock_size", "60", "52", "dock_magnify", "0.80", "0.55", "wallpaper", "/usr/share/vos/wallpapers/aurora.ppm", "/usr/share/vos/wallpapers/dusk.ppm"]); }
 
     override func body() -> ui.Node {
         let c = this.ctx;
@@ -84,6 +100,15 @@ pub class DesktopPane extends rows.Pane {
                 c.slider_row("Size", this.dock, func() {
                     let v = me.dock_points();
                     let _ = c.save("dock_size", f"{v}", f"Dock size set to {v} pt");
+                }, low: "Small", high: "Large"),
+                c.switch_row("Magnification", this.magnify, func() {
+                    let v = "0.00";
+                    if (me.magnify.peek()) { v = me.mag_text(); }
+                    let _ = c.save("dock_magnify", v, "");
+                }, detail: "Icons grow under the pointer"),
+                c.slider_row("Magnification Amount", this.mag, func() {
+                    if (!me.magnify.peek()) { me.magnify.set(true); }
+                    let _ = c.save("dock_magnify", me.mag_text(), "");
                 }, low: "Small", high: "Large"),
             ], title: "Dock", footer: "You can also drag the Dock's top edge, or scroll over it."),
         ], spacing: 16);

@@ -3,7 +3,9 @@
 // the window server all read them here, so a setting changes them everywhere at once.
 //
 // Settings (desktop.conf): appearance = light | dark | auto (dark from 19:00 to 07:00),
-// accent = blue | purple | pink | red | orange | yellow | green | graphite.
+// accent = blue | purple | pink | red | orange | yellow | green | graphite,
+// highlight = accent | one of the accent names (the selection colour), contrast = true | false,
+// text_size = small | default | large | larger, scroll_bars = auto | always.
 
 import settings;
 
@@ -31,6 +33,7 @@ pub class Palette {
     let yellow: u32;
     let green: u32;
     let shadow_alpha: int;      // strength of soft shadows, 0-255
+    let contrast: bool;         // Increase Contrast: stronger text, lines and outlines
 }
 
 pub const ACCENTS = "blue purple pink red orange yellow green graphite";
@@ -112,13 +115,56 @@ pub func is_dark(appearance: string, hour: int) -> bool {
     return false;
 }
 
-// The palette the settings ask for, at `hour` local time
+// The palette the settings ask for, at `hour` local time: appearance, accent, highlight colour
+// and Increase Contrast
 pub func from_settings(conf: map<string, string>, hour: int) -> Palette {
     let appearance = "light";
     if (conf.contains("appearance")) { appearance = conf["appearance"]; }
     let accent = "blue";
     if (conf.contains("accent")) { accent = conf["accent"]; }
-    return palette(is_dark(appearance, hour), accent);
+    let p = palette(is_dark(appearance, hour), accent);
+    let hl = "";
+    if (conf.contains("highlight")) { hl = conf["highlight"].trim(); }
+    if (conf.contains("contrast") && settings.parse_bool(conf["contrast"], false)) { with_contrast(p); }
+    if (hl.len() > 0 && hl != "accent") { with_highlight(p, hl); }
+    return p;
+}
+
+// Selections in another colour than the accent (the highlight colour setting)
+pub func with_highlight(p: Palette, name: string) {
+    let c = accent_color(name, p.dark);
+    let k = 52;
+    if (p.dark) { k = 90; }
+    if (p.contrast) { k += 40; }
+    if (p.dark) { p.selection = mix(c, u32(0x1e1e1e), k); }
+    else { p.selection = mix(c, u32(0xffffff), k); }
+}
+
+// Increase Contrast: text, separators and outlines move toward the text colour, so that the
+// edges of things and supporting text stand out
+pub func with_contrast(p: Palette) {
+    p.contrast = true;
+    p.secondary = mix(p.text, p.secondary, 120);
+    p.tertiary = mix(p.text, p.tertiary, 90);
+    p.separator = mix(p.text, p.separator, 70);
+    p.border = mix(p.text, p.border, 110);
+    if (p.dark) { p.selection = mix(p.accent, u32(0x1e1e1e), 130); }
+    else { p.selection = mix(p.accent, u32(0xffffff), 90); }
+}
+
+// Larger Text: how much bigger than the design sizes text is drawn
+pub func text_scale(conf: map<string, string>) -> f64 {
+    let v = "";
+    if (conf.contains("text_size")) { v = conf["text_size"].trim(); }
+    if (v == "small") { return 0.9; }
+    if (v == "large") { return 1.15; }
+    if (v == "larger") { return 1.3; }
+    return 1.0;
+}
+
+// Whether scroll bars always show (else they show while scrolling)
+pub func scroll_bars_always(conf: map<string, string>) -> bool {
+    return conf.contains("scroll_bars") && conf["scroll_bars"].trim() == "always";
 }
 
 // ---- sizes, in points ----

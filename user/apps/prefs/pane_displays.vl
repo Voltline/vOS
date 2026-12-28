@@ -1,25 +1,63 @@
-// Displays: resolution, interface scale, GPU compositing
+// Displays: resolution, interface scale, night colour, GPU compositing
 
 import visor.ui as ui;
 import rows;
 import backend;
+import settings;
 
 func scales() -> vector<string> { return ["auto", "1", "2"]; }
+func night_modes() -> vector<string> { return ["off", "sunset", "custom"]; }
+
+// The times a custom schedule can start and end at: every half hour
+func clock_times() -> vector<string> {
+    let out = vector<string>();
+    for (let m = 0; m < 24 * 60; m += 30) {
+        let h = m / 60;
+        let mm = m % 60;
+        let hs = f"{h}";
+        if (h < 10) { hs = f"0{h}"; }
+        let ms = f"{mm}";
+        if (mm < 10) { ms = f"0{mm}"; }
+        out.push(f"{hs}:{ms}");
+    }
+    return out;
+}
+
+func time_index(t: string, fallback: int) -> int {
+    let list = clock_times();
+    for (let i = 0; i < list.len(); i += 1) { if (list[i] == t) { return i; } }
+    return fallback;
+}
+
+func fixed2(x: f64) -> string {
+    let n = int(x * 100.0 + 0.5);
+    let frac = n % 100;
+    if (frac < 10) { return f"{n / 100}.0{frac}"; }
+    return f"{n / 100}.{frac}";
+}
 
 pub class DisplaysPane extends rows.Pane {
     let scale: ui.State<int>;
     let gpu: ui.State<bool>;
     let modes: vector<string>;
+    let night: ui.State<int>;
+    let warmth: ui.State<f64>;
+    let from: ui.State<int>;
+    let to: ui.State<int>;
 
     override func id() -> string { return "displays"; }
     override func title() -> string { return "Displays"; }
     override func symbol() -> string { return "display"; }
     override func tint() -> u32 { return u32(0x0a84ff); }
-    override func keywords() -> string { return "display screen resolution scale retina hidpi gpu compositor monitor"; }
+    override func keywords() -> string { return "display screen resolution scale retina hidpi gpu compositor monitor night colour color warm shift"; }
 
     override func setup() {
         this.scale = ui.state(this.ctx.cx, 0);
         this.gpu = ui.state(this.ctx.cx, true);
+        this.night = ui.state(this.ctx.cx, 0);
+        this.warmth = ui.state(this.ctx.cx, f64(0.5));
+        this.from = ui.state(this.ctx.cx, 40);
+        this.to = ui.state(this.ctx.cx, 14);
     }
 
     override func shown() {
@@ -28,6 +66,12 @@ pub class DisplaysPane extends rows.Pane {
         this.scale.set(0);
         for (let i = 0; i < scales().len(); i += 1) { if (scales()[i] == s) { this.scale.set(i); } }
         this.gpu.set(c.setting("compositor") != "cpu");
+        let nm = c.setting("night_colour");
+        this.night.set(0);
+        for (let i = 0; i < night_modes().len(); i += 1) { if (night_modes()[i] == nm) { this.night.set(i); } }
+        this.warmth.set(settings.night_warmth(c.conf()));
+        this.from.set(time_index(c.setting("night_from"), 40));
+        this.to.set(time_index(c.setting("night_to"), 14));
         this.modes = [];
         let list, err = backend.display_modes();
         if (err == nil) {
@@ -38,6 +82,8 @@ pub class DisplaysPane extends rows.Pane {
             }
         }
     }
+
+    override func check() -> string { return this.ctx.check_keys(["night_colour", "custom", "off", "night_from", "21:00", "20:00", "night_to", "06:30", "07:00", "night_warmth", "0.75", "0.5", "compositor", "cpu", "auto"]); }
 
     override func body() -> ui.Node {
         let c = this.ctx;
@@ -56,6 +102,10 @@ pub class DisplaysPane extends rows.Pane {
                     let v = scales()[me.scale.peek()];
                     let _ = c.save("scale", v, "Scale saved; it applies when the desktop reloads");
                 }, detail: f"Now {conn.scale}x"),
+            ]),
+            c.group(this.night_rows(), title: "Night Colour",
+                    footer: "Shifts the colours of the screen to the warmer end of the spectrum after dark"),
+            c.group([
                 c.switch_row("GPU Compositing", this.gpu, func() {
                     let v = "cpu";
                     if (me.gpu.peek()) { v = "auto"; }
@@ -63,5 +113,27 @@ pub class DisplaysPane extends rows.Pane {
                 }, detail: "Draws windows and glass on the graphics card when it has 3D"),
             ]),
         ], spacing: 16);
+    }
+
+    func night_rows() -> vector<ui.Node> {
+        let c = this.ctx;
+        let me = this;
+        let out = vector<ui.Node>();
+        out.push(c.segmented_row("Schedule", ["Off", "Sunset to Sunrise", "Custom"], this.night, func() {
+            let v = night_modes()[me.night.peek()];
+            let _ = c.save("night_colour", v, "");
+        }, detail: "Sunset to sunrise is 19:00 to 07:00"));
+        if (this.night.get() == 2) {       // get(): the rows follow the choice
+            out.push(c.popup_row("From", clock_times(), this.from, func() {
+                let _ = c.save("night_from", clock_times()[me.from.peek()], "");
+            }));
+            out.push(c.popup_row("To", clock_times(), this.to, func() {
+                let _ = c.save("night_to", clock_times()[me.to.peek()], "");
+            }));
+        }
+        out.push(c.slider_row("Colour Temperature", this.warmth, func() {
+            let _ = c.save("night_warmth", fixed2(me.warmth.peek()), "");
+        }, low: "Less Warm", high: "More Warm"));
+        return out;
     }
 }

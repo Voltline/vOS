@@ -35,6 +35,8 @@ static struct {
     int bw, bh, bdiv;           // blur buffer size and the factor it is smaller by
     vitra_sampler *linear, *nearest;
     vitra_pipeline *copy, *over, *glass;
+    vitra_pipeline *tint;       // night colour: the output times a constant colour, or NULL
+    float tint_rgb[3];
     vitra_buffer *corners;
     vitra_cmdlist *list;
     int w, h;
@@ -61,6 +63,7 @@ void gc_shutdown(void)
     vitra_pipeline_destroy(gc.copy);
     vitra_pipeline_destroy(gc.over);
     vitra_pipeline_destroy(gc.glass);
+    vitra_pipeline_destroy(gc.tint);
     vitra_buffer_destroy(gc.corners);
     vitra_sampler_destroy(gc.linear);
     vitra_sampler_destroy(gc.nearest);
@@ -162,6 +165,43 @@ void gc_add_glass(int x0, int y0, int x1, int y1, double corner, int bevel, int 
     g->level = (float)level;
     g->menubar = menubar ? 1.0f : 0.0f;
     g->sat = level == 2 ? 1.14f : level == 3 ? 1.18f : 1.0f;
+}
+
+// Night colour: every pixel shown is multiplied by (r, g, b), each 0..1; all 1 turns it off.
+// Returns 0 if the pipeline could not be made (the screen then stays as it is).
+int gc_set_tint(double r, double g, double b)
+{
+    if (!gc.dev) return 0;
+    if (gc.tint && gc.tint_rgb[0] == (float)r && gc.tint_rgb[1] == (float)g && gc.tint_rgb[2] == (float)b) return 1;
+    vitra_pipeline_destroy(gc.tint);
+    gc.tint = NULL;
+    gc.tint_rgb[0] = (float)r;
+    gc.tint_rgb[1] = (float)g;
+    gc.tint_rgb[2] = (float)b;
+    if (r >= 1.0 && g >= 1.0 && b >= 1.0) return 1;
+    // out = dst * constant: the shader's colour is multiplied by zero, so any texture will do
+    vitra_pipeline_desc pd;
+    memset(&pd, 0, sizeof(pd));
+    pd.struct_size = sizeof(pd);
+    pd.vertex_fn = gc_quad_vsl_vs;
+    pd.fragment_fn = gc_quad_vsl_fs;
+    pd.nvaryings = gc_quad_vsl_nvaryings;
+    pd.flags = gc_quad_vsl_flags;
+    pd.attributes[0] = (vitra_attribute){VITRA_ATTR_FLOAT2, 0, 0};
+    pd.buffers[0].stride = 8;
+    pd.topology = VITRA_TRIANGLE_STRIP;
+    pd.cull = VITRA_CULL_NONE;
+    pd.samples = 1;
+    pd.blend = 1;
+    pd.src_color = VITRA_BLEND_ZERO;
+    pd.dst_color = VITRA_BLEND_CONSTANT;
+    pd.src_alpha = VITRA_BLEND_ZERO;
+    pd.dst_alpha = VITRA_BLEND_ONE;
+    pd.blend_constant[0] = (float)r;
+    pd.blend_constant[1] = (float)g;
+    pd.blend_constant[2] = (float)b;
+    pd.blend_constant[3] = 1.0f;
+    return vitra_pipeline_create(gc.dev, &pd, &gc.tint) == VITRA_OK;
 }
 
 // The scene changed under some glass: blur it again on the next frame
@@ -278,6 +318,10 @@ int gc_frame(int x, int y, int w, int h, int flip)
     }
     vitra_cmd_set_pipeline(gc.list, gc.over);
     quad(gc.top, gc.nearest, -1.0f, yt, 1.0f, -yt, gc.w, gc.h, 0.0f);
+    if (gc.tint) {
+        vitra_cmd_set_pipeline(gc.list, gc.tint);
+        quad(gc.top, gc.nearest, -1.0f, yt, 1.0f, -yt, gc.w, gc.h, 0.0f);
+    }
     vitra_cmd_end_pass(gc.list);
     vitra_cmdlist *l = gc.list;
     if (vitra_submit(gc.dev, &l, 1, NULL) != VITRA_OK) return 0;

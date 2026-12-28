@@ -54,6 +54,28 @@ pub class Ctx {
         return "";
     }
 
+    // For vprefs --check: saves `value` for `key` the way a pane does, reads it back through
+    // settings.vl, and puts the old value back (or `fallback` where there was none). Returns ""
+    // when the value came back, else what went wrong.
+    func check_key(key: string, value: string, fallback: string) -> string {
+        let old = this.setting(key);
+        if (old == "") { old = fallback; }
+        if (!run_cmd(["vsettings", "set", key, value])) { return f"{key}: vsettings would not set '{value}'"; }
+        let got = this.setting(key);
+        if (old != "" && !run_cmd(["vsettings", "set", key, old])) { return f"{key}: could not put '{old}' back"; }
+        if (got != value) { return f"{key}: saved '{value}', read back '{got}'"; }
+        return "";
+    }
+
+    // The same for several keys: [key, value, fallback] three at a time
+    func check_keys(list: vector<string>) -> string {
+        for (let i = 0; i + 2 < list.len(); i += 3) {
+            let e = this.check_key(list[i], list[i + 1], list[i + 2]);
+            if (e != "") { return e; }
+        }
+        return "";
+    }
+
     // Has the window server and the desktop read the settings again
     func reload() { let _ = this.app.conn.reload_settings(); }
 
@@ -79,12 +101,10 @@ pub class Ctx {
         let c = this.conf();
         let hour, err = parse_int(std.format_time(std.time(), "%H"));
         if (err != nil) { hour = 12; }
-        let a = "light";
-        if (c.contains("appearance")) { a = c["appearance"]; }
-        let acc = "blue";
-        if (c.contains("accent")) { acc = c["accent"]; }
-        this.pal = theme.palette(theme.is_dark(a, int(hour)), acc);
-        if (this.host != nil) { this.host.set_theme(kit.from_palette(this.pal)); }
+        // Appearance, accent, highlight colour, contrast, text size and scroll bars, as every
+        // Visor program takes them
+        this.pal = theme.from_settings(c, int(hour));
+        if (this.host != nil) { this.host.set_theme(kit.theme_from(c, int(hour))); }
         if (this.look != nil) { this.look.set(this.look.peek() + 1); }
     }
 
@@ -222,6 +242,8 @@ pub class Pane {
     func shown() { }                             // each time it is chosen
     func tick() { }                              // every second while it is shown
     func body() -> ui.Node { return ui.text(""); }
+    // vprefs --check: its settings go through save and come back ("" when they do)
+    func check() -> string { return ""; }
 
     // Whether the search text finds this pane
     func matches(q: string) -> bool {

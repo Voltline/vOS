@@ -1284,7 +1284,7 @@ GUI_REQUIRED = ["DISPLAY_TRACED", "[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[T
                 "SDL driver=vosdisplay window=400x300 display=1280x800", "SDLWIN=42",
                 "INFO: Video driver: vosdisplay", "GREETER=2vos", "vshell: ready", "vclock: ready", "DOCK=minimized,restored", "MENU=opened,closed",
                 "vshell: memory alert 2 sleep", "MEMALERT=closed,gone",
-                "visor_hello: ready", "VISOR=42", "visor_kitdemo: vos, Wi-Fi off, volume 60%, saved 0", "KITSHOT=ok", "visor_todo: 2 items (milk, eggs), 1 done, draft ''", "TODOSHOT=ok", "vprefs: 13 panes, built true, 'scroll' finds 1, current password 'abc'", "PREFSSHOT=ok", "vview: Sample 480x320 (cap)", "vview: actual size",
+                "visor_hello: ready", "VISOR=42", "visor_kitdemo: vos, Wi-Fi off, volume 60%, saved 0", "KITSHOT=ok", "visor_todo: 2 items (milk, eggs), 1 done, draft ''", "TODOSHOT=ok", "vprefs: 13 panes, built true, 'scroll' finds 2, current password 'abc'", "PREFSSHOT=ok", "vview: Sample 480x320 (cap)", "vview: actual size",
                 "WSEND"]
 GUI_GROUPS = {"gui"}
 
@@ -1585,9 +1585,11 @@ PREFS_COMMANDS = [
              "HOME=/tmp/prefs_smoke_home /usr/vos/bin/prefs_smoke_test --session-sock /tmp/prefs-session.sock; "
              "RC=$?; kill $SPID 2>/dev/null || true; wait $SPID 2>/dev/null || true; "
              "rm -f /tmp/prefs-session.sock /tmp/prefs-sess.log; echo PREFS_RC=$RC\n"),
+    # Claude's seven panes save their settings their own way and read them back (vprefs --check)
+    (PROMPT, "mkdir -p /tmp/vprefs-check/.config/vos; HOME=/tmp/vprefs-check vprefs --check; echo VPREFS_CHECK=$?\n"),
     (PROMPT, "exit\n"),
 ]
-PREFS_REQUIRED = ["[TEST] prefs_smoke_test: PASS", "PREFS_RC=0"]
+PREFS_REQUIRED = ["[TEST] prefs_smoke_test: PASS", "PREFS_RC=0", "vprefs: check ok 7 panes", "VPREFS_CHECK=0"]
 
 # ===== Python 3.13 & base libraries (Phase 32) =====
 PY_HTTP_HOST_PORT = 0

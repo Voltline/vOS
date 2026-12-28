@@ -38,7 +38,8 @@ extern "C" func floor(x: f64) -> f64;
 extern "C" func ceil(x: f64) -> f64;
 
 const BAR_H = 26;
-const MAG_SCALE = 1.55;         // an icon right under the pointer grows to 1.55x
+// An icon right under the pointer grows to 1 + dock_magnify times its size (1.55 by default;
+// dock_magnify = 0 turns magnification off)
 const DRAG_START = 5;           // points the pointer moves with an icon pressed before it drags
 const REMOVE_DIST = 60;         // points above the Dock an icon is dropped to leave it
 const WIDTH_STEP = 4;           // the Dock window's width moves in steps of this many points
@@ -162,7 +163,7 @@ class Item {
     let pinned: bool;
     let removing: bool;         // leaving the Dock: fading out, then dropped from pinned
     // Animation, each its own retargetable spring
-    let scale: anim.Spring;     // magnification, 1.0 .. MAG_SCALE
+    let scale: anim.Spring;     // magnification, 1.0 .. the shell's mag
     let slide: anim.Spring;     // horizontal offset from its slot, in points (reorder, snap back)
     let slide_y: anim.Spring;   // vertical offset, in points (snap back after a drag)
     let presence: anim.Spring;  // how much of its slot it takes, 0 .. 1 (appear, leave)
@@ -227,6 +228,7 @@ class Shell {
     // Dock animation and interaction state
     let started: bool;              // past start-up: new icons grow in instead of popping in
     let dock_hovering: bool;        // the pointer (or a drag and drop) is over the Dock plate
+    let mag: f64;                   // the most an icon grows to, 1.0 for no magnification
     let dock_hover_c: f64;          // where, in points from the Dock window's centre
     let dock_hover_y: f64;          // and in points from its top
     let dock_bounce_app: string;
@@ -279,11 +281,11 @@ class Shell {
     // The transparent space above the plate must hold a fully magnified icon (it grows up from
     // the plate's baseline) with the tooltip pill above it
     func d_headroom() -> int {
-        let grow = int(ceil(f64(this.dock_size) * (MAG_SCALE - 1.0))) - this.d_pad_top();
+        let grow = int(ceil(f64(this.dock_size) * (this.mag - 1.0))) - this.d_pad_top();
         return max(settings.dock_headroom(this.dock_size), grow + 22 + 10);
     }
     func d_h() -> int { return this.d_headroom() + this.d_plate_h() + this.d_lift(); }
-    func mag_size() -> int { return int(ceil(f64(this.dock_size) * MAG_SCALE)); }
+    func mag_size() -> int { return int(ceil(f64(this.dock_size) * this.mag)); }
     // The y of the icons' bottom edge, in points
     func d_base() -> f64 { return f64(this.d_headroom() + this.d_pad_top() + this.d_icon()); }
 
@@ -522,13 +524,13 @@ class Shell {
         let half = (x + f64(this.d_pad_x())) * 0.5;
         let sigma = icon + gap;
         let inv = 1.0 / (2.0 * sigma * sigma);
-        let on = this.dock_hovering && !this.reduce_motion && !this.dock_resizing && !this.dragging;
+        let on = this.dock_hovering && !this.reduce_motion && !this.dock_resizing && !this.dragging && this.mag > 1.001;
         for (let i = 0; i < n; i += 1) {
             let tgt = 1.0;
             if (on) {
                 let dx = this.dock_hover_c - (centres[i] - half);
                 let g = exp(-(dx * dx) * inv);
-                if (g > 0.004) { tgt = 1.0 + (MAG_SCALE - 1.0) * g; }
+                if (g > 0.004) { tgt = 1.0 + (this.mag - 1.0) * g; }
             }
             this.items[i].scale.set_target(tgt);
         }
@@ -1541,9 +1543,11 @@ class Shell {
                             try this.bar.set_scale(this.cur_scale);
                             try this.dock.set_scale(this.cur_scale);
                         }
-                        if (new_dock != this.dock_size) {
+                        let new_mag = settings.dock_magnification(conf);
+                        if (new_dock != this.dock_size || new_mag != this.mag) {
                             this.dock_size = new_dock;
                             this.dock_last_saved = new_dock;
+                            this.mag = new_mag;
                             if (!scale_changed) { let _ = this.reload_icon_fonts(); }
                         }
                         this.reduce_motion = settings.parse_bool(conf["reduce_motion"], false);
@@ -1965,6 +1969,7 @@ func start() -> error {
     s.vicons = new vicon.Cache();
     s.dark = dark_appearance(conf);
     s.dock_size = settings.parse_dock_size(conf["dock_size"]);
+    s.mag = settings.dock_magnification(conf);
     s.dock_last_saved = s.dock_size;
     s.load_dock();
     try s.reload_fonts();

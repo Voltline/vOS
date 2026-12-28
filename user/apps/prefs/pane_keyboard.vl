@@ -42,6 +42,8 @@ pub class KeyboardPane extends rows.Pane {
         this.layout.set(at);
     }
 
+    override func check() -> string { return this.ctx.check_keys(["key_repeat_rate_hz", "20", "30", "key_repeat_delay_ms", "400", "500", "keyboard_layout", "de", "us"]); }
+
     override func body() -> ui.Node {
         let c = this.ctx;
         let me = this;

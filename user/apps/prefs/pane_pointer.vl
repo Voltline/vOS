@@ -44,6 +44,8 @@ pub class PointerPane extends rows.Pane {
         this.dbl.set(dbl_pos(settings.double_click_ms(conf)));
     }
 
+    override func check() -> string { return this.ctx.check_keys(["pointer_speed", "0.70", "0.5", "pointer_accel", "false", "true", "primary_button", "right", "left", "double_click_ms", "500", "400"]); }
+
     override func body() -> ui.Node {
         let c = this.ctx;
         let me = this;

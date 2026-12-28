@@ -35,6 +35,7 @@ extern "C" func gc_clear_glass() -> void;
 extern "C" func gc_add_glass(x0: i32, y0: i32, x1: i32, y1: i32, corner: f64, bevel: i32, scale: i32, card: i32,
                              level: i32, menubar: i32) -> void;
 extern "C" func gc_blur_dirty() -> void;
+extern "C" func gc_set_tint(r: f64, g: f64, b: f64) -> i32;
 extern "C" func gc_frame(x: i32, y: i32, w: i32, h: i32, flip: i32) -> i32;
 extern "C" func sin(x: f64) -> f64;
 
@@ -827,6 +828,16 @@ class Server {
     let rbuf: vector<byte>;         // client messages, one at a time
     let rfds: vector<int>;
     let rpoll: vector<sys.PollFd>;
+    // Night colour: the screen warmer at night, applied as it is shown (the scene stays as it is)
+    let night_conf: map<string, string>;
+    let idle_armed: bool;
+    let contrast: bool;             // Increase Contrast: darker window edges
+    let pointer_size: f64;          // the pointer's size, 1.0 .. 3.0 (limited by the 64x64 cursor)           // the timer is the half-minute clock check, not a frame
+    let night_level: f64;           // 0 off, else the warmth shown now
+    let night_checked_ns: i64;      // when the clock was last looked at (0: look again now)
+    let night_gpu_dirty: bool;      // gpucomp needs the tint again
+    let night_g: u32;               // green and blue gains of 256
+    let night_b: u32;
     let rv_quick: vector<Rect>;     // render()'s lists, kept so that frames do not allocate them
     let rv_quick_win: vector<Window>;
     let rv_over_quick: vector<Rect>;
@@ -911,6 +922,7 @@ class Server {
             return;
         }
         this.gpu = true;
+        this.night_gpu_dirty = true;
         this.gpu_flip = os.env("VDISPLAY_GPU_FLIP") == "1";
         this.add_damage(Rect(x: 0, y: 0, w: this.width, h: this.height));
         println(f"vdisplay: GPU compositor, {this.width}x{this.height}");
@@ -970,12 +982,20 @@ class Server {
         this.set_cursor(proto.CURSOR_ARROW);
     }
 
+    // How much a window's hairline edge darkens what is under it, of 256
+    func edge_shade() -> int {
+        if (this.contrast) { return 120; }
+        return 48;
+    }
+
     func set_cursor(shape: int) {
         if (shape == this.cursor_shape) { return; }
         this.cursor_shape = shape;
         if (shape != proto.CURSOR_NONE) {
-            let key = shape * 16 + this.m.scale;
-            if (!this.cursor_cache.contains(key)) { this.cursor_cache[key] = cursor_image(shape, this.m.scale); }
+            let size = this.pointer_size;
+            if (size < 1.0) { size = 1.0; }
+            let key = shape * 10000 + this.m.scale * 1000 + int(size * 100.0);
+            if (!this.cursor_cache.contains(key)) { this.cursor_cache[key] = cursor_image(shape, this.m.scale, size); }
             let image = this.cursor_cache[key];
             this.cursor_hot_x = int(image[0]);
             this.cursor_hot_y = int(image[1]);
@@ -1134,7 +1154,8 @@ class Server {
                 else if (key == KEY_TIMER) {
                     _, _ = sys.read(this.timer, this.tick.span());
                     this.armed = false;
-                    if (this.stats && sys.monotonic_ns() - this.timer_due > this.stat_late) { this.stat_late = sys.monotonic_ns() - this.timer_due; }
+                    this.idle_armed = false;
+                    if (this.stats && this.timer_due > 0 && sys.monotonic_ns() - this.timer_due > this.stat_late) { this.stat_late = sys.monotonic_ns() - this.timer_due; }
                     this.render();
                 }
                 else if (key == KEY_FB) { this.display_changed(); }
@@ -1171,7 +1192,7 @@ class Server {
     }
 
     func schedule() {
-        if (this.armed) { return; }
+        if (this.armed && !this.idle_armed) { return; }
         let wanted = this.damage.len() > 0 || this.has_active_anims();
         for fd in this.clients {
             let c = this.clients[fd];
@@ -1179,7 +1200,18 @@ class Server {
                 if (c.windows[id].frame_waiting.len() > 0) { wanted = true; }
             }
         }
-        if (!wanted) { return; }
+        if (!wanted) {
+            // Night colour on: look at the clock again within half a minute even when nothing
+            // happens on the screen
+            if (this.night_conf.len() > 0 && settings.night_colour(this.night_conf) != "off") {
+                if (!this.armed && sys.timerfd_set(this.timer, i64(30000000000), 0) == nil) {
+                    this.armed = true;
+                    this.idle_armed = true;
+                    this.timer_due = 0;
+                }
+            }
+            return;
+        }
         // Frames keep to a grid of FRAME_NS from the last one, so that they do not drift later by
         // the timer's lateness. After a pause, the next frame comes at once and starts a new grid.
         let now = sys.monotonic_ns();
@@ -1188,7 +1220,7 @@ class Server {
         while (due + FRAME_NS / 2 < now) { due += FRAME_NS; }
         let wait = due - now;
         if (wait < 50000) { wait = 50000; }
-        if (sys.timerfd_set(this.timer, wait, 0) == nil) { this.armed = true; this.timer_due = due; }
+        if (sys.timerfd_set(this.timer, wait, 0) == nil) { this.armed = true; this.idle_armed = false; this.timer_due = due; }
     }
 
     // ---- clients ----
@@ -3403,6 +3435,25 @@ class Server {
         this.damage.push(c);
     }
 
+    // Looks at the clock now and then: night colour turns on and off at its times
+    func check_night(now_ns: i64) {
+        if (this.night_checked_ns != 0 && now_ns - this.night_checked_ns < i64(20000000000)) { return; }
+        this.night_checked_ns = now_ns;
+        if (this.night_conf.len() == 0) { return; }
+        settings.apply_timezone(this.timezone);
+        let hm = std.format_time(std.time(), "%H:%M");
+        let minute = settings.parse_clock(hm, 12 * 60);
+        let want = 0.0;
+        if (settings.night_on(this.night_conf, minute)) { want = settings.night_warmth(this.night_conf); }
+        if (want == this.night_level) { return; }
+        this.night_level = want;
+        // Warmer: green a little lower and blue more, red kept
+        this.night_g = u32(256.0 - 64.0 * want);
+        this.night_b = u32(256.0 - 154.0 * want);
+        this.night_gpu_dirty = true;
+        this.add_damage(Rect(x: 0, y: 0, w: this.width, h: this.height));
+    }
+
     func render() {
         if (this.trace_path.len() > 0 && !this.trace.on && this.width > 0) { this.start_trace(); }
         let now_ns = sys.monotonic_ns();
@@ -3417,6 +3468,7 @@ class Server {
         if (this.timer_due > 0 && now_ns - this.timer_due < FRAME_NS) { this.frame_tick = this.timer_due; }
         else { this.frame_tick = now_ns; }
         this.timer_due = 0;
+        this.check_night(now_ns);
         if (this.wp_fade < 1.0) {
             if (this.reduce_motion) { this.wp_fade = 1.0; }
             else {
@@ -3612,9 +3664,14 @@ class Server {
             let t1 = sys.monotonic_ns();
             unsafe {
                 let screen = rawptr<u32>(this.screen.addr).as_span(this.width * this.height);
+                let night = this.night_level > 0.0;
                 for r in this.damage {
                     for (let y = r.y; y < r.y + r.h; y += 1) {
-                        screen.span(y * w + r.x, r.w).copy_from(this.back.span(y * w + r.x, r.w));
+                        if (night) {
+                            tint_span(screen.span(y * w + r.x, r.w), this.back.span(y * w + r.x, r.w), this.night_g, this.night_b);
+                        } else {
+                            screen.span(y * w + r.x, r.w).copy_from(this.back.span(y * w + r.x, r.w));
+                        }
                     }
                 }
             }
@@ -3777,6 +3834,16 @@ class Server {
                 }
             }
             unsafe { gc_touch_top(i32(r.x), i32(r.y), i32(r.w), i32(r.h)); }
+        }
+        if (this.night_gpu_dirty) {
+            this.night_gpu_dirty = false;
+            let g = 1.0;
+            let b = 1.0;
+            if (this.night_level > 0.0) {
+                g = f64(this.night_g) / 256.0;
+                b = f64(this.night_b) / 256.0;
+            }
+            unsafe { let _ = gc_set_tint(1.0, g, b); }
         }
         let t1 = sys.monotonic_ns();
         this.gpu_t_cpu = t1;
@@ -4530,10 +4597,11 @@ class Server {
             }
             // A hairline edge around the content
             if (y >= strip) {
-                if (o.x >= v.x) { this.back[row + o.x] = shade(this.back[row + o.x], 48); }
-                if (o.x + o.w - 1 < v.x + v.w) { this.back[row + o.x + o.w - 1] = shade(this.back[row + o.x + o.w - 1], 48); }
+                let e = this.edge_shade();
+                if (o.x >= v.x) { this.back[row + o.x] = shade(this.back[row + o.x], e); }
+                if (o.x + o.w - 1 < v.x + v.w) { this.back[row + o.x + o.w - 1] = shade(this.back[row + o.x + o.w - 1], e); }
                 if (y == o.y + o.h - 1) {
-                    for (let x = v.x; x < v.x + v.w; x += 1) { this.back[row + x] = shade(this.back[row + x], 48); }
+                    for (let x = v.x; x < v.x + v.w; x += 1) { this.back[row + x] = shade(this.back[row + x], e); }
                 }
             }
             if (cy >= 0) {
@@ -4587,9 +4655,10 @@ class Server {
             win.frame.span(y * fw, fw).fill(color);
         }
         // The hairline edge continues along the sides of the title bar
+        let be = this.edge_shade() - 8;
         for (let y = 1; y < this.m.title; y += 1) {
-            win.frame[y * fw] = shade(win.frame[y * fw], 40);
-            win.frame[y * fw + fw - 1] = shade(win.frame[y * fw + fw - 1], 40);
+            win.frame[y * fw] = shade(win.frame[y * fw], be);
+            win.frame[y * fw + fw - 1] = shade(win.frame[y * fw + fw - 1], be);
         }
         this.draw_buttons(win, focused);
         // The title, centred on the bar, clear of the buttons, shortened with an ellipsis
@@ -4754,6 +4823,24 @@ class Server {
     }
 
     func apply_conf_prefs(conf: map<string, string>) {
+        this.night_conf = conf;
+        this.night_checked_ns = 0;
+        let new_contrast = settings.parse_bool(conf["contrast"], false);
+        if (new_contrast != this.contrast) {
+            this.contrast = new_contrast;
+            if (this.desk != nil) {
+                for win in this.desk.stack { win.frame_dirty = true; }
+                if (this.width > 0) { this.add_damage(Rect(x: 0, y: 0, w: this.width, h: this.height)); }
+            }
+        }
+        let new_ps = settings.parse_num_in(conf["pointer_size"], 1.0, 3.0, 1.0);
+        if (new_ps != this.pointer_size) {
+            this.pointer_size = new_ps;
+            let shape = this.cursor_shape;
+            this.cursor_shape = -1;
+            if (shape != -1 && this.fbfd >= 0) { this.set_cursor(shape); }
+        }
+        if (this.width > 0) { this.check_night(sys.monotonic_ns()); }
         // compositor = cpu keeps the GPU out of it; auto and gpu use one when there is one
         let want_gpu = conf["compositor"].trim() != "cpu";
         if (want_gpu != this.gpu_wanted) {
@@ -5220,6 +5307,24 @@ func mix_span(dst: span<u32>, a: span<u32>, b: span<u32>, k: int) {
     while (i < n) { dst[i] = mix(a[i], b[i], k); i += 1; }
 }
 
+// Copies src to dst with green and blue scaled by gg / 256 and gb / 256 (night colour)
+func tint_span(dst: span<u32>, src: span<u32>, gg: u32, gb: u32) {
+    let n = dst.len();
+    let i = 0;
+    while (i + 8 <= n) {
+        let s = simd<u32, 8>.load(src, i);
+        let g = (((s & 0x00ff00) * gg) >> 8) & 0x00ff00;
+        let b = ((s & 0x0000ff) * gb) >> 8;
+        ((s & 0xffff0000) | g | b).store(dst, i);
+        i += 8;
+    }
+    while (i < n) {
+        let s = src[i];
+        dst[i] = (s & u32(0xffff0000)) | ((((s & u32(0x00ff00)) * gg) >> 8) & u32(0x00ff00)) | (((s & u32(0xff)) * gb) >> 8);
+        i += 1;
+    }
+}
+
 // over() for a row of premultiplied source pixels, eight at a time; gives the same pixels as over()
 func over_span(dst: span<u32>, src: span<u32>) {
     let n = dst.len();
@@ -5353,10 +5458,12 @@ func cursor_art(shape: int) -> (vector.Path, vector.Path, bool, f64, f64) {
 }
 
 // A cursor for VOSFB_CURSOR_IMAGE at `scale`: hot spot x and y, then 64x64 straight ARGB pixels
-func cursor_image(shape: int, scale: int) -> vector<u32> {
+func cursor_image(shape: int, scale: int, size: f64) -> vector<u32> {
     let image = vector<u32>(2 + 64 * 64, u32(0));
     let body, marks, white, hx, hy = cursor_art(shape);
-    let k = f64(min(scale, 2));
+    // The hardware cursor is 64 x 64 pixels: a larger pointer stops where the art fills it
+    let k = f64(min(scale, 2)) * size;
+    if (k > 2.6) { k = 2.6; }
     let xf = vector.xform(k, 0.0, 0.0);
     let px = vector<u32>(64 * 64, u32(0));
     let rim = vector.stroke_path(body, 2.6);

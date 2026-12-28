@@ -46,6 +46,10 @@ pub func load(home: string) -> map<string, string> {
     out["scroll_natural"] = "true";
     out["scroll_natural_mouse"] = "";
     out["scroll_natural_trackpad"] = "";
+    out["night_colour"] = "off";
+    out["night_from"] = "20:00";
+    out["night_to"] = "07:00";
+    out["night_warmth"] = "0.5";
     read_file(SYSTEM, out);
     if (home.len() > 0) { read_file(home + "/.config/vos/desktop.conf", out); }
     return out;
@@ -126,6 +130,45 @@ pub func pointer_speed(conf: map<string, string>) -> f64 { return parse_num_in(c
 pub func pointer_accel(conf: map<string, string>) -> bool { return parse_bool(conf["pointer_accel"], true); }
 pub func left_handed(conf: map<string, string>) -> bool { return conf["primary_button"].trim() == "right"; }
 pub func double_click_ms(conf: map<string, string>) -> int { return parse_int_in(conf["double_click_ms"], 200, 900, 400); }
+
+// How much a Dock icon grows under the pointer: 1 + dock_magnify (0..1), 1.55 when not set
+pub func dock_magnification(conf: map<string, string>) -> f64 {
+    if (!conf.contains("dock_magnify") || conf["dock_magnify"].trim().len() == 0) { return 1.55; }
+    return 1.0 + parse_num_in(conf["dock_magnify"], 0.0, 1.0, 0.55);
+}
+
+// Night colour: "off", "sunset" (from 19:00 to 07:00) or "custom" (night_from to night_to)
+pub func night_colour(conf: map<string, string>) -> string {
+    let v = conf["night_colour"].trim();
+    if (v == "sunset" || v == "custom") { return v; }
+    return "off";
+}
+pub func night_warmth(conf: map<string, string>) -> f64 { return parse_num_in(conf["night_warmth"], 0.0, 1.0, 0.5); }
+
+// "HH:MM" as minutes after midnight, or fallback
+pub func parse_clock(s: string, fallback: int) -> int {
+    let p = s.trim().split(":");
+    if (p.len() != 2) { return fallback; }
+    let h, e1 = parse_int(p[0]);
+    let m, e2 = parse_int(p[1]);
+    if (e1 != nil || e2 != nil || h < 0 || h > 23 || m < 0 || m > 59) { return fallback; }
+    return int(h) * 60 + int(m);
+}
+
+// Whether night colour is on at `minute` (minutes after local midnight)
+pub func night_on(conf: map<string, string>, minute: int) -> bool {
+    let mode = night_colour(conf);
+    if (mode == "off") { return false; }
+    let from = 19 * 60;
+    let to = 7 * 60;
+    if (mode == "custom") {
+        from = parse_clock(conf["night_from"], 20 * 60);
+        to = parse_clock(conf["night_to"], 7 * 60);
+    }
+    if (from == to) { return false; }
+    if (from < to) { return minute >= from && minute < to; }
+    return minute >= from || minute < to;      // across midnight
+}
 
 // Shared macOS-proportioned Dock geometry helpers (all in points)
 pub func dock_pad_top(icon: int) -> int { return (icon * 21 + 50) / 100; }

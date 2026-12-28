@@ -2,7 +2,9 @@
 // chosen pane on the right. Each pane is a class in prefs/pane_<id>.vl built from the rows in
 // prefs/rows.vl; this file lists them and runs the window.
 //
-// Usage: vprefs [--seconds N] [--pane <id>] [--test]
+// Usage: vprefs [--seconds N] [--pane <id>] [--test] | --check
+// --check needs no display: each pane saves its settings the way it does and reads them back
+// (then puts them back), printing "vprefs: check ok N panes" or what failed
 //   ids: network sound appearance accessibility desktop displays lockscreen users keyboard
 //        pointer time storage about (and wallpaper, display: the old names)
 
@@ -124,6 +126,32 @@ class Prefs {
     }
 }
 
+// vprefs --check
+func check_all() -> int {
+    let c = new rows.Ctx();
+    c.home = os.env("HOME");
+    if (c.home == "") { c.home = "/root"; }
+    let panes: vector<rows.Pane> = [
+        new pane_appearance.AppearancePane(), new pane_accessibility.AccessibilityPane(),
+        new pane_desktop.DesktopPane(), new pane_displays.DisplaysPane(),
+        new pane_keyboard.KeyboardPane(), new pane_pointer.PointerPane(), new pane_about.AboutPane(),
+    ];
+    let bad = 0;
+    for p in panes {
+        p.ctx = c;
+        let e = p.check();
+        if (e != "") {
+            println(f"vprefs: check {p.id()} FAIL: {e}");
+            bad += 1;
+        } else {
+            println(f"vprefs: check {p.id()} ok");
+        }
+    }
+    if (bad > 0) { return 1; }
+    println(f"vprefs: check ok {panes.len()} panes");
+    return 0;
+}
+
 func start() -> error {
     let limit: i64 = -1;
     let testing = false;
@@ -231,6 +259,8 @@ func start() -> error {
 }
 
 func main() -> int {
+    let args = os.args();
+    if (args.len() > 1 && args[1] == "--check") { return check_all(); }
     let err = start();
     if (err != nil) { eprintln("vprefs:", err); return 1; }
     return 0;

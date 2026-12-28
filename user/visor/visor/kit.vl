@@ -25,6 +25,7 @@ import menu;
 import theme;
 import settings;
 import os;
+import std;
 
 func max(a: int, b: int) -> int { if (a > b) { return a; } return b; }
 func min(a: int, b: int) -> int { if (a < b) { return a; } return b; }
@@ -78,6 +79,8 @@ pub class Theme {
     let selection: u32;
     let scrollbar: u32;
     let font_size: int;
+    let text_scale: f64;        // Larger Text: sizes are drawn this much bigger
+    let scroll_always: bool;    // scroll bars always show, else while scrolling
 }
 
 // A control theme from the desktop's tokens (theme.vl), in either appearance and any accent
@@ -96,6 +99,25 @@ pub func from_palette(p: theme.Palette) -> Theme {
     t.scrollbar = u32(0x000000);
     if (p.dark) { t.scrollbar = u32(0xffffff); }
     t.font_size = theme.TEXT_BODY;
+    t.text_scale = 1.0;
+    return t;
+}
+
+// The theme the desktop's settings ask for now: appearance, accent, highlight colour, contrast,
+// text size and scroll bars (the user's settings, else the system's)
+pub func desktop_theme() -> Theme {
+    let conf = settings.load(os.env("HOME"));
+    settings.apply_timezone(settings.current_timezone(os.env("HOME")));
+    let hour, err = parse_int(std.format_time(std.time(), "%H"));
+    if (err != nil) { hour = 12; }
+    return theme_from(conf, int(hour));
+}
+
+// The same from given settings and local hour
+pub func theme_from(conf: map<string, string>, hour: int) -> Theme {
+    let t = from_palette(theme.from_settings(conf, hour));
+    t.text_scale = theme.text_scale(conf);
+    t.scroll_always = theme.scroll_bars_always(conf);
     return t;
 }
 
@@ -646,7 +668,13 @@ pub class Host implements vc.Content {
 
     // Draw everything with `t` from now on
     func set_theme(t: Theme) {
+        let resized = this.theme == nil || this.theme.text_scale != t.text_scale;
         this.theme = t;
+        if (resized) {
+            // Fonts are kept by drawn size: a new text size needs them again, and a new layout
+            this.fonts = map<int, tx.Font>();
+            this.layout_pending = true;
+        }
         this.invalidate(vc.rect(0, 0, this.width, this.height));
     }
 
@@ -667,7 +695,11 @@ pub class Host implements vc.Content {
         else { this.pending.add(r.intersect(vc.rect(0, 0, this.width, this.height))); }
     }
 
-    func font(size: int, bold: bool) -> tx.Font {
+    func font(size_pt: int, bold: bool) -> tx.Font {
+        let size = size_pt;
+        if (this.theme != nil && this.theme.text_scale > 0.0 && this.theme.text_scale != 1.0) {
+            size = int(f64(size_pt) * this.theme.text_scale + 0.5);
+        }
         let key = size * this.scale * 2;
         if (bold) { key += 1; }
         if (this.fonts.contains(key)) { return this.fonts[key]; }
@@ -975,7 +1007,7 @@ func within(v: View, ancestor: View) -> bool {
 
 func new_host(scale: int, w: int, h: int) -> Host {
     let host = new Host();
-    host.theme = light();
+    host.theme = desktop_theme();
     host.scale = scale;
     host.width = w;
     host.height = h;
@@ -1675,6 +1707,8 @@ pub func text_field(placeholder: string, on_change: func(string)) -> TextField {
 pub class ScrollView extends View {
     let content: View;
     let offset: int;
+    let bar: f64;               // how much the scroll bar shows, 0..1, when it shows while scrolling
+    let bar_anim: Animation;
 
     func set_content(v: View) {
         if (this.content != nil) { this.remove(this.content); }
@@ -1695,6 +1729,24 @@ pub class ScrollView extends View {
         this.offset = o;
         this.needs_layout();
         this.invalidate();
+        this.show_bar();
+    }
+
+    // The scroll bar shows while scrolling and fades out a moment after
+    func show_bar() {
+        this.bar = 1.0;
+        let h = this.host.get();
+        if (h == nil || h.animator == nil) { return; }
+        if (this.bar_anim != nil) { this.bar_anim.cancel(); }
+        let me = this;
+        this.bar_anim = h.animator.start(1200, LINEAR, func(t: f64) {
+            let v = 1.0;
+            if (t > 0.75) { v = (1.0 - t) / 0.25; }
+            if (v != me.bar) {
+                me.bar = v;
+                me.invalidate();
+            }
+        });
     }
 
     override func measure() -> Size {
@@ -1719,7 +1771,10 @@ pub class ScrollView extends View {
         if (total <= this.frame.h) { return; }
         let h = max(24, this.frame.h * this.frame.h / total);
         let y = (this.frame.h - h) * this.offset / max(1, total - this.frame.h);
-        p.round_rect(this.frame.w - 7, y + 2, 4, h - 4, 2.0, p.theme.scrollbar, 90);
+        let a = 90;
+        if (!p.theme.scroll_always) { a = int(90.0 * this.bar + 0.5); }
+        if (a <= 0) { return; }
+        p.round_rect(this.frame.w - 7, y + 2, 4, h - 4, 2.0, p.theme.scrollbar, a);
     }
 }
 
