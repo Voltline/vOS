@@ -111,6 +111,15 @@ static int device_checks(void)
     CHECK(ioctl(fd, UDRV_READ, &bad) < 0 && errno == EINVAL);
     struct udrv_reg odd = {2, 4, 0};
     CHECK(ioctl(fd, UDRV_READ, &odd) < 0 && errno == EINVAL);
+    // An offset whose sum with the width wraps in 32 bits is out of range like any other
+    struct udrv_reg wrap = {0xfffffffcU, 4, 0};
+    CHECK(ioctl(fd, UDRV_READ, &wrap) < 0 && errno == EINVAL);
+    CHECK(ioctl(fd, UDRV_WRITE, &wrap) < 0 && errno == EINVAL);
+    // Every offset the node reports can be read: the device decodes that much
+    for (uint32_t off = 0; off + 4 <= info.reg_size; off += 4) {
+        struct udrv_reg r = {off, 4, 0};
+        CHECK(ioctl(fd, UDRV_READ, &r) == 0);
+    }
     // DMA memory: contiguous, mapped shared, and still the device's after the descriptor closes
     struct udrv_dma dma = {.size = 2 * info.page_size + 1};
     CHECK(ioctl(fd, UDRV_DMA, &dma) == 0 && dma.fd >= 0 && dma.phys != 0 && dma.phys % info.page_size == 0);

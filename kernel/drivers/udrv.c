@@ -19,6 +19,12 @@
 
 #define DMA_MAX_PAGES 4096 // 16 MiB a device
 
+// The registers of a VirtIO-MMIO device: 0x100 bytes of them, then its configuration space.
+// A slot can be further apart than that (0x1000 on RISC-V), and the device decodes nothing in
+// between: a read there faults in the kernel, so neither the reported size nor an access goes
+// past this window.
+#define REG_WINDOW 0x200UL
+
 struct dma_hold {
     struct dma_hold *next;
     paddr_t pa;
@@ -156,20 +162,33 @@ static const struct vnode_ops dma_ops = {
     .release = dma_release,
 };
 
+static void dma_unreserve(struct udev *d, size_t pages)
+{
+    spin_lock(&d->lock);
+    d->dma_pages -= pages;
+    spin_unlock(&d->lock);
+}
+
 static int dma_alloc(struct udev *d, struct udrv_dma *req)
 {
     size_t pages = (req->size + PAGE_SIZE - 1) / PAGE_SIZE;
     if (pages == 0 || pages > DMA_MAX_PAGES) {
         return -EINVAL;
     }
+    // The share is taken before the memory is, so that two threads of a driver cannot both pass
+    // the check; it goes back if anything after this fails.
     spin_lock(&d->lock);
     bool room = d->dma_pages + pages <= DMA_MAX_PAGES;
+    if (room) {
+        d->dma_pages += pages;
+    }
     spin_unlock(&d->lock);
     if (!room) {
         return -ENOMEM;
     }
     paddr_t pa = alloc_pages_try(pages);
     if (!pa) {
+        dma_unreserve(d, pages);
         return -ENOMEM;
     }
     memset((void *)(uintptr_t)pa, 0, pages * PAGE_SIZE);
@@ -193,12 +212,12 @@ static int dma_alloc(struct udev *d, struct udrv_dma *req)
         vfs_close(f);
         free_pages(pa, pages);
         kfree(h);
+        dma_unreserve(d, pages);
         return fd;
     }
     spin_lock(&d->lock);
     h->next = d->dma;
     d->dma = h;
-    d->dma_pages += pages;
     spin_unlock(&d->lock);
     req->phys = pa;
     req->fd = fd;
@@ -289,10 +308,18 @@ static int set_irq(struct udev *d, const struct udrv_irq *req)
     return 0;
 }
 
+static uint32_t reg_window(void)
+{
+    return (uint32_t)(PLAT_VIRTIO_STRIDE < REG_WINDOW ? PLAT_VIRTIO_STRIDE : REG_WINDOW);
+}
+
 static int reg_access(struct udev *d, struct udrv_reg *r, bool write)
 {
+    // offset + width is compared the other way round: the sum itself would wrap in 32 bits, and
+    // offset 0xfffffffc with width 4 would pass.
+    uint32_t window = reg_window();
     if ((r->width != 1 && r->width != 2 && r->width != 4) || r->offset % r->width != 0 ||
-        r->offset + r->width > PLAT_VIRTIO_STRIDE) {
+        r->offset >= window || r->width > window - r->offset) {
         return -EINVAL;
     }
     uintptr_t at = d->vdev.base + r->offset;
@@ -331,7 +358,7 @@ static int dev_ioctl(struct vnode *vn, unsigned long req, vaddr_t arg)
             .version = d->vdev.version,
             .slot = (uint32_t)d->vdev.slot,
             .irq = IRQ_VIRTIO0 + (uint32_t)d->vdev.slot,
-            .reg_size = PLAT_VIRTIO_STRIDE,
+            .reg_size = reg_window(),
             .page_size = PAGE_SIZE,
         };
         return copy_to_user(p->root_pt, arg, &info, sizeof(info)) ? 0 : -EFAULT;
