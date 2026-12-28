@@ -1,21 +1,169 @@
 // Storage & Services: disk use per mount, services and their state (Track E8, Gemini)
 
+import visor.kit as kit;
 import visor.ui as ui;
 import rows;
+import backend;
+
+func fmt_kb(kb: i64) -> string {
+    if (kb >= i64(1048576)) {
+        let whole = kb / i64(1048576);
+        let frac = ((kb % i64(1048576)) * i64(10)) / i64(1048576);
+        return f"{whole}.{frac} GB";
+    }
+    if (kb >= i64(1024)) {
+        let whole = kb / i64(1024);
+        let frac = ((kb % i64(1024)) * i64(10)) / i64(1024);
+        return f"{whole}.{frac} MB";
+    }
+    return f"{kb} KB";
+}
+
+class UsageBar extends kit.View {
+    let fraction: f64;
+
+    override func draw(p: kit.Painter) {
+        let t = p.theme;
+        let w = this.frame.w;
+        let h = 8;
+        let y = (this.frame.h - h) / 2;
+        if (w <= 0) { return; }
+        p.round_rect(0, y, w, h, 4.0, t.border, 160);
+        let f = this.fraction;
+        if (f < 0.0) { f = 0.0; }
+        if (f > 1.0) { f = 1.0; }
+        let fw = int(f64(w) * f + 0.5);
+        if (fw > 0) {
+            if (fw < 6) { fw = 6; }
+            if (fw > w) { fw = w; }
+            let col = t.accent;
+            if (f > 0.92) { col = u32(0xff3b30); }
+            else if (f > 0.80) { col = u32(0xff9f0a); }
+            p.round_rect(0, y, fw, h, 4.0, col, 255);
+        }
+    }
+}
 
 pub class StoragePane extends rows.Pane {
+    let mounts: ui.State<vector<backend.MountInfo>>;
+    let services: ui.State<vector<backend.ServiceInfo>>;
+
     override func id() -> string { return "storage"; }
     override func title() -> string { return "Storage & Services"; }
     override func symbol() -> string { return "disk"; }
     override func tint() -> u32 { return u32(0x8e8e93); }
     override func keywords() -> string { return "disk space mount launchd daemon service start stop"; }
 
+    override func setup() {
+        let cx = this.ctx.cx;
+        this.mounts = ui.state(cx, vector<backend.MountInfo>());
+        this.services = ui.state(cx, vector<backend.ServiceInfo>());
+    }
+
+    func reload_data() {
+        let ms, merr = backend.storage_list();
+        if (merr == nil) { this.mounts.set(ms); }
+        let ss, serr = backend.services_list();
+        if (serr == nil) { this.services.set(ss); }
+    }
+
+    override func shown() {
+        this.reload_data();
+    }
+
+    func toggle_service(name: string, running: bool) {
+        let c = this.ctx;
+        if (running) {
+            let _, err = backend.service_stop(name);
+            if (err != nil) { c.say(f"Could not stop {name}: {err}", true); }
+            else { c.say(f"Stopped {name}", false); }
+        } else {
+            let _, err = backend.service_start(name);
+            if (err != nil) { c.say(f"Could not start {name}: {err}", true); }
+            else { c.say(f"Started {name}", false); }
+        }
+        this.reload_data();
+    }
+
     override func body() -> ui.Node {
         let c = this.ctx;
+        let me = this;
+
+        let mount_rows = vector<ui.Node>();
+        let ms = this.mounts.get();
+        if (ms.len() == 0) {
+            mount_rows.push(c.value_row("Mounts", "No filesystems reported"));
+        } else {
+            for (let i = 0; i < ms.len(); i += 1) {
+                let m = ms[i];
+                if (m.total_kb > i64(0)) {
+                    let frac = f64(m.used_kb) / f64(m.total_kb);
+                    let pct = int((m.used_kb * i64(100)) / m.total_kb);
+                    let detail = f"{m.device} ({m.fstype}) · {fmt_kb(m.avail_kb)} available";
+                    let summary = f"{fmt_kb(m.used_kb)} / {fmt_kb(m.total_kb)} ({pct}%)";
+                    let captured_frac = frac;
+                    let bar = ui.view(func() -> kit.View {
+                        let b = new UsageBar();
+                        b.fraction = captured_frac;
+                        return b;
+                    }).frame(height: 12);
+                    mount_rows.push(ui.vstack([
+                        ui.hstack([
+                            ui.vstack([
+                                ui.text(m.target, size: 13),
+                                ui.text(detail, size: 11, secondary: true),
+                            ], spacing: 1, align: kit.START).grow(),
+                            ui.text(summary, size: 12, secondary: true),
+                        ], spacing: 8),
+                        bar,
+                    ], spacing: 4, padding: 8));
+                } else {
+                    mount_rows.push(c.value_row(m.target, f"{m.fstype} (virtual)"));
+                }
+            }
+        }
+
+        let svc_rows = vector<ui.Node>();
+        let ss = this.services.get();
+        if (ss.len() == 0) {
+            svc_rows.push(c.value_row("Services", "No launchd services reported"));
+        } else {
+            for (let i = 0; i < ss.len(); i += 1) {
+                let s = ss[i];
+                let detail = s.state;
+                if (s.pid > 0) { detail = f"{detail} · pid {s.pid}"; }
+                if (s.mode != "") { detail = f"{detail} · {s.mode}"; }
+                if (s.restarts > 0) { detail = f"{detail} · restarts {s.restarts}"; }
+                if (!s.enabled) { detail = f"{detail} · disabled"; }
+
+                let running = s.state == "running";
+                if (c.is_root) {
+                    let sname = s.name;
+                    let is_run = running;
+                    let btn_title = "Start";
+                    if (running) { btn_title = "Stop"; }
+                    svc_rows.push(c.button_row(s.name, btn_title, func() {
+                        me.toggle_service(sname, is_run);
+                    }, detail: detail, primary: !running));
+                } else {
+                    let st_col = c.pal.secondary;
+                    if (running) { st_col = c.pal.green; }
+                    svc_rows.push(c.row(s.name, ui.text(s.state, size: 12, secondary: !running).colored(st_col), detail: detail));
+                }
+            }
+        }
+        svc_rows.push(c.button_row("Status", "Refresh", func() {
+            me.reload_data();
+            c.say("Storage and services refreshed", false);
+        }));
+
+        let svc_foot = "Managed by launchd.";
+        if (!c.is_root) { svc_foot = "Sign in as root to start or stop services."; }
+
         return ui.vstack([
             c.header(this, "Disks and the services that run in the background"),
-            c.group([c.unavailable("Disks", "This pane is still being built")], title: "Storage"),
-            c.group([c.unavailable("Services", "This pane is still being built")], title: "Services"),
+            c.group(mount_rows, title: "Storage"),
+            c.group(svc_rows, title: "Background Services", footer: svc_foot),
         ], spacing: 16);
     }
 }

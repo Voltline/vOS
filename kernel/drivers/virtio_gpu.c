@@ -1255,8 +1255,10 @@ static void cursor_send(uint32_t type, const struct vosfb_cursor_pos *pos, uint3
     struct cmd_cursor *cmd = &cmds[d % 16];
     hdr(cmd, type);
     cmd->scanout_id = 0;
-    cmd->x = pos->x < 0 ? 0 : (uint32_t)pos->x;
-    cmd->y = pos->y < 0 ? 0 : (uint32_t)pos->y;
+    // The image's top left corner; negative near the top and left edges (the device reads it as
+    // signed, as Linux sends it)
+    cmd->x = (uint32_t)pos->x;
+    cmd->y = (uint32_t)pos->y;
     cmd->padding = 0;
     cmd->resource_id = resource;
     cmd->hot_x = hot_x;

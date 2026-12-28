@@ -36,7 +36,7 @@ struct vosfb_cursor_image {
 
 ### `VOSFB_CURSOR_MOVE` (`0x5611UL`)
 
-Moves, shows, or hides the hardware cursor:
+Moves, shows, or hides the hardware cursor. `x, y` is where the image's top left corner goes (the pointer's position minus the hot spot), as Linux guests send it; it may be negative near the top and left edges. QEMU's cocoa display places the image there and does not apply the hot spot itself.
 
 ```c
 struct vosfb_cursor_pos {

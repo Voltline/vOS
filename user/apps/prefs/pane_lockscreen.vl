@@ -1,23 +1,223 @@
-// Lock Screen & Login: automatic login, password after sleep, the login window (Track E8, Gemini)
+// Lock Screen & Login: automatic login, idle lock, password after sleep,
+// login window style, login items (Track E8, Gemini)
 
+import os;
 import visor.ui as ui;
 import rows;
+import backend;
+
+func lock_labels() -> vector<string> {
+    return ["Never", "1 minute", "5 minutes", "15 minutes", "30 minutes", "1 hour"];
+}
+
+func lock_values() -> vector<string> {
+    return ["0", "60", "300", "900", "1800", "3600"];
+}
+
+func style_labels() -> vector<string> {
+    return ["List of users", "Name and password"];
+}
+
+func style_values() -> vector<string> {
+    return ["list", "name"];
+}
 
 pub class LockScreenPane extends rows.Pane {
+    let autologin_names: vector<string>;
+    let autologin_idx: ui.State<int>;
+    let autologin_val: ui.State<string>;
+    let lock_idx: ui.State<int>;
+    let req_pw: ui.State<bool>;
+    let login_style: ui.State<int>;
+    let login_items: ui.State<vector<string>>;
+    let new_item: ui.State<string>;
+
     override func id() -> string { return "lockscreen"; }
     override func title() -> string { return "Lock Screen & Login"; }
     override func symbol() -> string { return "lock"; }
     override func tint() -> u32 { return u32(0x1d1d1f); }
     override func keywords() -> string { return "login password lock sleep automatic autologin greeter"; }
 
+    override func setup() {
+        let cx = this.ctx.cx;
+        this.autologin_names = ["Off"];
+        this.autologin_idx = ui.state(cx, 0);
+        this.autologin_val = ui.state(cx, "");
+        this.lock_idx = ui.state(cx, 0);
+        this.req_pw = ui.state(cx, true);
+        this.login_style = ui.state(cx, 0);
+        this.login_items = ui.state(cx, vector<string>());
+        this.new_item = ui.state(cx, "");
+    }
+
+    func autostart_path() -> string {
+        return f"{this.ctx.home}/.config/vos/autostart";
+    }
+
+    func load_login_items() {
+        let out = vector<string>();
+        let data, err = os.read_file(this.autostart_path());
+        if (err == nil) {
+            let lines = data.split("\n");
+            for line in lines {
+                let s = line.trim();
+                if (s == "" || int(s[0]) == 35) { continue; }
+                out.push(s);
+            }
+        }
+        this.login_items.set(out);
+    }
+
+    func save_login_items(items: vector<string>) -> bool {
+        let c = this.ctx;
+        let dir = f"{c.home}/.config/vos";
+        let _ = rows.run_cmd(["mkdir", "-p", dir]);
+        let text = "";
+        for (let i = 0; i < items.len(); i += 1) {
+            text = text + items[i] + "\n";
+        }
+        let err = os.write_file(this.autostart_path(), text);
+        if (err != nil) {
+            c.say(f"Could not save login items: {err}", true);
+            return false;
+        }
+        this.login_items.set(items);
+        return true;
+    }
+
+    override func shown() {
+        let c = this.ctx;
+
+        let names = ["Off"];
+        let us, uerr = backend.users_list();
+        if (uerr == nil) {
+            for u in us {
+                if (u.name != "") { names.push(u.name); }
+            }
+        }
+        this.autologin_names = names;
+
+        let cur_auto, aerr = backend.autologin_get();
+        if (aerr != nil) { cur_auto = ""; }
+        this.autologin_val.set(cur_auto);
+        let aidx = 0;
+        if (cur_auto != "") {
+            for (let i = 1; i < names.len(); i += 1) {
+                if (names[i] == cur_auto) { aidx = i; break; }
+            }
+        }
+        this.autologin_idx.set(aidx);
+
+        let lv = c.setting("lock_after");
+        let vals = lock_values();
+        let lidx = 0;
+        for (let i = 0; i < vals.len(); i += 1) {
+            if (vals[i] == lv) { lidx = i; break; }
+        }
+        this.lock_idx.set(lidx);
+
+        this.req_pw.set(c.setting("require_password") != "false");
+
+        let st = c.setting("login_style");
+        if (st == "name") { this.login_style.set(1); }
+        else { this.login_style.set(0); }
+
+        this.load_login_items();
+    }
+
+    func apply_autologin() {
+        let c = this.ctx;
+        let i = this.autologin_idx.peek();
+        let user = "";
+        if (i > 0 && i < this.autologin_names.len()) { user = this.autologin_names[i]; }
+        let saved, err = backend.autologin_set(user);
+        if (err != nil) {
+            c.say(f"Could not update automatic login: {err}", true);
+        } else {
+            this.autologin_val.set(saved);
+            if (saved == "") { c.say("Automatic login disabled", false); }
+            else { c.say(f"Automatic login set to {saved}", false); }
+        }
+    }
+
+    func add_item() {
+        let cmd = this.new_item.peek().trim();
+        if (cmd == "") { return; }
+        let items = this.login_items.peek();
+        let next = vector<string>();
+        for it in items { next.push(it); }
+        next.push(cmd);
+        if (this.save_login_items(next)) {
+            this.new_item.set("");
+            this.ctx.say(f"Added login item: {cmd}", false);
+        }
+    }
+
+    func remove_item(idx: int) {
+        let items = this.login_items.peek();
+        let next = vector<string>();
+        for (let i = 0; i < items.len(); i += 1) {
+            if (i != idx) { next.push(items[i]); }
+        }
+        if (this.save_login_items(next)) {
+            this.ctx.say("Removed login item", false);
+        }
+    }
+
     override func body() -> ui.Node {
         let c = this.ctx;
+        let me = this;
+
+        let auto_rows = vector<ui.Node>();
+        let login_foot = "";
+        if (c.is_root) {
+            auto_rows.push(c.popup_row("Automatic Login", this.autologin_names, this.autologin_idx, func() {
+                me.apply_autologin();
+            }));
+        } else {
+            let av = this.autologin_val.get();
+            if (av == "") { av = "Off"; }
+            auto_rows.push(c.value_row("Automatic Login", av));
+            login_foot = "Sign in as root to change automatic login.";
+        }
+        auto_rows.push(c.segmented_row("Login Window Shows", style_labels(), this.login_style, func() {
+            let v = style_values()[me.login_style.peek()];
+            let _ = c.save("login_style", v, "Login window style updated");
+        }));
+
+        let item_rows = vector<ui.Node>();
+        let items = this.login_items.get();
+        if (items.len() == 0) {
+            item_rows.push(c.note("No login items"));
+        } else {
+            for (let i = 0; i < items.len(); i += 1) {
+                let it = items[i];
+                let idx = i;
+                item_rows.push(c.button_row(it, "Remove", func() {
+                    me.remove_item(idx);
+                }));
+            }
+        }
+        item_rows.push(ui.hstack([
+            ui.field(this.new_item, placeholder: "Command to run at login (e.g. vclock)") func(s: string) { me.add_item(); }.grow(),
+            ui.button("Add", primary: true) func() { me.add_item(); },
+        ], spacing: 10, padding: 8));
+
         return ui.vstack([
             c.header(this, "How the screen locks and who logs in"),
             c.group([
-                c.unavailable("Automatic Login", "This pane is still being built"),
-                c.unavailable("Lock Screen After", "This pane is still being built"),
-            ]),
+                c.popup_row("Lock Screen After", lock_labels(), this.lock_idx, func() {
+                    let i = me.lock_idx.peek();
+                    let val = lock_values()[i];
+                    let lbl = lock_labels()[i];
+                    let _ = c.save("lock_after", val, f"Idle lock set to {lbl}");
+                }),
+                c.switch_row("Require Password After Sleep", this.req_pw, func() {
+                    let _ = c.save_bool("require_password", me.req_pw.peek(), "Lock password requirement updated");
+                }, detail: "Ask for your password when waking or unlocking"),
+            ], title: "Lock Screen", footer: "Idle lock timing is honoured by the window server."),
+            c.group(auto_rows, title: "Login Window", footer: login_foot),
+            c.group(item_rows, title: "Login Items", footer: "Commands in ~/.config/vos/autostart run when your session starts."),
         ], spacing: 16);
     }
 }

@@ -44,6 +44,12 @@ const POWER = 40;       // the round Restart and Shut Down buttons
 
 const WHITE = 0xffffff;
 
+// What a change draws again
+const NOTHING = 0;
+const FIELD = 1;     // the password field's band
+const BAND = 2;      // the pictures, names and field
+const SCREEN = 3;
+
 class User {
     let uid: int;
     let name: string;
@@ -240,10 +246,11 @@ class Greeter {
 
     // ---- input ----
 
-    func key(code: int, pressed: bool, ch: int) -> bool {
-        if (!pressed || this.busy) { return false; }
-        if (code == KEY_ENTER) { this.log_in(); return true; }
-        if (code == KEY_ESC) { this.clear_password(); this.message = ""; return true; }
+    // What to draw again after a key: NOTHING, FIELD, BAND or SCREEN
+    func key(code: int, pressed: bool, ch: int) -> int {
+        if (!pressed || this.busy) { return NOTHING; }
+        if (code == KEY_ENTER) { this.log_in(); return FIELD; }
+        if (code == KEY_ESC) { this.clear_password(); this.message = ""; return FIELD; }
         if (code == KEY_BACKSPACE) {
             if (this.password.len() > 0) {
                 this.password.erase(this.password.len() - 1);
@@ -254,7 +261,7 @@ class Greeter {
                 }
             }
             this.caret_since = now_ms();
-            return true;
+            return FIELD;
         }
         if ((code == KEY_LEFT || code == KEY_RIGHT) && this.locked == "" && this.users.len() > 1) {
             let n = this.users.len();
@@ -262,7 +269,7 @@ class Greeter {
             else { this.selected = (this.selected + 1) % n; }
             this.clear_password();
             this.message = "";
-            return true;
+            return BAND;
         }
         if (ch >= 32 && ch < 127 && this.password.len() < 120) {
             this.password.push(byte(ch));
@@ -271,9 +278,9 @@ class Greeter {
             this.dots.push(d);
             this.message = "";
             this.caret_since = now_ms();
-            return true;
+            return FIELD;
         }
-        return false;
+        return NOTHING;
     }
 
     // What is at (x, y) in points: a user's index, or -2 Restart, -3 Shut Down, -1 nothing
@@ -296,17 +303,17 @@ class Greeter {
         return -1;
     }
 
-    func click(x: int, y: int) -> bool {
+    func click(x: int, y: int) -> int {
         let at = this.hit(x, y);
-        if (at == -2) { let _ = this.request(new proto.Message(proto.DISPLAY, SESS_RESTART)); return false; }
-        if (at == -3) { let _ = this.request(new proto.Message(proto.DISPLAY, SESS_SHUT_DOWN)); return false; }
+        if (at == -2) { let _ = this.request(new proto.Message(proto.DISPLAY, SESS_RESTART)); return NOTHING; }
+        if (at == -3) { let _ = this.request(new proto.Message(proto.DISPLAY, SESS_SHUT_DOWN)); return NOTHING; }
         if (at >= 0 && at != this.selected && !this.busy) {
             this.selected = at;
             this.clear_password();
             this.message = "";
-            return true;
+            return BAND;
         }
-        return false;
+        return NOTHING;
     }
 
     func motion(x: int, y: int) -> bool {
@@ -346,9 +353,23 @@ class Greeter {
     func avatar_row(w: int, n: int) -> int { return (w - (n * AVATAR + (n - 1) * 40)) / 2; }
     func avatar_y(h: int) -> int { return h / 2 - 10; }
 
-    // A user's picture, `side` pixels across and cut to a disc: their own (a PNG or a .vicon in
-    // PICTURE_DIR), else one of the system's pictures picked by name; empty if none can be drawn
+    // A user's picture, `side` pixels across and cut to a disc. It is drawn once at the full
+    // size; the sizes it passes through while it grows or shrinks are scaled from that one
     func picture(name: string, side: int) -> vector<u32> {
+        let key = f"{name}@{side}";
+        if (this.pics.contains(key)) { return this.pics[key]; }
+        let full = AVATAR * this.conn.scale;
+        if (side >= full) { return this.render_picture(name, side); }
+        let base = this.picture(name, full);
+        let px = vector<u32>();
+        if (base.len() > 0) { px = scaled(base, full, side); }
+        this.pics[key] = px;
+        return px;
+    }
+
+    // Their own picture (a PNG or a .vicon in PICTURE_DIR), else one of the system's picked by
+    // name; empty if none can be drawn
+    func render_picture(name: string, side: int) -> vector<u32> {
         let key = f"{name}@{side}";
         if (this.pics.contains(key)) { return this.pics[key]; }
         let px = vector<u32>();
@@ -455,8 +476,8 @@ class Greeter {
         return this.win.present();
     }
 
-    // Moves the animations on by the time since the last frame. Returns 2 when the whole screen
-    // needs drawing, 1 when only the field does, 0 when nothing moved
+    // Moves the animations on by the time since the last frame. Returns what to draw again:
+    // SCREEN while the screen comes in, BAND while pictures change size, FIELD for the field
     func step() -> int {
         let now = sys.monotonic_ns();
         let dt = 1.0 / 60.0;
@@ -468,22 +489,22 @@ class Greeter {
         if (this.intro_t < 1.0) {
             this.intro_t += dt / (f64(theme.EMPHASIZED_MS) / 1000.0 * 1.6);
             if (this.intro_t > 1.0) { this.intro_t = 1.0; }
-            full = 2;
+            full = SCREEN;
         }
         for name in this.sizes.keys() {
             let sp = this.sizes[name];
-            if (!sp.settled) { let _ = sp.step(dt); full = 2; }
+            if (!sp.settled) { let _ = sp.step(dt); if (full < BAND) { full = BAND; } }
         }
         if (this.shake_t < 1.0) {
             this.shake_t += dt / 0.45;
             if (this.shake_t > 1.0) { this.shake_t = 1.0; }
-            field = 1;
+            field = FIELD;
         }
-        for d in this.dots { if (!d.settled) { let _ = d.step(dt); field = 1; } }
+        for d in this.dots { if (!d.settled) { let _ = d.step(dt); field = FIELD; } }
         let i = 0;
         while (i < this.gone.len()) {
             let _ = this.gone[i].step(dt);
-            field = 1;
+            field = FIELD;
             if (this.gone[i].settled || this.gone[i].value < 0.02) {
                 this.gone.erase(i);
                 this.gone_at.erase(i);
@@ -491,9 +512,9 @@ class Greeter {
             }
             i += 1;
         }
-        if (this.busy) { field = 1; }
+        if (this.busy) { field = FIELD; }
         let caret = !this.busy && this.selected >= 0 && !this.hidden && (now_ms() - this.caret_since) % 1000 < 550;
-        if (caret != this.caret_shown) { this.caret_shown = caret; field = 1; }
+        if (caret != this.caret_shown) { this.caret_shown = caret; field = FIELD; }
         if (full > 0) { return full; }
         return field;
     }
@@ -506,12 +527,21 @@ class Greeter {
         return false;
     }
 
-    func draw() -> error {
+    // The whole screen, or with `band` only the rows from the pictures to the field's note (a
+    // change of user: the clock and the buttons stay as they are)
+    func draw(band: bool = false) -> error {
         let k = this.conn.scale;
         let w = this.win.width / k;
         let h = this.win.height / k;
         let c = paint.on_pixels(this.win.pixels(), this.win.width, this.win.height);
         c.scale = k;
+        let y0 = 0;
+        let y1 = this.win.height;
+        if (band) {
+            y0 = max(0, (this.avatar_y(h) - 8) * k);
+            y1 = min(this.win.height, (this.avatar_y(h) + AVATAR + 50 + FIELD_H + 36) * k);
+            c.set_clip(0, y0, this.win.width, y1 - y0);
+        }
         // Translucent: the window server lays this over a blur of the wallpaper
         c.clear(paint.premul(u32(0x0c0d18), 90));
         let now = std.time();
@@ -522,8 +552,10 @@ class Greeter {
         let ue = anim.bezier_eval(anim.decelerate(), clamp01(this.intro_t * 1.25 - 0.25));
         let drop = int((1.0 - ce) * -28.0);
         let ca = ce;
-        let _ = c.text(this.date, (w - c.text_width(this.date, day)) / 2, h / 8 + drop, u32(WHITE), int(230.0 * ca), day);
-        let _ = c.text(this.clock, (w - c.text_width(this.clock, time)) / 2, h / 8 + 26 + drop, u32(WHITE), int(235.0 * ca), time);
+        if (!band) {
+            let _ = c.text(this.date, (w - c.text_width(this.date, day)) / 2, h / 8 + drop, u32(WHITE), int(230.0 * ca), day);
+            let _ = c.text(this.clock, (w - c.text_width(this.clock, time)) / 2, h / 8 + 26 + drop, u32(WHITE), int(235.0 * ca), time);
+        }
         let rise = int((1.0 - ue) * 18.0);
 
         let shown = this.shown();
@@ -576,7 +608,7 @@ class Greeter {
         // Restart and Shut Down
         let by = h - 96;
         let labels: vector<string> = ["Restart", "Shut Down"];
-        for (let b = 0; b < 2; b += 1) {
+        for (let b = 0; b < 2 && !band; b += 1) {
             let cx = f64(w / 2 - 50 + b * 100);
             let cy = f64(by) + f64(POWER) / 2.0;
             let fill = 40;
@@ -587,6 +619,7 @@ class Greeter {
             let _ = c.text(this.small, int(cx) - lw / 2, by + POWER + 6, u32(WHITE), 210, labels[b]);
         }
         if (!c.borrowed) { this.win.pixels().span().copy_from(c.px.span()); }
+        if (band) { this.win.damage_rect(0, y0, this.win.width, y1 - y0); }
         return this.win.present();
     }
 
@@ -617,7 +650,8 @@ class Greeter {
                 try this.win.resize(1, 1);
                 try this.win.present();
             }
-            let dirty = false;
+            let dirty = false;     // the whole screen
+            let redo = NOTHING;    // or less of it
             if (fds.len() > 1 && fds[1].revents != 0) {
                 if (this.session_message()) { dirty = true; }
             }
@@ -625,9 +659,9 @@ class Greeter {
             let k = this.conn.scale;
             for ev in events {
                 match ev {
-                    case Key(_, code, pressed, ch, _) { if (this.key(code, pressed, ch)) { dirty = true; } }
+                    case Key(_, code, pressed, ch, _) { redo = max(redo, this.key(code, pressed, ch)); }
                     case PointerButton(_, button, pressed, x, y) {
-                        if (button == proto.BTN_LEFT && !pressed && this.click(x / k, y / k)) { dirty = true; }
+                        if (button == proto.BTN_LEFT && !pressed) { redo = max(redo, this.click(x / k, y / k)); }
                     }
                     case PointerEnter(_, x, y) { if (this.motion(x / k, y / k)) { dirty = true; } }
                     case PointerMotion(_, x, y) { if (this.motion(x / k, y / k)) { dirty = true; } }
@@ -644,9 +678,10 @@ class Greeter {
                 dirty = true;
             }
             if (!this.released && !this.hidden) {
-                let moved = this.step();
-                if (dirty || moved == 2) { try this.draw(); }
-                else if (moved == 1) { try this.draw_field(); }
+                let moved = max(redo, this.step());
+                if (dirty || moved == SCREEN) { try this.draw(); }
+                else if (moved == BAND) { try this.draw(band: true); }
+                else if (moved == FIELD) { try this.draw_field(); }
             } else if (dirty && !this.released) {
                 try this.draw();
             }
@@ -657,6 +692,42 @@ class Greeter {
 
 func min(a: int, b: int) -> int { if (a < b) { return a; } return b; }
 func max(a: int, b: int) -> int { if (a > b) { return a; } return b; }
+
+// A square of premultiplied pixels, `from` across, scaled to `to` across (bilinear, all four
+// channels; for the in-between sizes of a picture, `to` not far below `from`)
+func scaled(src: vector<u32>, from: int, to: int) -> vector<u32> {
+    let out = vector<u32>(to * to, u32(0));
+    for (let y = 0; y < to; y += 1) {
+        // Positions in 1/256 pixel, at pixel centres
+        let fy = max(0, (2 * y + 1) * from * 128 / to - 128);
+        let iy = min(fy >> 8, from - 1);
+        let iy2 = min(iy + 1, from - 1);
+        let ty = fy & 255;
+        for (let x = 0; x < to; x += 1) {
+            let fx = max(0, (2 * x + 1) * from * 128 / to - 128);
+            let ix = min(fx >> 8, from - 1);
+            let ix2 = min(ix + 1, from - 1);
+            let tx = fx & 255;
+            let top = lerp4(src[iy * from + ix], src[iy * from + ix2], tx);
+            let bottom = lerp4(src[iy2 * from + ix], src[iy2 * from + ix2], tx);
+            out[y * to + x] = lerp4(top, bottom, ty);
+        }
+    }
+    return out;
+}
+
+// a towards b by k/256, each of the four channels
+func lerp4(a: u32, b: u32, k: int) -> u32 {
+    if (a == b) { return a; }
+    let kk = u32(k);
+    let ag_a = (a >> 8) & 0x00ff00ff;
+    let rb_a = a & 0x00ff00ff;
+    let ag_b = (b >> 8) & 0x00ff00ff;
+    let rb_b = b & 0x00ff00ff;
+    let ag = ((ag_a * (256 - kk) + ag_b * kk) >> 8) & 0x00ff00ff;
+    let rb = ((rb_a * (256 - kk) + rb_b * kk) >> 8) & 0x00ff00ff;
+    return (ag << 8) | rb;
+}
 
 const CAPITALS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 

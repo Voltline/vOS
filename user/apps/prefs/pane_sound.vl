@@ -1,23 +1,168 @@
-// Sound: output volume, mute, alert sound (Track E8, Gemini)
+// Sound: output volume, mute, alert sound, interface sounds (Track E8, Gemini)
 
 import visor.ui as ui;
 import rows;
+import backend;
 
 pub class SoundPane extends rows.Pane {
+    let vol: ui.State<f64>;
+    let vol_pct: ui.State<int>;
+    let mute: ui.State<bool>;
+    let available: ui.State<bool>;
+    let sounds: vector<string>;
+    let alert_idx: ui.State<int>;
+    let ui_sounds: ui.State<bool>;
+
     override func id() -> string { return "sound"; }
     override func title() -> string { return "Sound"; }
     override func symbol() -> string { return "volume"; }
     override func tint() -> u32 { return u32(0xff2d55); }
     override func keywords() -> string { return "volume mute speaker alert output audio"; }
 
+    override func setup() {
+        let cx = this.ctx.cx;
+        this.vol = ui.state(cx, f64(1.0));
+        this.vol_pct = ui.state(cx, 100);
+        this.mute = ui.state(cx, false);
+        this.available = ui.state(cx, false);
+        this.sounds = ["alert"];
+        this.alert_idx = ui.state(cx, 0);
+        this.ui_sounds = ui.state(cx, true);
+    }
+
+    func last_byte(s: string, b: int) -> int {
+        for (let i = s.len() - 1; i >= 0; i -= 1) {
+            if (int(s[i]) == b) { return i; }
+        }
+        return -1;
+    }
+
+    func sound_name(path: string) -> string {
+        let s = path;
+        let slash = this.last_byte(s, 47);
+        if (slash >= 0) { s = s.substr(slash + 1, s.len() - slash - 1); }
+        let dot = this.last_byte(s, 46);
+        if (dot > 0) { s = s.substr(0, dot); }
+        return s;
+    }
+
+    override func shown() {
+        let c = this.ctx;
+        let st, err = backend.sound_get();
+        if (err == nil) {
+            this.available.set(st.available);
+            this.vol.set(f64(st.volume) / 100.0);
+            this.vol_pct.set(st.volume);
+            this.mute.set(st.mute);
+        } else {
+            let v = 100;
+            let raw = c.setting("volume");
+            if (raw != "") {
+                let pv, pe = parse_int(raw);
+                if (pe == nil) { v = rows.imax(0, rows.imin(100, int(pv))); }
+            }
+            this.available.set(false);
+            this.vol.set(f64(v) / 100.0);
+            this.vol_pct.set(v);
+            this.mute.set(c.setting("mute") == "true");
+        }
+
+        let list, lerr = backend.list_sounds();
+        let names = vector<string>();
+        if (lerr == nil) {
+            for p in list {
+                let nm = this.sound_name(p);
+                if (nm != "") { names.push(nm); }
+            }
+        }
+        if (names.len() == 0) { names.push("alert"); }
+        this.sounds = names;
+
+        let cur_alert = c.setting("alert_sound");
+        if (cur_alert == "") { cur_alert = "alert"; }
+        let idx = 0;
+        for (let i = 0; i < this.sounds.len(); i += 1) {
+            if (this.sounds[i] == cur_alert) { idx = i; break; }
+        }
+        this.alert_idx.set(idx);
+        this.ui_sounds.set(c.setting("interface_sounds") != "false");
+    }
+
+    func apply_volume() {
+        let c = this.ctx;
+        let pct = rows.imax(0, rows.imin(100, int(this.vol.peek() * 100.0 + 0.5)));
+        this.vol_pct.set(pct);
+        let _, err = backend.sound_set(pct, this.mute.peek());
+        if (err != nil) {
+            c.say(f"{err}", true);
+        } else {
+            c.reload();
+            c.say(f"Output volume set to {pct}%", false);
+        }
+    }
+
+    func apply_mute() {
+        let c = this.ctx;
+        let muted = this.mute.peek();
+        let _, err = backend.sound_set(this.vol_pct.peek(), muted);
+        if (err != nil) {
+            c.say(f"{err}", true);
+        } else {
+            c.reload();
+            if (muted) { c.say("Output muted", false); }
+            else { c.say("Output unmuted", false); }
+        }
+    }
+
+    func selected_alert() -> string {
+        let i = this.alert_idx.peek();
+        if (i < 0 || i >= this.sounds.len()) { return "alert"; }
+        return this.sounds[i];
+    }
+
+    func play_alert() {
+        let c = this.ctx;
+        let name = this.selected_alert();
+        let err = backend.play_sound(name);
+        if (err != nil) {
+            c.say(f"Could not play {name}: {err}", true);
+        } else {
+            c.say(f"Playing {name}", false);
+        }
+    }
+
     override func body() -> ui.Node {
         let c = this.ctx;
+        let me = this;
+        let pct = this.vol_pct.get();
+        let foot = "Volume and mute are applied live through the mixer.";
+        if (!this.available.get()) {
+            foot = "No audio mixer device detected; settings are saved for next boot.";
+        }
         return ui.vstack([
             c.header(this, "Output volume and alert sounds"),
             c.group([
-                c.unavailable("Output Volume", "This pane is still being built"),
-                c.unavailable("Alert Sound", "This pane is still being built"),
-            ], title: "Output"),
+                c.slider_row(f"Output Volume ({pct}%)", this.vol, func() {
+                    me.apply_volume();
+                }, low: "0%", high: "100%"),
+                c.switch_row("Mute", this.mute, func() {
+                    me.apply_mute();
+                }),
+            ], title: "Output", footer: foot),
+            c.group([
+                c.popup_row("Alert Sound", this.sounds, this.alert_idx, func() {
+                    let name = me.selected_alert();
+                    if (c.save("alert_sound", name, f"Alert sound set to {name}")) {
+                        let _ = backend.play_sound(name);
+                    }
+                }, detail: "Played for alerts and notifications"),
+                c.button_row("Preview", "Test Sound", func() {
+                    me.play_alert();
+                }, detail: "Play the selected alert sound"),
+                c.switch_row("Play Interface Sounds", this.ui_sounds, func() {
+                    let _ = c.save_bool("interface_sounds", me.ui_sounds.peek(), "Interface sounds updated");
+                }, detail: "Login, trash and screenshot effects"),
+            ], title: "Sound Effects"),
         ], spacing: 16);
     }
 }
