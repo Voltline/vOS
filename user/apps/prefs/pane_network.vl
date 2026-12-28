@@ -1,23 +1,251 @@
-// Network: interfaces, DHCP or manual addresses, DNS (Track E8, Gemini)
+// Network: interfaces, DHCP or manual addresses, DNS, hostname (Track E8, Gemini)
 
 import visor.ui as ui;
 import rows;
+import backend;
+
+func join_words(xs: vector<string>) -> string {
+    let out = "";
+    for (let i = 0; i < xs.len(); i += 1) {
+        if (i > 0) { out = out + " "; }
+        out = out + xs[i];
+    }
+    return out;
+}
+
+func split_ws(s: string) -> vector<string> {
+    let out = vector<string>();
+    let cur = "";
+    for (let i = 0; i < s.len(); i += 1) {
+        let ch = int(s[i]);
+        if (ch == 32 || ch == 9 || ch == 10 || ch == 13 || ch == 44) {
+            if (cur != "") { out.push(cur); cur = ""; }
+            continue;
+        }
+        cur = cur + s.substr(i, 1);
+    }
+    if (cur != "") { out.push(cur); }
+    return out;
+}
 
 pub class NetworkPane extends rows.Pane {
+    let info: ui.State<backend.NetInfo>;
+    let loaded: ui.State<bool>;
+    let mode_idx: ui.State<int>;
+    let cidr: ui.State<string>;
+    let gateway: ui.State<string>;
+    let dns_text: ui.State<string>;
+    let hostname: ui.State<string>;
+
     override func id() -> string { return "network"; }
     override func title() -> string { return "Network"; }
     override func symbol() -> string { return "globe"; }
     override func tint() -> u32 { return u32(0x0a84ff); }
-    override func keywords() -> string { return "ethernet ip address dhcp dns router internet wifi"; }
+    override func keywords() -> string { return "ethernet ip address dhcp dns router internet wifi hostname"; }
+
+    override func setup() {
+        let cx = this.ctx.cx;
+        this.info = ui.state(cx, new backend.NetInfo());
+        this.loaded = ui.state(cx, false);
+        this.mode_idx = ui.state(cx, 0);
+        this.cidr = ui.state(cx, "");
+        this.gateway = ui.state(cx, "");
+        this.dns_text = ui.state(cx, "");
+        this.hostname = ui.state(cx, "");
+    }
+
+    func apply_info(ni: backend.NetInfo) {
+        this.info.set(ni);
+        this.loaded.set(true);
+        if (ni.mode == "static") { this.mode_idx.set(1); }
+        else { this.mode_idx.set(0); }
+        if (ni.addr != "") {
+            let pref = ni.prefix;
+            if (pref <= 0) { pref = 24; }
+            this.cidr.set(f"{ni.addr}/{pref}");
+        } else {
+            this.cidr.set("");
+        }
+        this.gateway.set(ni.gateway);
+        this.dns_text.set(join_words(ni.dns));
+    }
+
+    func reload_net() {
+        let ni, err = backend.net_show();
+        if (err == nil) {
+            this.apply_info(ni);
+        } else {
+            this.loaded.set(false);
+            this.ctx.say(f"Could not read network status: {err}", true);
+        }
+        let h, herr = backend.hostname_get();
+        if (herr == nil) { this.hostname.set(h); }
+    }
+
+    override func shown() {
+        this.reload_net();
+    }
+
+    func on_mode_change() {
+        let c = this.ctx;
+        if (!c.is_root) { return; }
+        let m = this.mode_idx.peek();
+        if (m == 0) {
+            let iface = this.info.peek().iface;
+            if (iface == "") { iface = "eth0"; }
+            let ni, err = backend.net_dhcp(iface);
+            if (err != nil) {
+                c.say(f"DHCP failed: {err}", true);
+            } else {
+                this.apply_info(ni);
+                c.say("Configured IPv4 via DHCP", false);
+            }
+        }
+    }
+
+    func apply_static() {
+        let c = this.ctx;
+        let iface = this.info.peek().iface;
+        if (iface == "") { iface = "eth0"; }
+        let addr = this.cidr.peek().trim();
+        let gw = this.gateway.peek().trim();
+        if (addr == "" || addr.find("/") < 0) {
+            c.say("Enter an IPv4 address in CIDR form (e.g. 10.0.2.15/24)", true);
+            return;
+        }
+        let ni, err = backend.net_static(iface, addr, gw);
+        if (err != nil) {
+            c.say(f"Static IP failed: {err}", true);
+        } else {
+            this.apply_info(ni);
+            c.say(f"Applied static address {addr}", false);
+        }
+    }
+
+    func save_dns() {
+        let c = this.ctx;
+        let list = split_ws(this.dns_text.peek());
+        if (list.len() == 0) {
+            c.say("Enter one or more DNS server addresses", true);
+            return;
+        }
+        let saved, err = backend.net_dns(list);
+        if (err != nil) {
+            c.say(f"Could not save DNS: {err}", true);
+        } else {
+            let cur = this.info.peek();
+            cur.dns = saved;
+            this.info.set(cur);
+            this.dns_text.set(join_words(saved));
+            c.say("DNS servers updated", false);
+        }
+    }
+
+    func rename_host() {
+        let c = this.ctx;
+        let h = this.hostname.peek().trim();
+        if (h == "") {
+            c.say("Enter a hostname", true);
+            return;
+        }
+        let updated, err = backend.hostname_set(h);
+        if (err != nil) {
+            c.say(f"Could not rename computer: {err}", true);
+        } else {
+            this.hostname.set(updated);
+            c.say(f"Hostname set to {updated}", false);
+        }
+    }
 
     override func body() -> ui.Node {
         let c = this.ctx;
-        return ui.vstack([
-            c.header(this, "Network interfaces and addresses"),
-            c.group([
-                c.unavailable("Ethernet", "This pane is still being built"),
-                c.unavailable("DNS Servers", "This pane is still being built"),
-            ]),
-        ], spacing: 16);
+        let me = this;
+        let ni = this.info.get();
+        let is_loaded = this.loaded.get();
+        let iface = ni.iface;
+        if (iface == "") { iface = "Ethernet"; }
+
+        let eth_rows = vector<ui.Node>();
+        if (!is_loaded) {
+            eth_rows.push(c.value_row("Status", "Unavailable"));
+        } else {
+            let status_txt = "Disconnected";
+            if (ni.up) { status_txt = "Connected"; }
+            let status_detail = "";
+            if (ni.mac != "" && ni.mtu > 0) { status_detail = f"MAC {ni.mac} · MTU {ni.mtu}"; }
+            else if (ni.mac != "") { status_detail = f"MAC {ni.mac}"; }
+            eth_rows.push(c.row("Status", ui.text(status_txt, size: 13, secondary: !ni.up), detail: status_detail));
+
+            let ip_txt = "Not assigned";
+            if (ni.addr != "") {
+                if (ni.prefix > 0) { ip_txt = f"{ni.addr}/{ni.prefix}"; }
+                else { ip_txt = ni.addr; }
+            }
+            eth_rows.push(c.value_row("IP Address", ip_txt));
+            if (ni.netmask != "") { eth_rows.push(c.value_row("Subnet Mask", ni.netmask)); }
+            let gw_txt = "None";
+            if (ni.gateway != "") { gw_txt = ni.gateway; }
+            eth_rows.push(c.value_row("Router", gw_txt));
+
+            if (c.is_root) {
+                eth_rows.push(c.segmented_row("Configure IPv4", ["DHCP", "Manual"], this.mode_idx, func() {
+                    me.on_mode_change();
+                }));
+                if (this.mode_idx.get() == 1) {
+                    eth_rows.push(ui.hstack([
+                        ui.field(this.cidr, placeholder: "Address/Prefix (e.g. 10.0.2.15/24)").grow(),
+                        ui.field(this.gateway, placeholder: "Router").grow(),
+                        ui.button("Apply", primary: true) func() { me.apply_static(); },
+                    ], spacing: 10, padding: 8));
+                }
+            } else {
+                let mode_lbl = "DHCP";
+                if (ni.mode == "static") { mode_lbl = "Manual"; }
+                eth_rows.push(c.value_row("Configure IPv4", mode_lbl));
+            }
+        }
+        eth_rows.push(c.button_row("Interface", "Refresh", func() {
+            me.reload_net();
+            c.say("Network status refreshed", false);
+        }));
+
+        let dns_rows = vector<ui.Node>();
+        let dns_foot = "";
+        if (c.is_root) {
+            dns_rows.push(ui.hstack([
+                ui.field(this.dns_text, placeholder: "1.1.1.1 8.8.8.8") func(s: string) { me.save_dns(); }.grow(),
+                ui.button("Save DNS", primary: true) func() { me.save_dns(); },
+            ], spacing: 10, padding: 8));
+        } else {
+            let ds = join_words(ni.dns);
+            if (ds == "") { ds = "None"; }
+            dns_rows.push(c.value_row("DNS Servers", ds));
+            dns_foot = "Sign in as root to edit network settings.";
+        }
+
+        let host_rows = vector<ui.Node>();
+        if (c.is_root) {
+            host_rows.push(ui.hstack([
+                ui.field(this.hostname, placeholder: "vos") func(s: string) { me.rename_host(); }.grow(),
+                ui.button("Rename") func() { me.rename_host(); },
+            ], spacing: 10, padding: 8));
+        } else {
+            let h = this.hostname.get();
+            if (h == "") { h = "Unknown"; }
+            host_rows.push(c.value_row("Hostname", h));
+        }
+
+        let parts = [
+            c.header(this, "Network interfaces, addresses and DNS"),
+            c.group(eth_rows, title: iface),
+            c.group(dns_rows, title: "DNS Servers", footer: dns_foot),
+            c.group(host_rows, title: "Computer Name"),
+        ];
+        if (ni.lo_up) {
+            parts.push(c.group([
+                c.value_row("lo", f"{ni.lo_addr}/{ni.lo_prefix}"),
+            ], title: "Loopback"));
+        }
+        return ui.vstack(parts, spacing: 16);
     }
 }

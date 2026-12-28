@@ -1,11 +1,104 @@
-// Users & Groups: the accounts, your password, adding users (Track E8, Gemini: pictures,
-// full names, deleting, automatic login)
+// Users & Groups: accounts with pictures, full names, passwords, adding/deleting users
+// (Track E8, Gemini)
 
+import os;
 import sys;
 import proto;
+import image;
+import vicon;
+import vector;
+import visor.kit as kit;
 import visor.ui as ui;
 import rows;
 import backend;
+
+const USER_PIC_DIR = "/var/lib/vos/users";
+const SYS_PIC_DIR = "/usr/share/vos/pictures";
+
+func default_picture_path(name: string) -> string {
+    let set = ["dusk", "planet", "leaf", "flower", "wave", "plane", "cube", "night"];
+    let h = 0;
+    for (let i = 0; i < name.len(); i += 1) {
+        h = (h * 31 + int(name[i])) % 65521;
+    }
+    let path = f"{SYS_PIC_DIR}/{set[h % set.len()]}.vicon";
+    let _, err = os.stat(path);
+    if (err != nil) { return ""; }
+    return path;
+}
+
+func last_byte(s: string, b: int) -> int {
+    for (let i = s.len() - 1; i >= 0; i -= 1) {
+        if (int(s[i]) == b) { return i; }
+    }
+    return -1;
+}
+
+func picture_label(path: string) -> string {
+    let s = path;
+    let slash = last_byte(s, 47);
+    if (slash >= 0) { s = s.substr(slash + 1, s.len() - slash - 1); }
+    let dot = last_byte(s, 46);
+    if (dot > 0) { s = s.substr(0, dot); }
+    if (s.len() > 0) {
+        return s.substr(0, 1).to_upper() + s.substr(1, s.len() - 1);
+    }
+    return s;
+}
+
+class AvatarView extends kit.View {
+    let pane: UsersPane;
+    let user_name: string;
+    let side: int;
+
+    override func draw(p: kit.Painter) {
+        let k = p.c.scale;
+        let sz = this.side * k;
+        let px = this.pane.avatar_pixels(this.user_name, sz);
+        if (px.len() > 0) {
+            let x = p.ox + (this.frame.w - this.side) / 2;
+            let y = p.oy + (this.frame.h - this.side) / 2;
+            vector.compose(p.c.px, p.c.w, p.c.h, px, sz, sz, x * k, y * k, 256);
+        } else {
+            let r = f64(this.side) / 2.0;
+            p.disc(f64(this.frame.w) / 2.0, f64(this.frame.h) / 2.0, r, p.theme.border, 255);
+        }
+    }
+}
+
+class PictureSwatch extends kit.View {
+    let pane: UsersPane;
+    let path: string;
+    let side: int;
+    let on_pick: func();
+    let pressed: bool;
+
+    override func draw(p: kit.Painter) {
+        let k = p.c.scale;
+        let sz = this.side * k;
+        let cx = f64(this.frame.w) / 2.0;
+        let cy = f64(this.frame.h) / 2.0;
+        p.ring(cx, cy, f64(this.side) / 2.0 + 1.0, 1.0, p.theme.border, 180);
+        let px = this.pane.swatch_pixels(this.path, sz);
+        if (px.len() > 0) {
+            let x = p.ox + (this.frame.w - this.side) / 2;
+            let y = p.oy + (this.frame.h - this.side) / 2;
+            vector.compose(p.c.px, p.c.w, p.c.h, px, sz, sz, x * k, y * k, 256);
+        }
+    }
+
+    override func pointer_down(button: int, x: int, y: int) -> bool {
+        if (button != 1) { return false; }
+        this.pressed = true;
+        return true;
+    }
+
+    override func pointer_up(button: int, x: int, y: int) {
+        let inside = x >= 0 && y >= 0 && x < this.frame.w && y < this.frame.h;
+        if (this.pressed && inside) { this.on_pick(); }
+        this.pressed = false;
+    }
+}
 
 pub class UsersPane extends rows.Pane {
     let users: ui.State<vector<backend.UserInfo>>;
@@ -14,6 +107,15 @@ pub class UsersPane extends rows.Pane {
     let add_name: ui.State<string>;
     let add_full: ui.State<string>;
     let add_pw: ui.State<string>;
+    let selected_user: ui.State<string>;
+    let edit_full: ui.State<string>;
+    let remove_home: ui.State<bool>;
+    let confirm_delete: ui.State<string>;
+    let pictures: vector<string>;
+    let admins: map<string, bool>;
+    let avatar_cache: map<string, vector<u32>>;
+    let swatch_cache: map<string, vector<u32>>;
+    let my_uid: int;
     let sess: int;
     let sess_watch: int;
     let incoming: vector<backend.UserInfo>;
@@ -32,11 +134,97 @@ pub class UsersPane extends rows.Pane {
         this.add_name = ui.state(cx, "");
         this.add_full = ui.state(cx, "");
         this.add_pw = ui.state(cx, "");
+        this.selected_user = ui.state(cx, "");
+        this.edit_full = ui.state(cx, "");
+        this.remove_home = ui.state(cx, false);
+        this.confirm_delete = ui.state(cx, "");
+        this.pictures = [];
+        this.admins = map<string, bool>();
+        this.avatar_cache = map<string, vector<u32>>();
+        this.swatch_cache = map<string, vector<u32>>();
+        this.my_uid = os.uid();
         this.sess = -1;
         this.incoming = [];
     }
 
-    override func shown() { this.connect_session(); }
+    func load_admins() {
+        let m = map<string, bool>();
+        m["root"] = true;
+        let data, err = os.read_file("/etc/group");
+        if (err == nil) {
+            let lines = data.split("\n");
+            for line in lines {
+                let parts = line.trim().split(":");
+                if (parts.len() < 4) { continue; }
+                let grp = parts[0];
+                if (grp != "wheel" && grp != "sudo" && grp != "admin") { continue; }
+                let members = parts[3].split(",");
+                for member in members {
+                    let nm = member.trim();
+                    if (nm != "") { m[nm] = true; }
+                }
+            }
+        }
+        this.admins = m;
+    }
+
+    override func shown() {
+        this.my_uid = os.uid();
+        this.load_admins();
+        let pics, perr = backend.list_pictures();
+        if (perr == nil) { this.pictures = pics; }
+        this.avatar_cache = map<string, vector<u32>>();
+        this.confirm_delete.set("");
+        if (this.sess >= 0) {
+            this.request_users();
+        } else {
+            this.connect_session();
+        }
+    }
+
+    func avatar_pixels(name: string, side: int) -> vector<u32> {
+        if (side <= 0) { return vector<u32>(); }
+        let key = f"{name}@{side}";
+        if (this.avatar_cache.contains(key)) { return this.avatar_cache[key]; }
+        let px = vector<u32>();
+        let own_png = f"{USER_PIC_DIR}/{name}.png";
+        let own_icon = f"{USER_PIC_DIR}/{name}.vicon";
+        let img, err = image.load_rgba(own_png);
+        if (err == nil && img.w > 0 && img.h > 0) {
+            px = image.cover(img, side, side);
+        } else {
+            let path = own_icon;
+            let _, se = os.stat(path);
+            if (se != nil) { path = default_picture_path(name); }
+            if (path != "") {
+                let ic, ie = vicon.load(path);
+                if (ie == nil) { px = ic.render(side, false); }
+            }
+        }
+        if (px.len() > 0) {
+            let disc = new vector.Path();
+            disc.circle(f64(side) / 2.0, f64(side) / 2.0, f64(side) / 2.0);
+            vector.clip_to(px, side, side, vector.coverage(disc, vector.identity(), side, side));
+        }
+        this.avatar_cache[key] = px;
+        return px;
+    }
+
+    func swatch_pixels(path: string, side: int) -> vector<u32> {
+        if (side <= 0) { return vector<u32>(); }
+        let key = f"{path}@{side}";
+        if (this.swatch_cache.contains(key)) { return this.swatch_cache[key]; }
+        let px = vector<u32>();
+        let ic, ie = vicon.load(path);
+        if (ie == nil) {
+            px = ic.render(side, false);
+            let disc = new vector.Path();
+            disc.circle(f64(side) / 2.0, f64(side) / 2.0, f64(side) / 2.0);
+            vector.clip_to(px, side, side, vector.coverage(disc, vector.identity(), side, side));
+        }
+        this.swatch_cache[key] = px;
+        return px;
+    }
 
     func connect_session() {
         if (this.sess >= 0) { return; }
@@ -70,6 +258,31 @@ pub class UsersPane extends rows.Pane {
         this.send_sess(new proto.Message(proto.DISPLAY, backend.SESS_LIST_USERS));
     }
 
+    func sync_selection(list: vector<backend.UserInfo>) {
+        let sel = this.selected_user.peek();
+        let found = false;
+        let fallback = "";
+        let fallback_full = "";
+        for u in list {
+            if (u.name == sel) {
+                found = true;
+                this.edit_full.set(u.full_name);
+                break;
+            }
+            if (u.uid == this.my_uid) {
+                fallback = u.name;
+                fallback_full = u.full_name;
+            } else if (fallback == "" && (this.ctx.is_root || u.uid == this.my_uid)) {
+                fallback = u.name;
+                fallback_full = u.full_name;
+            }
+        }
+        if (!found && fallback != "") {
+            this.selected_user.set(fallback);
+            this.edit_full.set(fallback_full);
+        }
+    }
+
     // One message from vsession (the socket is readable)
     func read_session() {
         let buf = vector<byte>(proto.MAX_MESSAGE, byte(0));
@@ -82,6 +295,9 @@ pub class UsersPane extends rows.Pane {
         }
         let r = new proto.Reader(buf, n);
         if (r.bad) { return; }
+        if (r.opcode == backend.EV_SHOW_LOGIN) {
+            return;
+        }
         if (r.opcode == backend.EV_USER) {
             let uid = r.next_int();
             let on = r.next_int() != 0;
@@ -89,8 +305,10 @@ pub class UsersPane extends rows.Pane {
             let full = r.next_text();
             this.incoming.push(new backend.UserInfo(uid, name, full, on));
         } else if (r.opcode == backend.EV_USERS_DONE) {
-            this.users.set(this.incoming);
+            let done = this.incoming;
             this.incoming = [];
+            this.users.set(done);
+            this.sync_selection(done);
         } else if (r.opcode == backend.EV_OP_OK) {
             let _ = r.next_int();
             this.ctx.say(r.next_text(), false);
@@ -99,6 +317,9 @@ pub class UsersPane extends rows.Pane {
             this.add_name.set("");
             this.add_full.set("");
             this.add_pw.set("");
+            this.confirm_delete.set("");
+            this.avatar_cache = map<string, vector<u32>>();
+            this.load_admins();
             this.request_users();
         } else if (r.opcode == backend.EV_SESSION_ERROR) {
             let _ = r.next_int();
@@ -106,12 +327,46 @@ pub class UsersPane extends rows.Pane {
         }
     }
 
+    func select_user(u: backend.UserInfo) {
+        this.selected_user.set(u.name);
+        this.edit_full.set(u.full_name);
+        this.confirm_delete.set("");
+    }
+
     func submit_password() {
         if (this.old_pw.peek() == "" || this.new_pw.peek() == "") {
             this.ctx.say("Enter the current and the new password", true);
             return;
         }
-        this.send_sess(new proto.Message(proto.DISPLAY, backend.SESS_CHANGE_PASSWORD).text(this.old_pw.peek()).text(this.new_pw.peek()));
+        this.send_sess(new proto.Message(proto.DISPLAY, backend.SESS_CHANGE_PASSWORD)
+            .text(this.old_pw.peek()).text(this.new_pw.peek()));
+    }
+
+    func submit_full_name() {
+        let target = this.selected_user.peek();
+        if (target == "") { return; }
+        this.send_sess(new proto.Message(proto.DISPLAY, backend.SESS_SET_FULL_NAME)
+            .text(target).text(this.edit_full.peek().trim()));
+    }
+
+    func submit_picture(src_path: string) {
+        let target = this.selected_user.peek();
+        if (target == "") { return; }
+        this.send_sess(new proto.Message(proto.DISPLAY, backend.SESS_SET_USER_PICTURE)
+            .text(target).text(src_path));
+    }
+
+    func submit_delete_user(name: string) {
+        if (this.confirm_delete.peek() != name) {
+            this.confirm_delete.set(name);
+            this.ctx.say(f"Click Confirm Delete to remove {name}", false);
+            return;
+        }
+        let rm = 0;
+        if (this.remove_home.peek()) { rm = 1; }
+        this.confirm_delete.set("");
+        this.send_sess(new proto.Message(proto.DISPLAY, backend.SESS_DELETE_USER)
+            .text(name).arg(rm));
     }
 
     func submit_add_user() {
@@ -126,21 +381,51 @@ pub class UsersPane extends rows.Pane {
     override func body() -> ui.Node {
         let c = this.ctx;
         let me = this;
-        let rows_ = vector<ui.Node>();
         let list = this.users.get();
+        let sel_name = this.selected_user.get();
+        let sel_user: backend.UserInfo = nil;
+        let rows_ = vector<ui.Node>();
         if (list.len() == 0) { rows_.push(c.value_row("Users", "Loading…")); }
         for (let i = 0; i < list.len(); i += 1) {
             let u = list[i];
+            if (u.name == sel_name) { sel_user = u; }
             let label = u.name;
             if (u.full_name != "") { label = u.full_name; }
-            let what = f"{u.name}, uid {u.uid}";
-            let badge = "";
-            if (u.logged_in) { badge = "Logged in"; }
-            rows_.push(c.row(label, ui.text(badge, size: 11, secondary: true), detail: what));
+            let detail = f"{u.name} · uid {u.uid}";
+            if (this.admins.contains(u.name)) { detail = detail + " · Admin"; }
+            if (u.logged_in) { detail = detail + " · Logged in"; }
+
+            let av_name = u.name;
+            let avatar = ui.view(func() -> kit.View {
+                let v = new AvatarView();
+                v.pane = me;
+                v.user_name = av_name;
+                v.side = 32;
+                return v;
+            }).frame(width: 34, height: 34);
+
+            let can_edit = c.is_root || u.uid == this.my_uid;
+            let row_items = [
+                avatar,
+                ui.vstack([
+                    ui.text(label, size: 13, bold: u.name == sel_name),
+                    ui.text(detail, size: 11, secondary: true),
+                ], spacing: 1, align: kit.START).grow(),
+            ];
+            if (can_edit) {
+                let btn_title = "Edit";
+                if (u.name == sel_name) { btn_title = "Selected"; }
+                let captured = u;
+                row_items.push(ui.button(btn_title) func() { me.select_user(captured); }.disabled(u.name == sel_name));
+            }
+            rows_.push(ui.hstack(row_items, spacing: 10, padding: 8));
         }
+
+        // IMPORTANT: old_pw MUST remain the FIRST text field in UsersPane.body()
+        // so vprefs --test focuses it after skipping the sidebar search field.
         let parts = [
             c.header(this, "The people who use this computer"),
-            c.group(rows_),
+            c.group(rows_, title: "Accounts"),
             c.group([
                 ui.hstack([
                     ui.field(this.old_pw, placeholder: "Current password", secure: true).grow(),
@@ -149,6 +434,43 @@ pub class UsersPane extends rows.Pane {
                 ], spacing: 10, padding: 8),
             ], title: "Change My Password"),
         ];
+
+        if (sel_user != nil && (c.is_root || sel_user.uid == this.my_uid)) {
+            let prof_rows = vector<ui.Node>();
+            prof_rows.push(ui.hstack([
+                ui.field(this.edit_full, placeholder: "Full name") func(s: string) { me.submit_full_name(); }.grow(),
+                ui.button("Save Name", primary: true) func() { me.submit_full_name(); },
+            ], spacing: 10, padding: 8));
+
+            let swatch_nodes = vector<ui.Node>();
+            let max_pics = rows.imin(8, this.pictures.len());
+            for (let i = 0; i < max_pics; i += 1) {
+                let pic_path = this.pictures[i];
+                swatch_nodes.push(ui.view(func() -> kit.View {
+                    let sw = new PictureSwatch();
+                    sw.pane = me;
+                    sw.path = pic_path;
+                    sw.side = 34;
+                    sw.on_pick = func() { me.submit_picture(pic_path); };
+                    return sw;
+                }).id(f"pic {picture_label(pic_path)}").frame(width: 38, height: 38));
+            }
+            swatch_nodes.push(ui.spacer());
+            swatch_nodes.push(ui.button("Reset") func() { me.submit_picture(""); });
+            prof_rows.push(ui.hstack(swatch_nodes, spacing: 8, padding: 8));
+
+            if (c.is_root && sel_user.uid >= 1000) {
+                prof_rows.push(c.switch_row("Remove Home Directory", this.remove_home, detail: f"Delete /home/{sel_user.name} along with the account"));
+                let del_label = "Delete User";
+                let del_name = sel_user.name;
+                if (this.confirm_delete.get() == del_name) { del_label = "Confirm Delete"; }
+                prof_rows.push(c.button_row(f"Account {del_name}", del_label, func() {
+                    me.submit_delete_user(del_name);
+                }));
+            }
+            parts.push(c.group(prof_rows, title: f"Profile: {sel_user.name}", footer: "Choose a picture for the login screen."));
+        }
+
         if (c.is_root) {
             parts.push(c.group([
                 ui.hstack([
