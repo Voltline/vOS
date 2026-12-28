@@ -141,7 +141,7 @@ USER_TEXT_TEST_ELF  := $(BUILD_DIR)/user_text_test.elf
 USER_HTTPS_TEST_ELF := $(BUILD_DIR)/user_https_test.elf
 USER_WS_TEST_ELF    := $(BUILD_DIR)/user_ws_test.elf
 # vLang's protoc plugin (host), and what it generates for the guest's tests (needs protoc on the host)
-PROTOC_GEN_VLANG    := $(VLANG_DIR)/protoc-gen-vlang
+PROTOC_GEN_VLANG     = $(VLANG_DIR)/protoc-gen-vlang
 CHAT_PB             := $(BUILD_DIR)/gen/chat_pb.vl
 TEST_TLS_STAMP      := build/test-tls/cert.pem
 USER_VECTOR_TEST_ELF := $(BUILD_DIR)/user_vector_test.elf
