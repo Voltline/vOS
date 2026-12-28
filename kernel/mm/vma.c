@@ -19,6 +19,8 @@
 
 // Leave this many pages to the kernel, which cannot recover from running out.
 #define USER_RESERVE_PAGES 1024UL
+#define MM_FAULT_DRY_ROUNDS 3  // Rounds that free nothing before a process is killed
+#define MM_FAULT_MAX_ROUNDS 64 // However much reclaim frees, a fault ends
 // Pages mapped around a fault on a file mapping
 #define FAULT_AROUND 16UL
 // Internal fault return value indicating physical memory exhaustion (triggers victim selection).
@@ -144,8 +146,10 @@ static bool commit(size_t pages)
 {
     // Leave room for what commitments do not count: page tables, mapped program text, and the
     // kernel. Page tables alone grow with the memory committed, so the margin grows with RAM.
-    uint64_t total = pmm_total_pages();
-    uint64_t limit = total - 4 * USER_RESERVE_PAGES - total / 16;
+    // A swap area holds committed pages too, so it raises the limit; the margin stays with RAM.
+    uint64_t ram = pmm_total_pages();
+    uint64_t total = ram + swap_disk_total_pages();
+    uint64_t limit = total - 4 * USER_RESERVE_PAGES - ram / 16;
     if (__atomic_add_fetch(&committed_pages, pages, __ATOMIC_RELAXED) > limit) {
         __atomic_sub_fetch(&committed_pages, pages, __ATOMIC_RELAXED);
         return false;
@@ -1022,7 +1026,11 @@ static int fault_locked(struct mm *mm, vaddr_t va, int access, int *code)
 
 int mm_fault(struct mm *mm, vaddr_t va, int access, int *code)
 {
-    for (int round = 0; round < 3; round++) {
+    // Rounds that free something do not count against the fault: with a swap area the committed
+    // memory can be larger than RAM, and a program that allocates faster than reclaim should be
+    // slowed down by paging, not killed. Rounds that free nothing end it (MM_FAULT_DRY_ROUNDS),
+    // and MM_FAULT_MAX_ROUNDS bounds the whole fault.
+    for (int round = 0, dry = 0; dry < MM_FAULT_DRY_ROUNDS && round < MM_FAULT_MAX_ROUNDS; round++) {
         // Reclaim before taking the lock: under it, this address space's own file mappings could
         // not be taken down, and a process that maps a large file would be killed for lack of room.
         for (int i = 0; i < 4 && !pmm_free_pages_at_least(2 * USER_RESERVE_PAGES + 256); i++) {
@@ -1039,10 +1047,12 @@ int mm_fault(struct mm *mm, vaddr_t va, int access, int *code)
         }
         size_t freed = vfs_shrink_page_cache(512);
         if (freed >= 16) {
+            dry = 0;
             continue;
         }
         size_t anon_freed = mm_reclaim_anon(256, false);
         if (anon_freed >= 8) {
+            dry = 0;
             continue;
         }
         // Compression did not give enough back. A swap area is there to be used before anything
@@ -1051,9 +1061,11 @@ int mm_fault(struct mm *mm, vaddr_t va, int access, int *code)
         if (swap_disk_active()) {
             anon_freed = mm_reclaim_anon(256, true);
             if (anon_freed >= 8) {
+                dry = 0;
                 continue;
             }
         }
+        dry++;
         size_t free_before = pmm_free_pages();
         int vpid = 0;
         size_t vrss = 0;
@@ -1069,6 +1081,7 @@ int mm_fault(struct mm *mm, vaddr_t va, int access, int *code)
                 (void)proc_sleep(&oom_wait_chan, &oom_wait_lock, monotonic_ns() + 10 * NSEC_PER_MSEC, false);
                 spin_unlock(&oom_wait_lock);
             }
+            dry = 0;
             continue;
         }
         *code = SI_KERNEL;
@@ -1471,6 +1484,44 @@ static struct mm *next_unlocked_mm(uint32_t *after)
         if (locked) {
             return best;
         }
+    }
+}
+
+// Next address space after id `after` (in id order), locked, waiting for the lock rather than
+// passing a busy one over; NULL when none is left. Only for the last attempt before a process is
+// killed: a process that allocates without pause is in a fault most of the time, so its pages can
+// be paged out only by waiting for one fault to end. The caller must hold no address-space lock,
+// and must drop the reference with mm_destroy() after unlocking.
+static struct mm *next_mm_waiting(uint32_t *after)
+{
+    for (;;) {
+        struct mm *best = NULL;
+        spin_lock(&all_mms_lock);
+        for (struct mm *m = all_mms; m; m = m->list_next) {
+            if (m->id > *after && (!best || m->id < best->id)) {
+                best = m;
+            }
+        }
+        if (!best) {
+            spin_unlock(&all_mms_lock);
+            return NULL;
+        }
+        *after = best->id;
+        bool live = __atomic_load_n(&best->users, __ATOMIC_ACQUIRE) > 0;
+        if (live) {
+            mm_get(best);
+        }
+        spin_unlock(&all_mms_lock);
+        if (!live) {
+            continue;
+        }
+        mutex_lock(&best->lock);
+        if (__atomic_load_n(&best->users, __ATOMIC_ACQUIRE) > 1) {
+            return best;
+        }
+        // Its process left while this one waited: nothing to take, and the reference is the last.
+        mutex_unlock(&best->lock);
+        mm_destroy(best);
     }
 }
 
@@ -2457,6 +2508,18 @@ size_t mm_reclaim_anon(size_t goal_pages, bool prefer_disk)
             if (!pass && !n) mm->reclaim_cursor = start_va;
             freed += n;
             mutex_unlock(&mm->lock);
+        }
+    }
+    // The passes above pass a busy address space over, so the one address space that holds nearly
+    // all of the memory can stay out of reach while it faults. Before anything is killed, wait for
+    // it: paging a page out beats killing the process it belongs to.
+    if (prefer_disk && freed < goal_pages) {
+        uint32_t after = 0;
+        struct mm *mm;
+        while (freed < goal_pages && (mm = next_mm_waiting(&after)) != NULL) {
+            freed += reclaim_anon_one_mm(mm, goal_pages - freed, true, 0, false);
+            mutex_unlock(&mm->lock);
+            mm_destroy(mm);
         }
     }
     __atomic_add_fetch(&stat_anon_freed, freed, __ATOMIC_RELAXED);

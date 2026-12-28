@@ -24,6 +24,7 @@ int swap_zpool_store(paddr_t pa, uint32_t *out_slot);
 int swap_zpool_load(uint32_t slot, paddr_t dst_pa);
 
 bool swap_disk_active(void);
+size_t swap_disk_total_pages(void);
 int swap_disk_store(paddr_t pa, uint32_t *out_slot);
 int swap_disk_load(uint32_t slot, paddr_t dst_pa);
 

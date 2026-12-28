@@ -576,6 +576,12 @@ bool swap_disk_active(void)
            !__atomic_load_n(&swap_draining, __ATOMIC_ACQUIRE);
 }
 
+// Pages the swap area can hold, for the commitment limit
+size_t swap_disk_total_pages(void)
+{
+    return __atomic_load_n(&swap_vn, __ATOMIC_ACQUIRE) ? __atomic_load_n(&swap_total_slots, __ATOMIC_RELAXED) : 0;
+}
+
 int swap_disk_store(paddr_t pa, uint32_t *out_slot)
 {
     if (!out_slot) {
