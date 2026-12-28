@@ -162,3 +162,54 @@ stored in `tests/perf-baseline.json`.
 | `menu_open` | RISC-V TCG | 3 | 168.59 ms | 100.00% | 419.30 ms | 1.40 MB |
 | `dock_hover` | RISC-V TCG | 11 | 161.43 ms | 90.00% | 215.24 ms | 2.99 MB |
 | `scroll_apps` | RISC-V TCG | 4 | 160.11 ms | 100.00% | 455.58 ms | 1.07 MB |
+
+## G4: GPU Compositor Evaluation (2026-12-28)
+
+Measured with `python3 tests/perf.py --arch aarch64 --size 1280x800` on Linux/WSL2 AArch64 TCG
+comparing the 2D software compositor (`virtio-gpu-device`) against the 3D Virgl compositor
+(`GPU_3D=1`, `virtio-gpu-gl-device`, `-display sdl,gl=on`, `DISPLAY=:0`).
+
+| Scenario | 2D P95 | 2D Dropped | 2D Input P95 | 3D P95 | 3D Dropped | 3D Input P95 | 3D Composed/frame |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `login_typing` | 0.47 ms | 0.00% | 31.44 ms | 17.73 ms | 13.33% | 35.03 ms | 58.9 KB |
+| `user_switch` | 0.48 ms | 4.88% | 34.04 ms | 18.97 ms | 21.21% | 107.72 ms | 177.6 KB |
+| `window_drag` | 137.51 ms | 0.00% | 445.65 ms | 19.24 ms | 100.00% | 457.70 ms | 103.8 KB |
+| `menu_open` | 134.02 ms | 0.00% | 475.99 ms | 20.09 ms | 100.00% | 465.78 ms | 126.2 KB |
+| `dock_hover` | 71.10 ms | 77.78% | 219.68 ms | 110.28 ms | 100.00% | 338.50 ms | 3.32 MB |
+| `scroll_apps` | — | — | — | 18.73 ms | 100.00% | 442.68 ms | 92.6 KB |
+
+Notes on `scroll_apps` (2D): at `1280x800` under TCG the initial run did not finish writing the
+trace file; a solo re-run produced 0 frames. At `1440x900` 2D, `login_typing` was 8.05 ms P95,
+`user_switch` 0.51 ms, `window_drag` 210.93 ms, and `menu_open` 258.20 ms before `dock_hover`
+timed out.
+
+### Where 3D frame time goes
+
+- **Synchronous submit + flush floor (~16–20 ms/frame):** `user/display/gpu/gpucomp.c` calls
+  `vitra_submit(gc.dev, &l, 1, NULL)` synchronously and then `vitra_texture_flush(gc.out, x, y, w, h)`,
+  which waits on `ctx_last_fence` and issues a synchronous `CMD_RESOURCE_FLUSH`. Because `vdisplay`
+  does not yet drain `VOSFB_FLUSH_TIMES` (`kernel_flushes.count` is `0` in `results_3d.json`),
+  the entire upload/submit/wait/flush cost is reported under `compose_p95`.
+- **Full-screen passes on small damage:** even when only 58.9 KB changed (`login_typing`),
+  `gc_frame()` executes full-screen `scene -> out` copy, glass plates, and `top -> out` over
+  passes.
+- **Full-screen blur invalidation in `dock_hover`:** `composed_avg` reached 3.32 MB (full screen
+  damaged), triggering full-screen downsample and blur passes on every hover update (110.28 ms P95).
+- **Suggested follow-ups for `gpucomp.c` / `vdisplay` (not edited here):**
+  1. Scissor or clip the `scene -> out` copy and `top -> out` over quads to the dirty rectangle.
+  2. Skip rebuilding `gc.blur[0..1]` when the damaged rectangle does not intersect any glass plate
+     (plus blur margin), and avoid invalidating the blur when only `top` changes.
+  3. Drain `VOSFB_FLUSH_TIMES` into `K` lines in `vdisplay` so GPU flush wait time is separated
+     from command submission.
+
+### Per-host `GPU_3D=1` default recommendation
+
+- **macOS (Homebrew QEMU 11.2.0):** Available display backends are `none`, `curses`, `cocoa`, and
+  `dbus`; available GPU devices are `virtio-gpu-device` and `virtio-gpu-pci` only (no
+  `virtio-gpu-gl-device` / virglrenderer). **Keep `GPU_3D=0` by default on macOS.**
+- **Linux / WSL2 (`DISPLAY=:0`, `sdl,gl=on`):** The 3D path is **6.7×–7.1× faster** on large
+  updates (`window_drag` 19.24 vs 137.51 ms, `menu_open` 20.09 vs 134.02 ms), but **37×–39× slower**
+  on tiny typing/switch frames (17.7–19.0 ms vs 0.47–0.48 ms) and slower on `dock_hover`
+  (110.28 vs 71.10 ms) due to full-screen passes and synchronous submit+flush. **Keep `GPU_3D=0` as
+  the default on Linux until the `gpucomp.c` dirty-rect/blur/async-flush items above land**, then
+  re-measure with `tests/perf.py --gpu`.
