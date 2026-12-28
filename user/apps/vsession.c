@@ -2187,6 +2187,13 @@ int main(int argc, char **argv)
         }
     }
 
+    // The sessions end with vsession: their process groups (vshell, the input method, autostart
+    // programs) would otherwise outlive the desktop
+    for (int i = 0; i < MAX_SESSIONS; i++) {
+        if (sessions[i].active && sessions[i].shell_pid > 0) {
+            kill(-sessions[i].shell_pid, SIGTERM);
+        }
+    }
     if (mempressure_fd >= 0) {
         close(mempressure_fd);
     }

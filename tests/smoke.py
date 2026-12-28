@@ -988,8 +988,10 @@ def greeter_login(_port: int) -> str:
     _type("vos\n")
     for _ in range(20):     # The password check and vshell's start take a while under load
         time.sleep(0.5)
+    # vsession started fcitx5 in the session, bound as vos's input method; desktop stop ends both
     return ("busybox ps -o user,comm | busybox grep -q 'vos *vshell' && echo GREETER=$((1+1))vos; "
-            "desktop stop; ls -l /dev/fb0 /dev/input; id vos\n")
+            "busybox grep -q 'vos: bound' /tmp/fcitx5-$(id -u vos).log && echo SESSION_IM=$((2+2)); "
+            "desktop stop; echo SESSION_IM_LEFT=$(busybox pidof fcitx5 | wc -w); ls -l /dev/fb0 /dev/input; id vos\n")
 
 
 def vt_check(_port: int) -> str:
@@ -1376,7 +1378,7 @@ GUI_REQUIRED = ["DISPLAY_TRACED", "[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[T
                 "WSC DONE 100 frames", "VDHELLO=1280x800 text=48 sans=36/21",
                 "VTSHOT=red", "VTIN=vterm-in", "HTOP=colour", "VTPASTE=history",
                 "SDL driver=vosdisplay window=400x300 display=1280x800", "SDLWIN=42",
-                "INFO: Video driver: vosdisplay", "GREETER=2vos", "vshell: ready", "vclock: ready", "DOCK=minimized,restored", "MENU=opened,closed",
+                "INFO: Video driver: vosdisplay", "GREETER=2vos", "SESSION_IM=4", "SESSION_IM_LEFT=0", "vshell: ready", "vclock: ready", "DOCK=minimized,restored", "MENU=opened,closed",
                 "vshell: memory alert 2 sleep", "MEMALERT=closed,gone",
                 "vshell: notification from Smoke: Build finished", "BANNER=shown,gone,centre,closed",
                 "visor_hello: ready", "VISOR=42", "visor_kitdemo: vos, Wi-Fi off, volume 60%, saved 0", "KITSHOT=ok", "visor_todo: 2 items (milk, eggs), 1 done, draft ''", "TODOSHOT=ok", "vprefs: 14 panes, built true, 'scroll' finds 2, current password 'abc'", "PREFSSHOT=ok",

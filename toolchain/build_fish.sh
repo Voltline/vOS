@@ -5,6 +5,7 @@
 # disk image takes as /usr/share/fish and /etc/fish.
 
 set -euo pipefail
+unset CPPFLAGS LDFLAGS CFLAGS CXXFLAGS PKG_CONFIG_PATH
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 source "${ROOT_DIR}/toolchain/arch.sh"

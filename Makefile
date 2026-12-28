@@ -241,6 +241,9 @@ COMMON_FLAGS := -std=c11 -O2 -g3 -Wall -Wextra -Werror $(TARGET_FLAGS) \
 KERNEL_CFLAGS := $(COMMON_FLAGS) -MMD -MP -I$(KERNEL_DIR)/include -I$(ARCH_DIR)
 USER_CFLAGS   := $(COMMON_FLAGS) -I$(USER_DIR)/include
 LDFLAGS       := -T $(LINKER_LD) -Map=$(KERNEL_MAP)
+# These are the kernel's. When the shell has its own CFLAGS or LDFLAGS, make would export these
+# in their place to every script below, which build user programs with other flags
+unexport CFLAGS CPPFLAGS CXXFLAGS LDFLAGS
 
 ARCH_C_SRCS_riscv64 := \
 	$(ARCH_DIR)/entry.c \
