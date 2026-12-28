@@ -25,7 +25,7 @@ FISH_SHA256="614c9f5643cd0799df391395fa6bbc3649427bb839722ce3b114d3bbc1a3b250"
 fetch() {
     if [ ! -f "$2" ]; then
         echo "==> Downloading $1"
-        curl -fL "$1" -o "$2.part"
+        curl -fL --retry 4 --retry-delay 2 --retry-all-errors "$1" -o "$2.part"
         mv "$2.part" "$2"
     fi
     vos_sha256_check "$3" "$2"

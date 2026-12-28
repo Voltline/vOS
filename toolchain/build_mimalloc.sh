@@ -20,7 +20,7 @@ mkdir -p "${WORK_DIR}" "$(dirname "${OUT_OBJ}")"
 
 if [ ! -f "${TARBALL}" ]; then
     echo "==> Downloading mimalloc ${MI_VER}"
-    curl -fsSL -o "${TARBALL}.tmp" "${MI_URL}"
+    curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors -o "${TARBALL}.tmp" "${MI_URL}"
     mv "${TARBALL}.tmp" "${TARBALL}"
 fi
 

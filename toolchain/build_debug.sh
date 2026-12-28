@@ -41,7 +41,7 @@ unset CPPFLAGS LDFLAGS CFLAGS CXXFLAGS PKG_CONFIG_PATH
 fetch() {
     if [ ! -f "$2" ]; then
         echo "==> Downloading $1"
-        curl -fL "$1" -o "$2.part"
+        curl -fL --retry 4 --retry-delay 2 --retry-all-errors "$1" -o "$2.part"
         mv "$2.part" "$2"
     fi
     vos_sha256_check "$3" "$2"

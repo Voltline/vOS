@@ -22,7 +22,7 @@ if [ ! -f "${NCURSES_SRC}/misc/terminfo.src" ]; then
     mkdir -p "${ROOT_DIR}/build/third_party"
     if [ ! -f "${NCURSES_TAR}" ]; then
         echo "==> Downloading ncurses ${NCURSES_VER}"
-        curl -fL "${GNU_MIRROR}/ncurses/ncurses-${NCURSES_VER}.tar.gz" -o "${NCURSES_TAR}"
+        curl -fL --retry 4 --retry-delay 2 --retry-all-errors "${GNU_MIRROR}/ncurses/ncurses-${NCURSES_VER}.tar.gz" -o "${NCURSES_TAR}"
     fi
     tar -xzf "${NCURSES_TAR}" -C "${ROOT_DIR}/build/third_party"
 fi

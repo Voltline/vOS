@@ -3,9 +3,9 @@
 # Cross-compile fcitx5 5.1.12 for VOS_ARCH: the core, Utils and Config libraries and the
 # fcitx5 server, all static (addons are registered with StaticAddonRegistry, no dlopen), with
 # the libuv event loop and without D-Bus, X11, Wayland or the keyboard engine. The vOS frontend
-# (user/fcitx5/vos) is built in as an addon, and so is fcitx5-rime when librime is in the
-# sysroot. Also builds what it needs: fmt 11.1.4 and libuv 1.50.0 into the sysroot, and KDE's
-# extra-cmake-modules 6.9.0 for the host.
+# (user/fcitx5/vos) is built in as an addon, and so are fcitx5-hangul (Korean, over libhangul)
+# and fcitx5-rime when librime is in the sysroot. Also builds what it needs: fmt 11.1.4, libuv
+# 1.50.0 and libhangul 0.2.0 into the sysroot, and KDE's extra-cmake-modules 6.9.0 for the host.
 #
 # Output: build/<arch>/fcitx5-root (build/fcitx5-root for RISC-V), a /usr tree for the disk
 # image: bin/fcitx5, share/fcitx5 (addon descriptions, data) and share/locale.
@@ -27,7 +27,8 @@ mkdir -p "${THIRD_PARTY}" "${SYSROOT_USR}/lib" "${SYSROOT_USR}/include"
 fetch() {
     local file="${THIRD_PARTY}/$1"
     if [ ! -f "${file}" ]; then
-        curl -fSL "$2" -o "${file}.part"
+        # Retried: a TLS handshake can fail once and work the next time
+        curl -fSL --retry 4 --retry-delay 2 --retry-all-errors "$2" -o "${file}.part"
         mv "${file}.part" "${file}"
     fi
     vos_sha256_check "$3" "${file}"
@@ -44,12 +45,19 @@ fetch fcitx5-5.1.12.tar.zst https://download.fcitx-im.org/fcitx5/fcitx5/fcitx5-5
 fetch fcitx5-rime-5.1.10.tar.zst https://download.fcitx-im.org/fcitx5/fcitx5-rime/fcitx5-rime-5.1.10.tar.zst \
     0025bbf5f2e0ad2f90bfc6098c6af85a575326c9e71a10b45967fc89af648589
 
+fetch libhangul-0.2.0.tar.gz https://github.com/libhangul/libhangul/releases/download/libhangul-0.2.0/libhangul-0.2.0.tar.gz \
+    ea04e6a0cf4840a2a3b5641c1761068c78691036db839d0838f4e7a6553a5120
+fetch fcitx5-hangul-5.1.6.tar.zst https://download.fcitx-im.org/fcitx5/fcitx5-hangul/fcitx5-hangul-5.1.6.tar.zst \
+    69499bb49cd30d54d8c7d95243562c809d40510f86cf74c0b18eb28e6e237e56
+
 cd "${THIRD_PARTY}"
 [ -d extra-cmake-modules-6.9.0 ] || tar -xJf extra-cmake-modules-6.9.0.tar.xz
 [ -d fmt-11.1.4 ] || unzip -q fmt-11.1.4.zip
 [ -d libuv-v1.50.0 ] || tar -xzf libuv-v1.50.0.tar.gz
 [ -d fcitx5-5.1.12 ] || zstd -dc fcitx5-5.1.12.tar.zst | tar -x
 [ -d fcitx5-rime-5.1.10 ] || zstd -dc fcitx5-rime-5.1.10.tar.zst | tar -x
+[ -d libhangul-0.2.0 ] || tar -xzf libhangul-0.2.0.tar.gz
+[ -d fcitx5-hangul-5.1.6 ] || zstd -dc fcitx5-hangul-5.1.6.tar.zst | tar -x
 
 CROSS=(
     -G Ninja
@@ -86,7 +94,18 @@ if [ ! -f "${SYSROOT_USR}/lib/libuv.a" ]; then
     [ -f "${SYSROOT_USR}/lib/libuv.a" ] || ln -sf libuv_a.a "${SYSROOT_USR}/lib/libuv.a"
 fi
 
-# The vOS frontend, and fcitx5-rime when librime is there, as addons of the tree
+# libhangul, static; its hanja table goes in the image from the source tree
+if [ ! -f "${SYSROOT_USR}/lib/libhangul.a" ]; then
+    rm -rf "libhangul-${VOS_TAG}-build"
+    cmake -S libhangul-0.2.0 -B "libhangul-${VOS_TAG}-build" "${CROSS[@]}" -DCMAKE_INSTALL_PREFIX=/usr \
+        -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF -DENABLE_UNIT_TEST=OFF > "libhangul-${VOS_TAG}-build.log" 2>&1 || { tail -30 "libhangul-${VOS_TAG}-build.log"; exit 1; }
+    cmake --build "libhangul-${VOS_TAG}-build" -j"${JOBS}" --target hangul >> "libhangul-${VOS_TAG}-build.log" 2>&1 || { tail -30 "libhangul-${VOS_TAG}-build.log"; exit 1; }
+    mkdir -p "${SYSROOT_USR}/include/hangul-1.0"
+    cp libhangul-0.2.0/hangul/hangul.h "${SYSROOT_USR}/include/hangul-1.0/"
+    cp "libhangul-${VOS_TAG}-build/hangul/libhangul.a" "${SYSROOT_USR}/lib/libhangul.a"
+fi
+
+# The vOS frontend, fcitx5-hangul, and fcitx5-rime when librime is there, as addons of the tree
 SRC="${THIRD_PARTY}/fcitx5-5.1.12"
 rm -rf "${SRC}/src/frontend/vos"
 cp -R "${ROOT_DIR}/user/fcitx5/vos" "${SRC}/src/frontend/vos"
@@ -98,6 +117,19 @@ if [ -f "${SYSROOT_USR}/lib/librime.a" ]; then
     cp -R "${THIRD_PARTY}/fcitx5-rime-5.1.10/src" "${SRC}/src/im/rime"
 fi
 grep -q 'VOS_RIME' "${SRC}/src/im/CMakeLists.txt" || printf 'if (VOS_RIME)\n    add_subdirectory(rime)\nendif()\n' >> "${SRC}/src/im/CMakeLists.txt"
+rm -rf "${SRC}/src/im/hangul"
+cp -R "${THIRD_PARTY}/fcitx5-hangul-5.1.6/src" "${SRC}/src/im/hangul"
+# Its conf names a shared library; here it is linked in like the others
+sed -i.orig -e 's/^Library=libhangul$/Library=hangul/' -e 's/^Type=SharedLibrary$/Type=@FCITX_ADDON_TYPE@/' \
+    "${SRC}/src/im/hangul/hangul-addon.conf.in.in"
+sed -i.orig -e '/VOS_HANGUL/d' -e '/^set(REQUIRED_FCITX_VERSION 5.1.12)$/d' -e '/^set(HANGUL_TARGET VOS::Hangul)$/d' \
+    -e '/^add_subdirectory(hangul)$/d' "${SRC}/src/im/CMakeLists.txt"
+cat >> "${SRC}/src/im/CMakeLists.txt" <<'EOF'
+set(REQUIRED_FCITX_VERSION 5.1.12)  # VOS_HANGUL
+set(HANGUL_TARGET VOS::Hangul)  # VOS_HANGUL
+add_subdirectory(hangul)  # VOS_HANGUL
+target_compile_definitions(hangul PRIVATE FCITX_INSTALL_LOCALEDIR="${FCITX_INSTALL_LOCALEDIR}")  # VOS_HANGUL
+EOF
 
 # No pkg-config on the host: libuv comes in as a target made here, and pkg-config answers nothing
 BUILD="${THIRD_PARTY}/fcitx5-${VOS_TAG}-build"
@@ -114,6 +146,12 @@ if (NOT TARGET LibUV::LibUV)
     set_target_properties(LibUV::LibUV PROPERTIES
         IMPORTED_LOCATION "${SYSROOT_USR}/lib/libuv.a"
         INTERFACE_INCLUDE_DIRECTORIES "${SYSROOT_USR}/include")
+endif()
+if (NOT TARGET VOS::Hangul)
+    add_library(VOS::Hangul STATIC IMPORTED)
+    set_target_properties(VOS::Hangul PROPERTIES
+        IMPORTED_LOCATION "${SYSROOT_USR}/lib/libhangul.a"
+        INTERFACE_INCLUDE_DIRECTORIES "${SYSROOT_USR}/include/hangul-1.0")
 endif()
 EOF
 
@@ -139,6 +177,9 @@ DESTDIR="${STAGE}" cmake --install "${BUILD}" >> "${BUILD}.log" 2>&1 || { tail -
 rm -rf "${STAGE}/usr/include" "${STAGE}/usr/lib" "${STAGE}/usr/share/applications" "${STAGE}/usr/share/icons" \
        "${STAGE}/usr/share/metainfo" "${STAGE}/usr/share/dbus-1" "${STAGE}/usr/bin/fcitx5-diagnose" \
        "${STAGE}/usr/bin/fcitx5-configtool" "${STAGE}/usr/share/fcitx5/addon/spell.conf"
+mkdir -p "${STAGE}/usr/share/libhangul/hanja"
+cp "${THIRD_PARTY}/libhangul-0.2.0/data/hanja/hanja.txt" "${THIRD_PARTY}/libhangul-0.2.0/data/hanja/mssymbol.txt" \
+    "${STAGE}/usr/share/libhangul/hanja/"
 "${VOS_LLVM_BIN}/llvm-strip" "${STAGE}/usr/bin/fcitx5"
 test -x "${STAGE}/usr/bin/fcitx5"
 echo "==> fcitx5 5.1.12 (rime ${RIME}) in ${STAGE}"

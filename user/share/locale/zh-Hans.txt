@@ -1621,3 +1621,6 @@ Could not save the input sources
 
 Could not restart the input method
 无法重新启动输入法
+
+Hangul
+韩语

@@ -193,7 +193,11 @@ VosFrontend::VosFrontend(Instance *instance) : instance_(instance) {
     }
 }
 
-VosFrontend::~VosFrontend() { disconnect(); }
+VosFrontend::~VosFrontend() {
+    // The status watchers first: destroying the contexts below can still raise events
+    watchers_.clear();
+    disconnect();
+}
 
 bool VosFrontend::connect() {
     if (conn_) {
@@ -223,8 +227,9 @@ bool VosFrontend::connect() {
 
 void VosFrontend::disconnect() {
     io_.reset();
-    panel_.reset();
+    // The contexts before the panel: a context going away hides its candidates
     contexts_.clear();
+    panel_.reset();
     active_ = -1;
     if (conn_) {
         vd_disconnect(conn_);

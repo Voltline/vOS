@@ -80,7 +80,7 @@ Phase 31 (graphics performance, [graphics-performance.md](graphics-performance.m
 
 ### Phase 34: An input method framework and Vime
 
-- **Status (2026-12-28): in progress.** Done: the protocol (text input, preedit, commit, delete-surrounding, the candidate role, input-source status and switching), the clients (Visor text fields, vedit, vterm, the C library), fcitx5 5.1.12 built statically with libuv (no D-Bus, X11, Wayland or xkbcommon), the vOS frontend addon and the Lucid candidate window, the Keyboard pane's input sources, the menu bar switcher, and vsession starting fcitx5 in each session. A demo pinyin engine stands in for Rime in tests. Next: librime and fcitx5-rime, fcitx5-hangul, then Vime. See [input-methods.md](../input-methods.md).
+- **Status (2026-12-28): in progress.** Done: the protocol (text input, preedit, commit, delete-surrounding, the candidate role, input-source status and switching), the clients (Visor text fields, vedit, vterm, the C library), fcitx5 5.1.12 built statically with libuv (no D-Bus, X11, Wayland or xkbcommon), the vOS frontend addon and the Lucid candidate window, the Keyboard pane's input sources, the menu bar switcher, and vsession starting fcitx5 in each session. Korean through fcitx5-hangul over libhangul. A demo pinyin engine stands in for Rime in tests. Next: librime and fcitx5-rime, then Vime. See [input-methods.md](../input-methods.md).
 
 - **Window server protocol:**
   - Text-input requests from the focused client: enable and disable, the text around the cursor, and the cursor rectangle.

@@ -25,7 +25,7 @@ VIM_SHA256="f9ec31df8f1a78e130dd06c395e6626c2a8a8ec2705d8e7b7667bd3ecd499c6b"
 fetch() {
     if [ ! -f "$2" ]; then
         echo "==> Downloading $1"
-        curl -fL "$1" -o "$2.part"
+        curl -fL --retry 4 --retry-delay 2 --retry-all-errors "$1" -o "$2.part"
         mv "$2.part" "$2"
     fi
     vos_sha256_check "$3" "$2"

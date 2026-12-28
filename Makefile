@@ -1236,6 +1236,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_BF2_CLIENT_ELF) $(USER_ETC) $(USER_DIR)/bundles
 		--file /usr/bin/fcitx5=$(FCITX5_STAMP) \
 		--tree /usr/share/fcitx5=$(FCITX5_ROOT)/usr/share/fcitx5 \
 		--tree /usr/share/locale=$(FCITX5_ROOT)/usr/share/locale \
+		--tree /usr/share/libhangul=$(FCITX5_ROOT)/usr/share/libhangul \
 		--file /sbin/init=$(USER_INIT_ELF) \
 		--file /sbin/launchd=$(USER_LAUNCHD_ELF) \
 		--symlink /usr/bin/launchctl=/sbin/launchd \

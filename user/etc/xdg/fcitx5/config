@@ -1,10 +1,20 @@
 # fcitx5's settings for every user (the user's own are in ~/.config/fcitx5/config)
 [Hotkey]
-# Control+Space switches input sources, as on a Mac
-EnumerateWithTriggerKeys=True
+EnumerateWithTriggerKeys=False
 
+# Control+Space steps to the next input source and Control+Shift+Space back, as on a Mac. No
+# trigger key: fcitx5's toggles between English and the last source instead of stepping
 [Hotkey/TriggerKeys]
+
+[Hotkey/EnumerateForwardKeys]
 0=Control+space
+
+[Hotkey/EnumerateBackwardKeys]
+0=Control+Shift+space
+
+# Shift alone types English for a moment in an input method, and switches back
+[Hotkey/AltTriggerKeys]
+0=Shift_L
 
 [Behavior]
 # One input source for all windows, as on a Mac

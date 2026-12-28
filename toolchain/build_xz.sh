@@ -20,7 +20,7 @@ unset CPPFLAGS LDFLAGS CFLAGS CXXFLAGS PKG_CONFIG_PATH
 mkdir -p "${THIRD_PARTY}" "${SYSROOT_USR}"
 
 if [ ! -f "${TAR}" ]; then
-    curl -fSL "https://github.com/tukaani-project/xz/releases/download/v${VER}/xz-${VER}.tar.xz" -o "${TAR}.part"
+    curl -fSL --retry 4 --retry-delay 2 --retry-all-errors "https://github.com/tukaani-project/xz/releases/download/v${VER}/xz-${VER}.tar.xz" -o "${TAR}.part"
     mv "${TAR}.part" "${TAR}"
 fi
 vos_sha256_check "${SHA256}" "${TAR}"

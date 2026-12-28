@@ -49,13 +49,14 @@ sent to it.
 
 ## fcitx5 on vOS
 
-`toolchain/build_fcitx5.sh` builds it, with libuv and fmt, into `build/fcitx5-root`, which the
-image installs:
+`toolchain/build_fcitx5.sh` builds it, with libuv, fmt and libhangul, into `build/fcitx5-root`,
+which the image installs:
 
 - `/usr/bin/fcitx5`: one static binary with its addons linked in (`BUILD_SHARED_FCITX_ADDON=OFF`):
-  the vOS frontend, the vOS engines, and fcitx5's own imselector, quickphrase and unicode.
+  the vOS frontend, the vOS engines, fcitx5-hangul, and fcitx5's own imselector, quickphrase and
+  unicode.
   fcitx5's keyboard engine (and so xkbcommon), D-Bus, X11, Wayland, emoji and spell are off.
-- `/usr/share/fcitx5`: addon descriptions and data.
+- `/usr/share/fcitx5`: addon descriptions and data; `/usr/share/libhangul`: the hanja table.
 - `/etc/xdg/fcitx5/config` and `profile`: the defaults. Control+Space switches the input source.
 
 vsession starts fcitx5 for each user session; its log is `/tmp/fcitx5-<uid>.log`.
@@ -80,7 +81,8 @@ left of the clock, with a menu to switch.
 
 - **Chinese**: fcitx5-rime over librime (with boost, leveldb, marisa, OpenCC and yaml-cpp), with
   the luna-pinyin and essay data. The build adds it when `sysroot/usr/lib/librime.a` exists.
-- **Korean**: fcitx5-hangul over libhangul.
+- **Korean**: fcitx5-hangul 5.1.6 over libhangul 0.2.0, built in. Dubeolsik by default; hanja
+  through its hanja key.
 - **Japanese**: the Vime engine with azooKey, later.
 
 ## Testing
@@ -90,4 +92,5 @@ The `gui` smoke group runs two checks:
 - `imdemo --test`, a small input method in vLang, against its own test window: the preedit, the
   candidates, a commit, and keys it lets through.
 - fcitx5 with `demo-pinyin` against `imdemo --probe`: a key reaches the window, Control+Space
-  switches, a word is composed and committed through the candidate list.
+  switches, a word is composed and committed through the candidate list; Control+Space again
+  switches to Korean, and "gksrmf" commits 한글.
