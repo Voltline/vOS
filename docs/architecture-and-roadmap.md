@@ -871,6 +871,14 @@ Everything Phase 28 and the Next Horizons leave open, all on Claude's side (plan
 
 A designed look and feel for the desktop, ahead of Phase 29: the resize band and cursor fixes, vector painting with a `.vicon` icon format, PNG and theme tokens, a full icon set in a soft-depth style, motion for login, lock, user switching and boot, and a System Settings with thirteen panes. Plan: [design/desktop-design.md](design/desktop-design.md).
 
+### Phase 31: Graphics Performance (In Progress)
+
+Smooth frames, measured: a frame trace, one frame clock, retained layers, fewer copies and the GPU path. Plan: [design/graphics-performance.md](design/graphics-performance.md).
+
+### The Final Goal: vOS 1.0 (Phases 32 to 40)
+
+vOS is finished when a Betterfly client and the Vime input method, both in vLang with Visor, and cross-compiled Chromium and VSCodium run on it and are usable every day. Python and the base libraries come first. Plan and acceptance lists: [design/final-goal.md](design/final-goal.md).
+
 ---
 
 ## 7. Next Horizons (Post-Phase 21)
