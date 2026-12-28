@@ -3,7 +3,8 @@
 // which chrome://tracing, ui.perfetto.dev, and speedscope open as a timeline.
 //
 //   vtrace record [-o FILE] [-e EVENTS] [-s SECONDS] [-- COMMAND [ARGS...]]
-//   vtrace start [-e EVENTS] | stop | dump [-o FILE] | stat
+//   vtrace start [-e EVENTS] | stop | dump [-o FILE] | stat | locks
+//   vtrace display start | display stop FILE | report FILE [--json]
 //
 // record starts tracing, runs COMMAND (or waits SECONDS, 1 by default), stops, writes FILE
 // (trace.json by default), and prints a summary. EVENTS is a comma-separated list of switch,
@@ -12,20 +13,32 @@
 // The timeline has a track per thread (when it ran, and each system call as a slice), a track
 // per hart (which thread it ran), and tracks for the disk and the network.
 
+#if defined(__APPLE__) && !defined(VTRACE_HOST)
+#define VTRACE_HOST 1
+#endif
+
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/ioctl.h>
-#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
+#ifndef VTRACE_HOST
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+
 #include "vos_trace.h"
+#endif
+
+#ifndef VTRACE_HOST
 
 // ---- system call names (the generic Linux table, shared by riscv64 and aarch64) ----
 
@@ -470,7 +483,9 @@ static void print_summary(FILE *f, size_t n, const struct vos_trace_record *r, c
 static void usage(void)
 {
     fputs("usage: vtrace record [-o FILE] [-e EVENTS] [-s SECONDS] [-- COMMAND [ARGS...]]\n"
-          "       vtrace start [-e EVENTS] | stop | dump [-o FILE] | stat | locks\n"
+          "       vtrace start [-e EVENTS] | stop [FILE] | dump [-o FILE] | stat | locks\n"
+          "       vtrace display start | display stop FILE\n"
+          "       vtrace report FILE [--json]\n"
           "EVENTS: switch,wake,syscall,fault,name,exit,blk,net,display or all\n", stderr);
     exit(2);
 }
@@ -542,10 +557,481 @@ static void dump(int fd, const char *path, bool summary_only)
     free(recs);
 }
 
+#endif // !VTRACE_HOST
+
+// ---- display frame trace control (Phase 31 G0c) ----
+
+#ifndef VTRACE_HOST
+#define DISPLAY_OBJ_ID     1U
+#define DISPLAY_OP_TRACE   18U
+#define DISPLAY_EV_ERROR   0U
+#define DISPLAY_PROTO_HDR  8U
+#define DISPLAY_PROTO_MAX  4096U
+
+static int send_display_trace(int32_t mode, const char *path)
+{
+    if (!path) {
+        path = "";
+    }
+    const char *sock = getenv("VOS_DISPLAY");
+    if (!sock || !sock[0]) {
+        sock = "/run/vos-display";
+    }
+    size_t plen = strlen(path);
+    size_t padded = ((plen + 3U) / 4U) * 4U;
+    size_t total = DISPLAY_PROTO_HDR + 4U + 4U + padded;
+    if (total > DISPLAY_PROTO_MAX || strlen(sock) >= sizeof(((struct sockaddr_un *)0)->sun_path)) {
+        fprintf(stderr, "vtrace: display trace path too long\n");
+        return 2;
+    }
+
+    int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return -1;
+    }
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+
+    uint8_t pkt[DISPLAY_PROTO_MAX];
+    memset(pkt, 0, total);
+    uint32_t obj = DISPLAY_OBJ_ID;
+    uint16_t op = DISPLAY_OP_TRACE;
+    uint16_t sz = (uint16_t)total;
+    uint32_t m_u = (uint32_t)mode;
+    uint32_t n_u = (uint32_t)plen;
+    memcpy(pkt + 0, &obj, 4);
+    memcpy(pkt + 4, &op, 2);
+    memcpy(pkt + 6, &sz, 2);
+    memcpy(pkt + 8, &m_u, 4);
+    memcpy(pkt + 12, &n_u, 4);
+    if (plen > 0) {
+        memcpy(pkt + 16, path, plen);
+    }
+
+    ssize_t sent = send(fd, pkt, total, MSG_NOSIGNAL);
+    if (sent != (ssize_t)total) {
+        perror("vtrace: send TRACE");
+        close(fd);
+        return 1;
+    }
+
+    // Briefly poll for any immediate protocol error response.
+    struct pollfd pfd = {.fd = fd, .events = POLLIN, .revents = 0};
+    if (poll(&pfd, 1, 50) > 0 && (pfd.revents & POLLIN)) {
+        uint8_t rbuf[DISPLAY_PROTO_MAX];
+        ssize_t rn = recv(fd, rbuf, sizeof(rbuf), MSG_DONTWAIT);
+        if (rn >= (ssize_t)DISPLAY_PROTO_HDR) {
+            uint16_t rop = 0;
+            memcpy(&rop, rbuf + 4, 2);
+            if (rop == DISPLAY_EV_ERROR) {
+                fprintf(stderr, "vtrace: vdisplay rejected TRACE request\n");
+                close(fd);
+                return 1;
+            }
+        }
+    }
+    close(fd);
+    return 0;
+}
+#endif // !VTRACE_HOST
+
+// ---- display frame trace report (works on guest and host) ----
+
+struct dframe {
+    uint64_t frame;
+    uint64_t start_us;
+    uint64_t compose_us;
+    uint64_t copy_us;
+    uint64_t flush_us;
+    uint64_t composed_px;
+    uint64_t sent_px;
+    uint64_t commits;
+};
+
+struct dinput {
+    uint64_t seq;
+    uint64_t time_us;
+};
+
+struct dresp {
+    uint64_t seq;
+    uint64_t frame;
+};
+
+struct dkflush {
+    uint64_t seq;
+    uint64_t submit_us;
+    uint64_t done_us;
+    uint64_t px;
+};
+
+static int cmp_double(const void *a, const void *b)
+{
+    double da = *(const double *)a;
+    double db = *(const double *)b;
+    return (da > db) - (da < db);
+}
+
+static double pct_val(double *arr, size_t n, double p)
+{
+    if (n == 0) {
+        return 0.0;
+    }
+    double idx = (p / 100.0) * (double)(n - 1);
+    size_t lo = (size_t)idx;
+    size_t hi = (lo + 1 < n) ? lo + 1 : lo;
+    double frac = idx - (double)lo;
+    return arr[lo] * (1.0 - frac) + arr[hi] * frac;
+}
+
+static int cmd_report(const char *path, bool as_json)
+{
+    FILE *f = (strcmp(path, "-") == 0) ? stdin : fopen(path, "r");
+    if (!f) {
+        fprintf(stderr, "vtrace: %s: %s\n", path, strerror(errno));
+        return 1;
+    }
+
+    int width = 0, height = 0, scale = 1, gpu = 0;
+    uint64_t period_us = 16667ULL;
+
+    struct dframe *frames = NULL;
+    size_t nf = 0, cf = 0;
+    struct dinput *inputs = NULL;
+    size_t ni = 0, ci = 0;
+    struct dresp *resps = NULL;
+    size_t nr = 0, cr = 0;
+    struct dkflush *kflushes = NULL;
+    size_t nk = 0, ck = 0;
+
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        if (!line[0] || line[0] == '#') {
+            continue;
+        }
+        if (line[0] == 'M' && line[1] == ' ') {
+            char key[64], val[128];
+            if (sscanf(line + 2, "%63s %127s", key, val) == 2) {
+                if (strcmp(key, "width") == 0) width = atoi(val);
+                else if (strcmp(key, "height") == 0) height = atoi(val);
+                else if (strcmp(key, "scale") == 0) scale = atoi(val);
+                else if (strcmp(key, "gpu") == 0) gpu = atoi(val);
+                else if (strcmp(key, "period_us") == 0) {
+                    unsigned long long p = strtoull(val, NULL, 10);
+                    if (p > 0) period_us = (uint64_t)p;
+                }
+            }
+        } else if (line[0] == 'F' && line[1] == ' ') {
+            unsigned long long fr, st, co, cp, fl, cpx, spx, cm;
+            if (sscanf(line + 2, "%llu %llu %llu %llu %llu %llu %llu %llu",
+                       &fr, &st, &co, &cp, &fl, &cpx, &spx, &cm) == 8) {
+                if (nf == cf) {
+                    size_t nc = cf ? cf * 2 : 1024;
+                    struct dframe *tmp = realloc(frames, nc * sizeof(*tmp));
+                    if (!tmp) { break; }
+                    frames = tmp;
+                    cf = nc;
+                }
+                frames[nf++] = (struct dframe){fr, st, co, cp, fl, cpx, spx, cm};
+            }
+        } else if (line[0] == 'I' && line[1] == ' ') {
+            unsigned long long seq, ts;
+            char kind[32];
+            long long cl;
+            if (sscanf(line + 2, "%llu %llu %31s %lld", &seq, &ts, kind, &cl) == 4) {
+                if (ni == ci) {
+                    size_t nc = ci ? ci * 2 : 1024;
+                    struct dinput *tmp = realloc(inputs, nc * sizeof(*tmp));
+                    if (!tmp) { break; }
+                    inputs = tmp;
+                    ci = nc;
+                }
+                inputs[ni++] = (struct dinput){seq, ts};
+            }
+        } else if (line[0] == 'R' && line[1] == ' ') {
+            unsigned long long seq, fr;
+            if (sscanf(line + 2, "%llu %llu", &seq, &fr) == 2) {
+                if (nr == cr) {
+                    size_t nc = cr ? cr * 2 : 1024;
+                    struct dresp *tmp = realloc(resps, nc * sizeof(*tmp));
+                    if (!tmp) { break; }
+                    resps = tmp;
+                    cr = nc;
+                }
+                resps[nr++] = (struct dresp){seq, fr};
+            }
+        } else if (line[0] == 'K' && line[1] == ' ') {
+            unsigned long long seq, sub, done, px;
+            if (sscanf(line + 2, "%llu %llu %llu %llu", &seq, &sub, &done, &px) == 4) {
+                if (nk == ck) {
+                    size_t nc = ck ? ck * 2 : 1024;
+                    struct dkflush *tmp = realloc(kflushes, nc * sizeof(*tmp));
+                    if (!tmp) { break; }
+                    kflushes = tmp;
+                    ck = nc;
+                }
+                kflushes[nk++] = (struct dkflush){seq, sub, done, px};
+            }
+        }
+    }
+    if (f != stdin) {
+        fclose(f);
+    }
+
+    double *ft = nf ? malloc(nf * sizeof(double)) : NULL;
+    double *ct = nf ? malloc(nf * sizeof(double)) : NULL;
+    double *cpt = nf ? malloc(nf * sizeof(double)) : NULL;
+    double *flt = nf ? malloc(nf * sizeof(double)) : NULL;
+    double *cbytes = nf ? malloc(nf * sizeof(double)) : NULL;
+    double *sbytes = nf ? malloc(nf * sizeof(double)) : NULL;
+
+    double ft_sum = 0.0, cbytes_sum = 0.0, sbytes_sum = 0.0;
+    size_t dropped = 0, active_intervals = 0;
+    uint64_t drop_thresh = (period_us * 3ULL) / 2ULL;
+
+    for (size_t i = 0; i < nf; i++) {
+        double total_ms = (double)(frames[i].compose_us + frames[i].copy_us + frames[i].flush_us) / 1000.0;
+        ft[i] = total_ms;
+        ct[i] = (double)frames[i].compose_us / 1000.0;
+        cpt[i] = (double)frames[i].copy_us / 1000.0;
+        flt[i] = (double)frames[i].flush_us / 1000.0;
+        cbytes[i] = (double)(frames[i].composed_px * 4ULL);
+        sbytes[i] = (double)(frames[i].sent_px * 4ULL);
+        ft_sum += total_ms;
+        cbytes_sum += cbytes[i];
+        sbytes_sum += sbytes[i];
+        if (i > 0 && frames[i].start_us > frames[i - 1].start_us) {
+            uint64_t dt = frames[i].start_us - frames[i - 1].start_us;
+            if (dt > 0 && dt <= 500000ULL) {
+                active_intervals++;
+                if (dt > drop_thresh) {
+                    dropped++;
+                }
+            }
+        }
+    }
+    if (nf > 1) {
+        qsort(ft, nf, sizeof(double), cmp_double);
+        qsort(ct, nf, sizeof(double), cmp_double);
+        qsort(cpt, nf, sizeof(double), cmp_double);
+        qsort(flt, nf, sizeof(double), cmp_double);
+        qsort(cbytes, nf, sizeof(double), cmp_double);
+        qsort(sbytes, nf, sizeof(double), cmp_double);
+    }
+
+    // Input-to-flush latency
+    double *lats = nr ? malloc(nr * sizeof(double)) : NULL;
+    size_t nlat = 0;
+    for (size_t r = 0; r < nr; r++) {
+        uint64_t in_ts = 0;
+        bool found_in = false;
+        for (size_t j = 0; j < ni; j++) {
+            if (inputs[j].seq == resps[r].seq) {
+                in_ts = inputs[j].time_us;
+                found_in = true;
+                break;
+            }
+        }
+        if (!found_in) { continue; }
+        for (size_t j = 0; j < nf; j++) {
+            if (frames[j].frame == resps[r].frame) {
+                uint64_t end_ts = frames[j].start_us + frames[j].compose_us +
+                                  frames[j].copy_us + frames[j].flush_us;
+                if (end_ts >= in_ts) {
+                    lats[nlat++] = (double)(end_ts - in_ts) / 1000.0;
+                }
+                break;
+            }
+        }
+    }
+    if (nlat > 1) {
+        qsort(lats, nlat, sizeof(double), cmp_double);
+    }
+
+    // Kernel flush times
+    double *kdur = nk ? malloc(nk * sizeof(double)) : NULL;
+    size_t nk_valid = 0;
+    double kpx_sum = 0.0;
+    for (size_t i = 0; i < nk; i++) {
+        kpx_sum += (double)kflushes[i].px;
+        if (kflushes[i].done_us >= kflushes[i].submit_us) {
+            kdur[nk_valid++] = (double)(kflushes[i].done_us - kflushes[i].submit_us) / 1000.0;
+        }
+    }
+    if (nk_valid > 1) {
+        qsort(kdur, nk_valid, sizeof(double), cmp_double);
+    }
+
+    double dropped_pct = active_intervals ? (100.0 * (double)dropped / (double)active_intervals) : 0.0;
+    double ft_mean = nf ? ft_sum / (double)nf : 0.0;
+    double ft_p50 = pct_val(ft, nf, 50.0);
+    double ft_p95 = pct_val(ft, nf, 95.0);
+    double ft_p99 = pct_val(ft, nf, 99.0);
+    double ft_max = nf ? ft[nf - 1] : 0.0;
+    double c_p95 = pct_val(ct, nf, 95.0);
+    double cp_p95 = pct_val(cpt, nf, 95.0);
+    double fl_p95 = pct_val(flt, nf, 95.0);
+    double lat_p50 = pct_val(lats, nlat, 50.0);
+    double lat_p95 = pct_val(lats, nlat, 95.0);
+    double lat_p99 = pct_val(lats, nlat, 99.0);
+    double lat_max = nlat ? lats[nlat - 1] : 0.0;
+    double cbytes_avg = nf ? cbytes_sum / (double)nf : 0.0;
+    double cbytes_p95 = pct_val(cbytes, nf, 95.0);
+    double sbytes_avg = nf ? sbytes_sum / (double)nf : 0.0;
+    double sbytes_p95 = pct_val(sbytes, nf, 95.0);
+    double k_p50 = pct_val(kdur, nk_valid, 50.0);
+    double k_p95 = pct_val(kdur, nk_valid, 95.0);
+    double k_px_avg = nk ? kpx_sum / (double)nk : 0.0;
+
+    if (as_json) {
+        printf("{\n"
+               "  \"frames\": %zu,\n"
+               "  \"width\": %d,\n"
+               "  \"height\": %d,\n"
+               "  \"scale\": %d,\n"
+               "  \"gpu\": %d,\n"
+               "  \"period_us\": %llu,\n"
+               "  \"frame_time_ms\": {\n"
+               "    \"mean\": %.3f, \"p50\": %.3f, \"p95\": %.3f, \"p99\": %.3f, \"max\": %.3f,\n"
+               "    \"compose_p95\": %.3f, \"copy_p95\": %.3f, \"flush_submit_p95\": %.3f\n"
+               "  },\n"
+               "  \"dropped_frames\": %zu,\n"
+               "  \"active_intervals\": %zu,\n"
+               "  \"dropped_pct\": %.2f,\n"
+               "  \"input_responses\": %zu,\n"
+               "  \"input_latency_ms\": {\"p50\": %.3f, \"p95\": %.3f, \"p99\": %.3f, \"max\": %.3f},\n"
+               "  \"bytes_per_frame\": {\n"
+               "    \"composed_avg\": %.0f, \"composed_p95\": %.0f,\n"
+               "    \"sent_avg\": %.0f, \"sent_p95\": %.0f\n"
+               "  },\n"
+               "  \"kernel_flushes\": {\"count\": %zu, \"p50_ms\": %.3f, \"p95_ms\": %.3f, \"pixels_avg\": %.0f}\n"
+               "}\n",
+               nf, width, height, scale, gpu, (unsigned long long)period_us,
+               ft_mean, ft_p50, ft_p95, ft_p99, ft_max, c_p95, cp_p95, fl_p95,
+               dropped, active_intervals, dropped_pct,
+               nlat, lat_p50, lat_p95, lat_p99, lat_max,
+               cbytes_avg, cbytes_p95, sbytes_avg, sbytes_p95,
+               nk, k_p50, k_p95, k_px_avg);
+    } else {
+        printf("vtrace report: %s (%dx%d @%dx, gpu=%d, period=%.2f ms)\n",
+               path, width, height, scale, gpu, (double)period_us / 1000.0);
+        printf("  frames:        %zu (dropped %zu / %zu intervals, %.2f%%)\n",
+               nf, dropped, active_intervals, dropped_pct);
+        printf("  frame time:    mean %.2f ms  P50 %.2f ms  P95 %.2f ms  P99 %.2f ms  max %.2f ms\n",
+               ft_mean, ft_p50, ft_p95, ft_p99, ft_max);
+        printf("  stages (P95):  compose %.2f ms  copy %.2f ms  flush_submit %.2f ms\n",
+               c_p95, cp_p95, fl_p95);
+        if (nlat > 0) {
+            printf("  input latency: %zu samples  P50 %.2f ms  P95 %.2f ms  P99 %.2f ms  max %.2f ms\n",
+                   nlat, lat_p50, lat_p95, lat_p99, lat_max);
+        } else {
+            printf("  input latency: 0 samples\n");
+        }
+        printf("  bytes/frame:   composed avg %.0f (P95 %.0f)  sent avg %.0f (P95 %.0f)\n",
+               cbytes_avg, cbytes_p95, sbytes_avg, sbytes_p95);
+        if (nk > 0) {
+            printf("  kernel flush:  %zu samples  P50 %.2f ms  P95 %.2f ms  avg %.0f px\n",
+                   nk, k_p50, k_p95, k_px_avg);
+        }
+    }
+
+    free(frames);
+    free(inputs);
+    free(resps);
+    free(kflushes);
+    free(ft);
+    free(ct);
+    free(cpt);
+    free(flt);
+    free(cbytes);
+    free(sbytes);
+    free(lats);
+    free(kdur);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
-    if (argc < 2) usage();
+    if (argc < 2) {
+        fputs("usage: vtrace report FILE [--json]\n"
+#ifndef VTRACE_HOST
+              "       vtrace display start | display stop FILE\n"
+              "       vtrace record [-o FILE] [-e EVENTS] [-s SECONDS] [-- COMMAND [ARGS...]]\n"
+              "       vtrace start [-e EVENTS] | stop [FILE] | dump [-o FILE] | stat | locks\n"
+#endif
+              , stderr);
+        return 2;
+    }
     const char *cmd = argv[1];
+
+    if (strcmp(cmd, "report") == 0) {
+        const char *rpath = NULL;
+        bool as_json = false;
+        for (int j = 2; j < argc; j++) {
+            if (strcmp(argv[j], "--json") == 0) as_json = true;
+            else if (!rpath) rpath = argv[j];
+            else {
+                fprintf(stderr, "vtrace: unexpected argument '%s'\n", argv[j]);
+                return 2;
+            }
+        }
+        if (!rpath) {
+            fprintf(stderr, "usage: vtrace report FILE [--json]\n");
+            return 2;
+        }
+        return cmd_report(rpath, as_json);
+    }
+
+#ifdef VTRACE_HOST
+    fprintf(stderr, "vtrace: host build supports only 'report'\n");
+    return 2;
+#else
+    if (strcmp(cmd, "display") == 0) {
+        if (argc == 3 && strcmp(argv[2], "start") == 0) {
+            int rc = send_display_trace(1, "");
+            if (rc < 0) {
+                fprintf(stderr, "vtrace: cannot connect to display server\n");
+                return 1;
+            }
+            return rc;
+        }
+        if (argc == 4 && strcmp(argv[2], "stop") == 0) {
+            int rc = send_display_trace(0, argv[3]);
+            if (rc < 0) {
+                fprintf(stderr, "vtrace: cannot connect to display server\n");
+                return 1;
+            }
+            return rc;
+        }
+        fprintf(stderr, "usage: vtrace display start | display stop FILE\n");
+        return 2;
+    }
+
+    // Backwards-compatible shortcuts for Phase 31 display tracing:
+    // - `vtrace start` (no flags) tries vdisplay first, else falls back to /dev/trace.
+    // - `vtrace stop FILE` (positional FILE) writes the display trace via TRACE 0 FILE.
+    if (strcmp(cmd, "start") == 0 && argc == 2) {
+        int rc = send_display_trace(1, "");
+        if (rc >= 0) {
+            return rc;
+        }
+    }
+    if (strcmp(cmd, "stop") == 0 && argc == 3 && argv[2][0] != '-') {
+        int rc = send_display_trace(0, argv[2]);
+        if (rc < 0) {
+            fprintf(stderr, "vtrace: cannot connect to display server\n");
+            return 1;
+        }
+        return rc;
+    }
+
     const char *path = "trace.json";
     uint32_t mask = 0;
     double seconds = 1.0;
@@ -590,4 +1076,5 @@ int main(int argc, char **argv)
     ioctl(fd, VOSTRACE_STOP, 0);
     dump(fd, path, false);
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+#endif // !VTRACE_HOST
 }

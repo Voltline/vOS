@@ -1364,10 +1364,15 @@ TRACE_COMMANDS = [
     (PROMPT, "vtrace record -e blk,syscall -o /tmp/b.json -- busybox dd if=/dev/urandom of=/root/trace.bin bs=4096 count=32 conv=fsync 2> /dev/null; "
              "busybox rm /root/trace.bin; busybox grep -q '\"cat\":\"blk\"' /tmp/b.json && busybox printf 'TRACE_%s\\n' BLK_OK\n"),
     (PROMPT, "su vos -c 'vtrace stat' 2>&1 | busybox grep -q 'run as root' && busybox printf 'TRACE_%s\\n' ROOT_ONLY\n"),
+    (PROMPT, "busybox printf 'M width 1280\\nM height 800\\nM scale 2\\nM gpu 0\\nM period_us 16667\\n"
+             "F 1 100000 3000 1000 500 1024 512 1\\nF 2 116000 4000 1000 500 2048 1024 1\\n"
+             "I 1 99000 key 42\\nR 1 1\\nK 1 103500 104500 512\\n' > /tmp/disp.trace && "
+             "vtrace report /tmp/disp.trace --json | busybox grep -q '\"frames\": 2' && "
+             "busybox rm /tmp/disp.trace && busybox printf 'TRACE_%s\\n' REPORT_OK\n"),
     (PROMPT, "exit\n"),
 ]
 TRACE_REQUIRED = ["vtrace: ", "system calls by time:", "getdents64", "threads by time on a hart:",
-                  "TRACE_JSON_OK", "TRACE_BLK_OK", "TRACE_ROOT_ONLY"]
+                  "TRACE_JSON_OK", "TRACE_BLK_OK", "TRACE_ROOT_ONLY", "TRACE_REPORT_OK"]
 
 # The scheduler (Phase 24, step 4): nice weights share a hart in proportion (EEVDF), and a
 # thread that sleeps 4 ms at a time among CPU hogs wakes on time; vtrace measures the wait.
