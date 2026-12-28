@@ -90,6 +90,13 @@ const SESSION_KILL_APP = 10;    // pid: vsession ends that program (the user's o
 
 // The low-memory alert
 const ALERT_W = 380;
+// Notification banners: their size in points, how long they stay, and how many show at once
+const BANNER_W = 340;
+const BANNER_H = 78;
+const BANNER_GAP = 10;
+const BANNER_MARGIN = 12;
+const BANNER_SECONDS = 5.0;
+const BANNER_MAX = 3;
 const ALERT_H = 164;
 const ALERT_BTN_H = 26;
 const ALERT_NONE = -1;
@@ -154,6 +161,22 @@ func kick(sp: anim.Spring, delta: f64) {
     sp.value = sp.value + delta;
     if (sp.reduce_motion) { sp.snap(sp.target); return; }
     sp.settled = false;
+}
+
+// A notification banner, at the top right under the menu bar: it slides in from the right edge,
+// stays BANNER_SECONDS (longer while the pointer is over it), and slides out; a click dismisses it
+class Banner {
+    let win: display.Window;
+    let app: string;
+    let title: string;
+    let body: string;
+    let shown_s: f64;           // the monotonic clock when it came, in seconds
+    let slide: anim.Spring;     // how far it stands out to the right, in points (BANNER_W + margin: gone)
+    let y: anim.Spring;         // its top, in points; moves up when one above it goes
+    let leaving: bool;
+    let hover: bool;
+    let placed_x: int;          // where it was last moved to, in pixels
+    let placed_y: int;
 }
 
 class Item {
@@ -222,6 +245,7 @@ class Shell {
     let alert_total_kb: int;
     let alert_hot: int;
     let alert_down: int;            // the button pressed, until its release
+    let banners: vector<Banner>;    // the notifications on screen, top first
     // Context menus: one at a time, of a Dock icon or of the desktop
     let ctx: menu.ContextMenu;
     let ctx_item: Item;             // the Dock item it is about, nil for the desktop's
@@ -1291,6 +1315,168 @@ class Shell {
         return lines;
     }
 
+    // ---- notification banners ----
+
+    func now_s() -> f64 { return f64(sys.monotonic_ns()) * 1e-9; }
+
+    func show_notification(app: string, title: string, body: string) -> error {
+        println(f"vshell: notification from {app}: {title}");
+        // The oldest of a full stack goes to make room
+        let staying = 0;
+        for b in this.banners { if (!b.leaving) { staying += 1; } }
+        if (staying >= BANNER_MAX) {
+            for b in this.banners {
+                if (!b.leaving) { this.dismiss_banner(b); break; }
+            }
+        }
+        let k = this.conn.scale;
+        let b = new Banner();
+        b.app = app;
+        b.title = title;
+        b.body = body;
+        b.shown_s = this.now_s();
+        let off = f64(BANNER_W + BANNER_MARGIN);
+        b.slide = new_spring(off, anim.spring_smooth(), 0.25, 4.0, this.reduce_motion);
+        b.slide.set_target(0.0);
+        b.y = new_spring(f64(this.banner_slot(this.banners.len())), anim.spring_smooth(), 0.25, 4.0, this.reduce_motion);
+        b.win = try this.conn.create_window(BANNER_W * k, BANNER_H * k, "Notification");
+        try b.win.set_role(proto.ROLE_NOTIFICATION);
+        try b.win.set_alpha(true);
+        try b.win.set_scale(k);
+        b.placed_x = -1;
+        this.banners.push(b);
+        this.restack_banners();
+        try this.place_banner(b);
+        return this.draw_banner(b);
+    }
+
+    // The top of the banner in slot i, in points
+    func banner_slot(i: int) -> int { return BAR_H + BANNER_MARGIN + i * (BANNER_H + BANNER_GAP); }
+
+    // The banners that stay move up into the slots of those that left
+    func restack_banners() {
+        let slot = 0;
+        for b in this.banners {
+            if (b.leaving) { continue; }
+            b.y.set_target(f64(this.banner_slot(slot)));
+            slot += 1;
+        }
+    }
+
+    func dismiss_banner(b: Banner) {
+        if (b.leaving) { return; }
+        b.leaving = true;
+        b.slide.set_target(f64(BANNER_W + BANNER_MARGIN));
+        this.restack_banners();
+    }
+
+    func place_banner(b: Banner) -> error {
+        let k = this.conn.scale;
+        let x = (this.conn.width / k - BANNER_W - BANNER_MARGIN + int(b.slide.value + 0.5)) * k;
+        let y = int(b.y.value + 0.5) * k;
+        if (x == b.placed_x && y == b.placed_y) { return nil; }
+        b.placed_x = x;
+        b.placed_y = y;
+        return b.win.move(x, y);
+    }
+
+    func banners_animating() -> bool {
+        for b in this.banners {
+            if (!b.slide.settled || !b.y.settled) { return true; }
+        }
+        return false;
+    }
+
+    // How long the main loop may sleep before a banner must go, in ms (-1: no banner waits)
+    func banner_wait(wait: int) -> int {
+        let w = wait;
+        if (this.banners_animating()) { w = 16; }
+        let now = this.now_s();
+        for b in this.banners {
+            if (b.leaving || b.hover) { continue; }
+            let ms = int((b.shown_s + BANNER_SECONDS - now) * 1000.0) + 1;
+            if (ms < 0) { ms = 0; }
+            if (w < 0 || ms < w) { w = ms; }
+        }
+        return w;
+    }
+
+    // Moves the banners on by dt seconds, sends the expired ones away, and drops those gone
+    func step_banners(dt: f64) -> error {
+        if (this.banners.len() == 0) { return nil; }
+        let now = this.now_s();
+        for b in this.banners {
+            if (!b.leaving && !b.hover && now - b.shown_s >= BANNER_SECONDS) { this.dismiss_banner(b); }
+        }
+        let keep = vector<Banner>();
+        for b in this.banners {
+            let _ = b.slide.step(dt);
+            let _ = b.y.step(dt);
+            if (b.leaving && b.slide.settled) {
+                let _ = b.win.destroy();
+                continue;
+            }
+            try this.place_banner(b);
+            keep.push(b);
+        }
+        this.banners = keep;
+        return nil;
+    }
+
+    func banner_of(win: int) -> Banner {
+        for b in this.banners { if (b.win.id == win) { return b; } }
+        return nil;
+    }
+
+    func draw_banner(b: Banner) -> error {
+        let w = BANNER_W;
+        let h = BANNER_H;
+        let c = this.canvas_on(b.win, w, h);
+        let ink = INK;
+        let grey = u32(0x55575c);
+        if (this.dark) {
+            c.round_rect(0, 0, w, h, 14.0, u32(0xffffff), 36);
+            c.round_rect(1, 1, w - 2, h - 2, 13.0, u32(0x2c2c30), 150);
+            ink = u32(0xf2f2f4);
+            grey = u32(0xb4b5ba);
+        } else {
+            c.round_rect(0, 0, w, h, 14.0, u32(0x000000), 28);
+            c.round_rect(1, 1, w - 2, h - 2, 13.0, u32(0xf6f7fa), 120);
+        }
+        if (b.hover) { c.round_rect(1, 1, w - 2, h - 2, 13.0, u32(0xffffff), 26); }
+        // The app's initial on an accent tile
+        c.round_rect(14, 14, 36, 36, 9.0, ACCENT, 255);
+        let initial = "?";
+        if (b.app.len() > 0) { initial = b.app.substr(0, 1).to_upper(); }
+        let iw = c.text_width(this.bold, initial);
+        let _ = c.text(this.bold, 14 + (36 - iw) / 2, 14 + (36 - c.line_height(this.bold)) / 2, u32(0xffffff), 255, initial);
+        let tx = 62;
+        let tw = w - tx - 14;
+        let _ = c.text(this.sans, tx, 10, grey, 255, this.fit(c, this.sans, b.app.to_upper(), tw));
+        let _ = c.text(this.bold, tx, 27, ink, 255, this.fit(c, this.bold, b.title, tw));
+        let lines = this.wrap(c, this.sans, b.body, tw);
+        if (lines.len() > 0) {
+            let first = lines[0];
+            if (lines.len() > 1) { first = this.fit(c, this.sans, first + " " + lines[1], tw); }
+            let _ = c.text(this.sans, tx, 45, grey, 255, first);
+        }
+        if (!c.borrowed) { b.win.pixels().span().copy_from(c.px.span()); }
+        return b.win.present();
+    }
+
+    // s cut to width points, with an ellipsis when it does not fit
+    func fit(c: paint.Canvas, font: text.Font, s: string, width: int) -> string {
+        if (c.text_width(font, s) <= width) { return s; }
+        let n = s.len();
+        while (n > 0) {
+            n -= 1;
+            while (n > 0 && (int(s[n]) & 0xc0) == 0x80) { n -= 1; }
+            let t = s.substr(0, n) + "…";
+            if (c.text_width(font, t) <= width) { return t; }
+        }
+        return "…";
+    }
+
     func close_memory_alert() {
         if (this.alert == nil) { return; }
         let _ = this.alert.destroy();
@@ -1507,6 +1693,7 @@ class Shell {
         while (true) {
             let wait = int((60 - std.time() % 60) * 1000);
             wait = this.dock_clock.wait(this.dock, this.dock_anim_active(), wait);
+            wait = this.banner_wait(wait);
             let events = try this.conn.events(wait);
             let dt = this.dock_clock.dt(this.dock, this.dock_anim_active());
             let bar_dirty = false;
@@ -1578,12 +1765,32 @@ class Shell {
                         }
                         if (this.alert != nil && win == this.alert.id) { this.close_memory_alert(); }
                     }
-                    case PointerEnter(win, x, y) { try this.pointer(win, x, y); }
+                    case PointerEnter(win, x, y) {
+                        let banner = this.banner_of(win);
+                        if (banner != nil) {
+                            banner.hover = true;
+                            try this.draw_banner(banner);
+                            continue;
+                        }
+                        try this.pointer(win, x, y);
+                    }
                     case PointerMotion(win, x, y) { try this.pointer(win, x, y); }
                     case MemoryLow(level, avail, total, pid, rss, name) {
                         try this.show_memory_alert(level, avail, total, pid, rss, name);
                     }
+                    case Notification(uid, pid, app, title, body) {
+                        try this.show_notification(app, title, body);
+                    }
                     case PointerLeave(win) {
+                        let banner = this.banner_of(win);
+                        if (banner != nil) {
+                            banner.hover = false;
+                            // Two more seconds after the pointer leaves
+                            let left = this.now_s() - BANNER_SECONDS + 2.0;
+                            if (banner.shown_s < left) { banner.shown_s = left; }
+                            try this.draw_banner(banner);
+                            continue;
+                        }
                         if (win == this.dock.id && this.dock_hovering && !this.dragging) {
                             this.dock_hovering = false;
                             this.update_dock_targets();
@@ -1600,6 +1807,11 @@ class Shell {
                     }
                     case PointerButton(win, button, pressed, x, y) {
                         let k = this.conn.scale;
+                        let banner = this.banner_of(win);
+                        if (banner != nil) {
+                            if (pressed) { this.dismiss_banner(banner); }
+                            continue;
+                        }
                         if (this.alert != nil && win == this.alert.id) {
                             if (button != proto.BTN_LEFT) { continue; }
                             let b = this.alert_button_at(x / k, y / k);
@@ -1687,6 +1899,7 @@ class Shell {
                 this.dock_dirty = true;
             }
             if (this.step_dock_anims(dt)) { this.dock_dirty = true; }
+            try this.step_banners(dt);
             if (bar_dirty) { try this.draw_bar(); }
             if (this.dock_dirty && this.dock.ready_to_draw()) {
                 try this.draw_dock();

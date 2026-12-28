@@ -55,6 +55,8 @@ pub enum Event {
     MemoryLow(level: int, avail_kb: int, total_kb: int, pid: int, rss_kb: int, name: string),
                                                         // memory runs low (1) or out (2): pid uses the most,
                                                         // rss_kb of it; to programs with a menu bar window
+    Notification(uid: int, pid: int, app: string, title: string, body: string),
+                                                        // a program's notify(), to the shell of its session
 }
 
 // What a drag carries: start one with Connection.start_drag()
@@ -277,6 +279,12 @@ pub class Connection {
         return this.send(new proto.Message(proto.DISPLAY, proto.ACTIVATE).arg(handle));
     }
 
+    // Shows a notification: the shell of this user's session puts up a banner with the app's
+    // name, the title and the body. Titles over 200 and bodies over 2000 bytes are cut short
+    func notify(app: string, title: string, body: string) -> error {
+        return this.send(new proto.Message(proto.DISPLAY, proto.NOTIFY).text(app).text(title).text(body));
+    }
+
     // Asks another program's window to close, as its close button would (for docks)
     func close_toplevel(handle: int) -> error {
         return this.send(new proto.Message(proto.DISPLAY, proto.CLOSE_TOPLEVEL).arg(handle));
@@ -450,6 +458,12 @@ pub class Connection {
                 let pid = r.next_int();
                 let rss = r.next_int();
                 this.pending.push(Event.MemoryLow(level: level, avail_kb: avail, total_kb: total, pid: pid, rss_kb: rss, name: r.next_text()));
+            } else if (r.opcode == proto.NOTIFICATION) {
+                let uid = r.next_int();
+                let pid = r.next_int();
+                let app = r.next_text();
+                let title = r.next_text();
+                this.pending.push(Event.Notification(uid: uid, pid: pid, app: app, title: title, body: r.next_text()));
             } else if (r.opcode == proto.SCREEN) {
                 this.width = r.next_int();
                 this.height = r.next_int();

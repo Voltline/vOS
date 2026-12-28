@@ -1,0 +1,16 @@
+// The messages ws_test and serve.py's /ws exchange: Hello from the client, Reply from the server.
+syntax = "proto3";
+package vos.test;
+
+message Hello {
+  string name = 1;
+  int64 seq = 2;
+  repeated int32 nums = 3;
+  Kind kind = 4;
+  enum Kind { PLAIN = 0; LOUD = 1; }
+}
+
+message Reply {
+  string text = 1;
+  int64 sum = 2;
+}

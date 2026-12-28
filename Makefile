@@ -67,6 +67,7 @@ USER_VSHELL_ELF     := $(BUILD_DIR)/user_vshell.elf
 USER_VCLOCK_ELF     := $(BUILD_DIR)/user_vclock.elf
 USER_VLENS_ELF      := $(BUILD_DIR)/user_vlens.elf
 USER_VOPEN_ELF      := $(BUILD_DIR)/user_vopen.elf
+USER_VNOTIFY_ELF    := $(BUILD_DIR)/user_vnotify.elf
 VISOR_SRC           := $(wildcard $(USER_DIR)/visor/visor/*.vl)
 PREFS_SRC           := $(wildcard $(USER_DIR)/apps/prefs/*.vl)
 USER_VISOR_TEST_ELF := $(BUILD_DIR)/user_visor_test.elf
@@ -138,6 +139,10 @@ USER_PREFS_SMOKE_TEST_ELF := $(BUILD_DIR)/user_prefs_smoke_test.elf
 USER_ANIM_TEST_ELF  := $(BUILD_DIR)/user_anim_test.elf
 USER_TEXT_TEST_ELF  := $(BUILD_DIR)/user_text_test.elf
 USER_HTTPS_TEST_ELF := $(BUILD_DIR)/user_https_test.elf
+USER_WS_TEST_ELF    := $(BUILD_DIR)/user_ws_test.elf
+# vLang's protoc plugin (host), and what it generates for the guest's tests (needs protoc on the host)
+PROTOC_GEN_VLANG    := $(VLANG_DIR)/protoc-gen-vlang
+CHAT_PB             := $(BUILD_DIR)/gen/chat_pb.vl
 TEST_TLS_STAMP      := build/test-tls/cert.pem
 USER_VECTOR_TEST_ELF := $(BUILD_DIR)/user_vector_test.elf
 USER_VEDIT_ELF      := $(BUILD_DIR)/user_vedit.elf
@@ -356,6 +361,7 @@ USER_ELFS := \
 	$(USER_VCLOCK_ELF) \
 	$(USER_VLENS_ELF) \
 	$(USER_VOPEN_ELF) \
+	$(USER_VNOTIFY_ELF) \
 	$(USER_VISOR_TEST_ELF) \
 	$(USER_KIT_TEST_ELF) \
 	$(USER_UI_TEST_ELF) \
@@ -412,6 +418,7 @@ USER_ELFS := \
 	$(USER_ANIM_TEST_ELF) \
 	$(USER_TEXT_TEST_ELF) \
 	$(USER_HTTPS_TEST_ELF) \
+	$(USER_WS_TEST_ELF) \
 	$(USER_VECTOR_TEST_ELF) \
 	$(USER_VEDIT_ELF) \
 	$(USER_VMON_ELF) \
@@ -838,6 +845,33 @@ $(USER_HTTPS_TEST_ELF): $(USER_DIR)/apps/https_test.vl $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
 	$(VLANG_VOS) $(USER_DIR)/apps/https_test.vl -o $@ -lssl -lcrypto
 
+$(PROTOC_GEN_VLANG): $(VLANG_DIR)/tools/protoc-gen-vlang/main.vl $(VLANGC)
+	$(MAKE) -C $(VLANG_DIR) protoc-gen-vlang
+
+$(CHAT_PB): $(USER_DIR)/share/test-tls/chat.proto $(PROTOC_GEN_VLANG)
+	@mkdir -p $(dir $@)
+	protoc --plugin=protoc-gen-vlang=$(PROTOC_GEN_VLANG) -I$(USER_DIR)/share/test-tls --vlang_out=$(dir $@) chat.proto
+
+# The Betterfly2 client for Phase 35's acceptance, only with BF2_PROTO_DIR=<Betterfly2>/proto:
+# its types are generated from that checkout's protos (docs/networking.md)
+BF2_PROTO_DIR ?=
+ifneq ($(BF2_PROTO_DIR),)
+USER_BF2_CLIENT_ELF := $(BUILD_DIR)/user_bf2_client.elf
+BF2_GEN             := $(BUILD_DIR)/gen/bf2
+BF2_DISK_FILES      := --file /usr/vos/bin/bf2_client=$(USER_BF2_CLIENT_ELF)
+$(BF2_GEN)/.stamp: $(PROTOC_GEN_VLANG) $(shell find $(BF2_PROTO_DIR) -name '*.proto')
+	@mkdir -p $(BF2_GEN)
+	cd $(BF2_PROTO_DIR) && protoc --plugin=protoc-gen-vlang=$(abspath $(PROTOC_GEN_VLANG)) -I. --vlang_out=$(abspath $(BF2_GEN)) $$(find . -name '*.proto' | sed 's|^\./||')
+	touch $@
+$(USER_BF2_CLIENT_ELF): $(USER_DIR)/apps/bf2_client.vl $(BF2_GEN)/.stamp $(VLANGRT_LIB) $(VLANGC)
+	@mkdir -p $(dir $@)
+	$(VLANG_VOS) -I $(BF2_GEN) $(USER_DIR)/apps/bf2_client.vl -o $@ -lssl -lcrypto
+endif
+
+$(USER_WS_TEST_ELF): $(USER_DIR)/apps/ws_test.vl $(CHAT_PB) $(VLANGRT_LIB) $(VLANGC)
+	@mkdir -p $(dir $@)
+	$(VLANG_VOS) -I $(dir $(CHAT_PB)) $(USER_DIR)/apps/ws_test.vl -o $@ -lssl -lcrypto
+
 $(TEST_TLS_STAMP): toolchain/make_test_tls.sh
 	./toolchain/make_test_tls.sh build/test-tls
 
@@ -968,7 +1002,8 @@ $(USER_VTERM_ELF): $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	$(VLANG_VOS) $(USER_DIR)/display/vterm.vl -o $@ -lvosdisplay $(TEXT_LIBS)
 
 # The desktop: the menu bar and Dock, a clock, an image viewer, and the login screen
-$(BUILD_DIR)/user_vshell.elf $(BUILD_DIR)/user_vlens.elf $(BUILD_DIR)/user_vgreeter.elf $(BUILD_DIR)/user_vopen.elf: \
+$(BUILD_DIR)/user_vshell.elf $(BUILD_DIR)/user_vlens.elf $(BUILD_DIR)/user_vgreeter.elf $(BUILD_DIR)/user_vopen.elf \
+		$(BUILD_DIR)/user_vnotify.elf: \
 		$(BUILD_DIR)/user_%.elf: $(USER_DIR)/display/%.vl $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
 	$(VLANG_VOS) $< -o $@ -lvosdisplay $(TEXT_LIBS) $(IMG_LIBS)
@@ -1177,7 +1212,7 @@ $(BUILD_DIR)/user_%.elf: $(USER_DIR)/apps/%.vl $(USER_DIR)/apps/cli.vl $(VLANGRT
 $(USER_VLANGC_ELF): $(LLVM_CORE_LIB) $(VLANG_COMPILER_SRC)
 	./toolchain/build_vlangc_target.sh $@
 
-$(DISK_IMG): $(USER_ELFS) $(USER_ETC) $(USER_DIR)/bundles/Lens.app/Info toolchain/mkvfs.py $(MIMALLOC_A) $(MIMALLOC_SO) $(ICON_FILES) $(KEYMAPS_SRC) $(PYTHON_STAMP) $(CA_CERTS_STAMP) $(CJK_FONT_STAMP) $(TEST_TLS_STAMP)
+$(DISK_IMG): $(USER_ELFS) $(USER_BF2_CLIENT_ELF) $(USER_ETC) $(USER_DIR)/bundles/Lens.app/Info toolchain/mkvfs.py $(MIMALLOC_A) $(MIMALLOC_SO) $(ICON_FILES) $(KEYMAPS_SRC) $(PYTHON_STAMP) $(CA_CERTS_STAMP) $(CJK_FONT_STAMP) $(TEST_TLS_STAMP)
 	python3 toolchain/mkvfs.py -o $@ --size-mb 768 --inodes 16384 \
 		--file /sbin/init=$(USER_INIT_ELF) \
 		--file /sbin/launchd=$(USER_LAUNCHD_ELF) \
@@ -1249,6 +1284,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) $(USER_DIR)/bundles/Lens.app/Info toolchai
 		--file /Applications/Lens.app/Info=$(USER_DIR)/bundles/Lens.app/Info \
 		--file /Applications/Lens.app/bin/vlens=$(USER_VLENS_ELF) \
 		--file /usr/bin/vopen=$(USER_VOPEN_ELF) \
+		--file /usr/bin/vnotify=$(USER_VNOTIFY_ELF) \
 		--file /usr/vos/bin/visor_test=$(USER_VISOR_TEST_ELF) \
 		--file /usr/vos/bin/kit_test=$(USER_KIT_TEST_ELF) \
 		--file /usr/vos/bin/ui_test=$(USER_UI_TEST_ELF) \
@@ -1341,6 +1377,8 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) $(USER_DIR)/bundles/Lens.app/Info toolchai
 		--file /usr/vos/bin/anim_test=$(USER_ANIM_TEST_ELF) \
 		--file /usr/vos/bin/text_test=$(USER_TEXT_TEST_ELF) \
 		--file /usr/vos/bin/https_test=$(USER_HTTPS_TEST_ELF) \
+		--file /usr/vos/bin/ws_test=$(USER_WS_TEST_ELF) \
+		$(BF2_DISK_FILES) \
 		--tree /usr/share/vos/test-tls=build/test-tls \
 		--file /usr/share/vos/test-tls/serve.py=$(USER_DIR)/share/test-tls/serve.py \
 		--file /usr/vos/bin/vector_test=$(USER_VECTOR_TEST_ELF) \

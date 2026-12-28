@@ -375,6 +375,12 @@ class Window {
     // The menu bar, the Dock, and menus show a blurred copy of what is behind them
     func frosted() -> bool { return !this.normal() && this.alpha; }
 
+    // Panels drawn as a rounded glass card
+    func card() -> bool {
+        return this.role == proto.ROLE_DOCK || this.role == proto.ROLE_MENU || this.role == proto.ROLE_LENS ||
+               this.role == proto.ROLE_NOTIFICATION;
+    }
+
     // Screen pixels per buffer pixel: buffers drawn for a lower scale than the screen's are
     // enlarged, so programs that know nothing of scales keep their size
     func factor() -> int {
@@ -514,6 +520,14 @@ class Window {
 }
 
 // One session's windows. Only the active session's are on screen; vsession switches sessions.
+// s cut to at most n bytes, not inside a UTF-8 sequence
+func cut_text(s: string, n: int) -> string {
+    if (s.len() <= n) { return s; }
+    let end = n;
+    while (end > 0 && (int(s[end]) & 0xc0) == 0x80) { end -= 1; }
+    return s.substr(0, end);
+}
+
 class Desk {
     let stack: vector<Window>;      // normal windows, bottom to top
     let panels: vector<Window>;     // the menu bar, the Dock, menus, and greeters, above them
@@ -1394,6 +1408,12 @@ class Server {
                         p.client.send(new proto.Message(proto.DISPLAY, proto.MEMORY_LOW).arg(level).arg(avail).arg(total).arg(pid).arg(rss).text(name));
                     }
                 }
+            } else if (r.opcode == proto.NOTIFY) {
+                let app = r.next_text();
+                let title = r.next_text();
+                let body = r.next_text();
+                if (r.bad) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad notification"); return; }
+                this.notify(c, cut_text(app, 64), cut_text(title, 200), cut_text(body, 2000));
             } else if (r.opcode == proto.START_DRAG) {
                 let wid = r.next_int();
                 let actions = r.next_int();
@@ -1503,7 +1523,7 @@ class Server {
             this.announce(win);
         } else if (r.opcode == proto.WINDOW_SET_ROLE) {
             let role = r.next_int();
-            if (r.bad || role < proto.ROLE_NORMAL || role > proto.ROLE_LENS) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad role"); return; }
+            if (r.bad || role < proto.ROLE_NORMAL || role > proto.ROLE_NOTIFICATION) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad role"); return; }
             if (role == proto.ROLE_GREETER && c.uid != 0) { c.error(obj, proto.ERR_INVALID_REQUEST, "only root shows a greeter"); return; }
             if (win.mapped) { c.error(obj, proto.ERR_INVALID_REQUEST, "the role must be set before the window is shown"); return; }
             win.role = role;
@@ -1522,7 +1542,10 @@ class Server {
         } else if (r.opcode == proto.WINDOW_MOVE) {
             let x = r.next_int();
             let y = r.next_int();
-            if (r.bad || (win.role != proto.ROLE_MENU && win.role != proto.ROLE_LENS)) { c.error(obj, proto.ERR_INVALID_REQUEST, "only menus and lenses move themselves"); return; }
+            if (r.bad || (win.role != proto.ROLE_MENU && win.role != proto.ROLE_LENS && win.role != proto.ROLE_NOTIFICATION)) {
+                c.error(obj, proto.ERR_INVALID_REQUEST, "only menus, lenses and notifications move themselves");
+                return;
+            }
             if (win.mapped) { this.add_damage(win.bounds()); }
             win.x = x;
             win.y = y;
@@ -1817,9 +1840,12 @@ class Server {
                 }
                 this.announce(win);
             } else {
-                if (win.role == proto.ROLE_LENS) {
-                    win.x = this.work.x + max(0, (this.work.w - win.width) / 2);
-                    win.y = this.work.y + max(0, (this.work.h - win.height) / 2);
+                if (win.role == proto.ROLE_LENS || win.role == proto.ROLE_NOTIFICATION) {
+                    if (win.role == proto.ROLE_LENS) {
+                        win.x = this.work.x + max(0, (this.work.w - win.width) / 2);
+                        win.y = this.work.y + max(0, (this.work.h - win.height) / 2);
+                    }
+                    // Below the menus and the greeter
                     let pos = d.panels.len();
                     for (let i = 0; i < d.panels.len(); i += 1) {
                         if (d.panels[i].role == proto.ROLE_MENU || d.panels[i].role == proto.ROLE_GREETER) {
@@ -1856,6 +1882,10 @@ class Server {
         } else if (win.role == proto.ROLE_LENS) {
             win.x = max(0, min(win.x, max(0, this.width - win.width)));
             win.y = max(this.work.y, min(win.y, max(this.work.y, this.height - win.height)));
+        } else if (win.role == proto.ROLE_NOTIFICATION) {
+            // It may stand out past the right edge while it slides in or out
+            win.x = max(0, min(win.x, this.width));
+            win.y = max(0, min(win.y, max(0, this.height - win.height)));
         } else if (win.role == proto.ROLE_MENU_BAR || win.role == proto.ROLE_GREETER) {
             win.x = 0;
             win.y = 0;
@@ -1885,6 +1915,31 @@ class Server {
     }
 
     // ---- minimizing, zooming, and the window list ----
+
+    // ---- notifications ----
+
+    // Passes a NOTIFY on to the shell of the sender's session; root's, and those of a user whose
+    // session has no shell, go to the shown session's
+    func notify(c: Client, app: string, title: string, body: string) {
+        let m = new proto.Message(proto.DISPLAY, proto.NOTIFICATION).arg(c.uid).arg(c.pid).text(app).text(title).text(body);
+        let sent = false;
+        if (c.uid != 0) {
+            for p in this.desk.panels {
+                if (p.role == proto.ROLE_MENU_BAR && p.client.uid == c.uid) { p.client.send(m); sent = true; }
+            }
+            for uid in this.desks {
+                if (this.desks[uid] == this.desk) { continue; }
+                for p in this.desks[uid].panels {
+                    if (p.role == proto.ROLE_MENU_BAR && p.client.uid == c.uid) { p.client.send(m); sent = true; }
+                }
+            }
+        }
+        if (!sent) {
+            for p in this.desk.panels {
+                if (p.role == proto.ROLE_MENU_BAR) { p.client.send(m); }
+            }
+        }
+    }
 
     // ---- sessions ----
 
@@ -3759,11 +3814,11 @@ class Server {
             let x0, y0, x1, y1, corner_r = this.glass_box(p);
             if (x1 <= x0 || y1 <= y0) { continue; }
             let card = 0;
-            if (p.role == proto.ROLE_DOCK || p.role == proto.ROLE_MENU || p.role == proto.ROLE_LENS) { card = 1; }
+            if (p.card()) { card = 1; }
             let menubar = 0;
             if (p.role == proto.ROLE_MENU_BAR) { menubar = 1; }
             let bevel = 20 * k;
-            if (p.role == proto.ROLE_MENU) { bevel = 12 * k; }
+            if (p.role == proto.ROLE_MENU || p.role == proto.ROLE_NOTIFICATION) { bevel = 12 * k; }
             unsafe {
                 gc_add_glass(i32(x0), i32(y0), i32(x1), i32(y1), corner_r, i32(bevel), i32(k), i32(card),
                              i32(this.glass_level), i32(menubar));
@@ -4195,6 +4250,8 @@ class Server {
             r_want = f64(plate_h) * 0.30 * 1.8;
         } else if (p.role == proto.ROLE_MENU) {
             r_want = 8.0 * 1.8 * f64(k);
+        } else if (p.role == proto.ROLE_NOTIFICATION) {
+            r_want = 14.0 * 1.8 * f64(k);
         } else if (p.role == proto.ROLE_LENS) {
             r_want = 36.0 * 1.8 * f64(k);
         }
@@ -4216,7 +4273,7 @@ class Server {
         let h = this.height;
         let o = o_in;
 
-        let is_card = (p.role == proto.ROLE_DOCK || p.role == proto.ROLE_MENU || p.role == proto.ROLE_LENS);
+        let is_card = p.card();
         let left_x, top_y, right_x_excl, bot_y_excl, corner_r = this.glass_box(p);
         let x0f = f64(left_x);
         let x1f = f64(right_x_excl);
@@ -4377,7 +4434,7 @@ class Server {
         }
 
         let bevel_i = 20 * k;
-        if (p.role == proto.ROLE_MENU) { bevel_i = 12 * k; }
+        if (p.role == proto.ROLE_MENU || p.role == proto.ROLE_NOTIFICATION) { bevel_i = 12 * k; }
         let bevel_f = f64(bevel_i);
         let inv_bezel = 1.0 / max(1.0, bevel_f);
         let rim_w = 1.6 * f64(k);

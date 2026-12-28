@@ -38,6 +38,8 @@ pub const CLOSE_TOPLEVEL = 16;  // toplevel handle: asks that window to close (i
 pub const TRACE = 18;           // mode (1 start, 0 stop), path: frame tracing (root only), see "Frame trace"
 pub const MEMORY_PRESSURE = 17; // level (1 low, 2 critical), available KiB, total KiB, pid, its KiB, its name:
                                 // memory runs low (root only, from vsession); passed on as MEMORY_LOW
+pub const NOTIFY = 19;          // app name, title, body: a notification, passed on as NOTIFICATION to the
+                                // shell of the sender's session
 
 // Display events
 pub const WELCOME = 0;          // version, screen width, screen height, scale (screen pixels per point)
@@ -51,6 +53,8 @@ pub const DESKTOP_BUTTON = 7;   // button, pressed, x, y (screen pixels): a pres
                                 // clients that show a menu bar (for the desktop's context menu)
 pub const MEMORY_LOW = 8;       // as MEMORY_PRESSURE: to the clients that show a menu bar in the shown session,
                                 // which offer to close the program using the most memory
+pub const NOTIFICATION = 9;     // uid, pid, app name, title, body: a NOTIFY, to the clients that show a menu
+                                // bar in the sender's session (the shown one for root's)
 
 // State bits of TOPLEVEL
 pub const TOPLEVEL_FOCUSED = 1;
@@ -96,6 +100,8 @@ pub const ROLE_GREETER = 3;     // the login and lock screen: the whole screen, 
 pub const ROLE_MENU = 4;        // a menu over everything, placed with WINDOW_MOVE; CLOSE when the
                                 // user clicks elsewhere or presses Escape
 pub const ROLE_LENS = 5;        // a draggable borderless Liquid Glass floating window
+pub const ROLE_NOTIFICATION = 6; // a notification banner over the windows, placed with WINDOW_MOVE (it may
+                                 // stand out past the right edge, to slide in); never takes the keyboard
 
 // Cursor shapes
 pub const CURSOR_ARROW = 0;

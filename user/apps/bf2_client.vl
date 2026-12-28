@@ -1,0 +1,83 @@
+// Talks to a Betterfly2 gateway over TLS + WebSocket with the generated Protobuf types:
+// signs up (an existing account is fine), logs in, and asks for its own user info.
+//
+//     bf2_client wss://host:54342/ws ca.pem server_name account password
+
+import os;
+import websocket;
+import data_forwarding.df_interface_pb;
+import data_forwarding.request_pb;
+import data_forwarding.response_pb;
+
+func ask(ws: websocket.Conn, req: df_interface_pb.RequestMessage) -> (df_interface_pb.ResponseMessage, error) {
+    try ws.send_binary(req.encode());
+    while (true) {
+        let m = try ws.receive();
+        if (m.kind == websocket.CLOSE) { return nil, error(f"closed: {m.close_code} {m.data}"); }
+        let rsp = new df_interface_pb.ResponseMessage();
+        try rsp.decode(m.data);
+        // Pushes that are not the answer (such as server notices) are shown and skipped
+        if (rsp.server != nil) {
+            println("[bf2] server:", rsp.server.server_msg);
+            continue;
+        }
+        return rsp, nil;
+    }
+    return nil, nil;
+}
+
+func run(args: vector<string>) -> error {
+    let opts = new websocket.Options();
+    opts.ca_file = args[2];
+    opts.server_name = args[3];
+    let ws = try websocket.dial(args[1], opts);
+    println(f"[bf2] connected, TLS {ws.conn.protocol()}");
+
+    let signup = new df_interface_pb.RequestMessage();
+    signup.signup = new request_pb.SignupReq();
+    signup.signup.account = args[4];
+    signup.signup.password = args[5];
+    signup.signup.user_name = "vOS test";
+    let s = try ask(ws, signup);
+    if (s.signup == nil) { return error(f"signup: answer {s.payload_case()}"); }
+    let sr = s.signup.result;
+    if (sr != response_pb.SignupResult.SIGNUP_OK && sr != response_pb.SignupResult.ACCOUNT_EXIST) {
+        return error(f"signup failed: {int(sr)}");
+    }
+    println(f"[bf2] signup result {int(sr)}");
+
+    let login = new df_interface_pb.RequestMessage();
+    login.login = new request_pb.LoginReq();
+    login.login.account = args[4];
+    login.login.password = args[5];
+    let l = try ask(ws, login);
+    if (l.login == nil) { return error(f"login: answer {l.payload_case()}"); }
+    if (l.login.result != response_pb.LoginResult.LOGIN_OK) { return error(f"login failed: {int(l.login.result)}"); }
+    println(f"[bf2] logged in as user {l.login.user_id}, jwt {l.login.jwt.len()} bytes");
+
+    let q = new df_interface_pb.RequestMessage();
+    q.jwt = l.login.jwt;
+    q.query_user = new request_pb.QueryUser();
+    q.query_user.from_user_id = l.login.user_id;
+    q.query_user.to_query_user_id = l.login.user_id;
+    let u = try ask(ws, q);
+    if (u.user_info == nil) { return error(f"query_user: answer {u.payload_case()}"); }
+    println(f"[bf2] user info: id {u.user_info.user_id} account {u.user_info.account} name {u.user_info.name}");
+    if (u.user_info.account != args[4]) { return error("query_user: wrong account"); }
+    try ws.close(1000, "");
+    return nil;
+}
+
+func main() {
+    let args = os.args();
+    if (args.len() != 6) {
+        eprintln("usage: bf2_client URL CA_FILE SERVER_NAME ACCOUNT PASSWORD");
+        os.exit(2);
+    }
+    let err = run(args);
+    if (err != nil) {
+        println("[TEST] bf2_client: FAIL", err.message());
+        os.exit(1);
+    }
+    println("[TEST] bf2_client: PASS");
+}

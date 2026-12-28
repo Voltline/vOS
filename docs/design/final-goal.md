@@ -85,9 +85,14 @@ Phase 31 (graphics performance, [graphics-performance.md](graphics-performance.m
   - Events for the input method: preedit with its cursor, commit, and delete the text around the cursor.
   - A candidate window role placed at the cursor.
 - **Clients:** Visor's text fields, vterm and vedit support the protocol.
+- **Framework: fcitx5** (decided 2026-12-28), so that Vime on vOS and Vime on Linux are the same engine.
+  - Port fcitx5's core (libFcitx5Core, Utils and Config) to vOS. Its addons are shared objects, which vOS's dynamic loader already handles for Python.
+  - A vOS frontend addon, in C++. It speaks the window server's text-input protocol above, in place of fcitx5's Wayland, X11 and D-Bus frontends.
+  - The candidate window and the Settings pane stay vOS's own, drawn with Visor. The addon passes candidates and the input panel's state to them. fcitx5's classic UI is not ported.
+  - To check at the start: fcitx5's event loop (sd-event or libuv; libuv is the one to use), whether it can be built without D-Bus, and its other dependencies (fmt, json-c, libxkbcommon and expat).
 - **Engine, in two steps:**
-  1. Chinese through librime's C API first. librime's dependencies are boost, leveldb, marisa, OpenCC and yaml-cpp, all C++.
-  2. Then the whole Vime Engine through its C interface (VimeABI), with azooKey for Japanese. This needs Swift's static musl SDK ported to vOS. If that port turns out too large, the Japanese and Korean sessions get a C++ or vLang path instead. VimeML models run on the C++ NEON runtime from the Android client.
+  1. Chinese through fcitx5-rime, the existing fcitx5 addon over librime. librime's dependencies are boost, leveldb, marisa, OpenCC and yaml-cpp, all C++.
+  2. Then the whole Vime Engine as an fcitx5 engine addon over its C interface (VimeABI), with azooKey for Japanese. The same addon builds on Linux, which gives a Linux Vime. This needs Swift's static musl SDK ported to vOS. If that port turns out too large, the Japanese and Korean sessions get a C++ or vLang path instead. VimeML models run on the C++ NEON runtime from the Android client.
 - **Settings:** a Settings pane for input sources, and a menu bar switcher.
 - **Acceptance:**
   - Full pinyin and nine-key with sentence input, romaji to kana-kanji, and Korean, in every first-party text field.
@@ -99,7 +104,19 @@ Phase 31 (graphics performance, [graphics-performance.md](graphics-performance.m
 - **Protobuf:** a `protoc` plugin that generates vLang.
 - **Desktop:** notifications in vshell.
 - **Acceptance:** a vLang program talks to a Betterfly2 server over TLS and WebSocket with the generated Protobuf types.
-- **Status (2026-12-28): started.** vLang has `tls` (TLS 1.2/1.3 client over OpenSSL 3: system CA store or a given CA file, host name and IP checks, ALPN, timeouts, plain TCP through the same interface) and `http` (HTTP/1.1 client: any method, Content-Length, chunked and read-to-close bodies, redirects), as built-in source modules over `runtime/vlang_tls.c` (vLang 984ce17). On vOS the runtime is built against the sysroot's OpenSSL, and programs that import them link `-lssl -lcrypto`. `https_test` in the `python` smoke group fetches from a Python HTTPS server in the guest that uses a test CA made at build time (`toolchain/make_test_tls.sh`), and checks TLS 1.3, a chunked body, and that an IP address the certificate does not name, or a CA it was not given, is refused. Still to do: WebSocket, the protoc plugin, and notifications in vshell.
+- **Status (2026-12-28): done.** vLang (vLang 984ce17 and later) has these built-in modules:
+  - `tls`: TLS 1.2 and 1.3 over OpenSSL 3, with CA and host name checks, ALPN, a server name override, and timeouts.
+  - `http`: an HTTP/1.1 client.
+  - `websocket`: ws:// and wss:// clients, with fragments, automatic pongs, subprotocols, and 64-bit lengths.
+  - `protobuf`: the binary format.
+
+  `protoc-gen-vlang` generates a class for each message and an enum for each enum. It handles oneofs, maps, packed repeated fields, `optional`, and imports across files. It checks against protoc in both directions, and it compiles all 15 of Betterfly2's protos (14,600 lines).
+
+  Notifications: display request `NOTIFY` and the `ROLE_NOTIFICATION` banner in vshell, plus the `vnotify` command (docs/display-protocol.md).
+
+  The `python` smoke group runs `ws_test` (wss and Protobuf against serve.py in the guest). The `gui` group checks a `vnotify` banner.
+
+  Acceptance: `bf2_client` (built with `BF2_PROTO_DIR`, docs/networking.md) ran in vOS under QEMU against a Betterfly2 server on the host. Over TLS 1.3 and WebSocket it signed up, logged in, and fetched its user info with the JWT, all through the generated types.
 
 ### Phase 36: The Betterfly client
 

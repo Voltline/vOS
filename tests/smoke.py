@@ -1178,7 +1178,32 @@ def memory_alert(_port: int) -> str:
     at = _screen_until(lambda at: not any(at(x, y) == accent for x in range(0, 1280, 6) for y in range(26, 760, 6)))
     gone = not any(at(x, y) == accent for x in range(0, 1280, 6) for y in range(26, 760, 6))
     return ("sleep 1; kill -0 $V 2>/dev/null && echo MEMALERT=alive || echo MEMALERT=closed" + (",gone" if gone else ",shown")
-            + "; kill %1; wait; echo WSEND\n")
+            + "; vnotify --app Smoke 'Build finished' 'All 42 checks passed'; echo NOTE\"\"SENT\n")
+
+
+def notification_check(_port: int) -> str:
+    """vshell's notification banner: vnotify's banner slides in at the top right under the menu bar
+    (its app tile is the accent blue), and a click on it sends it away. With VOS_SMOKE_SHOTS set,
+    the screen with the banner is kept there as banner.ppm."""
+    accent = "2f6fe0"
+
+    def tile(at):
+        return sum(at(x, y) == accent for x in range(900, 1280, 2) for y in range(26, 140, 2))
+    at = _screen_until(lambda at: tile(at) > 200)
+    time.sleep(0.6)     # done sliding
+    at = _screen_until(lambda at: tile(at) > 200)
+    shown = tile(at)
+    keep = os.environ.get("VOS_SMOKE_SHOTS")
+    if keep and shown > 200:
+        shutil.copy(os.path.join(os.path.dirname(QMP_PATH), "ws.ppm"), os.path.join(keep, "banner.ppm"))
+    qmp(_pointer(1098, 77))
+    time.sleep(0.3)
+    qmp(_button(True))
+    time.sleep(0.1)
+    qmp(_button(False))
+    at = _screen_until(lambda at: tile(at) == 0)
+    state = ("shown" if shown > 200 else f"none:{shown}") + ("," + ("gone" if tile(at) == 0 else "stayed"))
+    return f"echo BANNER={state}; kill %1; wait; echo WSEND\n"
 
 
 WS_HELLO = [  # A C client built in vOS against <vos_display.h> and libvosdisplay.a
@@ -1254,6 +1279,7 @@ GUI_COMMANDS = [
                  "timeout 6 testsprite2 --geometry 320x240 --info video; vshell &\n"),
     ("vshell: ready", dock_check),
     ("WS MEMORY-LOW sent", memory_alert),
+    ("NOTESENT", notification_check),
     # dock_check stopped the window server: a fresh one for Visor's example
     (PROMPT, "vdisplay & sleep 2; visor_hello --test; echo VISOR=$((42+$?)); visor_kitdemo --test; visor_todo --test; vprefs --test; kill %1; wait\n"),
     ("visor_kitdemo: ready", kit_shot),
@@ -1286,6 +1312,7 @@ GUI_REQUIRED = ["DISPLAY_TRACED", "[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[T
                 "SDL driver=vosdisplay window=400x300 display=1280x800", "SDLWIN=42",
                 "INFO: Video driver: vosdisplay", "GREETER=2vos", "vshell: ready", "vclock: ready", "DOCK=minimized,restored", "MENU=opened,closed",
                 "vshell: memory alert 2 sleep", "MEMALERT=closed,gone",
+                "vshell: notification from Smoke: Build finished", "BANNER=shown,gone",
                 "visor_hello: ready", "VISOR=42", "visor_kitdemo: vos, Wi-Fi off, volume 60%, saved 0", "KITSHOT=ok", "visor_todo: 2 items (milk, eggs), 1 done, draft ''", "TODOSHOT=ok", "vprefs: 13 panes, built true, 'scroll' finds 2, current password 'abc'", "PREFSSHOT=ok", "vview: Sample 480x320 (cap)", "vview: actual size",
                 "WSEND"]
 GUI_GROUPS = {"gui"}
@@ -1698,11 +1725,12 @@ PYTHON_COMMANDS = [
     (PROMPT, "kill $(cat /tmp/pyhf.pid) 2>/dev/null || true; wait 2>/dev/null || true; rm -rf /tmp/pyhf /tmp/pyhf.pid /tmp/pyhf.log\n"),
     # vLang's tls and http modules against a Python HTTPS server with a test CA (Phase 35)
     (PROMPT, "T=/usr/share/vos/test-tls; python3 $T/serve.py 8443 $T/cert.pem $T/key.pem >/tmp/tls-serve.log 2>&1 & "
-             "TPID=$!; https_test 8443 $T/ca.pem; echo HTTPS_RC=$?; kill $TPID 2>/dev/null || true; wait 2>/dev/null || true\n"),
+             "TPID=$!; https_test 8443 $T/ca.pem; echo HTTPS_RC=$?; ws_test 8443 $T/ca.pem; echo WS_RC=$?; "
+             "kill $TPID 2>/dev/null || true; wait 2>/dev/null || true\n"),
     (PROMPT, "exit\n"),
 ]
 PYTHON_REQUIRED = ["Python 3.13.", "PY_MODS=OK", "PY_HTTP=OK", "PY_PIP_INSTALL=OK", "PY_PIP_IMPORT=OK", "PY_HARNESS=OK", "PY_HOSTFWD=OK",
-                   "[TEST] https_test: PASS", "HTTPS_RC=0"]
+                   "[TEST] https_test: PASS", "HTTPS_RC=0", "[TEST] ws_test: PASS", "WS_RC=0"]
 
 GROUPS = {
     "core": [(in_vsh(CORE_COMMANDS), CORE_REQUIRED), (in_vsh(PERSIST_COMMANDS), PERSIST_REQUIRED)],

@@ -84,6 +84,7 @@ The arguments follow:
 | 16 | `CLOSE_TOPLEVEL` | toplevel handle: the window gets `CLOSE`, as from its close button (for docks) |
 | 17 | `MEMORY_PRESSURE` | level (1 low, 2 critical), available KiB, total KiB, pid, its KiB, its name: memory runs low and pid uses the most (root only: `vsession` sends it); passed on as `MEMORY_LOW` |
 | 18 | `TRACE` | mode (1 starts, clearing the log; 0 stops), path: the frame log; on stop it is written to path when path is not empty (root only). See "Frame trace" |
+| 19 | `NOTIFY` | app name, title, body: a notification, passed on as `NOTIFICATION`. See "Notifications" |
 
 The formats are `XRGB8888` (1) and `ARGB8888` (2, premultiplied alpha, blended over what is behind). The descriptor of `CREATE_BUFFER` must be a memfd sealed with `F_SEAL_SHRINK` and at least `stride * height` bytes long. The seal keeps the server's mapping from losing pages while it reads them.
 
@@ -105,6 +106,7 @@ The formats are `XRGB8888` (1) and `ARGB8888` (2, premultiplied alpha, blended o
 | 6 | `TOPLEVEL_MENUS` | handle, menus (as `SET_MENUS`), to watchers |
 | 7 | `DESKTOP_BUTTON` | button, pressed, x, y (screen pixels): a press on the bare desktop, to the clients with a menu bar window, for the desktop's context menu |
 | 8 | `MEMORY_LOW` | as `MEMORY_PRESSURE`, to the clients with a menu bar window in the shown session |
+| 9 | `NOTIFICATION` | uid, pid, app name, title, body: a client's `NOTIFY`, to the clients with a menu bar window in its user's session |
 
 The error codes are:
 
@@ -138,7 +140,7 @@ The error codes are:
 | 8 | `SET_CURSOR` | shape over the content: arrow 0, text 1, hand 2, none 3 |
 | 9 | `MINIMIZE` | |
 | 10 | `SET_SCALE` | pixels per point the buffers are drawn at, 1 to 4 (1 at first) |
-| 11 | `MOVE` | x, y on the screen, in pixels: places a menu (role 4 only) |
+| 11 | `MOVE` | x, y on the screen, in pixels: places a menu, lens or notification (roles 4, 5 and 6) |
 | 12 | `SET_MENUS` | the program's menus for the menu bar: one item per line, "menu title TAB item label TAB item id"; the label "-" is a separator |
 | 13 | `SET_ANCHOR` | parent window id, rel_x, rel_y (pixels relative to parent content origin): anchors a menu (role 4 only), flipping/clamping away from screen edges and bars |
 | 14 | `SET_STYLE` | flags, before the window is first shown. Full-size content 1: the content fills the whole frame, title bar included; the server draws only the close, minimize, and zoom buttons over its top strip, and no title. Configure sizes are then the frame's size. |
@@ -261,6 +263,12 @@ A window with the menu role is a pop-up menu. It goes over everything, where `MO
 Watchers (`WATCH_WINDOWS`) get `TOPLEVEL_MENUS` (event 6: handle, menus) after `TOPLEVEL` for windows that set menus. `vshell` shows the focused window's menus after its name on the menu bar, opens them as menu windows, and sends `MENU_ACTION` for the item chosen. `vterm` has Shell (New Window) and Edit (Copy, Paste) menus.
 
 The menu bar, the Dock, and menus with translucent buffers are frosted: the server blurs what is behind them before laying them over it. It works out the blur at a quarter of the resolution (an eighth at scale 2) with three box blurs each way, and enlarges it bilinearly. A frosted window is drawn again whole whenever anything behind it changes.
+
+## Notifications
+
+A client sends `NOTIFY` (display request 19: app name, title, body) to show a notification; the server cuts the name to 64 bytes, the title to 200 and the body to 2000, at UTF-8 boundaries, and passes it on as `NOTIFICATION` (display event 9, with the sender's uid and pid first) to the clients with a menu bar window in the sender's session. Root's notifications, and those of a user whose session has no menu bar, go to the shown session's. From vLang, `conn.notify(app, title, body)`; from the shell, `vnotify [--app NAME] TITLE [BODY]`.
+
+`vshell` shows each as a banner at the top right, under the menu bar: a window with `ROLE_NOTIFICATION = 6`, which goes over the normal windows and lenses but under menus and the greeter, is placed with `MOVE` (it may stand out past the right edge, so it can slide in), is frosted like a menu with 14-point corners, and never takes the keyboard. A banner slides in from the right, stays 5 seconds (while the pointer is over it, until two seconds after it leaves), and slides out; a click dismisses it. Up to three show at once, newest at the bottom; a fourth sends the oldest away, and the rest move up. Under Reduce Motion they appear and go without sliding.
 
 `ROLE_LENS = 5` is a draggable, borderless floating panel that uses the same Liquid Glass material pipeline as the Dock. Left-button drags move it smoothly across the desktop, right-button presses are delivered to the client (for context menus), transparent corner pixels pass clicks through, and it takes keyboard focus when clicked so `Esc` or `q` can close it.
 

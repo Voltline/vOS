@@ -1,0 +1,41 @@
+// vnotify: shows a notification on the desktop, for scripts.
+//
+//     vnotify [--app NAME] TITLE [BODY]
+//
+// The shell of your session (vshell) puts up a banner at the top right of the screen. Programs
+// call display.Connection.notify() for the same.
+
+import os;
+import display;
+
+func main() {
+    let args = os.args();
+    let app = "vnotify";
+    let words = vector<string>();
+    for (let i = 1; i < args.len(); i += 1) {
+        if (args[i] == "--app" && i + 1 < args.len()) {
+            app = args[i + 1];
+            i += 1;
+        } else {
+            words.push(args[i]);
+        }
+    }
+    if (words.len() < 1 || words.len() > 2) {
+        eprintln("usage: vnotify [--app NAME] TITLE [BODY]");
+        os.exit(2);
+    }
+    let body = "";
+    if (words.len() == 2) { body = words[1]; }
+    let conn, err = display.connect();
+    if (err != nil) {
+        eprintln("vnotify:", err.message());
+        os.exit(1);
+    }
+    let nerr = conn.notify(app, words[0], body);
+    // A round trip: the window server has passed it on before we go
+    if (nerr == nil) { nerr = conn.roundtrip(); }
+    if (nerr != nil) {
+        eprintln("vnotify:", nerr.message());
+        os.exit(1);
+    }
+}

@@ -1,0 +1,75 @@
+// ws_test: WebSocket over TLS with generated Protobuf types, against serve.py's /ws in the guest.
+//
+//     ws_test <port> <ca.pem>
+//
+// Sends chat.proto Hellos (one large enough for a 64-bit frame length) and checks the Replies,
+// that the server's ping was answered, and the close handshake.
+
+import os;
+import std;
+import websocket;
+import chat_pb;
+
+func fail(msg: string) {
+    println("[TEST] ws_test: FAIL", msg);
+    os.exit(1);
+}
+
+func main() {
+    let args = os.args();
+    if (args.len() != 3) {
+        eprintln("usage: ws_test <port> <ca.pem>");
+        os.exit(2);
+    }
+    let opts = new websocket.Options();
+    opts.ca_file = args[2];
+    let url = f"wss://localhost:{args[1]}/ws";
+    // serve.py may still be starting
+    let ws: websocket.Conn = nil;
+    for (let i = 0; i < 50; i += 1) {
+        let c, err = websocket.dial(url, opts);
+        if (err == nil) { ws = c; break; }
+        if (!err.message().contains("connect to")) { fail(f"dial: {err.message()}"); }
+        std.sleep_ms(100);
+    }
+    if (ws == nil) { fail("serve.py did not start"); }
+    println(f"ws_test: connected over {ws.conn.protocol()}");
+
+    let hello = new chat_pb.Hello();
+    hello.name = "vOS";
+    hello.seq = 41;
+    hello.nums.push(-1);
+    hello.nums.push(2);
+    let err = ws.send_binary(hello.encode());
+    if (err != nil) { fail(f"send: {err.message()}"); }
+    let m, rerr = ws.receive();
+    if (rerr != nil) { fail(f"receive: {rerr.message()}"); }
+    if (m.kind != websocket.BINARY) { fail(f"message kind {m.kind}"); }
+    let r = new chat_pb.Reply();
+    let derr = r.decode(m.data);
+    if (derr != nil) { fail(f"decode: {derr.message()}"); }
+    println(f"ws_test: reply \"{r.text}\" sum {r.sum}");
+    // The server's ping came before this reply, so receive() answered it: the next reply says so
+    if (r.text != "hello vOS #41" || r.sum != i64(42)) { fail("wrong reply"); }
+
+    // A large one, and the enum
+    let big = new chat_pb.Hello();
+    big.name = string(vector<byte>(70000, 'x').span());
+    big.seq = 5000000000;
+    big.kind = chat_pb.Hello_Kind.LOUD;
+    for (let i = 0; i < 1000; i += 1) { big.nums.push(i); }
+    err = ws.send_binary(big.encode());
+    if (err != nil) { fail(f"send: {err.message()}"); }
+    let m2, rerr2 = ws.receive();
+    if (rerr2 != nil) { fail(f"receive: {rerr2.message()}"); }
+    let r2 = new chat_pb.Reply();
+    let _ = r2.decode(m2.data);
+    if (r2.sum != i64(5000000000 + 499500) || !r2.text.contains("#5000000000 (PONG)") || r2.text.len() < 70000) {
+        fail(f"wrong large reply: sum {r2.sum}, {r2.text.len()} bytes");
+    }
+    println(f"ws_test: large reply sum {r2.sum}, {r2.text.len()} bytes");
+
+    err = ws.close(1000, "done");
+    if (err != nil) { fail(f"close: {err.message()}"); }
+    println("[TEST] ws_test: PASS");
+}
