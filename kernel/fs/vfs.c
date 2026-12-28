@@ -726,9 +726,14 @@ static int cache_load(struct vnode *vn, size_t index, uint8_t **out)
     return 0;
 }
 
+// Pages `index`..`index + count` of `vn`, each referenced, 0 where there is none. The caller
+// faults in one of them and reads the rest if they are there (fault-around), so a page that could
+// not be allocated has to be reported whichever page it is: out of memory is not "no such page",
+// and the caller must reclaim rather than send SIGBUS.
 int vfs_get_pages(struct vnode *vn, size_t index, size_t count, paddr_t *out)
 {
     int first_err = 0;
+    bool no_memory = false;
     vfs_mutex_lock(&vn->lock);
     for (size_t i = 0; i < count; i++) {
         int err = -ENXIO;
@@ -747,9 +752,10 @@ int vfs_get_pages(struct vnode *vn, size_t index, size_t count, paddr_t *out)
             }
         }
         first_err = i == 0 ? err : first_err;
+        no_memory = no_memory || err == -ENOMEM;
     }
     vfs_mutex_unlock(&vn->lock);
-    return first_err;
+    return no_memory ? -ENOMEM : first_err;
 }
 
 void vfs_mark_page_dirty(struct vnode *vn, size_t index)
