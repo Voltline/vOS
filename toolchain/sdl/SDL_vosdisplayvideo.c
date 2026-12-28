@@ -19,6 +19,7 @@
 #ifdef SDL_VIDEO_DRIVER_VOSDISPLAY
 
 #include <errno.h>
+#include <time.h>
 #include <vos_display.h>
 
 #include "SDL_video.h"
@@ -215,11 +216,19 @@ static int VOSDISPLAY_CreateWindowFramebuffer(_THIS, SDL_Window *window, Uint32 
 
 static void VOSDISPLAY_HandleEvent(_THIS, const vd_event *e);
 
+static int64_t VOSDISPLAY_NowNs(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
 static int VOSDISPLAY_UpdateWindowFramebuffer(_THIS, SDL_Window *window, const SDL_Rect *rects, int numrects)
 {
     VOSDISPLAY_Data *data = (VOSDISPLAY_Data *)_this->driverdata;
     vd_window *w = (vd_window *)window->driverdata;
-    Uint32 deadline;
+    int64_t busy_deadline_ns, target_ns, now;
+    int got_frame = 0;
     vd_event ev;
     int i;
 
@@ -232,13 +241,29 @@ static int VOSDISPLAY_UpdateWindowFramebuffer(_THIS, SDL_Window *window, const S
     if (vd_present(w) < 0) {
         return SDL_SetError("vosdisplay: present failed: %s", strerror(errno));
     }
-    /* Wait for the server to take the frame, handing SDL the events that arrive meanwhile.
-       Handling them may destroy the window, so look it up again each time. */
-    deadline = SDL_GetTicks() + 100;
-    while (window->driverdata == w && vd_busy(w)) {
-        int left = (int)(deadline - SDL_GetTicks());
+    /* Pace to the server's frame clock (DONE) while waiting for the buffer to be released.
+       Handling events may destroy the window, so look it up again each time. */
+    now = VOSDISPLAY_NowNs();
+    busy_deadline_ns = now + 100000000LL;
+    target_ns = vd_next_frame_ns(data->conn);
+    if (target_ns > now + 50000000LL) {
+        target_ns = now + 50000000LL;
+    }
+    while (window->driverdata == w) {
+        int busy = vd_busy(w);
+        int64_t cur = VOSDISPLAY_NowNs();
+        int64_t deadline = busy ? busy_deadline_ns : target_ns;
+        int left;
+        if (!busy && (got_frame || cur >= target_ns)) {
+            break;
+        }
+        left = (int)((deadline - cur + 999999LL) / 1000000LL);
         if (left <= 0 || vd_next_event(data->conn, &ev, left) <= 0) {
             break;
+        }
+        if (ev.type == VD_FRAME && ev.window == w) {
+            got_frame = 1;
+            continue;
         }
         VOSDISPLAY_HandleEvent(_this, &ev);
     }

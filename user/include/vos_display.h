@@ -63,6 +63,7 @@ typedef struct vd_event {
     int dx, dy;
     int focused;
     uint32_t time;
+    uint32_t period_us, next_frame_us; // VD_FRAME: server frame period and time until next frame
     int action, actions, count, accepted;   // drag and drop
     const char *mime;
     const char *text;
@@ -120,6 +121,10 @@ int vd_present(vd_window *w);
 // True while the server still holds the last presented frame (a later vd_present() then waits
 // for it). Programs that draw as fast as they can wait for it to clear, through vd_next_event().
 int vd_busy(vd_window *w);
+// Server frame clock (monotonic ns) updated from extended VD_FRAME (DONE) arguments.
+// Before the first DONE, assumes 60 Hz (16666667 ns period).
+int64_t vd_next_frame_ns(vd_connection *c);
+int64_t vd_frame_period_ns(vd_connection *c);
 
 // Drag and drop. vd_start_drag() is called while the left button pressed on w is held, once the
 // pointer moved a few pixels: it offers n types (mimes[i] with data[i] of lengths[i] bytes) and

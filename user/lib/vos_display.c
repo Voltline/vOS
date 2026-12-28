@@ -59,8 +59,17 @@ struct vd_connection {
     vd_event *queue;
     int head, count, cap;
     int failed;
+    int64_t frame_period_ns;
+    int64_t frame_due_ns;
     char *owned[2];     // strings of the event vd_next_event() last returned
 };
+
+static int64_t now_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
 
 struct message {
     uint8_t data[MAX_MESSAGE];
@@ -279,6 +288,19 @@ static int handle_message(vd_connection *c, const uint8_t *data, size_t n, int *
         w->frame_id = 0;
         ev.type = VD_FRAME;
         ev.time = (uint32_t)arg(data, size, &pos);
+        if (pos + 8 <= size) {
+            int32_t period_us = arg(data, size, &pos);
+            int32_t next_us = arg(data, size, &pos);
+            if (period_us > 0) {
+                if (next_us < 0) {
+                    next_us = 0;
+                }
+                ev.period_us = (uint32_t)period_us;
+                ev.next_frame_us = (uint32_t)next_us;
+                c->frame_period_ns = (int64_t)period_us * 1000LL;
+                c->frame_due_ns = now_ns() + (int64_t)next_us * 1000LL;
+            }
+        }
         push_event(c, &ev);
         return 0;
     }
@@ -707,6 +729,28 @@ int vd_present(vd_window *w)
 int vd_busy(vd_window *w)
 {
     return w->busy || w->waiting;
+}
+
+int64_t vd_frame_period_ns(vd_connection *c)
+{
+    if (!c || c->frame_period_ns <= 0) {
+        return 16666667LL;
+    }
+    return c->frame_period_ns;
+}
+
+int64_t vd_next_frame_ns(vd_connection *c)
+{
+    int64_t now = now_ns();
+    if (!c || c->frame_period_ns <= 0) {
+        return now + 16666667LL;
+    }
+    int64_t period = c->frame_period_ns;
+    int64_t due = c->frame_due_ns;
+    if (due < now) {
+        due += ((now - due) / period + 1LL) * period;
+    }
+    return due;
 }
 
 static int64_t now_ms(void)
