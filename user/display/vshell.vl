@@ -105,6 +105,15 @@ const BANNER_GAP = 10;
 const BANNER_MARGIN = 12;
 const BANNER_SECONDS = 5.0;
 const BANNER_MAX = 3;
+// The notification centre: the notifications of this session, newest first, in a menu under the
+// clock (a click on the clock opens it, a click elsewhere or Escape closes it)
+const CENTRE_W = 360;
+const CENTRE_HEAD = 36;         // its heading: "Notifications" and Clear All
+const CENTRE_ROW = 70;
+const CENTRE_EMPTY = 52;
+const CENTRE_ICON = 32;
+const CENTRE_KEEP = 50;         // the most it keeps
+const CENTRE_CLEAR = -2;        // the hover index of Clear All
 const ALERT_H = 164;
 const ALERT_BTN_H = 26;
 const ALERT_NONE = -1;
@@ -169,6 +178,15 @@ func kick(sp: anim.Spring, delta: f64) {
     sp.value = sp.value + delta;
     if (sp.reduce_motion) { sp.snap(sp.target); return; }
     sp.settled = false;
+}
+
+// A notification, as the centre keeps it
+class Note {
+    let app: string;
+    let title: string;
+    let body: string;
+    let at_s: f64;              // when it came, on the monotonic clock
+    let wall: int;              // and on the wall clock (std.time())
 }
 
 // A notification banner, at the top right under the menu bar: it slides in from the right edge,
@@ -254,6 +272,13 @@ class Shell {
     let alert_hot: int;
     let alert_down: int;            // the button pressed, until its release
     let banners: vector<Banner>;    // the notifications on screen, top first
+    let notes: vector<Note>;        // the notification centre's, oldest first
+    let unread: bool;               // some came since the centre was last opened: a dot by the clock
+    let centre: display.Window;     // the open centre, else nil
+    let centre_h: int;
+    let centre_hover: int;          // the row under the pointer, CENTRE_CLEAR, or -1
+    let centre_top: int;            // how many of the newest rows are scrolled past
+    let clock_x: int;               // where the clock starts in the menu bar, in points
     // Context menus: one at a time, of a Dock icon or of the desktop
     let ctx: menu.ContextMenu;
     let ctx_item: Item;             // the Dock item it is about, nil for the desktop's
@@ -406,17 +431,17 @@ class Shell {
         item.command = command;
         item.pinned = pinned;
         item.removing = false;
-        item.scale = new_spring(1.0, anim.spring_dock(), 0.005, 0.02, rm);
-        item.slide = new_spring(0.0, anim.spring_smooth(), 0.25, 1.0, rm);
-        item.slide_y = new_spring(0.0, anim.spring_smooth(), 0.25, 1.0, rm);
+        item.scale = new_spring(1.0, anim.spring_track(), 0.005, 0.02, rm);
+        item.slide = new_spring(0.0, anim.spring_settle(), 0.25, 1.0, rm);
+        item.slide_y = new_spring(0.0, anim.spring_settle(), 0.25, 1.0, rm);
         // At start-up icons are simply there; later ones grow into the Dock
         // (under Reduce Motion they do not grow, but still fade in)
         let start = 1.0;
         if (this.started && !rm) { start = 0.0; }
         let fade_start = 1.0;
         if (this.started) { fade_start = 0.0; }
-        item.presence = new_spring(start, anim.spring_smooth(), 0.01, 0.05, rm);
-        item.fade = new_spring(fade_start, anim.spring_smooth(), 0.01, 0.05, rm).fade();
+        item.presence = new_spring(start, anim.spring_settle(), 0.01, 0.05, rm);
+        item.fade = new_spring(fade_start, anim.spring_settle(), 0.01, 0.05, rm).fade();
         item.presence.set_target(1.0);
         item.fade.set_target(1.0);
         return item;
@@ -991,6 +1016,14 @@ class Shell {
             this.ctx.on_motion(x, y);
             return nil;
         }
+        if (this.centre != nil && win == this.centre.id) {
+            let at = this.centre_at(x / k, y / k);
+            if (at != this.centre_hover) {
+                this.centre_hover = at;
+                return this.draw_centre();
+            }
+            return nil;
+        }
         if (this.alert != nil && win == this.alert.id) {
             let hot = this.alert_button_at(x / k, y / k);
             if (hot != this.alert_hot) {
@@ -1323,12 +1356,179 @@ class Shell {
         return lines;
     }
 
+    // ---- the notification centre ----
+
+    func open_centre() -> error {
+        this.close_popup();
+        if (this.ctx.is_open()) { this.ctx.close(); this.ctx_item = nil; }
+        this.unread = false;
+        this.centre_top = 0;
+        this.centre_hover = -1;
+        let k = this.conn.scale;
+        let p = try this.conn.create_window(CENTRE_W * k, this.centre_height() * k, "Notification Centre");
+        try p.set_role(proto.ROLE_MENU);
+        try p.set_alpha(true);
+        try p.set_scale(k);
+        try p.move((this.conn.width / k - CENTRE_W - 6) * k, (BAR_H + 4) * k);
+        this.centre = p;
+        this.centre_h = this.centre_height();
+        try this.draw_centre();
+        return this.draw_bar();
+    }
+
+    func close_centre() {
+        if (this.centre == nil) { return; }
+        let _ = this.centre.destroy();
+        this.centre = nil;
+        this.centre_hover = -1;
+    }
+
+    // How many rows fit under the heading
+    func centre_rows_max() -> int {
+        let room = this.conn.height / this.conn.scale - BAR_H - 4 - CENTRE_HEAD - 12 - 96;
+        return max(1, room / CENTRE_ROW);
+    }
+
+    func centre_height() -> int {
+        if (this.notes.len() == 0) { return CENTRE_HEAD + CENTRE_EMPTY; }
+        return CENTRE_HEAD + min(this.notes.len(), this.centre_rows_max()) * CENTRE_ROW + 6;
+    }
+
+    // After notes came or went: the centre's new height, and drawn again
+    func layout_centre() -> error {
+        if (this.centre == nil) { return nil; }
+        let rows = this.centre_rows_max();
+        this.centre_top = max(0, min(this.centre_top, this.notes.len() - rows));
+        let h = this.centre_height();
+        if (h != this.centre_h) {
+            let k = this.conn.scale;
+            try this.centre.resize(CENTRE_W * k, h * k);
+            this.centre_h = h;
+        }
+        return this.draw_centre();
+    }
+
+    // The note shown in row i (newest first, after the scrolled-past ones)
+    func centre_note(i: int) -> int { return this.notes.len() - 1 - this.centre_top - i; }
+
+    // What is at (x, y) in points: a row, CENTRE_CLEAR, or -1
+    func centre_at(x: int, y: int) -> int {
+        if (x < 0 || x >= CENTRE_W || y < 0) { return -1; }
+        if (y < CENTRE_HEAD) {
+            if (this.notes.len() > 0 && x >= CENTRE_W - 90) { return CENTRE_CLEAR; }
+            return -1;
+        }
+        let i = (y - CENTRE_HEAD) / CENTRE_ROW;
+        let shown = min(this.notes.len() - this.centre_top, this.centre_rows_max());
+        if (i < shown) { return i; }
+        return -1;
+    }
+
+    // How long ago, for a row: "now", "5m ago", "2h ago", else the time of day
+    func ago(n: Note) -> string {
+        let s = int(this.now_s() - n.at_s);
+        if (s < 60) { return "now"; }
+        if (s < 3600) { return f"{s / 60}m ago"; }
+        if (s < 6 * 3600) { return f"{s / 3600}h ago"; }
+        return std.format_time(n.wall, "%H:%M");
+    }
+
+    // The centre (Lucid): a menu's plate and veil, a heading, and a row a notification with the
+    // app's icon, its name and how long ago, the title and a line of text. The row under the
+    // pointer has a wash with the inner corner; a click on it clears it.
+    func draw_centre() -> error {
+        let w = CENTRE_W;
+        let h = this.centre_h;
+        let k = this.conn.scale;
+        let c = this.canvas_on(this.centre, w, h);
+        let ink = INK;
+        let grey = u32(0x5c5c66);
+        let r = theme.CORNER_OUTER;
+        if (this.dark) {
+            c.round_rect(0, 0, w, h, r, u32(0xffffff), 30);
+            c.round_rect(1, 1, w - 2, h - 2, theme.concentric(r, 1.0), u32(0x222226), 200);
+            ink = u32(0xf2f2f5);
+            grey = u32(0xb4b4bc);
+        } else {
+            c.round_rect(0, 0, w, h, r, u32(0x000000), 28);
+            c.round_rect(1, 1, w - 2, h - 2, theme.concentric(r, 1.0), u32(0xf6f6f8), 214);
+        }
+        let hy = (CENTRE_HEAD - c.line_height(this.bold)) / 2 + 2;
+        let _ = c.text(this.bold, 14, hy, ink, 255, "Notifications");
+        if (this.notes.len() > 0) {
+            let label = "Clear All";
+            let lw = c.text_width(this.sans, label);
+            let lx = w - 14 - lw;
+            if (this.centre_hover == CENTRE_CLEAR) {
+                c.round_rect(lx - 8, hy - 3, lw + 16, c.line_height(this.sans) + 6, theme.CAPSULE, ACCENT, 40);
+            }
+            let _ = c.text(this.sans, lx, hy, ACCENT, 255, label);
+        } else {
+            let e = "No Notifications";
+            let _ = c.text(this.sans, (w - c.text_width(this.sans, e)) / 2, CENTRE_HEAD + (CENTRE_EMPTY - 10 - c.line_height(this.sans)) / 2, grey, 255, e);
+        }
+        let shown = min(this.notes.len() - this.centre_top, this.centre_rows_max());
+        for (let i = 0; i < shown; i += 1) {
+            let n = this.notes[this.centre_note(i)];
+            let y = CENTRE_HEAD + i * CENTRE_ROW;
+            if (i > 0) { c.round_rect(14, y, w - 28, 1, 0.0, u32(0x000000), 30); }
+            if (i == this.centre_hover) {
+                c.round_rect(5, y + 2, w - 10, CENTRE_ROW - 4, theme.CORNER_INNER, ink, 20);
+            }
+            let path = vicon.find(n.app, "");
+            let ic: vicon.Icon = nil;
+            if (path.len() > 0) { ic = this.vicons.icon(path); }
+            if (ic != nil) {
+                ic.draw(c.px, c.w, c.h, f64(12 * k), f64((y + 10) * k), f64(CENTRE_ICON * k), this.dark);
+            } else {
+                let side = f64(CENTRE_ICON) * 824.0 / 1024.0;
+                let at = int(f64(CENTRE_ICON) * 100.0 / 1024.0 + 0.5);
+                c.round_rect(12 + at, y + 10 + at, int(side), int(side), theme.icon_corner(side), ACCENT, 255);
+            }
+            let tx = 12 + CENTRE_ICON + 10;
+            let tw = w - tx - 14;
+            let when = this.ago(n);
+            let ww = c.text_width(this.sans, when);
+            let _ = c.text(this.sans, w - 14 - ww, y + 8, grey, 255, when);
+            let _ = c.text(this.sans, tx, y + 8, grey, 255, this.fit(c, this.sans, this.app_label(n.app), tw - ww - 8));
+            let _ = c.text(this.bold, tx, y + 26, ink, 255, this.fit(c, this.bold, n.title, tw));
+            let _ = c.text(this.sans, tx, y + 44, ink, 230, this.fit(c, this.sans, n.body.replace("\n", " "), tw));
+        }
+        if (!c.borrowed) { this.centre.pixels().span().copy_from(c.px.span()); }
+        return this.centre.present();
+    }
+
+    func centre_click(x: int, y: int) -> error {
+        let at = this.centre_at(x, y);
+        if (at == CENTRE_CLEAR) {
+            this.notes = vector<Note>();
+            this.centre_hover = -1;
+            return this.layout_centre();
+        }
+        if (at >= 0) {
+            this.notes.erase(this.centre_note(at));
+            this.centre_hover = this.centre_at(x, y);
+            return this.layout_centre();
+        }
+        return nil;
+    }
+
     // ---- notification banners ----
 
     func now_s() -> f64 { return f64(sys.monotonic_ns()) * 1e-9; }
 
     func show_notification(app: string, title: string, body: string) -> error {
         println(f"vshell: notification from {app}: {title}");
+        let n = new Note();
+        n.app = app;
+        n.title = title;
+        n.body = body;
+        n.at_s = this.now_s();
+        n.wall = std.time();
+        this.notes.push(n);
+        if (this.notes.len() > CENTRE_KEEP) { this.notes.erase(0); }
+        if (this.centre != nil) { try this.layout_centre(); }
+        else if (!this.unread) { this.unread = true; try this.draw_bar(); }
         // The oldest of a full stack goes to make room
         let staying = 0;
         for b in this.banners { if (!b.leaving) { staying += 1; } }
@@ -1344,9 +1544,9 @@ class Shell {
         b.body = body;
         b.shown_s = this.now_s();
         let off = f64(BANNER_W + BANNER_MARGIN);
-        b.slide = new_spring(off, anim.spring_smooth(), 0.25, 4.0, this.reduce_motion);
+        b.slide = new_spring(off, anim.spring_settle(), 0.25, 4.0, this.reduce_motion);
         b.slide.set_target(0.0);
-        b.y = new_spring(f64(this.banner_slot(this.banners.len())), anim.spring_smooth(), 0.25, 4.0, this.reduce_motion);
+        b.y = new_spring(f64(this.banner_slot(this.banners.len())), anim.spring_settle(), 0.25, 4.0, this.reduce_motion);
         b.win = try this.conn.create_window(BANNER_W * k, BANNER_H * k, "Notification");
         try b.win.set_role(proto.ROLE_NOTIFICATION);
         try b.win.set_alpha(true);
@@ -1596,7 +1796,13 @@ class Shell {
         let now = std.time();
         this.minute = now / 60;
         let clock = std.format_time(now, "%a %b %e  %H:%M");
-        let _ = c.text(this.sans, w - 14 - c.text_width(this.sans, clock), ty, INK, 255, clock);
+        this.clock_x = w - 14 - c.text_width(this.sans, clock);
+        if (this.centre != nil) {
+            c.round_rect(this.clock_x - 8, 3, w - this.clock_x - 6 + 8, BAR_H - 6, theme.CAPSULE, u32(0x000000), 36);
+        }
+        let _ = c.text(this.sans, this.clock_x, ty, INK, 255, clock);
+        // Notifications came that the centre has not shown yet
+        if (this.unread && this.centre == nil) { c.disc(f64(this.clock_x - 9), f64(BAR_H) / 2.0, 3.0, ACCENT, 255); }
         if (!c.borrowed) { this.bar.pixels().span().copy_from(c.px.span()); }
         return this.bar.present();
     }
@@ -1790,6 +1996,7 @@ class Shell {
                         // The window server closes menus on a click elsewhere or Escape
                         if (this.ctx.owns(win)) { this.ctx.close(); this.ctx_item = nil; this.dock_dirty = true; }
                         if (this.popup != nil && win == this.popup.id) { this.close_popup(); bar_dirty = true; }
+                        if (this.centre != nil && win == this.centre.id) { this.close_centre(); bar_dirty = true; }
                         if (this.about != nil && win == this.about.id) {
                             let _ = this.about.destroy();
                             this.about = nil;
@@ -1835,6 +2042,10 @@ class Shell {
                             this.hover = -1;
                             try this.draw_popup();
                         }
+                        if (this.centre != nil && win == this.centre.id && this.centre_hover != -1) {
+                            this.centre_hover = -1;
+                            try this.draw_centre();
+                        }
                     }
                     case PointerButton(win, button, pressed, x, y) {
                         let k = this.conn.scale;
@@ -1865,6 +2076,11 @@ class Shell {
                         if (win == this.bar.id && button == proto.BTN_LEFT && pressed) {
                             let i = this.menu_at(x / k);
                             if (i >= 0) { try this.open_popup(i); }
+                            else if (x / k >= this.clock_x - 14) { try this.open_centre(); }
+                        }
+                        if (this.centre != nil && win == this.centre.id) {
+                            if (button == proto.BTN_LEFT && !pressed) { try this.centre_click(x / k, y / k); }
+                            continue;
                         }
                         if (this.popup != nil && win == this.popup.id && button == proto.BTN_LEFT && !pressed) {
                             try this.choose(this.popup_item(x / k, y / k));
@@ -1891,6 +2107,12 @@ class Shell {
                         }
                     }
                     case Scroll(win, _, dy) {
+                        if (this.centre != nil && win == this.centre.id && dy != 0) {
+                            let rows = this.centre_rows_max();
+                            let top = max(0, min(this.centre_top + dy, this.notes.len() - rows));
+                            if (top != this.centre_top) { this.centre_top = top; try this.draw_centre(); }
+                            continue;
+                        }
                         if (win == this.dock.id && dy != 0 && !this.dragging) {
                             this.apply_dock_size(this.dock_size + dy * 4, true);
                             this.update_dock_targets();

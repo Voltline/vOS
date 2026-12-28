@@ -1183,7 +1183,8 @@ def memory_alert(_port: int) -> str:
 
 def notification_check(_port: int) -> str:
     """vshell's notification banner: vnotify's banner slides in at the top right under the menu bar
-    (its title and text are in the ink colour), and a click on it sends it away. With
+    (its title and text are in the ink colour), and a click on it sends it away. A click on the
+    clock opens the notification centre, which lists it; Escape closes the centre. With
     VOS_SMOKE_SHOTS set, the screen with the banner is kept there as banner.ppm."""
     ink = "1a1a1e"
 
@@ -1203,6 +1204,20 @@ def notification_check(_port: int) -> str:
     qmp(_button(False))
     at = _screen_until(lambda at: tile(at) == 0)
     state = ("shown" if shown > 40 else f"none:{shown}") + ("," + ("gone" if tile(at) == 0 else "stayed"))
+    # The notification centre, under the clock, still has it; Escape closes the centre
+    qmp(_pointer(1200, 12))
+    time.sleep(0.3)
+    qmp(_button(True))
+    time.sleep(0.1)
+    qmp(_button(False))
+    at = _screen_until(lambda at: tile(at) > 40)
+    listed = tile(at) > 40
+    if keep and listed:
+        shutil.copy(os.path.join(os.path.dirname(QMP_PATH), "ws.ppm"), os.path.join(keep, "centre.ppm"))
+    _chord("esc")
+    at = _screen_until(lambda at: tile(at) == 0)
+    state += ",centre" if listed else ",nocentre"
+    state += ",closed" if tile(at) == 0 else ",open"
     return f"echo BANNER={state}; kill %1; wait; echo WSEND\n"
 
 
@@ -1312,7 +1327,7 @@ GUI_REQUIRED = ["DISPLAY_TRACED", "[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[T
                 "SDL driver=vosdisplay window=400x300 display=1280x800", "SDLWIN=42",
                 "INFO: Video driver: vosdisplay", "GREETER=2vos", "vshell: ready", "vclock: ready", "DOCK=minimized,restored", "MENU=opened,closed",
                 "vshell: memory alert 2 sleep", "MEMALERT=closed,gone",
-                "vshell: notification from Smoke: Build finished", "BANNER=shown,gone",
+                "vshell: notification from Smoke: Build finished", "BANNER=shown,gone,centre,closed",
                 "visor_hello: ready", "VISOR=42", "visor_kitdemo: vos, Wi-Fi off, volume 60%, saved 0", "KITSHOT=ok", "visor_todo: 2 items (milk, eggs), 1 done, draft ''", "TODOSHOT=ok", "vprefs: 13 panes, built true, 'scroll' finds 2, current password 'abc'", "PREFSSHOT=ok", "vview: Sample 480x320 (cap)", "vview: actual size",
                 "WSEND"]
 GUI_GROUPS = {"gui"}

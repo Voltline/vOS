@@ -35,7 +35,17 @@ Vime's sky gradient and glow stay in Vime. Vime is an app; vOS is the system the
 5. **The system is neutral.** The greys carry no hue. Glass only blurs and bends what is behind it. It adds no colour, no saturation boost, no colour fringes and no coloured or graded light; it has one even neutral rim at most. Colour comes only from the accent, the status colours and the user's content and wallpaper.
 6. **One accent.** It marks what can be clicked and what is chosen. The default is Vime blue. The others come from Vime's sweep, plus green, teal and graphite. Status colours always come with an icon or a word.
 7. **Text must fit.** A control is sized from its longest label. A segmented control gives every segment the widest name plus 12 on each side. If that is too wide, it becomes a pop-up button. Labels and buttons have no full stops.
-8. **Motion.** Use Vime's five springs: snap, settle, pop, float and draw. Under Reduce Motion, movement becomes a short fade.
+8. **Motion.** Use Vime's five motions, named in `anim.vl` (and as `kit.SNAP` and so on in Visor). Under Reduce Motion, movement becomes a short fade.
+
+   | Motion | Curve | Used for |
+   |---|---|---|
+   | snap | spring, response 0.30 s, damping 0.86 | selection marks, switches, thumbs, a chosen picture growing, scrolling |
+   | settle | spring, 0.45 s, 0.86 | things changing place or state: banners, the Dock's icons sliding, rows coming in |
+   | pop | spring, 0.35 s, 0.55 (overshoots) | small things popping in: badges, a dropped icon |
+   | float | spring, 1.15 s, 1.0 | large things moving far |
+   | draw | ease-out over 0.38 s (`DRAW_S`) | strokes drawing themselves, and the cross-fades of logging in, locking and switching users, which must end at a known time |
+
+   What follows the pointer, such as the Dock's magnification, is not a motion but lags it a little (`spring_track`). Fades are not movement: something appearing or going where it is takes `theme.FADE_QUICK_MS` (120 ms, a menu or a hover) or `theme.FADE_MS` (200 ms). Typing shows at once: a password dot is there whole in the next frame.
 
 ## Controls
 
@@ -44,6 +54,7 @@ Vime's sky gradient and glow stay in Vime. Vime is an app; vOS is the system the
 - **Pop-up button.** A 28 pt capsule. The chevrons sit on an accent circle 4 inside its round end.
 - **Buttons and fields.** Capsules. A field's text starts 12 in. A focused field has a 2 pt accent ring, with the field concentric inside it.
 - **Sidebar.** The flat symbol tiles from before, with tints per pane and corners on the icon curve. The chosen row is a wash of the accent with `CORNER_INNER`, and its title stays in the text colour.
+- **Notification centre.** A click on the clock opens it, a menu 360 wide under the right end of the menu bar with a menu's plate and veil. It lists this session's notifications, newest first: the app's 32 pt icon, its name and how long ago, the title in bold and a line of text. The row under the pointer has a wash with the inner corner, and a click clears it; Clear All clears them all. A blue dot left of the clock means notifications came since the centre was last open.
 - **Notification banner.** 360 wide. The app's own `.vicon` is 44 pt, 8 in from the top left. The app's display name is not upper-cased, with "now" on the right, the title in bold and two lines of text. The corner is concentric with the icon's tile.
 
 ## Fonts
@@ -57,7 +68,6 @@ Chosen by the user from rendered sheets:
 
 Fonts that were tried and turned down: Inter, Geist (letters squashed), IBM Plex Sans (weak at small sizes), Noto Sans CJK (too tall), Resource Han Rounded (too wide, unclear at small sizes), WenQuanYi Micro Hei (no bold), JetBrains Mono.
 
-## Not done yet
+## Chinese text
 
-- A notification centre: banners have to be reviewable after they leave.
-- Vime's springs as named curves in `anim.vl`. The motion tokens in `theme.vl` are still durations.
+Punctuation that the Latin and Chinese fonts both have (curly quotes, the middle dot, dashes and the ellipsis) takes the Chinese font's shapes in Chinese text, with its full-width forms (`fwid`), and the Latin font's shapes elsewhere. Which it is goes by the characters around it, and a closing quote follows its opening one, so a pair always matches (`vd_font_file.c`).

@@ -797,7 +797,7 @@ func start() -> error {
     ed.prompt_text = "";
     ed.dragging = false;
     ed.drop_mime = "";
-    ed.drop_fade = new anim.Spring(0.0, anim.spring_smooth());
+    ed.drop_fade = new anim.Spring(0.0, anim.spring_settle());
     ed.drop_fade.set_eps(0.01, 0.05);
     ed.new_doc();
     if (open_path.len() > 0) { ed.load_file(open_path); }
@@ -806,7 +806,7 @@ func start() -> error {
     try ed.draw();
     println("vedit: ready");
 
-    let scroll_anim = new anim.Spring(0.0, anim.spring_snappy());
+    let scroll_anim = new anim.Spring(0.0, anim.spring_snap());
     scroll_anim.set_eps(0.5, 1.0);
     let clock = new display.FrameClock();
     let ctx = new menu.ContextMenu(conn, ed.sans);

@@ -221,11 +221,12 @@ pub const ROW_HEIGHT = 32;      // a grouped settings row
 pub const CONTROL_HEIGHT = 24;  // a button or field
 pub const SIDEBAR_WIDTH = 220;
 
-// ---- motion, in milliseconds ----
+// ---- motion ----
+// What moves uses one of the five curves in anim.vl (snap, settle, pop, float and draw). These
+// are only for fades, which are not movement: something appearing or going where it is.
 
-pub const QUICK_MS = 120;       // hovers, small state changes
-pub const STANDARD_MS = 240;    // menus, sheets, view changes
-pub const EMPHASIZED_MS = 400;  // login, lock, user switching
+pub const FADE_QUICK_MS = 120;  // a menu or a hover appearing
+pub const FADE_MS = 200;        // a window's contents changing, a sheet's backdrop
 pub const REDUCED_MS = 160;     // the cross-fade that replaces movement under Reduce Motion
 
 // How long a transition of `ms` takes when Reduce Motion is on: movement becomes a short fade

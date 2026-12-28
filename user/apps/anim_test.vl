@@ -36,7 +36,7 @@ func main() {
     if (p_over > 100.05) { fail("overdamped spring overshot"); }
 
     // 2. Interruptible retargeting preserves instantaneous velocity & position
-    let s = new anim.Spring(0.0, anim.spring_smooth());
+    let s = new anim.Spring(0.0, anim.spring_settle());
     s.set_target(100.0);
     for (let i = 0; i < 6; i += 1) { let _ = s.step(1.0 / 60.0); }
     let pos_before = s.value;
@@ -66,13 +66,13 @@ func main() {
     if (r < 180 || r > 195) { fail("mix_color_linear midpoint out of range"); }
 
     // 5. Reduce motion snaps immediately
-    let rm = new anim.Spring(0.0, anim.spring_bouncy());
+    let rm = new anim.Spring(0.0, anim.spring_pop());
     rm.reduce_motion = true;
     rm.set_target(42.0);
     if (!rm.settled || fabs(rm.value - 42.0) > 1e-9) { fail("reduce_motion did not snap"); }
 
     // 6. Under Reduce Motion a fade goes to its target in a straight line over REDUCED_S
-    let fd = new anim.Spring(0.0, anim.spring_smooth()).fade();
+    let fd = new anim.Spring(0.0, anim.spring_settle()).fade();
     fd.reduce_motion = true;
     fd.set_target(1.0);
     if (fd.settled) { fail("reduce_motion fade settled at once"); }
@@ -84,8 +84,8 @@ func main() {
     if (!fd.settled || fd.value != 1.0) { fail("reduce_motion fade did not end"); }
 
     // 7. A spring in pixels settles within a quarter pixel, in fewer steps than one in units
-    let px = new anim.Spring(0.0, anim.spring_snappy()).pixels();
-    let un = new anim.Spring(0.0, anim.spring_snappy());
+    let px = new anim.Spring(0.0, anim.spring_snap()).pixels();
+    let un = new anim.Spring(0.0, anim.spring_snap());
     px.set_target(400.0);
     un.set_target(400.0);
     let npx = 0;

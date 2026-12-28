@@ -64,16 +64,25 @@ pub func spring_response(response: f64, damping_fraction: f64) -> SpringSpec {
     );
 }
 
-pub func spring_snappy() -> SpringSpec { return spring_response(0.22, 0.88); }
-pub func spring_smooth() -> SpringSpec { return spring_response(0.30, 1.00); }
-pub func spring_bouncy() -> SpringSpec { return spring_response(0.36, 0.68); }
-pub func spring_dock() -> SpringSpec { return spring_response(0.18, 0.82); }
-// Something appearing at once and settling (the login screen's password dots)
-pub func spring_appear() -> SpringSpec { return spring_response(0.10, 0.90); }
-// A change of emphasis (the chosen user's picture growing)
-pub func spring_focus() -> SpringSpec { return spring_response(0.20, 0.92); }
-// A slow fade with no overshoot (a dropped item's picture fading out)
-pub func spring_fade() -> SpringSpec { return spring_response(0.40, 1.00); }
+// ---- Lucid's motion: Vime's five curves (docs/design/lucid.md, "Motion") ----
+// Every animation on the desktop uses one of these, so the same kind of change moves the same
+// way everywhere.
+
+// Selection marks, switches, segment thumbs, a chosen picture growing, a scroll catching up
+pub func spring_snap() -> SpringSpec { return spring_response(0.30, 0.86); }
+// Things changing place or state: cards, rows coming in, banners, the Dock's icons sliding
+pub func spring_settle() -> SpringSpec { return spring_response(0.45, 0.86); }
+// Small things popping in, with a little overshoot: badges, a dropped icon
+pub func spring_pop() -> SpringSpec { return spring_response(0.35, 0.55); }
+// Large things moving far, with no overshoot
+pub func spring_float() -> SpringSpec { return spring_response(1.15, 1.00); }
+// Strokes drawing themselves, and the cross-fades of logging in, locking and switching users:
+// an ease-out over DRAW_S, for changes that must end at a known time
+pub const DRAW_S: f64 = 0.38;
+pub func draw_curve() -> CubicBezier { return bezier(0.0, 0.0, 0.58, 1.0); }
+
+// Not a motion but a filter: what follows the pointer (the Dock's magnification) lags it a little
+pub func spring_track() -> SpringSpec { return spring_response(0.18, 0.82); }
 
 // The shared motion rules, used by vdisplay, Visor, vgreeter and vshell:
 // - A spring of a value from 0 to 1 (opacity, progress) settles when it is within 0.001 of its

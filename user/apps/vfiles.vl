@@ -1731,7 +1731,7 @@ func start() -> error {
         println("vfiles: ready");
     }
 
-    let scroll_anim = new anim.Spring(0.0, anim.spring_snappy());
+    let scroll_anim = new anim.Spring(0.0, anim.spring_snap());
     scroll_anim.set_eps(0.5, 1.0);
     let clock = new display.FrameClock();
     let ctx = new menu.ContextMenu(conn, fm.sans);

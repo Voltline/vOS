@@ -210,6 +210,8 @@ static int render_file(vd_font *f, vd_glyph *g)
     return render_gid(d->faces[fi].face, index, g);
 }
 
+static int is_shared_punct(uint32_t cp);
+
 static int shape_run(vd_font_data *d, int face_idx, const char *run, size_t len,
                      uint32_t *pixels, int width, int height, int pen_x, int baseline,
                      uint32_t color, int draw)
@@ -221,7 +223,25 @@ static int shape_run(vd_font_data *d, int face_idx, const char *run, size_t len,
     hb_buffer_reset(buf);
     hb_buffer_add_utf8(buf, run, (int)len, 0, (int)len);
     hb_buffer_guess_segment_properties(buf);
-    hb_shape(d->faces[face_idx].hb, buf, NULL, 0);
+    // In a Chinese face, the shared punctuation (is_shared_punct) is here because it is in
+    // Chinese text: it takes the face's full-width forms
+    hb_feature_t features[16];
+    unsigned int nfeatures = 0;
+    if (FT_Get_Char_Index(d->faces[face_idx].face, 0x4e00) != 0) {
+        const char *q = run;
+        while (q < run + len && nfeatures < 16) {
+            const char *at = q;
+            uint32_t cp = next_utf8(&q);
+            if (is_shared_punct(cp)) {
+                features[nfeatures].tag = HB_TAG('f', 'w', 'i', 'd');
+                features[nfeatures].value = 1;
+                features[nfeatures].start = (unsigned int)(at - run);
+                features[nfeatures].end = (unsigned int)(q - run);
+                nfeatures++;
+            }
+        }
+    }
+    hb_shape(d->faces[face_idx].hb, buf, nfeatures ? features : NULL, nfeatures);
 
     unsigned int count = 0;
     hb_glyph_info_t *info = hb_buffer_get_glyph_infos(buf, &count);
@@ -245,6 +265,59 @@ static int shape_run(vd_font_data *d, int face_idx, const char *run, size_t len,
     return x;
 }
 
+// Chinese, Japanese and Korean text: ideographs, kana, hangul, CJK punctuation, full-width forms
+static int is_cjk(uint32_t cp)
+{
+    return (cp >= 0x2e80 && cp <= 0x9fff) || (cp >= 0xac00 && cp <= 0xd7af) ||
+           (cp >= 0xf900 && cp <= 0xfaff) || (cp >= 0xfe30 && cp <= 0xfe4f) ||
+           (cp >= 0xff00 && cp <= 0xffef) || (cp >= 0x20000 && cp <= 0x3ffff);
+}
+
+// Punctuation that Latin and Chinese fonts both have, but draw differently: curly quotes, the
+// middle dot, dashes and the ellipsis. In Chinese text they take the Chinese font's shapes, which
+// are full width and centred; elsewhere the font's own.
+static int is_shared_punct(uint32_t cp)
+{
+    switch (cp) {
+    case 0x00b7: case 0x2014: case 0x2015: case 0x2018: case 0x2019: case 0x201c: case 0x201d:
+    case 0x2026: case 0x2e3a: case 0x2e3b:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+// Whether the next character that is neither a space nor shared punctuation is CJK
+static int next_strong_is_cjk(const char *p)
+{
+    while (*p) {
+        uint32_t cp = next_utf8(&p);
+        if (cp == '\n') {
+            return 0;
+        }
+        if (cp == ' ' || cp == '\t' || is_shared_punct(cp)) {
+            continue;
+        }
+        return is_cjk(cp);
+    }
+    return 0;
+}
+
+// The face for cp in Chinese text: the first face that has both it and Chinese, else -1
+static int cjk_face_for(vd_font *f, uint32_t cp)
+{
+    vd_font_data *d = (vd_font_data *)f->source;
+    if (d->defaults_pending) {
+        open_default_fallbacks(f);
+    }
+    for (int i = 0; i < d->nfaces; i++) {
+        if (FT_Get_Char_Index(d->faces[i].face, 0x4e00) != 0 && FT_Get_Char_Index(d->faces[i].face, cp) != 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
 static int shape_text(vd_font *f, uint32_t *pixels, int width, int height, int x, int y,
                       uint32_t color, const char *utf8, int draw)
 {
@@ -257,6 +330,11 @@ static int shape_text(vd_font *f, uint32_t *pixels, int width, int height, int x
     const char *p = utf8;
     const char *run_start = p;
     int run_face = -1;
+    int after_cjk = 0;      // the last character that was not a space or shared punctuation was CJK
+    // A closing quote takes the font of the quote it closes, so a pair always matches: -1 none
+    // open, 0 the open one is in the font's own shape, 1 in the Chinese font's
+    int open_double = -1;
+    int open_single = -1;
 
     while (*p) {
         const char *char_start = p;
@@ -273,9 +351,34 @@ static int shape_text(vd_font *f, uint32_t *pixels, int width, int height, int x
             baseline += f->line_height;
             run_start = p;
             run_face = -1;
+            after_cjk = 0;
+            open_double = -1;
+            open_single = -1;
             continue;
         }
-        int fi = find_face_for_cp(f, cp, NULL);
+        int fi = -1;
+        if (is_shared_punct(cp)) {
+            int chinese = after_cjk || next_strong_is_cjk(p);
+            if (cp == 0x201c) {
+                open_double = chinese;
+            } else if (cp == 0x2018) {
+                open_single = chinese;
+            } else if (cp == 0x201d && open_double >= 0) {
+                chinese = open_double;
+                open_double = -1;
+            } else if (cp == 0x2019 && open_single >= 0) {
+                chinese = open_single;
+                open_single = -1;
+            }
+            if (chinese) {
+                fi = cjk_face_for(f, cp);
+            }
+        } else if (cp != ' ' && cp != '\t') {
+            after_cjk = is_cjk(cp);
+        }
+        if (fi < 0) {
+            fi = find_face_for_cp(f, cp, NULL);
+        }
         if (run_face < 0) {
             run_face = fi;
             run_start = char_start;

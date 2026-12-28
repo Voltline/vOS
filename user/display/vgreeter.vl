@@ -225,7 +225,7 @@ class Greeter {
     func drop_dot(i: int) {
         let d = this.dots[i];
         if (this.reduce_motion) { return; }
-        let g = new anim.Spring(d.value, anim.spring_snappy());
+        let g = new anim.Spring(d.value, anim.spring_snap());
         g.set_target(0.0);
         this.gone.push(g);
         this.gone_at.push(i);
@@ -275,10 +275,9 @@ class Greeter {
         }
         if (ch >= 32 && ch < 127 && this.password.len() < 120) {
             this.password.push(byte(ch));
-            // A dot is there at once, at most of its size, and settles in a tenth of a second:
-            // what is typed must show in the next frame, not grow into it
-            let d = new anim.Spring(0.7, anim.spring_appear());
-            if (this.reduce_motion) { d.snap(1.0); } else { d.set_target(1.0); }
+            // A dot is there at once and whole, as on a Mac: what is typed shows in the next
+            // frame and does not grow into it (only a deleted dot shrinks away)
+            let d = new anim.Spring(1.0, anim.spring_snap());
             this.dots.push(d);
             this.message = "";
             this.caret_since = now_ms();
@@ -347,7 +346,7 @@ class Greeter {
         if (i == this.selected) { want = AVATAR; }
         let name = this.users[i].name;
         if (!this.sizes.contains(name)) {
-            this.sizes[name] = new anim.Spring(f64(want), anim.spring_focus()).pixels();
+            this.sizes[name] = new anim.Spring(f64(want), anim.spring_snap()).pixels();
         }
         let sp = this.sizes[name];
         if (this.reduce_motion) { sp.snap(f64(want)); } else { sp.set_target(f64(want)); }
@@ -506,7 +505,8 @@ class Greeter {
         return this.win.present();
     }
 
-    // Advance every spring, but only redraw a picture when its displayed size changes.
+    // Advance every spring, but only redraw the pictures and names when a picture's displayed
+    // size changes.
     func step() -> int {
         let now = this.win.animation_time();
         let dt = 1.0 / 60.0;
@@ -516,7 +516,7 @@ class Greeter {
         let full = 0;
         let field = 0;
         if (this.intro_t < 1.0) {
-            let dur = f64(theme.EMPHASIZED_MS) / 1000.0 * 1.6;
+            let dur = anim.DRAW_S * 1.7;
             if (this.reduce_motion) { dur = f64(theme.REDUCED_MS) / 1000.0 * 1.25; }
             this.intro_t += dt / dur;
             if (this.intro_t > 1.0) { this.intro_t = 1.0; }
@@ -527,7 +527,8 @@ class Greeter {
             if (!sp.settled) {
                 let before = this.picture_size(sp);
                 let _ = sp.step(dt);
-                if (this.picture_size(sp) != before) { full |= PICTURES; }
+                // The names brighten and dim with the pictures, so they are drawn too
+                if (this.picture_size(sp) != before) { full |= BAND; }
             }
         }
         if (this.shake_t < 1.0) {
@@ -648,9 +649,8 @@ class Greeter {
             if (parts == PICTURES) { continue; }
             let nm = u.full_name;
             let nw = c.text_width(this.name, nm);
-            let tint = 255;
-            if (shown[i] != this.selected) { tint = 170; }
-            tint = int(f64(tint) * ue);
+            // The name brightens with its picture: a change of user is one motion
+            let tint = int((170.0 + 85.0 * grown) * ue);
             let _ = c.text(this.name, int(cx) - nw / 2, ay + AVATAR + 14, u32(WHITE), tint, nm);
         }
 

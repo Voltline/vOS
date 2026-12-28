@@ -170,6 +170,15 @@ func test_animate() {
     width.set(f64(7.0));
     cx.advance(200);
     check(width.peek() == 7.0, f"set() wins over the animation: {width.peek()}");
+    // A spring motion overshoots a little, then settles on its target
+    let b = ui.animate(width, f64(100.0), curve: kit.POP);
+    let most = 0.0;
+    for (let i = 0; i < 120 && !b.finished; i += 1) {
+        cx.advance(16);
+        if (width.peek() > most) { most = width.peek(); }
+    }
+    check(b.finished && width.peek() == 100.0, f"the spring settles: {width.peek()}");
+    check(most > 100.5, f"POP overshoots: {most}");
 }
 
 // Controls at one place bound to other states (pages): syncing the value does not write it into

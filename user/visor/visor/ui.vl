@@ -105,10 +105,11 @@ pub class State<T> {
 
 pub func state<T>(cx: Context, value: T) -> State<T> { return new State<T>(cx, value); }
 
-// Move `value` to `to` over `ms`, a frame at a time, along `curve` (kit.EASE_IN_OUT, ...): what
-// reads it is described again each frame. An animation of the same state already running stops
+// Move `value` to `to`, a frame at a time, along `curve`: one of Lucid's motions (kit.SETTLE, the
+// default, kit.SNAP, kit.POP, kit.FLOAT, kit.DRAW), or a timed curve over `ms`. What reads it is
+// described again each frame. An animation of the same state already running stops
 // where it is and the new one starts from there. set() in between stops it too.
-pub func animate(value: State<f64>, to: f64, ms: int = 250, curve: int = kit.EASE_IN_OUT) -> kit.Animation {
+pub func animate(value: State<f64>, to: f64, ms: int = 250, curve: int = kit.SETTLE) -> kit.Animation {
     let old = value.animation;
     if (old != nil) { old.cancel(); }
     let from = value.peek();

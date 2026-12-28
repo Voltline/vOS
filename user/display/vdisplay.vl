@@ -2039,11 +2039,11 @@ class Server {
             tr.s1 = 1.0;
             tr.curve = anim.ease_in_out();
         } else if (to_login) {
-            tr.dur = theme_s(theme.EMPHASIZED_MS) + 0.05;
+            tr.dur = anim.DRAW_S + 0.05;
             tr.s1 = 0.94;
             tr.curve = anim.ease_in_out();
         } else {
-            tr.dur = theme_s(theme.EMPHASIZED_MS);
+            tr.dur = anim.DRAW_S;
             tr.s1 = 1.06;
             tr.curve = anim.decelerate();
             tr.hold = !this.desk_ready();
@@ -2201,7 +2201,7 @@ class Server {
             if (!p.sliding) { continue; }
             this.add_damage(p.bounds());
             if (p.slide_delay > 0.0) { p.slide_delay -= dt; continue; }
-            p.slide_t += dt / theme_s(theme.EMPHASIZED_MS);
+            p.slide_t += dt / anim.DRAW_S;
             this.place_panel(p);
             if (p.slide_t >= 1.0) {
                 p.sliding = false;
@@ -2913,10 +2913,10 @@ class Server {
             hy = h / 2;
         }
         dnd_build(d, icon, w, h, clamp(hx, 0, w), clamp(hy, 0, h), this.m.scale, this.title_font);
-        d.x = new anim.Spring(f64(this.px), anim.spring_snappy()).pixels();
-        d.y = new anim.Spring(f64(this.py), anim.spring_snappy()).pixels();
-        d.scale = new anim.Spring(0.82, anim.spring_bouncy());
-        d.alpha = new anim.Spring(1.0, anim.spring_fade()).fade();
+        d.x = new anim.Spring(f64(this.px), anim.spring_snap()).pixels();
+        d.y = new anim.Spring(f64(this.py), anim.spring_snap()).pixels();
+        d.scale = new anim.Spring(0.82, anim.spring_pop());
+        d.alpha = new anim.Spring(1.0, anim.spring_settle()).fade();
         for s in [d.x, d.y, d.scale, d.alpha] { s.reduce_motion = this.reduce_motion; }
         d.scale.set_target(1.0);
         d.action = this.dnd_preferred(actions);
@@ -3234,7 +3234,7 @@ class Server {
         g.from = Rect(x: g.to.x + (g.to.w - w) / 2, y: g.to.y + (g.to.h - h) / 2 + 6 * this.m.scale, w: w, h: h);
         g.a0 = 0.0;
         g.a1 = 1.0;
-        g.dur = theme_s(theme.STANDARD_MS) - 0.04;
+        g.dur = theme_s(theme.FADE_MS);
         g.curve = anim.decelerate();
         g.reveal = win;
         win.ghost_hide = true;
@@ -3335,8 +3335,8 @@ class Server {
         sw.ih = pad + box_h + 14 * s + this.title_font.line_height() + pad;
         sw.x = (this.width - sw.iw) / 2;
         sw.y = (this.height - sw.ih) / 2;
-        sw.scale = new anim.Spring(0.94, anim.spring_snappy());
-        sw.alpha = new anim.Spring(0.0, anim.spring_smooth()).fade();
+        sw.scale = new anim.Spring(0.94, anim.spring_snap());
+        sw.alpha = new anim.Spring(0.0, anim.spring_settle()).fade();
         sw.scale.reduce_motion = this.reduce_motion;
         sw.alpha.reduce_motion = this.reduce_motion;
         sw.scale.set_target(1.0);
@@ -3547,7 +3547,7 @@ class Server {
         }
         for p in this.desk.panels {
             if (p.mapped && p.open_t > 0.0 && p.open_t < 1.0) {
-                p.open_t += dt / theme_s(theme.QUICK_MS);
+                p.open_t += dt / theme_s(theme.FADE_QUICK_MS);
                 if (p.open_t >= 1.0) { p.open_t = 1.0; }
                 // A frosted panel fades its content in over a blur that stays as it is
                 if (p.frosted()) {

@@ -139,6 +139,20 @@ pub const LINEAR = 0;
 pub const EASE_OUT = 1;
 pub const EASE_IN_OUT = 2;
 pub const DECELERATE = 3;   // fast, then a long settle
+// Lucid's motions (anim.vl): what moves should use these. The four springs take as long as they
+// take, whatever `ms` says, and DRAW is an ease-out over anim.DRAW_S
+pub const SNAP = 10;
+pub const SETTLE = 11;
+pub const POP = 12;
+pub const FLOAT = 13;
+pub const DRAW = 14;
+
+func spring_of(curve: int) -> anim.SpringSpec {
+    if (curve == SNAP) { return anim.spring_snap(); }
+    if (curve == POP) { return anim.spring_pop(); }
+    if (curve == FLOAT) { return anim.spring_float(); }
+    return anim.spring_settle();
+}
 
 // Progress t (0 to 1) along `curve`
 pub func ease(curve: int, t: f64) -> f64 {
@@ -147,6 +161,7 @@ pub func ease(curve: int, t: f64) -> f64 {
     if (curve == EASE_OUT) { return anim.bezier_eval(anim.ease_out(), t); }
     if (curve == EASE_IN_OUT) { return anim.bezier_eval(anim.ease_in_out(), t); }
     if (curve == DECELERATE) { return anim.bezier_eval(anim.decelerate(), t); }
+    if (curve == DRAW) { return anim.bezier_eval(anim.draw_curve(), t); }
     return t;
 }
 
@@ -158,6 +173,8 @@ pub class Animation {
     let step: func(f64);
     let done: func();
     let finished: bool;
+    let spring: anim.Spring;    // for SNAP, SETTLE, POP and FLOAT: progress is the spring's value
+    let last: f64;              // when it was last stepped, ms
 
     // Stops where it is: no more steps, and `done` is not called
     func cancel() { this.finished = true; }
@@ -181,9 +198,21 @@ pub class Animator {
         let a = new Animation();
         a.start = this.now();
         let d = ms;
+        if (curve == DRAW) { d = int(anim.DRAW_S * 1000.0); }
         if (this.reduce_motion && d > theme.REDUCED_MS) { d = theme.REDUCED_MS; }
         a.duration = f64(max(1, d));
         a.curve = curve;
+        a.last = a.start;
+        if (curve >= SNAP && curve <= FLOAT) {
+            if (this.reduce_motion) {
+                // Movement becomes a short fade
+                a.curve = LINEAR;
+                a.duration = f64(theme.REDUCED_MS);
+            } else {
+                a.spring = new anim.Spring(0.0, spring_of(curve));
+                a.spring.set_target(1.0);
+            }
+        }
         a.step = step;
         this.running.push(a);
         step(0.0);
@@ -209,7 +238,15 @@ pub class Animator {
             if (a.finished) { continue; }
             let x = (t - a.start) / a.duration;
             if (x > 1.0) { x = 1.0; }
-            a.step(ease(a.curve, x));
+            if (a.spring != nil) {
+                let _ = a.spring.step((t - a.last) / 1000.0);
+                a.last = t;
+                x = 0.0;
+                if (a.spring.settled) { x = 1.0; }
+                a.step(a.spring.value);
+            } else {
+                a.step(ease(a.curve, x));
+            }
             if (x >= 1.0) {
                 a.finished = true;
                 let d = a.done;
