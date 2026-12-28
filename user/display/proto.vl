@@ -48,6 +48,9 @@ pub const IM_PREEDIT = 22;      // context, text, cursor begin, cursor end: the 
                                 // the window's cursor (empty: none); the cursor in bytes, -1 for none
 pub const IM_COMMIT = 23;       // context, text: text for the window to insert (it replaces the preedit)
 pub const IM_DELETE_SURROUNDING = 24;   // context, bytes before, bytes after the window's cursor to delete
+pub const IM_STATUS = 25;       // current, sources: the input sources (one per line: id TAB label TAB name)
+                                // and the current one's id, passed on to the user's menu bar as IM_STATUS_EVENT
+pub const IM_SELECT = 26;       // id: switch the user's input method to that source (from the menu bar)
 
 // Display events
 pub const WELCOME = 0;          // version, screen width, screen height, scale (screen pixels per point)
@@ -72,6 +75,8 @@ pub const IM_KEY = 12;          // serial, context, evdev code, pressed (0, 1, 2
 pub const IM_CURSOR = 13;       // context, x, y, width, height: the window's text cursor, in screen pixels
 pub const IM_SURROUNDING = 14;  // context, text, cursor, anchor: the text around the window's cursor (bytes)
 pub const IM_KEY_TIMEOUT_MS = 300;  // keys not answered by then go to the window
+pub const IM_STATUS_EVENT = 15; // current, sources: as IM_STATUS, to the menu bar of the input method's user
+pub const IM_SELECT_EVENT = 16; // id: to the input method, from IM_SELECT
 
 // What a window's text is for (WINDOW_TEXT_INPUT)
 pub const TEXT_NORMAL = 0;

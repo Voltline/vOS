@@ -1225,8 +1225,17 @@ $(BUILD_DIR)/user_%.elf: $(USER_DIR)/apps/%.vl $(USER_DIR)/apps/cli.vl $(VLANGRT
 $(USER_VLANGC_ELF): $(LLVM_CORE_LIB) $(VLANG_COMPILER_SRC)
 	./toolchain/build_vlangc_target.sh $@
 
-$(DISK_IMG): $(USER_ELFS) $(USER_BF2_CLIENT_ELF) $(USER_ETC) $(USER_DIR)/bundles/Lens.app/Info toolchain/mkvfs.py $(MIMALLOC_A) $(MIMALLOC_SO) $(ICON_FILES) $(LOCALE_FILES) $(KEYMAPS_SRC) $(PYTHON_STAMP) $(CA_CERTS_STAMP) $(CJK_FONT_STAMP) $(TEST_TLS_STAMP)
+# fcitx5 with the vOS frontend (docs/input-methods.md)
+FCITX5_ROOT := $(BUILD_DIR)/fcitx5-root
+FCITX5_STAMP := $(FCITX5_ROOT)/usr/bin/fcitx5
+$(FCITX5_STAMP): toolchain/build_fcitx5.sh $(wildcard $(USER_DIR)/fcitx5/vos/*) $(DISPLAY_LIB) $(DISPLAY_HEADER) $(LIBCXX_LIB) $(TEXTLIBS_STAMP)
+	./toolchain/build_fcitx5.sh
+
+$(DISK_IMG): $(USER_ELFS) $(USER_BF2_CLIENT_ELF) $(USER_ETC) $(USER_DIR)/bundles/Lens.app/Info toolchain/mkvfs.py $(MIMALLOC_A) $(MIMALLOC_SO) $(ICON_FILES) $(LOCALE_FILES) $(KEYMAPS_SRC) $(PYTHON_STAMP) $(CA_CERTS_STAMP) $(CJK_FONT_STAMP) $(TEST_TLS_STAMP) $(FCITX5_STAMP)
 	python3 toolchain/mkvfs.py -o $@ --size-mb 768 --inodes 16384 \
+		--file /usr/bin/fcitx5=$(FCITX5_STAMP) \
+		--tree /usr/share/fcitx5=$(FCITX5_ROOT)/usr/share/fcitx5 \
+		--tree /usr/share/locale=$(FCITX5_ROOT)/usr/share/locale \
 		--file /sbin/init=$(USER_INIT_ELF) \
 		--file /sbin/launchd=$(USER_LAUNCHD_ELF) \
 		--symlink /usr/bin/launchctl=/sbin/launchd \

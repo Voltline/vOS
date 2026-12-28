@@ -1,0 +1,9 @@
+[Addon]
+Name=vOS input methods
+Type=@FCITX_ADDON_TYPE@
+Library=vosengines
+Category=InputMethod
+Version=@PROJECT_VERSION@
+
+[Addon/Dependencies]
+0=core:@PROJECT_VERSION@

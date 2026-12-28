@@ -1566,3 +1566,58 @@ Password
 
 Add User
 添加用户
+
+# Keyboard: input sources
+Input Sources
+输入法
+
+Add Input Source
+添加输入法
+
+Choose…
+选择…
+
+Added %1
+已添加%1
+
+Removed %1
+已移除%1
+
+Switch Input Source
+切换输入法
+
+Control Space
+Control 空格
+
+Control Space switches to the next input source. In Chinese, Shift types English letters.
+按 Control 空格切换到下一个输入法。在中文输入法中，按 Shift 输入英文字母。
+
+English (U.S.)
+英文（美国）
+
+Chinese, Simplified (Pinyin)
+简体中文（拼音）
+
+Chinese (Demo Pinyin)
+中文（演示拼音）
+
+Korean (Hangul)
+韩语
+
+Keys type as they are labelled
+按键上标的字母照原样输入
+
+Full pinyin with sentences, by Rime
+全拼整句输入，由 Rime 提供
+
+A few words, for trying the input method
+只有几个词，用来试用输入法
+
+Dubeolsik
+两套式
+
+Could not save the input sources
+无法保存输入法设置
+
+Could not restart the input method
+无法重新启动输入法

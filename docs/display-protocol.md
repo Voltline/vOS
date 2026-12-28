@@ -90,6 +90,8 @@ The arguments follow:
 | 22 | `IM_PREEDIT` | context, text, cursor begin, cursor end: the text being composed in that window (empty: none); the cursor in bytes of the text, -1 for none |
 | 23 | `IM_COMMIT` | context, text: text for that window to insert, in place of the preedit |
 | 24 | `IM_DELETE_SURROUNDING` | context, bytes before, bytes after the window's cursor to delete |
+| 25 | `IM_STATUS` | current, sources: the input method's sources, one per line as id, tab, short label, tab, name, and the current one's id; passed on to its user's menu bar as `IM_STATUS` |
+| 26 | `IM_SELECT` | id: switch the user's input method to that source, passed on to it as `IM_SELECT` |
 
 The formats are `XRGB8888` (1) and `ARGB8888` (2, premultiplied alpha, blended over what is behind). The descriptor of `CREATE_BUFFER` must be a memfd sealed with `F_SEAL_SHRINK` and at least `stride * height` bytes long. The seal keeps the server's mapping from losing pages while it reads them.
 
@@ -117,6 +119,8 @@ The formats are `XRGB8888` (1) and `ARGB8888` (2, premultiplied alpha, blended o
 | 12 | `IM_KEY` | serial, context, code, pressed (0, 1, 2 for a repeat), character, modifiers: a key for that window; answer with `IM_KEY_DONE` |
 | 13 | `IM_CURSOR` | context, x, y, width, height: the window's text cursor, in screen pixels |
 | 14 | `IM_SURROUNDING` | context, text, cursor, anchor: the text around the window's cursor (offsets in bytes); not for terminals |
+| 15 | `IM_STATUS` | current, sources: as the request, to the clients with a menu bar window in the input method's user's session, when it changes and when a menu bar appears; both empty when the input method goes |
+| 16 | `IM_SELECT` | id: to the input method, a menu bar's `IM_SELECT` |
 
 The error codes are:
 
@@ -316,6 +320,9 @@ is a small one for tests.
 - **Candidates.** The input method shows them in its own window with `ROLE_CANDIDATE = 7`: no
   frame, over everything including menus, placed with `MOVE` (kept on the screen), frosted like a
   menu, and never given the keyboard or focus.
+- **Input sources.** The input method reports its sources and the current one with `IM_STATUS`;
+  vshell shows the current one's label left of the clock, with a menu of the others, and switches
+  with `IM_SELECT`. See [input-methods.md](input-methods.md).
 
 From vLang, a window calls `set_text_input(on, purpose)`, `set_text_cursor(x, y, w, h)` and
 `set_text_surrounding(text, cursor, anchor)`, and gets `Event.Preedit`, `Event.CommitText` and

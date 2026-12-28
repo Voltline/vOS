@@ -1,4 +1,5 @@
-// Keyboard: key repeat, the layout, and the window server's shortcuts
+// Keyboard: key repeat, the layout, input sources (fcitx5's input methods), and the window
+// server's shortcuts
 
 import os;
 import visor.ui as ui;
@@ -14,6 +15,9 @@ pub class KeyboardPane extends rows.Pane {
     let layout: ui.State<int>;
     let layouts: vector<string>;    // file names in KEYMAP_DIR, without .map
     let test: ui.State<string>;
+    let sources: vector<string>;    // fcitx5 input method names, in order (the profile's group)
+    let rev: ui.State<int>;         // bumped when sources changes
+    let adding: ui.State<int>;      // the "Add" pop-up: 0 for none, else 1 + an index of addable()
 
     override func id() -> string { return "keyboard"; }
     override func title() -> string { return "Keyboard"; }
@@ -27,6 +31,75 @@ pub class KeyboardPane extends rows.Pane {
         this.layout = ui.state(this.ctx.cx, 0);
         this.test = ui.state(this.ctx.cx, "");
         this.layouts = [];
+        this.sources = [];
+        this.rev = ui.state(this.ctx.cx, 0);
+        this.adding = ui.state(this.ctx.cx, 0);
+    }
+
+    // ---- input sources ----
+
+    func addable() -> vector<string> {
+        let out = vector<string>();
+        for id in installed_sources() {
+            let have = false;
+            for s in this.sources { if (s == id) { have = true; } }
+            if (!have) { out.push(id); }
+        }
+        return out;
+    }
+
+    // Saves the list as the user's fcitx5 profile and starts fcitx5 again, which reads it. fcitx5
+    // writes its profile when it quits, so it is stopped before the new one goes in place.
+    func apply_sources(done: string) {
+        let dir = f"{this.ctx.home}/.config/fcitx5";
+        let _ = os.mkdir(f"{this.ctx.home}/.config");
+        let _ = os.mkdir(dir);
+        let err = os.write_file(f"{dir}/profile.new", profile_text(this.sources));
+        if (err != nil) {
+            this.ctx.say("Could not save the input sources", true);
+            return;
+        }
+        let script = "busybox killall -q fcitx5; sleep 1; mv \"$1/profile.new\" \"$1/profile\"; " +
+                     "UV_USE_IO_URING=0 setsid /usr/bin/fcitx5 > /tmp/fcitx5-$(id -u).log 2>&1 &";
+        let _, serr = os.start(["/bin/sh", "-c", script, "sh", dir], nil, nil);
+        if (serr != nil) { this.ctx.say("Could not restart the input method", true); return; }
+        this.rev.set(this.rev.peek() + 1);
+        this.ctx.say(done, false);
+    }
+
+    func source_rows() -> vector<ui.Node> {
+        let c = this.ctx;
+        let me = this;
+        let out = vector<ui.Node>();
+        let _ = this.rev.get();
+        for (let i = 0; i < this.sources.len(); i += 1) {
+            let id = this.sources[i];
+            let trailing: ui.Node = nil;
+            if (this.sources.len() > 1) {
+                trailing = ui.button(c.t("Remove"), action: func() {
+                    let keep = vector<string>();
+                    for s in me.sources { if (s != id) { keep.push(s); } }
+                    me.sources = keep;
+                    me.apply_sources(c.tr.f("Removed %1", [c.t(source_title(id))]));
+                });
+            }
+            out.push(c.row(source_title(id), trailing, detail: source_detail(id)));
+        }
+        let more = this.addable();
+        if (more.len() > 0) {
+            let names = vector<string>();
+            names.push("Choose…");
+            for id in more { names.push(source_title(id)); }
+            out.push(c.popup_row("Add Input Source", names, this.adding, func() {
+                let i = me.adding.peek() - 1;
+                me.adding.set(0);
+                let all = me.addable();
+                if (i < 0 || i >= all.len()) { return; }
+                me.sources.push(all[i]);
+                me.apply_sources(c.tr.f("Added %1", [c.t(source_title(all[i]))]));
+            }));
+        }
+        return out;
     }
 
     override func shown() {
@@ -40,6 +113,8 @@ pub class KeyboardPane extends rows.Pane {
             if (this.layouts[i] == cur) { at = i; }
         }
         this.layout.set(at);
+        this.sources = read_sources(this.ctx.home);
+        this.rev.set(this.rev.peek() + 1);
     }
 
     override func check() -> string { return this.ctx.check_keys(["key_repeat_rate_hz", "20", "30", "key_repeat_delay_ms", "400", "500", "keyboard_layout", "de", "us"]); }
@@ -71,10 +146,13 @@ pub class KeyboardPane extends rows.Pane {
                 c.row("Try It", ui.field(this.test, placeholder: this.ctx.t("Hold a key down here")).frame(width: 220)),
             ], title: "Key Repeat"),
             c.group([layout_row], title: "Input", footer: "Layouts are read from /usr/share/vos/keymaps."),
+            c.group(this.source_rows(), title: "Input Sources",
+                    footer: "Control Space switches to the next input source. In Chinese, Shift types English letters."),
             c.group([
                 c.value_row("Switch Windows", "Alt Tab"),
                 c.value_row("Switch Windows Backwards", "Alt Shift Tab"),
                 c.value_row("Close Window", "Alt F4"),
+                c.value_row("Switch Input Source", "Control Space"),
                 c.value_row("Copy Instead of Moving (while dragging)", "Alt"),
             ], title: "Shortcuts"),
         ], spacing: 16);
@@ -136,4 +214,65 @@ func layout_title(name: string) -> string {
     }
     if (name.len() == 0) { return name; }
     return name.substr(0, 1).to_upper() + name.substr(1, name.len() - 1);
+}
+
+// ---- fcitx5's profile ----
+
+const FCITX5_ADDONS = "/usr/share/fcitx5/addon";
+
+// The input methods fcitx5 has here, English first
+func installed_sources() -> vector<string> {
+    let out = vector<string>();
+    out.push("keyboard-us");
+    if (os.exists(f"{FCITX5_ADDONS}/rime.conf")) { out.push("rime"); }
+    else if (os.exists(f"{FCITX5_ADDONS}/vosengines.conf")) { out.push("demo-pinyin"); }
+    if (os.exists(f"{FCITX5_ADDONS}/hangul.conf")) { out.push("hangul"); }
+    return out;
+}
+
+func source_title(id: string) -> string {
+    if (id == "keyboard-us") { return "English (U.S.)"; }
+    if (id == "rime") { return "Chinese, Simplified (Pinyin)"; }
+    if (id == "demo-pinyin") { return "Chinese (Demo Pinyin)"; }
+    if (id == "hangul") { return "Korean (Hangul)"; }
+    return id;
+}
+
+func source_detail(id: string) -> string {
+    if (id == "keyboard-us") { return "Keys type as they are labelled"; }
+    if (id == "rime") { return "Full pinyin with sentences, by Rime"; }
+    if (id == "demo-pinyin") { return "A few words, for trying the input method"; }
+    if (id == "hangul") { return "Dubeolsik"; }
+    return "";
+}
+
+// The first group of the user's profile, else the system's
+func read_sources(home: string) -> vector<string> {
+    let out = vector<string>();
+    let text, err = os.read_file(f"{home}/.config/fcitx5/profile");
+    if (err != nil) { text, err = os.read_file("/etc/xdg/fcitx5/profile"); }
+    if (err != nil) { out.push("keyboard-us"); return out; }
+    let in_items = false;
+    for raw in text.split("\n") {
+        let line = raw.trim();
+        if (line.find("[") == 0) {
+            in_items = line.find("[Groups/0/Items/") == 0;
+            continue;
+        }
+        if (in_items && line.find("Name=") == 0) { out.push(line.substr(5, -1)); }
+    }
+    if (out.len() == 0) { out.push("keyboard-us"); }
+    return out;
+}
+
+func profile_text(sources: vector<string>) -> string {
+    let s = "[Groups/0]\nName=Default\nDefault Layout=us\n";
+    let other = "";
+    for id in sources { if (other == "" && id != "keyboard-us") { other = id; } }
+    s += f"DefaultIM={other}\n\n";
+    for (let i = 0; i < sources.len(); i += 1) {
+        s += f"[Groups/0/Items/{i}]\nName={sources[i]}\nLayout=\n\n";
+    }
+    s += "[GroupOrder]\n0=Default\n";
+    return s;
 }

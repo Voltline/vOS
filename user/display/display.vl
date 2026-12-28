@@ -69,6 +69,10 @@ pub enum Event {
     ImKey(serial: int, ctx: int, code: int, pressed: int, ch: int, mods: int),  // answer with im_key_done()
     ImCursor(ctx: int, x: int, y: int, w: int, h: int),     // screen pixels
     ImSurrounding(ctx: int, text: string, cursor: int, anchor: int),
+    ImSelect(id: string),                               // the menu bar chose an input source
+    // To a program with a menu bar window: its user's input sources (one per line: id TAB label
+    // TAB name) and the current one's id; both empty when no input method runs
+    InputSources(current: string, sources: string),
 }
 
 // What a drag carries: start one with Connection.start_drag()
@@ -315,6 +319,15 @@ pub class Connection {
         return this.send(new proto.Message(proto.DISPLAY, proto.IM_COMMIT).arg(ctx).text(text));
     }
 
+    func im_status(current: string, sources: string) -> error {
+        return this.send(new proto.Message(proto.DISPLAY, proto.IM_STATUS).text(current).text(sources));
+    }
+
+    // For the menu bar: switch the user's input method to source `id`
+    func im_select(id: string) -> error {
+        return this.send(new proto.Message(proto.DISPLAY, proto.IM_SELECT).text(id));
+    }
+
     func im_delete_surrounding(ctx: int, before: int, after: int) -> error {
         return this.send(new proto.Message(proto.DISPLAY, proto.IM_DELETE_SURROUNDING).arg(ctx).arg(before).arg(after));
     }
@@ -517,6 +530,11 @@ pub class Connection {
                 let y = r.next_int();
                 let w = r.next_int();
                 this.pending.push(Event.ImCursor(ctx: ctx, x: x, y: y, w: w, h: r.next_int()));
+            } else if (r.opcode == proto.IM_SELECT_EVENT) {
+                this.pending.push(Event.ImSelect(id: r.next_text()));
+            } else if (r.opcode == proto.IM_STATUS_EVENT) {
+                let cur = r.next_text();
+                this.pending.push(Event.InputSources(current: cur, sources: r.next_text()));
             } else if (r.opcode == proto.IM_SURROUNDING) {
                 let ctx = r.next_int();
                 let t = r.next_text();

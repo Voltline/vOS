@@ -39,7 +39,29 @@ enum vd_event_type {
     VD_DRAG_LEAVE,
     VD_DRAG_DROP,       // x, y, action, mime, text (the data), length, file_fd (the first file or -1; yours to close)
     VD_DRAG_ENDED,      // to the source: accepted, action
+    // Text input, after vd_set_text_input(w, 1, ...): the input method's text being composed
+    // (draw it at the cursor, underlined; empty: none), text to insert, bytes to delete
+    VD_PREEDIT,         // text, x = cursor begin, y = cursor end (bytes, -1 for none)
+    VD_COMMIT_TEXT,     // text
+    VD_DELETE_SURROUNDING,  // x = bytes before the cursor, y = bytes after
+    // To an input method, after vd_im_bind(); window is NULL, context is a window's handle
+    VD_IM_ACTIVATE,     // context, purpose (VD_TEXT_*), text (the app id)
+    VD_IM_DEACTIVATE,   // context
+    VD_IM_KEY,          // serial, context, code, pressed, ch, mods: answer with vd_im_key_done()
+    VD_IM_CURSOR,       // context, x, y, width, height: the text cursor in screen pixels
+    VD_IM_SURROUNDING,  // context, text, x = cursor, y = anchor (bytes)
+    VD_IM_SELECT,       // text: the id of the input source the menu bar chose
 };
+
+// What a window's text is for (vd_set_text_input)
+#define VD_TEXT_NORMAL   0
+#define VD_TEXT_TERMINAL 1
+#define VD_TEXT_PASSWORD 2
+
+// Window roles (vd_set_role), before the window is first shown
+#define VD_ROLE_NORMAL    0
+#define VD_ROLE_MENU      4
+#define VD_ROLE_CANDIDATE 7     // an input method's candidates, placed with vd_move()
 
 #define VD_DND_COPY 1
 #define VD_DND_MOVE 2
@@ -69,6 +91,7 @@ typedef struct vd_event {
     const char *text;
     int length;
     int file_fd;
+    int serial, context, purpose;   // input method events
 } vd_event;
 
 // Connects to $VOS_DISPLAY, else /run/vos-display for root, else /tmp/vos-display-<uid>.
@@ -95,6 +118,28 @@ int vd_set_style(vd_window *w, int flags);
 // none, the strip as high as a title bar along the top)
 int vd_set_drag_regions(vd_window *w, const int *rects, int count);
 int vd_minimize(vd_window *w);
+
+// Screen pixels per point (vd_set_scale draws a window's buffers at that many)
+int vd_screen_scale(vd_connection *c);
+int vd_set_scale(vd_window *w, int scale);
+// Premultiplied ARGB buffers from now on (on), blended over what is behind
+int vd_set_alpha(vd_window *w, int on);
+int vd_set_role(vd_window *w, int role);
+int vd_move(vd_window *w, int x, int y);    // menus and candidate windows, in screen pixels
+
+// Text input (docs/display-protocol.md, "Input methods")
+int vd_set_text_input(vd_window *w, int on, int purpose);
+int vd_set_text_cursor(vd_window *w, int x, int y, int width, int height);  // buffer pixels
+int vd_set_text_surrounding(vd_window *w, const char *text, int cursor, int anchor);
+
+// Being the input method of the user's windows
+int vd_im_bind(vd_connection *c);
+int vd_im_key_done(vd_connection *c, int serial, int handled);
+int vd_im_preedit(vd_connection *c, int context, const char *text, int cursor_begin, int cursor_end);
+int vd_im_commit(vd_connection *c, int context, const char *text);
+int vd_im_delete_surrounding(vd_connection *c, int context, int before, int after);
+// The input sources for the menu bar: one per line, "id TAB label TAB name", and the current id
+int vd_im_status(vd_connection *c, const char *current, const char *sources);
 
 // Run the calling thread with real-time round-robin priority `priority` (1-99), as the window
 // server does so that busy programs cannot delay its frames. Needs root; 0 on success.

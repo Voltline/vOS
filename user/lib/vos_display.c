@@ -33,8 +33,15 @@ enum {
     POINTER_BUTTON = 6, SCROLL = 7, KEY = 8,
     START_DRAG = 12, DRAG_SET_DATA = 13, DRAG_ACCEPT = 14, DRAG_FINISH = 15, TRACE = 18,
     DRAG_ENTER = 10, DRAG_MOTION = 11, DRAG_LEAVE = 12, DRAG_DROP = 13, DRAG_ENDED = 14,
+    WINDOW_SET_ROLE = 6, WINDOW_SET_SCALE = 10, WINDOW_MOVE = 11,
+    WINDOW_TEXT_INPUT = 16, WINDOW_TEXT_CURSOR = 17, WINDOW_TEXT_SURROUNDING = 18,
+    PREEDIT = 15, COMMIT_TEXT = 16, DELETE_SURROUNDING = 17,
+    // The input method (display requests and events)
+    IM_BIND = 20, IM_KEY_DONE = 21, IM_PREEDIT = 22, IM_COMMIT = 23, IM_DELETE_SURROUNDING = 24,
+    IM_ACTIVATE = 10, IM_DEACTIVATE = 11, IM_KEY = 12, IM_CURSOR = 13, IM_SURROUNDING = 14,
+    IM_STATUS = 25, IM_SELECT_EVENT = 16,
     MAX_DRAG_DATA = 1048576,
-    XRGB8888 = 1,
+    XRGB8888 = 1, ARGB8888 = 2,
     MAX_DAMAGE = 32,
 };
 
@@ -47,6 +54,7 @@ struct vd_window {
     uint32_t *shared;
     int memfd;
     int busy, waiting;
+    int alpha;          // ARGB8888 buffers (premultiplied)
     int ndamage;
     int damage[MAX_DAMAGE][4];
 };
@@ -54,6 +62,7 @@ struct vd_window {
 struct vd_connection {
     int fd;
     int width, height;
+    int scale;
     uint32_t next_id;
     vd_window *windows;
     vd_event *queue;
@@ -265,6 +274,40 @@ static int handle_message(vd_connection *c, const uint8_t *data, size_t n, int *
             arg(data, size, &pos);
             c->width = arg(data, size, &pos);
             c->height = arg(data, size, &pos);
+            c->scale = pos + 4 <= size ? arg(data, size, &pos) : 1;
+            if (c->scale < 1) {
+                c->scale = 1;
+            }
+        } else if (opcode == IM_SELECT_EVENT) {
+            vd_event ev = {.file_fd = -1, .type = VD_IM_SELECT};
+            ev.text = text_arg(data, size, &pos);
+            push_event(c, &ev);
+        } else if (opcode >= IM_ACTIVATE && opcode <= IM_SURROUNDING) {
+            vd_event ev = {.file_fd = -1};
+            ev.type = VD_IM_ACTIVATE + (opcode - IM_ACTIVATE);
+            if (opcode == IM_KEY) {
+                ev.serial = arg(data, size, &pos);
+            }
+            ev.context = arg(data, size, &pos);
+            if (opcode == IM_ACTIVATE) {
+                ev.purpose = arg(data, size, &pos);
+                ev.text = text_arg(data, size, &pos);
+            } else if (opcode == IM_KEY) {
+                ev.code = arg(data, size, &pos);
+                ev.pressed = arg(data, size, &pos);
+                ev.ch = arg(data, size, &pos);
+                ev.mods = arg(data, size, &pos);
+            } else if (opcode == IM_CURSOR) {
+                ev.x = arg(data, size, &pos);
+                ev.y = arg(data, size, &pos);
+                ev.width = arg(data, size, &pos);
+                ev.height = arg(data, size, &pos);
+            } else if (opcode == IM_SURROUNDING) {
+                ev.text = text_arg(data, size, &pos);
+                ev.x = arg(data, size, &pos);
+                ev.y = arg(data, size, &pos);
+            }
+            push_event(c, &ev);
         } else if (opcode == ERROR) {
             int32_t obj = arg(data, size, &pos), code = arg(data, size, &pos);
             int32_t len = arg(data, size, &pos);
@@ -406,6 +449,21 @@ static int handle_message(vd_connection *c, const uint8_t *data, size_t n, int *
         ev.accepted = arg(data, size, &pos);
         ev.action = arg(data, size, &pos);
         break;
+    case PREEDIT:
+        ev.type = VD_PREEDIT;
+        ev.text = text_arg(data, size, &pos);
+        ev.x = arg(data, size, &pos);
+        ev.y = arg(data, size, &pos);
+        break;
+    case COMMIT_TEXT:
+        ev.type = VD_COMMIT_TEXT;
+        ev.text = text_arg(data, size, &pos);
+        break;
+    case DELETE_SURROUNDING:
+        ev.type = VD_DELETE_SURROUNDING;
+        ev.x = arg(data, size, &pos);
+        ev.y = arg(data, size, &pos);
+        break;
     default:
         return 0;
     }
@@ -537,7 +595,7 @@ int vd_resize(vd_window *w, int width, int height)
     put(&m, width);
     put(&m, height);
     put(&m, width * 4);
-    put(&m, XRGB8888);
+    put(&m, w->alpha ? ARGB8888 : XRGB8888);
     w->busy = w->waiting = 0;
     w->ndamage = 0;
     return send_message(w->conn, &m, w->memfd);
@@ -642,6 +700,103 @@ int vd_set_drag_regions(vd_window *w, const int *rects, int count)
         put(&m, rects[i]);
     }
     return send_message(w->conn, &m, -1);
+}
+
+int vd_screen_scale(vd_connection *c)
+{
+    return c->scale > 0 ? c->scale : 1;
+}
+
+int vd_set_alpha(vd_window *w, int on)
+{
+    w->alpha = on != 0;
+    return vd_resize(w, w->width, w->height);
+}
+
+int vd_set_role(vd_window *w, int role)
+{
+    int32_t a = role;
+    return simple(w->conn, w->id, WINDOW_SET_ROLE, 1, &a);
+}
+
+int vd_set_scale(vd_window *w, int scale)
+{
+    int32_t a = scale;
+    return simple(w->conn, w->id, WINDOW_SET_SCALE, 1, &a);
+}
+
+int vd_move(vd_window *w, int x, int y)
+{
+    int32_t a[2] = {x, y};
+    return simple(w->conn, w->id, WINDOW_MOVE, 2, a);
+}
+
+int vd_set_text_input(vd_window *w, int on, int purpose)
+{
+    int32_t a[2] = {on != 0, purpose};
+    return simple(w->conn, w->id, WINDOW_TEXT_INPUT, 2, a);
+}
+
+int vd_set_text_cursor(vd_window *w, int x, int y, int width, int height)
+{
+    int32_t a[4] = {x, y, width, height};
+    return simple(w->conn, w->id, WINDOW_TEXT_CURSOR, 4, a);
+}
+
+int vd_set_text_surrounding(vd_window *w, const char *text, int cursor, int anchor)
+{
+    struct message m;
+    begin(&m, w->id, WINDOW_TEXT_SURROUNDING);
+    put_text(&m, text ? text : "");
+    put(&m, cursor);
+    put(&m, anchor);
+    return send_message(w->conn, &m, -1);
+}
+
+int vd_im_bind(vd_connection *c)
+{
+    return simple(c, DISPLAY, IM_BIND, 0, NULL);
+}
+
+int vd_im_key_done(vd_connection *c, int serial, int handled)
+{
+    int32_t a[2] = {serial, handled != 0};
+    return simple(c, DISPLAY, IM_KEY_DONE, 2, a);
+}
+
+int vd_im_preedit(vd_connection *c, int context, const char *text, int cursor_begin, int cursor_end)
+{
+    struct message m;
+    begin(&m, DISPLAY, IM_PREEDIT);
+    put(&m, context);
+    put_text(&m, text ? text : "");
+    put(&m, cursor_begin);
+    put(&m, cursor_end);
+    return send_message(c, &m, -1);
+}
+
+int vd_im_commit(vd_connection *c, int context, const char *text)
+{
+    struct message m;
+    begin(&m, DISPLAY, IM_COMMIT);
+    put(&m, context);
+    put_text(&m, text ? text : "");
+    return send_message(c, &m, -1);
+}
+
+int vd_im_status(vd_connection *c, const char *current, const char *sources)
+{
+    struct message m;
+    begin(&m, DISPLAY, IM_STATUS);
+    put_text(&m, current ? current : "");
+    put_text(&m, sources ? sources : "");
+    return send_message(c, &m, -1);
+}
+
+int vd_im_delete_surrounding(vd_connection *c, int context, int before, int after)
+{
+    int32_t a[3] = {context, before, after};
+    return simple(c, DISPLAY, IM_DELETE_SURROUNDING, 3, a);
 }
 
 int vd_minimize(vd_window *w)

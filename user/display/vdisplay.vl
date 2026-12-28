@@ -841,6 +841,8 @@ class Server {
     let im_ctx: Window;             // the window the input method was last told is active
     let im_client: Client;          // and which input method was told
     let im_rect: Rect;              // the cursor it was last told, in screen pixels
+    let im_current: map<int, string>;   // IM_STATUS of each user's input method: the current source
+    let im_sources: map<int, string>;   // and the list
 
     let repeat_timer: int;
     let repeat_code: int;           // key held for repeating, -1 for none
@@ -1458,6 +1460,23 @@ class Server {
                 if (this.ims.contains(c.uid) && this.ims[c.uid] != c) { this.im_gone(this.ims[c.uid]); }
                 this.ims[c.uid] = c;
                 println(f"vdisplay: input method bound for uid {c.uid}");
+            } else if (r.opcode == proto.IM_STATUS) {
+                let cur = r.next_text();
+                let list = r.next_text();
+                if (r.bad) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad input method status"); return; }
+                if (!this.ims.contains(c.uid) || this.ims[c.uid] != c) { return; }
+                this.im_current[c.uid] = cut_text(cur, 200);
+                this.im_sources[c.uid] = cut_text(list, 3000);
+                for fd in this.clients {
+                    let o = this.clients[fd];
+                    if (o.uid == c.uid && this.has_menu_bar(o)) { this.send_im_status(o); }
+                }
+            } else if (r.opcode == proto.IM_SELECT) {
+                let id = r.next_text();
+                if (r.bad) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad input source"); return; }
+                if (this.ims.contains(c.uid) && !this.ims[c.uid].dead) {
+                    this.ims[c.uid].send(new proto.Message(proto.DISPLAY, proto.IM_SELECT_EVENT).text(cut_text(id, 200)));
+                }
             } else if (r.opcode == proto.IM_KEY_DONE) {
                 let serial = r.next_int();
                 let handled = r.next_int() != 0;
@@ -1601,6 +1620,7 @@ class Server {
             if (role == proto.ROLE_GREETER && c.uid != 0) { c.error(obj, proto.ERR_INVALID_REQUEST, "only root shows a greeter"); return; }
             if (win.mapped) { c.error(obj, proto.ERR_INVALID_REQUEST, "the role must be set before the window is shown"); return; }
             win.role = role;
+            if (role == proto.ROLE_MENU_BAR) { this.send_im_status(c); }
         } else if (r.opcode == proto.WINDOW_SET_APP_ID) {
             let app = r.next_text();
             if (r.bad) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad app id"); return; }
@@ -3049,6 +3069,17 @@ class Server {
         }
     }
 
+    func has_menu_bar(c: Client) -> bool {
+        for id in c.windows.keys() { if (c.windows[id].role == proto.ROLE_MENU_BAR) { return true; } }
+        return false;
+    }
+
+    // The input sources of c's user, for its menu bar
+    func send_im_status(c: Client) {
+        if (!this.im_current.contains(c.uid)) { return; }
+        c.send(new proto.Message(proto.DISPLAY, proto.IM_STATUS_EVENT).text(this.im_current[c.uid]).text(this.im_sources[c.uid]));
+    }
+
     // A client left: if it was an input method, its keys go on as not taken
     func im_gone(c: Client) {
         let was = false;
@@ -3059,6 +3090,14 @@ class Server {
         let keep = map<int, Client>();
         for uid in this.ims.keys() { if (this.ims[uid] != c) { keep[uid] = this.ims[uid]; } }
         this.ims = keep;
+        if (this.im_current.contains(c.uid) && !this.ims.contains(c.uid)) {
+            this.im_current[c.uid] = "";
+            this.im_sources[c.uid] = "";
+            for fd in this.clients {
+                let o = this.clients[fd];
+                if (o.uid == c.uid && o != c && this.has_menu_bar(o)) { this.send_im_status(o); }
+            }
+        }
         for k in this.im_keys { if (!k.done) { k.done = true; k.handled = false; } }
         this.im_flush(false);
         if (this.im_client == c) {

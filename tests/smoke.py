@@ -1234,7 +1234,33 @@ def im_check(_port: int) -> str:
     time.sleep(0.5)
     _type("\n")
     time.sleep(1)
-    return "kill %2; sleep 1; kill %1; wait; echo IM\"\"END\n"
+    # fcitx5 next, with English and the demo pinyin, for imdemo's window alone
+    return ("kill %2; wait %2; mkdir -p /tmp/fh/.config/fcitx5; "
+            "printf '[Groups/0]\\nName=T\\nDefault Layout=us\\nDefaultIM=demo-pinyin\\n"
+            "[Groups/0/Items/0]\\nName=keyboard-us\\n[Groups/0/Items/1]\\nName=demo-pinyin\\n"
+            "[GroupOrder]\\n0=T\\n' > /tmp/fh/.config/fcitx5/profile; "
+            "HOME=/tmp/fh UV_USE_IO_URING=0 fcitx5 > /tmp/f5.log 2>&1 & sleep 6; imdemo --probe 40 & sleep 3; echo F5\"\"READY\n")
+
+
+def fcitx5_check(_port: int) -> str:
+    """fcitx5 with the vOS frontend: Control+Space switches from English to the demo pinyin, whose
+    candidates show in the candidate window; Space commits the first. Before the switch, letters
+    reach the window as keys."""
+    time.sleep(0.5)
+    _type("a")
+    time.sleep(0.5)
+    _chord("ctrl", "spc")
+    time.sleep(1)
+    _type("shijie")
+    time.sleep(1)
+    keep = os.environ.get("VOS_SMOKE_SHOTS")
+    if keep:
+        _screen()
+        shutil.copy(os.path.join(os.path.dirname(QMP_PATH), "ws.ppm"), os.path.join(keep, "candidates.ppm"))
+    _type(" ")
+    time.sleep(1)
+    return ("busybox grep -q 'vos: bound' /tmp/f5.log && echo F5BOUND=ok; kill %3 %2; sleep 1; kill %1; wait; "
+            "busybox tail -5 /tmp/f5.log; echo F5\"\"END\n")
 
 
 WS_HELLO = [  # A C client built in vOS against <vos_display.h> and libvosdisplay.a
@@ -1318,6 +1344,7 @@ GUI_COMMANDS = [
     ("vprefs: ready", prefs_shot),
     (PROMPT, "vdisplay & sleep 2; imdemo --test 40 & sleep 4; echo IM\"\"READY\n"),
     ("IMREADY\r\n", im_check),
+    ("F5READY\r\n", fcitx5_check),
     (PROMPT, "vdisplay & sleep 2; vview --seconds 30 & sleep 4; echo VV\"\"READY\n"),
     ("VVREADY\r\n", vview_menu),
     # Files over a folder of each kind of file, for its icons (kept as files.ppm for review)
@@ -1348,7 +1375,8 @@ GUI_REQUIRED = ["DISPLAY_TRACED", "[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[T
                 "vshell: notification from Smoke: Build finished", "BANNER=shown,gone,centre,closed",
                 "visor_hello: ready", "VISOR=42", "visor_kitdemo: vos, Wi-Fi off, volume 60%, saved 0", "KITSHOT=ok", "visor_todo: 2 items (milk, eggs), 1 done, draft ''", "TODOSHOT=ok", "vprefs: 14 panes, built true, 'scroll' finds 2, current password 'abc'", "PREFSSHOT=ok",
                 "imdemo: bound", "IMTEST READY", "imdemo: activate imtest purpose 0", "imdemo: cursor", "IMTEST PREEDIT nihao",
-                "imdemo: candidates", "IMTEST COMMIT U+4F60 U+597D", "IMTEST COMMIT U+65F6", "IMTEST KEY 28", "IMEND", "vview: Sample 480x320 (cap)", "vview: actual size",
+                "imdemo: candidates", "IMTEST COMMIT U+4F60 U+597D", "IMTEST COMMIT U+65F6", "IMTEST KEY 28",
+                "F5BOUND=ok", "IMTEST KEY 30", "IMTEST PREEDIT shijie", "IMTEST COMMIT U+4E16 U+754C", "F5END", "vview: Sample 480x320 (cap)", "vview: actual size",
                 "WSEND"]
 GUI_GROUPS = {"gui"}
 

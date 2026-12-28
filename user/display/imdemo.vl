@@ -1,6 +1,6 @@
 // imdemo - a small input method, for trying the window server's input method protocol
 //
-//     imdemo [--test SECONDS]
+//     imdemo [--test SECONDS | --probe SECONDS]
 //
 // It binds as the input method of its user's windows and turns typed pinyin into the few
 // characters of its own table: letters compose (shown at the cursor, underlined), Space or 1
@@ -10,7 +10,8 @@
 //
 // With --test it also opens a window that takes text and prints "IMTEST ..." for what it gets
 // (commits as code points, so a serial console shows them), and exits after SECONDS. The real
-// input method is fcitx5 with the vOS frontend (docs/input-methods.md).
+// input method is fcitx5 with the vOS frontend (docs/input-methods.md). --probe opens only the
+// window, for trying another input method such as fcitx5.
 
 import os;
 import sys;
@@ -309,9 +310,15 @@ class Probe {
 func run() -> error {
     let args = os.args();
     let seconds = -1;
+    let bind = true;
     for (let i = 1; i < args.len(); i += 1) {
-        if (args[i] == "--test" && i + 1 < args.len()) { let n, _ = parse_int(args[i + 1]); seconds = int(n); i += 1; }
-        else { return error("usage: imdemo [--test SECONDS]"); }
+        if ((args[i] == "--test" || args[i] == "--probe") && i + 1 < args.len()) {
+            bind = args[i] == "--test";
+            let n, _ = parse_int(args[i + 1]);
+            seconds = int(n);
+            i += 1;
+        }
+        else { return error("usage: imdemo [--test SECONDS | --probe SECONDS]"); }
     }
     let ime = new Ime();
     ime.conn = try display.connect();
@@ -320,9 +327,11 @@ func run() -> error {
     ime.typed = "";
     ime.cands = vector<string>();
     ime.load();
-    try ime.conn.im_bind();
-    let _ = try ime.conn.roundtrip();
-    println("imdemo: bound");
+    if (bind) {
+        try ime.conn.im_bind();
+        let _ = try ime.conn.roundtrip();
+        println("imdemo: bound");
+    }
 
     let probe: Probe = nil;
     if (seconds >= 0) {

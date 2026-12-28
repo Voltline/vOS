@@ -80,13 +80,15 @@ Phase 31 (graphics performance, [graphics-performance.md](graphics-performance.m
 
 ### Phase 34: An input method framework and Vime
 
+- **Status (2026-12-28): in progress.** Done: the protocol (text input, preedit, commit, delete-surrounding, the candidate role, input-source status and switching), the clients (Visor text fields, vedit, vterm, the C library), fcitx5 5.1.12 built statically with libuv (no D-Bus, X11, Wayland or xkbcommon), the vOS frontend addon and the Lucid candidate window, the Keyboard pane's input sources, the menu bar switcher, and vsession starting fcitx5 in each session. A demo pinyin engine stands in for Rime in tests. Next: librime and fcitx5-rime, fcitx5-hangul, then Vime. See [input-methods.md](../input-methods.md).
+
 - **Window server protocol:**
   - Text-input requests from the focused client: enable and disable, the text around the cursor, and the cursor rectangle.
   - Events for the input method: preedit with its cursor, commit, and delete the text around the cursor.
   - A candidate window role placed at the cursor.
 - **Clients:** Visor's text fields, vterm and vedit support the protocol.
 - **Framework: fcitx5** (decided 2026-12-28), so that Vime on vOS and Vime on Linux are the same engine.
-  - Port fcitx5's core (libFcitx5Core, Utils and Config) to vOS. Its addons are shared objects, which vOS's dynamic loader already handles for Python.
+  - Port fcitx5's core (libFcitx5Core, Utils and Config) to vOS. Built as it turned out: static, with the addons linked into the server.
   - A vOS frontend addon, in C++. It speaks the window server's text-input protocol above, in place of fcitx5's Wayland, X11 and D-Bus frontends.
   - The candidate window and the Settings pane stay vOS's own, drawn with Visor. The addon passes candidates and the input panel's state to them. fcitx5's classic UI is not ported.
   - To check at the start: fcitx5's event loop (sd-event or libuv; libuv is the one to use), whether it can be built without D-Bus, and its other dependencies (fmt, json-c, libxkbcommon and expat).

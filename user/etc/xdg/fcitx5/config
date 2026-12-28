@@ -1,0 +1,13 @@
+# fcitx5's settings for every user (the user's own are in ~/.config/fcitx5/config)
+[Hotkey]
+# Control+Space switches input sources, as on a Mac
+EnumerateWithTriggerKeys=True
+
+[Hotkey/TriggerKeys]
+0=Control+space
+
+[Behavior]
+# One input source for all windows, as on a Mac
+ShareInputState=All
+PreeditEnabledByDefault=True
+ShowInputMethodInformation=True

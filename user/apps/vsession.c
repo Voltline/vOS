@@ -1264,6 +1264,32 @@ static void run_autostart(const char *home)
     fclose(f);
 }
 
+// The session's input method: fcitx5 with the vOS frontend binds to the window server as the
+// input method of this user's windows (docs/input-methods.md). Its log is /tmp/fcitx5-<uid>.log.
+static void start_input_method(uid_t uid)
+{
+    if (access("/usr/bin/fcitx5", X_OK) != 0) {
+        return;
+    }
+    pid_t pid = fork();
+    if (pid != 0) {
+        return;
+    }
+    char log[64];
+    snprintf(log, sizeof(log), "/tmp/fcitx5-%u.log", (unsigned)uid);
+    int fd = open(log, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+        dup2(fd, 1);
+        dup2(fd, 2);
+        if (fd > 2) {
+            close(fd);
+        }
+    }
+    setenv("UV_USE_IO_URING", "0", 1);
+    execl("/usr/bin/fcitx5", "fcitx5", "--disable=clipboard", (char *)NULL);
+    _exit(127);
+}
+
 static bool start_user_session(const struct passwd *pw)
 {
     struct session *s = find_session(pw->pw_uid);
@@ -1315,6 +1341,7 @@ static bool start_user_session(const struct passwd *pw)
                 (void)!chdir("/");
             }
             run_autostart(home);
+            start_input_method(pw->pw_uid);
             int log_fd = open("/tmp/vshell.log", O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0644);
             if (log_fd >= 0) {
                 dup2(log_fd, 1);

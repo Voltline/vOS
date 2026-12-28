@@ -1,0 +1,9 @@
+[Addon]
+Name=vOS frontend
+Type=@FCITX_ADDON_TYPE@
+Library=vosfrontend
+Category=Frontend
+Version=@PROJECT_VERSION@
+
+[Addon/Dependencies]
+0=core:@PROJECT_VERSION@
