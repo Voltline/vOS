@@ -552,7 +552,7 @@ static long port_send(int fd, vaddr_t msg_va, int flags, uint64_t timeout_ns)
     return 0;
 }
 
-static long port_send_short(int fd, uint32_t id, const uint64_t w[4])
+static long port_send_short(int fd, uint32_t id, int flags, const uint64_t w[4])
 {
     struct file *f = NULL;
     struct right *r = get_right(fd, 1u << RIGHT_SEND | 1u << RIGHT_ONCE, CAP_WRITE, &f);
@@ -568,7 +568,7 @@ static long port_send_short(int fd, uint32_t id, const uint64_t w[4])
     m->size = PORT_SHORT_SIZE;
     memcpy(m->data, w, PORT_SHORT_SIZE);
     stamp(m);
-    int err = enqueue(r, m, file_flags(f), 0, false);
+    int err = enqueue(r, m, flags | file_flags(f), 0, false);
     if (err != 0) {
         kmsg_free(m);
         return err;
@@ -1025,8 +1025,14 @@ long sys_port(long nr, const uint64_t a[6], struct trap_frame *frame)
     case SYS_port_call:
         return port_call((int)a[0], (vaddr_t)a[1], (vaddr_t)a[2], a[3]);
     case SYS_port_send_short: {
+        // Every argument register carries a word, so the flags travel in the upper half of the
+        // id: without them a send to a full queue would have no way to give up (docs/ports.md).
         uint64_t w[4] = {a[2], a[3], a[4], a[5]};
-        return port_send_short((int)a[0], (uint32_t)a[1], w);
+        int flags = (int)(a[1] >> 32) & PORT_NONBLOCK;
+        if ((a[1] >> 32) & ~(uint64_t)PORT_NONBLOCK) {
+            return -EINVAL;
+        }
+        return port_send_short((int)a[0], (uint32_t)a[1], flags, w);
     }
     case SYS_port_recv_short: {
         uint64_t w[4];

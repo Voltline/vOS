@@ -72,6 +72,15 @@ static inline int port_call(int fd, const struct port_msg *req, struct port_msg 
 {
     return (int)syscall(SYS_port_call, fd, req, reply, timeout_ns);
 }
+// A short send waits for room in a full queue unless PORT_NONBLOCK is given, here or on the
+// descriptor: the call has no timeout, since every argument register carries a word.
+static inline int port_send_short_flags(int fd, uint32_t id, int flags, uint64_t w0, uint64_t w1, uint64_t w2,
+                                        uint64_t w3)
+{
+    uint64_t id_flags = (uint64_t)id | ((uint64_t)(unsigned)flags << 32);
+    return (int)syscall(SYS_port_send_short, fd, id_flags, w0, w1, w2, w3);
+}
+
 static inline int port_send_short(int fd, uint32_t id, uint64_t w0, uint64_t w1, uint64_t w2, uint64_t w3)
 {
     return (int)syscall(SYS_port_send_short, fd, id, w0, w1, w2, w3);

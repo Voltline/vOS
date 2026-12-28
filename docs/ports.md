@@ -67,7 +67,7 @@ without limit. `flags` may hold `PORT_NONBLOCK` and, on receipt, `PORT_RECV_CLOE
 | 502 | `port_send(fd, const struct port_msg *m, flags, timeout_ns)` | 0; through a send or send-once right |
 | 503 | `port_recv(recv_fd, struct port_msg *m, flags, timeout_ns)` | 0 |
 | 504 | `port_call(send_fd, const struct port_msg *req, struct port_msg *reply, timeout_ns)` | 0: sends `req` with a fresh send-once right and waits for the answer to it |
-| 505 | `port_send_short(fd, id, w0, w1, w2, w3)` | 0: a short message in registers |
+| 505 | `port_send_short(fd, id, w0, w1, w2, w3)` | 0: a short message in registers; `PORT_NONBLOCK` goes in the upper half of `id` |
 | 506 | `port_recv_short(recv_fd, flags)` | the id, with the four words in the next four argument registers |
 | 507 | `port_publish(send_fd, path, mode)` | 0: names the port in the file system |
 | 508 | `port_lookup(path, flags)` | a send right to the port named by `path` |
@@ -75,7 +75,10 @@ without limit. `flags` may hold `PORT_NONBLOCK` and, on receipt, `PORT_RECV_CLOE
 - **Short messages** carry an id and four 64-bit words and travel in registers both ways
   (`a1`..`a4` on RISC-V, `x1`..`x4` on AArch64, after the call returns): no buffer is copied.
   `port_recv()` sees a short message as 32 bytes of data; `port_recv_short()` on a message that is
-  not short fails with `EMSGSIZE` and leaves it queued.
+  not short fails with `EMSGSIZE` and leaves it queued. Every argument register carries a word, so
+  a short send has no timeout: on a full queue it waits until there is room, and only
+  `PORT_NONBLOCK` makes it give up with `EAGAIN`. The flag travels in the upper half of `id`
+  (`port_send_short_flags()` in `<vos/port.h>` does that); any other bit there is `EINVAL`.
 - **Names.** `port_publish()` creates a socket-type node at `path` with `mode` (less the umask);
   `port_lookup()` needs write permission on it, as connecting to a Unix socket does. A published
   port counts as having a sender until it is destroyed. Remove the name with `unlink()`.
