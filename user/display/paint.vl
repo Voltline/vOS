@@ -74,6 +74,75 @@ func corner_cover(dx: f64, dy: f64, r: f64) -> f64 {
     return clamp01(dist_in + 0.5);
 }
 
+// ---- capsules ----
+//
+// A capsule's ends are not two superellipse corners meeting at the middle: those have no
+// curvature where they meet, so the end looks flat and the capsule boxy. Each end is instead a
+// circular arc around the tip (radius 0.49 of the height) that the straight edges ease into
+// along a clothoid, whose curvature grows from 0: still G2-continuous everywhere, and round.
+// CAP_PROFILE[i] is, at depth i / 128 of the height in from a long edge, how far along the end
+// the curve has come from where the straight edge stops, in heights; the end is CAP_REACH heights
+// long. (Computed with a 20 degree clothoid; see docs/design/lucid.md.)
+pub const CAP_REACH = 0.66047;
+
+func cap_profile() -> vector<f64> {
+    return [
+        0.00000, 0.19862, 0.24984, 0.28544, 0.31349, 0.33689, 0.35711, 0.37504,
+        0.39125, 0.40609, 0.41980, 0.43257, 0.44452, 0.45575, 0.46636, 0.47639,
+        0.48592, 0.49498, 0.50361, 0.51184, 0.51970, 0.52722, 0.53442, 0.54131,
+        0.54792, 0.55425, 0.56032, 0.56615, 0.57174, 0.57710, 0.58225, 0.58718,
+        0.59191, 0.59645, 0.60080, 0.60496, 0.60894, 0.61275, 0.61640, 0.61987,
+        0.62319, 0.62634, 0.62935, 0.63220, 0.63490, 0.63745, 0.63986, 0.64213,
+        0.64426, 0.64626, 0.64811, 0.64983, 0.65142, 0.65288, 0.65420, 0.65540,
+        0.65647, 0.65741, 0.65823, 0.65891, 0.65947, 0.65991, 0.66022, 0.66041,
+        0.66047
+    ];
+}
+
+// Whether the point (e, v) of a capsule `s` pixels thick is inside it: e how far in from the
+// nearer end, v how far in from the nearer long edge, `reach` the length of an end in pixels
+func cap_inside(prof: vector<f64>, e: f64, v: f64, s: f64, reach: f64) -> bool {
+    if (v <= 0.0 || e <= 0.0) { return false; }
+    if (e >= reach) { return true; }
+    let t = v / s * 128.0;
+    if (t >= 64.0) { return true; }
+    let i = int(t);
+    let f = t - f64(i);
+    let along = (prof[i] + (prof[i + 1] - prof[i]) * f) * reach / CAP_REACH;
+    return reach - e <= along;
+}
+
+// How much of the pixel at (px, py) lies inside the capsule x0..x1 by y0..y1 (whichever side is
+// longer is its length), from 4 x 4 samples near the ends and exactly 1 elsewhere
+func cap_cover(prof: vector<f64>, px: f64, py: f64, x0: f64, y0: f64, x1: f64, y1: f64) -> f64 {
+    let w = x1 - x0;
+    let h = y1 - y0;
+    let horiz = w >= h;
+    let s = h;
+    let len = w;
+    if (!horiz) { s = w; len = h; }
+    let reach = s * CAP_REACH;
+    if (reach > len / 2.0) { reach = len / 2.0; }
+    let e = fmin(px - x0, x1 - px);
+    let v = fmin(py - y0, y1 - py);
+    if (!horiz) { e = fmin(py - y0, y1 - py); v = fmin(px - x0, x1 - px); }
+    if (e > reach + 1.0 && v > 1.0) { return 1.0; }
+    let n = 0;
+    for (let j = 0; j < 4; j += 1) {
+        for (let i = 0; i < 4; i += 1) {
+            let sx = px - 0.375 + f64(i) * 0.25;
+            let sy = py - 0.375 + f64(j) * 0.25;
+            let se = fmin(sx - x0, x1 - sx);
+            let sv = fmin(sy - y0, y1 - sy);
+            if (!horiz) { se = fmin(sy - y0, y1 - sy); sv = fmin(sx - x0, x1 - sx); }
+            if (cap_inside(prof, se, sv, s, reach)) { n += 1; }
+        }
+    }
+    return f64(n) / 16.0;
+}
+
+func fmin(a: f64, b: f64) -> f64 { if (a < b) { return a; } return b; }
+
 pub class Canvas {
     let w: int;         // in pixels
     let h: int;
@@ -169,7 +238,8 @@ pub class Canvas {
 
     // A rounded rectangle; radius 0 gives square corners. The corners are G2-continuous
     // (quarter superellipses, |x|^3 + |y|^3 = 1) reaching 1.8 * radius along each edge, so they
-    // look about as round as a circular arc of that radius, without its visible kink.
+    // look about as round as a circular arc of that radius, without its visible kink. A radius
+    // that reaches half the shorter side or more makes a capsule with round ends (cap_cover).
     func round_rect(x: int, y: int, w: int, h: int, radius: f64, color: u32, alpha: int) {
         this.round_rect_shaded(x, y, w, h, radius, color, color, alpha);
     }
@@ -183,6 +253,10 @@ pub class Canvas {
         let h = ph * k;
         let r = radius * 1.8 * f64(k);
         let half = f64(imin(w, h)) / 2.0;
+        // A radius of half the shorter side or more asks for a capsule: round ends (above)
+        let capsule = r >= half * 0.999 && w != h;
+        let prof = vector<f64>();
+        if (capsule) { prof = cap_profile(); }
         if (r > half) { r = half; }
         let x0 = f64(x);
         let y0 = f64(y);
@@ -199,7 +273,8 @@ pub class Canvas {
                 if (cx < x0 + r) { dx = x0 + r - cx; } else if (cx > x1 - r) { dx = cx - (x1 - r); }
                 if (cy < y0 + r) { dy = y0 + r - cy; } else if (cy > y1 - r) { dy = cy - (y1 - r); }
                 let cover = 1.0;
-                if (dx > 0.0 && dy > 0.0) { cover = corner_cover(dx, dy, r); }
+                if (capsule) { cover = cap_cover(prof, cx, cy, x0, y0, x1, y1); }
+                else if (dx > 0.0 && dy > 0.0) { cover = corner_cover(dx, dy, r); }
                 this.blend(qx, py, color, alpha, cover);
             }
         }

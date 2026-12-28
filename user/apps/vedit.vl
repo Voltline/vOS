@@ -573,7 +573,7 @@ class Editor {
             let pw = imax(80, w - px - 14);
             let fr = theme.capsule(22.0);
             c.round_rect(px, 6, pw, 22, fr, COL_ACCENT, 255);
-            c.round_rect(px + 2, 8, pw - 4, 18, theme.concentric(fr, 2.0), COL_BG, 255);
+            c.round_rect(px + 2, 8, pw - 4, 18, theme.CAPSULE, COL_BG, 255);
             let _ = c.text(this.mono, px + 11, 8, COL_TEXT, 255, this.prompt_text + "|");
         } else {
             let labels = ["New", "Open", "Save", "Cut", "Copy", "Paste"];

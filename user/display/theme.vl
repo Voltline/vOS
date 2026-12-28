@@ -184,7 +184,7 @@ pub func scroll_bars_always(conf: map<string, string>) -> bool {
 pub const CORNER_OUTER = 12.2;  // reach 22: windows, cards, grouped rows, menus, popovers, alerts
 pub const CORNER_INNER = 7.8;   // reach 14: what sits 5 inside an outer corner (menu items,
                                 // selected rows, thumbnails); 12.2 - 0.922 * 5
-pub const CAPSULE = 1000.0;     // half the height: buttons, fields, switches, segments, badges
+pub const CAPSULE = 1000.0;     // round ends: buttons, fields, switches, segments, badges
 pub const INSET = 5;            // how far things sit inside an outer corner
 
 // The radius of a corner `inset` points inside a corner of radius `outer`, so that the two are
@@ -195,10 +195,10 @@ pub func concentric(outer: f64, inset: f64) -> f64 {
     return r;
 }
 
-// The radius that makes a shape `h` points high a capsule. Give this, not CAPSULE, to a capsule
-// that has something inside it, so that the inner corner can be made concentric with it: two
-// capsules one inside the other are not concentric (a switch's knob is a little squarer than its
-// track).
+// The smallest radius that makes a shape `h` points high a capsule. A capsule's ends are round
+// (paint.vl, cap_cover): an arc around the tip that the straight edges ease into, G2 like every
+// other corner. Something inside a capsule, inset evenly, is a capsule too (a segmented control's
+// thumb), or a circle (a switch's knob); not a rounded square from concentric().
 pub func capsule(h: f64) -> f64 { return h / 3.6; }
 
 // The radius of an app icon's or a symbol tile's corner, `side` points wide: the icon artwork's

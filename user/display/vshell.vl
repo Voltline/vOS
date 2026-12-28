@@ -1293,7 +1293,7 @@ class Shell {
             if (!primary) { c.round_rect(bx, by, bw, bh, theme.CAPSULE, u32(0xc9c9cf), 255); }
             let inset = 1;
             if (primary) { inset = 0; }
-            c.round_rect(bx + inset, by + inset, bw - 2 * inset, bh - 2 * inset, theme.concentric(theme.capsule(f64(bh)), f64(inset)), fill, dim);
+            c.round_rect(bx + inset, by + inset, bw - 2 * inset, bh - 2 * inset, theme.CAPSULE, fill, dim);
             if (this.alert_hot == i && this.alert_down != i) { c.round_rect(bx, by, bw, bh, theme.CAPSULE, u32(0xffffff), 30); }
             let tw = c.text_width(font, label);
             let _ = c.text(font, bx + (bw - tw) / 2, by + (bh - c.line_height(font)) / 2, ink, 255, label);

@@ -268,7 +268,9 @@ pub class Painter {
         let most = capsule_radius(f64(min(w, h)));
         if (rr > most) { rr = most; }
         this.round_rect(x, y, w, h, rr, border, 255);
-        let r = inset_radius(rr, 1.0);   // the fill's corner follows the border's
+        // The fill's corner follows the border's; inside a capsule, the fill is a capsule
+        let r = inset_radius(rr, 1.0);
+        if (rr >= most) { r = capsule_radius(1000.0); }
         this.round_rect(x + 1, y + 1, w - 2, h - 2, r, fill, 255);
     }
 
@@ -1585,7 +1587,7 @@ pub class TextField extends View {
         if (focused) { border = t.accent; }
         // A capsule; focused, a two-point ring of the accent with the field inside it
         p.bordered(0, 0, w, h, theme.CAPSULE, t.control, border);
-        if (focused) { p.round_rect(0, 0, w, h, theme.CAPSULE, t.accent, 255); p.round_rect(2, 2, w - 4, h - 4, theme.concentric(theme.capsule(f64(h)), 2.0), t.control, 255); }
+        if (focused) { p.round_rect(0, 0, w, h, theme.CAPSULE, t.accent, 255); p.round_rect(2, 2, w - 4, h - 4, theme.CAPSULE, t.control, 255); }
         let f = this.font(0, false);
         this.follow(f);
         let lh = this.line_height(f);

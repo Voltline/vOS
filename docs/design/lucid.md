@@ -18,7 +18,9 @@ Vime's sky gradient and glow stay in Vime. Vime is an app; vOS is the system the
    - R_inner = R_outer − 1.66 × inset, in reach;
    - r − 0.922 × inset, in round_rect radius (`theme.concentric(r, inset)`).
 
-   The inner shape need not be centred. Only its corner must follow the outer one. A capsule with something inside it uses `theme.capsule(h)`, not `CAPSULE`, so that the inner corner can be derived from it. Two capsules one inside the other are not concentric, which is why a switch's knob is a little squarer than its track.
+   The inner shape need not be centred. Only its corner must follow the outer one.
+
+   Capsules are the exception. Two superellipse corners meeting at the middle of a capsule have no curvature where they meet, so such an end looks flat and the capsule looks boxy. A capsule's end is instead a circular arc around the tip, of radius 0.49 of the height. The straight edges ease into it along a 20° clothoid, whose curvature grows from 0, so the end is still G2 but round (`cap_cover` in `paint.vl`). Something inset evenly inside a capsule is itself a capsule, like a segmented control's thumb, or a circle, like a switch's knob or the pop-up button's chevron disc. It is never a rounded square derived with `concentric`.
 3. **Irregular shapes take a hull first.** For a group of shapes, such as an icon with a badge or a panel that grows, blur the group and threshold it to get one smooth outline. Then offset around that outline, the way the Dynamic Island does.
 4. **There are two radii, the capsule, and the icon curve.** Everything else is derived from them.
 
@@ -37,9 +39,9 @@ Vime's sky gradient and glow stay in Vime. Vime is an app; vOS is the system the
 
 ## Controls
 
-- **Switch.** A 38 × 22 capsule track. The knob is 18 × 18, sits 2 inside the track on every side, and its corner is `concentric(capsule(22), 2)`.
-- **Segmented control.** A 28 pt capsule slot. The chosen segment's thumb sits 2 inside the slot and is concentric with it. The chosen label is bold.
-- **Pop-up button.** A 28 pt capsule. The chevrons sit on an accent capsule 4 inside it, concentric with it.
+- **Switch.** A 38 × 22 capsule track. The knob is an 18 pt circle, 2 inside the track on every side.
+- **Segmented control.** A 28 pt capsule slot. The chosen segment's thumb is a capsule 2 inside the slot. The chosen label is bold.
+- **Pop-up button.** A 28 pt capsule. The chevrons sit on an accent circle 4 inside its round end.
 - **Buttons and fields.** Capsules. A field's text starts 12 in. A focused field has a 2 pt accent ring, with the field concentric inside it.
 - **Sidebar.** The flat symbol tiles from before, with tints per pane and corners on the icon curve. The chosen row is a wash of the accent with `CORNER_INNER`, and its title stays in the text colour.
 - **Notification banner.** 360 wide. The app's own `.vicon` is 44 pt, 8 in from the top left. The app's display name is not upper-cased, with "now" on the right, the title in bold and two lines of text. The corner is concentric with the icon's tile.

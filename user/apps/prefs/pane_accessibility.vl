@@ -62,14 +62,13 @@ pub class AccessibilityPane extends rows.Pane {
             c.group([
                 c.segmented_row("Text Size", ["Small", "Default", "Large", "Larger"], this.text, func() {
                     if (c.save("text_size", text_sizes()[me.text.peek()], "")) { c.refresh_palette(); }
-                }, detail: "In Visor programs; others follow when they start again"),
+                }, detail: "Other programs follow on restart"),
                 c.slider_row("Pointer Size", this.pointer, func() {
                     let v = 1.0 + me.pointer.peek() * 2.0;
                     let n = int(v * 10.0 + 0.5);
                     let _ = c.save("pointer_size", f"{n / 10}.{n % 10}", "");
                 }, low: "Normal", high: "Large"),
-                c.note("The pointer grows up to the 64-pixel hardware cursor: about 2.6 times on a 1x screen, 1.3 times at 2x."),
-            ], title: "Text and Pointer"),
+            ], title: "Text and Pointer", footer: "The pointer grows up to the 64-pixel hardware cursor: 2.6 times at 1x, 1.3 times at 2x"),
         ], spacing: 16);
     }
 }

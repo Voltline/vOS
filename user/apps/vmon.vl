@@ -509,7 +509,7 @@ class Monitor {
             let tx = sx + 2 + i * tw;
             let fg = COL_MUTED;
             if (this.tab == i) {
-                c.round_rect(tx, sy + 2, tw, sh - 4, theme.concentric(sr, 2.0), COL_CARD, 255);
+                c.round_rect(tx, sy + 2, tw, sh - 4, theme.CAPSULE, COL_CARD, 255);
                 fg = COL_TEXT;
             }
             let lw = c.text_width(this.medium, labels[i]);

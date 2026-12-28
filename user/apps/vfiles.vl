@@ -1090,7 +1090,7 @@ class FileManager {
             // A capsule field with a two-point accent ring, the field concentric inside it
             let fr = theme.capsule(24.0);
             c.round_rect(mid_x, 8, box_w, 24, fr, COL_ACCENT, 255);
-            c.round_rect(mid_x + 2, 10, box_w - 4, 20, theme.concentric(fr, 2.0), u32(0xffffff), 255);
+            c.round_rect(mid_x + 2, 10, box_w - 4, 20, theme.CAPSULE, u32(0xffffff), 255);
             let _ = this.draw_sym(c, "search", mid_x + 9, 13, 13, u32(0xff5c5c66));
             let sshow = this.search_query;
             let sfg = COL_TEXT;
