@@ -807,11 +807,11 @@ $(USER_KEYMAP_TEST_ELF): $(USER_DIR)/apps/keymap_test.c $(MUSL_LIBC) $(BUILTINS_
 
 $(USER_VFILES_ELF): $(USER_DIR)/apps/vfiles.vl $(VOS_CAP_FFI_OBJ) $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
-	$(VLANG_VOS) -I $(USER_DIR)/display $(USER_DIR)/apps/vfiles.vl -o $@ $(VOS_CAP_FFI_OBJ) -lvosdisplay -lfreetype
+	$(VLANG_VOS) -I $(USER_DIR)/display $(USER_DIR)/apps/vfiles.vl -o $@ $(VOS_CAP_FFI_OBJ) -lvosdisplay -lfreetype $(IMG_LIBS)
 
 $(USER_VPREFS_ELF): $(USER_DIR)/apps/vprefs.vl $(PREFS_SRC) $(VISOR_SRC) $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
-	$(VLANG_VOS) -I $(USER_DIR)/apps/prefs -I $(USER_DIR)/visor -I $(USER_DIR)/display $(USER_DIR)/apps/vprefs.vl -o $@ -lvosdisplay -lfreetype
+	$(VLANG_VOS) -I $(USER_DIR)/apps/prefs -I $(USER_DIR)/visor -I $(USER_DIR)/display $(USER_DIR)/apps/vprefs.vl -o $@ -lvosdisplay -lfreetype $(IMG_LIBS)
 
 $(USER_PREFS_BACKEND_TEST_ELF): $(USER_DIR)/apps/prefs_backend_test.vl $(USER_DIR)/apps/prefs/backend.vl $(USER_DIR)/display/proto.vl $(USER_DIR)/display/settings.vl $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
@@ -920,7 +920,7 @@ $(GPUCOMP_OBJ): $(USER_DIR)/display/gpu/gpucomp.c $(GPUCOMP_DIR)/gc_quad_vsl.h $
 
 $(USER_VDISPLAY_ELF): $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC) $(GPUCOMP_OBJ) $(VITRA_LIB)
 	@mkdir -p $(dir $@)
-	$(VLANG_VOS) $(USER_DIR)/display/vdisplay.vl -o $@ $(GPUCOMP_OBJ) -lvitra -lvosdisplay -lfreetype -lm
+	$(VLANG_VOS) $(USER_DIR)/display/vdisplay.vl -o $@ $(GPUCOMP_OBJ) -lvitra -lvosdisplay -lfreetype $(IMG_LIBS) -lm
 
 $(USER_WSDEMO_ELF): $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
@@ -940,7 +940,7 @@ $(USER_VTERM_ELF): $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 $(BUILD_DIR)/user_vshell.elf $(BUILD_DIR)/user_vlens.elf $(BUILD_DIR)/user_vgreeter.elf $(BUILD_DIR)/user_vopen.elf: \
 		$(BUILD_DIR)/user_%.elf: $(USER_DIR)/display/%.vl $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
-	$(VLANG_VOS) $< -o $@ -lvosdisplay -lfreetype
+	$(VLANG_VOS) $< -o $@ -lvosdisplay -lfreetype $(IMG_LIBS)
 
 # Visor, the UI framework (docs/visor.md): its tests and examples
 $(USER_VCLOCK_ELF): $(USER_DIR)/display/vclock.vl $(VISOR_SRC) $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
@@ -978,20 +978,28 @@ $(USER_VISOR_HELLO_ELF): $(USER_DIR)/visor/examples/hello.vl $(VISOR_SRC) $(DISP
 
 $(BUILD_DIR)/user_vview.elf: $(USER_DIR)/display/vview.vl $(VOS_CAP_FFI_OBJ) $(VISOR_SRC) $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
-	$(VLANG_VOS) -I $(USER_DIR)/visor -I $(USER_DIR)/display $< -o $@ $(VOS_CAP_FFI_OBJ) -lvosdisplay -lfreetype
+	$(VLANG_VOS) -I $(USER_DIR)/visor -I $(USER_DIR)/display $< -o $@ $(VOS_CAP_FFI_OBJ) -lvosdisplay -lfreetype $(IMG_LIBS)
 
 # The C client library goes into the sysroot, so programs built for vOS (and in vOS) can use it
 $(DISPLAY_HEADER): $(USER_DIR)/include/vos_display.h $(MUSL_LIBC)
 	@mkdir -p $(dir $@)
 	cp $< $@
 
+IMGLIBS_STAMP := $(BUILD_DIR)/imglibs.stamp
+IMG_LIBS := -lpng16 -ljpeg -lwebpdecoder -lz -lm
+$(IMGLIBS_STAMP): toolchain/build_libpng.sh toolchain/build_libjpeg.sh toolchain/build_libwebp.sh $(PYLIBS_STAMP)
+	./toolchain/build_libpng.sh
+	./toolchain/build_libjpeg.sh
+	./toolchain/build_libwebp.sh
+	touch $@
+
 DISPLAY_LIB_SRC := $(USER_DIR)/lib/vos_display.c $(USER_DIR)/lib/vd_text.c $(USER_DIR)/lib/vd_font_file.c \
-                   $(USER_DIR)/lib/vd_pty.c
+                   $(USER_DIR)/lib/vd_pty.c $(USER_DIR)/lib/vd_image.c
 DISPLAY_LIB_OBJ := $(patsubst $(USER_DIR)/lib/%.c,$(BUILD_DIR)/display-lib/%.o,$(DISPLAY_LIB_SRC))
 $(DISPLAY_LIB): $(DISPLAY_LIB_SRC) $(USER_DIR)/lib/vd_font8x8.h $(USER_DIR)/lib/vd_text_impl.h $(DISPLAY_HEADER) \
-		$(FREETYPE_LIB) $(MUSL_LIBC) $(BUILTINS_LIB)
+		$(FREETYPE_LIB) $(IMGLIBS_STAMP) $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(BUILD_DIR)/display-lib
-	$(foreach src,$(DISPLAY_LIB_SRC),$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I$(SYSROOT)/usr/include/freetype2 -c $(src) -o $(patsubst $(USER_DIR)/lib/%.c,$(BUILD_DIR)/display-lib/%.o,$(src)) &&) true
+	$(foreach src,$(DISPLAY_LIB_SRC),$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I$(SYSROOT)/usr/include -I$(SYSROOT)/usr/include/freetype2 -c $(src) -o $(patsubst $(USER_DIR)/lib/%.c,$(BUILD_DIR)/display-lib/%.o,$(src)) &&) true
 	rm -f $@
 	$(LLVM_AR) rcs $@ $(DISPLAY_LIB_OBJ)
 

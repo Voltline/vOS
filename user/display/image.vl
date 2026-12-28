@@ -1,8 +1,13 @@
-// image - reads pictures: PNG, binary PPM (P6) and uncompressed 24- and 32-bit BMP, as 0xRRGGBB
-// pixels (load_rgba() keeps transparency, premultiplied). vview shows them; vdisplay draws the wallpaper with them.
+// image - reads pictures: PNG, JPEG, WebP (via libpng/libjpeg-turbo/libwebp), binary PPM (P6),
+// and uncompressed 24- and 32-bit BMP, as 0xRRGGBB pixels (load_rgba() keeps transparency,
+// premultiplied). vview shows them; vdisplay draws the wallpaper with them.
 
 import os;
 import png;
+
+extern "C" func vd_image_decode_handle(data: rawptr<byte>, len: u64, keep_alpha: i32, out_wh: rawptr<i32>) -> rawptr<u32>;
+extern "C" func vd_image_copy(src: rawptr<u32>, dst: rawptr<u32>, count: u64) -> void;
+extern "C" func vd_image_free(px: rawptr<u32>) -> void;
 
 pub class Image {
     let w: int;
@@ -109,20 +114,55 @@ func load_png(d: vector<byte>, keep_alpha: bool) -> (Image, error) {
     return img, nil;
 }
 
-// A picture with its transparency: premultiplied 0xAARRGGBB (opaque for PPM and BMP)
+func is_jpeg(d: vector<byte>) -> bool {
+    return d.len() >= 3 && int(d[0]) == 0xff && int(d[1]) == 0xd8 && int(d[2]) == 0xff;
+}
+
+func is_webp(d: vector<byte>) -> bool {
+    return d.len() >= 12 && int(d[0]) == 82 && int(d[1]) == 73 && int(d[2]) == 70 && int(d[3]) == 70 &&
+           int(d[8]) == 87 && int(d[9]) == 69 && int(d[10]) == 66 && int(d[11]) == 80;
+}
+
+// Decodes PNG, JPEG, or WebP via libpng / libjpeg-turbo / libwebp in libvosdisplay.
+func load_native(d: vector<byte>, keep_alpha: bool) -> (Image, error) {
+    let wh = vector<i32>(2, i32(0));
+    let keep: i32 = 0;
+    if (keep_alpha) { keep = 1; }
+    let handle: rawptr<u32>;
+    let addr: u64 = 0;
+    unsafe {
+        handle = vd_image_decode_handle(d.span().raw_ptr(), u64(d.len()), keep, wh.span().raw_ptr());
+        addr = u64(handle.addr());
+    }
+    if (addr == 0) { return nil, error("failed to decode image"); }
+    let w = int(wh[0]);
+    let h = int(wh[1]);
+    let count = w * h;
+    let img = new Image();
+    img.w = w;
+    img.h = h;
+    img.px = vector<u32>(count, u32(0));
+    unsafe {
+        vd_image_copy(handle, img.px.span().raw_ptr(), u64(count));
+        vd_image_free(handle);
+    }
+    return img, nil;
+}
+
+// A picture with its transparency: premultiplied 0xAARRGGBB (opaque for JPEG, PPM and BMP)
 pub func load_rgba(path: string) -> (Image, error) {
     let d = try read_bytes(path);
-    if (png.is_png(d)) { return load_png(d, true); }
+    if (png.is_png(d) || is_jpeg(d) || is_webp(d)) { return load_native(d, true); }
     let img = try load_bytes(d);
     for (let i = 0; i < img.px.len(); i += 1) { img.px[i] = img.px[i] | u32(0xff000000); }
     return img, nil;
 }
 
 pub func load_bytes(d: vector<byte>) -> (Image, error) {
-    if (png.is_png(d)) { return load_png(d, false); }
+    if (png.is_png(d) || is_jpeg(d) || is_webp(d)) { return load_native(d, false); }
     if (d.len() >= 2 && int(d[0]) == 80 && int(d[1]) == 54) { return load_ppm(d); }
     if (d.len() >= 2 && int(d[0]) == 66 && int(d[1]) == 77) { return load_bmp(d); }
-    return nil, error("not a PNG, PPM (P6) or BMP file");
+    return nil, error("not a PNG, JPEG, WebP, PPM (P6) or BMP file");
 }
 
 pub func load(path: string) -> (Image, error) {
