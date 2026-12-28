@@ -352,7 +352,7 @@ pub class Window {
 
     // Draw what changed and show it, unless the last frame is not on screen yet
     func flush() -> error {
-        if (this.closed || this.dw.frame_pending) { return nil; }
+        if (this.closed || !this.dw.ready_to_draw()) { return nil; }
         this.content.prepare();
         if (this.dirty.empty()) { return nil; }
         let k = this.scale;
@@ -462,6 +462,7 @@ pub class App {
     let fonts: map<string, text.Font>;
     let pastes: vector<func(string)>;  // waiting for the clipboard's text, in order
     let ctx: menu.ContextMenu;         // the context menu, made on first use
+    let ctx_parent: int;
     let ctx_chosen: func(int);
 
     // Open the context menu's font now (a sandboxed program, which cannot open files later)
@@ -475,9 +476,19 @@ pub class App {
     // Show a context menu at x, y (points) in `win`; `chosen` gets the id of the item picked
     func context_menu(win: Window, x: int, y: int, items: vector<menu.MenuItem>, chosen: func(int)) -> error {
         try this.prepare_context_menu();
-        this.ctx_chosen = chosen;
+        this.dismiss_menu();
         this.ctx.open(win.dw, x * win.scale, y * win.scale, items);
+        if (this.ctx.is_open()) {
+            this.ctx_parent = win.dw.id;
+            this.ctx_chosen = chosen;
+        }
         return nil;
+    }
+
+    func dismiss_menu() {
+        if (this.ctx != nil) { this.ctx.close(); }
+        this.ctx_parent = 0;
+        this.ctx_chosen = nil;
     }
 
     // Events of the context menu's own window; true if `ev` was one
@@ -492,7 +503,8 @@ pub class App {
             }
             case PointerButton(w, button, pressed, x, y) {
                 if (!c.owns(w)) {
-                    if (pressed) { c.close(); }   // a click elsewhere dismisses it
+                    // Ignore queued clicks from a popup that has already been replaced.
+                    if (pressed && this.find(w) != nil) { this.dismiss_menu(); }
                     return false;
                 }
                 chosen = c.on_button(button, pressed, x, y);
@@ -511,10 +523,10 @@ pub class App {
             case PointerLeave(w) { if (!c.owns(w)) { return false; } }
             default { return false; }
         }
-        if (chosen >= 0) {
-            let f = this.ctx_chosen;
-            if (f != nil) { f(chosen); }
-        }
+        // Release the old callback before invoking it: it may open a new menu.
+        let f = this.ctx_chosen;
+        if (!c.is_open()) { this.dismiss_menu(); }
+        if (chosen >= 0 && f != nil) { f(chosen); }
         return true;
     }
 
@@ -569,6 +581,7 @@ pub class App {
     func quit() { this.loop.quit(); }
 
     func forget(win: Window) {
+        if (this.ctx_parent == win.dw.id) { this.dismiss_menu(); }
         for (let i = 0; i < this.windows.len(); i += 1) {
             if (this.windows[i] == win) { this.windows.erase(i); return; }
         }
@@ -631,10 +644,17 @@ pub class App {
         while (!this.loop.stopping && this.windows.len() > 0) {
             let limit = -1;
             if (this.conn.pending.len() > 0) { limit = 0; }
-            let _ = try this.loop.wait(this.conn.fd, limit);
-            let events = try this.conn.events(0);
-            for ev in events { try this.dispatch(ev); }
-            try this.flush();
+            let readable = try this.loop.wait(this.conn.fd, limit);
+            if (this.loop.stopping) { break; }
+            if (readable || this.conn.pending.len() > 0) {
+                let events = try this.conn.events(0);
+                for ev in events { try this.dispatch(ev); }
+            }
+            if (!this.loop.stopping) { try this.flush(); }
+        }
+        // A timer or menu can request quit while windows still own shared buffers.
+        if (this.loop.stopping) {
+            while (this.windows.len() > 0) { try this.windows[this.windows.len() - 1].close(); }
         }
         return nil;
     }

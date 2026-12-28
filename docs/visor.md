@@ -69,9 +69,11 @@ content fills the whole frame: the server draws no title bar, only the three but
 content's top left. `set_drag_regions([rects])` says where a press moves the window; without any,
 the top strip does.
 
-**The run loop.** `app.after(ms, f)`, `app.every(ms, f)` and `app.cancel(id)` run timers;
-`app.watch(fd, events, f)` calls `f(revents)` when a descriptor is ready; `app.quit()` stops. The
-same `Loop` works without a window server (`vc.new_loop()`, `loop.run()`), for tools and tests.
+**The run loop.** `app.after(ms, f)`, `app.every(ms, f)` and `app.cancel(id)` manage timers.
+`app.watch(fd, events, f)` calls `f(revents)` when a descriptor is ready. After `app.quit()`,
+`app.run()` closes the remaining windows before returning. Closing a window also dismisses
+its context menu and releases the menu callback. The same `Loop` works without a window
+server (`vc.new_loop()`, `loop.run()`) for tools and tests.
 
 The example `visor_hello` (on the image as `/usr/bin/visor_hello`) shows a full-size content window
 with a sidebar, a button, and a clock that redraws only its own corner.

@@ -1,10 +1,13 @@
 // Tests of Visor's core and frame callbacks without a window server.
 
 import display;
+import menu;
 import os;
+import paint;
 import proto;
 import std;
 import sys;
+import text;
 import visor.core as vc;
 
 class Counts {
@@ -131,12 +134,20 @@ func test_cancel_in_callback() {
     let _ = c_wr.write("");
 }
 
-// Keep the peer silent until the popup is gone, then deliver its late DONE first.
-func test_frame_callbacks() -> error {
-    let client, peer = try sys.socketpair(sys.SOCK_SEQPACKET);
+func test_connection(client: int) -> display.Connection {
     let conn = new display.Connection();
     conn.fd = client;
     conn.next_id = 2;
+    conn.scale = 1;
+    return conn;
+}
+
+// Keep the peer silent until the popup is gone, then deliver its late DONE first.
+func test_frame_callbacks() -> error {
+    let client, peer = try sys.socketpair(sys.SOCK_SEQPACKET);
+    defer { let _ = sys.close(peer); }
+    let conn = test_connection(client);
+    defer conn.close();
     let popup = try conn.create_window(8, 8, "popup");
     let main_win = try conn.create_window(8, 8, "main");
     try popup.present();
@@ -158,8 +169,125 @@ func test_frame_callbacks() -> error {
     }
     check(!main_win.frame_pending && conn.callbacks.len() == 0, "frame completed");
     try main_win.destroy();
-    let _ = sys.close(client);
-    let _ = sys.close(peer);
+    return nil;
+}
+
+// Hold both buffers, then release the older one. It must catch up with both the
+// intervening damage and the most recent edit before the next commit.
+func test_buffers() -> error {
+    let client, peer = try sys.socketpair(sys.SOCK_SEQPACKET);
+    defer { let _ = sys.close(peer); }
+    let conn = test_connection(client);
+    let win = try conn.create_window(8, 8, "buffers");
+    try win.set_alpha(true);
+    try win.resize(4, 4);
+    check(conn.buffers.len() == 0, "no shared buffer before first present");
+    let px = win.pixels();
+    px[0] = u32(1);
+    for (let row = 0; row < 4; row += 1) { win.damage_rect(0, row, 4, 1); }
+    check(win.full_damage(), "adjacent rows form one damage region");
+    try win.present();
+    let first = conn.buffers.keys()[0];
+    px[1] = u32(2);
+    win.damage_rect(1, 0, 1, 1);
+    try win.present();
+    px[2] = u32(3);
+    win.damage_rect(2, 0, 1, 1);
+    try win.present();
+    check(win.waiting && conn.buffers.len() == 2 && conn.callbacks.len() == 1, "bounded pending work");
+    try new proto.Message(first, proto.BUFFER_RELEASE).send(peer);
+    let _ = try conn.events(0);
+    check(!win.waiting && conn.callbacks.len() == 1, "release resumes pending frame");
+    unsafe {
+        let pixels = rawptr<u32>(win.bufs[0].shared.addr).as_span(16);
+        check(pixels[0] == u32(1) && pixels[1] == u32(2) && pixels[2] == u32(3), "partial repaint");
+    }
+    px[3] = u32(4);
+    win.damage_rect(3, 0, 1, 1);
+    try win.present();
+    check(win.waiting && !win.full_damage(), "queued partial repaint");
+    try win.present();
+    win.damage_rect(0, 0, 1, 1);
+    check(win.waiting && win.full_damage(), "pending full repaint covers later edits");
+    try win.resize(2, 2);
+    check(!win.waiting && conn.buffers.len() == 0 && win.frame_pending, "resize retires only buffers");
+    try win.present();
+    conn.close();
+    conn.close();
+    check(conn.buffers.len() == 0 && conn.windows.len() == 0 && conn.callbacks.len() == 0, "disconnect cleanup");
+    check(!win.ready_to_draw() && win.present() != nil, "cannot revive a closed window");
+    check(conn.request_clipboard() != nil && conn.clipboard_requests.len() == 0, "failed clipboard request");
+    check(conn.roundtrip() != nil && conn.synced.len() == 0, "failed sync request");
+    return nil;
+}
+
+func test_event_batches() -> error {
+    let client, peer = try sys.socketpair(sys.SOCK_SEQPACKET);
+    defer { let _ = sys.close(peer); }
+    let conn = test_connection(client);
+    for (let i = 0; i < 70; i += 1) {
+        try new proto.Message(proto.DISPLAY, proto.TOPLEVEL).arg(i).arg(0).text("demo").text(f"item {i}").send(peer);
+    }
+    let batch = try conn.events(0);
+    check(batch.len() > 0 && batch.len() < 70, "input burst yields to the main loop");
+    let seen = 0;
+    while (batch.len() > 0) {
+        for ev in batch {
+            match ev {
+                case Toplevel(id, _, app, title) {
+                    check(id == seen && app == "demo" && title == f"item {seen}", "packet order and text");
+                    seen += 1;
+                }
+                default { fail("expected toplevel"); }
+            }
+        }
+        batch = try conn.events(0);
+    }
+    check(seen == 70, "all queued packets delivered");
+    conn.close();
+    return nil;
+}
+
+class FrameProbe implements vc.Content {
+    let draws: int;
+    func prepare() { }
+    func draw(c: paint.Canvas, dirty: vc.Rect) { this.draws += 1; }
+    func handle(ev: vc.Event) -> bool { return false; }
+}
+
+// A batch already handed to the app can outlive the menu it refers to.
+func test_menu_batch() -> error {
+    let client, peer = try sys.socketpair(sys.SOCK_SEQPACKET);
+    defer { let _ = sys.close(peer); }
+    let app = new vc.App();
+    app.conn = test_connection(client);
+    defer app.conn.close();
+    app.loop = vc.new_loop();
+    app.ctx = new menu.ContextMenu(app.conn, try text.builtin(1));
+    let probe = new FrameProbe();
+    let win = try app.window(20, 20, "test", 0, probe);
+    try app.flush();
+    let main_cb = win.dw.frame_callback;
+    win.invalidate_all();
+    let items = [menu.item("Open", 1)];
+    try app.context_menu(win, 0, 0, items, func(id: int) { fail("stale choice"); });
+    let old = app.ctx.win;
+    try new proto.Message(old.frame_callback, proto.DONE).arg(1).send(peer);
+    try new proto.Message(old.id, proto.POINTER_BUTTON).arg(proto.BTN_LEFT).arg(1).arg(8).arg(10).send(peer);
+    let batch = try app.conn.events(0);
+    check(batch.len() == 2, "popup batch");
+    try app.context_menu(win, 0, 0, items, func(id: int) { fail("wrong menu"); });
+    for ev in batch { try app.dispatch(ev); }
+    try app.flush();
+    check(app.ctx.is_open() && probe.draws == 1, "old popup cannot close the new one or release main frame");
+    try new proto.Message(main_cb, proto.DONE).arg(2).send(peer);
+    for ev in try app.conn.events(0) { try app.dispatch(ev); }
+    try app.flush();
+    check(probe.draws == 2, "pending redraw follows main completion");
+    app.after(0, func() { app.quit(); });
+    try app.run();
+    check(win.closed && !app.ctx.is_open() && app.ctx_chosen == nil, "quit dismisses menu and releases callback");
+    check(app.conn.windows.len() == 0 && app.conn.callbacks.len() == 0, "quit retires frames");
     return nil;
 }
 
@@ -169,5 +297,8 @@ func main() {
     test_loop();
     test_cancel_in_callback();
     check(test_frame_callbacks() == nil, "frame callbacks");
+    check(test_buffers() == nil, "display buffers");
+    check(test_event_batches() == nil, "event batches");
+    check(test_menu_batch() == nil, "menu batch");
     println("[TEST] visor_test: PASS (rects, regions, timers, watches, cancelling in callbacks, frames)");
 }
