@@ -1581,6 +1581,71 @@ PREFS_COMMANDS = [
 ]
 PREFS_REQUIRED = ["[TEST] prefs_smoke_test: PASS", "PREFS_RC=0"]
 
+# ===== Python 3.13 & base libraries (Phase 32) =====
+PYTHON_COMMANDS = [
+    (PROMPT, "python3 --version; "
+             "python3 -c \""
+             "import sys, zlib, bz2, lzma, sqlite3, ctypes, ssl, hashlib, json, "
+             "xml.etree.ElementTree as ET, datetime, urllib.request, threading, "
+             "http.server, functools, tempfile, os, _ssl, _sqlite3, _ctypes; "
+             "assert _ssl.__file__.endswith('.so'), _ssl.__file__; "
+             "assert _sqlite3.__file__.endswith('.so'), _sqlite3.__file__; "
+             "assert _ctypes.__file__.endswith('.so'), _ctypes.__file__; "
+             "assert zlib.decompress(zlib.compress(b'vos-zlib')) == b'vos-zlib'; "
+             "assert bz2.decompress(bz2.compress(b'vos-bz2')) == b'vos-bz2'; "
+             "assert lzma.decompress(lzma.compress(b'vos-xz')) == b'vos-xz'; "
+             "db = sqlite3.connect(':memory:'); "
+             "db.execute('create table t(x int, y text)'); "
+             "db.execute('insert into t values(7, ?)', ('ok',)); "
+             "assert db.execute('select x,y from t').fetchall() == [(7, 'ok')]; "
+             "assert ET.fromstring('<r a=\\\"1\\\">hi</r>').text == 'hi'; "
+             "assert len(hashlib.sha256(b'abc').hexdigest()) == 64; "
+             "libc = ctypes.CDLL(None); libc.strlen.restype = ctypes.c_size_t; "
+             "assert libc.strlen(b'hello') == 5; "
+             "assert datetime.datetime.now(datetime.timezone.utc).year >= 2026; "
+             "ctx = ssl.create_default_context(); "
+             "assert ctx.cert_store_stats()['x509_ca'] >= 100, ctx.cert_store_stats(); "
+             "print('PY_MODS=OK')\"\n"),
+    (PROMPT, "python3 -c \""
+             "import functools, http.server, os, tempfile, threading, urllib.request; "
+             "d = tempfile.mkdtemp(prefix='pyhttp_'); "
+             "open(os.path.join(d, 'hi.txt'), 'wb').write(b'hello-vos-http'); "
+             "handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=d); "
+             "srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), handler); "
+             "port = srv.server_address[1]; "
+             "th = threading.Thread(target=srv.serve_forever, daemon=True); th.start(); "
+             "body = urllib.request.urlopen(f'http://127.0.0.1:{port}/hi.txt', timeout=10).read(); "
+             "srv.shutdown(); srv.server_close(); "
+             "assert body == b'hello-vos-http', body; "
+             "print('PY_HTTP=OK')\"\n"),
+    (PROMPT, "python3 -c \""
+             "import base64, hashlib, os, subprocess, tempfile, zipfile; "
+             "td = tempfile.mkdtemp(prefix='pypip_'); "
+             "whl = os.path.join(td, 'vosdemo-1.0.0-py3-none-any.whl'); "
+             "files = {"
+             "'vosdemo/__init__.py': b'VAL = 1234\\n', "
+             "'vosdemo-1.0.0.dist-info/METADATA': b'Metadata-Version: 2.1\\nName: vosdemo\\nVersion: 1.0.0\\n', "
+             "'vosdemo-1.0.0.dist-info/WHEEL': b'Wheel-Version: 1.0\\nGenerator: vos\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n'}; "
+             "rec = []; "
+             "z = zipfile.ZipFile(whl, 'w'); "
+             "[ (z.writestr(k, v), rec.append(f'{k},sha256={base64.urlsafe_b64encode(hashlib.sha256(v).digest()).rstrip(b\\\"=\\\").decode()},{len(v)}')) for k, v in files.items() ]; "
+             "rec.append('vosdemo-1.0.0.dist-info/RECORD,,'); "
+             "z.writestr('vosdemo-1.0.0.dist-info/RECORD', '\\n'.join(rec) + '\\n'); "
+             "z.close(); "
+             "r = subprocess.run(['pip3', 'install', '--no-index', '--no-build-isolation', '--no-deps', '--break-system-packages', whl], check=True); "
+             "print('PY_PIP_INSTALL=OK')\" && "
+             "python3 -c \"import vosdemo; assert vosdemo.VAL == 1234; print('PY_PIP_IMPORT=OK')\"\n"),
+    (PROMPT, "python3 -c \""
+             "import argparse, json, re, socket, tempfile; "
+             "p = argparse.ArgumentParser(); p.add_argument('--n', type=int); "
+             "a = p.parse_args(['--n', '9']); "
+             "assert json.loads(json.dumps({'n': a.n}))['n'] == 9; "
+             "assert re.sub(r'\\x1b\\[[0-9;]*m', '', '\\x1b[32mok\\x1b[0m') == 'ok'; "
+             "print('PY_HARNESS=OK')\"\n"),
+    (PROMPT, "exit\n"),
+]
+PYTHON_REQUIRED = ["Python 3.13.", "PY_MODS=OK", "PY_HTTP=OK", "PY_PIP_INSTALL=OK", "PY_PIP_IMPORT=OK", "PY_HARNESS=OK"]
+
 GROUPS = {
     "core": [(in_vsh(CORE_COMMANDS), CORE_REQUIRED), (in_vsh(PERSIST_COMMANDS), PERSIST_REQUIRED)],
     "posix": [(in_vsh(POSIX_COMMANDS), POSIX_REQUIRED)],
@@ -1607,6 +1672,7 @@ GROUPS = {
     "trace": [(TRACE_COMMANDS, TRACE_REQUIRED)],
     "sched": [(SCHED_COMMANDS, SCHED_REQUIRED)],
     "prefs": [(PREFS_COMMANDS, PREFS_REQUIRED)],
+    "python": [(PYTHON_COMMANDS, PYTHON_REQUIRED)],
 }
 
 FORBIDDEN_MARKERS = ["PANIC:", "FAIL"]

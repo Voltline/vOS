@@ -860,6 +860,29 @@ $(USER_DOAS_ELF): toolchain/build_doas.sh $(MUSL_LIBC) $(BUILTINS_LIB)
 $(USER_DROPBEAR_ELF): toolchain/build_dropbear.sh $(MUSL_LIBC) $(BUILTINS_LIB)
 	./toolchain/build_dropbear.sh $@
 
+PYLIBS_STAMP := $(BUILD_DIR)/pylibs.stamp
+CA_CERTS_STAMP := build/ssl/certs/ca-certificates.crt
+PYTHON_STAMP := $(BUILD_DIR)/python.stamp
+
+$(PYLIBS_STAMP): toolchain/build_zlib.sh toolchain/build_bzip2.sh toolchain/build_xz.sh \
+		toolchain/build_libffi.sh toolchain/build_expat.sh toolchain/build_sqlite.sh \
+		toolchain/build_openssl.sh $(MUSL_LIBC) $(BUILTINS_LIB) $(USER_DEBUG_STAMP)
+	./toolchain/build_zlib.sh
+	./toolchain/build_bzip2.sh
+	./toolchain/build_xz.sh
+	./toolchain/build_libffi.sh
+	./toolchain/build_expat.sh
+	./toolchain/build_sqlite.sh
+	./toolchain/build_openssl.sh
+	touch $@
+
+$(CA_CERTS_STAMP): toolchain/build_ca_certs.sh
+	./toolchain/build_ca_certs.sh
+
+$(PYTHON_STAMP): toolchain/build_python.sh toolchain/vos-cc-dyn $(PYLIBS_STAMP) $(SHARED_STAMP)
+	./toolchain/build_python.sh
+	touch $@
+
 $(USER_MM_TEST_ELF): $(USER_DIR)/apps/mm_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -o $@
@@ -1115,7 +1138,7 @@ $(BUILD_DIR)/user_%.elf: $(USER_DIR)/apps/%.vl $(USER_DIR)/apps/cli.vl $(VLANGRT
 $(USER_VLANGC_ELF): $(LLVM_CORE_LIB) $(VLANG_COMPILER_SRC)
 	./toolchain/build_vlangc_target.sh $@
 
-$(DISK_IMG): $(USER_ELFS) $(USER_ETC) $(USER_DIR)/bundles/Lens.app/Info toolchain/mkvfs.py $(MIMALLOC_A) $(MIMALLOC_SO) $(ICON_FILES) $(KEYMAPS_SRC)
+$(DISK_IMG): $(USER_ELFS) $(USER_ETC) $(USER_DIR)/bundles/Lens.app/Info toolchain/mkvfs.py $(MIMALLOC_A) $(MIMALLOC_SO) $(ICON_FILES) $(KEYMAPS_SRC) $(PYTHON_STAMP) $(CA_CERTS_STAMP)
 	python3 toolchain/mkvfs.py -o $@ --size-mb 512 \
 		--file /sbin/init=$(USER_INIT_ELF) \
 		--file /sbin/launchd=$(USER_LAUNCHD_ELF) \
@@ -1312,6 +1335,9 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) $(USER_DIR)/bundles/Lens.app/Info toolchai
 		--file /usr/lib/libc.a=$(SYSROOT)/usr/lib/libc.a \
 		--file /usr/lib/libclang_rt.builtins.a=$(SYSROOT)/usr/lib/libclang_rt.builtins.a \
 		--file /usr/lib/libvlangrt.a=$(SYSROOT)/usr/lib/libvlangrt.a \
+		--tree /usr=$(BUILD_DIR)/python-root/usr \
+		--file /etc/ssl/certs/ca-certificates.crt=$(CA_CERTS_STAMP) \
+		--symlink /etc/ssl/cert.pem=/etc/ssl/certs/ca-certificates.crt \
 		--tree /etc=$(USER_DIR)/etc \
 		--mode /etc/shadow=0600 \
 		--mode /etc/gshadow=0600 \
