@@ -246,9 +246,10 @@ To measure smoothness, the server can log each frame. A root client starts the l
 
 - `M key value`: metadata at the top: `width`, `height`, `scale`, `gpu` (0 or 1), `period_us`.
 - `F frame start compose copy flush composed_px sent_px commits`: a frame was presented. `start` is absolute; `compose`, `copy` and `flush` are how long each took. On the GPU path the whole frame counts as compose. `composed_px` is the number of pixels composed, `sent_px` the number of pixels flushed to the device, and `commits` the number of client commits the frame contains.
-- `I seq time kind pid`: input was delivered to a client: `kind` is `key`, `button`, `motion` or `scroll`, and `pid` is the receiving process.
+- `I seq time kind pid`: input was delivered to a client: `kind` is `key`, `button`, `motion`, `scroll` or `resize`, and `pid` is the receiving process. Input the server answers itself has `pid` 0 and `kind` `drag` (moving a window, or a drag and drop), and the next frame answers it.
 - `C frame pid window px`: a commit that goes into `frame`, with its damaged pixels.
-- `R seq frame`: the first frame that contains a commit made by that client after input `seq`, if that commit came within 500 ms (input that changes nothing on screen gets no `R`). The latency from input to screen is that frame's `start` plus `compose`, `copy` and `flush`, minus the input's `time`.
+- `K seq submit done px`: a flush or 3D fence the device completed (from `VOSFB_FLUSH_TIMES`): when it was submitted and done, and the pixels flushed.
+- `R seq frame`: the first frame that contains a commit made by that client after input `seq`, if that commit came within 200 ms (input that changes nothing on screen gets no `R`). The latency from input to screen is that frame's `start` plus `compose`, `copy` and `flush`, minus the input's `time`.
 
 A client started with `VD_STATS=1` in its environment prints its own counts to stderr every 2 seconds while it commits: commits, kilopixels sent, frame callbacks, input events, and the average and longest time from input to the next commit. From C, use `vd_trace(conn, mode, path)`; from vLang, `conn.trace(mode, path)`.
 

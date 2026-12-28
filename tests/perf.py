@@ -197,6 +197,9 @@ def drive_scenario(name, qmp_sock, width=1280, height=800, capture=None):
         time.sleep(0.6)
         if capture:
             capture()
+        # The desktop comes in (menu bar, Dock and windows slide in) for about 2 s after login:
+        # let it settle so that the next scenarios measure themselves, not the reveal
+        time.sleep(3.0)
     elif name == "window_drag":
         p0 = (width * 39 // 100, height * 32 // 100)
         p1 = (width * 59 // 100, height * 42 // 100)

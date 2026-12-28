@@ -43,7 +43,8 @@ const FBIOPAN_DISPLAY: u64 = 0x4606;
 const VOSFB_CURSOR_IMAGE: u64 = 0x5610;
 const VOSFB_CURSOR_MOVE: u64 = 0x5611;
 const VOSFB_DISPLAY_SIZE: u64 = 0x5612;
-const VOSFB_FLUSH: u64 = 0x5613;    // struct FbFlush: send a rectangle of the framebuffer to the display
+const VOSFB_FLUSH: u64 = 0x5613;
+const VOSFB_FLUSH_TIMES: u64 = 0x5615;   // the device's recent flush and fence times (docs/fbdev.md)    // struct FbFlush: send a rectangle of the framebuffer to the display
 const VOSFB_FLUSH_ASYNC: u32 = 1;
 const EVIOCGABS_X: u64 = 0x80184540;
 const EVIOCGABS_Y: u64 = 0x80184541;
@@ -93,7 +94,7 @@ const MIN_H = 32;
 const MAX_SIZE = 8192;
 const FRAME_NS: i64 = 16666667;
 const TRACE_LINES = 120000;
-const TRACE_ANSWER_NS: i64 = 500000000;
+const TRACE_ANSWER_NS: i64 = 200000000;
 const REPEAT_DELAY_NS: i64 = 450000000;
 const REPEAT_NS: i64 = 33000000;
 const DOUBLE_CLICK_MS = 400;
@@ -2461,7 +2462,7 @@ class Server {
 
     func pointer_moved() {
         if (this.dnd != nil) {
-            if (!this.dnd.dropped) { this.dnd_motion(); this.dnd_damage(); return; }
+            if (!this.dnd.dropped) { this.dnd_motion(); this.dnd_damage(); this.trace_server("drag"); return; }
         }
         if (this.drag == DRAG_MOVE) {
             let win = this.drag_win;
@@ -2475,6 +2476,7 @@ class Server {
                 win.zoomed = false;
             }
             this.add_damage(win.bounds());
+            this.trace_server("drag");
             return;
         }
         if (this.drag == DRAG_RESIZE) {
@@ -2493,6 +2495,7 @@ class Server {
                 this.drag_h = h;
                 this.drag_win.zoomed = false;
                 this.configure(this.drag_win, w, h);
+                this.trace_input(this.drag_win.client, "resize");
             }
             return;
         }
@@ -3708,6 +3711,14 @@ class Server {
         c.traced_at.push(sys.monotonic_ns());
     }
 
+    // Input the server answers itself (moving a window): the next frame shows it
+    func trace_server(kind: string) {
+        if (!this.trace.on) { return; }
+        this.trace.seq += 1;
+        this.trace.add(f"I {this.trace.seq} {sys.monotonic_ns() / 1000} {kind} 0");
+        this.trace.answered.push(this.trace.seq);
+    }
+
     // A commit: it goes into the next frame, and answers the input its client was given
     func trace_commit(c: Client, win: Window, damage: vector<Rect>) {
         let px = 0;
@@ -3732,12 +3743,37 @@ class Server {
         for r in damage { px += i64(r.w * r.h); }
         tr.add(f"F {tr.frame} {start / 1000} {compose / 1000} {copy / 1000} {flush / 1000} {px} {sent} {tr.commits}");
         for s in tr.answered { tr.add(f"R {s} {tr.frame}"); }
+        this.trace_flush_times();
         tr.answered.clear();
         tr.commits = 0;
         if (this.trace_path.len() > 0 && start - tr.written_ns > i64(5000000000)) {
             tr.written_ns = start;
             let err = tr.write(this.trace_path);
             if (err != nil) { eprintln("vdisplay: trace:", err); }
+        }
+    }
+
+    // The device's flush and fence times since the last frame, as K lines (kernels without
+    // VOSFB_FLUSH_TIMES fail the ioctl, and there are none)
+    func trace_flush_times() {
+        if (this.fbfd < 0) { return; }
+        let buf = vector<byte>(8 + 64 * 32, byte(0));
+        let ok = false;
+        unsafe {
+            let _, err = sys.ioctl(this.fbfd, VOSFB_FLUSH_TIMES, buf.span().raw_ptr().addr());
+            ok = err == nil;
+        }
+        if (!ok) { return; }
+        let s = buf.span();
+        let n = int(s.read_u32(0));
+        if (n > 64) { n = 64; }
+        for (let i = 0; i < n; i += 1) {
+            let o = 8 + i * 32;
+            let seq = s.read_u32(o);
+            let px = s.read_u32(o + 4);
+            let submit = s.read_i64(o + 8) / 1000;
+            let done = s.read_i64(o + 16) / 1000;
+            this.trace.add(f"K {seq} {submit} {done} {px}");
         }
     }
 
