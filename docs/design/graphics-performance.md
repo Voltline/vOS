@@ -102,7 +102,9 @@ The motion redesign of the login screen, first part:
 - Typed dots show at once at 70 % of their size and settle in 0.1 s; they used to grow from nothing with a bounce.
 - A change of user is one stiffer spring (0.20 s), and a picture's brightness follows its size.
 
-Left for G2: blurring again only the changed part behind the menu bar and Dock, and the open, close and minimize animations as layer transforms where they still ask the client to draw.
+**G2 part 2 (2026-12-28).** A frosted panel keeps the unblurred scene behind and around it (`fr_raw`), updated where the scene changes. When a change behind it covers less than 60 % of the panel, only the part within reach of the change is blurred again. That part reads a wider area from the raw copy, on the same grid of cells as the whole panel, so it comes out identical. A check that blurred the whole panel after each partial blur found no differing pixel: 33 partial blurs of the menu bar and 135 of the Dock, at the Liquid and the Frosted level.
+
+On AArch64 HVF at 2880x1800, the desktop already meets the targets. Dragging a window: input to screen P50 5 ms, P95 14 ms, frames P95 11 ms. Dock hover: frames P95 10.5 ms. A window as wide as the Dock dragged behind it: frames P50 9.6 ms; such a change covers most of the Dock, so it is still blurred whole. The open, close and minimize animations were already transforms of the server's copy of the window (Phase 25), so the client does not draw during them.
 
 ### G3. Fewer copies
 

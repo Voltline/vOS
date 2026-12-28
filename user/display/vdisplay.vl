@@ -360,6 +360,13 @@ class Window {
     let fr_cache: vector<u32>;
     let fr_rect: Rect;
     let fr_level: int;                 // the glass level it was blurred at, -1 for none
+    // What frost() read for the whole panel, before blurring (the unblurred scene behind it and
+    // around it), kept up to date where the scene changes. A change behind part of the panel
+    // then blurs only that part again, from this
+    let fr_raw: vector<u32>;
+    let fr_raw_rect: Rect;             // what fr_raw holds: the panel and what frost() reads
+    let fr_grid: Rect;                 // what frost() read for the whole panel: its cells' origin
+    let fr_raw_level: int;
 
     func normal() -> bool { return this.role == proto.ROLE_NORMAL; }
 
@@ -805,6 +812,7 @@ class Server {
     // Content that frosted panels changed since the last frame, kept apart from `damage`: it
     // does not change what is behind them
     let panel_damage: vector<Rect>;
+    let fr_partial: bool;           // frost() blurs part of a panel again, from its raw copy
     // Parts drawn again only because a layer over everything changes (a fading screen of a
     // session transition): what is under it has not changed, so frosted panels keep their blur
     let overlay_damage: vector<Rect>;
@@ -3463,11 +3471,21 @@ class Server {
         if (this.damage.len() > 0 || quick.len() > 0 || this.overlay_damage.len() > 0) {
             let w = this.width;
             let t0 = this.last_frame;
-            // A frosted panel shows a blur of what is behind it, so all of it is drawn again when
-            // any of that changes, after everything else
+            // A frosted panel shows a blur of what is behind it, so it is drawn again when any of
+            // that changes, after everything else: only the part near the change when its raw
+            // copy holds, else all of it
+            let part_win: vector<Window> = [];
+            let part_out: vector<Rect> = [];
+            for p in this.desk.panels {
+                if (!p.frosted()) { continue; }
+                let out = this.partial_frost_rect(p);
+                if (out.empty()) { continue; }
+                part_win.push(p);
+                part_out.push(out);
+            }
             for (let pass = 0; pass < 2; pass += 1) {
                 for p in this.desk.panels {
-                    if (!p.frosted()) { continue; }
+                    if (!p.frosted() || win_index(part_win, p) >= 0) { continue; }
                     let o = p.outer();
                     for (let i = 0; i < this.damage.len(); i += 1) {
                         if (!this.damage[i].intersect(o).empty()) { this.add_damage(o); break; }
@@ -3479,6 +3497,11 @@ class Server {
             for p in this.desk.panels {
                 if (!p.frosted()) { continue; }
                 let o = p.outer().intersect(screen_rect);
+                let pi = win_index(part_win, p);
+                if (pi >= 0) {
+                    this.frost_part(p, part_out[pi]);
+                    continue;
+                }
                 let hit = false;
                 for d in this.damage {
                     if (!d.intersect(o).empty()) { hit = true; }
@@ -3488,6 +3511,7 @@ class Server {
                 this.keep_backdrop(p, o);
                 this.compose_window(p, o);
             }
+            for r in part_out { this.damage.push(r); }
             // The overlay's parts: the scene without frosted panels, then those from their cache
             // (a panel the long way already drew is skipped: its parts are in damage)
             for r in this.overlay_damage {
@@ -3811,6 +3835,66 @@ class Server {
 
     // Draw what is in r into the back buffer. Parts of r that a window covers completely start
     // at that window, without the wallpaper and the windows below it.
+    // The part of frosted panel p to blur again for this frame's damage, from its raw copy:
+    // empty when nothing behind it changed, or when it must be blurred whole
+    func partial_frost_rect(p: Window) -> Rect {
+        let none = Rect(x: 0, y: 0, w: 0, h: 0);
+        if (this.gpu || this.glass_level == GLASS_SOLID) { return none; }
+        let screen = Rect(x: 0, y: 0, w: this.width, h: this.height);
+        let o = p.outer().intersect(screen);
+        if (o.empty() || p.fr_raw_level != this.glass_level || p.fr_level != this.glass_level) { return none; }
+        if (p.fr_rect.x != o.x || p.fr_rect.y != o.y || p.fr_rect.w != o.w || p.fr_rect.h != o.h) { return none; }
+        if (p.fr_raw.len() != p.fr_raw_rect.w * p.fr_raw_rect.h || !p.fr_raw_rect.covers(o)) { return none; }
+        // Panels below it are part of what it blurs: those must not have changed
+        for q in this.desk.panels {
+            if (q == p) { break; }
+            if (q.frosted() && !q.outer().intersect(p.fr_raw_rect).empty()) { return none; }
+        }
+        let k = this.m.scale;
+        let reach = 18 * k;
+        let d = 4 * k;
+        let passes = 3;
+        if (this.glass_level != GLASS_FROSTED) { reach = 4 * k; d = 2 * k; passes = 1; }
+        let pad = passes * reach + 2 * d;
+        if (this.glass_level == GLASS_LIQUID) { pad += 26 * k; }
+        let changed = none;
+        for r in this.damage {
+            let x = r.intersect(p.fr_raw_rect);
+            if (!x.empty()) { changed = changed.join(x); }
+        }
+        if (changed.empty()) { return none; }
+        let out = Rect(x: changed.x - pad, y: changed.y - pad, w: changed.w + 2 * pad, h: changed.h + 2 * pad).intersect(o);
+        if (out.empty()) { return none; }
+        // Most of it: as quick to blur it all
+        if (out.w * out.h * 10 > o.w * o.h * 6) { return none; }
+        return out;
+    }
+
+    // Blurs part `out` of frosted panel p again: the scene that changed goes into its raw copy,
+    // the part is blurred from that, and its content is drawn over it
+    func frost_part(p: Window, out: Rect) {
+        let w = this.width;
+        let fr = p.fr_raw_rect;
+        for r in this.damage {
+            let x = r.intersect(fr);
+            for (let y = x.y; y < x.y + x.h; y += 1) {
+                p.fr_raw.span((y - fr.y) * fr.w + x.x - fr.x, x.w).copy_from(this.back.span(y * w + x.x, x.w));
+            }
+        }
+        // frost() mixes its edges with what is under them: the raw scene
+        for (let y = out.y; y < out.y + out.h; y += 1) {
+            this.back.span(y * w + out.x, out.w).copy_from(p.fr_raw.span((y - fr.y) * fr.w + out.x - fr.x, out.w));
+        }
+        this.fr_partial = true;
+        this.frost(p, out);
+        this.fr_partial = false;
+        let c = p.fr_rect;
+        for (let y = out.y; y < out.y + out.h; y += 1) {
+            p.fr_cache.span((y - c.y) * c.w + out.x - c.x, out.w).copy_from(this.back.span(y * w + out.x, out.w));
+        }
+        this.compose_window(p, out);
+    }
+
     // Whether no window or panel above p shows in r
     func nothing_over(p: Window, r: Rect) -> bool {
         let above = false;
@@ -4036,6 +4120,42 @@ class Server {
         let around = Rect(x: o.x - pad_e, y: o.y - pad_e,
                           w: o.w + 2 * pad_e, h: o.h + 2 * pad_e);
         let e = around.intersect(Rect(x: 0, y: 0, w: w, h: h));
+        // The source of the unblurred pixels: the screen, or the panel's raw copy when only a
+        // part is blurred again. That part reads a wider area, on the same grid of d-pixel cells
+        // as the whole panel, so that it comes out the same as the whole would
+        let src = this.back;
+        let src_w = w;
+        let src_x = 0;
+        let src_y = 0;
+        let partial = this.fr_partial;
+        if (partial) {
+            let fr = p.fr_grid;
+            let m = passes * reach + 2 * d;
+            let a = Rect(x: around.x - m, y: around.y - m, w: around.w + 2 * m, h: around.h + 2 * m).intersect(fr);
+            let x0 = fr.x + (a.x - fr.x) / d * d;
+            let y0 = fr.y + (a.y - fr.y) / d * d;
+            let x1 = min(fr.x + fr.w, fr.x + (a.x + a.w - fr.x + d - 1) / d * d);
+            let y1 = min(fr.y + fr.h, fr.y + (a.y + a.h - fr.y + d - 1) / d * d);
+            e = Rect(x: x0, y: y0, w: x1 - x0, h: y1 - y0);
+            src = p.fr_raw;
+            src_w = p.fr_raw_rect.w;
+            src_x = p.fr_raw_rect.x;
+            src_y = p.fr_raw_rect.y;
+        } else if (o_in.x == p.outer().intersect(Rect(x: 0, y: 0, w: w, h: h)).x && o_in.w == p.outer().intersect(Rect(x: 0, y: 0, w: w, h: h)).w
+                   && o_in.y == p.outer().intersect(Rect(x: 0, y: 0, w: w, h: h)).y && o_in.h == p.outer().intersect(Rect(x: 0, y: 0, w: w, h: h)).h) {
+            // The whole panel: keep what it reads, and the rest of the panel (the Dock's room
+            // above its plate)
+            let rr = e.join(o_in);
+            if (p.fr_raw.len() != rr.w * rr.h) { p.fr_raw = vector<u32>(rr.w * rr.h, u32(0)); }
+            for (let yy = 0; yy < rr.h; yy += 1) {
+                p.fr_raw.span(yy * rr.w, rr.w).copy_from(this.back.span((rr.y + yy) * w + rr.x, rr.w));
+            }
+            p.fr_raw_rect = rr;
+            p.fr_grid = e;
+            p.fr_raw_level = lvl;
+        } else {
+            p.fr_raw_level = -1;
+        }
 
         // Keep sharp pre-blur pixels for crystal-clear interior and optical bevel refraction
         let orig = this.fr_orig;
@@ -4045,7 +4165,7 @@ class Server {
                 this.fr_orig = orig;
             }
             for (let yy = 0; yy < e.h; yy += 1) {
-                orig.span(yy * e.w, e.w).copy_from(this.back.span((e.y + yy) * w + e.x, e.w));
+                orig.span(yy * e.w, e.w).copy_from(src.span((e.y + yy - src_y) * src_w + e.x - src_x, e.w));
             }
         }
 
@@ -4070,7 +4190,7 @@ class Server {
                 let b = 0;
                 for (let y = y0; y < y1; y += 1) {
                     for (let x = x0; x < x1; x += 1) {
-                        let v = this.back[y * w + x];
+                        let v = src[(y - src_y) * src_w + x - src_x];
                         r += int((v >> 16) & 0xff);
                         g += int((v >> 8) & 0xff);
                         b += int(v & 0xff);
@@ -4932,6 +5052,11 @@ func box_blur(c: vector<int>, lines: int, len: int, step: int, stride: int, r: i
 }
 
 func clamp(v: int, lo: int, hi: int) -> int { return max(lo, min(v, hi)); }
+
+func win_index(list: vector<Window>, w: Window) -> int {
+    for (let i = 0; i < list.len(); i += 1) { if (list[i] == w) { return i; } }
+    return -1;
+}
 
 // Bilinear interpolation of four samples, fx and fy in 0..255
 func lerp2(a: int, b: int, c: int, d: int, fx: int, fy: int) -> int {
