@@ -40,15 +40,17 @@ const KEY_RIGHT = 106;
 const AVATAR = 96;      // points
 const FIELD_W = 220;
 const FIELD_H = 32;
+const MAX_DOTS = 22;
 const POWER = 40;       // the round Restart and Shut Down buttons
 
 const WHITE = 0xffffff;
 
 // What a change draws again
 const NOTHING = 0;
-const FIELD = 1;     // the password field's band
-const BAND = 2;      // the pictures, names and field
-const SCREEN = 3;
+const FIELD = 1;
+const PICTURES = 2;
+const BAND = FIELD | PICTURES;  // a new selection also changes the name labels
+const SCREEN = 4;
 
 class User {
     let uid: int;
@@ -93,6 +95,7 @@ class Greeter {
     let sizes: map<string, anim.Spring>;    // each user's picture size, in points
     let caret_since: i64;                   // ms: the caret is shown for the first half of each second from here
     let caret_shown: bool;
+    let last_note: string;         // the message currently painted below the password box
     let last_ns: i64;
     let reduce_motion: bool;
 
@@ -213,7 +216,7 @@ class Greeter {
     func clear_password() {
         this.password.span().fill(byte(0));
         this.password = [];
-        for (let i = 0; i < this.dots.len() && i < 22; i += 1) { this.drop_dot(i); }
+        for (let i = 0; i < this.dots.len() && i < MAX_DOTS; i += 1) { this.drop_dot(i); }
         this.dots = [];
         this.caret_since = now_ms();
     }
@@ -256,7 +259,7 @@ class Greeter {
                 this.password.erase(this.password.len() - 1);
                 let last = this.dots.len() - 1;
                 if (last >= 0) {
-                    if (last < 22) { this.drop_dot(last); }
+                    if (last < MAX_DOTS) { this.drop_dot(last); }
                     this.dots.erase(last);
                 }
             }
@@ -347,8 +350,14 @@ class Greeter {
         }
         let sp = this.sizes[name];
         if (this.reduce_motion) { sp.snap(f64(want)); } else { sp.set_target(f64(want)); }
-        // Even sizes keep the picture centred on whole points
-        return (int(sp.value + 0.5) / 2) * 2;
+        return this.picture_size(sp);
+    }
+
+    // Keep the disc centred on whole pixels. At 2x, a single point is already two pixels.
+    func picture_size(sp: anim.Spring) -> int {
+        let side = int(sp.value + 0.5);
+        if (this.conn.scale == 1) { return (side / 2) * 2; }
+        return side;
     }
     func avatar_row(w: int, n: int) -> int { return (w - (n * AVATAR + (n - 1) * 40)) / 2; }
     func avatar_y(h: int) -> int { return h / 2 - 10; }
@@ -397,6 +406,13 @@ class Greeter {
         return px;
     }
 
+    func field_note() -> string {
+        if (this.message != "") { return this.message; }
+        if (this.busy) { return "Logging in…"; }
+        if (this.locked != "") { return "Locked"; }
+        return "";
+    }
+
     // The password field with its top at fy, at opacity `fade` (0..1)
     func paint_field(c: paint.Canvas, w: int, fy: int, fade: f64) {
         // A wrong password: a damped shake, about three swings
@@ -416,7 +432,7 @@ class Greeter {
             if (this.locked != "") { hint = "Enter Password to Unlock"; }
             let _ = c.text(this.small, fx + 14, fy + (FIELD_H - c.line_height(this.small)) / 2, u32(WHITE), int(140.0 * a), hint);
         } else {
-            let shown = min(this.dots.len(), 22);
+            let shown = min(this.dots.len(), MAX_DOTS);
             for (let i = 0; i < shown; i += 1) {
                 let r = 3.6 * this.dots[i].value;
                 if (r > 0.2) { c.disc(f64(fx + 18 + i * 12), mid, r, u32(WHITE), int(235.0 * a)); }
@@ -448,36 +464,48 @@ class Greeter {
             c.line(ax + 0.5, mid - 4.0, ax + 4.5, mid, 1.8, u32(WHITE), ia);
             c.line(ax + 0.5, mid + 4.0, ax + 4.5, mid, 1.8, u32(WHITE), ia);
         }
-        let note = this.message;
-        if (note == "" && this.busy) { note = "Logging in…"; }
-        if (note == "" && this.locked != "") { note = "Locked"; }
-        if (note != "") {
+        let note = this.field_note();
+        this.last_note = note;
+        if (note != "" && (!c.clipped || c.cy1 > (fy + FIELD_H + 14) * c.scale)) {
             let _ = c.text(this.small, (w - c.text_width(this.small, note)) / 2, fy + FIELD_H + 14, u32(WHITE), int(200.0 * a), note);
         }
     }
 
-    // Draws again only the band of the field (typing, the caret, the shake, the spinner)
+    // Cover both the old and new field contents, including dots shrinking after deletion.
+    // The 12 point margin accounts for the shake and antialiasing.
+    func field_radius() -> int {
+        return max(FIELD_W / 2, 18 + MAX_DOTS * 12 - FIELD_W / 2) + 12;
+    }
+
     func draw_field() -> error {
         let k = this.conn.scale;
         let w = this.win.width / k;
         let h = this.win.height / k;
         let fy = this.avatar_y(h) + AVATAR + 50;
         let top = fy - 4;
-        let bottom = fy + FIELD_H + 36;
+        let bottom = fy + FIELD_H + 4;
+        let radius = this.field_radius();
+        // Leave a static "Locked" label alone. Server messages may span the screen.
+        if (this.last_note != this.field_note()) {
+            bottom = fy + FIELD_H + 36;
+            radius = w;
+        }
         let c = paint.on_pixels(this.win.pixels(), this.win.width, this.win.height);
         c.scale = k;
         let bg = paint.premul(u32(0x0c0d18), 90);
         let y0 = max(0, top * k);
         let y1 = min(this.win.height, bottom * k);
-        c.px.span(y0 * c.w, (y1 - y0) * c.w).fill(bg);
+        let x0 = max(0, (w / 2 - radius) * k);
+        let x1 = min(this.win.width, (w / 2 + radius) * k);
+        c.set_clip(x0, y0, x1 - x0, y1 - y0);
+        c.clear(bg);
         this.paint_field(c, w, fy, 1.0);
         if (!c.borrowed) { this.win.pixels().span().copy_from(c.px.span()); }
-        this.win.damage_rect(0, y0, this.win.width, y1 - y0);
+        this.win.damage_rect(x0, y0, x1 - x0, y1 - y0);
         return this.win.present();
     }
 
-    // Moves the animations on by the time since the last frame. Returns what to draw again:
-    // SCREEN while the screen comes in, BAND while pictures change size, FIELD for the field
+    // Advance every spring, but only redraw a picture when its displayed size changes.
     func step() -> int {
         let now = sys.monotonic_ns();
         let dt = 1.0 / 60.0;
@@ -493,7 +521,11 @@ class Greeter {
         }
         for name in this.sizes.keys() {
             let sp = this.sizes[name];
-            if (!sp.settled) { let _ = sp.step(dt); if (full < BAND) { full = BAND; } }
+            if (!sp.settled) {
+                let before = this.picture_size(sp);
+                let _ = sp.step(dt);
+                if (this.picture_size(sp) != before) { full |= PICTURES; }
+            }
         }
         if (this.shake_t < 1.0) {
             this.shake_t += dt / 0.45;
@@ -515,11 +547,10 @@ class Greeter {
         if (this.busy) { field = FIELD; }
         let caret = !this.busy && this.selected >= 0 && !this.hidden && (now_ms() - this.caret_since) % 1000 < 550;
         if (caret != this.caret_shown) { this.caret_shown = caret; field = FIELD; }
-        if (full > 0) { return full; }
-        return field;
+        return full | field;
     }
 
-    // Whether something moves on its own: frames come every 16 ms while it does
+    // Whether another animation sample is needed after the current frame.
     func moving() -> bool {
         if (this.intro_t < 1.0 || this.shake_t < 1.0 || this.busy || this.gone.len() > 0) { return true; }
         for d in this.dots { if (!d.settled) { return true; } }
@@ -527,46 +558,64 @@ class Greeter {
         return false;
     }
 
-    // The whole screen, or with `band` only the rows from the pictures to the field's note (a
-    // change of user: the clock and the buttons stay as they are)
-    func draw(band: bool = false) -> error {
+    func draw(parts: int = SCREEN) -> error {
         let k = this.conn.scale;
         let w = this.win.width / k;
         let h = this.win.height / k;
         let c = paint.on_pixels(this.win.pixels(), this.win.width, this.win.height);
         c.scale = k;
+        let shown = this.shown();
+        let row = this.avatar_row(w, shown.len());
+        let band = parts != SCREEN;
+        let x0 = 0;
+        let x1 = this.win.width;
         let y0 = 0;
         let y1 = this.win.height;
         if (band) {
             y0 = max(0, (this.avatar_y(h) - 8) * k);
             y1 = min(this.win.height, (this.avatar_y(h) + AVATAR + 50 + FIELD_H + 36) * k);
-            c.set_clip(0, y0, this.win.width, y1 - y0);
+            // The shadow and ring extend a few points beyond the largest disc.
+            let margin = 8;
+            if (parts == PICTURES) {
+                y1 = min(this.win.height, (this.avatar_y(h) + AVATAR + 8) * k);
+            } else {
+                for i in shown {
+                    let width = c.text_width(this.name, this.users[i].full_name);
+                    margin = max(margin, (width - AVATAR) / 2 + 3);
+                }
+            }
+            let radius = w / 2 - row + margin + 1;
+            if (parts == BAND) {
+                radius = max(radius, this.field_radius());
+                if (this.last_note != "" || this.field_note() != "") { radius = w; }
+            }
+            x0 = max(0, (w / 2 - radius) * k);
+            x1 = min(this.win.width, (w / 2 + radius) * k);
+            c.set_clip(x0, y0, x1 - x0, y1 - y0);
         }
         // Translucent: the window server lays this over a blur of the wallpaper
         c.clear(paint.premul(u32(0x0c0d18), 90));
-        let now = std.time();
-        let day = std.format_time(now, "%A, %B %e");
-        let time = std.format_time(now, "%H:%M");
         // Coming in: the clock drops into place, then the users rise and fade in
         let ce = anim.bezier_eval(anim.decelerate(), clamp01(this.intro_t * 1.25));
         let ue = anim.bezier_eval(anim.decelerate(), clamp01(this.intro_t * 1.25 - 0.25));
         let drop = int((1.0 - ce) * -28.0);
         let ca = ce;
         if (!band) {
+            let now = std.time();
+            let day = std.format_time(now, "%A, %B %e");
+            let time = std.format_time(now, "%H:%M");
             let _ = c.text(this.date, (w - c.text_width(this.date, day)) / 2, h / 8 + drop, u32(WHITE), int(230.0 * ca), day);
             let _ = c.text(this.clock, (w - c.text_width(this.clock, time)) / 2, h / 8 + 26 + drop, u32(WHITE), int(235.0 * ca), time);
         }
         let rise = int((1.0 - ue) * 18.0);
 
-        let shown = this.shown();
-        let row = this.avatar_row(w, shown.len());
         let ay = this.avatar_y(h) + rise;
         for (let i = 0; i < shown.len(); i += 1) {
             let u = this.users[shown[i]];
             let size = this.avatar_size(shown[i]);
             let cx = f64(row + i * (AVATAR + 40) + AVATAR / 2);
-            let cy = f64(ay + AVATAR - size / 2);
             let r = f64(size) / 2.0;
+            let cy = f64(ay + AVATAR) - r;
             let alpha = 255;
             if (shown[i] != this.selected) { alpha = 150; }
             alpha = int(f64(alpha) * ue);
@@ -590,6 +639,7 @@ class Greeter {
                 let _ = c.text(this.mid, int(cx) - c.text_width(this.mid, letter) / 2, int(cy) - c.line_height(this.mid) / 2,
                                u32(WHITE), 220, letter);
             }
+            if (parts == PICTURES) { continue; }
             let nm = u.full_name;
             let nw = c.text_width(this.name, nm);
             let tint = 255;
@@ -599,9 +649,9 @@ class Greeter {
         }
 
         // The password field under the chosen user
-        if (this.selected >= 0) {
+        if (parts != PICTURES && this.selected >= 0) {
             this.paint_field(c, w, ay + AVATAR + 50, ue);
-        } else if (this.message != "") {
+        } else if (parts != PICTURES && this.message != "") {
             let _ = c.text(this.small, (w - c.text_width(this.small, this.message)) / 2, ay + AVATAR + 50, u32(WHITE), 200, this.message);
         }
 
@@ -619,7 +669,7 @@ class Greeter {
             let _ = c.text(this.small, int(cx) - lw / 2, by + POWER + 6, u32(WHITE), 210, labels[b]);
         }
         if (!c.borrowed) { this.win.pixels().span().copy_from(c.px.span()); }
-        if (band) { this.win.damage_rect(0, y0, this.win.width, y1 - y0); }
+        if (band) { this.win.damage_rect(x0, y0, x1 - x0, y1 - y0); }
         return this.win.present();
     }
 
@@ -628,6 +678,7 @@ class Greeter {
     func run() -> error {
         try this.draw();
         println("vgreeter: ready");
+        let redraw = NOTHING;
         while (true) {
             let fds: vector<sys.PollFd> = [sys.PollFd(fd: this.conn.fd, events: sys.POLLIN, revents: 0)];
             if (this.sess >= 0) { fds.push(sys.PollFd(fd: this.sess, events: sys.POLLIN, revents: 0)); }
@@ -639,7 +690,11 @@ class Greeter {
                 if (phase >= 550) { next = 1000 - phase; }
                 wait = min(wait, max(1, next));
             }
-            if (this.moving()) { wait = 16; }
+            // DONE paces the animation. Buffer releases and input may wake us earlier.
+            if (this.win.ready_to_draw()) {
+                if (this.moving()) { wait = 16; }
+                else { this.last_ns = 0; }  // idle time is not part of the next key's animation
+            }
             if (this.hidden) {
                 wait = -1;
                 if (!this.released) { wait = max(0, int(this.release_at - std.clock_ms())); }
@@ -650,8 +705,7 @@ class Greeter {
                 try this.win.resize(1, 1);
                 try this.win.present();
             }
-            let dirty = false;     // the whole screen
-            let redo = NOTHING;    // or less of it
+            let dirty = false;
             if (fds.len() > 1 && fds[1].revents != 0) {
                 if (this.session_message()) { dirty = true; }
             }
@@ -659,9 +713,9 @@ class Greeter {
             let k = this.conn.scale;
             for ev in events {
                 match ev {
-                    case Key(_, code, pressed, ch, _) { redo = max(redo, this.key(code, pressed, ch)); }
+                    case Key(_, code, pressed, ch, _) { redraw |= this.key(code, pressed, ch); }
                     case PointerButton(_, button, pressed, x, y) {
-                        if (button == proto.BTN_LEFT && !pressed) { redo = max(redo, this.click(x / k, y / k)); }
+                        if (button == proto.BTN_LEFT && !pressed) { redraw |= this.click(x / k, y / k); }
                     }
                     case PointerEnter(_, x, y) { if (this.motion(x / k, y / k)) { dirty = true; } }
                     case PointerMotion(_, x, y) { if (this.motion(x / k, y / k)) { dirty = true; } }
@@ -677,14 +731,18 @@ class Greeter {
                 this.minute = std.time() / 60;
                 dirty = true;
             }
-            if (!this.released && !this.hidden) {
-                let moved = max(redo, this.step());
-                if (dirty || moved == SCREEN) { try this.draw(); }
-                else if (moved == BAND) { try this.draw(band: true); }
-                else if (moved == FIELD) { try this.draw_field(); }
-            } else if (dirty && !this.released) {
-                try this.draw();
+            if (this.hidden || this.released) {
+                redraw = NOTHING;
+                if (dirty && !this.released) { try this.draw(); }
+                continue;
             }
+            if (dirty) { redraw = SCREEN; }
+            if (!this.win.ready_to_draw()) { continue; }
+            redraw |= this.step();
+            if ((redraw & SCREEN) != 0) { try this.draw(); }
+            else if ((redraw & PICTURES) != 0) { try this.draw(redraw); }
+            else if (redraw == FIELD) { try this.draw_field(); }
+            redraw = NOTHING;
         }
         return nil;
     }
