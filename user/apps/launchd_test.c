@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -109,6 +110,25 @@ static int ctrl_call(uint32_t cmd, const char *arg, uint32_t *out_code, char *ou
         *out_code = rep.id;
     }
     return 0;
+}
+
+// A field of /proc/PID/status in kB, or -1
+static long read_status_kb(const char *path, const char *key)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        return -1;
+    }
+    char line[256];
+    long val = -1;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, key, strlen(key)) == 0) {
+            val = strtol(line + strlen(key), NULL, 10);
+            break;
+        }
+    }
+    fclose(f);
+    return val;
 }
 
 static int write_text_file(const char *path, const char *content)
@@ -313,7 +333,32 @@ int main(int argc, char **argv)
     CHECK(worker2 > 0 && worker2 != worker1);
     close(tx);
 
-    // 4. Cleanup and verify launchd unloads removed services and unlinks the port.
+    // 4. A message the control port cannot deliver is thrown away: anyone may write to that port,
+    // and a message left in the queue would keep launchd spinning on a readable port for ever.
+    // The same for a message carrying memory or descriptors, which launchd must not keep.
+    int ctl = port_lookup(CTRL_PORT, PORT_CLOEXEC);
+    CHECK(ctl >= 0);
+    char big[PORT_INLINE_MAX / 16];
+    memset(big, 'x', sizeof(big));
+    struct port_msg over = port_msg_init(CMD_LIST, big, (uint32_t)sizeof(big));
+    CHECK(port_send(ctl, &over, 0, 1000000000ULL) == 0);
+    size_t region_len = 64 * 1024;
+    void *region = mmap(NULL, region_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(region != MAP_FAILED);
+    memset(region, 0x5a, region_len);
+    struct port_msg with_region = port_msg_init(CMD_LIST, (void *)"", 0);
+    with_region.region = (uint64_t)(uintptr_t)region;
+    with_region.region_len = region_len;
+    with_region.flags = PORT_MSG_MOVE;
+    CHECK(port_send(ctl, &with_region, 0, 1000000000ULL) == 0);
+    close(ctl);
+    // launchd still answers, and its memory has not grown by the region
+    CHECK(ctrl_call(CMD_LIST, "", &code, buf, sizeof(buf)) == 0 && code == 0);
+    CHECK(strstr(buf, "telnetd") != NULL);
+    long rss_kb = read_status_kb("/proc/1/status", "VmRSS:");
+    CHECK(rss_kb > 0 && rss_kb < 8 * 1024);
+
+    // 5. Cleanup and verify launchd unloads removed services and unlinks the port.
     cleanup_test_files();
     for (int i = 0; i < 40; i++) {
         if (access(ECHO_PORT, F_OK) != 0 && kill(pid3, 0) != 0) {
