@@ -2900,6 +2900,9 @@ static ssize_t net_recv(struct socket *so, void *buf, size_t len, struct socket_
                     s->rx_head = (s->rx_head + copy_len) % NET_TCP_RX_SIZE;
                     s->rx_count -= copy_len;
                     proc_wakeup_io(s); // A loopback peer may be waiting for space
+                    if (s->is_loopback && s->peer_idx >= 0) {
+                        proc_wakeup_io(&sockets[s->peer_idx]);
+                    }
                 }
                 set_addr(&m->addr, s->peer_ip, s->peer_port);
                 struct txq q;
@@ -3001,6 +3004,9 @@ static short sock_vnode_poll(struct vnode *vn, int flags, short events)
     spin_lock(&net_lock);
     struct net_socket *s = (struct net_socket *)vn->priv;
     poll_register(s); // Data, connections, state changes, and room from a loopback peer wake it
+    if (s->is_loopback && s->peer_idx >= 0) {
+        poll_register(&sockets[s->peer_idx]);
+    }
     short revents = s->base.error ? POLLERR : 0;
     if (s->type == SOCK_DGRAM) {
         revents = (short)((s->udp_count > 0 ? POLLIN : 0) | POLLOUT);

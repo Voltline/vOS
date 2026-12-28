@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "toolchain"))
@@ -1589,6 +1590,30 @@ PREFS_COMMANDS = [
 PREFS_REQUIRED = ["[TEST] prefs_smoke_test: PASS", "PREFS_RC=0"]
 
 # ===== Python 3.13 & base libraries (Phase 32) =====
+PY_HTTP_HOST_PORT = 0
+
+
+def py_http_hostfwd_check(_unused: int) -> str:
+    """Fetch a file served by `python3 -m http.server 8000` inside the guest via QEMU hostfwd."""
+    ok = False
+    last_err = ""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    for _ in range(80):
+        try:
+            with opener.open(f"http://127.0.0.1:{PY_HTTP_HOST_PORT}/vos-hostfwd.txt", timeout=2) as r:
+                body = r.read().decode("utf-8", errors="replace").strip()
+                if r.status == 200 and body == "vos-hostfwd-ok":
+                    ok = True
+                    break
+                last_err = f"status={r.status} body={body!r}"
+        except Exception as e:
+            last_err = repr(e)
+            time.sleep(0.2)
+    if ok:
+        return "echo PY_HOSTFWD=OK\n"
+    return f"echo PY_HOSTFWD=ERR:{last_err!r}; cat /tmp/pyhf.log 2>/dev/null || true\n"
+
+
 PYTHON_COMMANDS = [
     (PROMPT, "python3 --version; "
              "python3 -c \""
@@ -1612,6 +1637,17 @@ PYTHON_COMMANDS = [
              "assert datetime.datetime.now(datetime.timezone.utc).year >= 2026; "
              "ctx = ssl.create_default_context(); "
              "assert ctx.cert_store_stats()['x509_ca'] >= 100, ctx.cert_store_stats(); "
+             "import socket; "
+             "assert socket.getservbyname('https', 'tcp') == 443; "
+             "assert socket.getprotobyname('tcp') == 6; "
+             "fd = os.open('/tmp/py_sys.bin', os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600); "
+             "os.posix_fallocate(fd, 0, 64); "
+             "assert os.fstat(fd).st_size == 64; "
+             "os.posix_fadvise(fd, 0, 64, os.POSIX_FADV_NORMAL); "
+             "assert os.pwritev(fd, [b'ab', b'cd'], 10) == 4; "
+             "b1, b2 = bytearray(2), bytearray(2); "
+             "assert os.preadv(fd, [b1, b2], 10) == 4 and (bytes(b1), bytes(b2)) == (b'ab', b'cd'); "
+             "os.close(fd); os.unlink('/tmp/py_sys.bin'); "
              "print('PY_MODS=OK')\"\n"),
     (PROMPT, "python3 -c \""
              "import functools, http.server, os, tempfile, threading, urllib.request; "
@@ -1649,9 +1685,14 @@ PYTHON_COMMANDS = [
              "assert json.loads(json.dumps({'n': a.n}))['n'] == 9; "
              "assert re.sub(r'\\x1b\\[[0-9;]*m', '', '\\x1b[32mok\\x1b[0m') == 'ok'; "
              "print('PY_HARNESS=OK')\"\n"),
+    (PROMPT, "mkdir -p /tmp/pyhf && echo vos-hostfwd-ok > /tmp/pyhf/vos-hostfwd.txt && "
+             "python3 -m http.server 8000 --bind 0.0.0.0 --directory /tmp/pyhf >/tmp/pyhf.log 2>&1 & "
+             "echo $! > /tmp/pyhf.pid; sleep 1\n"),
+    (PROMPT, py_http_hostfwd_check),
+    (PROMPT, "kill $(cat /tmp/pyhf.pid) 2>/dev/null || true; wait 2>/dev/null || true; rm -rf /tmp/pyhf /tmp/pyhf.pid /tmp/pyhf.log\n"),
     (PROMPT, "exit\n"),
 ]
-PYTHON_REQUIRED = ["Python 3.13.", "PY_MODS=OK", "PY_HTTP=OK", "PY_PIP_INSTALL=OK", "PY_PIP_IMPORT=OK", "PY_HARNESS=OK"]
+PYTHON_REQUIRED = ["Python 3.13.", "PY_MODS=OK", "PY_HTTP=OK", "PY_PIP_INSTALL=OK", "PY_PIP_IMPORT=OK", "PY_HARNESS=OK", "PY_HOSTFWD=OK"]
 
 GROUPS = {
     "core": [(in_vsh(CORE_COMMANDS), CORE_REQUIRED), (in_vsh(PERSIST_COMMANDS), PERSIST_REQUIRED)],
@@ -1705,7 +1746,7 @@ def run_boot(kernel_elf: str, disk_img: str, commands: list, timeouts: tuple = (
     (record/replay): PREFIX.rr is the event log, PREFIX.img the disk as it was at power-on,
     PREFIX.kernel the kernel, PREFIX.json the command line, and PREFIX.log the console;
     tests/replay.py PREFIX runs it again exactly."""
-    global QMP_PATH, SSH_HOST_PORT
+    global QMP_PATH, SSH_HOST_PORT, PY_HTTP_HOST_PORT
     commands = BOOT_PREFIX + list(commands) + BOOT_SUFFIX
     extra = []
     if gui:
@@ -1726,7 +1767,11 @@ def run_boot(kernel_elf: str, disk_img: str, commands: list, timeouts: tuple = (
     with socket.socket() as probe2:
         probe2.bind(("127.0.0.1", 0))
         ssh_port = probe2.getsockname()[1]
+    with socket.socket() as probe3:
+        probe3.bind(("127.0.0.1", 0))
+        py_http_port = probe3.getsockname()[1]
     SSH_HOST_PORT = ssh_port
+    PY_HTTP_HOST_PORT = py_http_port
     drive = ["-drive", f"file={disk_img},format=raw,if=none,id=hd0"]
     if record:
         # The disk goes through blkreplay and the network through filter-replay, so both replay
@@ -1748,7 +1793,7 @@ def run_boot(kernel_elf: str, disk_img: str, commands: list, timeouts: tuple = (
     ] + drive + [
         "-device", "virtio-blk-device,drive=hd0",
         # 10.0.2.100:7 echoes what a connection sends: QEMU runs cat for each one.
-        "-netdev", f"user,id=net0,guestfwd=tcp:10.0.2.100:7-cmd:cat,hostfwd=tcp:127.0.0.1:{telnet_port}-:23,hostfwd=tcp:127.0.0.1:{ssh_port}-:22",
+        "-netdev", f"user,id=net0,guestfwd=tcp:10.0.2.100:7-cmd:cat,hostfwd=tcp:127.0.0.1:{telnet_port}-:23,hostfwd=tcp:127.0.0.1:{ssh_port}-:22,hostfwd=tcp:127.0.0.1:{py_http_port}-:8000",
         "-device", "virtio-net-device,netdev=net0",
         "-device", "virtio-rng-device",  # For vrngd, a user-space driver
         "-kernel", os.path.abspath(kernel_elf),
@@ -1853,7 +1898,7 @@ def run_boot_and_kill(kernel_elf: str, disk_img: str, commands: list, marker: st
         "--no-reboot",
         "-drive", f"file={disk_img},format=raw,if=none,id=hd0",
         "-device", "virtio-blk-device,drive=hd0",
-        "-netdev", f"user,id=net0,guestfwd=tcp:10.0.2.100:7-cmd:cat,hostfwd=tcp:127.0.0.1:{telnet_port}-:23,hostfwd=tcp:127.0.0.1:{ssh_port}-:22",
+        "-netdev", f"user,id=net0,guestfwd=tcp:10.0.2.100:7-cmd:cat,hostfwd=tcp:127.0.0.1:{telnet_port}-:23,hostfwd=tcp:127.0.0.1:{ssh_port}-:22,hostfwd=tcp:127.0.0.1:{py_http_port}-:8000",
         "-device", "virtio-net-device,netdev=net0",
         "-device", "virtio-rng-device",  # For vrngd, a user-space driver
         "-kernel", os.path.abspath(kernel_elf),

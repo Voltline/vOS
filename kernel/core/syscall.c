@@ -409,6 +409,54 @@ static long sys_ftruncate(int fd, int64_t length)
     return vfs_truncate(f->vnode, (size_t)length);
 }
 
+static long sys_fallocate(int fd, int mode, int64_t offset, int64_t len)
+{
+    int err = 0;
+    struct file *f = cap_fd_get(proc_current(), fd, CAP_WRITE, &err);
+    if (!f) {
+        return err;
+    }
+    if ((f->flags & O_ACCMODE) == O_RDONLY) {
+        return -EBADF;
+    }
+    if (offset < 0 || len <= 0) {
+        return -EINVAL;
+    }
+    if (f->vnode->type == VNODE_PIPE) {
+        return -ESPIPE;
+    }
+    if (f->vnode->type != VNODE_FILE) {
+        return -ENODEV;
+    }
+    if (mode != 0) {
+        return -EOPNOTSUPP;
+    }
+    if ((uint64_t)offset > 0x7fffffffffffffffULL - (uint64_t)len) {
+        return -EFBIG;
+    }
+    uint64_t end = (uint64_t)offset + (uint64_t)len;
+    if (end > f->vnode->size) {
+        return vfs_truncate(f->vnode, (size_t)end);
+    }
+    return 0;
+}
+
+static long sys_fadvise64(int fd, int64_t offset, int64_t len, int advice)
+{
+    (void)offset;
+    struct file *f = proc_fd_get(proc_current(), fd);
+    if (!f) {
+        return -EBADF;
+    }
+    if (f->vnode->type == VNODE_PIPE || f->vnode->type == VNODE_SOCKET) {
+        return -ESPIPE;
+    }
+    if (len < 0 || advice < 0 || advice > 5) {
+        return -EINVAL;
+    }
+    return 0;
+}
+
 static long copy_stat(struct vnode *vn, vaddr_t stat_va)
 {
     struct linux_stat st;
@@ -454,6 +502,21 @@ static long set_attr_at(int dirfd, vaddr_t path_va, int flags, const struct vatt
         vnode_put(vn);
     }
     return ret;
+}
+
+static long sys_fchmodat2(int dirfd, vaddr_t path_va, uint32_t mode, int flags)
+{
+    if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)) {
+        return -EINVAL;
+    }
+    if (flags & AT_SYMLINK_NOFOLLOW) {
+        return -EOPNOTSUPP;
+    }
+    if (!path_va) {
+        return -EFAULT;
+    }
+    struct vattr attr = {.set_mode = true, .mode = mode};
+    return set_attr_at(dirfd, path_va, flags, &attr, false);
 }
 
 static long sys_chown(int dirfd, vaddr_t path_va, uint32_t uid, uint32_t gid, int flags)
@@ -1327,8 +1390,11 @@ static long sys_sendfile(int out_fd, int in_fd, vaddr_t off_va, size_t count)
         return -EINVAL;
     }
     count = count < MAX_RW_COUNT_SYS ? count : MAX_RW_COUNT_SYS;
+    if (count == 0) {
+        return 0;
+    }
     size_t buf_size = count < SYS_IO_BUF_MAX ? count : SYS_IO_BUF_MAX;
-    uint8_t *kbuf = count ? kmalloc(buf_size) : NULL;
+    uint8_t *kbuf = kmalloc(buf_size);
     size_t total = 0;
     long err = 0;
     while (total < count) {
@@ -1493,6 +1559,53 @@ static long sys_pread64(int fd, vaddr_t buf_va, size_t count, int64_t offset)
 static long sys_pwrite64(int fd, vaddr_t buf_va, size_t count, int64_t offset)
 {
     return offset < 0 ? -EINVAL : write_common(fd, buf_va, count, true, (size_t)offset);
+}
+
+static long preadv_pwritev(int fd, vaddr_t iov_va, int iovcnt, int64_t offset, int flags, bool write, bool v2)
+{
+    if (iovcnt < 0 || iovcnt > 128) {
+        return -EINVAL;
+    }
+    if (flags != 0) {
+        return -EOPNOTSUPP;
+    }
+    if (v2 && offset == -1) {
+        return write ? sys_writev(fd, iov_va, iovcnt) : sys_readv(fd, iov_va, iovcnt);
+    }
+    if (offset < 0) {
+        return -EINVAL;
+    }
+    struct process *p = proc_current();
+    int cap_err = 0;
+    struct file *f = cap_fd_get(p, fd, write ? CAP_WRITE : CAP_READ, &cap_err);
+    if (!f) {
+        return cap_err;
+    }
+    if (f->vnode->type == VNODE_PIPE || f->vnode->type == VNODE_SOCKET) {
+        return -ESPIPE;
+    }
+    long total = 0;
+    for (int i = 0; i < iovcnt; i++) {
+        struct iovec iov;
+        if (!copy_from_user(p->root_pt, &iov, iov_va + (uint64_t)i * sizeof(iov), sizeof(iov))) {
+            return total > 0 ? total : -EFAULT;
+        }
+        if (iov.iov_len == 0) {
+            continue;
+        }
+        proc_release_held();
+        size_t pos = (size_t)offset + (size_t)total;
+        long n = write ? write_common(fd, (vaddr_t)iov.iov_base, (size_t)iov.iov_len, true, pos)
+                       : read_common(fd, (vaddr_t)iov.iov_base, (size_t)iov.iov_len, true, pos);
+        if (n < 0) {
+            return total > 0 ? total : n;
+        }
+        total += n;
+        if ((size_t)n < iov.iov_len) {
+            break;
+        }
+    }
+    return total;
 }
 
 static long sys_fstat(int fd, vaddr_t stat_va)
@@ -1970,6 +2083,28 @@ static long sys_execve(struct trap_frame *tf, vaddr_t path_va, vaddr_t argv_va, 
     long ret = get_exec_args(&a, path_va, argv_va, envp_va);
     if (ret == 0) {
         ret = proc_execve(tf, a.path, a.argc, a.argc > 0 ? a.argv : NULL, a.envc, a.envp);
+        free_exec_args(&a);
+    }
+    return ret;
+}
+
+static long sys_execveat(struct trap_frame *tf, int dirfd, vaddr_t path_va, vaddr_t argv_va, vaddr_t envp_va, int flags)
+{
+    if (in_cap_mode()) {
+        return -ECAPMODE;
+    }
+    if (flags & ~(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW)) {
+        return -EINVAL;
+    }
+    struct exec_args a;
+    long ret = get_exec_args(&a, path_va, argv_va, envp_va);
+    if (ret == 0) {
+        if ((dirfd == AT_FDCWD || a.path[0] == '/') && flags == 0) {
+            ret = proc_execve(tf, a.path, a.argc, a.argc > 0 ? a.argv : NULL, a.envc, a.envp);
+        } else {
+            // Relative dirfd and AT_EMPTY_PATH need a vnode-based execve_depth().
+            ret = -ENOSYS;
+        }
         free_exec_args(&a);
     }
     return ret;
@@ -2697,6 +2832,9 @@ void syscall_dispatch(struct trap_frame *f)
         ret = a1 ? set_attr_at((int)a0, (vaddr_t)a1, 0, &attr, false) : -EFAULT;
         break;
     }
+    case SYS_fchmodat2:
+        ret = sys_fchmodat2((int)a0, (vaddr_t)a1, (uint32_t)a2, (int)a3);
+        break;
     case SYS_fchown:
         ret = sys_chown((int)a0, 0, (uint32_t)a1, (uint32_t)a2, 0);
         break;
@@ -2712,6 +2850,12 @@ void syscall_dispatch(struct trap_frame *f)
         break;
     case SYS_ftruncate:
         ret = sys_ftruncate((int)a0, (int64_t)a1);
+        break;
+    case SYS_fallocate:
+        ret = sys_fallocate((int)a0, (int)a1, (int64_t)a2, (int64_t)a3);
+        break;
+    case SYS_fadvise64:
+        ret = sys_fadvise64((int)a0, (int64_t)a1, (int64_t)a2, (int)a3);
         break;
     case SYS_faccessat:
     case SYS_faccessat2:
@@ -2790,6 +2934,18 @@ void syscall_dispatch(struct trap_frame *f)
         break;
     case SYS_pwrite64:
         ret = sys_pwrite64((int)a0, (vaddr_t)a1, (size_t)a2, (int64_t)a3);
+        break;
+    case SYS_preadv:
+        ret = preadv_pwritev((int)a0, (vaddr_t)a1, (int)a2, (int64_t)a3, 0, false, false);
+        break;
+    case SYS_pwritev:
+        ret = preadv_pwritev((int)a0, (vaddr_t)a1, (int)a2, (int64_t)a3, 0, true, false);
+        break;
+    case SYS_preadv2:
+        ret = preadv_pwritev((int)a0, (vaddr_t)a1, (int)a2, (int64_t)a3, (int)a5, false, true);
+        break;
+    case SYS_pwritev2:
+        ret = preadv_pwritev((int)a0, (vaddr_t)a1, (int)a2, (int64_t)a3, (int)a5, true, true);
         break;
     case SYS_pselect6: {
         const vaddr_t sets[3] = {a1, a2, a3};
@@ -3284,7 +3440,10 @@ void syscall_dispatch(struct trap_frame *f)
         break;
     }
     case SYS_execve:
-        ret = sys_execve(f, (vaddr_t)a0, (vaddr_t)a1, (vaddr_t)a2);
+    case SYS_execveat:
+        ret = sysno == SYS_execve
+                  ? sys_execve(f, (vaddr_t)a0, (vaddr_t)a1, (vaddr_t)a2)
+                  : sys_execveat(f, (int)a0, (vaddr_t)a1, (vaddr_t)a2, (vaddr_t)a3, (int)a4);
         if (ret == 0) {
             if (proc_current()->tracer) {
                 ptrace_note_exec(proc_current()->pid);

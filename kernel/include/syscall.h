@@ -27,6 +27,7 @@ struct trap_frame;
 #define SYS_fstatfs         44
 #define SYS_truncate        45
 #define SYS_ftruncate       46
+#define SYS_fallocate       47
 #define SYS_faccessat       48
 #define SYS_chdir           49
 #define SYS_fchmod          52
@@ -42,6 +43,8 @@ struct trap_frame;
 #define SYS_writev          66
 #define SYS_pread64         67
 #define SYS_pwrite64        68
+#define SYS_preadv          69
+#define SYS_pwritev         70
 #define SYS_sendfile        71
 #define SYS_inotify_init1   26
 #define SYS_getcpu          168
@@ -196,6 +199,7 @@ struct trap_frame;
 #define SYS_clone           220
 #define SYS_execve          221
 #define SYS_mmap            222
+#define SYS_fadvise64       223
 #define SYS_swapon          224
 #define SYS_swapoff         225
 #define SYS_mprotect        226
@@ -208,11 +212,15 @@ struct trap_frame;
 #define SYS_renameat2       276
 #define SYS_getrandom       278
 #define SYS_memfd_create    279
+#define SYS_execveat        281
 #define SYS_membarrier      283
+#define SYS_preadv2         286
+#define SYS_pwritev2        287
 #define SYS_riscv_flush_icache 259 // RISC-V only (arch_specific_syscall + 15)
 #define SYS_epoll_pwait2    441
 #define SYS_prctl           167
 #define SYS_faccessat2      439
+#define SYS_fchmodat2       452
 #define SYS_io_uring_setup    425
 #define SYS_io_uring_enter    426
 #define SYS_io_uring_register 427

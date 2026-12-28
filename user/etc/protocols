@@ -1,0 +1,14 @@
+# Internet (IP) protocols for vOS
+ip		0	IP		# internet protocol, pseudo protocol number
+icmp		1	ICMP		# internet control message protocol
+igmp		2	IGMP		# internet group management protocol
+tcp		6	TCP		# transmission control protocol
+udp		17	UDP		# user datagram protocol
+dccp		33	DCCP		# datagram congestion control protocol
+ipv6		41	IPv6		# internet protocol, version 6
+gre		47	GRE		# general routing encapsulation
+esp		50	ESP		# encapsulating security payload
+ah		51	AH		# authentication header
+ipv6-icmp	58	IPv6-ICMP	# ICMP for IPv6
+sctp		132	SCTP		# stream control transmission protocol
+raw		255	RAW		# raw IP interface

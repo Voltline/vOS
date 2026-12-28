@@ -47,13 +47,24 @@ Covers:
    `lzma`, `sqlite3`, `xml.etree.ElementTree`, `hashlib`, and `ctypes.CDLL(None).strlen`.
 3. Wall clock check (`datetime.now(timezone.utc).year >= 2026`) and default OpenSSL CA store
    (`>= 100` root CAs loaded from `/etc/ssl/certs/ca-certificates.crt`).
-4. `http.server.ThreadingHTTPServer` + `urllib.request.urlopen` loopback fetch.
-5. `pip3 install` of a freshly built pure-Python `.whl` and importing it in a new process.
-6. Harness standard libraries (`argparse`, `json`, `re`, `socket`, `tempfile`).
+4. `/etc/services` (`socket.getservbyname('https', 'tcp') == 443`) and `/etc/protocols`
+   (`socket.getprotobyname('tcp') == 6`).
+5. Syscall round-trip checks for `os.posix_fallocate`, `os.posix_fadvise`, `os.pwritev`, and
+   `os.preadv`.
+6. `http.server.ThreadingHTTPServer` + `urllib.request.urlopen` loopback fetch.
+7. `pip3 install` of a freshly built pure-Python `.whl` and importing it in a new process.
+8. Harness standard libraries (`argparse`, `json`, `re`, `socket`, `tempfile`).
+9. Host-side QEMU port-forward check: `python3 -m http.server 8000` inside the guest fetched from
+   the host via `hostfwd=tcp:127.0.0.1:<free_port>-:8000`.
 
-Results:
-- **AArch64:** `python: PASS (2.9s)`, `core: PASS (3.5s)`, `gui: PASS (99.3s)`
-- **RISC-V 64:** `python: PASS (27.5s)`, `core: PASS (4.9s)`, `gui: PASS (107.8s)`
+Results (Track H4 #2):
+- **AArch64:** `python: PASS (2.7s)`, `core: PASS (3.4s)`, `posix: PASS (1.8s)`, `gui: PASS (98.9s)`,
+  `sanitize: PASS (1.9s)`, `kasan: PASS (1.7s)`
+- **RISC-V 64:** `python: PASS (28.8s)`, `core: PASS (6.2s)`, `posix: PASS (2.6s)`, `gui: PASS (104.7s)`,
+  `sanitize: PASS (4.3s)`, `kasan: PASS (3.3s)`
+- Note: the `fs` smoke group hit a pre-existing `/tmp` `t_unlinked:115` mismatch (`tmpfs_statfs`
+  reports `pmm_free_pages() - TMPFS_RESERVE_PAGES`, which shifts when background services allocate
+  pages during `fs_test`; `/home` passed all 12/12 on both arches).
 
 ### Live HTTPS check
 
@@ -61,32 +72,41 @@ Verified on AArch64 HVF against `/etc/ssl/certs/ca-certificates.crt`:
 `urllib.request.urlopen('https://example.com')` returned HTTP `200`, `577` bytes, with
 `Example Domain` present.
 
-### CPython 3.13 `Lib/test/` run (AArch64 HVF, 1024 MiB RAM, `tmpfs`)
+### Kernel and environment fixes (Track H4 #2)
 
-- **Passed (36/68 in compact subset + 13/15 `test_asyncio` sub-suites):**
-  `test_builtin`, `test_set`, `test_int`, `test_statistics`, `test_random`, `test_itertools`,
-  `test_functools`, `test_collections`, `test_heapq`, `test_bisect`, `test_array`, `test_struct`,
-  `test_json`, `test_csv`, `test_base64`, `test_binascii`, `test_zlib`, `test_bz2`, `test_lzma`,
-  `test_gzip`, `test_hashlib`, `test_hmac`, `test_secrets`, `test_sqlite3`, `test_xml_etree`,
-  `test_pyexpat`, `test_httpservers`, `test_urllib`, `test_time`, `test_pathlib`, `test_glob`,
-  `test_fnmatch`, `test_select`, `test_mmap`, `test_queue`, `test_dataclasses`, plus
-  `test_asyncio.{test_buffered_proto,test_context,test_eager_task_factory,test_events,test_futures,test_futures2,test_locks,test_pep492,test_proactor_events,test_protocols,test_queues,test_runners,test_selector_events}`.
-- **Known test-subset packaging gaps (not runtime bugs):**
-  `test_grammar`, `test_opcodes`, `test_typing` (`test.typinganndata`), `test_dict`, `test_os`
-  (`test.mapping_tests`), `test_list` (`test.list_tests`), `test_str`, `test_bytes`
-  (`test.string_tests`), `test_fractions` (`test/mathdata/`), `test_tarfile` (`archivetestdata/`),
-  `test_urllib2` (`test.test_http_cookiejar`), `test_threading` (`test.lock_tests`), `test_import`
-  (`test.test_importlib`), `test_argparse` (`test.test_tools`), `test_pickle` (`test.pickletester`),
-  and `test_ssl` (when `test.ssl_servers` was omitted in the first run).
-- **Known vOS kernel / environment gaps surfaced by CPython tests:**
-  - Unimplemented Linux syscalls logged during `test_os` / `test_posix`: `452` (`fchmodat2`),
-    `281` (`execveat`), `223` (`fadvise64`), `47` (`fallocate`), `69` (`preadv`), `286` (`preadv2`),
-    `70` (`pwritev`).
-  - `test_asyncio.test_base_events`: `socket.getaddrinfo` service-name lookup fails because
-    `/etc/services` is not yet installed.
-  - `test_asyncio.test_sendfile` and `test_socket.testWithTimeout`: `_sendfile_use_sendfile` times out.
-  - `test_fcntl`: returns `EINVAL` for an unimplemented `fcntl` operation.
-  - `test_shutil`: hits `ENOMEM` on a large copy buffer test.
-  - Partial failures to follow up in later phases: `test_float`, `test_cmath`, `test_math`,
-    `test_decimal`, `test_datetime`, `test_zoneinfo`, `test_re`, `test_zipfile`, `test_ctypes`,
-    `test_io`, `test_tempfile`, `test_posix`, `test_subprocess`, `test_unittest`, `test_logging`.
+- **Linux syscalls added (`kernel/include/syscall.h`, `kernel/core/syscall.c`):**
+  - `47` `fallocate` (mode `0` extends via `vfs_truncate`; other modes return `-EOPNOTSUPP`).
+  - `69` `preadv`, `70` `pwritev`, `286` `preadv2`, `287` `pwritev2` (positioned vectored I/O;
+    `offset == -1` on `v2` delegates to `readv`/`writev`).
+  - `223` `fadvise64` (validates fd/type/len/advice, returns `0`).
+  - `452` `fchmodat2` (delegates to `set_attr_at`; `AT_SYMLINK_NOFOLLOW` returns `-EOPNOTSUPP`).
+  - `281` `execveat` (supports `AT_FDCWD` / absolute path with `flags == 0`; relative `dirfd` and
+    `AT_EMPTY_PATH` return `-ENOSYS` pending a vnode-based `execve_depth()`).
+- **Network databases:** Added `user/etc/services` and `user/etc/protocols`.
+- **Loopback `sendfile` / `POLLOUT` timeout (`kernel/net/net.c`):** Added loopback peer wakeup in
+  `net_recv()` and `poll_register()` on the loopback peer in `sock_vnode_poll()`, unblocking
+  `test_asyncio.test_sendfile` and `test_socket.testWithTimeout`. Also guarded `sys_sendfile()`
+  against `count == 0`.
+
+### CPython 3.13 `Lib/test/` run (AArch64 HVF, 1024 MiB RAM, full `test/` on `tmpfs`)
+
+Running with the full 506-entry `build/aarch64/python-test/test` tree (all helper packages and
+test data unpacked into `/tmp/pyt` on `tmpfs`) raised the pass rate to **66 / 85** (up from
+49 / 83 in Phase 32b):
+
+- **Newly passing (17+ suites):** `test_grammar`, `test_opcodes`, `test_typing`, `test_dict`,
+  `test_list`, `test_str`, `test_fractions`, `test_urllib2`, `test_argparse`, `test_pickle`,
+  `test_float`, `test_cmath`, `test_math`, `test_decimal`, `test_datetime`, `test_zipfile`,
+  `test_tempfile`, `test_asyncio.test_base_events`, and `test_asyncio.test_sendfile`.
+- **Remaining 19 failures (categorized):**
+  - **Missing optional CPython test-CAPI extensions / host libs:** `test_bytes`
+    (`_testlimitedcapi`), `test_import` (`_testsinglephase`), `test_ctypes` (probes OpenGL libs).
+  - **Few isolated subtests in large suites:** `test_json` (1/194 error), `test_os` (2/366
+    failures), `test_ssl` (2/190 failures), `test_re` (2/165 failures), `test_io` (2/660
+    failures), `test_posix` (2/171 errors), `test_unittest` (1/952 failure), `test_logging`
+    (1/266 error), `test_fcntl` (1/12 error), `test_asyncio.test_events` (1/261 error),
+    `test_threading` (task completion check).
+  - **Known kernel / packaging gaps for later phases:** `test_zoneinfo` (103/252 errors, zoneinfo
+    subset / symlink layout), `test_tarfile` (29/643 errors), `test_shutil` (5/207 errors, large
+    buffer `ENOMEM`), `test_socket` (completed in 28.4s without timeout; 21/740 failures, 3
+    errors, 243 skipped), and `test_subprocess` (timed out within 45s test window).
