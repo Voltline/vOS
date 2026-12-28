@@ -1696,9 +1696,13 @@ PYTHON_COMMANDS = [
              "echo $! > /tmp/pyhf.pid; sleep 1\n"),
     (PROMPT, py_http_hostfwd_check),
     (PROMPT, "kill $(cat /tmp/pyhf.pid) 2>/dev/null || true; wait 2>/dev/null || true; rm -rf /tmp/pyhf /tmp/pyhf.pid /tmp/pyhf.log\n"),
+    # vLang's tls and http modules against a Python HTTPS server with a test CA (Phase 35)
+    (PROMPT, "T=/usr/share/vos/test-tls; python3 $T/serve.py 8443 $T/cert.pem $T/key.pem >/tmp/tls-serve.log 2>&1 & "
+             "TPID=$!; https_test 8443 $T/ca.pem; echo HTTPS_RC=$?; kill $TPID 2>/dev/null || true; wait 2>/dev/null || true\n"),
     (PROMPT, "exit\n"),
 ]
-PYTHON_REQUIRED = ["Python 3.13.", "PY_MODS=OK", "PY_HTTP=OK", "PY_PIP_INSTALL=OK", "PY_PIP_IMPORT=OK", "PY_HARNESS=OK", "PY_HOSTFWD=OK"]
+PYTHON_REQUIRED = ["Python 3.13.", "PY_MODS=OK", "PY_HTTP=OK", "PY_PIP_INSTALL=OK", "PY_PIP_IMPORT=OK", "PY_HARNESS=OK", "PY_HOSTFWD=OK",
+                   "[TEST] https_test: PASS", "HTTPS_RC=0"]
 
 GROUPS = {
     "core": [(in_vsh(CORE_COMMANDS), CORE_REQUIRED), (in_vsh(PERSIST_COMMANDS), PERSIST_REQUIRED)],

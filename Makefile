@@ -137,6 +137,8 @@ USER_PREFS_BACKEND_TEST_ELF := $(BUILD_DIR)/user_prefs_backend_test.elf
 USER_PREFS_SMOKE_TEST_ELF := $(BUILD_DIR)/user_prefs_smoke_test.elf
 USER_ANIM_TEST_ELF  := $(BUILD_DIR)/user_anim_test.elf
 USER_TEXT_TEST_ELF  := $(BUILD_DIR)/user_text_test.elf
+USER_HTTPS_TEST_ELF := $(BUILD_DIR)/user_https_test.elf
+TEST_TLS_STAMP      := build/test-tls/cert.pem
 USER_VECTOR_TEST_ELF := $(BUILD_DIR)/user_vector_test.elf
 USER_VEDIT_ELF      := $(BUILD_DIR)/user_vedit.elf
 USER_VMON_ELF       := $(BUILD_DIR)/user_vmon.elf
@@ -409,6 +411,7 @@ USER_ELFS := \
 	$(USER_PREFS_SMOKE_TEST_ELF) \
 	$(USER_ANIM_TEST_ELF) \
 	$(USER_TEXT_TEST_ELF) \
+	$(USER_HTTPS_TEST_ELF) \
 	$(USER_VECTOR_TEST_ELF) \
 	$(USER_VEDIT_ELF) \
 	$(USER_VMON_ELF) \
@@ -831,6 +834,13 @@ $(USER_TEXT_TEST_ELF): $(USER_DIR)/apps/text_test.vl $(DISPLAY_SRC) $(DISPLAY_LI
 	@mkdir -p $(dir $@)
 	$(VLANG_VOS) -I $(USER_DIR)/display $(USER_DIR)/apps/text_test.vl -o $@ -lvosdisplay $(TEXT_LIBS)
 
+$(USER_HTTPS_TEST_ELF): $(USER_DIR)/apps/https_test.vl $(VLANGRT_LIB) $(VLANGC)
+	@mkdir -p $(dir $@)
+	$(VLANG_VOS) $(USER_DIR)/apps/https_test.vl -o $@ -lssl -lcrypto
+
+$(TEST_TLS_STAMP): toolchain/make_test_tls.sh
+	./toolchain/make_test_tls.sh build/test-tls
+
 $(USER_ANIM_TEST_ELF): $(USER_DIR)/apps/anim_test.vl $(USER_DIR)/display/anim.vl $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
 	$(VLANG_VOS) -I $(USER_DIR)/display $(USER_DIR)/apps/anim_test.vl -o $@ -lm
@@ -869,6 +879,8 @@ $(USER_DROPBEAR_ELF): toolchain/build_dropbear.sh $(MUSL_LIBC) $(BUILTINS_LIB)
 PYLIBS_STAMP := $(BUILD_DIR)/pylibs.stamp
 CA_CERTS_STAMP := build/ssl/certs/ca-certificates.crt
 PYTHON_STAMP := $(BUILD_DIR)/python.stamp
+# The vLang runtime's tls/http streams (vlang_tls.c) are built against this OpenSSL
+$(VLANGRT_LIB): $(PYLIBS_STAMP)
 
 $(PYLIBS_STAMP): toolchain/build_zlib.sh toolchain/build_bzip2.sh toolchain/build_xz.sh \
 		toolchain/build_libffi.sh toolchain/build_expat.sh toolchain/build_sqlite.sh \
@@ -1165,7 +1177,7 @@ $(BUILD_DIR)/user_%.elf: $(USER_DIR)/apps/%.vl $(USER_DIR)/apps/cli.vl $(VLANGRT
 $(USER_VLANGC_ELF): $(LLVM_CORE_LIB) $(VLANG_COMPILER_SRC)
 	./toolchain/build_vlangc_target.sh $@
 
-$(DISK_IMG): $(USER_ELFS) $(USER_ETC) $(USER_DIR)/bundles/Lens.app/Info toolchain/mkvfs.py $(MIMALLOC_A) $(MIMALLOC_SO) $(ICON_FILES) $(KEYMAPS_SRC) $(PYTHON_STAMP) $(CA_CERTS_STAMP) $(CJK_FONT_STAMP)
+$(DISK_IMG): $(USER_ELFS) $(USER_ETC) $(USER_DIR)/bundles/Lens.app/Info toolchain/mkvfs.py $(MIMALLOC_A) $(MIMALLOC_SO) $(ICON_FILES) $(KEYMAPS_SRC) $(PYTHON_STAMP) $(CA_CERTS_STAMP) $(CJK_FONT_STAMP) $(TEST_TLS_STAMP)
 	python3 toolchain/mkvfs.py -o $@ --size-mb 768 --inodes 16384 \
 		--file /sbin/init=$(USER_INIT_ELF) \
 		--file /sbin/launchd=$(USER_LAUNCHD_ELF) \
@@ -1328,6 +1340,9 @@ $(DISK_IMG): $(USER_ELFS) $(USER_ETC) $(USER_DIR)/bundles/Lens.app/Info toolchai
 		--file /usr/vos/bin/prefs_smoke_test=$(USER_PREFS_SMOKE_TEST_ELF) \
 		--file /usr/vos/bin/anim_test=$(USER_ANIM_TEST_ELF) \
 		--file /usr/vos/bin/text_test=$(USER_TEXT_TEST_ELF) \
+		--file /usr/vos/bin/https_test=$(USER_HTTPS_TEST_ELF) \
+		--tree /usr/share/vos/test-tls=build/test-tls \
+		--file /usr/share/vos/test-tls/serve.py=$(USER_DIR)/share/test-tls/serve.py \
 		--file /usr/vos/bin/vector_test=$(USER_VECTOR_TEST_ELF) \
 		--file /usr/include/vos_anim.h=$(USER_DIR)/include/vos_anim.h \
 		--file /usr/bin/vedit=$(USER_VEDIT_ELF) \

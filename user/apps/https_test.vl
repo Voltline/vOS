@@ -1,0 +1,62 @@
+// FILE: user/apps/https_test.vl
+// Phase 35: vLang's tls and http modules on vOS against serve.py (user/share/test-tls): an
+// HTTPS GET checked against the test CA, a chunked body, TLS 1.3, and the certificate refused
+// for an IP address it does not name and without the test CA.
+// Usage: https_test <port> <ca.pem>; prints "[TEST] https_test: PASS" or what failed.
+
+import http;
+import tls;
+import os;
+import std;
+
+func fail(msg: string) {
+    eprintln(f"[TEST] https_test: FAIL: {msg}");
+    os.exit(1);
+}
+
+func main() -> int {
+    let args = os.args();
+    if (args.len() < 3) { fail("usage: https_test <port> <ca.pem>"); }
+    let port, perr = parse_int(args[1]);
+    if (perr != nil) { fail(f"bad port {args[1]}"); }
+    let ca = args[2];
+    let base = f"https://localhost:{port}";
+
+    // serve.py may still be starting (Python is slow to start under emulation)
+    let req = http.request("GET", base + "/hello");
+    req.ca_file = ca;
+    let r: http.Response;
+    let err: error;
+    for (let i = 0; i < 150; i += 1) {
+        r, err = http.send(req);
+        if (err == nil || !err.message().contains("connect to")) { break; }
+        std.sleep_ms(200);
+    }
+    if (err != nil) { fail(f"GET /hello: {err.message()}"); }
+    if (r.status != 200 || r.body != "hello over tls" || r.header("content-type") != "text/plain") {
+        fail(f"GET /hello: {r.status} '{r.body}' '{r.header("content-type")}'");
+    }
+
+    let creq = http.request("GET", base + "/chunked");
+    creq.ca_file = ca;
+    let c, cerr = http.send(creq);
+    if (cerr != nil) { fail(f"GET /chunked: {cerr.message()}"); }
+    if (c.body != "vOS speaks TLS") { fail(f"GET /chunked: '{c.body}'"); }
+
+    let cfg = new tls.Config();
+    cfg.ca_file = ca;
+    let conn, terr = tls.dial("localhost", int(port), cfg);
+    if (terr != nil) { fail(f"tls.dial: {terr.message()}"); }
+    let version = conn.protocol();
+    conn.close();
+    if (version != "TLSv1.3") { fail(f"protocol {version}"); }
+
+    let _, ip_err = tls.dial("127.0.0.1", int(port), cfg);
+    if (ip_err == nil || !ip_err.message().contains("IP address mismatch")) { fail("127.0.0.1 was not refused for the localhost certificate"); }
+    let _, ca_err = tls.connect("localhost", int(port));
+    if (ca_err == nil || !ca_err.message().contains("certificate verify failed")) { fail("the test CA was trusted without being given"); }
+
+    println(f"https_test: {version}, '{r.body}', chunked '{c.body}', IP and unknown CA refused");
+    println("[TEST] https_test: PASS");
+    return 0;
+}

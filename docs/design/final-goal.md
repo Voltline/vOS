@@ -99,6 +99,7 @@ Phase 31 (graphics performance, [graphics-performance.md](graphics-performance.m
 - **Protobuf:** a `protoc` plugin that generates vLang.
 - **Desktop:** notifications in vshell.
 - **Acceptance:** a vLang program talks to a Betterfly2 server over TLS and WebSocket with the generated Protobuf types.
+- **Status (2026-12-28): started.** vLang has `tls` (TLS 1.2/1.3 client over OpenSSL 3: system CA store or a given CA file, host name and IP checks, ALPN, timeouts, plain TCP through the same interface) and `http` (HTTP/1.1 client: any method, Content-Length, chunked and read-to-close bodies, redirects), as built-in source modules over `runtime/vlang_tls.c` (vLang 984ce17). On vOS the runtime is built against the sysroot's OpenSSL, and programs that import them link `-lssl -lcrypto`. `https_test` in the `python` smoke group fetches from a Python HTTPS server in the guest that uses a test CA made at build time (`toolchain/make_test_tls.sh`), and checks TLS 1.3, a chunked body, and that an IP address the certificate does not name, or a CA it was not given, is refused. Still to do: WebSocket, the protoc plugin, and notifications in vshell.
 
 ### Phase 36: The Betterfly client
 
