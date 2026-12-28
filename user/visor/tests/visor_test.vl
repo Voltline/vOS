@@ -1,6 +1,8 @@
-// Tests of Visor's core without a window server: dirty regions and the run loop.
+// Tests of Visor's core and frame callbacks without a window server.
 
+import display;
 import os;
+import proto;
 import std;
 import sys;
 import visor.core as vc;
@@ -129,10 +131,43 @@ func test_cancel_in_callback() {
     let _ = c_wr.write("");
 }
 
+// Keep the peer silent until the popup is gone, then deliver its late DONE first.
+func test_frame_callbacks() -> error {
+    let client, peer = try sys.socketpair(sys.SOCK_SEQPACKET);
+    let conn = new display.Connection();
+    conn.fd = client;
+    conn.next_id = 2;
+    let popup = try conn.create_window(8, 8, "popup");
+    let main_win = try conn.create_window(8, 8, "main");
+    try popup.present();
+    check(conn.callbacks.len() == 1, "popup frame registered");
+    let late = conn.callbacks.keys()[0];
+    try main_win.present();
+    try popup.destroy();
+    check(!popup.frame_pending && !conn.callbacks.contains(late), "destroy cancels pending frame");
+    check(main_win.frame_pending && conn.callbacks.len() == 1, "main frame still pending");
+
+    let live = conn.callbacks.keys()[0];
+    try new proto.Message(late, proto.DONE).arg(1).send(peer);
+    try new proto.Message(live, proto.DONE).arg(2).send(peer);
+    let events = try conn.events(0);
+    check(events.len() == 1, "only the live frame is delivered");
+    match events[0] {
+        case Frame(w, time) { check(w == main_win.id && time == 2, "main frame delivered"); }
+        default { fail("expected frame"); }
+    }
+    check(!main_win.frame_pending && conn.callbacks.len() == 0, "frame completed");
+    try main_win.destroy();
+    let _ = sys.close(client);
+    let _ = sys.close(peer);
+    return nil;
+}
+
 func main() {
     test_rects();
     test_region();
     test_loop();
     test_cancel_in_callback();
-    println("[TEST] visor_test: PASS (rects, regions, timers, watches, cancelling in callbacks)");
+    check(test_frame_callbacks() == nil, "frame callbacks");
+    println("[TEST] visor_test: PASS (rects, regions, timers, watches, cancelling in callbacks, frames)");
 }

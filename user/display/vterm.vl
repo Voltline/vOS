@@ -742,7 +742,8 @@ class Vterm {
                                 this.key(code, pressed, ch, mods);
                             }
                         }
-                        case Frame(w, _) { if (!ctx.owns(w)) { this.frame_pending = false; } }
+                        // A popup can close earlier in this same batch of events.
+                        case Frame(w, _) { if (w == this.win.id) { this.frame_pending = false; } }
                         case PointerEnter(w, x, y) { if (!ctx.owns(w)) { this.pointer_x = x; this.pointer_y = y; } }
                         case PointerLeave(_) { }
                         case PointerMotion(w, x, y) {

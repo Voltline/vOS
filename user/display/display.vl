@@ -431,8 +431,7 @@ pub class Connection {
         }
         if (this.callbacks.contains(obj)) {
             let win = this.callbacks[obj];
-            this.callbacks.erase(obj);
-            win.frame_pending = false;
+            win.clear_frame_callback();
             this.pending.push(Event.Frame(window: win.id, time: r.next_int()));
             return nil;
         }
@@ -568,6 +567,7 @@ pub class Window {
     let waiting: bool;          // present() was called while both were held
     let frame_pending: bool;
     let alpha: bool;            // the canvas has premultiplied alpha
+    let frame_callback: int;    // id in conn.callbacks while a frame is pending
     let damage: vector<int>;    // x, y, w, h of each damaged rectangle since the last present
 
     // The canvas: width * height pixels, row by row
@@ -579,6 +579,13 @@ pub class Window {
         this.damage.push(y);
         this.damage.push(w);
         this.damage.push(h);
+    }
+
+    func clear_frame_callback() {
+        if (!this.frame_pending) { return; }
+        this.conn.callbacks.erase(this.frame_callback);
+        this.frame_callback = 0;
+        this.frame_pending = false;
     }
 
     // Shows the canvas; the window gets a Frame event when it is on screen. If the server still
@@ -621,9 +628,10 @@ pub class Window {
         this.damage.clear();
         if (!this.frame_pending) {
             let cb = c.new_id();
-            c.callbacks[cb] = this;
-            this.frame_pending = true;
             try c.send(new proto.Message(this.id, proto.WINDOW_FRAME).arg(cb));
+            c.callbacks[cb] = this;
+            this.frame_callback = cb;
+            this.frame_pending = true;
         }
         try c.send(new proto.Message(this.id, proto.WINDOW_COMMIT));
         b.busy = true;
@@ -759,6 +767,8 @@ pub class Window {
     func destroy() -> error {
         let c = this.conn;
         try c.send(new proto.Message(this.id, proto.WINDOW_DESTROY));
+        // The server may discard this window before sending DONE.
+        this.clear_frame_callback();
         try this.drop_buffers();
         c.windows.erase(this.id);
         return nil;
