@@ -133,6 +133,9 @@ static int test_basic(void)
         CHECK(port_send(tx, &m, 0, 0) == 0);
     }
     CHECK_ERR(port_send(tx, &m, PORT_NONBLOCK, 0), EAGAIN);
+    // A short send has no timeout, so PORT_NONBLOCK is the only way to give up on a full queue
+    CHECK_ERR(port_send_short_flags(tx, 3, PORT_NONBLOCK, 0, 0, 0, 0), EAGAIN);
+    CHECK_ERR(port_send_short_flags(tx, 3, PORT_CLOEXEC, 0, 0, 0, 0), EINVAL);
 
     // Destroying the port: the queue goes, sends fail with EPIPE, poll reports POLLERR
     close(rx);
