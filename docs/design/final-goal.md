@@ -80,7 +80,7 @@ Phase 31 (graphics performance, [graphics-performance.md](graphics-performance.m
 
 ### Phase 34: An input method framework and Vime
 
-- **Status (2026-12-28): in progress.** Done: the protocol (text input, preedit, commit, delete-surrounding, the candidate role, input-source status and switching), the clients (Visor text fields, vedit, vterm, the C library), fcitx5 5.1.12 built statically with libuv (no D-Bus, X11, Wayland or xkbcommon), the vOS frontend addon and the Lucid candidate window, the Keyboard pane's input sources, the menu bar switcher, and vsession starting fcitx5 in each session. Korean through fcitx5-hangul over libhangul. A demo pinyin engine stands in for Rime in tests. Next: librime and fcitx5-rime, then Vime. See [input-methods.md](../input-methods.md).
+- **Status (2026-12-29): in progress.** Done: the protocol (text input, preedit, commit, delete-surrounding, the candidate role, input-source status and switching), the clients (Visor text fields, vedit, vterm, the C library), fcitx5 5.1.12 built statically with libuv (no D-Bus, X11, Wayland or xkbcommon), the vOS frontend addon and the Lucid candidate window, the Keyboard pane's input sources, the menu bar switcher, and vsession starting fcitx5 in each session. Korean through fcitx5-hangul over libhangul. Chinese full pinyin through fcitx5-rime over librime 1.13.1, with the dictionaries compiled at build time. Next: Vime for Japanese. See [input-methods.md](../input-methods.md).
 
 - **Window server protocol:**
   - Text-input requests from the focused client: enable and disable, the text around the cursor, and the cursor rectangle.
@@ -97,7 +97,7 @@ Phase 31 (graphics performance, [graphics-performance.md](graphics-performance.m
   2. Then the whole Vime Engine as an fcitx5 engine addon over its C interface (VimeABI), with azooKey for Japanese. The same addon builds on Linux, which gives a Linux Vime. This needs Swift's static musl SDK ported to vOS. If that port turns out too large, the Japanese and Korean sessions get a C++ or vLang path instead. VimeML models run on the C++ NEON runtime from the Android client.
 - **Settings:** a Settings pane for input sources, and a menu bar switcher.
 - **Acceptance:**
-  - Full pinyin and nine-key with sentence input, romaji to kana-kanji, and Korean, in every first-party text field.
+  - Full pinyin with sentence input, romaji to kana-kanji, and Korean, in every first-party text field. No nine-key: it is a phone layout (decided 2026-12-29).
   - Candidates by the cursor, learning that persists, and no visible delay when typing.
 
 ### Phase 35: Network programming in vLang

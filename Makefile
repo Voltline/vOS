@@ -1231,7 +1231,14 @@ $(USER_VLANGC_ELF): $(LLVM_CORE_LIB) $(VLANG_COMPILER_SRC)
 # fcitx5 with the vOS frontend (docs/input-methods.md)
 FCITX5_ROOT := $(BUILD_DIR)/fcitx5-root
 FCITX5_STAMP := $(FCITX5_ROOT)/usr/bin/fcitx5
-$(FCITX5_STAMP): toolchain/build_fcitx5.sh $(wildcard $(USER_DIR)/fcitx5/vos/*) $(DISPLAY_LIB) $(DISPLAY_HEADER) $(LIBCXX_LIB) $(TEXTLIBS_STAMP)
+# librime and its dependencies in the sysroot, and Rime's data (build/rime-data, the same for
+# both architectures)
+RIME_LIB := $(SYSROOT)/usr/lib/librime.a
+RIME_DATA := build/rime-data
+$(RIME_LIB): toolchain/build_rime.sh $(LIBCXX_LIB)
+	./toolchain/build_rime.sh
+
+$(FCITX5_STAMP): toolchain/build_fcitx5.sh $(wildcard $(USER_DIR)/fcitx5/vos/*) $(DISPLAY_LIB) $(DISPLAY_HEADER) $(LIBCXX_LIB) $(TEXTLIBS_STAMP) $(RIME_LIB)
 	./toolchain/build_fcitx5.sh
 
 $(DISK_IMG): $(USER_ELFS) $(USER_BF2_CLIENT_ELF) $(USER_ETC) $(USER_DIR)/bundles/Lens.app/Info toolchain/mkvfs.py $(MIMALLOC_A) $(MIMALLOC_SO) $(ICON_FILES) $(LOCALE_FILES) $(KEYMAPS_SRC) $(PYTHON_STAMP) $(CA_CERTS_STAMP) $(CJK_FONT_STAMP) $(TEST_TLS_STAMP) $(FCITX5_STAMP)
@@ -1240,6 +1247,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_BF2_CLIENT_ELF) $(USER_ETC) $(USER_DIR)/bundles
 		--tree /usr/share/fcitx5=$(FCITX5_ROOT)/usr/share/fcitx5 \
 		--tree /usr/share/locale=$(FCITX5_ROOT)/usr/share/locale \
 		--tree /usr/share/libhangul=$(FCITX5_ROOT)/usr/share/libhangul \
+		--tree /usr/share/rime-data=$(RIME_DATA) \
 		--file /sbin/init=$(USER_INIT_ELF) \
 		--file /sbin/launchd=$(USER_LAUNCHD_ELF) \
 		--symlink /usr/bin/launchctl=/sbin/launchd \

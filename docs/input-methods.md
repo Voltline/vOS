@@ -53,10 +53,11 @@ sent to it.
 which the image installs:
 
 - `/usr/bin/fcitx5`: one static binary with its addons linked in (`BUILD_SHARED_FCITX_ADDON=OFF`):
-  the vOS frontend, the vOS engines, fcitx5-hangul, and fcitx5's own imselector, quickphrase and
+  the vOS frontend, the vOS engines, fcitx5-rime, fcitx5-hangul, and fcitx5's own imselector, quickphrase and
   unicode.
   fcitx5's keyboard engine (and so xkbcommon), D-Bus, X11, Wayland, emoji and spell are off.
-- `/usr/share/fcitx5`: addon descriptions and data; `/usr/share/libhangul`: the hanja table.
+- `/usr/share/fcitx5`: addon descriptions and data; `/usr/share/libhangul`: the hanja table;
+  `/usr/share/rime-data`: Rime's schemas and dictionaries, already compiled.
 - `/etc/xdg/fcitx5/config` and `profile`: the defaults. Control+Space switches the input source.
 
 vsession starts fcitx5 for each user session; its log is `/tmp/fcitx5-<uid>.log`.
@@ -79,8 +80,19 @@ left of the clock, with a menu to switch.
 
 ## Engines
 
-- **Chinese**: fcitx5-rime over librime (with boost, leveldb, marisa, OpenCC and yaml-cpp), with
-  the luna-pinyin and essay data. The build adds it when `sysroot/usr/lib/librime.a` exists.
+- **Chinese**: fcitx5-rime 5.1.10 over librime 1.13.1, built in and shown as 拼. Full pinyin
+  with sentence input: `luna_pinyin_simp` (Simplified) by default, `luna_pinyin` (Traditional)
+  through Rime's schema menu (Control+`). There is no nine-key layout: that is a phone's.
+  - `toolchain/build_rime.sh` builds librime and its libraries (yaml-cpp, leveldb, marisa,
+    OpenCC; boost by its headers alone; no glog) static into the sysroot. librime's X11 key
+    names come from fcitx5's own table, which has the same values.
+  - It builds the same stack for the host too, and deploys there: `rime_deployer` compiles the
+    prelude, essay and luna-pinyin data into `build/rime-data/build` (prism, table and reverse
+    tables), and OpenCC's simplification tables go into `build/rime-data/opencc`. The image
+    carries the result, so the first keystroke does not wait for a deployment.
+  - Each user's learning (the user dictionary, a leveldb) is in
+    `~/.local/share/fcitx5/rime/luna_pinyin.userdb`. `build/rime-data/default.custom.yaml` sets the
+    schema list, nine candidates a page and Shift for English.
 - **Korean**: fcitx5-hangul 5.1.6 over libhangul 0.2.0, built in. Dubeolsik by default; hanja
   through its hanja key.
 - **Japanese**: the Vime engine with azooKey, later.
@@ -93,4 +105,5 @@ The `gui` smoke group runs two checks:
   candidates, a commit, and keys it lets through.
 - fcitx5 with `demo-pinyin` against `imdemo --probe`: a key reaches the window, Control+Space
   switches, a word is composed and committed through the candidate list; Control+Space again
-  switches to Korean, and "gksrmf" commits 한글.
+  switches to Korean, and "gksrmf" commits 한글; once more, to Rime, where "zhongwen" and Space
+  commit 中文 and the user dictionary is written.

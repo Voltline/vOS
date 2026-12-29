@@ -1239,7 +1239,7 @@ def im_check(_port: int) -> str:
     # fcitx5 next, with English and the demo pinyin, for imdemo's window alone
     return ("kill %2; wait %2; mkdir -p /tmp/fh/.config/fcitx5; "
             "printf '[Groups/0]\\nName=T\\nDefault Layout=us\\nDefaultIM=demo-pinyin\\n"
-            "[Groups/0/Items/0]\\nName=keyboard-us\\n[Groups/0/Items/1]\\nName=demo-pinyin\\n[Groups/0/Items/2]\\nName=hangul\\n"
+            "[Groups/0/Items/0]\\nName=keyboard-us\\n[Groups/0/Items/1]\\nName=demo-pinyin\\n[Groups/0/Items/2]\\nName=hangul\\n[Groups/0/Items/3]\\nName=rime\\n"
             "[GroupOrder]\\n0=T\\n' > /tmp/fh/.config/fcitx5/profile; "
             "HOME=/tmp/fh UV_USE_IO_URING=0 fcitx5 > /tmp/f5.log 2>&1 & sleep 6; imdemo --probe 40 & sleep 3; echo F5\"\"READY\n")
 
@@ -1267,8 +1267,20 @@ def fcitx5_check(_port: int) -> str:
     time.sleep(1)
     _type("gksrmf ")
     time.sleep(1)
-    return ("busybox grep -q 'vos: bound' /tmp/f5.log && echo F5BOUND=ok; kill %3 %2; sleep 1; kill %1; wait; "
-            "busybox tail -5 /tmp/f5.log; echo F5\"\"END\n")
+    # And Rime: full pinyin, with the dictionaries built on the host; Space takes the first
+    # candidate, 中文. Its learning (the user dictionary) is written when fcitx5 quits
+    _chord("ctrl", "spc")
+    time.sleep(3)
+    _type("zhongwen")
+    time.sleep(3)
+    if keep:
+        _screen()
+        shutil.copy(os.path.join(os.path.dirname(QMP_PATH), "ws.ppm"), os.path.join(keep, "rime.ppm"))
+    _type(" ")
+    time.sleep(2)
+    return ("busybox grep -q 'vos: bound' /tmp/f5.log && echo F5BOUND=ok; kill %3 %2; sleep 2; kill %1; wait; "
+            "busybox tail -5 /tmp/f5.log; ls -d /tmp/fh/.local/share/fcitx5/rime/luna_pinyin*.userdb && echo RIME_""USERDB=ok; "
+            "echo F5\"\"END\n")
 
 
 WS_HELLO = [  # A C client built in vOS against <vos_display.h> and libvosdisplay.a
@@ -1385,7 +1397,8 @@ GUI_REQUIRED = ["DISPLAY_TRACED", "[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[T
                 "imdemo: bound", "IMTEST READY", "imdemo: activate imtest purpose 0", "imdemo: cursor", "IMTEST PREEDIT nihao",
                 "imdemo: candidates", "IMTEST COMMIT U+4F60 U+597D", "IMTEST COMMIT U+65F6", "IMTEST KEY 28",
                 "F5BOUND=ok", "IMTEST KEY 30", "IMTEST PREEDIT shijie", "IMTEST COMMIT U+4E16 U+754C",
-                "IMTEST COMMIT U+D55C", "IMTEST COMMIT U+AE00", "F5END", "vview: Sample 480x320 (cap)", "vview: actual size",
+                "IMTEST COMMIT U+D55C", "IMTEST COMMIT U+AE00",
+                "IMTEST COMMIT U+4E2D U+6587", "RIME_USERDB=ok", "F5END", "vview: Sample 480x320 (cap)", "vview: actual size",
                 "WSEND"]
 GUI_GROUPS = {"gui"}
 

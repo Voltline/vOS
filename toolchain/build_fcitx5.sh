@@ -115,8 +115,29 @@ if [ -f "${SYSROOT_USR}/lib/librime.a" ]; then
     RIME=ON
     rm -rf "${SRC}/src/im/rime"
     cp -R "${THIRD_PARTY}/fcitx5-rime-5.1.10/src" "${SRC}/src/im/rime"
+    # Linked in, not loaded from librime's shared object
+    sed -i.orig -e 's/^Library=export:librime$/Library=rime/' "${SRC}/src/im/rime/rime-addon.conf.in.in"
+    # In the menu bar as 拼, the way vOS names its input sources
+    sed -i.orig -e 's/^Label=.*/Label=拼/' -e 's/^Name=Rime$/Name=Pinyin/' "${SRC}/src/im/rime/rime.conf.in"
 fi
-grep -q 'VOS_RIME' "${SRC}/src/im/CMakeLists.txt" || printf 'if (VOS_RIME)\n    add_subdirectory(rime)\nendif()\n' >> "${SRC}/src/im/CMakeLists.txt"
+# fcitx5-rime's own top-level CMakeLists, as the tree builds it: librime is the static one in
+# the sysroot (VOS::Rime) and its data is /usr/share/rime-data (build_rime.sh)
+sed -i.orig -e '/^if (VOS_RIME)$/,/^endif()$/d' -e '/# VOS_RIME/d' "${SRC}/src/im/CMakeLists.txt"
+cat >> "${SRC}/src/im/CMakeLists.txt" <<'EOF'
+if (VOS_RIME)  # VOS_RIME
+    set(REQUIRED_FCITX_VERSION 5.1.12)  # VOS_RIME
+    set(RIME_TARGET VOS::Rime)  # VOS_RIME
+    set(Rime_VERSION 1.13.1)  # VOS_RIME
+    find_package(Threads REQUIRED)  # VOS_RIME
+    if (NOT TARGET Pthread::Pthread)  # VOS_RIME
+        add_library(Pthread::Pthread INTERFACE IMPORTED)  # VOS_RIME
+        set_target_properties(Pthread::Pthread PROPERTIES INTERFACE_LINK_LIBRARIES Threads::Threads)  # VOS_RIME
+    endif()  # VOS_RIME
+    add_subdirectory(rime)  # VOS_RIME
+    target_compile_definitions(rime PRIVATE RIME_DATA_DIR="/usr/share/rime-data" FCITX_RIME_VERSION="5.1.10"  # VOS_RIME
+        FCITX_RIME_NO_DBUS FCITX_INSTALL_LOCALEDIR="${FCITX_INSTALL_LOCALEDIR}")  # VOS_RIME
+endif()  # VOS_RIME
+EOF
 rm -rf "${SRC}/src/im/hangul"
 cp -R "${THIRD_PARTY}/fcitx5-hangul-5.1.6/src" "${SRC}/src/im/hangul"
 # Its conf names a shared library; here it is linked in like the others
@@ -146,6 +167,13 @@ if (NOT TARGET LibUV::LibUV)
     set_target_properties(LibUV::LibUV PROPERTIES
         IMPORTED_LOCATION "${SYSROOT_USR}/lib/libuv.a"
         INTERFACE_INCLUDE_DIRECTORIES "${SYSROOT_USR}/include")
+endif()
+if (NOT TARGET VOS::Rime AND EXISTS "${SYSROOT_USR}/lib/librime.a")
+    add_library(VOS::Rime STATIC IMPORTED)
+    set_target_properties(VOS::Rime PROPERTIES
+        IMPORTED_LOCATION "${SYSROOT_USR}/lib/librime.a"
+        INTERFACE_INCLUDE_DIRECTORIES "${SYSROOT_USR}/include"
+        INTERFACE_LINK_LIBRARIES "${SYSROOT_USR}/lib/libopencc.a;${SYSROOT_USR}/lib/libmarisa.a;${SYSROOT_USR}/lib/libleveldb.a;${SYSROOT_USR}/lib/libyaml-cpp.a")
 endif()
 if (NOT TARGET VOS::Hangul)
     add_library(VOS::Hangul STATIC IMPORTED)

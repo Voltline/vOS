@@ -1,12 +1,16 @@
-# The input sources of a user who has not chosen any (Settings writes ~/.config/fcitx5/profile).
-# Control+Space switches between the first and the one used last.
+# The input sources of a user who has not chosen any (Settings writes ~/.config/fcitx5/profile):
+# English, and Simplified Chinese pinyin. Control+Space steps to the next one.
 [Groups/0]
 Name=Default
 Default Layout=us
-DefaultIM=keyboard-us
+DefaultIM=rime
 
 [Groups/0/Items/0]
 Name=keyboard-us
+Layout=
+
+[Groups/0/Items/1]
+Name=rime
 Layout=
 
 [GroupOrder]
