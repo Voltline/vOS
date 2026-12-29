@@ -184,4 +184,6 @@ CROSS=(-DCMAKE_TOOLCHAIN_FILE="${VOS_CMAKE_TOOLCHAIN}" -DCMAKE_SYSROOT="${VOS_SY
 # The deployer's maintenance runs on its own thread, as on Linux
 OPENCC_NO_DATA=ON RIME_SHARED=OFF build_stack "${SYSROOT_USR}" "${VOS_TAG}" "${CROSS[@]}" -DENABLE_THREADING=ON
 test -f "${SYSROOT_USR}/lib/librime.a"
+# Newer than what make compares it with, also when nothing needed building
+touch "${SYSROOT_USR}/lib/librime.a"
 echo "==> librime 1.13.1 in ${SYSROOT_USR}, Rime data in ${DATA}"
