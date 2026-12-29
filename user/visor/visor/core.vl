@@ -656,6 +656,10 @@ pub class App {
             case Scroll(w, _, _) { id = w; }
             case Key(w, _, _, _, _) { id = w; }
             case Menu(w, _) { id = w; }
+            // The input method's text for the focused field (deliver passes it on)
+            case Preedit(w, _, _, _) { id = w; }
+            case CommitText(w, _) { id = w; }
+            case DeleteSurrounding(w, _, _) { id = w; }
             case DragEnter(w, _, _, _, _, _, _) { id = w; }
             case DragMotion(w, _, _, _) { id = w; }
             case DragLeave(w) { id = w; }
