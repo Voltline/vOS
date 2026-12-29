@@ -127,6 +127,7 @@ Phase 31 (graphics performance, [graphics-performance.md](graphics-performance.m
 - **Sync and notifications:** message sync across devices, and notifications.
 - **Out of scope:** voice and video calls. Moments are a web page, so they open in Chromium once it runs.
 - **Acceptance:** the user can use it for a day of real conversations against the production or staging server.
+- **Status:** the client is kept in a private repository, as Betterfly's clients always are; vOS has only the `BETTERFLY_DIR` hook ([networking.md](../networking.md)). Round 1 is done: sign-in, sync, one-to-one chat with acks, retries and recall, friend requests, contacts, light and dark.
 
 ### Phases 37 to 39: Chromium
 

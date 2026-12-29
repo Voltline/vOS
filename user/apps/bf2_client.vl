@@ -41,7 +41,9 @@ func run(args: vector<string>) -> error {
     let s = try ask(ws, signup);
     if (s.signup == nil) { return error(f"signup: answer {s.payload_case()}"); }
     let sr = s.signup.result;
-    if (sr != response_pb.SignupResult.SIGNUP_OK && sr != response_pb.SignupResult.ACCOUNT_EXIST) {
+    // A server error here can be passing: the login says whether the account is there
+    if (sr != response_pb.SignupResult.SIGNUP_OK && sr != response_pb.SignupResult.ACCOUNT_EXIST &&
+        sr != response_pb.SignupResult.SIGNUP_SVR_ERROR) {
         return error(f"signup failed: {int(sr)}");
     }
     println(f"[bf2] signup result {int(sr)}");

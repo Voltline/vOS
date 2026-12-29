@@ -325,6 +325,9 @@ def main() -> int:
                              "names that exist already are left alone")
     parser.add_argument("--symlink", action="append", default=[], metavar="DST=TARGET",
                         help="add a symbolic link")
+    parser.add_argument("--override", action="append", default=[], metavar="DST=SRC",
+                        help="the file DST, added by --file or --tree, gets host file SRC's contents instead "
+                             "(for builds that change a default, such as an app's own Dock entry)")
     parser.add_argument("--mode", action="append", default=[], metavar="PATH=OCTAL",
                         help="set the permission bits of a file added earlier (e.g. 4755 for set-user-ID)")
     args = parser.parse_args()
@@ -337,9 +340,17 @@ def main() -> int:
     home = builder.inodes[builder.ensure_dir("/home/vos")]
     home.uid = home.gid = 1000
 
+    overrides = {}
+    for spec in args.override:
+        dst, _, src = spec.partition("=")
+        overrides[os.path.normpath(dst)] = src
+
+    def source(dst: str, src: str) -> str:
+        return overrides.pop(os.path.normpath(dst), src)
+
     for spec in args.file:
         dst, _, src = spec.partition("=")
-        with open(src, "rb") as f:
+        with open(source(dst, src), "rb") as f:
             executable = os.path.basename(os.path.dirname(dst)) in ("bin", "sbin")
             builder.add_file(dst, f.read(), 0o755 if executable else 0o644)
     for spec in args.tree:
@@ -361,9 +372,11 @@ def main() -> int:
                 if os.path.islink(host):
                     builder.add_symlink(target_path, os.readlink(host))
                 else:
-                    with open(host, "rb") as f:
+                    with open(source(target_path, host), "rb") as f:
                         mode = 0o755 if os.access(host, os.X_OK) else 0o644 # Programs stay executable
                         builder.add_file(target_path, f.read(), mode)
+    if overrides:
+        raise SystemExit(f"mkvfs: --override of files not on the image: {', '.join(sorted(overrides))}")
     for spec in args.symlink:
         builder.add_symlink(*spec.split("=", 1))
     for spec in args.links:

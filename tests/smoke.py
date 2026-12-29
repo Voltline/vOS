@@ -471,7 +471,7 @@ CLANG_COMMANDS = [
     (PROMPT, "exit\n"),
 ]
 CLANG_REQUIRED = ["K1=42", "K2=22", "K3=42", "K4=gdb", "K5=42", "K6=pch0", "K7=pch2"]
-SLOW_GROUPS = {"clang": (300.0, 120.0), "gui": (300.0, 120.0), "gpu-desktop": (300.0, 120.0), "conform": (300.0, 120.0)}  # Boot and idle limits in seconds
+SLOW_GROUPS = {"clang": (300.0, 120.0), "gui": (300.0, 120.0), "betterfly": (300.0, 120.0), "gpu-desktop": (300.0, 120.0), "conform": (300.0, 120.0)}  # Boot and idle limits in seconds
 
 # Everyday tools; markers are split with "" so the echoed command line cannot match them. Vim edits a vLang file on the console: the plugin indents it and highlights it.
 TOOLS_COMMANDS = [
@@ -1401,7 +1401,7 @@ GUI_REQUIRED = ["DISPLAY_TRACED", "[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[T
                 "IMTEST COMMIT U+D55C", "IMTEST COMMIT U+AE00",
                 "IMTEST CARET END wo zheng zai chang shi shi yong pin yin jin xing shu ru", "IMTEST COMMIT " + " ".join("U+%04X" % ord(c) for c in "我正在尝试使用拼音进行输入"), "RIME_USERDB=ok", "F5END", "vview: Sample 480x320 (cap)", "vview: actual size",
                 "WSEND"]
-GUI_GROUPS = {"gui"}
+GUI_GROUPS = {"gui", "betterfly"}
 
 # Conformance suite (Phase 22 step 1): musl libc-test (functional + regression) + OPTS kernel subset
 CONFORM_COMMANDS = [
@@ -1682,7 +1682,52 @@ GPU_DESKTOP_COMMANDS = [
 ]
 GPU_DESKTOP_REQUIRED = ["[INIT] VirtIO-GPU 3D", "GPUSESSION=up", "GPUCMP=match", "GPUCOMP=42"]
 
+# Betterfly against a Betterfly2 server on the host (its Docker deployment, gateway :54342), only
+# with an image built with BF2_PROTO_DIR: bf2_client signs up the account below, logs in and
+# fetches its own user info
+BF2_ACCOUNT = os.environ.get("VOS_BF2_ACCOUNT", "vostest1")
+BF2_PASSWORD = os.environ.get("VOS_BF2_PASSWORD", "vostest-pass-1")
+BF2_URL = "wss://10.0.2.2:54342/ws /etc/betterfly/dev-ca.pem localhost"
+
+
+def betterfly_shot(name: str, check=None, then: str = ""):
+    """Betterfly (a private app, built with BETTERFLY_DIR) in its --test pictures: the picture named
+    after "BFSHOT name", kept as betterfly-<name>.ppm with VOS_SMOKE_SHOTS set; `check(at)` must
+    hold for it (the chat shows one's own bubble in Betterfly's colour)."""
+    def shot(_port: int) -> str:
+        at = _screen_until(check) if check else _screen()
+        keep = os.environ.get("VOS_SMOKE_SHOTS")
+        if keep:
+            shutil.copy(os.path.join(os.path.dirname(QMP_PATH), "ws.ppm"), os.path.join(keep, f"betterfly-{name}.ppm"))
+        ok = "ok" if check is None or check(at) else "missing"
+        return f"echo BFSHOT_{name.upper()}={ok}\n{then}"
+    return shot
+
+
+def _bf_own_bubble(at) -> bool:
+    return sum(at(x, y) == "c5e8e2" for x in range(300, 1280, 4) for y in range(40, 780, 4)) > 20
+
+
+# Against a Betterfly2 server on the host (docker compose in a Betterfly2 checkout), with an image
+# built with BF2_PROTO_DIR, BETTERFLY_DIR and BF2_CA: the protocol check, two accounts talking,
+# then the app on the desktop sending a message
+BETTERFLY_COMMANDS = [
+    (PROMPT, "echo GREETER_UP=$(busybox pidof vgreeter | wc -w)\n"),
+    ("GREETER_UP=1", greeter_login),
+    (PROMPT, f"bf2_client {BF2_URL} {BF2_ACCOUNT} {BF2_PASSWORD}\n"),
+    (PROMPT, f"HOME=/tmp/bft betterfly_session_test {BF2_URL}\n"),
+    (PROMPT, "vdisplay & sleep 2; vshell & sleep 4; HOME=/tmp/bfh /Applications/Betterfly.app/bin/betterfly --test vostest1 vostest-pass-1 vostest2 &\n"),
+    ("BFSHOT chat", betterfly_shot("chat", _bf_own_bubble)),
+    ("BFSHOT contacts", betterfly_shot("contacts")),
+    ("BFSHOT dark", betterfly_shot("dark")),
+    ("BFSHOT login", betterfly_shot("login", then="kill %3 %2 %1; wait; echo BFEND\n")),
+    ("BFEND", "exit\n"),
+]
+BETTERFLY_REQUIRED = ["[TEST] bf2_client: PASS", "[TEST] betterfly session: PASS", "[TEST] betterfly app: PASS",
+                      "BFSHOT_CHAT=ok", "BFSHOT_LOGIN=ok"]
+
 OPT_GROUPS = {
+    "betterfly": [(BETTERFLY_COMMANDS, BETTERFLY_REQUIRED)],
     "refault": [(in_vsh(["swap_test refault", "exit"]), ["[TEST] refault: PASS"])],
     "sanitize": [(SANITIZE_COMMANDS, SANITIZE_REQUIRED), (SANITIZE_SSP_COMMANDS, SANITIZE_SSP_REQUIRED)],
     "kasan": [(KASAN_COMMANDS, KASAN_REQUIRED)],

@@ -879,6 +879,22 @@ $(USER_BF2_CLIENT_ELF): $(USER_DIR)/apps/bf2_client.vl $(BF2_GEN)/.stamp $(VLANG
 	@mkdir -p $(dir $@)
 	$(VLANG_VOS) -I $(BF2_GEN) $(USER_DIR)/apps/bf2_client.vl -o $@ -lssl -lcrypto
 endif
+# A development server's self-signed certificate (the certificate only), for Betterfly2 clients to
+# trust: BF2_CA=<Betterfly2>/services/dataForwardingService/certs/cert.pem
+BF2_CA ?=
+ifneq ($(BF2_CA),)
+BF2_DISK_FILES      += --file /etc/betterfly/dev-ca.pem=$(BF2_CA)
+endif
+
+# Apps kept in their own repositories: BETTERFLY_DIR=<a Betterfly2-vOS-Client checkout> builds its
+# app from its vos.mk, which adds to EXTRA_APP_DEPS and EXTRA_APP_FILES (mkvfs arguments: --file,
+# and --override to change a default file such as /etc/vos/dock.conf)
+EXTRA_APP_DEPS  :=
+EXTRA_APP_FILES :=
+BETTERFLY_DIR ?=
+ifneq ($(BETTERFLY_DIR),)
+include $(BETTERFLY_DIR)/vos.mk
+endif
 
 $(USER_WS_TEST_ELF): $(USER_DIR)/apps/ws_test.vl $(CHAT_PB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
@@ -1241,7 +1257,7 @@ $(RIME_LIB): toolchain/build_rime.sh $(LIBCXX_LIB)
 $(FCITX5_STAMP): toolchain/build_fcitx5.sh $(wildcard $(USER_DIR)/fcitx5/vos/*) $(DISPLAY_LIB) $(DISPLAY_HEADER) $(LIBCXX_LIB) $(TEXTLIBS_STAMP) $(RIME_LIB)
 	./toolchain/build_fcitx5.sh
 
-$(DISK_IMG): $(USER_ELFS) $(USER_BF2_CLIENT_ELF) $(USER_ETC) $(USER_DIR)/bundles/Lens.app/Info toolchain/mkvfs.py $(MIMALLOC_A) $(MIMALLOC_SO) $(ICON_FILES) $(LOCALE_FILES) $(KEYMAPS_SRC) $(PYTHON_STAMP) $(CA_CERTS_STAMP) $(CJK_FONT_STAMP) $(TEST_TLS_STAMP) $(FCITX5_STAMP)
+$(DISK_IMG): $(USER_ELFS) $(USER_BF2_CLIENT_ELF) $(EXTRA_APP_DEPS) $(USER_ETC) $(USER_DIR)/bundles/Lens.app/Info toolchain/mkvfs.py $(MIMALLOC_A) $(MIMALLOC_SO) $(ICON_FILES) $(LOCALE_FILES) $(KEYMAPS_SRC) $(PYTHON_STAMP) $(CA_CERTS_STAMP) $(CJK_FONT_STAMP) $(TEST_TLS_STAMP) $(FCITX5_STAMP)
 	python3 toolchain/mkvfs.py -o $@ --size-mb 768 --inodes 16384 \
 		--file /usr/bin/fcitx5=$(FCITX5_STAMP) \
 		--tree /usr/share/fcitx5=$(FCITX5_ROOT)/usr/share/fcitx5 \
@@ -1418,6 +1434,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_BF2_CLIENT_ELF) $(USER_ETC) $(USER_DIR)/bundles
 		--file /usr/vos/bin/https_test=$(USER_HTTPS_TEST_ELF) \
 		--file /usr/vos/bin/ws_test=$(USER_WS_TEST_ELF) \
 		$(BF2_DISK_FILES) \
+		$(EXTRA_APP_FILES) \
 		--tree /usr/share/vos/test-tls=build/test-tls \
 		--file /usr/share/vos/test-tls/serve.py=$(USER_DIR)/share/test-tls/serve.py \
 		--file /usr/vos/bin/vector_test=$(USER_VECTOR_TEST_ELF) \

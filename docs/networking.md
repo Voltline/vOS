@@ -61,4 +61,11 @@ In QEMU the host is `10.0.2.2`. Betterfly2's development certificate names `loca
 bf2_client wss://10.0.2.2:54342/ws /path/to/cert.pem localhost ACCOUNT PASSWORD
 ```
 
-Copy the certificate into the guest first, for example with `scp` or on a disk image. The program prints `[TEST] bf2_client: PASS` when every step works.
+Copy the certificate into the guest first, for example with `scp` or on a disk image. The program prints `[TEST] bf2_client: PASS` when every step works. `BF2_CA=<Betterfly2>/services/dataForwardingService/certs/cert.pem` puts it on the image as `/etc/betterfly/dev-ca.pem`; give the certificate only, never the key.
+
+The Betterfly desktop client lives in a private repository of its own. `BETTERFLY_DIR=<its checkout>` includes that checkout's `vos.mk`, which builds the app and adds its files to the image (the `EXTRA_APP_DEPS` and `EXTRA_APP_FILES` variables; `mkvfs.py --override` lets it change a default file such as the Dock's). With a Betterfly2 server running on the host, the opt-in `betterfly` smoke group checks the protocol, two accounts talking, and the app on the desktop:
+
+```sh
+./toolchain/vmake BF2_PROTO_DIR=~/Betterfly2/proto BF2_CA=... BETTERFLY_DIR=... DISK_IMG=build/disk-test.img build/disk-test.img
+python3 tests/smoke.py build/kernel.elf build/disk-test.img betterfly
+```
