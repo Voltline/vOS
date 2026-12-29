@@ -172,6 +172,7 @@ void arch_vec_save(void *vec)
         "csrr t0, vtype\n"
         "sd t0, 24(%0)\n"
         "sd %2, 32(%0)\n"
+        "csrwi vstart, 0\n"
         "slli t1, %2, 3\n"
         "mv t2, %1\n"
         "vs8r.v v0, (t2)\n"
@@ -201,6 +202,7 @@ void arch_vec_restore(const void *vec)
     __asm__ __volatile__(
         ".option push\n"
         ".option arch, +v\n"
+        "csrwi vstart, 0\n"
         "slli t1, %2, 3\n"
         "mv t2, %1\n"
         "vl8r.v v0, (t2)\n"
