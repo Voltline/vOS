@@ -286,7 +286,8 @@ pub class Reader {
 
     func next_text() -> string {
         let n = this.next_int();
-        if (n < 0 || this.pos + n > this.size) { this.bad = true; return ""; }
+        // n first, then the room left: pos + n can overflow int
+        if (n < 0 || n > this.size - this.pos) { this.bad = true; return ""; }
         let text = string(this.data.span(this.pos, n));
         this.pos += ((n + 3) / 4) * 4;
         return text;
