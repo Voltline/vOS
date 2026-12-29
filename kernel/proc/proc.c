@@ -796,6 +796,25 @@ static int load_interp(struct mm *mm, const char *path, vaddr_t *base, vaddr_t *
     return err == -ENOENT ? -ENOENT : err;
 }
 
+#define PIE_SLOTS    (1UL << 18)                // Pages a position-independent program may move by
+#define PIE_HEAP_ROOM ((1UL << 13) * PAGE_SIZE + (128UL << 20)) // The heap's random start, and room to grow
+
+// The page a position-independent program starts at, counted from PIE_BASE: the whole program, and
+// room for its heap, must stay below USER_BRK_LIMIT, where the brk region ends and mmap's begins.
+static uint64_t pie_slot(const struct elf64_load_info *info, uint64_t r)
+{
+    uint64_t span = info->hi - info->lo;
+    uint64_t room = USER_BRK_LIMIT - PIE_BASE;
+    if (span + PIE_HEAP_ROOM >= room) {
+        return 0;
+    }
+    uint64_t slots = (room - span - PIE_HEAP_ROOM) / PAGE_SIZE;
+    if (slots > PIE_SLOTS) {
+        slots = PIE_SLOTS;
+    }
+    return r % slots;
+}
+
 // Build the address space of a program without affecting the caller. Unless `randomize` is false,
 // the stack, the mmap region, the heap, and position-independent programs go to random places.
 static int load_program(struct program *prog, struct vnode *vn, const uint8_t *header, size_t header_len,
@@ -815,9 +834,9 @@ static int load_program(struct program *prog, struct vnode *vn, const uint8_t *h
     if (randomize) {
         random_bytes(r, sizeof(r));
     }
-    // 18 bits for the program (1 GiB), 22 for mmap (16 GiB), 13 for the heap (32 MiB), and up to
-    // 64 KiB of the stack in 16-byte steps.
-    vaddr_t bias = info.type == ET_DYN ? PIE_BASE + (r[0] % (1UL << 18)) * PAGE_SIZE - info.lo : 0;
+    // Up to 18 bits for the program (1 GiB), 22 for mmap (16 GiB), 13 for the heap (32 MiB), and up
+    // to 64 KiB of the stack in 16-byte steps.
+    vaddr_t bias = info.type == ET_DYN ? PIE_BASE + pie_slot(&info, r[0]) * PAGE_SIZE - info.lo : 0;
     mm_set_mmap_base(prog->mm, USER_MMAP_BASE + (r[1] % (1UL << 22)) * PAGE_SIZE);
     err = elf64_map(prog->mm, vn, header, bias, &info);
     vaddr_t interp_base = 0;
