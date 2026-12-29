@@ -42,6 +42,7 @@ typedef struct vd_font_data {
     vd_gid_glyph *gid_cache;
     size_t gid_size, gid_used;
     int defaults_pending;   // the default fallback faces open at the first character the font lacks
+    int cjk_elsewhere;      // MiSans with another chinese_font: Chinese from the fallbacks first
     const char *path;       // the primary face's file, so it is not added again as a fallback
 } vd_font_data;
 
@@ -149,13 +150,33 @@ static vd_glyph *lookup_gid(vd_font_data *d, int face_idx, uint32_t gid)
     return &e->g;
 }
 
+static int is_cjk(uint32_t cp);
+
+// The chinese_font setting's choices (chinese_font below)
+#define CJK_HARMONYOS 0
+#define CJK_NEO_XIHEI 1
+#define CJK_MISANS 2
+static int chinese_font(void);
+
+// The k-th face to try for cp: in order, except that a font whose Chinese is to come from the
+// chinese_font setting (cjk_elsewhere) tries its own face last for Chinese
+static int face_order(vd_font_data *d, uint32_t cp, int k)
+{
+    if (!d->cjk_elsewhere || d->nfaces < 2 || !is_cjk(cp)) {
+        return k;
+    }
+    return k + 1 < d->nfaces ? k + 1 : 0;
+}
+
 static int find_face_for_cp(vd_font *f, uint32_t cp, FT_UInt *out_gid)
 {
     vd_font_data *d = (vd_font_data *)f->source;
-    if (d->defaults_pending && cp >= 0x80 && FT_Get_Char_Index(d->faces[0].face, cp) == 0) {
+    if (d->defaults_pending && cp >= 0x80 &&
+        (FT_Get_Char_Index(d->faces[0].face, cp) == 0 || (d->cjk_elsewhere && is_cjk(cp)))) {
         open_default_fallbacks(f);
     }
-    for (int i = 0; i < d->nfaces; i++) {
+    for (int k = 0; k < d->nfaces; k++) {
+        int i = face_order(d, cp, k);
         FT_UInt gid = FT_Get_Char_Index(d->faces[i].face, cp);
         if (gid != 0) {
             if (out_gid) {
@@ -265,6 +286,8 @@ static int shape_run(vd_font_data *d, int face_idx, const char *run, size_t len,
     return x;
 }
 
+static void open_default_fallbacks(vd_font *f);
+
 // Chinese, Japanese and Korean text: ideographs, kana, hangul, CJK punctuation, full-width forms
 static int is_cjk(uint32_t cp)
 {
@@ -310,7 +333,8 @@ static int cjk_face_for(vd_font *f, uint32_t cp)
     if (d->defaults_pending) {
         open_default_fallbacks(f);
     }
-    for (int i = 0; i < d->nfaces; i++) {
+    for (int k = 0; k < d->nfaces; k++) {
+        int i = face_order(d, 0x4e00, k);
         if (FT_Get_Char_Index(d->faces[i].face, 0x4e00) != 0 && FT_Get_Char_Index(d->faces[i].face, cp) != 0) {
             return i;
         }
@@ -522,13 +546,13 @@ vd_font *vd_font_open(const char *path, int pixel_size)
 
     d->path = strdup(path);
     d->defaults_pending = d->path != NULL;
+    d->cjk_elsewhere = strstr(path, "/fonts/misans/") != NULL && chinese_font() != CJK_MISANS;
     return f;
 }
 
-// The Chinese font, the chinese_font setting: "neo-xihei" for LXGW Neo XiHei, else HarmonyOS
-// Sans SC. Read once per program from the system's desktop.conf, then the user's.
-#define CJK_HARMONYOS 0
-#define CJK_NEO_XIHEI 1
+// The Chinese font, the chinese_font setting: "harmonyos" for HarmonyOS Sans SC, "neo-xihei" for
+// LXGW Neo XiHei, else MiSans, the interface font. Read once per program from the system's
+// desktop.conf, then the user's.
 
 static void read_chinese_font(const char *path, int *choice)
 {
@@ -556,7 +580,9 @@ static void read_chinese_font(const char *path, int *choice)
         while (*p == ' ' || *p == '\t') {
             p++;
         }
-        *choice = strncmp(p, "neo-xihei", 9) == 0 ? CJK_NEO_XIHEI : CJK_HARMONYOS;
+        *choice = strncmp(p, "neo-xihei", 9) == 0   ? CJK_NEO_XIHEI
+                  : strncmp(p, "harmonyos", 9) == 0 ? CJK_HARMONYOS
+                                                    : CJK_MISANS;
     }
     fclose(fp);
 }
@@ -565,7 +591,7 @@ static int chinese_font(void)
 {
     static int choice = -1;
     if (choice < 0) {
-        choice = CJK_HARMONYOS;
+        choice = CJK_MISANS;
         read_chinese_font("/etc/vos/desktop.conf", &choice);
         const char *home = getenv("HOME");
         if (home && *home) {
@@ -577,8 +603,9 @@ static int chinese_font(void)
     return choice;
 }
 
-// The Chinese face for a primary face: HarmonyOS Sans in the weight nearest the primary's
-// (Regular, Medium from 500, Bold from 600), or LXGW Neo XiHei, which has one weight
+// The Chinese face for a primary face: MiSans or HarmonyOS Sans in the weight nearest the
+// primary's (Regular, Medium from 500, Semibold or Bold from 600), or LXGW Neo XiHei, which has
+// one weight
 static const char *chinese_face_for(FT_Face primary)
 {
     if (chinese_font() == CJK_NEO_XIHEI) {
@@ -588,6 +615,11 @@ static const char *chinese_face_for(FT_Face primary)
     TT_OS2 *os2 = (TT_OS2 *)FT_Get_Sfnt_Table(primary, FT_SFNT_OS2);
     if (os2 && os2->usWeightClass > 0) {
         weight = os2->usWeightClass;
+    }
+    if (chinese_font() == CJK_MISANS) {
+        return weight >= 600   ? "/usr/share/fonts/misans/MiSans-Semibold.ttf"
+               : weight >= 500 ? "/usr/share/fonts/misans/MiSans-Medium.ttf"
+                               : "/usr/share/fonts/misans/MiSans-Regular.ttf";
     }
     if (weight >= 600) {
         return "/usr/share/fonts/harmonyos-sans/HarmonyOS_Sans_SC_Bold.ttf";

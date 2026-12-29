@@ -73,7 +73,7 @@ vsettings keys --md   # Markdown table matching this document
 | `contrast` | bool | `false` | true\|false | theme, vdisplay, vprefs |
 | `highlight` | enum | `accent` | accent\|blue\|purple\|pink\|red\|orange\|yellow\|green\|graphite | theme, visor, vprefs |
 | `scroll_bars` | enum | `auto` | auto\|always | visor, vprefs |
-| `chinese_font` | enum | `harmonyos` | harmonyos\|neo-xihei | vd_font_file, vprefs |
+| `chinese_font` | enum | `misans` | misans\|harmonyos\|neo-xihei | vd_font_file, vprefs |
 | `terminal_font` | enum | `noto-mono` | noto-mono\|inconsolata | vterm, vprefs |
 | `language` | enum | `en` | en\|zh-Hans | i18n (every desktop program), vprefs |
 | `sidebar_icon_size` | enum | `medium` | small\|medium\|large | visor, vprefs |

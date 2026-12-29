@@ -49,13 +49,13 @@ pub class AppearancePane extends rows.Pane {
     let highlight: ui.State<int>;     // 0: the accent colour, else accents[i - 1]
     let bars: ui.State<int>;          // 0: while scrolling, 1: always
     let term_font: ui.State<int>;     // 0: Noto Sans Mono, 1: Inconsolata
-    let cjk_font: ui.State<int>;      // 0: HarmonyOS Sans, 1: LXGW Neo XiHei
+    let cjk_font: ui.State<int>;      // 0: MiSans, 1: HarmonyOS Sans, 2: LXGW Neo XiHei
 
     override func id() -> string { return "appearance"; }
     override func title() -> string { return "Appearance"; }
     override func symbol() -> string { return "palette"; }
     override func tint() -> u32 { return u32(0x1a1a1e); }
-    override func keywords() -> string { return "dark light mode accent colour color glass transparency theme highlight selection scroll bars terminal font monospace chinese harmonyos lxgw"; }
+    override func keywords() -> string { return "dark light mode accent colour color glass transparency theme highlight selection scroll bars terminal font monospace chinese misans harmonyos lxgw"; }
 
     override func setup() {
         this.mode = ui.state(this.ctx.cx, 0);
@@ -85,7 +85,8 @@ pub class AppearancePane extends rows.Pane {
         this.term_font.set(0);
         if (c.setting("terminal_font") == "inconsolata") { this.term_font.set(1); }
         this.cjk_font.set(0);
-        if (c.setting("chinese_font") == "neo-xihei") { this.cjk_font.set(1); }
+        if (c.setting("chinese_font") == "harmonyos") { this.cjk_font.set(1); }
+        if (c.setting("chinese_font") == "neo-xihei") { this.cjk_font.set(2); }
     }
 
     func highlight_names() -> vector<string> {
@@ -100,19 +101,21 @@ pub class AppearancePane extends rows.Pane {
         return out;
     }
 
-    override func check() -> string { return this.ctx.check_keys(["appearance", "dark", "light", "accent", "green", "blue", "highlight", "pink", "accent", "scroll_bars", "always", "auto", "terminal_font", "inconsolata", "noto-mono", "chinese_font", "neo-xihei", "harmonyos", "accent", "teal", "blue", "glass_level", "frosted", "liquid"]); }
+    override func check() -> string { return this.ctx.check_keys(["appearance", "dark", "light", "accent", "green", "blue", "highlight", "pink", "accent", "scroll_bars", "always", "auto", "terminal_font", "inconsolata", "noto-mono", "chinese_font", "neo-xihei", "harmonyos", "misans", "accent", "teal", "blue", "glass_level", "frosted", "liquid"]); }
 
-    // The Chinese and terminal fonts. HarmonyOS Sans is credited under it while it is chosen, as
-    // well as in About (Huawei's licence asks for a notice in the software).
+    // The Chinese and terminal fonts. The chosen Chinese font is credited under it, as well as in
+    // About (Xiaomi's and Huawei's licences ask for a notice in the software).
     func fonts_group() -> ui.Node {
         let c = this.ctx;
         let me = this;
         let footer = "";
-        if (this.cjk_font.get() == 0) { footer = "HarmonyOS Sans fonts are licensed from Huawei Device Co., Ltd."; }
+        if (this.cjk_font.get() == 0) { footer = "MiSans fonts are licensed from Xiaomi Inc."; }
+        if (this.cjk_font.get() == 1) { footer = "HarmonyOS Sans fonts are licensed from Huawei Device Co., Ltd."; }
         return c.group([
-            c.popup_row("Chinese Font", ["HarmonyOS Sans", "LXGW Neo XiHei"], this.cjk_font, func() {
-                let v = "harmonyos";
-                if (me.cjk_font.peek() == 1) { v = "neo-xihei"; }
+            c.popup_row("Chinese Font", ["MiSans", "HarmonyOS Sans", "LXGW Neo XiHei"], this.cjk_font, func() {
+                let v = "misans";
+                if (me.cjk_font.peek() == 1) { v = "harmonyos"; }
+                if (me.cjk_font.peek() == 2) { v = "neo-xihei"; }
                 let _ = c.save("chinese_font", v, "");
             }, detail: "Programs opened after a change use it"),
             c.popup_row("Terminal Font", ["Noto Sans Mono", "Inconsolata"], this.term_font, func() {

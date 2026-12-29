@@ -61,7 +61,7 @@ Vime's sky gradient and glow stay in Vime. Vime is an app; vOS is the system the
 
 Chosen by the user from rendered sheets:
 
-- **Interface: Source Sans 3** (Adobe, OFL), Regular, Medium and Semibold. Its letters are not squashed in height, and it stays clear at 11 pt. Its capitals are 0.66 em against most faces' 0.72, so `text.open` sets it 10% larger: a size means the same in every font.
+- **Interface: MiSans** (Xiaomi, the MiSans licence agreement), Regular, Medium and Semibold, for Latin and Chinese alike, so the two share one design. Chosen over Source Sans 3 with HarmonyOS Sans and over Source Han Sans after side-by-side renders (2026-12-29). Its files are fetched at build time and never kept in the repository; Settings, About says that MiSans is used, as the agreement asks. Source Sans 3 stays on the disk; `text.open` still sets it 10% larger, since its capitals are 0.66 em against most faces' 0.72.
 - **Chinese: HarmonyOS Sans SC**, Regular, Medium and Bold, the fallback for every face in the weight nearest that face's (`vd_font_file.c`), so bold titles have bold Chinese. It is neither tall and narrow, like Noto Sans CJK, nor wide. **LXGW Neo XiHei** (IPA licence, one weight) is the other choice, set in Settings, Appearance (`chinese_font`).
 - Huawei's licence lets HarmonyOS Sans be bundled unmodified, with its agreement kept beside the files and a notice in the software that it is used. The notice is in Settings, About, always, because the fonts are installed whichever is chosen; Appearance repeats it while HarmonyOS Sans is chosen.
 - **Terminal: Noto Sans Mono**, from Droid Sans Mono, by the designer of Andale Mono. **Inconsolata**, after Consolas, is the other choice, set in Settings, Appearance (`terminal_font`). It is set 15% larger.

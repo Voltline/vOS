@@ -17,7 +17,7 @@ namespace fcitx {
 
 namespace {
 
-const char *SANS = "/usr/share/fonts/source-sans/SourceSans3-Regular.ttf";
+const char *SANS = "/usr/share/fonts/misans/MiSans-Regular.ttf";
 const double CORNER_OUTER = 12.2;   // points, as theme.vl
 const double CORNER_INNER = 7.8;
 const int INSET = 5;

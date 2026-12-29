@@ -1,8 +1,14 @@
 #!/bin/bash
 # FILE: toolchain/build_cjk_font.sh
-# Install the desktop's two Chinese fonts, chosen in Settings, Appearance (chinese_font):
+# Install the interface font and the Chinese fonts, chosen in Settings, Appearance (chinese_font):
 #
-#   HarmonyOS Sans SC Regular, Medium and Bold (the default)   build/fonts/harmonyos-sans
+#   MiSans Regular, Medium and Semibold (the interface, and its Chinese the default)
+#                                                               build/fonts/misans
+#     Xiaomi's MiSans agreement (https://hyperos.mi.com/font/, Download) lets them be used free
+#     in software, unmodified and not distributed on their own, with a notice in the software
+#     that MiSans is used (Settings, About). Only these files are fetched from Xiaomi's 54 MB
+#     archive, with byte ranges; the fonts are never kept in this repository.
+#   HarmonyOS Sans SC Regular, Medium and Bold                 build/fonts/harmonyos-sans
 #     Huawei's licence lets them be bundled with software, unmodified, with the copyright
 #     notice and agreement kept (LICENSE.txt) and a notice in the software that they are used
 #     (Settings, About). Only these files are fetched from Huawei's 52 MB archive, with byte
@@ -26,13 +32,22 @@ HOS_SHA256=(
     b2ffec0e6269ee41c3b5fc0345ab37600b46d66ebea6c9c58ff37f517bdfa164
 )
 
+MI_CACHE="${THIRD_PARTY}/misans"
+MI_URL="https://cdn.cnbj1.fds.api.mi-img.com/vipmlmodel/font/MiSans/MiSans.zip"
+MI_FILES=(MiSans-Regular.ttf MiSans-Medium.ttf MiSans-Semibold.ttf)
+MI_SHA256=(
+    7172aa1b5c703780ee12df3fe4c50481dde01f3b125a045a398000a88d032ae5
+    93528275ee67039c1daeb2ef700625bcf72abab2d3f97e1b6afae6273b579fc1
+    7143f0160b52fa639c464f8dc904f01e1c1d28a6c514dd8d1fb99fcf28886258
+)
+
 NEO_VER=1.309
 NEO_URL="https://github.com/lxgw/LxgwNeoXiHei/releases/download/v${NEO_VER}/LXGWNeoXiHei.ttf"
 NEO_SHA256=2e938517d1bb2d23c452829bac6c2830a4577d9eebbad22445c5c4191eb4308f
 NEO_LICENSE_URL="https://raw.githubusercontent.com/lxgw/LxgwNeoXiHei/v${NEO_VER}/LICENSE.md"
 NEO_LICENSE_SHA256=bce9800ab47cd0961c2a536d5ecfb983442d58eec1db5ff88a5f1a8d1c682367
 
-mkdir -p "${HOS_CACHE}" "${FONTS}/harmonyos-sans" "${FONTS}/lxgw-neo-xihei"
+mkdir -p "${MI_CACHE}" "${HOS_CACHE}" "${FONTS}/misans" "${FONTS}/harmonyos-sans" "${FONTS}/lxgw-neo-xihei"
 
 fetch() { # url file sha256
     if [ ! -f "$2" ]; then
@@ -43,6 +58,28 @@ fetch() { # url file sha256
     fi
     vos_sha256_check "$3" "$2"
 }
+
+need=()
+for f in "${MI_FILES[@]}"; do
+    [ -f "${MI_CACHE}/${f}" ] || need+=("${f}")
+done
+if [ "${#need[@]}" -gt 0 ]; then
+    echo "==> Downloading MiSans"
+    python3 -I "${ROOT_DIR}/toolchain/zip_fetch.py" "${MI_URL}" "${MI_CACHE}" "${need[@]}"
+fi
+for i in "${!MI_FILES[@]}"; do
+    vos_sha256_check "${MI_SHA256[$i]}" "${MI_CACHE}/${MI_FILES[$i]}"
+    cp -f "${MI_CACHE}/${MI_FILES[$i]}" "${FONTS}/misans/${MI_FILES[$i]}"
+done
+cat > "${FONTS}/misans/NOTICE.txt" <<'EOF'
+MiSans
+Copyright (c) Beijing Xiaomi Mobile Software Co., Ltd. All rights reserved.
+
+This system uses MiSans, under Xiaomi's MiSans Font Intellectual Property License Agreement
+(《MiSans 字体知识产权许可协议》), shown with the download at https://hyperos.mi.com/font/.
+The font files are unmodified and are installed only as part of this system: they may not be
+distributed, sold or lent on their own.
+EOF
 
 need=()
 for f in "${HOS_FILES[@]}"; do
@@ -62,4 +99,4 @@ fetch "${NEO_LICENSE_URL}" "${THIRD_PARTY}/LXGWNeoXiHei-v${NEO_VER}-LICENSE.md" 
 cp -f "${THIRD_PARTY}/LXGWNeoXiHei-v${NEO_VER}.ttf" "${FONTS}/lxgw-neo-xihei/LXGWNeoXiHei.ttf"
 cp -f "${THIRD_PARTY}/LXGWNeoXiHei-v${NEO_VER}-LICENSE.md" "${FONTS}/lxgw-neo-xihei/LICENSE.md"
 
-echo "==> HarmonyOS Sans SC and LXGW Neo XiHei ${NEO_VER} installed in ${FONTS}"
+echo "==> MiSans, HarmonyOS Sans SC and LXGW Neo XiHei ${NEO_VER} installed in ${FONTS}"

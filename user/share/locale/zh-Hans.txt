@@ -494,8 +494,8 @@ None
 About
 关于本机
 
-version system computer name hostname memory processor cpu serial fonts licence license harmonyos
-版本 系统 电脑 名称 主机名 内存 处理器 字体 许可
+version system computer name hostname memory processor cpu serial fonts licence license misans harmonyos
+版本 系统 电脑 名称 主机名 内存 处理器 字体 许可 小米 鸿蒙
 
 1 core
 1 个核心
@@ -524,8 +524,8 @@ Chinese
 Fonts
 字体
 
-HarmonyOS Sans fonts are licensed from Huawei Device Co., Ltd. Licences: /usr/share/fonts
-HarmonyOS Sans 字体由华为终端有限公司授权使用。许可协议：/usr/share/fonts
+This system uses MiSans, licensed from Xiaomi Inc. HarmonyOS Sans fonts are licensed from Huawei Device Co., Ltd. Licences: /usr/share/fonts
+本系统使用了 MiSans 字体，由小米科技有限责任公司授权使用。HarmonyOS Sans 字体由华为终端有限公司授权使用。许可协议：/usr/share/fonts
 
 # Accessibility
 
@@ -591,8 +591,8 @@ The pointer grows up to the 64-pixel hardware cursor: 2.6 times at 1x, 1.3 times
 Appearance
 外观
 
-dark light mode accent colour color glass transparency theme highlight selection scroll bars terminal font monospace chinese harmonyos lxgw
-深色 浅色 模式 强调色 颜色 玻璃 透明 主题 高亮 选择 滚动条 终端 字体 等宽 中文 鸿蒙 霞鹜
+dark light mode accent colour color glass transparency theme highlight selection scroll bars terminal font monospace chinese misans harmonyos lxgw
+深色 浅色 模式 强调色 颜色 玻璃 透明 主题 高亮 选择 滚动条 终端 字体 等宽 中文 小米 鸿蒙 霞鹜
 
 Accent Colour
 强调色
@@ -623,6 +623,9 @@ Graphite
 
 HarmonyOS Sans fonts are licensed from Huawei Device Co., Ltd.
 HarmonyOS Sans 字体由华为终端有限公司授权使用。
+
+MiSans fonts are licensed from Xiaomi Inc.
+MiSans 字体由小米科技有限责任公司授权使用。
 
 Chinese Font
 中文字体

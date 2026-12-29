@@ -1016,6 +1016,7 @@ $(FREETYPE_LIB): toolchain/build_freetype.sh $(MUSL_LIBC) $(BUILTINS_LIB)
 $(FONTS_STAMP): toolchain/build_fonts.sh
 	./toolchain/build_fonts.sh
 
+# MiSans, HarmonyOS Sans and LXGW Neo XiHei; the last is written last
 CJK_FONT_STAMP := build/fonts/lxgw-neo-xihei/LXGWNeoXiHei.ttf
 $(CJK_FONT_STAMP): toolchain/build_cjk_font.sh
 	./toolchain/build_cjk_font.sh
@@ -1375,6 +1376,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_BF2_CLIENT_ELF) $(EXTRA_APP_DEPS) $(USER_ETC) $
 		--tree /usr/share/fonts/source-sans=build/fonts/source-sans \
 		--tree /usr/share/fonts/noto-mono=build/fonts/noto-mono \
 		--tree /usr/share/fonts/inconsolata=build/fonts/inconsolata \
+		--tree /usr/share/fonts/misans=build/fonts/misans \
 		--tree /usr/share/fonts/harmonyos-sans=build/fonts/harmonyos-sans \
 		--tree /usr/share/fonts/lxgw-neo-xihei=build/fonts/lxgw-neo-xihei \
 		--file /usr/lib/sdl2-examples/testsprite2=$(SDL_EXAMPLES)/testsprite2 \
