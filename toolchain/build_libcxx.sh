@@ -109,7 +109,6 @@ echo "==> Building libunwind.a (${VOS_ARCH})"
 UNWIND_DIR="${RT_REPO}/libunwind/src"
 UNWIND_DEFS=(
     -D_LIBUNWIND_IS_NATIVE_ONLY
-    -D_LIBUNWIND_HAS_NO_THREADS
     -D_LIBUNWIND_USE_DLADDR=0
     -I"${RT_REPO}/libunwind/include"
     -I"${UNWIND_DIR}"
@@ -136,7 +135,9 @@ done
 rm -f "${SYSROOT_LIB}/libunwind.a"
 "${AR}" rcs "${SYSROOT_LIB}/libunwind.a" "${UNWIND_OBJS[@]}"
 
-# 3. Build libc++abi.a
+# 3. Build libc++abi.a, with threads: function-local statics are guarded by a futex (two threads
+# entering one at once wait, not abort), exception globals are per thread, and libunwind's FDE
+# cache has a real lock
 echo "==> Building libc++abi.a (${VOS_ARCH})"
 CXXABI_DIR="${RT_REPO}/libcxxabi/src"
 CXXABI_SRCS=(
@@ -163,7 +164,6 @@ CXXABI_FLAGS=(
     "${TARGET_FLAGS[@]}"
     -std=c++20 -funwind-tables -fstrict-aliasing
     -D_LIBCXXABI_BUILDING_LIBRARY
-    -D_LIBCXXABI_HAS_NO_THREADS
     -DLIBCXXABI_USE_LLVM_UNWINDER
     -D_LIBCPP_ENABLE_CXX17_REMOVED_UNEXPECTED_FUNCTIONS
     -I"${RT_REPO}/libcxxabi/include"

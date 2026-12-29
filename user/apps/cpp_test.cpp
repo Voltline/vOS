@@ -1,8 +1,10 @@
 // FILE: user/apps/cpp_test.cpp
 // First standard C++20 userland application on vOS RV64
-// Exercises libc++, libc++abi, libunwind: iostream, STL, fstream, RTTI, and exception unwinding.
+// Exercises libc++, libc++abi, libunwind: iostream, STL, fstream, RTTI, and exception unwinding,
+// and the same from several threads at once (static initialisation, exceptions).
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
@@ -12,6 +14,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -30,6 +33,39 @@ struct Rect final : Shape {
     std::string name() const override { return "Rect"; }
     int area() const override { return w * h; }
 };
+
+// A function-local static that takes a while to build, so that the other threads arrive while it
+// is in progress and must wait on its guard
+std::atomic<int> slow_builds{0};
+int slow_static() {
+    static int value = [] {
+        slow_builds.fetch_add(1);
+        ::usleep(50000);
+        return 42;
+    }();
+    return value;
+}
+
+// Four threads: each enters slow_static() together and then throws and catches 200 exceptions
+bool threads_ok() {
+    std::atomic<int> sum{0};
+    std::atomic<int> caught{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; t++) {
+        threads.emplace_back([&sum, &caught, t] {
+            sum.fetch_add(slow_static());
+            for (int i = 0; i < 200; i++) {
+                try {
+                    throw std::runtime_error("t" + std::to_string(t));
+                } catch (const std::runtime_error& e) {
+                    if (e.what()[0] == 't') caught.fetch_add(1);
+                }
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    return slow_builds.load() == 1 && sum.load() == 4 * 42 && caught.load() == 800;
+}
 
 struct UnwindGuard {
     bool& destroyed;
@@ -136,8 +172,13 @@ int main() {
         }
     }
 
+    if (!threads_ok()) {
+        std::cerr << "[TEST] cpp: FAIL (threads: builds=" << slow_builds.load() << ")\n";
+        return 8;
+    }
+
     std::cout << "[CPP] stl=(" << oss.str() << ") area=" << shape->area()
-              << " eh=" << caught_msg << " fs=" << file_content << " dind=OK\n";
+              << " eh=" << caught_msg << " fs=" << file_content << " dind=OK threads=OK\n";
     std::cout << "[TEST] cpp: PASS\n";
     return 0;
 }

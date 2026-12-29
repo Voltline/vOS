@@ -181,9 +181,7 @@ fi
 
 # ---- vOS ----
 CROSS=(-DCMAKE_TOOLCHAIN_FILE="${VOS_CMAKE_TOOLCHAIN}" -DCMAKE_SYSROOT="${VOS_SYSROOT}" -DCMAKE_FIND_ROOT_PATH="${VOS_SYSROOT}")
-# No deployer thread: the sysroot's libc++abi is built without threads, so two threads entering
-# one function-local static abort ("recursive initialization"). The data is compiled already, so
-# the maintenance check that runs instead is short.
-OPENCC_NO_DATA=ON RIME_SHARED=OFF build_stack "${SYSROOT_USR}" "${VOS_TAG}" "${CROSS[@]}" -DENABLE_THREADING=OFF
+# The deployer's maintenance runs on its own thread, as on Linux
+OPENCC_NO_DATA=ON RIME_SHARED=OFF build_stack "${SYSROOT_USR}" "${VOS_TAG}" "${CROSS[@]}" -DENABLE_THREADING=ON
 test -f "${SYSROOT_USR}/lib/librime.a"
 echo "==> librime 1.13.1 in ${SYSROOT_USR}, Rime data in ${DATA}"
