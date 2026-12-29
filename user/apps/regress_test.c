@@ -1,6 +1,6 @@
 // FILE: user/apps/regress_test.c
-// Regression checks for bugs found by the 2026-12-26 syscall fuzzing and stress tests: each
-// case is the report's reproducer, shrunk. Run as root (for the real-time cases).
+// Regression checks for bugs found by the 2026-12-26 syscall fuzzing and stress tests, and the
+// 2026-12-28 network stress tests: each case is the report's reproducer, shrunk. Run as root (for the real-time cases).
 
 #define _GNU_SOURCE
 #include <errno.h>
@@ -13,9 +13,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/time.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <signal.h>
@@ -588,6 +593,95 @@ static void test_reclaim_mapped(void)
     unlink(path);
 }
 
+// A loopback listener on an ephemeral port, with `backlog`
+static int loopback_listener(int backlog, struct sockaddr_in *addr)
+{
+    int l = socket(AF_INET, SOCK_STREAM, 0);
+    memset(addr, 0, sizeof(*addr));
+    addr->sin_family = AF_INET;
+    addr->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t len = sizeof(*addr);
+    CHECK(l >= 0 && bind(l, (struct sockaddr *)addr, sizeof(*addr)) == 0 && listen(l, backlog) == 0 &&
+          getsockname(l, (struct sockaddr *)addr, &len) == 0);
+    return l;
+}
+
+static int socket_error(int fd)
+{
+    int err = -1;
+    socklen_t len = sizeof(err);
+    CHECK(getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0);
+    return err;
+}
+
+// A non-blocking connect() to a loopback listener whose backlog is full was EAGAIN, and then
+// never learned the outcome: it is EINPROGRESS, and done once accept() makes room, or refused
+// when the listener goes away.
+static void test_connect_backlog(void)
+{
+    struct sockaddr_in addr;
+    int l = loopback_listener(1, &addr);
+    int first = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(connect(first, (struct sockaddr *)&addr, sizeof(addr)) == 0); // Fills the backlog
+    int c = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    errno = 0;
+    CHECK(connect(c, (struct sockaddr *)&addr, sizeof(addr)) == -1 && errno == EINPROGRESS);
+    CHECK(connect(c, (struct sockaddr *)&addr, sizeof(addr)) == -1 && errno == EALREADY);
+    struct pollfd p = {c, POLLOUT, 0};
+    CHECK(poll(&p, 1, 100) == 0); // Still waiting
+    int a1 = accept(l, NULL, NULL);
+    CHECK(a1 >= 0);
+    p.revents = 0;
+    CHECK(poll(&p, 1, 2000) == 1 && (p.revents & POLLOUT) && !(p.revents & POLLERR));
+    CHECK(socket_error(c) == 0);
+    int a2 = accept(l, NULL, NULL);
+    CHECK(a2 >= 0);
+    CHECK(write(c, "x", 1) == 1);
+    char ch = 0;
+    CHECK(read(a2, &ch, 1) == 1 && ch == 'x');
+
+    // The backlog is full again, and the listener closes: refused
+    int d = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    int e = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    CHECK(connect(d, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+    errno = 0;
+    CHECK(connect(e, (struct sockaddr *)&addr, sizeof(addr)) == -1 && errno == EINPROGRESS);
+    close(l);
+    p = (struct pollfd){e, POLLOUT, 0};
+    CHECK(poll(&p, 1, 2000) == 1 && (p.revents & POLLOUT));
+    CHECK(socket_error(e) == ECONNREFUSED);
+    int fds[] = {first, c, a1, a2, d, e};
+    for (size_t i = 0; i < sizeof(fds) / sizeof(fds[0]); i++) {
+        close(fds[i]);
+    }
+}
+
+// UDP datagrams above 1472 bytes were refused with EMSGSIZE: up to 65507 go, in fragments
+// beyond the loopback.
+static void test_udp_large(void)
+{
+    int a = socket(AF_INET, SOCK_DGRAM, 0), b = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t len = sizeof(addr);
+    CHECK(bind(a, (struct sockaddr *)&addr, sizeof(addr)) == 0 && getsockname(a, (struct sockaddr *)&addr, &len) == 0);
+    struct timeval tv = {2, 0};
+    setsockopt(a, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(a, SOL_SOCKET, SO_RCVBUF, &(int){1 << 18}, sizeof(int));
+    static unsigned char out[65508], in[65536];
+    for (size_t i = 0; i < sizeof(out); i++) {
+        out[i] = (unsigned char)(i * 7);
+    }
+    static const size_t sizes[] = {1472, 1473, 9000, 65507};
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        CHECK(sendto(b, out, sizes[i], 0, (struct sockaddr *)&addr, sizeof(addr)) == (ssize_t)sizes[i]);
+        CHECK(recv(a, in, sizeof(in), 0) == (ssize_t)sizes[i] && memcmp(in, out, sizes[i]) == 0);
+    }
+    errno = 0;
+    CHECK(sendto(b, out, 65508, 0, (struct sockaddr *)&addr, sizeof(addr)) == -1 && errno == EMSGSIZE);
+    close(a);
+    close(b);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -601,6 +695,7 @@ int main(int argc, char **argv)
         {"pi", test_pi_contention, false},       {"reclaim", test_reclaim_under_reader, false},
         {"reap", test_reap_killed_threads, false},
         {"reclaim_mapped", test_reclaim_mapped, false},
+        {"connect_backlog", test_connect_backlog, false}, {"udp_large", test_udp_large, false},
         {"inversion", test_inversion, true},     {"rt_throttle", test_rt_throttle, true},
     };
     for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
