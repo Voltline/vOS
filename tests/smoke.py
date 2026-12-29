@@ -1267,12 +1267,13 @@ def fcitx5_check(_port: int) -> str:
     time.sleep(1)
     _type("gksrmf ")
     time.sleep(1)
-    # And Rime: full pinyin, with the dictionaries built on the host; Space takes the first
-    # candidate, 中文. Its learning (the user dictionary) is written when fcitx5 quits
+    # And Rime: full pinyin, with the dictionaries built on the host; a whole sentence, where
+    # Space takes the first candidate, 我正在尝试使用拼音进行输入. Its learning (the user
+    # dictionary) is written when fcitx5 quits
     _chord("ctrl", "spc")
     time.sleep(3)
-    _type("zhongwen")
-    time.sleep(3)
+    _type("wozhengzaichangshishiyongpinyinjinxingshuru")
+    time.sleep(4)
     if keep:
         _screen()
         shutil.copy(os.path.join(os.path.dirname(QMP_PATH), "ws.ppm"), os.path.join(keep, "rime.ppm"))
@@ -1398,7 +1399,7 @@ GUI_REQUIRED = ["DISPLAY_TRACED", "[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[T
                 "imdemo: candidates", "IMTEST COMMIT U+4F60 U+597D", "IMTEST COMMIT U+65F6", "IMTEST KEY 28",
                 "F5BOUND=ok", "IMTEST KEY 30", "IMTEST PREEDIT shijie", "IMTEST COMMIT U+4E16 U+754C",
                 "IMTEST COMMIT U+D55C", "IMTEST COMMIT U+AE00",
-                "IMTEST COMMIT U+4E2D U+6587", "RIME_USERDB=ok", "F5END", "vview: Sample 480x320 (cap)", "vview: actual size",
+                "IMTEST CARET END wo zheng zai chang shi shi yong pin yin jin xing shu ru", "IMTEST COMMIT " + " ".join("U+%04X" % ord(c) for c in "我正在尝试使用拼音进行输入"), "RIME_USERDB=ok", "F5END", "vview: Sample 480x320 (cap)", "vview: actual size",
                 "WSEND"]
 GUI_GROUPS = {"gui"}
 

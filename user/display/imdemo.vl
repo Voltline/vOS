@@ -285,9 +285,12 @@ class Probe {
 
     func handle(e: display.Event) {
         match e {
-            case Preedit(_, t, _, _) {
+            case Preedit(_, t, b, _) {
                 this.pre = t;
                 println(f"IMTEST PREEDIT {t}");
+                if (t.len() > 0 && b == t.len()) {
+                    println(f"IMTEST CARET END {t}");
+                }
                 this.draw();
             }
             case CommitText(_, t) {

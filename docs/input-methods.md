@@ -93,6 +93,8 @@ left of the clock, with a menu to switch.
   - Each user's learning (the user dictionary, a leveldb) is in
     `~/.local/share/fcitx5/rime/luna_pinyin.userdb`. `build/rime-data/default.custom.yaml` sets the
     schema list, nine candidates a page and Shift for English.
+  - `/etc/xdg/fcitx5/conf/rime.conf` turns off fcitx5-rime's `PreeditCursorPositionAtBeginning`,
+    which on Linux pins the caret to the start of the preedit; on vOS it stays where Rime puts it.
 - **Korean**: fcitx5-hangul 5.1.6 over libhangul 0.2.0, built in. Dubeolsik by default; hanja
   through its hanja key.
 - **Japanese**: the Vime engine with azooKey, later.
@@ -105,5 +107,6 @@ The `gui` smoke group runs two checks:
   candidates, a commit, and keys it lets through.
 - fcitx5 with `demo-pinyin` against `imdemo --probe`: a key reaches the window, Control+Space
   switches, a word is composed and committed through the candidate list; Control+Space again
-  switches to Korean, and "gksrmf" commits 한글; once more, to Rime, where "zhongwen" and Space
-  commit 中文 and the user dictionary is written.
+  switches to Korean, and "gksrmf" commits 한글; once more, to Rime, where a whole sentence
+  of pinyin is split into syllables with the caret at its end, and Space commits
+  我正在尝试使用拼音进行输入; the user dictionary is written.
