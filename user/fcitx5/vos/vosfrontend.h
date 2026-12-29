@@ -14,7 +14,9 @@
 #include <unordered_map>
 #include <vector>
 #include <fcitx-utils/event.h>
+#include <fcitx-utils/trackableobject.h>
 #include <fcitx/addoninstance.h>
+#include <fcitx/inputcontext.h>
 #include <fcitx/instance.h>
 
 extern "C" {
@@ -47,7 +49,10 @@ private:
     vd_connection *conn_ = nullptr;
     std::unique_ptr<EventSourceIO> io_;
     std::unique_ptr<EventSourceTime> retry_;
-    std::unordered_map<int, std::unique_ptr<VosInputContext>> contexts_;
+    // fcitx5 deletes the input contexts that are left when it shuts down
+    // (InputContextManager::finalize), before it unloads this addon: so they are held by a
+    // reference that knows, and deleted here only while they are still there
+    std::unordered_map<int, TrackableObjectReference<InputContext>> contexts_;
     std::unique_ptr<VosPanel> panel_;
     std::vector<std::unique_ptr<HandlerTableEntry<EventHandler>>> watchers_;
     std::string sent_;      // the status last sent
