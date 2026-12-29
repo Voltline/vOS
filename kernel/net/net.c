@@ -156,8 +156,9 @@ static volatile uint16_t icmp_echo_expect_seq = 0;
 
 #define NET_MAX_SOCKETS     1024 // 328 bytes each; buffers are allocated on use
 #define NET_TCP_RX_SIZE     65536
-#define NET_UDP_MAX_PAYLOAD 1472
+#define NET_UDP_MAX_PAYLOAD 65507 // An IPv4 datagram's limit; above the MTU it goes in fragments
 #define NET_ACCEPT_MAX      128
+#define NET_SYN_MAX         64   // Half-open connections a listener keeps; a new SYN ages out the oldest
 
 enum sock_state {
     SOCK_ST_FREE = 0,
@@ -254,6 +255,8 @@ struct net_socket {
     struct tcb *tcb;     // External TCP connections
     bool orphan;         // Closed by the application; the connection finishes on its own
     bool connect_failed; // A later connect() may try again
+    uint64_t order;      // When it joined a queue: a half-open passive connection (SYN_RCVD), or a
+                         // non-blocking loopback connect() waiting for room in a backlog (SYN_SENT)
 
     // TCP stream RX ring buffer
     uint8_t *rx_buf;
@@ -278,6 +281,7 @@ struct net_socket {
 
 static struct net_socket sockets[NET_MAX_SOCKETS];
 static int net_high_water = 0; // One past the highest in-use socket index
+static uint64_t order_next; // The last net_socket.order given
 static const struct socket_ops net_ops;
 static struct spinlock net_lock = SPINLOCK_INIT("net");
 static uint16_t next_ephemeral_port = 49152;
@@ -479,9 +483,14 @@ static bool resolve_next_hop_mac(uint32_t dst_ip_h, uint8_t out_mac[6])
     return false;
 }
 
+#define IP_MF          0x2000 // More fragments
+#define IP_OFFSET_MASK 0x1fff // In 8-byte units
+#define IP_FRAG_PAYLOAD ((VIRTIO_NET_MTU - sizeof(struct eth_hdr) - sizeof(struct ipv4_hdr)) & ~7UL)
+
+// Send `payload` to `dst_ip_h`, in fragments when it does not fit one frame (RFC 791).
 static int send_ipv4_packet(uint32_t dst_ip_h, uint8_t proto, const void *payload, size_t len)
 {
-    if (!virtio_net_ready() || len + sizeof(struct eth_hdr) + sizeof(struct ipv4_hdr) > VIRTIO_NET_MTU) {
+    if (!virtio_net_ready() || len > 0xffffU - sizeof(struct ipv4_hdr)) {
         return -1;
     }
 
@@ -500,20 +509,141 @@ static int send_ipv4_packet(uint32_t dst_ip_h, uint8_t proto, const void *payloa
     memcpy(eth->src, local_mac, 6);
     eth->ethertype = htons(ETH_TYPE_IPV4);
 
-    ip->ver_ihl = 0x45;
-    ip->tos = 0;
-    ip->total_len = htons((uint16_t)(sizeof(struct ipv4_hdr) + len));
-    ip->id = htons(ip_id_counter++);
-    ip->frag_off = 0;
-    ip->ttl = 64;
-    ip->proto = proto;
-    ip->csum = 0;
-    ip->src = htonl(NET_LOCAL_IP);
-    ip->dst = htonl(dst_ip_h);
-    ip->csum = htons(inet_checksum(ip, sizeof(struct ipv4_hdr)));
+    uint16_t id = ip_id_counter++;
+    size_t off = 0;
+    do {
+        size_t part = len - off > IP_FRAG_PAYLOAD ? IP_FRAG_PAYLOAD : len - off;
+        bool more = off + part < len;
+        ip->ver_ihl = 0x45;
+        ip->tos = 0;
+        ip->total_len = htons((uint16_t)(sizeof(struct ipv4_hdr) + part));
+        ip->id = htons(id);
+        ip->frag_off = htons((uint16_t)((more ? IP_MF : 0) | (off / 8)));
+        ip->ttl = 64;
+        ip->proto = proto;
+        ip->csum = 0;
+        ip->src = htonl(NET_LOCAL_IP);
+        ip->dst = htonl(dst_ip_h);
+        ip->csum = htons(inet_checksum(ip, sizeof(struct ipv4_hdr)));
+        memcpy(frame + sizeof(struct eth_hdr) + sizeof(struct ipv4_hdr), (const uint8_t *)payload + off, part);
+        int err = net_xmit(frame, sizeof(struct eth_hdr) + sizeof(struct ipv4_hdr) + part);
+        if (err < 0) {
+            return err;
+        }
+        off += part;
+    } while (off < len);
+    return 0;
+}
 
-    memcpy(frame + sizeof(struct eth_hdr) + sizeof(struct ipv4_hdr), payload, len);
-    return net_xmit(frame, sizeof(struct eth_hdr) + sizeof(struct ipv4_hdr) + len);
+// ===== IPv4 reassembly =====
+//
+// A few datagrams at a time come together from their fragments; the oldest gives way to a new
+// one, and one not complete in IP_FRAG_TIMEOUT is dropped. Fragments that overlap drop the
+// datagram, as on Linux: an overlap could otherwise rewrite what an earlier fragment said.
+
+#define IP_FRAG_SLOTS   4
+#define IP_FRAG_DATA    65536U                  // Room for the largest datagram's payload
+#define IP_FRAG_BLOCKS  (IP_FRAG_DATA / 8)
+#define IP_FRAG_TIMEOUT (30ULL * 1000 * NSEC_PER_MSEC)
+
+struct ip_frag {
+    uint8_t *data;      // NULL: the slot is free
+    uint32_t src, dst;
+    uint16_t id;
+    uint8_t proto;
+    uint64_t start_ns;
+    size_t total;       // The payload's length, once its last fragment has come
+    size_t blocks;      // 8-byte blocks received
+    uint8_t got[IP_FRAG_BLOCKS / 8];
+};
+
+static struct ip_frag ip_frags[IP_FRAG_SLOTS];
+
+static void ip_frag_free_locked(struct ip_frag *f)
+{
+    kfree(f->data);
+    f->data = NULL;
+}
+
+// Add a fragment. Returns the whole payload, which the caller frees, once every part of it has
+// come, else NULL.
+static uint8_t *ip_reassemble(const struct ipv4_hdr *ip, const uint8_t *part, size_t len, size_t *out_len)
+{
+    uint16_t frag = ntohs(ip->frag_off);
+    size_t off = (size_t)(frag & IP_OFFSET_MASK) * 8;
+    bool more = (frag & IP_MF) != 0;
+    if ((more && (len == 0 || len % 8 != 0)) || off + len > IP_FRAG_DATA - sizeof(struct ipv4_hdr)) {
+        return NULL;
+    }
+    uint32_t src = ntohl(ip->src), dst = ntohl(ip->dst);
+    uint16_t id = ntohs(ip->id);
+    uint64_t now = monotonic_ns();
+    uint8_t *done = NULL;
+
+    spin_lock(&net_lock);
+    struct ip_frag *f = NULL, *spare = NULL;
+    for (int i = 0; i < IP_FRAG_SLOTS; i++) {
+        struct ip_frag *o = &ip_frags[i];
+        if (o->data && now - o->start_ns > IP_FRAG_TIMEOUT) {
+            ip_frag_free_locked(o);
+        }
+        if (o->data && o->src == src && o->dst == dst && o->id == id && o->proto == ip->proto) {
+            f = o;
+        } else if (!spare || (spare->data && (!o->data || o->start_ns < spare->start_ns))) {
+            spare = o;
+        }
+    }
+    if (!f) {
+        f = spare;
+        if (f->data) {
+            ip_frag_free_locked(f);
+        }
+        f->data = (uint8_t *)kmalloc(IP_FRAG_DATA);
+        if (!f->data) {
+            spin_unlock(&net_lock);
+            return NULL;
+        }
+        f->src = src;
+        f->dst = dst;
+        f->id = id;
+        f->proto = ip->proto;
+        f->start_ns = now;
+        f->total = 0;
+        f->blocks = 0;
+        memset(f->got, 0, sizeof(f->got));
+    }
+    if (!more) {
+        if (f->total && f->total != off + len) {
+            ip_frag_free_locked(f); // Two different ends: not one datagram
+            spin_unlock(&net_lock);
+            return NULL;
+        }
+        f->total = off + len;
+    }
+    if (f->total && off + len > f->total) {
+        ip_frag_free_locked(f);
+        spin_unlock(&net_lock);
+        return NULL;
+    }
+    for (size_t b = off / 8; b < (off + len + 7) / 8; b++) {
+        if (f->got[b / 8] & (1U << (b % 8))) {
+            ip_frag_free_locked(f);
+            spin_unlock(&net_lock);
+            return NULL;
+        }
+    }
+    memcpy(f->data + off, part, len);
+    for (size_t b = off / 8; b < (off + len + 7) / 8; b++) {
+        f->got[b / 8] |= (uint8_t)(1U << (b % 8));
+        f->blocks++;
+    }
+    if (f->total && f->blocks == (f->total + 7) / 8) {
+        done = f->data;
+        *out_len = f->total;
+        f->data = NULL;
+    }
+    spin_unlock(&net_lock);
+    return done;
 }
 
 static void handle_arp_packet(const uint8_t *pkt, size_t len)
@@ -564,7 +694,7 @@ static void deliver_udp_locked(uint32_t src_ip_h, uint16_t src_port,
 {
     (void)dst_ip_h;
     if (len > NET_UDP_MAX_PAYLOAD) {
-        len = NET_UDP_MAX_PAYLOAD;
+        return;
     }
     for (int i = 0; i < net_high_water; i++) {
         struct net_socket *s = &sockets[i];
@@ -1322,8 +1452,9 @@ static struct net_socket *tcp_lookup_locked(uint16_t lport, uint32_t pip, uint16
 }
 
 // A SYN for a listening socket: answer with SYN|ACK from a new socket, which waits for the
-// peer's ACK in SYN_RECV. Too many pending connections, and the SYN is ignored: the peer sends
-// it again.
+// peer's ACK in SYN_RECV. A full accept queue, and the SYN is ignored: the peer sends it again.
+// Half-open connections have a queue of their own, where a new SYN takes the place of the oldest:
+// SYNs that are never answered (a flood) then cannot keep the peers that do answer out.
 static void passive_open_locked(struct txq *q, uint32_t src_ip, uint16_t src_port, uint16_t dst_port,
                                 const struct tcp_hdr *th, size_t hdr_len)
 {
@@ -1341,16 +1472,28 @@ static void passive_open_locked(struct txq *q, uint32_t src_ip, uint16_t src_por
         tcp_send_reset(q, dst_port, src_ip, src_port, 0, seq + 1, true); // Connection refused
         return;
     }
-    int pending = sockets[listener].accept_count;
-    for (int i = 0; i < net_high_water; i++) {
-        pending += sockets[i].in_use && sockets[i].state == SOCK_ST_SYN_RCVD && sockets[i].listener_idx == listener;
+    if (sockets[listener].accept_count >= sockets[listener].accept_backlog) {
+        return;
     }
-    int idx = pending < sockets[listener].accept_backlog ? alloc_socket_locked(SOCK_STREAM) : -1;
+    int half_open = 0;
+    struct net_socket *oldest = NULL;
+    for (int i = 0; i < net_high_water; i++) {
+        struct net_socket *o = &sockets[i];
+        if (o->in_use && o->state == SOCK_ST_SYN_RCVD && o->listener_idx == listener) {
+            half_open++;
+            oldest = !oldest || o->order < oldest->order ? o : oldest;
+        }
+    }
+    if (half_open >= NET_SYN_MAX) {
+        drop_socket_locked(oldest);
+    }
+    int idx = alloc_socket_locked(SOCK_STREAM);
     if (idx < 0) {
         return;
     }
     struct net_socket *c = &sockets[idx];
     c->state = SOCK_ST_SYN_RCVD;
+    c->order = ++order_next;
     c->listener_idx = listener;
     c->local_ip = NET_LOCAL_IP;
     c->local_port = dst_port;
@@ -1580,6 +1723,14 @@ bool net_poll(void)
             spin_unlock(&net_lock);
             const uint8_t *l4 = payload + ihl;
             size_t l4_len = (size_t)total - ihl;
+            uint8_t *whole = NULL;
+            if (ntohs(ip->frag_off) & (IP_MF | IP_OFFSET_MASK)) {
+                whole = ip_reassemble(ip, l4, l4_len, &l4_len);
+                if (!whole) {
+                    continue;
+                }
+                l4 = whole;
+            }
             if (ip->proto == IP_PROTO_ICMP) {
                 handle_icmp_packet(src_ip, l4, l4_len);
             } else if (ip->proto == IP_PROTO_UDP) {
@@ -1587,6 +1738,7 @@ bool net_poll(void)
             } else if (ip->proto == IP_PROTO_TCP && !net_lose()) {
                 handle_tcp_packet(src_ip, l4, l4_len);
             }
+            kfree(whole);
         }
     }
     return true;
@@ -2400,11 +2552,94 @@ static void drop_socket_locked(struct net_socket *s)
     }
 }
 
+// Connect `s` to the loopback listener `srv`, which has room in its backlog.
+static int loopback_establish_locked(struct net_socket *s, struct net_socket *srv, uint32_t dst_ip_h)
+{
+    int child_idx = alloc_socket_locked(SOCK_STREAM);
+    if (child_idx < 0) {
+        return -ENOMEM;
+    }
+    int idx = (int)(s - sockets);
+    struct net_socket *child = &sockets[child_idx];
+    child->state = SOCK_ST_ESTABLISHED;
+    child->is_loopback = true;
+    child->local_ip = dst_ip_h ? dst_ip_h : NET_LOOPBACK;
+    child->local_port = srv->local_port;
+    child->peer_ip = NET_LOOPBACK;
+    child->peer_port = s->local_port;
+    child->peer_idx = idx;
+
+    tcb_free(s->tcb);
+    s->tcb = NULL;
+    s->state = SOCK_ST_ESTABLISHED;
+    s->is_loopback = true;
+    s->local_ip = NET_LOOPBACK;
+    s->peer_ip = child->local_ip;
+    s->peer_idx = child_idx;
+    s->order = 0;
+
+    srv->accept_q[srv->accept_tail] = child_idx;
+    srv->accept_tail = (srv->accept_tail + 1) % srv->accept_cap;
+    srv->accept_count++;
+    proc_wakeup_io(srv);
+    return 0;
+}
+
+// A non-blocking loopback connect() to a full backlog waits in SYN_SENT, as a SYN would be sent
+// again on a real network; it is let in, oldest first, when the listener has room.
+static void loopback_admit_locked(struct net_socket *srv)
+{
+    while (srv->state == SOCK_ST_LISTENING && srv->accept_q && srv->accept_count < srv->accept_backlog) {
+        struct net_socket *next = NULL;
+        for (int i = 0; i < net_high_water; i++) {
+            struct net_socket *o = &sockets[i];
+            if (o->in_use && o->is_loopback && o->order && o->state == SOCK_ST_SYN_SENT && o->peer_port == srv->local_port &&
+                (!next || o->order < next->order)) {
+                next = o;
+            }
+        }
+        if (!next) {
+            return;
+        }
+        if (loopback_establish_locked(next, srv, next->peer_ip) != 0) {
+            next->order = 0;
+            next->state = SOCK_ST_CLOSED;
+            next->connect_failed = true;
+            next->base.error = ENOMEM;
+        }
+        proc_wakeup_io(next);
+    }
+}
+
+// `listener` is closing: the non-blocking loopback connects waiting for its port are refused,
+// unless another socket listens there too.
+static void loopback_refuse_locked(const struct net_socket *listener)
+{
+    for (int i = 0; i < net_high_water; i++) {
+        const struct net_socket *o = &sockets[i];
+        if (o != listener && o->in_use && o->type == SOCK_STREAM && o->state == SOCK_ST_LISTENING &&
+            o->local_port == listener->local_port) {
+            return;
+        }
+    }
+    for (int i = 0; i < net_high_water; i++) {
+        struct net_socket *o = &sockets[i];
+        if (o->in_use && o->is_loopback && o->order && o->state == SOCK_ST_SYN_SENT && o->peer_port == listener->local_port) {
+            o->order = 0;
+            o->state = SOCK_ST_CLOSED;
+            o->connect_failed = true;
+            o->base.error = ECONNREFUSED;
+            proc_wakeup_io(o);
+        }
+    }
+}
+
 // Connections that a closing listener never accepted, finished or still in the handshake, go
 // with it. Their peers are not told; they time out.
 static void drop_unaccepted_locked(struct net_socket *listener)
 {
     int idx = (int)(listener - sockets);
+    loopback_refuse_locked(listener);
     for (; listener->accept_count > 0 && listener->accept_q; listener->accept_count--) {
         drop_socket_locked(&sockets[listener->accept_q[listener->accept_head]]);
         listener->accept_head = (listener->accept_head + 1) % listener->accept_cap;
@@ -2560,6 +2795,7 @@ static int net_listen(struct socket *so, int backlog)
         s->local_port = alloc_ephemeral_port_locked();
     }
     s->state = SOCK_ST_LISTENING;
+    loopback_admit_locked(s); // A larger backlog may have room for waiting connects
     spin_unlock(&net_lock);
     return 0;
 }
@@ -2585,6 +2821,7 @@ static int net_accept(struct socket *so, int flags, uint64_t deadline, struct vn
             s->accept_head = (s->accept_head + 1) % s->accept_cap;
             s->accept_count--;
             proc_wakeup_io(s); // Loopback connect() may be waiting for room in the backlog
+            loopback_admit_locked(s);
         } else {
             err = socket_wait(s, &net_lock, flags, deadline);
         }
@@ -2638,7 +2875,6 @@ static int net_connect(struct socket *so, const struct socket_addr *addr, int fl
 
     spin_lock(&net_lock);
     struct net_socket *s = (struct net_socket *)so;
-    int idx = (int)(s - sockets);
     if (s->type == SOCK_STREAM) {
         int err = s->state == SOCK_ST_SYN_SENT    ? -EALREADY
                   : s->state == SOCK_ST_LISTENING ? -EINVAL
@@ -2682,33 +2918,20 @@ static int net_connect(struct socket *so, const struct socket_addr *addr, int fl
             }
             struct net_socket *srv = &sockets[srv_idx];
             if (srv->accept_q && srv->accept_count < srv->accept_backlog) {
-                int child_idx = alloc_socket_locked(SOCK_STREAM);
-                if (child_idx < 0) {
-                    spin_unlock(&net_lock);
-                    return -ENOMEM;
-                }
-                struct net_socket *child = &sockets[child_idx];
-                child->state = SOCK_ST_ESTABLISHED;
-                child->is_loopback = true;
-                child->local_ip = dst_ip_h ? dst_ip_h : NET_LOOPBACK;
-                child->local_port = dst_port;
-                child->peer_ip = NET_LOOPBACK;
-                child->peer_port = s->local_port;
-                child->peer_idx = idx;
-
-                s->state = SOCK_ST_ESTABLISHED;
+                int err = loopback_establish_locked(s, srv, dst_ip_h);
+                spin_unlock(&net_lock);
+                return err;
+            }
+            if (flags & MSG_DONTWAIT) {
+                // In progress: poll() reports POLLOUT once accept() makes room or the listener goes
+                tcb_free(s->tcb);
+                s->tcb = NULL;
                 s->is_loopback = true;
                 s->local_ip = NET_LOOPBACK;
-                s->peer_ip = child->local_ip;
-                s->peer_idx = child_idx;
-
-                srv->accept_q[srv->accept_tail] = child_idx;
-                srv->accept_tail = (srv->accept_tail + 1) % srv->accept_cap;
-                srv->accept_count++;
-                proc_wakeup_io(srv);
-
+                s->state = SOCK_ST_SYN_SENT;
+                s->order = ++order_next;
                 spin_unlock(&net_lock);
-                return 0;
+                return -EINPROGRESS;
             }
             int werr = socket_wait(srv, &net_lock, flags, deadline);
             if (werr != 0) {
@@ -2720,6 +2943,7 @@ static int net_connect(struct socket *so, const struct socket_addr *addr, int fl
 
     // External TCP active open via VirtIO-net
     s->is_loopback = false;
+    s->order = 0;
     s->local_ip = NET_LOCAL_IP;
     s->state = SOCK_ST_SYN_SENT;
     tcb_free(s->tcb);
@@ -2766,7 +2990,10 @@ static ssize_t net_send(struct socket *so, const void *buf, size_t len, struct s
         }
         spin_unlock(&net_lock);
 
-        uint8_t udp_buf[sizeof(struct udp_hdr) + NET_UDP_MAX_PAYLOAD];
+        uint8_t *udp_buf = (uint8_t *)kmalloc(sizeof(struct udp_hdr) + len);
+        if (!udp_buf) {
+            return -ENOMEM;
+        }
         struct udp_hdr *uh = (struct udp_hdr *)udp_buf;
         uh->src_port = htons(src_port);
         uh->dst_port = htons(dst_port);
@@ -2775,10 +3002,9 @@ static ssize_t net_send(struct socket *so, const void *buf, size_t len, struct s
         memcpy(udp_buf + sizeof(struct udp_hdr), buf, len);
         uh->csum = htons(tcp_udp_checksum(NET_LOCAL_IP, dst_ip, IP_PROTO_UDP,
                                           udp_buf, sizeof(struct udp_hdr) + len));
-        if (send_ipv4_packet(dst_ip, IP_PROTO_UDP, udp_buf, sizeof(struct udp_hdr) + len) < 0) {
-            return -EIO;
-        }
-        return (ssize_t)len;
+        int err = send_ipv4_packet(dst_ip, IP_PROTO_UDP, udp_buf, sizeof(struct udp_hdr) + len);
+        kfree(udp_buf);
+        return err < 0 ? -EIO : (ssize_t)len;
     }
 
     // SOCK_STREAM
