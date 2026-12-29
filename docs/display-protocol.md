@@ -312,7 +312,8 @@ is a small one for tests.
   The input method answers `IM_KEY_DONE`: handled keys stop there, others go on to the window as
   `KEY`. Keys keep their order: while one waits for its answer, the keys after it wait too. A key
   not answered in 300 ms goes to the window as not handled, and so do the waiting keys of an input
-  method that disconnects.
+  method that disconnects. The 300 ms count from when the key before it was answered, as the input
+  method takes keys one at a time. Only the input method that was sent a key can answer it.
 - **Text.** `IM_PREEDIT`, `IM_COMMIT` and `IM_DELETE_SURROUNDING` reach the window named by the
   context as `PREEDIT`, `COMMIT_TEXT` and `DELETE_SURROUNDING`, only while it is the active
   context of that input method; text is cut to 1000 bytes. The window draws the preedit at its

@@ -639,6 +639,7 @@ class Input {
 // A key the input method has not answered yet (IM_KEY); later keys wait behind it
 class PendingKey {
     let serial: int;
+    let im: Client;     // the input method asked, which alone may answer
     let win: Window;
     let code: int;
     let pressed: int;
@@ -1482,7 +1483,7 @@ class Server {
                 let handled = r.next_int() != 0;
                 if (r.bad) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad key answer"); return; }
                 for k in this.im_keys {
-                    if (k.serial == serial) { k.done = true; k.handled = handled; }
+                    if (k.serial == serial && k.im == c && !k.done) { k.done = true; k.handled = handled; }
                 }
                 this.im_flush(false);
             } else if (r.opcode == proto.IM_PREEDIT || r.opcode == proto.IM_COMMIT || r.opcode == proto.IM_DELETE_SURROUNDING) {
@@ -2996,6 +2997,7 @@ class Server {
             this.im_sync();
             this.im_serial += 1;
             k.serial = this.im_serial;
+            k.im = im;
             im.send(new proto.Message(proto.DISPLAY, proto.IM_KEY).arg(k.serial).arg(win.handle).arg(code).arg(pressed).arg(ch).arg(mods));
         }
         if (this.im_keys.len() == 0) { let _ = sys.timerfd_set(this.im_timer, i64(proto.IM_KEY_TIMEOUT_MS) * 1000000, 0); }
@@ -3009,11 +3011,14 @@ class Server {
         let now = sys.monotonic_ns();
         let limit = i64(proto.IM_KEY_TIMEOUT_MS) * 1000000;
         let n = 0;
+        let answered = false;
         while (n < this.im_keys.len()) {
             let k = this.im_keys[n];
             if (!k.done) {
                 if (!late || now - k.at_ns < limit) { break; }
                 eprintln("vdisplay: the input method did not answer a key in time");
+            } else {
+                answered = true;
             }
             if (!k.handled && k.win == this.focus && k.win != nil && !k.win.client.dead) {
                 k.win.client.send(new proto.Message(k.win.id, proto.KEY).arg(k.code).arg(k.pressed).arg(k.ch).arg(k.mods));
@@ -3025,6 +3030,10 @@ class Server {
             let rest = vector<PendingKey>();
             for (let i = n; i < this.im_keys.len(); i += 1) { rest.push(this.im_keys[i]); }
             this.im_keys = rest;
+            // The input method answers keys in order, so a key's wait starts when the one before it
+            // is answered: a burst of typing behind a busy input method is not taken as no answer
+            // (the key would then go to the window and the input method would act on it as well).
+            if (answered && this.im_keys.len() > 0 && this.im_keys[0].at_ns < now) { this.im_keys[0].at_ns = now; }
         }
         if (this.im_keys.len() == 0) {
             let _ = sys.timerfd_set(this.im_timer, 0, 0);
@@ -3098,7 +3107,7 @@ class Server {
                 if (o.uid == c.uid && o != c && this.has_menu_bar(o)) { this.send_im_status(o); }
             }
         }
-        for k in this.im_keys { if (!k.done) { k.done = true; k.handled = false; } }
+        for k in this.im_keys { if (!k.done && k.im == c) { k.done = true; k.handled = false; } }
         this.im_flush(false);
         if (this.im_client == c) {
             if (this.im_ctx != nil && !this.im_ctx.client.dead) { this.im_ctx.client.send(new proto.Message(this.im_ctx.id, proto.PREEDIT).text("").arg(-1).arg(-1)); }
