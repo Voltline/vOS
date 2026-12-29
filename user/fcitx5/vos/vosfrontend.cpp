@@ -111,7 +111,12 @@ public:
           frontend_(frontend), handle_(handle) {
         created();
     }
-    ~VosInputContext() override { destroy(); }
+    ~VosInputContext() override {
+        if (frontend_->panel()) {
+            frontend_->panel()->forget(this);
+        }
+        destroy();
+    }
 
     const char *frontend() const override { return "vos"; }
     int handle() const { return handle_; }
@@ -228,6 +233,9 @@ bool VosFrontend::connect() {
 void VosFrontend::disconnect() {
     io_.reset();
     // The contexts before the panel: a context going away hides its candidates
+    for (auto &entry : contexts_) {
+        delete entry.second.get();
+    }
     contexts_.clear();
     panel_.reset();
     active_ = -1;
@@ -296,15 +304,17 @@ void VosFrontend::send_status() {
 VosInputContext *VosFrontend::context(int handle, bool make) {
     auto it = contexts_.find(handle);
     if (it != contexts_.end()) {
-        return it->second.get();
+        if (auto *ic = it->second.get()) {
+            return static_cast<VosInputContext *>(ic);
+        }
+        contexts_.erase(it);
     }
     if (!make) {
         return nullptr;
     }
-    auto ic = std::make_unique<VosInputContext>(this, handle, "");
-    auto *raw = ic.get();
-    contexts_.emplace(handle, std::move(ic));
-    return raw;
+    auto *ic = new VosInputContext(this, handle, "");
+    contexts_.emplace(handle, ic->watch());
+    return ic;
 }
 
 void VosFrontend::handle(const vd_event &ev) {
@@ -335,7 +345,7 @@ void VosFrontend::handle(const vd_event &ev) {
         // The window may be gone for good: drop contexts that are not shown
         for (auto it = contexts_.begin(); it != contexts_.end();) {
             if (it->first != active_ && contexts_.size() > 16) {
-                if (panel_) panel_->forget(it->second.get());
+                delete it->second.get();
                 it = contexts_.erase(it);
             } else {
                 ++it;
