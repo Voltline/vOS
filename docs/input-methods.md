@@ -26,7 +26,8 @@ The window server's side is in [display-protocol.md](display-protocol.md#input-m
   and the surrounding text.
 - Keys for that window go to the input method first (`IM_KEY`). It answers each with
   `IM_KEY_DONE`: handled, or not, when vdisplay passes the key on to the window. Keys not answered
-  within 300 ms go to the window, so a stuck input method never takes the keyboard.
+  within 300 ms (counted from the answer to the key before) go to the window, so a stuck input
+  method never takes the keyboard.
 - The input method sets the preedit (`IM_PREEDIT`), commits text (`IM_COMMIT`), and deletes text
   around the caret (`IM_DELETE_SURROUNDING`). vdisplay passes these on only to the focused
   window.
