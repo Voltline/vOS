@@ -1258,8 +1258,15 @@ $(RIME_LIB): toolchain/build_rime.sh $(LIBCXX_LIB)
 $(FCITX5_STAMP): toolchain/build_fcitx5.sh $(wildcard $(USER_DIR)/fcitx5/vos/*) $(DISPLAY_LIB) $(DISPLAY_HEADER) $(LIBCXX_LIB) $(TEXTLIBS_STAMP) $(RIME_LIB)
 	./toolchain/build_fcitx5.sh
 
-$(DISK_IMG): $(USER_ELFS) $(USER_BF2_CLIENT_ELF) $(EXTRA_APP_DEPS) $(USER_ETC) $(USER_DIR)/bundles/Lens.app/Info toolchain/mkvfs.py $(MIMALLOC_A) $(MIMALLOC_SO) $(ICON_FILES) $(LOCALE_FILES) $(KEYMAPS_SRC) $(PYTHON_STAMP) $(CA_CERTS_STAMP) $(CJK_FONT_STAMP) $(TEST_TLS_STAMP) $(FCITX5_STAMP)
-	python3 toolchain/mkvfs.py -o $@ --size-mb 768 --inodes 16384 \
+# The image is judged by a stamp written when it is built, not by its own time: QEMU writes to
+# the image while it runs, and a VM left running would make it look newer than what changed
+DISK_STAMP := $(DISK_IMG).built
+
+$(DISK_IMG): $(DISK_STAMP)
+	@if [ ! -f $@ ]; then rm -f $(DISK_STAMP); $(MAKE) --no-print-directory $@; fi
+
+$(DISK_STAMP): $(USER_ELFS) $(USER_BF2_CLIENT_ELF) $(EXTRA_APP_DEPS) $(USER_ETC) $(USER_DIR)/bundles/Lens.app/Info toolchain/mkvfs.py $(MIMALLOC_A) $(MIMALLOC_SO) $(ICON_FILES) $(LOCALE_FILES) $(KEYMAPS_SRC) $(PYTHON_STAMP) $(CA_CERTS_STAMP) $(CJK_FONT_STAMP) $(TEST_TLS_STAMP) $(FCITX5_STAMP)
+	python3 toolchain/mkvfs.py -o $(DISK_IMG) --size-mb 768 --inodes 16384 \
 		--file /usr/bin/fcitx5=$(FCITX5_STAMP) \
 		--tree /usr/share/fcitx5=$(FCITX5_ROOT)/usr/share/fcitx5 \
 		--tree /usr/share/locale=$(FCITX5_ROOT)/usr/share/locale \
@@ -1487,6 +1494,7 @@ $(DISK_IMG): $(USER_ELFS) $(USER_BF2_CLIENT_ELF) $(EXTRA_APP_DEPS) $(USER_ETC) $
 		--symlink /etc/mtab=/proc/mounts \
 		--tree /root=$(USER_DIR)/root \
 		--file /home/calc.vl=$(USER_DIR)/apps/calc.vl
+	@touch $@
 
 # A bring-up image for a new architecture (`make bringup`): only the C test programs, which
 # test_init runs before it powers off. It needs musl and nothing else of the userland.
@@ -1573,7 +1581,7 @@ test: $(QEMU_KERNEL) $(DISK_IMG)
 	python3 tests/smoke.py $(QEMU_KERNEL) $(DISK_IMG)
 
 clean:
-	rm -rf $(BUILD_DIR)/kernel $(BUILD_DIR)/user $(KERNEL_ELF) $(KERNEL_MAP) $(DISK_IMG) $(USER_ELFS)
+	rm -rf $(BUILD_DIR)/kernel $(BUILD_DIR)/user $(KERNEL_ELF) $(KERNEL_MAP) $(DISK_IMG) $(DISK_STAMP) $(USER_ELFS)
 
 distclean:
 	rm -rf $(BUILD_DIR) $(SYSROOT)
