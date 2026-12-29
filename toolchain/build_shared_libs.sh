@@ -49,8 +49,8 @@ if [ ! -f "${OUT}/libc.so" ]; then
     )
 fi
 
-# ===== libc++.so.1 =====
-if [ ! -f "${OUT}/libc++.so.1" ]; then
+# ===== libc++.so.1 ===== (again when build_libcxx.sh changes how the runtime is built)
+if [ ! -f "${OUT}/libc++.so.1" ] || [ "${ROOT_DIR}/toolchain/build_libcxx.sh" -nt "${OUT}/libc++.so.1" ]; then
     PIC="${WORK_DIR}/libcxx-pic"
     [ "${VOS_ARCH}" = riscv64 ] || PIC="${WORK_DIR}/libcxx-pic-${VOS_TAG}"
     LIBCXX_PIC="${PIC}" "${ROOT_DIR}/toolchain/build_libcxx.sh"

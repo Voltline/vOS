@@ -554,7 +554,7 @@ $(MUSL_LIBC):
 $(BUILTINS_LIB): $(MUSL_LIBC)
 	./toolchain/build_builtins.sh
 
-$(LIBCXX_LIB): $(MUSL_LIBC) $(BUILTINS_LIB)
+$(LIBCXX_LIB): $(MUSL_LIBC) $(BUILTINS_LIB) toolchain/build_libcxx.sh
 	./toolchain/build_libcxx.sh
 
 $(MIMALLOC_OBJ): $(MUSL_LIBC) toolchain/build_mimalloc.sh
