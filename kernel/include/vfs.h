@@ -229,8 +229,10 @@ struct vnode_ops {
     // open() may replace the vnode, dropping its reference.
     int (*open)(struct vnode **vn, int flags);
     void (*close)(struct vnode *vn);
-    // Called after closing a reference to an open file of this kind when others remain.
+    // Called after closing a reference to an open file of this kind when others remain, if
+    // unref_wanted() (asked before the reference goes) is missing or says so.
     void (*unref)(void);
+    bool (*unref_wanted)(struct vnode *vn);
     // Pipes, sockets, devices, and other files that are not plain data. Both run without the VFS
     // mutex. Without poll() a file is always ready; without ioctl() requests fail with -ENOTTY.
     // Whatever makes a file ready calls proc_wakeup_io().

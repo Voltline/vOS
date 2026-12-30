@@ -15,6 +15,8 @@
 #define BACKLOG_MAX    128
 #define PATH_OFFSET    offsetof(struct sockaddr_un, sun_path)
 #define MIN_FREE_PAGES 1024 // Leave the rest of the memory to the kernel
+#define FILES_COST     (253 * sizeof(struct file *)) // socket.c allocates room for SCM_MAX_FD
+#define ACCT_SLOTS     64
 
 struct unix_msg {
     struct unix_msg *next;
@@ -22,6 +24,9 @@ struct unix_msg {
     struct ucred cred;
     struct file **files;
     int nfiles;
+    size_t cost;          // Memory charged for it while it is queued
+    uint32_t charged_uid; // Who sent it, for the limits on queued memory and descriptors
+    int charged_files;    // Its descriptors counted against that user
     size_t len;
     size_t pos; // Stream data before this offset has been read
     uint8_t data[];
@@ -41,6 +46,7 @@ struct unix_sock {
 
     struct unix_msg *head, *tail;
     size_t queued; // Memory used by the messages, for flow control
+    long inflight; // References from queued messages to files of this socket
 
     struct unix_sock *pending; // Connections waiting for accept(), oldest first
     struct unix_sock *next_pending;
@@ -70,6 +76,21 @@ static struct unix_msg *garbage = NULL;
 static bool collecting = false;
 static bool gc_running = false;
 static long queued_files = 0; // Descriptors in queues, to skip collections when there are none
+
+// What each user has queued. Every socket queue is bounded by its sender's SO_SNDBUF, but the
+// number of sockets is not, so without these a user could fill the kernel's memory with queued
+// messages, and keep any number of descriptors alive in queues. Root is not limited per user;
+// everyone shares the total.
+struct unix_acct {
+    bool used;
+    uint32_t uid;
+    size_t bytes;
+    long files;
+};
+static struct unix_acct accts[ACCT_SLOTS];
+static size_t total_bytes = 0;
+
+static struct unix_sock *sock_of(const struct file *f);
 
 static struct unix_sock *to_unix(struct socket *s)
 {
@@ -114,7 +135,106 @@ static void set_peer_locked(struct unix_sock *s, struct unix_sock *peer)
 
 static size_t msg_cost(const struct unix_msg *msg)
 {
-    return sizeof(*msg) + msg->len;
+    return msg->cost;
+}
+
+static size_t total_limit(void)
+{
+    return pmm_total_pages() * PAGE_SIZE / 4;
+}
+
+static size_t user_limit(void)
+{
+    return pmm_total_pages() * PAGE_SIZE / 16;
+}
+
+static struct unix_acct *acct_locked(uint32_t uid, bool create)
+{
+    struct unix_acct *free_slot = NULL;
+    for (int i = 0; i < ACCT_SLOTS; i++) {
+        if (accts[i].used && accts[i].uid == uid) {
+            return &accts[i];
+        }
+        if (!accts[i].used && !free_slot) {
+            free_slot = &accts[i];
+        }
+    }
+    if (create && free_slot) {
+        *free_slot = (struct unix_acct){.used = true, .uid = uid};
+        return free_slot;
+    }
+    return NULL;
+}
+
+static void acct_trim_locked(struct unix_acct *a)
+{
+    if (a && a->bytes == 0 && a->files == 0) {
+        a->used = false;
+    }
+}
+
+// Charge a message to its sender before it is queued; fails if a limit would be passed.
+static int charge_locked(struct unix_msg *msg, int nfiles)
+{
+    const struct proc_group *g = proc_current()->group;
+    bool privileged = g->euid == 0;
+    msg->cost = sizeof(*msg) + msg->len + (nfiles > 0 ? FILES_COST : 0);
+    if (total_bytes + msg->cost > total_limit()) {
+        return -ENOBUFS;
+    }
+    struct unix_acct *a = acct_locked(g->uid, true);
+    if (!a) {
+        return -ENOBUFS;
+    }
+    if (!privileged && a->bytes + msg->cost > user_limit()) {
+        acct_trim_locked(a);
+        return -ENOBUFS;
+    }
+    if (!privileged && nfiles > 0 && a->files + nfiles > (long)g->nofile_cur) {
+        acct_trim_locked(a);
+        return -ETOOMANYREFS;
+    }
+    a->bytes += msg->cost;
+    a->files += nfiles;
+    total_bytes += msg->cost;
+    msg->charged_uid = g->uid;
+    msg->charged_files = nfiles;
+    return 0;
+}
+
+// A message has left its queue: its memory no longer counts.
+static void uncharge_bytes_locked(struct unix_msg *msg)
+{
+    struct unix_acct *a = acct_locked(msg->charged_uid, false);
+    if (a) {
+        a->bytes -= msg->cost;
+        acct_trim_locked(a);
+    }
+    total_bytes -= msg->cost;
+}
+
+// Its descriptors have left it, received or about to be closed.
+static void uncharge_files_locked(struct unix_msg *msg)
+{
+    for (int i = 0; i < msg->nfiles; i++) {
+        struct unix_sock *t = sock_of(msg->files[i]);
+        if (t) {
+            t->inflight--;
+        }
+    }
+    struct unix_acct *a = acct_locked(msg->charged_uid, false);
+    if (a) {
+        a->files -= msg->charged_files;
+        acct_trim_locked(a);
+    }
+    msg->charged_files = 0;
+}
+
+static void uncharge_list_locked(struct unix_msg *msg)
+{
+    for (; msg; msg = msg->next) {
+        uncharge_bytes_locked(msg);
+    }
 }
 
 static void push_locked(struct unix_sock *s, struct unix_msg *msg)
@@ -127,6 +247,12 @@ static void push_locked(struct unix_sock *s, struct unix_msg *msg)
     s->tail = msg;
     s->queued += msg_cost(msg);
     queued_files += msg->nfiles;
+    for (int i = 0; i < msg->nfiles; i++) {
+        struct unix_sock *t = sock_of(msg->files[i]);
+        if (t) {
+            t->inflight++;
+        }
+    }
     proc_wakeup_io(s);
 }
 
@@ -138,6 +264,7 @@ static struct unix_msg *pop_locked(struct unix_sock *s)
         s->tail = NULL;
     }
     s->queued -= msg_cost(msg);
+    uncharge_bytes_locked(msg);
     msg->next = NULL;
     proc_wakeup_io(s);
     return msg;
@@ -153,6 +280,7 @@ static void discard(struct unix_msg *msg)
         } else {
             spin_lock(&unix_lock);
             queued_files -= msg->nfiles;
+            uncharge_files_locked(msg);
             msg->next = garbage;
             garbage = msg;
             spin_unlock(&unix_lock);
@@ -425,9 +553,11 @@ static void close_locked(struct unix_sock *s, bool refused, struct unix_msg **un
         close_locked(child, true, unread);
     }
     if (s->head) {
+        uncharge_list_locked(s->head);
         s->tail->next = *unread;
         *unread = s->head;
         s->head = s->tail = NULL;
+        s->queued = 0;
     }
     proc_wakeup_io(s);
     put_sock_locked(s);
@@ -565,6 +695,7 @@ static void collect_locked(struct gc_ref *refs, size_t n, struct unix_msg **unre
     for (struct unix_sock *s = all_socks; s; s = s->next_all) {
         struct unix_sock *owner = s->gc_owner;
         if (!owner->gc_reachable && s->head) {
+            uncharge_list_locked(s->head);
             s->tail->next = *unread;
             *unread = s->head;
             s->head = s->tail = NULL;
@@ -805,6 +936,9 @@ static ssize_t unix_send(struct socket *so, const void *buf, size_t len, struct 
            (err = socket_wait(to, &unix_lock, m->flags, m->deadline)) == 0) {
     }
     if (err == 0 && (len > 0 || so->type != SOCK_STREAM)) {
+        err = charge_locked(msg, m->nfiles);
+    }
+    if (err == 0 && (len > 0 || so->type != SOCK_STREAM)) {
         msg->from = s->addr;
         msg->files = m->files;
         msg->nfiles = m->nfiles;
@@ -837,6 +971,7 @@ static void take_files(struct socket_msg *m, struct unix_msg *msg, bool peek)
         }
     } else {
         queued_files -= msg->nfiles; // The caller holds unix_lock
+        uncharge_files_locked(msg);
         msg->files = NULL;
         msg->nfiles = 0;
     }
@@ -965,11 +1100,21 @@ static int unix_ioctl(struct vnode *vn, unsigned long req, vaddr_t arg_va)
     return listening ? -EINVAL : socket_int_to_user(arg_va, (int32_t)n);
 }
 
+// Garbage can only appear when the last outside reference to a socket that is itself in a queue
+// goes, so other closes skip the collection. Each system call on a socket drops a reference at its
+// end, and a collection walks every queued descriptor under unix_lock.
+static bool unix_unref_wanted(struct vnode *vn)
+{
+    const struct unix_sock *s = (const struct unix_sock *)vn->priv;
+    return __atomic_load_n(&s->inflight, __ATOMIC_RELAXED) > 0;
+}
+
 static const struct vnode_ops unix_vnode_ops = {
     .poll = unix_poll,
     .ioctl = unix_ioctl,
     .release = unix_release,
     .unref = unix_gc,
+    .unref_wanted = unix_unref_wanted,
 };
 
 static const struct socket_ops unix_ops = {
