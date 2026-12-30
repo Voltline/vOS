@@ -11,6 +11,7 @@ struct vfs_mutex {
     struct spinlock guard;
     volatile int locked;
     uint32_t reclaim_want; // A vnode's lock: pages reclaim asks the holder to free at unlock
+    struct process *volatile owner; // Holder, only compared (for spinning while it runs)
 };
 
 void vfs_mutex_lock(struct vfs_mutex *m);

@@ -496,6 +496,9 @@ void sched_get_info(struct sched_info *info);
 // Returns 0, -ETIMEDOUT once `deadline` (monotonic_ns(), 0 = none) passes, or, if `intr`, -EINTR.
 int proc_sleep(const void *chan, struct spinlock *lk, uint64_t deadline, bool intr);
 void proc_wakeup(const void *chan);
+void proc_wakeup_one(const void *chan); // Wakes the first sleeper only
+bool proc_running_now(const struct process *p); // Some hart runs p now (p need not be alive)
+bool proc_spin_on_owner(const volatile int *held, struct process *const volatile *owner);
 // Wake `chan` sleepers and every poll()/select() caller.
 void proc_wakeup_io(const void *chan);
 uint64_t proc_poll_generation(void);

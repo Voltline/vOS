@@ -1056,6 +1056,48 @@ void proc_wakeup(const void *chan)
     spin_unlock(&proc_lock);
 }
 
+void proc_wakeup_one(const void *chan)
+{
+    spin_lock(&proc_lock);
+    sched_wakeup_n_locked((uint64_t)(uintptr_t)chan, 1);
+    spin_unlock(&proc_lock);
+}
+
+// A sleeping lock whose holder runs on another hart is usually free again sooner than a sleep and
+// a wakeup take: wait for it here while `*owner` holds it (`*held` set) and runs, for at most
+// PROC_SPIN_NS. The caller holds none of the lock's own spin locks. Returns whether the lock may
+// be free now; false means the caller should sleep.
+#define PROC_SPIN_NS 200000UL
+bool proc_spin_on_owner(const volatile int *held, struct process *const volatile *owner)
+{
+    struct process *o = *owner;
+    if (!o || o == proc_current() || !*held) {
+        return false;
+    }
+    uint64_t end = monotonic_ns() + PROC_SPIN_NS;
+    while (proc_running_now(o)) {
+        if (!__atomic_load_n(held, __ATOMIC_ACQUIRE) || __atomic_load_n(owner, __ATOMIC_RELAXED) != o) {
+            return true;
+        }
+        if (monotonic_ns() >= end) {
+            break;
+        }
+        __asm__ __volatile__("" ::: "memory");
+    }
+    return false;
+}
+
+// Whether `p` is the thread some hart runs now. Compares pointers only, so `p` may have exited.
+bool proc_running_now(const struct process *p)
+{
+    for (uint64_t h = 0; h < SMP_MAX_HARTS; h++) {
+        if (__atomic_load_n(&smp_cpu_by_id(h)->current, __ATOMIC_RELAXED) == p) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Pollers subscribed to a channel, in the channel's hash bucket
 static struct poll_sub *pollq[WAITQ_BUCKETS];
 
