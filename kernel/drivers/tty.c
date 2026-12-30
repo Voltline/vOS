@@ -880,8 +880,11 @@ size_t tty_name(const struct vnode *vn, char name[24])
     const struct tty *t = tty_of(vn);
     size_t n = t->is_pty ? 9 : 12;
     memcpy(name, t->is_pty ? "/dev/pts/" : "/dev/console", n);
+    if (t->is_pty && t->index >= 100) {
+        name[n++] = (char)('0' + t->index / 100);
+    }
     if (t->is_pty && t->index >= 10) {
-        name[n++] = (char)('0' + t->index / 10);
+        name[n++] = (char)('0' + t->index / 10 % 10);
     }
     if (t->is_pty) {
         name[n++] = (char)('0' + t->index % 10);
