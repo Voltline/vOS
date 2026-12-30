@@ -249,9 +249,9 @@ static bool zcomp_decompress(const uint8_t *src, size_t src_len, uint8_t *dst)
 
 #define ZPOOL_CLASSES        7U
 #define ZPOOL_HEADER_SIZE    64U
-#define ZPOOL_SLOT_DIRS      128U
+#define ZPOOL_SLOT_DIRS      1024U // Directories come one page at a time, as they fill
 #define ZPOOL_SLOTS_PER_DIR  (PAGE_SIZE / 16U) // 256 slots per 4 KiB page
-#define ZPOOL_MAX_SLOTS      (ZPOOL_SLOT_DIRS * ZPOOL_SLOTS_PER_DIR) // 32768
+#define ZPOOL_MAX_SLOTS      (ZPOOL_SLOT_DIRS * ZPOOL_SLOTS_PER_DIR) // 262144 pages, 1 GiB before compression
 
 static const uint16_t zclass_size[ZPOOL_CLASSES] = {64, 128, 256, 512, 1008, 1344, 2016};
 static const uint8_t zclass_cap[ZPOOL_CLASSES] = {63, 31, 15, 7, 4, 3, 2};

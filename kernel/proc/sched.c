@@ -1810,6 +1810,9 @@ static void update_qos_locked(struct process *p)
         }
     }
     eff = eff == QOS_UNSPECIFIED ? QOS_DEFAULT : eff;
+    if (eff > QOS_BACKGROUND && p->group && p->group->pressure_frozen) {
+        proc_pressure_thaw_locked(p->group); // Someone waits for it, or it came forward
+    }
     int old = p->qos_eff == QOS_UNSPECIFIED ? QOS_DEFAULT : p->qos_eff;
     if (eff == old) {
         p->qos_eff = (uint8_t)eff;
