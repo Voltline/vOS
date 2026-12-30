@@ -1,7 +1,8 @@
 // FILE: user/apps/regress_test.c
 // Regression checks for bugs found by the 2026-12-26 syscall fuzzing and stress tests, and the
-// 2026-12-28 network stress tests and the 2026-12-30 Unix socket, terminal and file lock tests: each
-// case is the report's reproducer, shrunk. Run as root (for the real-time cases).
+// 2026-12-28 network stress tests and the 2026-12-30 Unix socket, terminal and file lock tests, and
+// the performance and low-memory work after them: each case is the report's reproducer, shrunk.
+// Run as root (for the real-time cases).
 
 #define _GNU_SOURCE
 #include <errno.h>
@@ -965,6 +966,173 @@ static void test_unix_gc_cost(void)
     }
 }
 
+// Freed kernel heap went back to the page allocator: full Unix datagram queues and pipes, closed,
+// leave the heap (Slab in /proc/meminfo) about where it was.
+static void test_heap_return(void)
+{
+    enum { PAIRS = 64 };
+    static char buf[4096];
+    int sv[PAIRS][2], pp[PAIRS][2];
+    long before = meminfo_kb("Slab:");
+    for (int i = 0; i < PAIRS; i++) {
+        CHECK(socketpair(AF_UNIX, SOCK_DGRAM, 0, sv[i]) == 0);
+        for (int k = 0; k < 2000 && send(sv[i][0], buf, 1500, MSG_DONTWAIT) > 0; k++) {
+        }
+        CHECK(pipe(pp[i]) == 0);
+        fcntl(pp[i][1], F_SETFL, O_NONBLOCK);
+        while (write(pp[i][1], buf, sizeof(buf)) > 0) {
+        }
+    }
+    long full = meminfo_kb("Slab:");
+    for (int i = 0; i < PAIRS; i++) {
+        close(sv[i][0]);
+        close(sv[i][1]);
+        close(pp[i][0]);
+        close(pp[i][1]);
+    }
+    usleep(100000);
+    long after = meminfo_kb("Slab:");
+    printf("  kernel heap %ld kB, %ld kB with full queues, %ld kB after closing\n", before, full, after);
+    CHECK(before >= 0 && full - before > 2048);
+    CHECK(after - before < (full - before) / 4);
+}
+
+// Waiters on one file's lock were woken by every lock change on any file: lock and unlock on
+// another file were 30 times slower with 128 of them.
+static double lock_pairs_time(const char *path, int pairs)
+{
+    int fd = open(path, O_RDWR | O_CREAT, 0666);
+    double t = now();
+    for (int i = 0; i < pairs; i++) {
+        struct flock l = {.l_type = F_WRLCK, .l_whence = SEEK_SET, .l_len = 10};
+        fcntl(fd, F_SETLK, &l);
+        l.l_type = F_UNLCK;
+        fcntl(fd, F_SETLK, &l);
+    }
+    t = now() - t;
+    close(fd);
+    return t;
+}
+
+static void test_lock_herd(void)
+{
+    enum { WAITERS = 64, PAIRS = 5000 };
+    double alone = lock_pairs_time("/tmp/regress.herd_b", PAIRS);
+    int fd = open("/tmp/regress.herd_a", O_RDWR | O_CREAT, 0666);
+    struct flock l = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+    CHECK(fcntl(fd, F_SETLK, &l) == 0);
+    pid_t kids[WAITERS];
+    for (int i = 0; i < WAITERS; i++) {
+        if ((kids[i] = fork()) == 0) {
+            int f = open("/tmp/regress.herd_a", O_RDWR);
+            struct flock w = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+            fcntl(f, F_SETLKW, &w);
+            _exit(0);
+        }
+    }
+    usleep(300000);
+    double herd = lock_pairs_time("/tmp/regress.herd_b", PAIRS);
+    printf("  %d lock pairs: %.1f ms alone, %.1f ms beside %d waiters on another file\n", PAIRS, alone * 1000,
+           herd * 1000, WAITERS);
+    CHECK(herd < alone * 3 + 0.05);
+    l.l_type = F_UNLCK;
+    fcntl(fd, F_SETLK, &l); // The waiters take it in turn and exit
+    for (int i = 0; i < WAITERS; i++) {
+        int st;
+        CHECK(waitpid(kids[i], &st, 0) == kids[i] && WIFEXITED(st));
+    }
+    close(fd);
+}
+
+// Under memory pressure a program in the background band is suspended and paged out rather than
+// killed, and resumes once memory is back (Phase 27 decision 3).
+static long mempressure(const char *key)
+{
+    FILE *f = fopen("/proc/vos/mempressure", "r");
+    char line[128];
+    long v = -1;
+    size_t kl = strlen(key);
+    while (f && fgets(line, sizeof(line), f)) {
+        if (strncmp(line, key, kl) == 0) {
+            v = atol(line + kl);
+            break;
+        }
+    }
+    if (f) {
+        fclose(f);
+    }
+    return v;
+}
+
+static void test_suspend_background(void)
+{
+    long total_kb = meminfo_kb("MemTotal:");
+    size_t bmb = (size_t)(total_kb * 3 / 10 / 1024), fmb = (size_t)(total_kb * 3 / 4 / 1024);
+    volatile long *counter = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    counter[0] = counter[1] = 0;
+    long suspends = mempressure("suspends=");
+    pid_t b = fork();
+    if (b == 0) {
+        syscall(512, 0L, 1L); // qos_set(0, QOS_BACKGROUND)
+        size_t words = (bmb << 20) / sizeof(uint64_t);
+        uint64_t *m = mmap(NULL, bmb << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        for (size_t i = 0; i < words; i++) {
+            m[i] = (i >> 9) * 0x9e3779b97f4a7c15ULL;
+        }
+        for (;;) {
+            for (size_t i = 0; i < words; i += 512) {
+                if (m[i] != (i >> 9) * 0x9e3779b97f4a7c15ULL) {
+                    counter[1] = 1;
+                }
+            }
+            counter[0]++;
+            usleep(20000);
+        }
+    }
+    while (counter[0] == 0) {
+        usleep(10000);
+    }
+    pid_t f = fork();
+    if (f == 0) {
+        uint64_t x = 88172645463325252ULL;
+        for (size_t mb = 0; mb < fmb; mb += 8) { // Shared memory: neither committed nor compressed
+            uint8_t *m = mmap(NULL, 8 << 20, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+            if (m == MAP_FAILED) {
+                _exit(3);
+            }
+            for (size_t off = 0; off < (8 << 20); off += 8) {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                *(uint64_t *)(m + off) = x;
+            }
+        }
+        sleep(1);
+        _exit(0);
+    }
+    int st = 0;
+    CHECK(waitpid(f, &st, 0) == f);
+    bool f_ok = WIFEXITED(st) && WEXITSTATUS(st) == 0;
+    long c = counter[0];
+    double t = now();
+    while (counter[0] == c && now() - t < 10) {
+        usleep(50000);
+    }
+    double resumed = now() - t;
+    bool b_alive = waitpid(b, &st, WNOHANG) == 0;
+    printf("  background program of %zu MB beside %zu MB of shared memory: suspended %ld time(s), %s, resumed %.1f s "
+           "after the memory was freed\n",
+           bmb, fmb, mempressure("suspends=") - suspends, b_alive ? "alive" : "killed", resumed);
+    CHECK(f_ok);
+    CHECK(b_alive);
+    CHECK(mempressure("suspends=") > suspends);
+    CHECK(resumed < 5);
+    CHECK(counter[1] == 0);
+    kill(b, SIGKILL);
+    waitpid(b, NULL, 0);
+    munmap((void *)counter, 4096);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -981,6 +1149,8 @@ int main(int argc, char **argv)
         {"connect_backlog", test_connect_backlog, false}, {"udp_large", test_udp_large, false},
         {"pty_open_close", test_pty_open_close, false}, {"lock_exec", test_lock_exec, false},
         {"lock_deadlock", test_lock_deadlock, false}, {"unix_gc_cost", test_unix_gc_cost, false},
+        {"heap_return", test_heap_return, false}, {"lock_herd", test_lock_herd, false},
+        {"suspend_background", test_suspend_background, false},
         {"pty_reserve", test_pty_reserve, true}, {"unix_limits", test_unix_limits, true},
         {"inversion", test_inversion, true},     {"rt_throttle", test_rt_throttle, true},
     };

@@ -92,7 +92,27 @@ queue, which requeues it.
 
 ## Low memory
 
-When memory runs out, the kernel kills one process (`proc_oom_kill` in `kernel/proc/signal.c`).
+Before anything is killed, background programs are suspended (decision 3 of Phase 27). When a
+page fault finds no free page and the page cache and compression gave back too little, every
+program whose threads all run in `QOS_BACKGROUND` (the effective class, so a thread raised by an
+override does not count) is suspended: its threads stop on their way back to user mode, and its
+anonymous memory, in use or not, is compressed (or written to the swap area when there is one)
+up to 32 MiB a round. Only then come the swap area and the choice of a victim. The protected
+processes below are never suspended, nor a traced process, nor the one that is faulting.
+
+A suspended program is not stopped for job control: its parent gets no `SIGCHLD` or `WUNTRACED`
+report, and `ps` shows it as `T`. It resumes when free memory is back above a sixth of RAM
+(checked every 250 ms), when one of its threads is raised out of the background class (a QoS
+override from a waiter, or the user bringing it forward), or on `SIGCONT`; `SIGKILL` ends it as
+usual. `/proc/vos/mempressure` counts them: `suspended=` (now), `suspends=`, `resumes=`, and
+`suspend_paged_out_kb=`. `regress_test suspend_background`: a 300 MB background program beside
+760 MB of shared memory (which is neither committed nor compressed) on a 1 GiB machine is
+suspended rather than killed, and runs again about a second after the memory is freed.
+
+The compression pool holds up to 1 GiB of pages before compression (it was 128 MiB, which a
+suspended program alone could fill); its slot directories are allocated a page at a time.
+
+When memory still runs out, the kernel kills one process (`proc_oom_kill` in `kernel/proc/signal.c`).
 Processes whose main thread asked for `QOS_BACKGROUND` or `QOS_UTILITY` go first, then the one with
 the most resident pages. A process can only lower itself into those classes, so they give no way to
 shield oneself.
