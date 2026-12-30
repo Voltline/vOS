@@ -1403,16 +1403,16 @@ GUI_REQUIRED = ["DISPLAY_TRACED", "[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[T
                 "WSEND"]
 GUI_GROUPS = {"gui", "betterfly"}
 
-# Conformance suite (Phase 22 step 1): musl libc-test (functional + regression) + OPTS kernel subset
+# Conformance suite (Phase 22 step 1, Phase 29 item 7): all of musl libc-test, which every test has
+# to pass (as an ordinary user, the way it is meant to run), and a quick Open POSIX subset
 CONFORM_COMMANDS = [
-    (PROMPT, "LIBC_TEST_TIMEOUT=20 /usr/vos/libc-test/run-libc-test.sh > /tmp/lc.out; "
+    (PROMPT, "doas -u vos /bin/sh -c 'LIBC_TEST_TIMEOUT=30 /usr/vos/libc-test/run-libc-test.sh' > /tmp/lc.out; "
              "grep '^LIBC_TEST_SUMMARY:' /tmp/lc.out; "
-             "pass=$(awk '/^LIBC_TEST_SUMMARY:/{split($2,a,\"/\"); print a[1]}' /tmp/lc.out); "
-             "[ \"${pass:-0}\" -ge 127 ] && echo CONFORM_LC=O\"\"K\n"),
-    (PROMPT, "OPTS_TIMEOUT=4 /usr/vos/posix-test/run-posix-test.sh mq_open > /tmp/op.out; "
+             "grep -q '^LIBC_TEST_SUMMARY: .*(0 failed)' /tmp/lc.out && echo CONFORM_LC=O\"\"K\n"),
+    (PROMPT, "OPTS_TIMEOUT=10 /usr/vos/posix-test/run-posix-test.sh mq_ > /tmp/op.out; "
              "grep '^OPTS_SUMMARY:' /tmp/op.out; "
-             "/usr/vos/posix-test/mmap/21-1 >/dev/null && "
-             "grep -q '0 failed' /tmp/op.out && echo CONFORM_OPTS=O\"\"K\n"),
+             "(cd /usr/vos/posix-test/interfaces/mmap && ./21-1 >/dev/null) && "
+             "awk '/^OPTS_SUMMARY:/{split($2,a,\"/\"); exit !(a[1] == a[2])}' /tmp/op.out && echo CONFORM_OPTS=O\"\"K\n"),
     (PROMPT, "/usr/vos/bin/dns_test\n"),
     (PROMPT, "exit\n"),
 ]
