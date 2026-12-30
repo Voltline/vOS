@@ -34,7 +34,7 @@ The historical ADRs and phase sections below are preserved for reference alongsi
 | **Observability & Sanitizers** | `kernel/core/trace.c`, `kernel/mm/` | Lock-free per-hart tracepoints (`/dev/trace`, `vtrace` Chrome JSON), QEMU record/replay (`tests/replay.py`), `kernel-san` (KFENCE + UBSAN + stack canary + `kcov`), `kernel-kasan` (1:8 shadow + quarantine). |
 | **Graphics, Audio & 3D** | `kernel/drivers/virtio_gpu*.c`, `user/vitra/` | VirtIO-GPU 2D (`VOSFB_FLUSH` damage rects) and 3D Virgl (`/dev/vosgpu`), VirtIO-sound (`/dev/dsp`, `vplay`, SDL2 `vosdsp`), Vitra software + Virgl backends, 4× MSAA, `.vsl` shader compiler (`vslc` C11 + TGSI), OBJ/glTF 2.0 viewer. |
 | **Desktop & First-Party Apps** | `user/display/`, `user/apps/` | `vdisplay` window server (HiDPI `1x`/`2x` live reload, G2 cubic superellipse corners, 4-tier crystal-clear Liquid Glass with bilinear bevel refraction, `WINDOW_SET_ANCHOR`, `ROLE_LENS`), `vshell` (menu bar, macOS-proportioned resizable Dock), `vterm`, `vfiles`, `vedit`, `vprefs`, `vclock`, `vview`, `vmon`, `vlens`, `vgreeter`/`vsession`, `anim.vl`. |
-| **Toolchains & Conformance** | `toolchain/`, `user/apps/` | Static `musl`, `libunwind`/`libc++abi`/`libc++`, native `-O2`/ThinLTO/mimalloc `clang`/`lld`/`llc` with PCH, self-hosting `vlangc`, `fish`, `bash`, `vim`, `htop`, `tmux`, `strace`, `gdb`, vLang coreutils replacements, musl `libc-test` (95.5%) and Open POSIX Test Suite (~89.5%). |
+| **Toolchains & Conformance** | `toolchain/`, `user/apps/` | Static `musl`, `libunwind`/`libc++abi`/`libc++`, native `-O2`/ThinLTO/mimalloc `clang`/`lld`/`llc` with PCH, self-hosting `vlangc`, `fish`, `bash`, `vim`, `htop`, `tmux`, `strace`, `gdb`, vLang coreutils replacements, musl 1.2.6 with vOS's patches, all 485 musl `libc-test` tests passing, and the Open POSIX Test Suite (LTP 20260930) with no unexpected results. |
 
 ### 2.3 Ongoing Work
 
@@ -855,9 +855,9 @@ Status (2026-12-27): done.
 - `vprefs` and `vview` on Visor, with drag and drop and context menus in Visor.
 - Double-buffered windows in `display.vl`, and Virgl state emitted only when it changes.
 
-### Phase 29: What Is Left (Planned, on Hold)
+### Phase 29: What Is Left (In Progress)
 
-Everything Phase 28 and the Next Horizons leave open, all on Claude's side (planned 2026-12-27). It waits until the user decides to resume; nothing here has started.
+Everything Phase 28 and the Next Horizons leave open, all on Claude's side (planned 2026-12-27). Resumed 2026-12-30 with item 7, conformance, first.
 
 1. **Rust for vOS, then fish 4.** A `riscv64gc-unknown-vos` and an `aarch64-unknown-vos` target (musl-based, like the C toolchain), `std` building against vOS's libc, cross-compiled first, then fish 4 in place of fish 3.
 2. **vLang SIMD, second tier.** `@target_feature(...)` with runtime CPU dispatch, RISC-V V and AArch64 SVE (scalable lanes) where `simd<T, N>` lowers to scalar code today, and per-architecture intrinsics modules. Syntax proposed first.
@@ -865,8 +865,17 @@ Everything Phase 28 and the Next Horizons leave open, all on Claude's side (plan
 4. **vLang memory model leftovers.** Moving locals at their last use, not only temporaries, and the vOS latency figures that [memory-model](https://github.com/Voltline/vLang/blob/main/docs/memory-model.md) still lacks.
 5. **A kernel module in freestanding vLang.** One driver or file-system piece off the hot path, to judge whether `--freestanding` is ready for the kernel (vLang Phase 8's last item).
 6. **Measurements before defaults.** The refault protection window under longer mixed workloads, and `--lifetime-placement` on real programs (`vlangc`, `vdisplay`, `vterm`), before either becomes the default.
-7. **Conformance.** Rerun musl `libc-test` and the Open POSIX Test Suite against POSIX.1-2024 and fix what fails.
+7. **Conformance (Done, 2026-12-30).** Rerun musl `libc-test` and the Open POSIX Test Suite against POSIX.1-2024 and fix what fails. Results and the reasons are below.
 8. **Small items.** Parameter names for built-in std/net/os functions in completion and signature help, and telnet left only as a loopback convenience now that SSH exists.
+
+**Item 7 results (2026-12-30).** Both suites are built in full now: all 485 tests of musl `libc-test` (`63e36e9`) with the suite's own makefile, and the Open POSIX Test Suite from LTP `20260930` (2002 tests: 1750 that run, each from its own directory with a 300 s timeout as the suite's runner does, and 252 that only have to compile; 5 more do not compile because they need glibc's `pthread_rwlockattr_setkind_np` or the Sporadic Server option). `toolchain/posix-test-expected.txt` lists every result expected not to pass, with the reason, and `run-posix-test.sh` prints `OPTS_UNEXPECTED` for the rest.
+- **Baseline (musl 1.2.5):** `libc-test` 452 / 483 passed on both architectures; Open POSIX 1831 / 1995 on both.
+- **Now:** `libc-test` **485 / 485** on both; Open POSIX **1941 / 2002** on AArch64 and **1941 / 2002** on RISC-V, with no unexpected results.
+- **musl:** 1.2.6, built without FMA contraction, with 16 patches in `toolchain/musl-patches` (each with its reason): `aio_cancel` deadlocks and POSIX error reporting for `aio` and `lio_listio`, `pthread_rwlock` `EDEADLK` and hand-off to the waiter of the highest priority, process scheduling calls, thread stacks of the size asked for with a 16 KiB minimum (the old 2 KiB could not take an AArch64 signal frame), `pthread_attr_getstack` defaults, invalid scheduling attributes, `wordexp` (`WRDE_NOCMD`, `WRDE_UNDEF`, `WRDE_DOOFFS`), `regexec` back-references, `strtold` hex rounding, `powf`, `strptime` `%s`/`%z`, `sigismember`, semaphore and shared-memory name errors, and new `pathconf`/`sysconf` names.
+- **Kernel:** resource limits (`RLIMIT_FSIZE`, `RLIMIT_NPROC` enforced), real `mlock`/`mlockall` with `RLIMIT_MEMLOCK` and `MCL_FUTURE`, `msync` flags and `EBUSY`, file times updated through shared mappings, at most 65530 regions per address space, `fsync` `EINVAL` on pipes and sockets, message-queue notification on close and with signal 0, `wait` after a `SIGCHLD` with `SA_NOCLDWAIT`, futex wakes by real-time priority, timed sleepers sorted by deadline, and a scheduler pick that walks the run queue twice instead of five times.
+- **New:** `/usr/bin/gencat`, POSIX's message-catalog compiler, writing musl's catalog format.
+- **Not passing, by design (61 on each architecture):** tests that use the ID of a thread that has ended or been detached, or cancel a thread asynchronously inside `pthread_mutex_lock` (undefined behavior); optional behavior the tests report as `UNSUPPORTED` or `UNTESTED` (Sporadic Server, process contention scope, "may fail" cases, Prioritized I/O); the Thread Priority Protection option, which vOS does not offer but five tests use without checking; `raise` giving `SI_TKILL` like Linux where POSIX only allows `SI_USER`; two `aio` tests that need I/O still in progress when they look; one test that reads an uninitialized name.
+- **Still open:** `shm_open/23-1` runs 1000 processes at once; it passes, but under QEMU's emulation it takes about 15 minutes, past the timeout, because the scheduler walks the whole run queue for each pick. A run queue ordered by eligibility and deadline would fix it.
 ### Phase 30: Desktop Design (In Progress)
 
 A designed look and feel for the desktop, ahead of Phase 29: the resize band and cursor fixes, vector painting with a `.vicon` icon format, PNG and theme tokens, a full icon set in a soft-depth style, motion for login, lock, user switching and boot, and a System Settings with thirteen panes. Plan: [design/desktop-design.md](design/desktop-design.md).
