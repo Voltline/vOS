@@ -36,6 +36,10 @@ void lock_contended(const char *name, uint64_t ticks, const void *holder)
 {
     static const char unnamed[] = "?";
     name = name ? name : unnamed;
+    // A lock taken for the first time has no holder yet when another hart finds it held. A slot
+    // whose holder is NULL would look half-claimed for ever, and the loop below would spin on it
+    // with interrupts off, so an unknown holder is recorded as `unnamed`.
+    holder = holder ? holder : unnamed;
     // Entries are (name, holder) pairs: which code held the lock is what to fix. A slot is
     // claimed by its name; its holder is written right after, so a reader may briefly see none.
     uint32_t start = (uint32_t)((((uintptr_t)name ^ (uintptr_t)holder) * 2654435761UL) >> 24) & (LOCK_STATS - 1);
