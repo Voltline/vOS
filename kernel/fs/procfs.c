@@ -96,6 +96,7 @@ static void show_meminfo(struct text *t)
     put_field(t, "SwapTotal:      ", swap_total_kb, " kB\n");
     put_field(t, "SwapFree:       ", swap_free_kb, " kB\n");
     put_str(t, "SReclaimable:   0 kB\n");
+    put_field(t, "Slab:           ", kheap_pages() * (PAGE_SIZE / 1024), " kB\n");
 }
 
 static void show_uptime(struct text *t)
