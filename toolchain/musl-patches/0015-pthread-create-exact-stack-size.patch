@@ -1,0 +1,44 @@
+pthread_create: give a thread exactly the stack size it asked for
+
+The thread's stack, its TLS and its key slots shared one rounded-up
+mapping, so the stack got the rounding as well, up to a page more than
+asked for, and the guard page was not where the requested size ends.
+The stack now ends at a page boundary below a separate rounded area
+for TLS and the key slots.
+
+diff -ruN a/src/thread/pthread_create.c b/src/thread/pthread_create.c
+--- a/src/thread/pthread_create.c
++++ b/src/thread/pthread_create.c
+@@ -237,7 +237,7 @@
+ int __pthread_create(pthread_t *restrict res, const pthread_attr_t *restrict attrp, void *(*entry)(void *), void *restrict arg)
+ {
+ 	int ret, c11 = (attrp == __ATTRP_C11_THREAD);
+-	size_t size, guard;
++	size_t size, guard, stack_top = 0;
+ 	struct pthread *self, *new;
+ 	unsigned char *map = 0, *stack = 0, *tsd = 0, *stack_limit;
+ 	unsigned flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND
+@@ -286,8 +286,12 @@
+ 		guard = 0;
+ 	} else {
+ 		guard = ROUND(attr._a_guardsize);
+-		size = guard + ROUND(attr._a_stacksize
+-			+ libc.tls_size +  __pthread_tsd_size);
++		/* The stack ends at a page boundary below the TLS, so that
++		 * it is the size asked for and the guard page is right
++		 * below it, rather than up to a page more. */
++		size = guard + ROUND(attr._a_stacksize)
++			+ ROUND(libc.tls_size + __pthread_tsd_size);
++		stack_top = guard + ROUND(attr._a_stacksize);
+ 	}
+ 
+ 	if (!tsd) {
+@@ -305,7 +309,7 @@
+ 		}
+ 		tsd = map + size - __pthread_tsd_size;
+ 		if (!stack) {
+-			stack = tsd - libc.tls_size;
++			stack = map + stack_top;
+ 			stack_limit = map + guard;
+ 		}
+ 	}

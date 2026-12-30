@@ -1,0 +1,50 @@
+pthread_rwlock: hand a released lock to one waiter
+
+Unlocking woke every waiter, and whichever ran first took the lock, so
+a low-priority thread could take it ahead of higher-priority ones that
+were waiting. The kernel's futex wake picks the waiter of the highest
+real-time priority (the longest waiting among equals), so unlocking now
+wakes only that one. A reader woken this way wakes the rest, so that
+waiting readers still share the lock; writers among them wait again.
+
+diff -ruN a/src/thread/pthread_rwlock_timedrdlock.c b/src/thread/pthread_rwlock_timedrdlock.c
+--- a/src/thread/pthread_rwlock_timedrdlock.c
++++ b/src/thread/pthread_rwlock_timedrdlock.c
+@@ -13,6 +13,7 @@
+ 	int spins = 100;
+ 	while (spins-- && rw->_rw_lock && !rw->_rw_waiters) a_spin();
+ 
++	int waited = 0;
+ 	while ((r=__pthread_rwlock_tryrdlock(rw))==EBUSY) {
+ 		if (!(r=rw->_rw_lock) || (r&0x7fffffff)!=0x7fffffff) continue;
+ 		t = r | 0x80000000;
+@@ -20,8 +21,13 @@
+ 		a_cas(&rw->_rw_lock, r, t);
+ 		r = __timedwait(&rw->_rw_lock, t, CLOCK_REALTIME, at, rw->_rw_shared^128);
+ 		a_dec(&rw->_rw_waiters);
++		waited = 1;
+ 		if (r && r != EINTR) return r;
+ 	}
++	/* Woken as the one waiter: the other waiting readers may share
++	 * the lock too. Writers among them wait again. */
++	if (!r && waited && rw->_rw_waiters)
++		__wake(&rw->_rw_lock, -1, rw->_rw_shared^128);
+ 	return r;
+ }
+ 
+diff -ruN a/src/thread/pthread_rwlock_unlock.c b/src/thread/pthread_rwlock_unlock.c
+--- a/src/thread/pthread_rwlock_unlock.c
++++ b/src/thread/pthread_rwlock_unlock.c
+@@ -13,8 +13,11 @@
+ 		new = (cnt == 0x7fffffff || cnt == 1) ? 0 : val-1;
+ 	} while (a_cas(&rw->_rw_lock, val, new) != val);
+ 
++	/* Hand the lock to one waiter: the kernel picks the one of the
++	 * highest priority, the longest waiting among equals. A reader
++	 * that gets it lets the other readers in. */
+ 	if (!new && (waiters || val<0))
+-		__wake(&rw->_rw_lock, cnt, priv);
++		__wake(&rw->_rw_lock, 1, priv);
+ 
+ 	return 0;
+ }

@@ -83,6 +83,19 @@ VOS_NM="$(vos_find_llvm_tool llvm-nm nm)"
 VOS_STRIP="$(vos_find_llvm_tool llvm-strip strip)"
 VOS_OBJCOPY="$(vos_find_llvm_tool llvm-objcopy objcopy)"
 
+# The musl that vOS builds, and an identity for it (version and vOS's patches): build_musl.sh and
+# build_shared_libs.sh start over when it changes, since musl's own make goes by file times only.
+VOS_MUSL_VERSION="1.2.6"
+# No FMA contraction: musl's math assumes each operation rounds on its own, as GCC does in C99 mode
+VOS_MUSL_CFLAGS="-O2 -fno-stack-protector -ffp-contract=off"
+vos_musl_id() {
+    local ids="${VOS_MUSL_VERSION} ${VOS_MUSL_CFLAGS}" p
+    for p in "${ROOT_DIR}"/toolchain/musl-patches/*.patch; do
+        [ -f "${p}" ] && ids="${ids} $(basename "${p}"):$(vos_sha256_of "${p}")"
+    done
+    printf '%s\n' "${ids}"
+}
+
 vos_build_triple() {
     local arch os
     arch="$(uname -m | sed 's/arm64/aarch64/')"

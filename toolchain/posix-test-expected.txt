@@ -1,0 +1,88 @@
+# Open POSIX Test Suite results that are expected not to pass on vOS, with the reason.
+# run-posix-test.sh marks these EXPECTED and counts every other non-pass as unexpected.
+# Format: test path, then the reason. Lines starting with # are comments.
+
+# The test relies on undefined behavior: it uses the ID of a thread that has ended or been
+# detached (POSIX.1-2024 leaves this undefined), and musl crashes rather than returning ESRCH.
+interfaces/pthread_attr_setdetachstate/2-1 uses a detached thread's ID
+interfaces/pthread_cancel/5-1 uses an ended thread's ID
+interfaces/pthread_detach/1-1 uses a detached thread's ID
+interfaces/pthread_detach/4-1 uses an ended thread's ID
+interfaces/pthread_detach/4-2 uses an ended thread's ID
+interfaces/pthread_getcpuclockid/speculative/3-1 uses an ended thread's ID
+interfaces/pthread_join/6-2 uses a detached thread's ID
+interfaces/pthread_join/speculative/6-1 uses an ended thread's ID
+
+# The test cancels a thread asynchronously while it blocks in pthread_mutex_lock, which is not
+# async-cancel-safe, so the result is undefined; musl defers the cancellation.
+interfaces/pthread_mutex_init/1-2 asynchronous cancellation inside pthread_mutex_lock
+interfaces/pthread_mutex_init/3-2 asynchronous cancellation inside pthread_mutex_lock
+interfaces/pthread_setcanceltype/1-1 asynchronous cancellation inside pthread_mutex_lock
+
+# The test reports UNSUPPORTED or UNTESTED itself: the behavior is optional ("may") or the
+# option is not offered.
+interfaces/aio_error/3-1 "may fail" with EINVAL
+interfaces/aio_return/2-1 "may" return -1 on a second call
+interfaces/aio_return/3-2 "may fail" with EINVAL
+interfaces/aio_return/4-1 "may fail" for a reused aiocb
+interfaces/aio_read/8-1 Prioritized Input and Output option not offered
+interfaces/aio_write/6-1 Prioritized Input and Output option not offered
+interfaces/aio_read/9-1 AIO_MAX is not limited
+interfaces/aio_write/7-1 AIO_MAX is not limited
+interfaces/aio_suspend/5-1 untested by design
+interfaces/clock_getcpuclockid/5-1 "may fail" with EPERM
+interfaces/mmap/11-4 skipped by the test on tmpfs
+interfaces/mmap/31-1 cannot be tested on a 64-bit architecture
+interfaces/pthread_barrier_destroy/2-1 EBUSY is only recommended
+interfaces/pthread_cond_destroy/speculative/4-1 EBUSY is only recommended
+interfaces/pthread_mutex_init/speculative/5-2 untested by design
+interfaces/pthread_mutexattr_gettype/speculative/3-1 "may fail" with EINVAL
+interfaces/pthread_rwlock_unlock/4-1 unlocking an uninitialized lock is undefined
+interfaces/pthread_rwlock_unlock/4-2 unlocking another thread's lock is undefined
+interfaces/sched_get_priority_max/1-3 Sporadic Server option not offered
+interfaces/sched_get_priority_min/1-3 Sporadic Server option not offered
+interfaces/sched_getparam/6-1 "may fail" with EPERM
+interfaces/sched_getscheduler/7-1 "may fail" with EPERM
+interfaces/sched_setparam/20-1 process contention scope not offered
+interfaces/sched_setparam/21-1 process contention scope not offered
+interfaces/sched_setparam/21-2 process contention scope not offered
+interfaces/sched_setparam/23-2 Sporadic Server option not offered
+interfaces/sched_setparam/23-3 Sporadic Server option not offered
+interfaces/sched_setparam/23-4 Sporadic Server option not offered
+interfaces/sched_setparam/23-5 Sporadic Server option not offered
+interfaces/sched_setscheduler/15-1 process contention scope not offered
+interfaces/sched_setscheduler/15-2 process contention scope not offered
+interfaces/sched_setscheduler/17-2 Sporadic Server option not offered
+interfaces/sched_setscheduler/17-3 Sporadic Server option not offered
+interfaces/sched_setscheduler/17-4 Sporadic Server option not offered
+interfaces/sched_setscheduler/19-2 Sporadic Server option not offered
+interfaces/sched_setscheduler/19-3 Sporadic Server option not offered
+interfaces/sched_setscheduler/19-4 Sporadic Server option not offered
+interfaces/sched_setscheduler/22-1 process contention scope not offered
+interfaces/sched_setscheduler/22-2 process contention scope not offered
+interfaces/sem_init/7-1 SEM_NSEMS_MAX is not limited
+
+# The Thread Priority Protection option (PTHREAD_PRIO_PROTECT) is not offered:
+# sysconf(_SC_THREAD_PRIO_PROTECT) is -1, but these tests use it without checking.
+interfaces/pthread_mutex_getprioceiling/1-1 PTHREAD_PRIO_PROTECT not offered
+interfaces/pthread_mutex_setprioceiling/1-1 PTHREAD_PRIO_PROTECT not offered
+interfaces/pthread_mutexattr_getprioceiling/1-1 PTHREAD_PRIO_PROTECT not offered
+interfaces/pthread_mutexattr_getprotocol/1-2 PTHREAD_PRIO_PROTECT not offered
+interfaces/pthread_mutexattr_setprotocol/1-1 PTHREAD_PRIO_PROTECT not offered
+
+# POSIX lets raise() give si_code SI_USER ("may"); like Linux, vOS gives SI_TKILL.
+interfaces/sigwaitinfo/6-1 raise() gives SI_TKILL
+
+# The test needs an operation to be still in progress when it looks, and the I/O on vOS
+# finishes first, so the test cannot decide (UNRESOLVED).
+interfaces/aio_error/2-1 the writes finish before the test looks
+interfaces/aio_suspend/1-1 the reads finish before the test looks
+interfaces/aio_fsync/5-1 the fsync finishes before the test looks (UNTESTED)
+
+# The test passes an uninitialized array as the name, so the outcome depends on stack contents.
+interfaces/sem_unlink/4-1 reads an uninitialized name
+
+# 1000 processes run at once. The test passes, but under QEMU's emulation it takes about
+# 15 minutes, past the 5-minute timeout: the scheduler walks the whole run queue to pick a
+# thread, which a run queue this long makes slow.
+interfaces/shm_open/23-1 1000 processes take about 15 minutes under emulation

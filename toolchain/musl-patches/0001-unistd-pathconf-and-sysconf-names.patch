@@ -1,0 +1,49 @@
+unistd.h, fpathconf, sysconf: names that POSIX.1-2024 lists
+
+- _PC_TIMESTAMP_RESOLUTION: 1, since vOS keeps file times in nanoseconds.
+- _SC_XOPEN_UUCP: -1, the UUCP utilities are not offered.
+
+diff -ruN a/include/unistd.h b/include/unistd.h
+--- a/include/unistd.h
++++ b/include/unistd.h
+@@ -288,6 +288,7 @@
+ #define _PC_ALLOC_SIZE_MIN	18
+ #define _PC_SYMLINK_MAX	19
+ #define _PC_2_SYMLINKS	20
++#define _PC_TIMESTAMP_RESOLUTION	21
+ 
+ #define _SC_ARG_MAX	0
+ #define _SC_CHILD_MAX	1
+@@ -433,6 +434,7 @@
+ #define _SC_THREAD_ROBUST_PRIO_PROTECT	248
+ #define _SC_MINSIGSTKSZ	249
+ #define _SC_SIGSTKSZ	250
++#define _SC_XOPEN_UUCP	251
+ 
+ #define _CS_PATH	0
+ #define _CS_POSIX_V6_WIDTH_RESTRICTED_ENVS	1
+diff -ruN a/src/conf/fpathconf.c b/src/conf/fpathconf.c
+--- a/src/conf/fpathconf.c
++++ b/src/conf/fpathconf.c
+@@ -25,7 +25,9 @@
+ 		[_PC_REC_XFER_ALIGN] = 4096,
+ 		[_PC_ALLOC_SIZE_MIN] = 4096,
+ 		[_PC_SYMLINK_MAX] = -1,
+-		[_PC_2_SYMLINKS] = 1
++		[_PC_2_SYMLINKS] = 1,
++		/* vOS keeps file times in nanoseconds */
++		[_PC_TIMESTAMP_RESOLUTION] = 1
+ 	};
+ 	if (name >= sizeof(values)/sizeof(values[0])) {
+ 		errno = EINVAL;
+diff -ruN a/src/conf/sysconf.c b/src/conf/sysconf.c
+--- a/src/conf/sysconf.c
++++ b/src/conf/sysconf.c
+@@ -171,6 +171,7 @@
+ 
+ 		[_SC_MINSIGSTKSZ] = JT_MINSIGSTKSZ,
+ 		[_SC_SIGSTKSZ] = JT_SIGSTKSZ,
++		[_SC_XOPEN_UUCP] = -1,
+ 	};
+ 
+ 	if (name >= sizeof(values)/sizeof(values[0]) || !values[name]) {

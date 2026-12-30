@@ -548,10 +548,10 @@ vlangrt: $(VLANGRT_LIB)
 
 objs: $(KERNEL_OBJS)
 
-$(MUSL_LIBC):
+$(MUSL_LIBC): toolchain/build_musl.sh $(wildcard toolchain/musl-patches/*.patch)
 	./toolchain/build_musl.sh
 
-$(BUILTINS_LIB): $(MUSL_LIBC)
+$(BUILTINS_LIB): $(MUSL_LIBC) toolchain/build_builtins.sh
 	./toolchain/build_builtins.sh
 
 $(LIBCXX_LIB): $(MUSL_LIBC) $(BUILTINS_LIB) toolchain/build_libcxx.sh
@@ -662,10 +662,10 @@ $(USER_PTY_TEST_ELF): $(USER_DIR)/apps/pty_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=c11 -O2 -Wall -Wextra -Werror $< -o $@
 
-$(LIBC_TEST_STAMP): toolchain/build_libc_test.sh $(MUSL_LIBC) $(BUILTINS_LIB)
+$(LIBC_TEST_STAMP): toolchain/build_libc_test.sh $(MUSL_LIBC) $(BUILTINS_LIB) $(SHARED_STAMP)
 	./toolchain/build_libc_test.sh
 
-$(POSIX_TEST_STAMP): toolchain/build_posix_test.sh $(SHARED_STAMP)
+$(POSIX_TEST_STAMP): toolchain/build_posix_test.sh toolchain/posix-test-expected.txt $(SHARED_STAMP)
 	./toolchain/build_posix_test.sh
 
 $(TERMINFO_STAMP): toolchain/build_terminfo.sh

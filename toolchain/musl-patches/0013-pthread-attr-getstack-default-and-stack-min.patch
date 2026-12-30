@@ -1,0 +1,40 @@
+pthread stacks: default pthread_attr_getstack and a larger minimum
+
+- pthread_attr_getstack on an attribute object with no stack set gives
+  the default size and a null address instead of failing with EINVAL,
+  which POSIX does not list.
+- PTHREAD_STACK_MIN is 16384, as in glibc on x86_64. The old 2048 was
+  less than one page and less than an AArch64 signal frame (about
+  4.7 KiB), so a thread with the minimum stack crashed on its first
+  signal, and code that subtracts a page from it wrapped around.
+
+diff -ruN a/include/limits.h b/include/limits.h
+--- a/include/limits.h
++++ b/include/limits.h
+@@ -64,7 +64,7 @@
+ /* Implementation choices... */
+ 
+ #define PTHREAD_KEYS_MAX 128
+-#define PTHREAD_STACK_MIN 2048
++#define PTHREAD_STACK_MIN 16384
+ #define PTHREAD_DESTRUCTOR_ITERATIONS 4
+ #define SEM_VALUE_MAX 0x7fffffff
+ #define DELAYTIMER_MAX 0x7fffffff
+diff -ruN a/src/thread/pthread_attr_get.c b/src/thread/pthread_attr_get.c
+--- a/src/thread/pthread_attr_get.c
++++ b/src/thread/pthread_attr_get.c
+@@ -37,8 +37,12 @@
+ 
+ int pthread_attr_getstack(const pthread_attr_t *restrict a, void **restrict addr, size_t *restrict size)
+ {
+-	if (!a->_a_stackaddr)
+-		return EINVAL;
++	if (!a->_a_stackaddr) {
++		/* No stack set: the default size and no address */
++		*size = a->_a_stacksize;
++		*addr = 0;
++		return 0;
++	}
+ 	*size = a->_a_stacksize;
+ 	*addr = (void *)(a->_a_stackaddr - *size);
+ 	return 0;

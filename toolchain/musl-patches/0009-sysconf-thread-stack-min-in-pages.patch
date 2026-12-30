@@ -1,0 +1,34 @@
+sysconf(_SC_THREAD_STACK_MIN): rounded up to whole pages
+
+diff -ruN a/src/conf/sysconf.c b/src/conf/sysconf.c
+--- a/src/conf/sysconf.c
++++ b/src/conf/sysconf.c
+@@ -22,6 +22,7 @@
+ #define JT_DELAYTIMER_MAX JT(11)
+ #define JT_MINSIGSTKSZ JT(12)
+ #define JT_SIGSTKSZ JT(13)
++#define JT_THREAD_STACK_MIN JT(14)
+ 
+ #define RLIM(x) (-32768|(RLIMIT_ ## x))
+ 
+@@ -88,7 +89,7 @@
+ 		[_SC_TTY_NAME_MAX] = TTY_NAME_MAX,
+ 		[_SC_THREAD_DESTRUCTOR_ITERATIONS] = PTHREAD_DESTRUCTOR_ITERATIONS,
+ 		[_SC_THREAD_KEYS_MAX] = PTHREAD_KEYS_MAX,
+-		[_SC_THREAD_STACK_MIN] = PTHREAD_STACK_MIN,
++		[_SC_THREAD_STACK_MIN] = JT_THREAD_STACK_MIN,
+ 		[_SC_THREAD_THREADS_MAX] = -1,
+ 		[_SC_THREAD_ATTR_STACKADDR] = VER,
+ 		[_SC_THREAD_ATTR_STACKSIZE] = VER,
+@@ -231,6 +232,11 @@
+ 		if (values[name] == JT_SIGSTKSZ)
+ 			val += SIGSTKSZ - MINSIGSTKSZ;
+ 		return val;
++	case JT_THREAD_STACK_MIN & 255:
++		/* A whole page: thread stacks are mapped in pages, and a
++		 * program that rounds a stack size down to pages must not
++		 * end up below the minimum */
++		return (PTHREAD_STACK_MIN + PAGE_SIZE - 1) & -PAGE_SIZE;
+ 	case JT_ZERO & 255:
+ 		return 0;
+ 	}

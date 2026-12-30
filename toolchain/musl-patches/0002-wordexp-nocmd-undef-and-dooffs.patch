@@ -1,0 +1,422 @@
+wordexp: the fixes on musl's master branch after 1.2.6 (stderr goes to
+/dev/null unless WRDE_SHOWERR, positional parameters cleared with "set --",
+no leak when realloc fails), and on top of them:
+
+- WRDE_NOCMD reads the string as the shell would, nested ${...}, $((...)),
+  quotes and $'...' included, and refuses command substitution, unquoted
+  operator characters and constructs that shells read differently
+- WRDE_UNDEF runs the expansion under "set -u"; a failure is WRDE_BADVAL when
+  "sh -n" can parse the string and WRDE_SYNTAX otherwise
+- with WRDE_DOOFFS and no earlier words, the array grows past we_offs before
+  the first word is stored (it was written out of bounds for we_offs >= 9)
+
+--- a/src/misc/wordexp.c
++++ b/src/misc/wordexp.c
+@@ -11,10 +11,46 @@
+ #include <fcntl.h>
+ #include "pthread_impl.h"
+ 
+-static void reap(pid_t pid)
++static int reap(pid_t pid)
+ {
+ 	int status;
+-	while (waitpid(pid, &status, 0) < 0 && errno == EINTR);
++	while (waitpid(pid, &status, 0) < 0)
++		if (errno != EINTR) return -1;
++	return status;
++}
++
++/* Whether the shell can parse what wordexp gives it, without running it:
++ * tells a failed expansion under WRDE_UNDEF (WRDE_BADVAL) from bad syntax. */
++static int parses(const char *s)
++{
++	static const char pre[] = "set --;printf %s\\0 x ";
++	size_t n = strlen(s);
++	char *script = malloc(sizeof pre + n);
++	int null, ok = 0;
++	pid_t pid;
++	sigset_t set;
++
++	if (!script) return 0;
++	memcpy(script, pre, sizeof pre - 1);
++	memcpy(script + sizeof pre - 1, s, n + 1);
++	null = open("/dev/null", O_WRONLY|O_CLOEXEC);
++	if (null < 0) {
++		free(script);
++		return 0;
++	}
++	__block_all_sigs(&set);
++	pid = fork();
++	__restore_sigs(&set);
++	if (!pid) {
++		dup2(null, 1);
++		dup2(null, 2);
++		execl("/bin/sh", "sh", "-n", "-c", script, (char *)0);
++		_exit(1);
++	}
++	close(null);
++	free(script);
++	if (pid > 0) ok = reap(pid) == 0;
++	return ok;
+ }
+ 
+ static char *getword(FILE *f)
+@@ -23,14 +59,243 @@
+ 	return getdelim(&s, (size_t [1]){0}, 0, f) < 0 ? 0 : s;
+ }
+ 
++/* WRDE_NOCMD: read the string as the shell would, without expanding it, and
++ * refuse what would run a command (WRDE_CMDSUB), unquoted characters that
++ * the shell treats as operators (WRDE_BADCHAR), and constructs that are
++ * unterminated or that shells disagree about (WRDE_SYNTAX). The first
++ * problem found decides. */
++
++#define Q_DQ 1		/* inside double quotes, or arithmetic */
++#define Q_BRACE 2	/* inside the word of a ${...} expansion */
++#define Q_ARITH 4	/* directly inside $((...)) */
++
++static int scan_dollar(const char *s, size_t *i, int ctx);
++
++static int scan_squote(const char *s, size_t *i)
++{
++	/* s[*i] is the opening quote */
++	for ((*i)++; s[*i] != '\''; (*i)++)
++		if (!s[*i]) return WRDE_SYNTAX;
++	(*i)++;
++	return 0;
++}
++
++static int scan_dquote(const char *s, size_t *i)
++{
++	int r;
++	for ((*i)++; s[*i] != '"'; ) {
++		switch (s[*i]) {
++		case 0:
++			return WRDE_SYNTAX;
++		case '\\':
++			if (!s[++*i]) return WRDE_SYNTAX;
++			(*i)++;
++			break;
++		case '`':
++			return WRDE_CMDSUB;
++		case '$':
++			if ((r = scan_dollar(s, i, Q_DQ))) return r;
++			break;
++		default:
++			(*i)++;
++		}
++	}
++	(*i)++;
++	return 0;
++}
++
++/* ${...}: s[*i] is the '{'. In the word of the -, =, ? and + forms the
++ * quoting of the context goes on; in the patterns of % and # quotes are
++ * honored afresh, as POSIX says. Within double quotes (or arithmetic) a
++ * quote in a -=?+ word is read differently by different shells. */
++static int scan_brace(const char *s, size_t *i, int ctx)
++{
++	size_t j = *i + 1;
++	int dq, r;
++
++	if (s[j] == '#' && s[j+1] != '}') j++;
++	if ((s[j]|32)-'a' < 26U || s[j] == '_') {
++		while ((s[j]|32)-'a' < 26U || s[j] == '_' || s[j]-'0' < 10U) j++;
++	} else if (s[j]-'0' < 10U) {
++		while (s[j]-'0' < 10U) j++;
++	} else if (s[j] && strchr("@*#?-$!", s[j])) {
++		j++;
++	} else {
++		return WRDE_SYNTAX;
++	}
++	if (s[j] == '}') {
++		*i = j+1;
++		return 0;
++	}
++	if (s[j] == ':') j++;
++	if (s[j] == '%' || s[j] == '#') {
++		if (s[j+1] == s[j]) j++;
++		dq = 0;
++	} else if (s[j] && strchr("-=?+", s[j])) {
++		dq = ctx & Q_DQ;
++	} else {
++		return WRDE_SYNTAX;
++	}
++	for (j++; s[j] != '}'; ) {
++		switch (s[j]) {
++		case 0:
++			return WRDE_SYNTAX;
++		case '\\':
++			if (!s[++j]) return WRDE_SYNTAX;
++			j++;
++			break;
++		case '\'':
++			if (dq) return WRDE_SYNTAX;
++			if ((r = scan_squote(s, &j))) return r;
++			break;
++		case '"':
++			if (dq) return WRDE_SYNTAX;
++			if ((r = scan_dquote(s, &j))) return r;
++			break;
++		case '`':
++			return WRDE_CMDSUB;
++		case '$':
++			if ((r = scan_dollar(s, &j, Q_BRACE | dq))) return r;
++			break;
++		default:
++			j++;
++		}
++	}
++	*i = j+1;
++	return 0;
++}
++
++/* $((...)): s[*i] is the second '('. It is arithmetic only if it ends in
++ * "))" at its own depth; otherwise it is $( (...) ), a command. */
++static int scan_arith(const char *s, size_t *i)
++{
++	size_t j = *i + 1, depth = 0;
++	int r;
++	for (;;) {
++		switch (s[j]) {
++		case 0:
++		case '#':
++		case '\'':
++		case '"':
++			return WRDE_SYNTAX;
++		case '`':
++			return WRDE_CMDSUB;
++		case '\\':
++			if (!s[++j]) return WRDE_SYNTAX;
++			j++;
++			break;
++		case '(':
++			depth++;
++			j++;
++			break;
++		case ')':
++			if (depth) {
++				depth--;
++				j++;
++				break;
++			}
++			if (s[j+1] != ')') return WRDE_CMDSUB;
++			*i = j+2;
++			return 0;
++		case '$':
++			if ((r = scan_dollar(s, &j, Q_DQ | Q_ARITH))) return r;
++			break;
++		default:
++			j++;
++		}
++	}
++}
++
++/* s[*i] is a '$' */
++static int scan_dollar(const char *s, size_t *i, int ctx)
++{
++	size_t j = *i + 1;
++	if (s[j] == '(') {
++		if (s[j+1] != '(') return WRDE_CMDSUB;
++		*i = j+1;
++		return scan_arith(s, i);
++	}
++	if (s[j] == '{') {
++		*i = j;
++		return scan_brace(s, i, ctx);
++	}
++	if (s[j] == '\'') {
++		/* $'...' (POSIX-2024): only unquoted, and not portable in ${} */
++		if (ctx & (Q_BRACE|Q_ARITH)) return WRDE_SYNTAX;
++		if (!(ctx & Q_DQ)) {
++			for (j++; s[j] != '\''; j++) {
++				if (!s[j]) return WRDE_SYNTAX;
++				if (s[j] == '\\' && !s[++j]) return WRDE_SYNTAX;
++			}
++			*i = j+1;
++			return 0;
++		}
++	}
++	*i = j;
++	return 0;
++}
++
++static int nocmd_check(const char *s)
++{
++	size_t i = 0;
++	int wordstart = 1, r;
++	while (s[i]) {
++		switch (s[i]) {
++		case ' ':
++		case '\t':
++			wordstart = 1;
++			i++;
++			continue;
++		case '\\':
++			if (s[i+1] == '\n') {
++				i += 2; /* line continuation */
++				continue;
++			}
++			i += s[i+1] ? 2 : 1;
++			break;
++		case '#':
++			if (!wordstart) {
++				i++;
++				break;
++			}
++			while (s[i] && s[i] != '\n') i++;
++			continue;
++		case '\'':
++			if ((r = scan_squote(s, &i))) return r;
++			break;
++		case '"':
++			if ((r = scan_dquote(s, &i))) return r;
++			break;
++		case '`':
++			return WRDE_CMDSUB;
++		case '$':
++			if ((r = scan_dollar(s, &i, 0))) return r;
++			break;
++		case '\n':
++		case '|':
++		case '&':
++		case ';':
++		case '<':
++		case '>':
++		case '(':
++		case ')':
++		case '{':
++		case '}':
++			return WRDE_BADCHAR;
++		default:
++			i++;
++		}
++		wordstart = 0;
++	}
++	return 0;
++}
++
+ static int do_wordexp(const char *s, wordexp_t *we, int flags)
+ {
+ 	size_t i, l;
+-	int sq=0, dq=0;
+-	size_t np=0;
+ 	char *w, **tmp;
+-	char *redir = (flags & WRDE_SHOWERR) ? "" : "2>/dev/null";
+ 	int err = 0;
++	int null = -1;
+ 	FILE *f;
+ 	size_t wc = 0;
+ 	char **wv = 0;
+@@ -40,46 +305,9 @@
+ 
+ 	if (flags & WRDE_REUSE) wordfree(we);
+ 
+-	if (flags & WRDE_NOCMD) for (i=0; s[i]; i++) switch (s[i]) {
+-	case '\\':
+-		if (!sq && !s[++i]) return WRDE_SYNTAX;
+-		break;
+-	case '\'':
+-		if (!dq) sq^=1;
+-		break;
+-	case '"':
+-		if (!sq) dq^=1;
+-		break;
+-	case '(':
+-		if (np) {
+-			np++;
+-			break;
+-		}
+-	case ')':
+-		if (np) {
+-			np--;
+-			break;
+-		}
+-	case '\n':
+-	case '|':
+-	case '&':
+-	case ';':
+-	case '<':
+-	case '>':
+-	case '{':
+-	case '}':
+-		if (!(sq|dq|np)) return WRDE_BADCHAR;
+-		break;
+-	case '$':
+-		if (sq) break;
+-		if (s[i+1]=='(' && s[i+2]=='(') {
+-			i += 2;
+-			np += 2;
+-			break;
+-		} else if (s[i+1] != '(') break;
+-	case '`':
+-		if (sq) break;
+-		return WRDE_CMDSUB;
++	if (flags & WRDE_NOCMD) {
++		int r = nocmd_check(s);
++		if (r) return r;
+ 	}
+ 
+ 	if (flags & WRDE_APPEND) {
+@@ -97,23 +325,36 @@
+ 	}
+ 
+ 	if (pipe2(p, O_CLOEXEC) < 0) goto nospace;
++	if (!(flags & WRDE_SHOWERR)) {
++		null = open("/dev/null", O_WRONLY|O_CLOEXEC);
++		if (null < 0) goto nospace;
++	}
+ 	__block_all_sigs(&set);
+ 	pid = fork();
+ 	__restore_sigs(&set);
+ 	if (pid < 0) {
+ 		close(p[0]);
+ 		close(p[1]);
++		close(null);
+ 		goto nospace;
+ 	}
+ 	if (!pid) {
+ 		if (p[1] == 1) fcntl(1, F_SETFD, 0);
+ 		else dup2(p[1], 1);
+-		execl("/bin/sh", "sh", "-c",
+-			"eval \"printf %s\\\\\\\\0 x $1 $2\"",
+-			"sh", s, redir, (char *)0);
++		if (null == 2) fcntl(2, F_SETFD, 0);
++		else dup2(null, 2);
++		/* The words are expanded inside eval, after "set --", so that
++		 * $1, $# and $@ in them see no positional parameters; with
++		 * WRDE_UNDEF an unset variable makes the shell fail before
++		 * printf writes the leading "x". */
++		execl("/bin/sh", "sh", "-c", (flags & WRDE_UNDEF)
++			? "set -u;eval \"set --;printf %s\\\\\\\\0 x $1\""
++			: "eval \"set --;printf %s\\\\\\\\0 x $1\"",
++			"sh", s, (char *)0);
+ 		_exit(1);
+ 	}
+ 	close(p[1]);
++	close(null);
+ 	
+ 	f = fdopen(p[0], "r");
+ 	if (!f) {
+@@ -129,14 +370,18 @@
+ 	if (feof(f)) {
+ 		fclose(f);
+ 		reap(pid);
+-		return WRDE_SYNTAX;
++		return (flags & WRDE_UNDEF) && parses(s) ? WRDE_BADVAL : WRDE_SYNTAX;
+ 	}
+ 
+ 	while ((w = getword(f))) {
+ 		if (i+1 >= l) {
+-			l += l/2+10;
++			/* With WRDE_DOOFFS the first word goes at we_offs */
++			while (i+1 >= l) l += l/2+10;
+ 			tmp = realloc(wv, l*sizeof(char *));
+-			if (!tmp) break;
++			if (!tmp) {
++				free(w);
++				break;
++			}
+ 			wv = tmp;
+ 		}
+ 		wv[i++] = w;
