@@ -23,13 +23,32 @@ struct vfs_rwsem {
     int readers;
     int writer;
     int waiters; // Waiting writers (gives writers preference to avoid starvation)
+    struct process *volatile owner; // The writer, compared but never followed (it may have exited)
 };
+
+// A writer holds ns_lock for tens of microseconds, less than a sleep and a wakeup cost. Two harts
+// that created files at once spent most of their time on those, getting less done together than
+// one hart alone, so a thread that finds a running writer holding it waits on its hart first.
+static bool rwsem_spin(struct vfs_rwsem *rw)
+{
+    spin_unlock(&rw->guard);
+    bool freed = proc_spin_on_owner(&rw->writer, &rw->owner);
+    spin_lock(&rw->guard);
+    return freed;
+}
 
 static void rwsem_read_lock(struct vfs_rwsem *rw)
 {
     spin_lock(&rw->guard);
     while (rw->writer || rw->waiters > 0) {
-        proc_sleep(&rw->readers, &rw->guard, 0, false);
+        if (rw->writer && rwsem_spin(rw)) {
+            continue;
+        }
+        // The spin let go of the guard: look again before sleeping, or an unlock in between,
+        // which found nobody asleep to wake, would be missed for good.
+        if (rw->writer || rw->waiters > 0) {
+            proc_sleep(&rw->readers, &rw->guard, 0, false);
+        }
     }
     rw->readers++;
     spin_unlock(&rw->guard);
@@ -41,7 +60,7 @@ static void rwsem_read_unlock(struct vfs_rwsem *rw)
     bool wake = (--rw->readers == 0 && rw->waiters > 0);
     spin_unlock(&rw->guard);
     if (wake) {
-        proc_wakeup(&rw->waiters);
+        proc_wakeup_one(&rw->waiters);
     }
 }
 
@@ -50,20 +69,33 @@ static void rwsem_write_lock(struct vfs_rwsem *rw)
     spin_lock(&rw->guard);
     rw->waiters++;
     while (rw->writer || rw->readers > 0) {
-        proc_sleep(&rw->waiters, &rw->guard, 0, false);
+        if (rw->writer && rwsem_spin(rw)) {
+            continue;
+        }
+        if (rw->writer || rw->readers > 0) { // As in rwsem_read_lock
+            proc_sleep(&rw->waiters, &rw->guard, 0, false);
+        }
     }
     rw->waiters--;
     rw->writer = 1;
+    rw->owner = proc_current();
     spin_unlock(&rw->guard);
 }
 
+// Only one waiting writer is woken: it takes the lock or, if another thread took it first, sleeps
+// again until that one's unlock wakes the next. Readers are woken all at once.
 static void rwsem_write_unlock(struct vfs_rwsem *rw)
 {
     spin_lock(&rw->guard);
     rw->writer = 0;
+    rw->owner = NULL;
     bool wake_writers = rw->waiters > 0;
     spin_unlock(&rw->guard);
-    proc_wakeup(wake_writers ? (const void *)&rw->waiters : (const void *)&rw->readers);
+    if (wake_writers) {
+        proc_wakeup_one(&rw->waiters);
+    } else {
+        proc_wakeup(&rw->readers);
+    }
 }
 
 static void vfs_mutex_init(struct vfs_mutex *m)
@@ -71,15 +103,28 @@ static void vfs_mutex_init(struct vfs_mutex *m)
     spin_init(&m->guard, "vnode");
     m->locked = 0;
     m->reclaim_want = 0;
+    m->owner = NULL;
 }
 
 void vfs_mutex_lock(struct vfs_mutex *m)
 {
     spin_lock(&m->guard);
     while (m->locked) {
-        proc_sleep(m, &m->guard, 0, false);
+        spin_unlock(&m->guard);
+        bool freed = proc_spin_on_owner(&m->locked, &m->owner);
+        spin_lock(&m->guard);
+        if (freed) {
+            continue;
+        }
+        if (m->locked) {
+            // Not on `m`: a vnode's lock is its first member, and the objects that start with a
+            // vnode (eventfd, epoll, ports...) sleep on their own address, so the one woken
+            // below could be one of their waiters instead of this one.
+            proc_sleep((const void *)(uintptr_t)&m->locked, &m->guard, 0, false);
+        }
     }
     m->locked = 1;
+    m->owner = proc_current();
     spin_unlock(&m->guard);
 }
 
@@ -89,6 +134,7 @@ static bool vfs_mutex_trylock(struct vfs_mutex *m)
     bool ok = !m->locked;
     if (ok) {
         m->locked = 1;
+        m->owner = proc_current();
     }
     spin_unlock(&m->guard);
     return ok;
@@ -108,8 +154,9 @@ void vfs_mutex_unlock(struct vfs_mutex *m)
     }
     spin_lock(&m->guard);
     m->locked = 0;
+    m->owner = NULL;
     spin_unlock(&m->guard);
-    proc_wakeup(m);
+    proc_wakeup_one((const void *)(uintptr_t)&m->locked);
 }
 
 static struct vfs_rwsem ns_lock = {.guard = SPINLOCK_INIT("vfs_ns")};

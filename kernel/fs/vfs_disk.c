@@ -51,7 +51,12 @@ static void disk_lock_acquire(void)
         return;
     }
     while (disk_locked) {
-        proc_sleep(&disk_locked, &disk_guard, 0, false);
+        spin_unlock(&disk_guard);
+        bool freed = proc_spin_on_owner(&disk_locked, &disk_owner);
+        spin_lock(&disk_guard);
+        if (!freed && disk_locked) {
+            proc_sleep(&disk_locked, &disk_guard, 0, false);
+        }
     }
     disk_locked = 1;
     disk_owner = me;
@@ -66,7 +71,7 @@ static void disk_lock_release(void)
         disk_locked = 0;
         disk_owner = NULL;
         spin_unlock(&disk_guard);
-        proc_wakeup(&disk_locked);
+        proc_wakeup_one(&disk_locked);
         return;
     }
     spin_unlock(&disk_guard);
