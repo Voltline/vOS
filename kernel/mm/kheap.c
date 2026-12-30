@@ -5,6 +5,10 @@
 // Every block is on the block list (next/prev), which splitting and coalescing use; free
 // blocks are also on one of 64 free lists binned by the highest set bit of their size, so an
 // allocation looks only at free blocks of about the right size, not at every live one.
+//
+// The heap grows in chunks of pages. A block never merges across the start of a chunk, so once
+// everything in a chunk is freed, the chunk is one free block again and its pages go back to the
+// page allocator, as long as the heap keeps KHEAP_KEEP_BYTES free for the next allocations.
 
 #include "kasan.h"
 #include "kernel.h"
@@ -15,6 +19,7 @@
 #define KHEAP_MAGIC       0x764f534845415021UL // "vOSHEAP!"
 #define KHEAP_INIT_PAGES  16UL                 // 64 KiB initial pool
 #define KHEAP_MIN_SPLIT   32UL
+#define KHEAP_KEEP_BYTES  (256UL * 1024UL) // Free heap kept back instead of returned
 
 #define KHEAP_STATE_ALLOC 0
 #define KHEAP_STATE_FREE  1
@@ -24,6 +29,7 @@ struct heap_block {
     uint64_t magic;
     size_t size; // Payload size in bytes
     uint8_t free; // KHEAP_STATE_ALLOC / FREE / QUAR
+    uint8_t chunk_start; // First block of the pages one heap_grow() took
     struct heap_block *next;
     struct heap_block *prev;
     size_t req_size; // Requested size (used by KASAN red zones)
@@ -38,6 +44,8 @@ static struct spinlock kheap_lock = SPINLOCK_INIT("kheap");
 #define KHEAP_BINS 64
 static struct heap_block *bins[KHEAP_BINS];
 static uint64_t bin_map; // Bit b: bins[b] is not empty
+static size_t free_bytes; // Payload bytes of all free blocks
+static size_t heap_pages; // Pages the heap holds now
 
 static unsigned bin_of(size_t size)
 {
@@ -54,6 +62,7 @@ static void free_insert(struct heap_block *blk)
     }
     bins[b] = blk;
     bin_map |= 1UL << b;
+    free_bytes += blk->size;
 }
 
 static void free_remove(struct heap_block *blk)
@@ -70,6 +79,7 @@ static void free_remove(struct heap_block *blk)
     if (!bins[b]) {
         bin_map &= ~(1UL << b);
     }
+    free_bytes -= blk->size;
 }
 
 // A free block of at least `size` bytes, or NULL
@@ -117,9 +127,11 @@ static struct heap_block *heap_grow(size_t min_bytes)
     blk->magic = KHEAP_MAGIC;
     blk->size = pages * PAGE_SIZE - sizeof(struct heap_block);
     blk->free = KHEAP_STATE_FREE;
+    blk->chunk_start = 1;
     blk->next = NULL;
     blk->prev = NULL;
     blk->req_size = 0;
+    heap_pages += pages;
 
     if (!heap_head) {
         heap_head = blk;
@@ -139,6 +151,8 @@ void kheap_init(void)
     heap_head = NULL;
     heap_tail = NULL;
     bin_map = 0;
+    free_bytes = 0;
+    heap_pages = 0;
     memset(bins, 0, sizeof(bins));
 #ifdef CONFIG_KASAN
     q_head = 0;
@@ -181,6 +195,7 @@ void *kmalloc(size_t size)
                     rem->magic = KHEAP_MAGIC;
                     rem->size = cur->size - size - sizeof(struct heap_block);
                     rem->free = KHEAP_STATE_FREE;
+                    rem->chunk_start = 0;
                     rem->next = cur->next;
                     rem->prev = cur;
                     rem->req_size = 0;
@@ -226,9 +241,40 @@ void *kzalloc(size_t size)
     return ptr;
 }
 
+// Whether b continues a in the same chunk, so the two may merge
 static bool blocks_adjacent(struct heap_block *a, struct heap_block *b)
 {
-    return (uint8_t *)(a + 1) + a->size == (uint8_t *)b;
+    return !b->chunk_start && (uint8_t *)(a + 1) + a->size == (uint8_t *)b;
+}
+
+// A free block that is a whole chunk: give its pages back if enough else stays free
+static void release_chunk_locked(struct heap_block *blk)
+{
+    size_t bytes = sizeof(struct heap_block) + blk->size;
+    if (!blk->chunk_start || (blk->next && !blk->next->chunk_start) || bytes % PAGE_SIZE != 0 ||
+        free_bytes < blk->size + KHEAP_KEEP_BYTES) {
+        return;
+    }
+    free_remove(blk);
+    if (blk->prev) {
+        blk->prev->next = blk->next;
+    } else {
+        heap_head = blk->next;
+    }
+    if (blk->next) {
+        blk->next->prev = blk->prev;
+    } else {
+        heap_tail = blk->prev;
+    }
+    blk->magic = 0;
+    heap_pages -= bytes / PAGE_SIZE;
+    kasan_unpoison_range(blk, bytes);
+    free_pages((paddr_t)(uintptr_t)blk, bytes / PAGE_SIZE);
+}
+
+size_t kheap_pages(void)
+{
+    return __atomic_load_n(&heap_pages, __ATOMIC_RELAXED);
 }
 
 static void free_block_locked(struct heap_block *blk)
@@ -263,6 +309,7 @@ static void free_block_locked(struct heap_block *blk)
         blk = prev;
     }
     free_insert(blk);
+    release_chunk_locked(blk);
 }
 
 void kfree(void *ptr)

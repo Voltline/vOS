@@ -182,3 +182,4 @@ void kheap_init(void);
 void *kmalloc(size_t size);
 void *kzalloc(size_t size);
 void kfree(void *ptr);
+size_t kheap_pages(void); // Pages the kernel heap holds
