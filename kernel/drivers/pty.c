@@ -141,11 +141,16 @@ static int ptm_ioctl(struct vnode *vn, unsigned long req, vaddr_t arg_va)
     }
 }
 
-// The VFS mutex is held (DEV_PTS), so no path lookup can be using the slave's entry.
+// pts_lookup() hands out the slave's node without a reference: the path walk takes one later,
+// still under the namespace lock. tty_hangup() takes the pair off the list, so no new lookup finds
+// it, and the barrier waits for walks that found it before, so the reference they take is counted
+// before the master's own is dropped. Without it the last reference could go twice and free the
+// terminal twice.
 static void ptm_release(struct vnode *vn)
 {
     struct tty *t = pty_of(vn);
     tty_hangup(t);
+    vfs_lookup_barrier();
     vnode_put_locked(&t->node);
     kfree(vn);
 }
