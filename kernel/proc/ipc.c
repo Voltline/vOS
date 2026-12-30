@@ -278,6 +278,7 @@ long ipc_shmget(int32_t key, size_t size, int flags)
         } else {
             s->size = size;
             s->cpid = proc_current()->tgid;
+            s->lpid = 0; // no shmat or shmdt yet (a reused slot keeps the old one otherwise)
             s->nattch = 0;
             s->removed = false;
             s->atime = s->dtime = 0;

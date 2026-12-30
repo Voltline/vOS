@@ -296,6 +296,70 @@ int proc_nofile_limit(const uint64_t *new_lim, uint64_t *old_lim)
     return 0;
 }
 
+// The limits a process starts with when nothing passes them on, as on Linux
+static void rlimit_defaults(struct proc_group *g)
+{
+    for (int r = 0; r < PROC_RLIMITS; r++) {
+        g->rlim[r][0] = g->rlim[r][1] = PROC_RLIM_INFINITY;
+    }
+    g->rlim[RLIMIT_STACK][0] = USER_STACK_SIZE;
+    g->rlim[RLIMIT_CORE][0] = 0; // There are no core dumps
+    g->rlim[RLIMIT_NPROC][0] = g->rlim[RLIMIT_NPROC][1] = PROC_MAX;
+    g->rlim[RLIMIT_MEMLOCK][0] = g->rlim[RLIMIT_MEMLOCK][1] = 8UL * 1024 * 1024;
+    g->rlim[RLIMIT_SIGPENDING][0] = g->rlim[RLIMIT_SIGPENDING][1] = SIGQUEUE_MAX;
+    g->rlim[RLIMIT_MSGQUEUE][0] = g->rlim[RLIMIT_MSGQUEUE][1] = 819200;
+    g->rlim[13][0] = g->rlim[13][1] = 0; // RLIMIT_NICE
+    g->rlim[14][0] = g->rlim[14][1] = 0; // RLIMIT_RTPRIO
+}
+
+int proc_rlimit(struct proc_group *g, int resource, const uint64_t *new_lim, uint64_t *old_lim)
+{
+    if (resource < 0 || resource >= PROC_RLIMITS) {
+        return -EINVAL;
+    }
+    spin_lock(&g->lock);
+    if (old_lim) {
+        old_lim[0] = g->rlim[resource][0];
+        old_lim[1] = g->rlim[resource][1];
+    }
+    int err = 0;
+    if (new_lim) {
+        if (new_lim[0] > new_lim[1]) {
+            err = -EINVAL;
+        } else if (new_lim[1] > g->rlim[resource][1] && g->euid != 0) {
+            err = -EPERM;
+        } else {
+            g->rlim[resource][0] = new_lim[0];
+            g->rlim[resource][1] = new_lim[1];
+        }
+    }
+    spin_unlock(&g->lock);
+    return err;
+}
+
+uint64_t proc_rlimit_cur(const struct proc_group *g, int resource)
+{
+    return __atomic_load_n(&g->rlim[resource][0], __ATOMIC_RELAXED);
+}
+
+// RLIMIT_NPROC: whether a process of real user `uid`, with limit `lim`, may make one more task.
+// Root is exempt, as on Linux. Called with proc_lock held.
+static bool nproc_ok_locked(const struct proc_group *g)
+{
+    uint64_t lim = g->rlim[RLIMIT_NPROC][0];
+    if (lim >= PROC_MAX || g->uid == 0 || g->euid == 0) {
+        return true;
+    }
+    uint64_t n = 0;
+    for (struct process *q = proc_list; q; q = q->next_proc) {
+        if (q->group && q->group->uid == g->uid && q->state != PROC_UNUSED &&
+            q->state != PROC_EXITED && q->state != PROC_ZOMBIE_THREAD && ++n >= lim) {
+            return false;
+        }
+    }
+    return true;
+}
+
 int proc_fd_alloc_flags(struct process *p, struct file *f, uint8_t fd_flags)
 {
     if (!p || !p->group) {
@@ -754,6 +818,7 @@ static void inherit_identity(struct proc_group *child, struct proc_group *parent
     child->sgid = parent->sgid;
     child->ngroups = parent->ngroups;
     memcpy(child->groups, parent->groups, sizeof(child->groups));
+    memcpy(child->rlim, parent->rlim, sizeof(child->rlim));
     spin_unlock(&parent->lock);
 }
 
@@ -899,6 +964,7 @@ int proc_spawn_path_env(const char *path, int argc, const char *const *argv,
     struct proc_group *g = (struct proc_group *)kzalloc(sizeof(struct proc_group));
     spin_init(&g->lock, "proc_group");
     fd_table_init(g, PROC_FDS_INITIAL, PROC_NOFILE_SOFT, PROC_MAX_FDS);
+    rlimit_defaults(g);
     g->refcount = 1;
     g->live = 1;
     g->umask = 0022;
@@ -1020,7 +1086,7 @@ static int proc_fork_impl(struct trap_frame *parent_tf, uint64_t flags, vaddr_t 
     proc_free_released();
     struct process *fresh = kzalloc(sizeof(*fresh));
     spin_lock(&proc_lock);
-    struct process *child = alloc_slot_locked(fresh);
+    struct process *child = nproc_ok_locked(cg) ? alloc_slot_locked(fresh) : NULL;
     if (!child) {
         spin_unlock(&proc_lock);
         kfree(fresh);
@@ -1103,7 +1169,7 @@ int proc_clone(struct trap_frame *parent_tf, uint64_t flags, vaddr_t child_stack
     proc_free_released();
     struct process *fresh = kzalloc(sizeof(*fresh));
     spin_lock(&proc_lock);
-    struct process *child = alloc_slot_locked(fresh);
+    struct process *child = nproc_ok_locked(parent->group) ? alloc_slot_locked(fresh) : NULL;
     if (!child) {
         spin_unlock(&proc_lock);
         kfree(fresh);
@@ -1359,6 +1425,7 @@ static bool tracee_matches(const struct process *p, int tid, int target, const s
 int proc_wait(int target_pid, int options, int *out_wstatus, struct ksiginfo *info)
 {
     struct process *cur = proc_current();
+    bool interrupted = false;
     spin_lock(&proc_lock);
     for (;;) {
         bool has_child = false;
@@ -1450,8 +1517,14 @@ int proc_wait(int target_pid, int options, int *out_wstatus, struct ksiginfo *in
             }
             return pid;
         }
-        int ret = !has_child ? -ECHILD : (options & WNOHANG) ? 0
+        int ret = !has_child ? -ECHILD : (options & WNOHANG) ? 0 : interrupted ? -EINTR
                 : sched_sleep_locked((uint64_t)(uintptr_t)cur->group, 0, true);
+        if (ret == -EINTR && !interrupted) {
+            // Look once more first: the signal may be the SIGCHLD of the last child, which is
+            // gone if nobody waits for it (SA_NOCLDWAIT), and then the answer is ECHILD.
+            interrupted = true;
+            continue;
+        }
         if (!has_child || (options & WNOHANG) || ret != 0) {
             spin_unlock(&proc_lock);
             return ret == -EINTR ? -ERESTARTSYS : ret;

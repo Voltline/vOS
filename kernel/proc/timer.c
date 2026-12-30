@@ -228,6 +228,7 @@ long sys_clock_settime(int id, vaddr_t tp_va)
     for_each_proc(p) {
         if (p->state == PROC_SLEEPING && p->wake_realtime != 0 && p->wake_time != 0) {
             p->wake_time = clock_deadline(CLOCK_REALTIME, p->wake_realtime);
+            sched_retime_locked(p);
         }
     }
     timerfd_clock_was_set_locked();

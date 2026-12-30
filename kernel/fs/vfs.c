@@ -814,11 +814,33 @@ int vfs_get_pages(struct vnode *vn, size_t index, size_t count, paddr_t *out)
     return no_memory ? -ENOMEM : first_err;
 }
 
+static void sync_vnode(struct vnode *vn);
+static void touch(struct vnode *vn, bool modified);
+
+// A write through a shared mapping: the page goes back to the file on sync, and, as for
+// write(), the file counts as modified now.
 void vfs_mark_page_dirty(struct vnode *vn, size_t index)
 {
     vfs_mutex_lock(&vn->lock);
     if (cache_lookup(vn, index)) {
         vn->cache->dirty[index] = 1;
+    }
+    if (vn->type == VNODE_FILE) {
+        touch(vn, true);
+    }
+    vfs_mutex_unlock(&vn->lock);
+}
+
+// A read through a mapping: the access time as for read()
+void vfs_note_mapped_read(struct vnode *vn)
+{
+    if (vn->type != VNODE_FILE || vn->atime > vn->mtime) {
+        return;
+    }
+    vfs_mutex_lock(&vn->lock);
+    if (vn->atime <= vn->mtime) {
+        vn->atime = realtime_ns();
+        sync_vnode(vn);
     }
     vfs_mutex_unlock(&vn->lock);
 }
@@ -862,6 +884,9 @@ void vfs_sync_pages(struct vnode *vn)
 
 int vfs_fsync(struct vnode *vn)
 {
+    if (vn && (vn->type == VNODE_PIPE || vn->type == VNODE_SOCKET || vn->type == VNODE_EVENT)) {
+        return -EINVAL; // Nothing to write back, as on Linux
+    }
     if (vn) {
         vfs_mutex_lock(&vn->lock);
         sync_pages_locked(vn);
@@ -2565,6 +2590,26 @@ ssize_t vfs_pread(struct file *f, void *buf, size_t len, size_t offset)
     return n;
 }
 
+// RLIMIT_FSIZE for a write of `*len` bytes at `offset` to a regular file: shortens the write to
+// end at the limit, or raises SIGXFSZ and returns -EFBIG when nothing of it fits
+int vfs_fsize_limit(size_t offset, size_t *len)
+{
+    struct process *p = proc_current();
+    if (!p || !p->group) {
+        return 0;
+    }
+    uint64_t lim = proc_rlimit_cur(p->group, RLIMIT_FSIZE);
+    if (lim == PROC_RLIM_INFINITY || (uint64_t)offset + *len <= lim) {
+        return 0;
+    }
+    if ((uint64_t)offset >= lim) {
+        proc_send_thread_signal(p->tgid, p->pid, SIGXFSZ);
+        return -EFBIG;
+    }
+    *len = (size_t)(lim - offset);
+    return 0;
+}
+
 static ssize_t write_at(struct file *f, const void *buf, size_t len, size_t *offset, bool append)
 {
     struct vnode *vn = f->vnode;
@@ -2592,7 +2637,10 @@ static ssize_t write_at(struct file *f, const void *buf, size_t len, size_t *off
     if (append) {
         *offset = vn->size;
     }
-    ssize_t n = vn->ops->write(vn, *offset, buf, len, f->flags);
+    ssize_t n = vn->type == VNODE_FILE && len > 0 ? vfs_fsize_limit(*offset, &len) : 0;
+    if (n == 0) {
+        n = vn->ops->write(vn, *offset, buf, len, f->flags);
+    }
     if (n > 0) {
         cache_overlay(vn, *offset, (uint8_t *)(uintptr_t)buf, (size_t)n, true);
         *offset += (size_t)n;

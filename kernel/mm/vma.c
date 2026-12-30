@@ -25,6 +25,8 @@
 #define FAULT_AROUND 16UL
 // Internal fault return value indicating physical memory exhaustion (triggers victim selection).
 #define FAULT_OOM (-1)
+// Regions an address space may have, as Linux's default vm.max_map_count
+#define MAX_MAP_COUNT 65530
 
 struct vma {
     struct vma *next; // Sorted by address
@@ -36,6 +38,7 @@ struct vma {
     bool committed;  // Counted in committed_pages
     bool program;    // Part of an executable, which must not be written to meanwhile
     int8_t hugepage; // 0 = auto promote, 1 = MADV_HUGEPAGE, -1 = MADV_NOHUGEPAGE
+    bool locked;     // mlock(): kept resident, never reclaimed or swapped
     struct vnode *vn; // Referenced; NULL for private anonymous memory
     uint64_t offset;  // File position of `start`
     vaddr_t file_end; // Bytes from here on read as zero, not as file contents
@@ -60,6 +63,8 @@ struct mm {
     vaddr_t age_cursor;
     struct refault_cache recent;
     vaddr_t last_anon_va;
+    bool lock_future; // mlockall(MCL_FUTURE): new mappings are locked
+    size_t map_count; // Regions in `vmas`
     struct mm *list_next, *list_prev; // all_mms, for reclaiming mapped file pages
 };
 
@@ -444,6 +449,7 @@ static void insert_vma(struct mm *mm, struct vma *v)
     v->next = *pp;
     *pp = v;
     mm->mapped_pages += vma_pages(v);
+    mm->map_count++;
 }
 
 // Shared mappings that may write to their file, for F_SEAL_WRITE
@@ -497,6 +503,7 @@ static void split_at(struct mm *mm, vaddr_t at)
     v->end = at;
     tail->next = v->next;
     v->next = tail;
+    mm->map_count++;
 }
 
 static void unmap_locked(struct mm *mm, vaddr_t from, vaddr_t to)
@@ -513,6 +520,7 @@ static void unmap_locked(struct mm *mm, vaddr_t from, vaddr_t to)
         zap_range(mm, v->start, v->end);
         *pp = v->next;
         mm->mapped_pages -= vma_pages(v);
+        mm->map_count--;
         if (v->shared && v->vn) {
             vfs_sync_pages(v->vn);
         }
@@ -723,6 +731,9 @@ static int fault_file(struct mm *mm, struct vma *v, vaddr_t va, bool write, int 
     }
     if (wrote_exec && is_current(mm)) {
         smp_sync_instructions();
+    }
+    if (ret == 0 && !v->program) {
+        vfs_note_mapped_read(v->vn);
     }
     return ret;
 }
@@ -1419,7 +1430,9 @@ struct mm *mm_fork(struct mm *parent)
             ok = false;
             break;
         }
-        insert_vma(child, copy_vma(v));
+        struct vma *cv = copy_vma(v);
+        cv->locked = false; // Memory locks are not inherited
+        insert_vma(child, cv);
         vaddr_t va = v->start;
         while (va < v->end && ok) {
             vaddr_t hbase = va & ~(HUGE_PAGE_SIZE - 1);
@@ -1576,7 +1589,7 @@ size_t mm_unmap_file_pages(struct vnode *vn, size_t max)
         paddr_t batch[64];
         size_t n = 0;
         for (struct vma *v = mm->vmas; v && done + n < max; v = v->next) {
-            if (v->vn != vn) {
+            if (v->vn != vn || v->locked) {
                 continue;
             }
             vaddr_t va = v->start;
@@ -1659,6 +1672,153 @@ int mm_rlimit(struct mm *mm, int resource, const uint64_t *new_lim, uint64_t *ol
     return err;
 }
 
+static bool page_range(vaddr_t addr, size_t *len);
+static bool covered(struct mm *mm, vaddr_t from, vaddr_t to);
+
+// Pages in locked regions
+static size_t locked_pages(const struct mm *mm)
+{
+    size_t n = 0;
+    for (const struct vma *v = mm->vmas; v; v = v->next) {
+        if (v->locked) {
+            n += vma_pages(v);
+        }
+    }
+    return n;
+}
+
+// Whether `extra` more locked pages stay within RLIMIT_MEMLOCK. Root is not limited.
+static bool memlock_ok(const struct mm *mm, size_t extra)
+{
+    struct proc_group *g = proc_current()->group;
+    uint64_t lim = g->rlim[RLIMIT_MEMLOCK][0];
+    if (g->euid == 0 || lim == PROC_RLIM_INFINITY) {
+        return true;
+    }
+    return locked_pages(mm) + extra <= lim / PAGE_SIZE;
+}
+
+// Fault in the pages of locked regions in [from, to) while memory is plentiful. A page that
+// cannot be brought in now is faulted in on first access and then stays.
+static void populate_locked(struct mm *mm, vaddr_t from, vaddr_t to)
+{
+    for (struct vma *v = mm->vmas; v; v = v->next) {
+        if (!v->locked || v->end <= from || v->start >= to || !(v->prot & PROT_READ)) {
+            continue;
+        }
+        vaddr_t va = v->start > from ? v->start : from;
+        vaddr_t end = v->end < to ? v->end : to;
+        for (; va < end; va += PAGE_SIZE) {
+            if (!pmm_free_pages_at_least(2 * USER_RESERVE_PAGES + 256)) {
+                return;
+            }
+            uint64_t *l1e = pte_l1_walk(mm->root_pt, va, false);
+            if (l1e && l1_is_huge(*l1e)) {
+                continue;
+            }
+            uint64_t *pte = l1e && *l1e ? pte_walk(mm->root_pt, va, false) : NULL;
+            if (pte && pte_valid(*pte)) {
+                continue;
+            }
+            int code = 0;
+            (void)fault_locked(mm, va, PROT_READ, &code);
+        }
+    }
+}
+
+long mm_mlock(struct mm *mm, vaddr_t addr, size_t len, bool lock)
+{
+    vaddr_t start = addr & ~(PAGE_SIZE - 1);
+    len += addr - start;
+    if (!page_range(start, &len)) {
+        return -ENOMEM;
+    }
+    mutex_lock(&mm->lock);
+    long ret = 0;
+    vaddr_t end = start + len;
+    if (!covered(mm, start, end)) {
+        ret = -ENOMEM;
+    } else if (lock) {
+        struct proc_group *g = proc_current()->group;
+        size_t extra = 0;
+        for (struct vma *v = mm->vmas; v; v = v->next) {
+            if (!v->locked && v->start < end && start < v->end) {
+                vaddr_t s = v->start > start ? v->start : start;
+                vaddr_t e = v->end < end ? v->end : end;
+                extra += (e - s) / PAGE_SIZE;
+            }
+        }
+        if (g->euid != 0 && g->rlim[RLIMIT_MEMLOCK][0] == 0) {
+            ret = -EPERM;
+        } else if (!memlock_ok(mm, extra)) {
+            ret = -ENOMEM;
+        }
+    }
+    if (ret == 0 && len) {
+        split_at(mm, start);
+        split_at(mm, end);
+        for (struct vma *v = mm->vmas; v; v = v->next) {
+            if (v->start >= start && v->end <= end) {
+                v->locked = lock;
+            }
+        }
+        if (lock) {
+            populate_locked(mm, start, end);
+        }
+    }
+    mutex_unlock(&mm->lock);
+    return ret;
+}
+
+long mm_mlockall(struct mm *mm, int flags)
+{
+    if (!(flags & (MCL_CURRENT | MCL_FUTURE)) || (flags & ~(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT))) {
+        return -EINVAL;
+    }
+    struct proc_group *g = proc_current()->group;
+    if (g->euid != 0 && g->rlim[RLIMIT_MEMLOCK][0] == 0) {
+        return -EPERM;
+    }
+    mutex_lock(&mm->lock);
+    long ret = 0;
+    if (flags & MCL_CURRENT) {
+        size_t extra = 0;
+        for (struct vma *v = mm->vmas; v; v = v->next) {
+            if (!v->locked && v->start != USER_SIGTRAMP_VA) {
+                extra += vma_pages(v);
+            }
+        }
+        if (!memlock_ok(mm, extra)) {
+            ret = -ENOMEM;
+        } else {
+            for (struct vma *v = mm->vmas; v; v = v->next) {
+                if (v->start != USER_SIGTRAMP_VA) {
+                    v->locked = true;
+                }
+            }
+            if (!(flags & MCL_ONFAULT)) {
+                populate_locked(mm, 0, USER_STACK_TOP + PAGE_SIZE);
+            }
+        }
+    }
+    if (ret == 0) {
+        mm->lock_future = (flags & MCL_FUTURE) != 0;
+    }
+    mutex_unlock(&mm->lock);
+    return ret;
+}
+
+long mm_munlockall(struct mm *mm)
+{
+    mutex_lock(&mm->lock);
+    for (struct vma *v = mm->vmas; v; v = v->next) {
+        v->locked = false;
+    }
+    mm->lock_future = false;
+    mutex_unlock(&mm->lock);
+    return 0;
+}
+
 static bool as_limit_ok(const struct mm *mm, size_t extra_pages)
 {
     if (mm->rlim_as_cur == ~0UL) {
@@ -1699,6 +1859,7 @@ static int map_locked(struct mm *mm, const struct vma *tmpl)
         }
     }
     count_writer(v, 1);
+    v->locked = mm->lock_future;
     insert_vma(mm, v);
     return 0;
 }
@@ -1790,6 +1951,10 @@ long mm_mmap(struct mm *mm, vaddr_t addr, size_t len, int prot, int flags, struc
     if (ret > 0) {
         if (!as_limit_ok(mm, len / PAGE_SIZE)) {
             ret = -ENOMEM;
+        } else if (mm->map_count >= MAX_MAP_COUNT) {
+            ret = -ENOMEM; // Too many regions
+        } else if (mm->lock_future && !memlock_ok(mm, len / PAGE_SIZE)) {
+            ret = -EAGAIN; // mlockall(MCL_FUTURE) could not lock the new mapping
         } else {
             v.start = (vaddr_t)ret;
             v.end = v.start + len;
@@ -2109,6 +2274,7 @@ long mm_mremap(struct mm *mm, vaddr_t addr, size_t old_len, size_t new_len, int 
                     }
                     *pp = v->next;
                     mm->mapped_pages -= vma_pages(v);
+                    mm->map_count--;
                     v->start = to;
                     v->end = to + new_len;
                     insert_vma(mm, v);
@@ -2127,13 +2293,19 @@ long mm_mremap(struct mm *mm, vaddr_t addr, size_t old_len, size_t new_len, int 
     return ret;
 }
 
-long mm_msync(struct mm *mm, vaddr_t addr, size_t len)
+long mm_msync(struct mm *mm, vaddr_t addr, size_t len, int flags)
 {
-    if (!page_range(addr, &len)) {
+    if (!page_range(addr, &len) || (flags & ~(MS_ASYNC | MS_INVALIDATE | MS_SYNC)) ||
+        (flags & (MS_ASYNC | MS_SYNC)) == (MS_ASYNC | MS_SYNC)) {
         return -EINVAL;
     }
     mutex_lock(&mm->lock);
     long ret = covered(mm, addr, addr + len) ? 0 : -ENOMEM;
+    for (struct vma *v = mm->vmas; v && ret == 0 && (flags & MS_INVALIDATE); v = v->next) {
+        if (v->locked && v->start < addr + len && addr < v->end) {
+            ret = -EBUSY; // Locked pages cannot be invalidated
+        }
+    }
     for (struct vma *v = mm->vmas; v && ret == 0; v = v->next) {
         if (v->shared && v->vn && v->start < addr + len && addr < v->end) {
             vfs_sync_pages(v->vn);
@@ -2412,7 +2584,7 @@ static size_t reclaim_anon_one_mm(struct mm *mm, size_t max, bool prefer_disk,
     vaddr_t resume = 0;
 
     for (struct vma *v = mm->vmas; v && done + n < max && failed < max; v = v->next) {
-        if (v->vn || v->shared || v->prot == PROT_NONE || v->start == USER_SIGTRAMP_VA) {
+        if (v->vn || v->shared || v->prot == PROT_NONE || v->start == USER_SIGTRAMP_VA || v->locked) {
             continue;
         }
         if (v->end <= cursor) continue;

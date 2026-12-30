@@ -13,6 +13,19 @@
 #define PROC_MAX          4096 // Processes and threads, a guard against fork bombs
 #define PROC_MAX_FDS      4096 // Hard limit of RLIMIT_NOFILE
 #define PROC_NOFILE_SOFT  1024 // Default soft limit, FD_SETSIZE for select()
+#define PROC_RLIMITS      16   // RLIMIT_* resources, as in Linux
+#define RLIMIT_CPU 0
+#define RLIMIT_FSIZE 1
+#define RLIMIT_DATA 2
+#define RLIMIT_STACK 3
+#define RLIMIT_CORE 4
+#define RLIMIT_NPROC 6
+#define RLIMIT_NOFILE 7
+#define RLIMIT_MEMLOCK 8
+#define RLIMIT_AS 9
+#define RLIMIT_SIGPENDING 11
+#define RLIMIT_MSGQUEUE 12
+#define PROC_RLIM_INFINITY (~0UL)
 #define PROC_FDS_INITIAL  64   // Descriptor tables start this large and double
 #define PROC_ARG_MAX      131072UL // Total size of argument and environment strings
 #define PROC_MAX_ARGS     4096     // Entries in each of argv and envp
@@ -65,6 +78,8 @@
 #define SIGTTIN     21
 #define SIGTTOU     22
 #define SIGURG      23
+#define SIGXCPU     24
+#define SIGXFSZ     25
 #define SIGVTALRM   26
 #define SIGPROF     27
 #define SIGWINCH    28
@@ -248,6 +263,10 @@ struct proc_group {
     uint8_t *fd_flags;
     int fd_cap;
     uint64_t nofile_cur, nofile_max; // RLIMIT_NOFILE
+    // getrlimit()/setrlimit() for the other resources ([0] soft, [1] hard), except RLIMIT_DATA and
+    // RLIMIT_AS, which the address space keeps. Inherited by fork() and kept across execve().
+    // Enforced: RLIMIT_FSIZE and RLIMIT_NPROC; the rest are kept only.
+    uint64_t rlim[PROC_RLIMITS][2];
     struct proc_sigaction sigactions[NSIG];
 };
 
@@ -577,6 +596,9 @@ int proc_fd_alloc(struct process *p, struct file *f);
 bool proc_fd_available(struct process *p); // A descriptor is free at the moment
 // RLIMIT_NOFILE of the current process; new limits may be NULL.
 int proc_nofile_limit(const uint64_t *new_lim, uint64_t *old_lim);
+// getrlimit()/setrlimit() of process group `g` for a resource in its rlim table; either may be NULL
+int proc_rlimit(struct proc_group *g, int resource, const uint64_t *new_lim, uint64_t *old_lim);
+uint64_t proc_rlimit_cur(const struct proc_group *g, int resource); // The soft limit
 // Read or replace the 16-byte process name (comm) under the process lock.
 void proc_get_comm(struct process *p, char name[16]);
 void proc_set_comm(struct process *p, const char name[16]);

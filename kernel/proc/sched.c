@@ -371,11 +371,40 @@ static struct process *pick_locked(uint64_t h)
     struct runq *rq = &runqs[h];
     struct process *best = NULL;
     bool fair_waiting = false;
-    for (struct process *q = rq->head; q; q = q->rq_next) {
+    // One pass over the queue (and the running ordinary thread) gathers what the choice needs:
+    // the real-time candidate, the bands present and pickable, and each band's weighted virtual
+    // runtime, so that a long queue is walked twice in all rather than once per question.
+    unsigned pickable_bands = 0, present = 0, seen = 0;
+    int64_t band_sum[QOS_BANDS] = {0};
+    uint64_t band_total[QOS_BANDS] = {0};
+    uint64_t band_least[QOS_BANDS] = {0};
+    struct process *cur = fair_current(h);
+    for (struct process *q = rq->head;; q = q->rq_next) {
+        struct process *e = q ? q : cur;
+        if (!e) {
+            break;
+        }
+        if (fair(e)) {
+            int b = band_of(e);
+            uint64_t w = weight_of(e);
+            present |= 1U << b;
+            band_sum[b] += vdiff(e->vruntime, rq->min_vruntime[b]) * (int64_t)w;
+            band_total[b] += w;
+            if (!(seen & (1U << b)) || vdiff(e->vruntime, band_least[b]) < 0) {
+                band_least[b] = e->vruntime;
+            }
+            seen |= 1U << b;
+        }
+        if (!q) {
+            break;
+        }
         if (!pickable(q, h)) {
             continue;
         }
-        fair_waiting |= fair(q);
+        if (fair(q)) {
+            fair_waiting = true;
+            pickable_bands |= 1U << band_of(q);
+        }
         if (q->rt_priority > (best ? best->rt_priority : 0)) {
             best = q; // The first of the highest priority
         }
@@ -388,16 +417,10 @@ static struct process *pick_locked(uint64_t h)
     }
     // The band: of those with a thread that may run here now, the eligible one (its virtual
     // runtime at most the bands' average) with the earliest band deadline
-    unsigned pickable_bands = 0;
-    for (struct process *q = rq->head; q; q = q->rq_next) {
-        if (pickable(q, h) && fair(q)) {
-            pickable_bands |= 1U << band_of(q);
-        }
-    }
     if (!pickable_bands) {
         return NULL;
     }
-    uint64_t bv = avg_band_vruntime(h, bands_present(h, NULL));
+    uint64_t bv = avg_band_vruntime(h, present);
     int band = -1;
     int least_band = -1;
     for (int b = QOS_BANDS - 1; b >= 0; b--) { // Ties go to the more important band
@@ -415,7 +438,14 @@ static struct process *pick_locked(uint64_t h)
         }
     }
     band = band >= 0 ? band : least_band;
-    uint64_t v = avg_vruntime(h, band, NULL);
+    // The band's weighted average V, as avg_vruntime() computes it
+    uint64_t v = rq->min_vruntime[band];
+    if (seen & (1U << band)) {
+        v += (uint64_t)(band_sum[band] / (int64_t)band_total[band]);
+        if (vdiff(band_least[band], rq->min_vruntime[band]) > 0) {
+            rq->min_vruntime[band] = band_least[band];
+        }
+    }
     struct process *least = NULL;
     for (struct process *q = rq->head; q; q = q->rq_next) {
         if (!pickable(q, h) || !fair(q) || band_of(q) != band) {
@@ -571,7 +601,7 @@ static bool steal_locked(uint64_t h, int want)
 #define WAITQ_BUCKETS 256
 
 static struct process *waitq_head[WAITQ_BUCKETS], *waitq_tail[WAITQ_BUCKETS];
-static struct process *timed_head;
+static struct process *timed_head, *timed_tail; // Sorted by wake_time, earliest first
 
 static unsigned waitq_hash(uint64_t chan)
 {
@@ -615,15 +645,27 @@ static void waitq_remove(struct process *p)
     p->wq_bucket = 0;
 }
 
+// Insert in deadline order. The search starts at the latest deadline, where most new ones go,
+// so that the tick needs to look only at the front of the list.
 static void timed_add(struct process *p)
 {
     p->timed = true;
-    p->tm_prev = NULL;
-    p->tm_next = timed_head;
-    if (timed_head) {
-        timed_head->tm_prev = p;
+    struct process *before = timed_tail;
+    while (before && before->wake_time > p->wake_time) {
+        before = before->tm_prev;
     }
-    timed_head = p;
+    p->tm_prev = before;
+    p->tm_next = before ? before->tm_next : timed_head;
+    if (p->tm_next) {
+        p->tm_next->tm_prev = p;
+    } else {
+        timed_tail = p;
+    }
+    if (before) {
+        before->tm_next = p;
+    } else {
+        timed_head = p;
+    }
 }
 
 static void timed_remove(struct process *p)
@@ -638,9 +680,20 @@ static void timed_remove(struct process *p)
     }
     if (p->tm_next) {
         p->tm_next->tm_prev = p->tm_prev;
+    } else {
+        timed_tail = p->tm_prev;
     }
     p->tm_next = p->tm_prev = NULL;
     p->timed = false;
+}
+
+// A sleeper's deadline changed (the clock was set): move it to its new place.
+void sched_retime_locked(struct process *p)
+{
+    if (p->timed) {
+        timed_remove(p);
+        timed_add(p);
+    }
 }
 
 // The sleepers on `chan`, oldest first: `q` must not be used after it is woken, so take `next`
@@ -1343,8 +1396,11 @@ void proc_tick(void)
         }
         if (now >= p->wake_time) {
             sched_wake_locked(p, -ETIMEDOUT);
-        } else if (p->wake_time < next) {
-            next = p->wake_time;
+        } else {
+            if (p->wake_time < next) {
+                next = p->wake_time;
+            }
+            break; // The rest wake later
         }
     }
     __atomic_store_n(&next_deadline, next, __ATOMIC_RELAXED);
@@ -1521,6 +1577,22 @@ long proc_futex_wait(vaddr_t uaddr, uint32_t expected, uint64_t deadline)
     }
 }
 
+// The waiter on `key` that a wake-up of one thread goes to: the highest real-time priority, and
+// the longest waiting among equals, as Linux does. Waiters of other policies count as priority 0.
+static struct process *best_waiter_locked(uint64_t key)
+{
+    struct process *best = NULL;
+    int best_prio = -1;
+    for_each_waiter(q, next, key) {
+        int prio = (q->policy == SCHED_FIFO || q->policy == SCHED_RR) ? q->rt_priority : 0;
+        if (prio > best_prio) {
+            best = q;
+            best_prio = prio;
+        }
+    }
+    return best;
+}
+
 long proc_futex_requeue(vaddr_t uaddr, vaddr_t uaddr2, int max_wake, int max_requeue)
 {
     struct mm *mm = proc_current()->group->mm;
@@ -1532,6 +1604,12 @@ long proc_futex_requeue(vaddr_t uaddr, vaddr_t uaddr2, int max_wake, int max_req
     long woken = 0;
     long moved = 0;
     spin_lock(&proc_lock);
+    // A few wake-ups go by priority. Waking everyone leaves the order to the scheduler.
+    if (max_wake <= 8) {
+        for (struct process *p; woken < max_wake && (p = best_waiter_locked(key)) != NULL; woken++) {
+            sched_wake_locked(p, 0);
+        }
+    }
     for_each_waiter(p, next, key) {
         if (woken < max_wake) {
             sched_wake_locked(p, 0);

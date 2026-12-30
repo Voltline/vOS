@@ -22,6 +22,7 @@ int sched_wakeup_locked(uint64_t chan); // Returns how many it woke
 int sched_handoff_locked(uint64_t chan);
 void sched_wakeup_io_locked(const void *chan);
 void sched_deadline_locked(uint64_t deadline); // Interrupt at `deadline` at the latest
+void sched_retime_locked(struct process *p);      // A sleeper's deadline changed
 int sched_sleep_locked(uint64_t chan, uint64_t deadline, bool intr);
 
 void arch_fp_save(uint64_t *fp);
