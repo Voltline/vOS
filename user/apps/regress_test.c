@@ -1,6 +1,7 @@
 // FILE: user/apps/regress_test.c
 // Regression checks for bugs found by the 2026-12-26 syscall fuzzing and stress tests, and the
-// 2026-12-28 network stress tests: each case is the report's reproducer, shrunk. Run as root (for the real-time cases).
+// 2026-12-28 network stress tests and the 2026-12-30 Unix socket, terminal and file lock tests: each
+// case is the report's reproducer, shrunk. Run as root (for the real-time cases).
 
 #define _GNU_SOURCE
 #include <errno.h>
@@ -18,6 +19,7 @@
 #include <poll.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/time.h>
@@ -682,6 +684,287 @@ static void test_udp_large(void)
     close(b);
 }
 
+// Opening /dev/pts/N while its master closed could free the terminal twice: the path walk found
+// the slave before the close and took its reference after it.
+static volatile int pty_race_stop;
+static char pty_race_name[64] = "/dev/pts/0";
+static void *pty_race_opener(void *arg)
+{
+    (void)arg;
+    char name[64];
+    while (!pty_race_stop) {
+        memcpy(name, pty_race_name, sizeof(name));
+        int s = open(name, O_RDWR | O_NOCTTY | O_NONBLOCK);
+        if (s >= 0) {
+            close(s);
+        }
+    }
+    return NULL;
+}
+
+static void test_pty_open_close(void)
+{
+    pthread_t th[3];
+    for (int i = 0; i < 3; i++) {
+        pthread_create(&th[i], NULL, pty_race_opener, NULL);
+    }
+    double end = now() + 10;
+    long pairs = 0;
+    while (now() < end) {
+        int m = posix_openpt(O_RDWR | O_NOCTTY);
+        if (m < 0) {
+            continue;
+        }
+        grantpt(m);
+        unlockpt(m);
+        ptsname_r(m, pty_race_name, sizeof(pty_race_name));
+        close(m);
+        pairs++;
+    }
+    pty_race_stop = 1;
+    for (int i = 0; i < 3; i++) {
+        pthread_join(th[i], NULL);
+    }
+    CHECK(pairs > 0);
+}
+
+// One user could take every pseudo-terminal; the last ones are kept for root.
+static void test_pty_reserve(void)
+{
+    int p[2];
+    CHECK(pipe(p) == 0);
+    pid_t c = fork();
+    if (c == 0) {
+        if (setgid(1000) != 0 || setuid(1000) != 0) {
+            _exit(2);
+        }
+        struct rlimit rl = {4096, 4096};
+        setrlimit(RLIMIT_NOFILE, &rl);
+        int n = 0;
+        while (posix_openpt(O_RDWR | O_NOCTTY) >= 0) {
+            n++;
+        }
+        if (write(p[1], &n, sizeof(n)) != sizeof(n)) {
+            _exit(3);
+        }
+        pause();
+        _exit(0);
+    }
+    int n = -1;
+    CHECK(read(p[0], &n, sizeof(n)) == sizeof(n));
+    printf("  uid 1000 opened %d terminals\n", n);
+    CHECK(n > 0 && n <= 256 - 32);
+    int m = posix_openpt(O_RDWR | O_NOCTTY);
+    CHECK(m >= 0); // Root still gets one
+    if (m >= 0) {
+        close(m);
+    }
+    kill(c, SIGKILL);
+    waitpid(c, NULL, 0);
+    close(p[0]);
+    close(p[1]);
+}
+
+// A POSIX lock taken through an O_CLOEXEC descriptor stayed after exec(), and after the exit,
+// held by a process that was gone.
+static int lock_probe(const char *path)
+{
+    int fd = open(path, O_RDWR);
+    struct flock fl = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+    int r = fcntl(fd, F_GETLK, &fl);
+    close(fd);
+    return r == 0 ? fl.l_type : -1;
+}
+
+static void test_lock_exec(void)
+{
+    const char *path = "/tmp/regress.lockexec";
+    int p[2];
+    CHECK(pipe(p) == 0);
+    pid_t c = fork();
+    if (c == 0) {
+        int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+        struct flock fl = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+        if (fd < 0 || fcntl(fd, F_SETLK, &fl) != 0) {
+            _exit(2);
+        }
+        close(p[0]);
+        dup2(p[1], 0); // The exec'd sleep keeps the pipe, so the parent knows it is running
+        execl("/bin/sleep", "sleep", "2", (char *)NULL);
+        _exit(3);
+    }
+    close(p[1]);
+    usleep(700000); // sleep is running, with no descriptor for the file
+    CHECK(lock_probe(path) == F_UNLCK);
+    waitpid(c, NULL, 0);
+    CHECK(lock_probe(path) == F_UNLCK);
+    close(p[0]);
+}
+
+// Two processes taking two locks crosswise both waited forever; one gets EDEADLK.
+static void test_lock_deadlock(void)
+{
+    int fd = open("/tmp/regress.deadlk", O_RDWR | O_CREAT, 0666);
+    int p[2];
+    CHECK(pipe(p) == 0);
+    pid_t c = fork();
+    if (c == 0) {
+        struct flock a = {.l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 100, .l_len = 1};
+        fcntl(fd, F_SETLKW, &a);
+        if (write(p[1], "x", 1) < 0) {
+            _exit(4);
+        }
+        usleep(300000);
+        alarm(5);
+        struct flock b = {.l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 0, .l_len = 1};
+        int r = fcntl(fd, F_SETLKW, &b);
+        _exit(r == 0 ? 0 : errno == EDEADLK ? 1 : 2);
+    }
+    struct flock b = {.l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 0, .l_len = 1};
+    CHECK(fcntl(fd, F_SETLKW, &b) == 0);
+    char x;
+    CHECK(read(p[0], &x, 1) == 1);
+    alarm(5);
+    struct flock a = {.l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 100, .l_len = 1};
+    int r = fcntl(fd, F_SETLKW, &a);
+    int e = errno;
+    if (r != 0) {
+        struct flock u = {.l_type = F_UNLCK, .l_whence = SEEK_SET};
+        fcntl(fd, F_SETLK, &u); // Let the child have its lock
+    }
+    int st;
+    waitpid(c, &st, 0);
+    alarm(0);
+    int child = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    CHECK((r != 0 && e == EDEADLK && child == 0) || (r == 0 && child == 1));
+    close(fd);
+    close(p[0]);
+    close(p[1]);
+}
+
+// A user could queue datagrams until the kernel ran out of memory; it now gets ENOBUFS at a
+// share of it, and descriptors in flight stop at RLIMIT_NOFILE.
+static int unix_inflight_check(void)
+{
+    // Descriptors in flight stop at the soft RLIMIT_NOFILE
+    struct rlimit rl;
+    getrlimit(RLIMIT_NOFILE, &rl);
+    struct rlimit low = {64, rl.rlim_max};
+    setrlimit(RLIMIT_NOFILE, &low);
+    int sp[2], pp[2];
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sp) != 0 || pipe(pp) != 0) {
+        return 13;
+    }
+    int fds[16];
+    for (int i = 0; i < 16; i++) {
+        fds[i] = pp[0];
+    }
+    int sent = 0, e = 0;
+    for (int k = 0; k < 10; k++) {
+        char cbuf[CMSG_SPACE(sizeof(fds))];
+        struct iovec iov = {"x", 1};
+        struct msghdr mh = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = cbuf, .msg_controllen = sizeof(cbuf)};
+        struct cmsghdr *cm = CMSG_FIRSTHDR(&mh);
+        cm->cmsg_level = SOL_SOCKET;
+        cm->cmsg_type = SCM_RIGHTS;
+        cm->cmsg_len = CMSG_LEN(sizeof(fds));
+        memcpy(CMSG_DATA(cm), fds, sizeof(fds));
+        if (sendmsg(sp[0], &mh, MSG_DONTWAIT) < 0) {
+            e = errno;
+            break;
+        }
+        sent += 16;
+    }
+    printf("  %d descriptors in flight with RLIMIT_NOFILE 64, then errno %d\n", sent, e);
+    close(sp[0]);
+    close(sp[1]);
+    close(pp[0]);
+    close(pp[1]);
+    setrlimit(RLIMIT_NOFILE, &rl);
+    return sent <= 64 && e == ETOOMANYREFS ? 0 : 15;
+}
+
+static void test_unix_limits(void)
+{
+    pid_t c = fork();
+    if (c == 0) {
+        if (setgid(1000) != 0 || setuid(1000) != 0) {
+            _exit(10);
+        }
+        int r = unix_inflight_check();
+        if (r != 0) {
+            _exit(r);
+        }
+        static char buf[4096];
+        int big = 1 << 20, err = 0;
+        long bytes = 0;
+        while (err != ENOBUFS) {
+            int sp[2];
+            if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sp) != 0) {
+                _exit(11);
+            }
+            setsockopt(sp[0], SOL_SOCKET, SO_SNDBUF, &big, sizeof(big));
+            while (send(sp[0], buf, sizeof(buf), MSG_DONTWAIT) == (ssize_t)sizeof(buf)) {
+                bytes += (long)sizeof(buf);
+            }
+            err = errno;
+        }
+        long ram = sysconf(_SC_PHYS_PAGES) * sysconf(_SC_PAGESIZE);
+        printf("  uid 1000 queued %ld KiB before ENOBUFS (memory %ld KiB)\n", bytes / 1024, ram / 1024);
+        _exit(bytes > ram / 8 ? 12 : 0);
+    }
+    int st;
+    waitpid(c, &st, 0);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+}
+
+// With descriptors in flight anywhere, every system call on any Unix socket ran the collector
+// over all of them: unrelated round trips took hundreds of milliseconds.
+static void test_unix_gc_cost(void)
+{
+    int keep[2], pp[2];
+    CHECK(socketpair(AF_UNIX, SOCK_DGRAM, 0, keep) == 0 && pipe(pp) == 0);
+    int big = 1 << 20;
+    setsockopt(keep[0], SOL_SOCKET, SO_SNDBUF, &big, sizeof(big));
+    int fds[253];
+    for (int i = 0; i < 253; i++) {
+        fds[i] = pp[0];
+    }
+    long sent = 0;
+    while (sent < 20000) {
+        char cbuf[CMSG_SPACE(sizeof(fds))];
+        struct iovec iov = {"x", 1};
+        struct msghdr mh = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = cbuf, .msg_controllen = sizeof(cbuf)};
+        struct cmsghdr *cm = CMSG_FIRSTHDR(&mh);
+        cm->cmsg_level = SOL_SOCKET;
+        cm->cmsg_type = SCM_RIGHTS;
+        cm->cmsg_len = CMSG_LEN(sizeof(fds));
+        memcpy(CMSG_DATA(cm), fds, sizeof(fds));
+        if (sendmsg(keep[0], &mh, MSG_DONTWAIT) < 0) {
+            break;
+        }
+        sent += 253;
+    }
+    CHECK(sent >= 20000);
+    int sp[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+    double worst = 0, sum = 0;
+    for (int i = 0; i < 50; i++) {
+        double t = now();
+        char ch = 'x';
+        CHECK(write(sp[0], &ch, 1) == 1 && read(sp[1], &ch, 1) == 1);
+        double d = now() - t;
+        sum += d;
+        worst = d > worst ? d : worst;
+    }
+    printf("  %ld descriptors in flight: write+read mean %.2f ms, worst %.1f ms\n", sent, sum * 1000 / 50, worst * 1000);
+    CHECK(sum / 50 < 0.005);
+    int fds2[] = {keep[0], keep[1], pp[0], pp[1], sp[0], sp[1]};
+    for (size_t i = 0; i < sizeof(fds2) / sizeof(fds2[0]); i++) {
+        close(fds2[i]);
+    }
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -696,6 +979,9 @@ int main(int argc, char **argv)
         {"reap", test_reap_killed_threads, false},
         {"reclaim_mapped", test_reclaim_mapped, false},
         {"connect_backlog", test_connect_backlog, false}, {"udp_large", test_udp_large, false},
+        {"pty_open_close", test_pty_open_close, false}, {"lock_exec", test_lock_exec, false},
+        {"lock_deadlock", test_lock_deadlock, false}, {"unix_gc_cost", test_unix_gc_cost, false},
+        {"pty_reserve", test_pty_reserve, true}, {"unix_limits", test_unix_limits, true},
         {"inversion", test_inversion, true},     {"rt_throttle", test_rt_throttle, true},
     };
     for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
