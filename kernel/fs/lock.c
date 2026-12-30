@@ -23,15 +23,36 @@ struct file_lock {
     uint64_t end;      // Inclusive
 };
 
-static struct spinlock locks_lock = SPINLOCK_INIT("file_locks");
+// Lists are guarded by one of LOCK_BUCKETS spin locks, picked by the vnode, so that locks on
+// different files do not wait for each other. Waiters sleep on their vnode's list and are woken
+// only when a lock on that vnode goes away or shrinks, not when one is added.
+#define LOCK_BUCKETS 64
+static struct spinlock buckets[LOCK_BUCKETS] = {[0 ... LOCK_BUCKETS - 1] = SPINLOCK_INIT("file_locks")};
+static uint32_t bucket_waiters[LOCK_BUCKETS]; // POSIX waiters on the bucket's vnodes, under its lock
+
+static unsigned bucket_index(const struct vnode *vn)
+{
+    uintptr_t a = (uintptr_t)vn;
+    return (unsigned)((a >> 4) ^ (a >> 10) ^ (a >> 16)) & (LOCK_BUCKETS - 1);
+}
+
+static const void *wait_chan(struct vnode *vn)
+{
+    return &vn->locks;
+}
 
 // POSIX lock owners waiting in F_SETLKW, so that a wait that would close a cycle fails with
-// EDEADLK instead of sleeping forever. Each entry lives on its waiter's stack.
+// EDEADLK instead of sleeping forever. Each entry lives on its waiter's stack and records the
+// owner of the lock it waits for; the entry is cleared when that vnode's locks change, as Linux
+// clears fl_blocker, so a waiter about to retry is not taken for one still blocked. Lock order:
+// a bucket, then waiters_lock.
 struct lock_waiter {
     struct lock_waiter *next;
     struct vnode *vn;
-    const struct file_lock *want;
+    const void *owner;
+    const void *blocker; // Owner of the POSIX lock it waits for, or NULL
 };
+static struct spinlock waiters_lock = SPINLOCK_INIT("file_lock_wait");
 static struct lock_waiter *waiters = NULL;
 #define DEADLOCK_DEPTH 10 // As in Linux: longer chains are not followed
 
@@ -58,6 +79,21 @@ static void insert(struct vnode *vn, const struct file_lock *tmpl, uint64_t star
     vn->locks = l;
 }
 
+// A lock on vn went away or shrank: the waiters there try again. Bucket lock held.
+static void wake_waiters(struct vnode *vn)
+{
+    if (bucket_waiters[bucket_index(vn)] != 0) {
+        spin_lock(&waiters_lock);
+        for (struct lock_waiter *w = waiters; w; w = w->next) {
+            if (w->vn == vn) {
+                w->blocker = NULL;
+            }
+        }
+        spin_unlock(&waiters_lock);
+    }
+    proc_wakeup(wait_chan(vn));
+}
+
 // Replace whatever the owner holds in the range with `want` (or nothing for F_UNLCK).
 static void apply(struct vnode *vn, const struct file_lock *want)
 {
@@ -74,6 +110,7 @@ static void apply(struct vnode *vn, const struct file_lock *want)
             pp = &l->next;
         }
     }
+    bool changed = removed != NULL;
     while (removed) {
         struct file_lock *l = removed;
         removed = l->next;
@@ -88,7 +125,9 @@ static void apply(struct vnode *vn, const struct file_lock *want)
     if (want->type != F_UNLCK) {
         insert(vn, want, want->start, want->end, want->type);
     }
-    proc_wakeup(&locks_lock);
+    if (changed) {
+        wake_waiters(vn);
+    }
 }
 
 static bool is_posix(const struct file_lock *l)
@@ -97,21 +136,19 @@ static bool is_posix(const struct file_lock *l)
 }
 
 // Would `want`, blocked by `l`, wait for itself? Follows the owners of the blocking locks through
-// what they are waiting for. Only POSIX locks take part, as in Linux.
+// what they are waiting for. Only POSIX locks take part, as in Linux. waiters_lock held.
 static bool would_deadlock(const struct file_lock *want, const struct file_lock *l)
 {
-    for (int depth = 0; l && is_posix(l) && depth < DEADLOCK_DEPTH; depth++) {
-        if (l->owner == want->owner) {
+    const void *owner = is_posix(l) ? l->owner : NULL;
+    for (int depth = 0; owner && depth < DEADLOCK_DEPTH; depth++) {
+        if (owner == want->owner) {
             return true;
         }
         const struct lock_waiter *w = waiters;
-        while (w && w->want->owner != l->owner) {
+        while (w && (w->owner != owner || !w->blocker)) {
             w = w->next;
         }
-        if (!w) {
-            return false;
-        }
-        l = find_conflict(w->vn, w->want);
+        owner = w ? w->blocker : NULL;
     }
     return false;
 }
@@ -119,36 +156,53 @@ static bool would_deadlock(const struct file_lock *want, const struct file_lock 
 static long acquire(struct vnode *vn, const struct file_lock *want, bool wait)
 {
     long ret = 0;
-    struct lock_waiter self = {.vn = vn, .want = want};
-    spin_lock(&locks_lock);
+    struct spinlock *lk = &buckets[bucket_index(vn)];
+    uint32_t *nwait = &bucket_waiters[bucket_index(vn)];
+    struct lock_waiter self = {.vn = vn, .owner = want->owner};
+    bool listed = false;
+    spin_lock(lk);
     const struct file_lock *l;
     while (want->type != F_UNLCK && (l = find_conflict(vn, want))) {
         if (!wait) {
             ret = -EAGAIN;
             break;
         }
-        if (is_posix(want) && would_deadlock(want, l)) {
-            ret = -EDEADLK;
+        if (is_posix(want)) {
+            spin_lock(&waiters_lock);
+            if (would_deadlock(want, l)) {
+                spin_unlock(&waiters_lock);
+                ret = -EDEADLK;
+                break;
+            }
+            self.blocker = is_posix(l) ? l->owner : NULL;
+            if (!listed) {
+                self.next = waiters;
+                waiters = &self;
+                listed = true;
+                (*nwait)++;
+            }
+            spin_unlock(&waiters_lock);
+        }
+        if (proc_sleep(wait_chan(vn), lk, 0, true) != 0) {
+            ret = -ERESTARTSYS;
             break;
         }
-        self.next = waiters;
-        waiters = &self;
-        int err = proc_sleep(&locks_lock, &locks_lock, 0, true);
+    }
+    if (listed) {
+        spin_lock(&waiters_lock);
         for (struct lock_waiter **pp = &waiters; *pp; pp = &(*pp)->next) {
             if (*pp == &self) {
                 *pp = self.next;
                 break;
             }
         }
-        if (err != 0) {
-            ret = -ERESTARTSYS;
-            break;
-        }
+        spin_unlock(&waiters_lock);
+        (*nwait)--;
     }
     if (ret == 0) {
         apply(vn, want);
     }
-    spin_unlock(&locks_lock);
+    spin_unlock(lk);
     return ret;
 }
 
@@ -186,7 +240,8 @@ long lock_fcntl(struct file *f, struct linux_flock *fl, bool ofd, bool get, bool
     if (!get) {
         return acquire(f->vnode, &want, wait);
     }
-    spin_lock(&locks_lock);
+    struct spinlock *lk = &buckets[bucket_index(f->vnode)];
+    spin_lock(lk);
     const struct file_lock *l = find_conflict(f->vnode, &want);
     if (l) {
         *fl = (struct linux_flock){
@@ -199,7 +254,7 @@ long lock_fcntl(struct file *f, struct linux_flock *fl, bool ofd, bool get, bool
     } else {
         fl->l_type = F_UNLCK;
     }
-    spin_unlock(&locks_lock);
+    spin_unlock(lk);
     return 0;
 }
 
@@ -224,7 +279,8 @@ long lock_flock(struct file *f, int op)
 
 static void release_owner(struct vnode *vn, const void *owner)
 {
-    spin_lock(&locks_lock);
+    struct spinlock *lk = &buckets[bucket_index(vn)];
+    spin_lock(lk);
     struct file_lock **pp = &vn->locks;
     bool any = false;
     while (*pp) {
@@ -238,9 +294,9 @@ static void release_owner(struct vnode *vn, const void *owner)
         }
     }
     if (any) {
-        proc_wakeup(&locks_lock);
+        wake_waiters(vn);
     }
-    spin_unlock(&locks_lock);
+    spin_unlock(lk);
 }
 
 void lock_release_process(struct vnode *vn, const void *group)
