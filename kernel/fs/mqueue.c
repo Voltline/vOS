@@ -348,7 +348,7 @@ long mq_notify_kernel(int fd, vaddr_t sev_va)
     if (sev_va && sev.notify != SIGEV_SIGNAL && sev.notify != SIGEV_NONE) {
         return -EINVAL; // SIGEV_THREAD needs netlink sockets, which vOS does not have
     }
-    if (sev_va && sev.notify == SIGEV_SIGNAL && (sev.signo <= 0 || sev.signo >= NSIG)) {
+    if (sev_va && sev.notify == SIGEV_SIGNAL && (sev.signo < 0 || sev.signo >= NSIG)) { // 0: no signal, as on Linux
         return -EINVAL;
     }
     int me = proc_current()->tgid;
@@ -463,4 +463,16 @@ static void mq_release(struct vnode *vn)
     kfree(q);
 }
 
-static const struct vnode_ops mq_ops = {.read = mq_read, .poll = mq_poll, .release = mq_release};
+// Closing a descriptor of the queue removes the closing process's notification request.
+static void mq_close(struct vnode *vn)
+{
+    struct mqueue *q = mq_of(vn);
+    struct process *p = proc_current();
+    spin_lock(&proc_lock);
+    if (p && q->notify_pid == p->tgid) {
+        q->notify_pid = 0;
+    }
+    spin_unlock(&proc_lock);
+}
+
+static const struct vnode_ops mq_ops = {.read = mq_read, .poll = mq_poll, .close = mq_close, .release = mq_release};

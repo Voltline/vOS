@@ -393,6 +393,10 @@ static long sys_truncate(vaddr_t path_va, int64_t length)
     int err = get_vnode_at(AT_FDCWD, path_va, 0, &vn);
     if (err == 0) {
         err = vn->type == VNODE_DIR ? -EISDIR : vfs_access(vn, W_OK, true);
+        size_t none = 0;
+        if (err == 0 && (size_t)length > vn->size) {
+            err = vfs_fsize_limit((size_t)length, &none);
+        }
         if (err == 0) {
             err = vfs_truncate(vn, (size_t)length);
         }
@@ -410,6 +414,13 @@ static long sys_ftruncate(int fd, int64_t length)
     }
     if (length < 0 || (f->flags & O_ACCMODE) == O_RDONLY) {
         return -EINVAL;
+    }
+    size_t none = 0;
+    if ((size_t)length > f->vnode->size && f->vnode->type == VNODE_FILE) {
+        err = vfs_fsize_limit((size_t)length, &none);
+        if (err) {
+            return err;
+        }
     }
     return vfs_truncate(f->vnode, (size_t)length);
 }
@@ -441,6 +452,11 @@ static long sys_fallocate(int fd, int mode, int64_t offset, int64_t len)
     }
     uint64_t end = (uint64_t)offset + (uint64_t)len;
     if (end > f->vnode->size) {
+        size_t none = 0;
+        err = vfs_fsize_limit((size_t)end, &none);
+        if (err) {
+            return err;
+        }
         return vfs_truncate(f->vnode, (size_t)end);
     }
     return 0;
@@ -2609,14 +2625,16 @@ static long sys_prlimit64(int pid, int resource, vaddr_t new_va, vaddr_t old_va)
         }
         return 0;
     }
-    if (resource == 3) { // RLIMIT_STACK
-        lim[0] = lim[1] = USER_STACK_SIZE;
-    } else if (resource == 6) { // RLIMIT_NPROC
-        lim[0] = lim[1] = PROC_MAX;
-    } else if (resource == 11) { // RLIMIT_SIGPENDING
-        lim[0] = lim[1] = SIGQUEUE_MAX;
+    // The rest are kept in the process group's table (some are only kept, see proc.h)
+    uint64_t new_lim[2];
+    if (new_va && !copy_from_user(cur->root_pt, new_lim, new_va, sizeof(new_lim))) {
+        return -EFAULT;
     }
-    if (old_va != 0 && !copy_to_user(proc_current()->root_pt, old_va, lim, sizeof(lim))) {
+    int err = proc_rlimit(cur->group, resource, new_va ? new_lim : NULL, lim);
+    if (err) {
+        return err;
+    }
+    if (old_va != 0 && !copy_to_user(cur->root_pt, old_va, lim, sizeof(lim))) {
         return -EFAULT;
     }
     return 0;
@@ -3431,13 +3449,17 @@ void syscall_dispatch(struct trap_frame *f)
         ret = mm_mremap(proc_current()->group->mm, (vaddr_t)a0, (size_t)a1, (size_t)a2, (int)a3);
         break;
     case SYS_msync:
-        ret = mm_msync(proc_current()->group->mm, (vaddr_t)a0, (size_t)a1);
+        ret = mm_msync(proc_current()->group->mm, (vaddr_t)a0, (size_t)a1, (int)a2);
         break;
     case SYS_mlock:
     case SYS_munlock:
+        ret = mm_mlock(proc_current()->group->mm, (vaddr_t)a0, (size_t)a1, sysno == SYS_mlock);
+        break;
     case SYS_mlockall:
+        ret = mm_mlockall(proc_current()->group->mm, (int)a0);
+        break;
     case SYS_munlockall:
-        ret = 0; // Pages are never swapped out
+        ret = mm_munlockall(proc_current()->group->mm);
         break;
     case SYS_clone: {
         uint64_t flags = a0;

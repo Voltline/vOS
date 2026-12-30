@@ -362,6 +362,7 @@ int vfs_truncate(struct vnode *vn, size_t new_size);
 // of the file, and fails only if not even the first could be read.
 int vfs_get_pages(struct vnode *vn, size_t index, size_t count, paddr_t *out);
 void vfs_mark_page_dirty(struct vnode *vn, size_t index);
+void vfs_note_mapped_read(struct vnode *vn);
 void vfs_sync_pages(struct vnode *vn);
 int vfs_fsync(struct vnode *vn);
 void vfs_sync_all(void);
@@ -378,6 +379,7 @@ struct file *vfs_dup(struct file *f);
 struct file *vfs_tryget(struct file *f); // A new reference, or NULL if the last one is gone
 ssize_t vfs_read(struct file *f, void *buf, size_t len);
 ssize_t vfs_write(struct file *f, const void *buf, size_t len);
+int vfs_fsize_limit(size_t offset, size_t *len); // RLIMIT_FSIZE: shortens *len, or -EFBIG and SIGXFSZ
 ssize_t vfs_pread(struct file *f, void *buf, size_t len, size_t offset);
 ssize_t vfs_pwrite(struct file *f, const void *buf, size_t len, size_t offset);
 int64_t vfs_lseek(struct file *f, int64_t offset, int whence);

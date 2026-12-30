@@ -100,6 +100,12 @@ struct file;
 #define MAP_ANONYMOUS       0x20
 #define MAP_FIXED_NOREPLACE 0x100000
 #define MAP_POPULATE        0x8000
+#define MS_ASYNC            1
+#define MS_INVALIDATE       2
+#define MS_SYNC             4
+#define MCL_CURRENT         1
+#define MCL_FUTURE          2
+#define MCL_ONFAULT         4
 
 // Arch-neutral swap/compressed PTE encoding: bit 0 (PTE_V/DESC_VALID) is 0 and bit 58 is 1.
 // Neither RISC-V Sv39 nor AArch64 VA39 sets bit 58 on valid or resident PROT_NONE entries.
@@ -170,7 +176,10 @@ long mm_mmap(struct mm *mm, vaddr_t addr, size_t len, int prot, int flags, struc
 long mm_munmap(struct mm *mm, vaddr_t addr, size_t len);
 long mm_mprotect(struct mm *mm, vaddr_t addr, size_t len, int prot);
 long mm_mremap(struct mm *mm, vaddr_t addr, size_t old_len, size_t new_len, int flags);
-long mm_msync(struct mm *mm, vaddr_t addr, size_t len);
+long mm_msync(struct mm *mm, vaddr_t addr, size_t len, int flags);
+long mm_mlock(struct mm *mm, vaddr_t addr, size_t len, bool lock);
+long mm_mlockall(struct mm *mm, int flags);
+long mm_munlockall(struct mm *mm);
 long mm_madvise(struct mm *mm, vaddr_t addr, size_t len, int advice);
 vaddr_t mm_brk(struct mm *mm, vaddr_t new_brk);
 // Port messages (kernel/proc/port.c): take private anonymous pages copy-on-write, and map them
