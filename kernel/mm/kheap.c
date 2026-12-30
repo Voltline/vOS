@@ -7,8 +7,9 @@
 // allocation looks only at free blocks of about the right size, not at every live one.
 //
 // The heap grows in chunks of pages. A block never merges across the start of a chunk, so once
-// everything in a chunk is freed, the chunk is one free block again and its pages go back to the
-// page allocator, as long as the heap keeps KHEAP_KEEP_BYTES free for the next allocations.
+// everything in a chunk is freed, the chunk is one free block again. When more than
+// KHEAP_TRIM_BYTES of the heap is free, such chunks go back to the page allocator until
+// KHEAP_KEEP_BYTES is left, so that a buffer allocated and freed in a loop keeps its chunk.
 
 #include "kasan.h"
 #include "kernel.h"
@@ -19,7 +20,8 @@
 #define KHEAP_MAGIC       0x764f534845415021UL // "vOSHEAP!"
 #define KHEAP_INIT_PAGES  16UL                 // 64 KiB initial pool
 #define KHEAP_MIN_SPLIT   32UL
-#define KHEAP_KEEP_BYTES  (256UL * 1024UL) // Free heap kept back instead of returned
+#define KHEAP_KEEP_BYTES  (256UL * 1024UL)  // Free heap kept back when trimming
+#define KHEAP_TRIM_BYTES  (1024UL * 1024UL) // Free heap that starts a trim
 
 #define KHEAP_STATE_ALLOC 0
 #define KHEAP_STATE_FREE  1
@@ -46,6 +48,9 @@ static struct heap_block *bins[KHEAP_BINS];
 static uint64_t bin_map; // Bit b: bins[b] is not empty
 static size_t free_bytes; // Payload bytes of all free blocks
 static size_t heap_pages; // Pages the heap holds now
+// A trim that finds free memory but no whole chunk raises this, so that the frees after it do
+// not each scan again; allocations bring it back down.
+static size_t trim_at = 1024UL * 1024UL;
 
 static unsigned bin_of(size_t size)
 {
@@ -153,6 +158,7 @@ void kheap_init(void)
     bin_map = 0;
     free_bytes = 0;
     heap_pages = 0;
+    trim_at = KHEAP_TRIM_BYTES;
     memset(bins, 0, sizeof(bins));
 #ifdef CONFIG_KASAN
     q_head = 0;
@@ -212,6 +218,10 @@ void *kmalloc(size_t size)
                 }
                 cur->free = KHEAP_STATE_ALLOC;
                 cur->req_size = req;
+                if (trim_at > KHEAP_TRIM_BYTES && free_bytes + KHEAP_TRIM_BYTES / 4 < trim_at) {
+                    trim_at = free_bytes + KHEAP_TRIM_BYTES / 4 > KHEAP_TRIM_BYTES ? free_bytes + KHEAP_TRIM_BYTES / 4
+                                                                                     : KHEAP_TRIM_BYTES;
+                }
                 void *ret = (void *)(cur + 1);
                 kasan_poison_range(cur, sizeof(*cur), KASAN_POISON_LEFT);
                 kasan_unpoison_range(ret, req);
@@ -247,12 +257,11 @@ static bool blocks_adjacent(struct heap_block *a, struct heap_block *b)
     return !b->chunk_start && (uint8_t *)(a + 1) + a->size == (uint8_t *)b;
 }
 
-// A free block that is a whole chunk: give its pages back if enough else stays free
+// Give a free block's pages back if it is a whole chunk
 static void release_chunk_locked(struct heap_block *blk)
 {
     size_t bytes = sizeof(struct heap_block) + blk->size;
-    if (!blk->chunk_start || (blk->next && !blk->next->chunk_start) || bytes % PAGE_SIZE != 0 ||
-        free_bytes < blk->size + KHEAP_KEEP_BYTES) {
+    if (!blk->chunk_start || (blk->next && !blk->next->chunk_start) || bytes % PAGE_SIZE != 0) {
         return;
     }
     free_remove(blk);
@@ -270,6 +279,20 @@ static void release_chunk_locked(struct heap_block *blk)
     heap_pages -= bytes / PAGE_SIZE;
     kasan_unpoison_range(blk, bytes);
     free_pages((paddr_t)(uintptr_t)blk, bytes / PAGE_SIZE);
+}
+
+// Return whole free chunks until KHEAP_KEEP_BYTES is left. A chunk is at least KHEAP_INIT_PAGES,
+// so only the bins of blocks that large can hold one.
+static void trim_locked(void)
+{
+    for (unsigned b = KHEAP_BINS - 1; b >= bin_of(KHEAP_INIT_PAGES * PAGE_SIZE - sizeof(struct heap_block)); b--) {
+        struct heap_block *cur = bins[b];
+        while (cur && free_bytes > KHEAP_KEEP_BYTES + cur->size) {
+            struct heap_block *next = cur->fnext;
+            release_chunk_locked(cur);
+            cur = next;
+        }
+    }
 }
 
 size_t kheap_pages(void)
@@ -309,7 +332,11 @@ static void free_block_locked(struct heap_block *blk)
         blk = prev;
     }
     free_insert(blk);
-    release_chunk_locked(blk);
+    if (free_bytes > trim_at) {
+        trim_locked();
+        trim_at = free_bytes + KHEAP_TRIM_BYTES / 4 > KHEAP_TRIM_BYTES ? free_bytes + KHEAP_TRIM_BYTES / 4
+                                                                         : KHEAP_TRIM_BYTES;
+    }
 }
 
 void kfree(void *ptr)
