@@ -16,7 +16,7 @@ LLD_BIN="${VOS_LLD}"
 RESOURCE_INC="$("${LLVM_BIN}/clang" -print-resource-dir)/include"
 BUILTINS="${SYSROOT_USR}/lib/libclang_rt.builtins.a"
 TARGET=("${VOS_TARGET_FLAGS[@]}")
-MUSL_SRC="${WORK_DIR}/musl-1.2.5"
+MUSL_SRC="${WORK_DIR}/musl-${VOS_MUSL_VERSION}"
 MUSL_BUILD="${WORK_DIR}/musl-shared-build"
 [ "${VOS_ARCH}" = riscv64 ] || MUSL_BUILD="${WORK_DIR}/musl-shared-build-${VOS_TAG}"
 
@@ -36,17 +36,21 @@ for f in mulsc3 muldc3 multc3 divsc3 divdc3 divtc3; do
 done
 "${VOS_AR}" rcs "${EXTRA}/libcomplex.a" "${EXTRA}"/*.o
 
-# ===== musl libc.so =====
-if [ ! -f "${OUT}/libc.so" ]; then
+# ===== musl libc.so ===== (again when the musl version or vOS's musl patches change)
+MUSL_ID="$(vos_musl_id)"
+if [ ! -f "${OUT}/libc.so" ] || [ "$(cat "${OUT}/.vos-musl-id" 2>/dev/null)" != "${MUSL_ID}" ]; then
+    rm -rf "${MUSL_BUILD}"
+    mkdir -p "${MUSL_BUILD}"
     (
         cd "${MUSL_BUILD}"
         [ -f config.mak ] || "${MUSL_SRC}/configure" --target="${VOS_ARCH}-linux-musl" --prefix=/usr \
             --enable-shared --disable-static \
             CC="${LLVM_BIN}/clang ${TARGET[*]} -fuse-ld=${LLD_BIN}" AR="${VOS_AR}" \
-            RANLIB="${VOS_RANLIB}" CFLAGS="-O2 -fno-stack-protector" LIBCC="${EXTRA}/libcomplex.a ${BUILTINS}"
+            RANLIB="${VOS_RANLIB}" CFLAGS="${VOS_MUSL_CFLAGS}" LIBCC="${EXTRA}/libcomplex.a ${BUILTINS}"
         make -j8 lib/libc.so
         cp lib/libc.so "${OUT}/libc.so"
     )
+    printf '%s\n' "${MUSL_ID}" > "${OUT}/.vos-musl-id"
 fi
 
 # ===== libc++.so.1 ===== (again when build_libcxx.sh changes how the runtime is built)

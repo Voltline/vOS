@@ -40,7 +40,8 @@ fi
 
 BUILTINS_DIR="${CRT_REPO}/compiler-rt/lib/builtins"
 
-# Core RV64 quad-precision (IEEE 754 binary128 / long double) and 128-bit integer builtins
+# Core RV64 quad-precision (IEEE 754 binary128 / long double) and 128-bit integer builtins, and
+# complex multiplication and division, which C code with _Complex operands calls
 SRCS=(
     ${VOS_ARCH/riscv64/riscv}/fp_mode.c
     addtf3.c subtf3.c multf3.c divtf3.c comparetf2.c
@@ -51,6 +52,7 @@ SRCS=(
     ashlti3.c ashrti3.c lshrti3.c
     multi3.c divti3.c udivti3.c modti3.c umodti3.c udivmodti4.c
     clzdi2.c ctzdi2.c popcountdi2.c bswapdi2.c bswapsi2.c
+    mulsc3.c muldc3.c multc3.c divsc3.c divdc3.c divtc3.c
 )
 # __clear_cache(), for code written at run time: AArch64 does the cache maintenance in user mode
 if [ "${VOS_ARCH}" = "aarch64" ]; then

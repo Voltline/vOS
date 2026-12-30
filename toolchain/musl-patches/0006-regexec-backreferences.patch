@@ -1,0 +1,63 @@
+regexec: correct back-references when backtracking
+
+A back-reference was compared at the wrong position, and backtracking did
+not restore the position adjustment it had saved, so some matches with
+back-references failed or matched the wrong text.
+
+diff -ruN a/src/regex/regexec.c b/src/regex/regexec.c
+--- a/src/regex/regexec.c
++++ b/src/regex/regexec.c
+@@ -577,6 +577,7 @@
+       assert(stack->prev);						      \
+       pos = stack->item.pos;						      \
+       str_byte = stack->item.str_byte;					      \
++      pos_add_next = str_byte - (const char *)string - pos;		      \
+       state = stack->item.state;					      \
+       next_c = stack->item.next_c;					      \
+       for (i = 0; i < tnfa->num_tags; i++)				      \
+@@ -782,8 +783,10 @@
+ 	  eo = pmatch[bt].rm_eo;
+ 	  bt_len = eo - so;
+ 
+-	  result = strncmp((const char*)string + so, str_byte - 1,
+-				 (size_t)bt_len);
++	  /* The current character starts at byte offset pos; it may be
++	     longer than one byte. */
++	  result = strncmp((const char*)string + so,
++			   (const char*)string + pos, (size_t)bt_len);
+ 
+ 	  if (result == 0)
+ 	    {
+@@ -799,8 +802,8 @@
+ 
+ 	      /* Advance in input string and resync `prev_c', `next_c'
+ 		 and pos. */
+-	      str_byte += bt_len - 1;
+-	      pos += bt_len - 1;
++	      str_byte = (const char*)string + pos + bt_len;
++	      pos += bt_len - pos_add_next;
+ 	      GET_NEXT_WCHAR();
+ 	    }
+ 	  else
+@@ -883,9 +886,10 @@
+ 	    }
+ 	  else if (match_eo < 0)
+ 	    {
+-	      /* Try starting from a later position in the input string. */
+-	      /* Check for end of string. */
+-	      if (next_c == L'\0')
++	      /* Try starting from a later position in the input string,
++		 unless this attempt started at its end.  The attempt may
++		 have read up to the end, so check where it started. */
++	      if (next_c_start == L'\0')
+ 		    {
+ 		      break;
+ 		    }
+@@ -894,6 +898,7 @@
+ 	      mbstate = mbstate_start;
+ #endif /* TRE_MBSTATE */
+ 	      str_byte = str_byte_start;
++	      pos_add_next = str_byte - (const char *)string - pos_start;
+ 	      goto retry;
+ 	    }
+ 	  else

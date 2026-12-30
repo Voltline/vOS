@@ -1,0 +1,84 @@
+Process scheduling (_POSIX_PRIORITY_SCHEDULING) through the kernel's system calls,
+which vOS implements: sched_setscheduler, sched_getscheduler, sched_getparam and
+sched_setparam act on the thread whose ID is pid, as on Linux, in place of failing
+with ENOSYS. sched_setscheduler returns the former policy, as POSIX says.
+
+diff -ruN a/include/unistd.h b/include/unistd.h
+--- a/include/unistd.h
++++ b/include/unistd.h
+@@ -242,6 +242,7 @@
+ #define _POSIX_THREAD_ATTR_STACKADDR _POSIX_VERSION
+ #define _POSIX_THREAD_ATTR_STACKSIZE _POSIX_VERSION
+ #define _POSIX_THREAD_PRIORITY_SCHEDULING _POSIX_VERSION
++#define _POSIX_PRIORITY_SCHEDULING _POSIX_VERSION
+ #define _POSIX_THREAD_CPUTIME   _POSIX_VERSION
+ #define _POSIX_TIMERS           _POSIX_VERSION
+ #define _POSIX_TIMEOUTS         _POSIX_VERSION
+diff -ruN a/src/conf/sysconf.c b/src/conf/sysconf.c
+--- a/src/conf/sysconf.c
++++ b/src/conf/sysconf.c
+@@ -38,7 +38,7 @@
+ 		[_SC_JOB_CONTROL] = 1,
+ 		[_SC_SAVED_IDS] = 1,
+ 		[_SC_REALTIME_SIGNALS] = VER,
+-		[_SC_PRIORITY_SCHEDULING] = -1,
++		[_SC_PRIORITY_SCHEDULING] = VER,
+ 		[_SC_TIMERS] = VER,
+ 		[_SC_ASYNCHRONOUS_IO] = VER,
+ 		[_SC_PRIORITIZED_IO] = -1,
+diff -ruN a/src/sched/sched_getparam.c b/src/sched/sched_getparam.c
+--- a/src/sched/sched_getparam.c
++++ b/src/sched/sched_getparam.c
+@@ -1,8 +1,7 @@
+ #include <sched.h>
+-#include <errno.h>
+ #include "syscall.h"
+ 
+ int sched_getparam(pid_t pid, struct sched_param *param)
+ {
+-	return __syscall_ret(-ENOSYS);
++	return syscall(SYS_sched_getparam, pid, param);
+ }
+diff -ruN a/src/sched/sched_getscheduler.c b/src/sched/sched_getscheduler.c
+--- a/src/sched/sched_getscheduler.c
++++ b/src/sched/sched_getscheduler.c
+@@ -1,8 +1,7 @@
+ #include <sched.h>
+-#include <errno.h>
+ #include "syscall.h"
+ 
+ int sched_getscheduler(pid_t pid)
+ {
+-	return __syscall_ret(-ENOSYS);
++	return syscall(SYS_sched_getscheduler, pid);
+ }
+diff -ruN a/src/sched/sched_setparam.c b/src/sched/sched_setparam.c
+--- a/src/sched/sched_setparam.c
++++ b/src/sched/sched_setparam.c
+@@ -1,8 +1,7 @@
+ #include <sched.h>
+-#include <errno.h>
+ #include "syscall.h"
+ 
+ int sched_setparam(pid_t pid, const struct sched_param *param)
+ {
+-	return __syscall_ret(-ENOSYS);
++	return syscall(SYS_sched_setparam, pid, param);
+ }
+diff -ruN a/src/sched/sched_setscheduler.c b/src/sched/sched_setscheduler.c
+--- a/src/sched/sched_setscheduler.c
++++ b/src/sched/sched_setscheduler.c
+@@ -2,7 +2,12 @@
+ #include <errno.h>
+ #include "syscall.h"
+ 
++/* vOS: the policy of the thread whose ID is pid (the main thread of the
++ * process pid), as on Linux. POSIX has it return the former policy. */
+ int sched_setscheduler(pid_t pid, int sched, const struct sched_param *param)
+ {
+-	return __syscall_ret(-ENOSYS);
++	int old = __syscall(SYS_sched_getscheduler, pid);
++	if (old < 0) return __syscall_ret(old);
++	int r = __syscall(SYS_sched_setscheduler, pid, sched, param);
++	return r < 0 ? __syscall_ret(r) : old;
+ }

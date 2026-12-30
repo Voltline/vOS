@@ -1,0 +1,44 @@
+pthread_attr_setschedpolicy, pthread_attr_setschedparam: reject invalid values
+
+An unknown policy fails with EINVAL, and so does a priority outside the
+range of the policy already in the attributes, as glibc does. Before,
+both were stored and the error came only from pthread_create.
+
+diff -ruN a/src/thread/pthread_attr_setschedparam.c b/src/thread/pthread_attr_setschedparam.c
+--- a/src/thread/pthread_attr_setschedparam.c
++++ b/src/thread/pthread_attr_setschedparam.c
+@@ -1,7 +1,14 @@
++#include <sched.h>
+ #include "pthread_impl.h"
+ 
+ int pthread_attr_setschedparam(pthread_attr_t *restrict a, const struct sched_param *restrict param)
+ {
++	/* The priority has to fit the policy already in the attributes. */
++	int min = sched_get_priority_min(a->_a_policy);
++	int max = sched_get_priority_max(a->_a_policy);
++	if (min >= 0 && max >= 0 &&
++	    (param->sched_priority < min || param->sched_priority > max))
++		return EINVAL;
+ 	a->_a_prio = param->sched_priority;
+ 	return 0;
+ }
+diff -ruN a/src/thread/pthread_attr_setschedpolicy.c b/src/thread/pthread_attr_setschedpolicy.c
+--- a/src/thread/pthread_attr_setschedpolicy.c
++++ b/src/thread/pthread_attr_setschedpolicy.c
+@@ -2,6 +2,14 @@
+ 
+ int pthread_attr_setschedpolicy(pthread_attr_t *a, int policy)
+ {
+-	a->_a_policy = policy;
+-	return 0;
++	switch (policy) {
++	case SCHED_OTHER:
++	case SCHED_FIFO:
++	case SCHED_RR:
++	case SCHED_BATCH:
++	case SCHED_IDLE:
++		a->_a_policy = policy;
++		return 0;
++	}
++	return EINVAL;
+ }

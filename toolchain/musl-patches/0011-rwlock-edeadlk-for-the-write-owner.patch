@@ -1,0 +1,68 @@
+pthread_rwlock: fail with EDEADLK when the writer locks again
+
+A second pthread_rwlock_wrlock or pthread_rwlock_rdlock by the thread
+that holds the lock for writing waited forever. The write owner's thread
+id is now kept in a spare word of the lock and checked before waiting.
+
+diff -ruN a/src/internal/pthread_impl.h b/src/internal/pthread_impl.h
+--- a/src/internal/pthread_impl.h
++++ b/src/internal/pthread_impl.h
+@@ -99,6 +99,7 @@
+ #define _rw_lock __u.__vi[0]
+ #define _rw_waiters __u.__vi[1]
+ #define _rw_shared __u.__i[2]
++#define _rw_owner __u.__vi[3]
+ #define _b_lock __u.__vi[0]
+ #define _b_waiters __u.__vi[1]
+ #define _b_limit __u.__i[2]
+diff -ruN a/src/thread/pthread_rwlock_timedrdlock.c b/src/thread/pthread_rwlock_timedrdlock.c
+--- a/src/thread/pthread_rwlock_timedrdlock.c
++++ b/src/thread/pthread_rwlock_timedrdlock.c
+@@ -6,6 +6,9 @@
+ 
+ 	r = pthread_rwlock_tryrdlock(rw);
+ 	if (r != EBUSY) return r;
++	if ((rw->_rw_lock & 0x7fffffff) == 0x7fffffff
++	    && rw->_rw_owner == __pthread_self()->tid)
++		return EDEADLK;
+ 	
+ 	int spins = 100;
+ 	while (spins-- && rw->_rw_lock && !rw->_rw_waiters) a_spin();
+diff -ruN a/src/thread/pthread_rwlock_timedwrlock.c b/src/thread/pthread_rwlock_timedwrlock.c
+--- a/src/thread/pthread_rwlock_timedwrlock.c
++++ b/src/thread/pthread_rwlock_timedwrlock.c
+@@ -6,6 +6,9 @@
+ 	
+ 	r = pthread_rwlock_trywrlock(rw);
+ 	if (r != EBUSY) return r;
++	if ((rw->_rw_lock & 0x7fffffff) == 0x7fffffff
++	    && rw->_rw_owner == __pthread_self()->tid)
++		return EDEADLK;
+ 	
+ 	int spins = 100;
+ 	while (spins-- && rw->_rw_lock && !rw->_rw_waiters) a_spin();
+diff -ruN a/src/thread/pthread_rwlock_trywrlock.c b/src/thread/pthread_rwlock_trywrlock.c
+--- a/src/thread/pthread_rwlock_trywrlock.c
++++ b/src/thread/pthread_rwlock_trywrlock.c
+@@ -3,6 +3,9 @@
+ int __pthread_rwlock_trywrlock(pthread_rwlock_t *rw)
+ {
+ 	if (a_cas(&rw->_rw_lock, 0, 0x7fffffff)) return EBUSY;
++	/* Remembered so that a second lock by the same thread fails
++	 * with EDEADLK instead of waiting forever. */
++	rw->_rw_owner = __pthread_self()->tid;
+ 	return 0;
+ }
+ 
+diff -ruN a/src/thread/pthread_rwlock_unlock.c b/src/thread/pthread_rwlock_unlock.c
+--- a/src/thread/pthread_rwlock_unlock.c
++++ b/src/thread/pthread_rwlock_unlock.c
+@@ -4,6 +4,8 @@
+ {
+ 	int val, cnt, waiters, new, priv = rw->_rw_shared^128;
+ 
++	if ((rw->_rw_lock & 0x7fffffff) == 0x7fffffff) rw->_rw_owner = 0;
++
+ 	do {
+ 		val = rw->_rw_lock;
+ 		cnt = val & 0x7fffffff;

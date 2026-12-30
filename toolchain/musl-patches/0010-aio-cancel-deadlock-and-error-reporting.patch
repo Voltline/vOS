@@ -1,0 +1,262 @@
+aio: fix aio_cancel deadlocks and report request errors per POSIX
+
+- A worker waiting for sequenced operations sits in pthread_cond_wait on
+  q->lock. aio_cancel held q->lock while waiting for the cancelled worker,
+  and the worker's cond wait must take q->lock again before its cleanup
+  runs, so both waited forever. The cleanup also takes q->lock itself,
+  which deadlocked the worker against its own relocked mutex.
+  aio_cancel now drops the lock while waiting on the aiocb's error field,
+  and a cleanup handler around the cond wait drops the relocked mutex.
+- aio_cancel leaves operations whose I/O has started to complete and
+  returns AIO_NOTCANCELED for them; close still cancels them.
+- aio_read/aio_write on a bad descriptor report EBADF through the error
+  status of the request (with its signal, if any).
+- aio_read/aio_write reject an invalid aio_reqprio with EINVAL;
+  sysconf(_SC_AIO_PRIO_DELTA_MAX) is 20.
+- lio_listio rejects an invalid mode with EINVAL, fails a request with an
+  invalid opcode with EINVAL (so LIO_WAIT returns EIO), and does not wait
+  on LIO_NOP entries.
+
+diff -ruN a/src/aio/aio.c b/src/aio/aio.c
+--- a/src/aio/aio.c
++++ b/src/aio/aio.c
+@@ -8,6 +8,10 @@
+ #include <sys/auxv.h>
+ #include "syscall.h"
+ #include "atomic.h"
++
++/* Matches sysconf(_SC_AIO_PRIO_DELTA_MAX). Priorities are accepted
++ * but not used for ordering. */
++#define AIO_PRIO_DELTA_MAX 20
+ #include "pthread_impl.h"
+ #include "aio_impl.h"
+ 
+@@ -53,7 +57,7 @@
+ 	struct aio_thread *next, *prev;
+ 	struct aio_queue *q;
+ 	volatile int running;
+-	int err, op;
++	int err, op, started;
+ 	ssize_t ret;
+ };
+ 
+@@ -208,6 +212,12 @@
+ 	}
+ }
+ 
++static void unlock_queue(void *ctx)
++{
++	struct aio_queue *q = ctx;
++	pthread_mutex_unlock(&q->lock);
++}
++
+ static void *io_thread_func(void *ctx)
+ {
+ 	struct aio_thread at, *p;
+@@ -234,6 +244,7 @@
+ 	at.td = __pthread_self();
+ 	at.cb = cb;
+ 	at.prev = 0;
++	at.started = 0;
+ 	if ((at.next = q->head)) at.next->prev = &at;
+ 	q->head = &at;
+ 
+@@ -246,15 +257,22 @@
+ 
+ 	pthread_cleanup_push(cleanup, &at);
+ 
+-	/* Wait for sequenced operations. */
++	/* Wait for sequenced operations. If cancelled here, the cond
++	 * wait returns with q->lock held, but cleanup takes the lock
++	 * itself, so drop it first. */
+ 	if (op!=LIO_READ && (op!=LIO_WRITE || q->append)) {
++		pthread_cleanup_push(unlock_queue, q);
+ 		for (;;) {
+ 			for (p=at.next; p && p->op!=LIO_WRITE; p=p->next);
+ 			if (!p) break;
+ 			pthread_cond_wait(&q->cond, &q->lock);
+ 		}
++		pthread_cleanup_pop(0);
+ 	}
+ 
++	/* From here on aio_cancel leaves the operation to complete;
++	 * only close cancels it. */
++	at.started = 1;
+ 	pthread_mutex_unlock(&q->lock);
+ 
+ 	switch (op) {
+@@ -285,10 +303,38 @@
+ 	pthread_attr_t a;
+ 	sigset_t allmask, origmask;
+ 	pthread_t td;
+-	struct aio_queue *q = __aio_get_queue(cb->aio_fildes, 1);
+-	struct aio_args args = { .cb = cb, .op = op, .q = q };
++	struct aio_queue *q;
++	struct aio_args args = { .cb = cb, .op = op };
++
++	if ((op == LIO_READ || op == LIO_WRITE) &&
++	    (cb->aio_reqprio < 0 || cb->aio_reqprio > AIO_PRIO_DELTA_MAX)) {
++		errno = EINVAL;
++		return -1;
++	}
++
++	q = args.q = __aio_get_queue(cb->aio_fildes, 1);
+ 	sem_init(&args.sem, 0, 0);
+ 
++	/* A read or write on a bad descriptor is reported through the
++	 * error status of the operation, as most implementations do,
++	 * unless the notification would need a thread. */
++	if (!q && errno == EBADF && op != O_SYNC && op != O_DSYNC
++	    && cb->aio_sigevent.sigev_notify != SIGEV_THREAD) {
++		cb->__ret = -1;
++		cb->__err = EBADF;
++		if (cb->aio_sigevent.sigev_notify == SIGEV_SIGNAL) {
++			siginfo_t si = {
++				.si_signo = cb->aio_sigevent.sigev_signo,
++				.si_value = cb->aio_sigevent.sigev_value,
++				.si_code = SI_ASYNCIO,
++				.si_pid = getpid(),
++				.si_uid = getuid()
++			};
++			__syscall(SYS_rt_sigqueueinfo, si.si_pid, si.si_signo, &si);
++		}
++		return 0;
++	}
++
+ 	if (!q) {
+ 		if (errno != EBADF) errno = EAGAIN;
+ 		cb->__ret = -1;
+@@ -357,7 +403,7 @@
+ 	return cb->__err & 0x7fffffff;
+ }
+ 
+-int aio_cancel(int fd, struct aiocb *cb)
++static int do_cancel(int fd, struct aiocb *cb, int force)
+ {
+ 	sigset_t allmask, origmask;
+ 	int ret = AIO_ALLDONE;
+@@ -379,26 +425,52 @@
+ 		goto done;
+ 	}
+ 
++	/* Keep the queue alive while its lock is dropped below. */
++	q->ref++;
++again:
+ 	for (p = q->head; p; p = p->next) {
+-		if (cb && cb != p->cb) continue;
++		struct aiocb *c = p->cb;
++		if (cb && cb != c) continue;
++		if (p->started && !force) {
++			if (p->running) ret = AIO_NOTCANCELED;
++			continue;
++		}
+ 		/* Transition target from running to running-with-waiters */
+ 		if (a_cas(&p->running, 1, -1)) {
+ 			pthread_cancel(p->td);
+-			__wait(&p->running, 0, -1, 1);
+-			if (p->err == ECANCELED) ret = AIO_CANCELED;
++			/* A target waiting for sequenced operations sits in
++			 * pthread_cond_wait on q->lock and has to take that
++			 * lock again before its cleanup runs, so the lock
++			 * cannot be held while waiting. Wait on the aiocb's
++			 * error field instead, which the cleanup sets before
++			 * it takes the lock and which stays valid after the
++			 * worker thread exits. */
++			a_cas(&c->__err, EINPROGRESS, EINPROGRESS|0x80000000);
++			pthread_mutex_unlock(&q->lock);
++			for (int e; (e = c->__err) & 0x80000000; )
++				__wait(&c->__err, 0, e, 1);
++			if (c->__err == ECANCELED && ret != AIO_NOTCANCELED)
++				ret = AIO_CANCELED;
++			pthread_mutex_lock(&q->lock);
++			goto again;
+ 		}
+ 	}
+ 
+-	pthread_mutex_unlock(&q->lock);
++	__aio_unref_queue(q);
+ done:
+ 	pthread_sigmask(SIG_SETMASK, &origmask, 0);
+ 	return ret;
+ }
+ 
++int aio_cancel(int fd, struct aiocb *cb)
++{
++	return do_cancel(fd, cb, 0);
++}
++
+ int __aio_close(int fd)
+ {
+ 	a_barrier();
+-	if (aio_fd_cnt) aio_cancel(fd, 0);
++	if (aio_fd_cnt) do_cancel(fd, 0, 1);
+ 	return fd;
+ }
+ 
+diff -ruN a/src/aio/lio_listio.c b/src/aio/lio_listio.c
+--- a/src/aio/lio_listio.c
++++ b/src/aio/lio_listio.c
+@@ -71,7 +71,7 @@
+ 	int i, ret;
+ 	struct lio_state *st=0;
+ 
+-	if (cnt < 0) {
++	if (cnt < 0 || (mode != LIO_WAIT && mode != LIO_NOWAIT)) {
+ 		errno = EINVAL;
+ 		return -1;
+ 	}
+@@ -95,7 +95,13 @@
+ 		case LIO_WRITE:
+ 			ret = aio_write(cbs[i]);
+ 			break;
++		case LIO_NOP:
++			if (st) st->cbs[i] = 0;
++			continue;
+ 		default:
++			/* An invalid opcode fails that request alone. */
++			cbs[i]->__ret = -1;
++			cbs[i]->__err = EINVAL;
+ 			continue;
+ 		}
+ 		if (ret) {
+diff -ruN a/src/conf/sysconf.c b/src/conf/sysconf.c
+--- a/src/conf/sysconf.c
++++ b/src/conf/sysconf.c
+@@ -22,7 +22,6 @@
+ #define JT_DELAYTIMER_MAX JT(11)
+ #define JT_MINSIGSTKSZ JT(12)
+ #define JT_SIGSTKSZ JT(13)
+-#define JT_THREAD_STACK_MIN JT(14)
+ 
+ #define RLIM(x) (-32768|(RLIMIT_ ## x))
+ 
+@@ -54,7 +53,7 @@
+ 		[_SC_SHARED_MEMORY_OBJECTS] = VER,
+ 		[_SC_AIO_LISTIO_MAX] = -1,
+ 		[_SC_AIO_MAX] = -1,
+-		[_SC_AIO_PRIO_DELTA_MAX] = JT_ZERO, /* ?? */
++		[_SC_AIO_PRIO_DELTA_MAX] = 20,
+ 		[_SC_DELAYTIMER_MAX] = JT_DELAYTIMER_MAX,
+ 		[_SC_MQ_OPEN_MAX] = -1,
+ 		[_SC_MQ_PRIO_MAX] = JT_MQ_PRIO_MAX,
+@@ -89,7 +88,7 @@
+ 		[_SC_TTY_NAME_MAX] = TTY_NAME_MAX,
+ 		[_SC_THREAD_DESTRUCTOR_ITERATIONS] = PTHREAD_DESTRUCTOR_ITERATIONS,
+ 		[_SC_THREAD_KEYS_MAX] = PTHREAD_KEYS_MAX,
+-		[_SC_THREAD_STACK_MIN] = JT_THREAD_STACK_MIN,
++		[_SC_THREAD_STACK_MIN] = PTHREAD_STACK_MIN,
+ 		[_SC_THREAD_THREADS_MAX] = -1,
+ 		[_SC_THREAD_ATTR_STACKADDR] = VER,
+ 		[_SC_THREAD_ATTR_STACKSIZE] = VER,
+@@ -232,11 +231,6 @@
+ 		if (values[name] == JT_SIGSTKSZ)
+ 			val += SIGSTKSZ - MINSIGSTKSZ;
+ 		return val;
+-	case JT_THREAD_STACK_MIN & 255:
+-		/* A whole page: thread stacks are mapped in pages, and a
+-		 * program that rounds a stack size down to pages must not
+-		 * end up below the minimum */
+-		return (PTHREAD_STACK_MIN + PAGE_SIZE - 1) & -PAGE_SIZE;
+ 	case JT_ZERO & 255:
+ 		return 0;
+ 	}

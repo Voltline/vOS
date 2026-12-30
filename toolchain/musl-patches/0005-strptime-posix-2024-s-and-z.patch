@@ -1,0 +1,68 @@
+strptime: %s and %z as POSIX.1-2024 specifies them
+
+- %s reads seconds since the epoch and fills the fields in local time.
+- %z takes +hh, +hhmm and +hh:mm offsets.
+
+diff -ruN a/src/time/strptime.c b/src/time/strptime.c
+--- a/src/time/strptime.c
++++ b/src/time/strptime.c
+@@ -1,4 +1,5 @@
+ #include <stdlib.h>
++#include <limits.h>
+ #include <langinfo.h>
+ #include <time.h>
+ #include <ctype.h>
+@@ -130,13 +131,24 @@
+ 			s = strptime(s, "%H:%M", tm);
+ 			if (!s) return 0;
+ 			break;
+-		case 's':
+-			/* Parse only. Effect on tm is unspecified
+-			 * and presently no effect is implemented.. */
+-			if (*s == '-') s++;
++		case 's': {
++			/* POSIX-2024: seconds since the Epoch, broken
++			 * down as if by localtime() */
++			long long secs = 0;
++			int sneg = 0;
++			time_t t;
++			if (*s == '-') sneg = 1, s++;
++			else if (*s == '+') s++;
+ 			if (!isdigit(*s)) return 0;
+-			while (isdigit(*s)) s++;
++			while (isdigit(*s)) {
++				if (secs > (LLONG_MAX - 9) / 10) return 0;
++				secs = secs * 10 + (*s++ - '0');
++			}
++			if (sneg) secs = -secs;
++			t = secs;
++			if (t != secs || !localtime_r(&t, tm)) return 0;
+ 			break;
++		}
+ 		case 'S':
+ 			dest = &tm->tm_sec;
+ 			min = 0;
+@@ -197,14 +209,19 @@
+ 			want_century = 0;
+ 			goto numeric_digits;
+ 		case 'z':
++			/* +hhmm, +hh:mm or +hh (POSIX-2024, as in ISO 8601) */
+ 			if (*s == '+') neg = 0;
+ 			else if (*s == '-') neg = 1;
+ 			else return 0;
+-			for (i=0; i<4; i++) if (!isdigit(s[1+i])) return 0;
+-			tm->__tm_gmtoff = (s[1]-'0')*36000+(s[2]-'0')*3600
+-				+ (s[3]-'0')*600 + (s[4]-'0')*60;
++			if (!isdigit(s[1]) || !isdigit(s[2])) return 0;
++			tm->__tm_gmtoff = (s[1]-'0')*36000+(s[2]-'0')*3600;
++			s += 3;
++			if (*s == ':' && isdigit(s[1]) && isdigit(s[2])) s++;
++			if (isdigit(s[0]) && isdigit(s[1])) {
++				tm->__tm_gmtoff += (s[0]-'0')*600 + (s[1]-'0')*60;
++				s += 2;
++			}
+ 			if (neg) tm->__tm_gmtoff = -tm->__tm_gmtoff;
+-			s += 5;
+ 			break;
+ 		case 'Z':
+ 			if (!strncmp(s, tzname[0], len = strlen(tzname[0]))) {

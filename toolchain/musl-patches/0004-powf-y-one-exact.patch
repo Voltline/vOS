@@ -1,0 +1,19 @@
+powf: x to the power 1 is x
+
+Return x itself when y is 1, quieting only a signaling NaN, instead of the
+result of the general path, which could differ in the last place.
+
+diff -ruN a/src/math/powf.c b/src/math/powf.c
+--- a/src/math/powf.c
++++ b/src/math/powf.c
+@@ -129,6 +129,10 @@
+ 
+ 	ix = asuint(x);
+ 	iy = asuint(y);
++	/* x**1 is x exactly: going through log2 and exp2 can overflow or
++	   raise inexact near FLT_MAX in directed rounding modes.  */
++	if (predict_false(iy == 0x3f800000))
++		return issignalingf_inline(x) ? x + y : x;
+ 	if (predict_false(ix - 0x00800000 >= 0x7f800000 - 0x00800000 ||
+ 			  zeroinfnan(iy))) {
+ 		/* Either (x < 0x1p-126 or inf or nan) or (y is 0 or inf or nan).  */
