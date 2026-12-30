@@ -109,6 +109,7 @@ USER_VRNGD_ELF      := $(BUILD_DIR)/user_vrngd.elf
 USER_DRV_TEST_ELF   := $(BUILD_DIR)/user_drv_test.elf
 USER_LAUNCHD_ELF    := $(BUILD_DIR)/user_launchd.elf
 USER_LAUNCHD_TEST_ELF := $(BUILD_DIR)/user_launchd_test.elf
+USER_GENCAT_ELF     := $(BUILD_DIR)/user_gencat.elf
 USER_WQ_TEST_ELF    := $(BUILD_DIR)/user_wq_test.elf
 USER_POOL_TEST_ELF  := $(BUILD_DIR)/user_pool_test.elf
 USER_GPU3D_TEST_ELF := $(BUILD_DIR)/user_gpu3d_test.elf
@@ -395,6 +396,7 @@ USER_ELFS := \
 	$(USER_DRV_TEST_ELF) \
 	$(USER_LAUNCHD_ELF) \
 	$(USER_LAUNCHD_TEST_ELF) \
+	$(USER_GENCAT_ELF) \
 	$(USER_WQ_TEST_ELF) \
 	$(USER_POOL_TEST_ELF) \
 	$(USER_GPU3D_TEST_ELF) \
@@ -719,6 +721,10 @@ $(USER_DRV_TEST_ELF): $(USER_DIR)/apps/drv_test.c $(USER_DIR)/include/vos_drv.h 
 $(USER_LAUNCHD_ELF): $(USER_DIR)/apps/launchd.c $(USER_DIR)/include/vos_port.h $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I$(USER_DIR)/include $< -o $@
+
+$(USER_GENCAT_ELF): $(USER_DIR)/apps/gencat.c $(MUSL_LIBC) $(BUILTINS_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -o $@
 
 $(USER_LAUNCHD_TEST_ELF): $(USER_DIR)/apps/launchd_test.c $(USER_DIR)/include/vos_port.h $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
@@ -1275,6 +1281,7 @@ $(DISK_STAMP): $(USER_ELFS) $(USER_BF2_CLIENT_ELF) $(EXTRA_APP_DEPS) $(USER_ETC)
 		--file /sbin/init=$(USER_INIT_ELF) \
 		--file /sbin/launchd=$(USER_LAUNCHD_ELF) \
 		--symlink /usr/bin/launchctl=/sbin/launchd \
+		--file /usr/bin/gencat=$(USER_GENCAT_ELF) \
 		--file /bin/bash=$(USER_BASH_ELF) \
 		--symlink /bin/sh=bash \
 		--file /bin/fish=$(USER_FISH_ELF) \
