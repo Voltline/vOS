@@ -7,8 +7,9 @@
 #include "syscall.h"
 #include "tty.h"
 
-#define PTY_MAX  64
-#define TTY_GID  5
+#define PTY_MAX      256
+#define PTY_RESERVE  32 // The last free pairs are only for root, so one user can't take them all
+#define TTY_GID      5
 
 static struct tty *ptys[PTY_MAX]; // Protected by the terminal list lock
 
@@ -174,7 +175,12 @@ static int ptmx_open(struct vnode **vn, int flags)
     t->index = -1;
 
     pty_list_lock();
-    for (int i = 0; i < PTY_MAX && t->index < 0; i++) {
+    int free_pairs = 0;
+    for (int i = 0; i < PTY_MAX; i++) {
+        free_pairs += ptys[i] == NULL;
+    }
+    bool may_take = free_pairs > PTY_RESERVE || (g && g->euid == 0);
+    for (int i = 0; may_take && i < PTY_MAX && t->index < 0; i++) {
         if (!ptys[i]) {
             t->index = i;
             tty_setup(t, &tty_ops, 0620, 136UL << 8 | (uint64_t)i);
@@ -234,9 +240,9 @@ static ssize_t pts_getdents64(struct vnode *dir, size_t *offset, void *buf, size
         pty_list_lock();
         bool exists = ptys[i] != NULL;
         pty_list_unlock();
-        char name[2] = {(char)('0' + i / 10), (char)('0' + i % 10)};
-        size_t skip = i < 10 ? 1 : 0;
-        if (exists && !vfs_emit_dirent(buf, len, &used, i + 3, (int64_t)i + 1, S_IFCHR, name + skip, 2 - skip)) {
+        char name[3] = {(char)('0' + i / 100), (char)('0' + i / 10 % 10), (char)('0' + i % 10)};
+        size_t skip = i < 10 ? 2 : i < 100 ? 1 : 0;
+        if (exists && !vfs_emit_dirent(buf, len, &used, i + 3, (int64_t)i + 1, S_IFCHR, name + skip, 3 - skip)) {
             break;
         }
     }
