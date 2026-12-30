@@ -172,7 +172,6 @@ void vfs_lookup_barrier(void)
     ns_write_lock();
     ns_write_unlock();
 }
-
 static struct spinlock page_cache_lock = SPINLOCK_INIT("vfs_pcache");
 static struct vnode *root_vnode = NULL;
 
@@ -2240,7 +2239,9 @@ void vfs_close(struct file *f)
         return;
     }
     struct vnode *vn = f->vnode;
-    void (*unref)(void) = vn->ops ? vn->ops->unref : NULL; // `f` may be gone after the decrement
+    // `f` may be gone after the decrement
+    void (*unref)(void) = vn->ops && vn->ops->unref && (!vn->ops->unref_wanted || vn->ops->unref_wanted(vn))
+                              ? vn->ops->unref : NULL;
     if (__atomic_sub_fetch(&f->refcount, 1, __ATOMIC_ACQ_REL) > 0) {
         if (unref) {
             unref();

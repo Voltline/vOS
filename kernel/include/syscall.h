@@ -308,6 +308,7 @@ struct trap_frame;
 #define EADDRINUSE   98
 #define ECONNRESET   104
 #define ENOBUFS      105
+#define ETOOMANYREFS 109
 #define EISCONN      106
 #define ENOTCONN     107
 #define ENETDOWN     100
