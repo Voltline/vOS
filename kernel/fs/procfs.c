@@ -200,8 +200,8 @@ static char state_letter(const struct process *p)
     if (p->ptrace_stopped) {
         return 't';
     }
-    if (p->group->stopped) {
-        return 'T';
+    if (p->group->stopped || p->group->pressure_frozen) {
+        return 'T'; // Or suspended for memory
     }
     for_each_proc(q) {
         if (q->group == p->group &&

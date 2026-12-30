@@ -182,6 +182,9 @@ static int send_locked(struct process *target, struct proc_group *g, int sig,
             }
         }
     }
+    if (sig == SIGCONT && g->pressure_frozen) {
+        proc_pressure_thaw_locked(g);
+    }
     if (sig == SIGCONT && g->stopped) {
         resume_group_locked(g);
         g->cont_report = true;
@@ -411,6 +414,112 @@ int proc_oom_kill(struct mm *faulting_mm, int *killed_pid, char killed_comm[16],
     }
     spin_unlock(&proc_lock);
     return ret;
+}
+
+// ===== Suspending background programs under memory pressure (Phase 27 decision 3) =====
+//
+// Before swap and before a victim is chosen, programs whose every thread runs in the background
+// band are suspended and their memory is paged out: a program that does not run does not fault
+// its pages back in. They resume once free memory is back above PRESSURE_THAW_FRACTION of RAM,
+// when one of their threads is raised out of the background band (a QoS override, or the user
+// bringing it forward), or on SIGCONT. The protected processes of is_oom_protected() are never
+// suspended, nor a traced one, nor the program that is faulting.
+
+#define PRESSURE_THAW_FRACTION 6 // Free memory above 1/6 of RAM resumes them
+#define PRESSURE_CHECK_NS (250UL * 1000UL * 1000UL)
+
+static int frozen_groups;
+static uint64_t stat_suspends, stat_thaws;
+static struct ktimer thaw_timer;
+
+static bool all_background_locked(const struct proc_group *g)
+{
+    bool any = false;
+    for_each_proc(q) {
+        if (q->group != g || q->state == PROC_UNUSED || q->state == PROC_EXITED ||
+            q->state == PROC_ZOMBIE_THREAD) {
+            continue;
+        }
+        if (q->qos_eff != QOS_BACKGROUND) {
+            return false;
+        }
+        any = true;
+    }
+    return any;
+}
+
+void proc_pressure_thaw_locked(struct proc_group *g)
+{
+    if (!g->pressure_frozen) {
+        return;
+    }
+    g->pressure_frozen = false;
+    frozen_groups--;
+    stat_thaws++;
+    for_each_proc(q) {
+        if (q->group == g && q->state == PROC_STOPPED) {
+            sched_wake_locked(q, 0); // A job-control stop puts it back
+        }
+    }
+}
+
+static void thaw_timer_fire(struct ktimer *t, uint64_t count)
+{
+    (void)t;
+    (void)count;
+    if (frozen_groups == 0 || pmm_free_pages() < pmm_total_pages() / PRESSURE_THAW_FRACTION) {
+        return;
+    }
+    for_each_proc(p) {
+        if (p->state != PROC_UNUSED && !p->is_thread && p->group && p->group->pressure_frozen) {
+            proc_pressure_thaw_locked(p->group);
+        }
+    }
+}
+
+int proc_pressure_suspend(struct mm *faulting_mm, struct mm **mms, int max)
+{
+    int n = 0, fresh = 0;
+    spin_lock(&proc_lock);
+    for_each_proc(p) {
+        if (n == max) {
+            break;
+        }
+        if (p->state == PROC_UNUSED || p->is_thread || !p->group || p->tracer) {
+            continue;
+        }
+        struct proc_group *g = p->group;
+        if (g->dead || g->exiting || !g->mm || g->mm == faulting_mm) {
+            continue;
+        }
+        if (!g->pressure_frozen) {
+            if (is_oom_protected(g) || !all_background_locked(g)) {
+                continue;
+            }
+            g->pressure_frozen = true;
+            frozen_groups++;
+            stat_suspends++;
+            fresh++;
+        }
+        mm_get(g->mm);
+        mms[n++] = g->mm;
+    }
+    if (fresh > 0) {
+        smp_kick_others(); // Its running threads stop at their next return to user mode
+        if (thaw_timer.expires == 0) {
+            thaw_timer.fire = thaw_timer_fire;
+            timer_set_locked(&thaw_timer, CLOCK_MONOTONIC, false, PRESSURE_CHECK_NS, PRESSURE_CHECK_NS);
+        }
+    }
+    spin_unlock(&proc_lock);
+    return n;
+}
+
+void proc_pressure_stats(uint64_t *suspended_now, uint64_t *suspends, uint64_t *thaws)
+{
+    *suspended_now = (uint64_t)__atomic_load_n(&frozen_groups, __ATOMIC_RELAXED);
+    *suspends = __atomic_load_n(&stat_suspends, __ATOMIC_RELAXED);
+    *thaws = __atomic_load_n(&stat_thaws, __ATOMIC_RELAXED);
 }
 
 void proc_signal_hangup(int sid, int pgid)
@@ -694,7 +803,7 @@ void signal_deliver(struct trap_frame *f)
     if (!interrupted && !p->restore_mask && !__atomic_load_n(&g->exiting, __ATOMIC_ACQUIRE) &&
         __atomic_load_n(&g->exec_tid, __ATOMIC_RELAXED) == 0 && !__atomic_load_n(&p->ptrace_interrupt, __ATOMIC_RELAXED) &&
         !__atomic_load_n(&p->ptrace_listen, __ATOMIC_RELAXED) &&
-        !__atomic_load_n(&g->stopped, __ATOMIC_RELAXED) &&
+        !__atomic_load_n(&g->stopped, __ATOMIC_RELAXED) && !__atomic_load_n(&g->pressure_frozen, __ATOMIC_RELAXED) &&
         ((__atomic_load_n(&p->pending.set, __ATOMIC_RELAXED) | __atomic_load_n(&g->pending.set, __ATOMIC_RELAXED)) &
          ~(p->sig_mask & ~SIG_UNMASKABLE)) == 0) {
         p->in_syscall = false;
@@ -711,6 +820,12 @@ void signal_deliver(struct trap_frame *f)
             p->ptrace_interrupt = false;
             p->ptrace_listen = false;
             ptrace_stop_locked(p, (SIGTRAP | PTRACE_EVENT_STOP << 8) << 8 | 0x7f, PTRACE_STOP_EVENT);
+            continue;
+        }
+        if (g->pressure_frozen && !p->tracer &&
+            !((p->pending.set | g->pending.set) & SIGMASK(SIGKILL))) {
+            p->state = PROC_STOPPED; // Until proc_pressure_thaw_locked() or SIGKILL
+            sched_switch_locked();
             continue;
         }
         if (g->stopped) {

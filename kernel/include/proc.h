@@ -226,6 +226,10 @@ struct proc_group {
     // Never an OOM victim: set by a root process for itself (prctl PR_VOS_SET_OOM_PROTECTED), kept
     // across execve() and setuid(), not inherited by fork()
     bool oom_protected;
+    // Suspended by the kernel under memory pressure (Phase 27 decision 3): its threads stop on
+    // their way back to user mode until memory is free again. Not a job-control stop: the parent
+    // is not told, and SIGCONT, SIGKILL or a raised QoS ends it.
+    bool pressure_frozen;
     char *cmdline;   // NUL-separated arguments, truncated to PROC_CMDLINE_MAX
     size_t cmdline_len;
     char *exe_path;
@@ -549,6 +553,11 @@ int proc_send_pgrp_signal(int pgid, int sig);
 // Select and kill the highest-RSS unprotected process on OOM.
 // Returns 0 if no victim exists, 1 if the faulting mm was killed, 2 if another process was killed.
 int proc_oom_kill(struct mm *faulting_mm, int *killed_pid, char killed_comm[16], size_t *killed_rss_pages);
+// Suspend background programs for memory. Returns the programs suspended now or before, with a
+// reference to each one's address space in `mms` (drop it with mm_destroy()).
+int proc_pressure_suspend(struct mm *faulting_mm, struct mm **mms, int max);
+void proc_pressure_thaw_locked(struct proc_group *g); // proc_lock held
+void proc_pressure_stats(uint64_t *suspended_now, uint64_t *suspends, uint64_t *thaws);
 int proc_sigqueue(int tgid, int tid, int sig, const struct ksiginfo *info); // tid 0: any thread
 void signal_force(int sig, int code, vaddr_t addr);
 void signal_deliver(struct trap_frame *f);

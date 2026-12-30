@@ -1024,6 +1024,31 @@ static int fault_locked(struct mm *mm, vaddr_t va, int access, int *code)
     return 0;
 }
 
+static uint64_t stat_suspend_freed;
+static size_t reclaim_anon_one_mm(struct mm *, size_t, bool, size_t, bool, bool);
+
+// Suspend the background programs (proc_pressure_suspend) and page out their anonymous memory, in
+// use or not, since they will not run until memory is back: up to SUSPEND_PAGEOUT_MAX pages a
+// call, and the next round of the fault takes more.
+#define SUSPEND_PAGEOUT_MAX 8192UL
+static size_t suspend_background(struct mm *faulting)
+{
+    struct mm *mms[16];
+    int n = proc_pressure_suspend(faulting, mms, 16);
+    size_t freed = 0;
+    for (int i = 0; i < n; i++) {
+        struct mm *m = mms[i];
+        mutex_lock(&m->lock);
+        if (freed < SUSPEND_PAGEOUT_MAX && __atomic_load_n(&m->users, __ATOMIC_ACQUIRE) > 1) {
+            freed += reclaim_anon_one_mm(m, SUSPEND_PAGEOUT_MAX - freed, swap_disk_active(), 0, false, true);
+        }
+        mutex_unlock(&m->lock);
+        mm_destroy(m);
+    }
+    __atomic_add_fetch(&stat_suspend_freed, freed, __ATOMIC_RELAXED);
+    return freed;
+}
+
 int mm_fault(struct mm *mm, vaddr_t va, int access, int *code)
 {
     // Rounds that free something do not count against the fault: with a swap area the committed
@@ -1052,6 +1077,12 @@ int mm_fault(struct mm *mm, vaddr_t va, int access, int *code)
         }
         size_t anon_freed = mm_reclaim_anon(256, false);
         if (anon_freed >= 8) {
+            dry = 0;
+            continue;
+        }
+        // Then suspend background programs and page their memory out: compressed while the pool
+        // has room, else to swap.
+        if (suspend_background(mm) >= 8) {
             dry = 0;
             continue;
         }
@@ -2176,7 +2207,7 @@ int mm_mempressure_level(void)
     return 0;
 }
 
-static size_t reclaim_anon_one_mm(struct mm *, size_t, bool, size_t, bool);
+static size_t reclaim_anon_one_mm(struct mm *, size_t, bool, size_t, bool, bool);
 
 void mm_mempressure_check(void)
 {
@@ -2199,7 +2230,7 @@ void mm_mempressure_check(void)
     if (lvl == 1 && free >= 2 * USER_RESERVE_PAGES && cur && cur->group && cur->group->mm) {
         struct mm *mm = cur->group->mm;
         if (mutex_trylock(&mm->lock)) {
-            reclaim_anon_one_mm(mm, 1, false, 64, true);
+            reclaim_anon_one_mm(mm, 1, false, 64, true, false);
             mutex_unlock(&mm->lock);
         }
     }
@@ -2270,6 +2301,16 @@ size_t mm_mempressure_status(char *buf, size_t cap)
     put_u(buf, cap, &len, __atomic_load_n(&last_oom_rss_pages, __ATOMIC_RELAXED) * (PAGE_SIZE / 1024), 10, 1);
     put_s(buf, cap, &len, "\nlast_victim_comm=");
     put_s(buf, cap, &len, last_oom_comm[0] ? last_oom_comm : "-");
+    uint64_t sus_now, sus, thaws;
+    proc_pressure_stats(&sus_now, &sus, &thaws);
+    put_s(buf, cap, &len, "\nsuspended=");
+    put_u(buf, cap, &len, sus_now, 10, 1);
+    put_s(buf, cap, &len, "\nsuspends=");
+    put_u(buf, cap, &len, sus, 10, 1);
+    put_s(buf, cap, &len, "\nresumes=");
+    put_u(buf, cap, &len, thaws, 10, 1);
+    put_s(buf, cap, &len, "\nsuspend_paged_out_kb=");
+    put_u(buf, cap, &len, __atomic_load_n(&stat_suspend_freed, __ATOMIC_RELAXED) * (PAGE_SIZE / 1024), 10, 1);
     put_c(buf, cap, &len, '\n');
     return len;
 }
@@ -2353,7 +2394,7 @@ size_t mm_proc_status(char *buf, size_t cap)
 // sparse mapping should not consume an entire fault's latency budget. The
 // pressure sampler only ages entries, never writes to the swap device.
 static size_t reclaim_anon_one_mm(struct mm *mm, size_t max, bool prefer_disk,
-                                  size_t budget, bool age_only)
+                                  size_t budget, bool age_only, bool take_young)
 {
     paddr_t batch[64];
     size_t n = 0;
@@ -2441,7 +2482,7 @@ static size_t reclaim_anon_one_mm(struct mm *mm, size_t max, bool prefer_disk,
                     // attempt before a process is killed takes it now: two sweeps of a large
                     // address space are slower than a program that keeps allocating, and paging
                     // a page that is in use out to swap beats killing its process.
-                    if (!prefer_disk || age_only) {
+                    if (!(prefer_disk || take_young) || age_only) {
                         continue;
                     }
                 }
@@ -2504,7 +2545,7 @@ size_t mm_reclaim_anon(size_t goal_pages, bool prefer_disk)
             size_t want = goal_pages - freed;
             size_t budget = pass < 2 ? (want < 256 ? 512 : want * 2) : 0;
             vaddr_t start_va = mm->reclaim_cursor;
-            size_t n = reclaim_anon_one_mm(mm, want, prefer_disk, budget, false);
+            size_t n = reclaim_anon_one_mm(mm, want, prefer_disk, budget, false, false);
             if (!pass && !n) mm->reclaim_cursor = start_va;
             freed += n;
             mutex_unlock(&mm->lock);
@@ -2517,7 +2558,7 @@ size_t mm_reclaim_anon(size_t goal_pages, bool prefer_disk)
         uint32_t after = 0;
         struct mm *mm;
         while (freed < goal_pages && (mm = next_mm_waiting(&after)) != NULL) {
-            freed += reclaim_anon_one_mm(mm, goal_pages - freed, true, 0, false);
+            freed += reclaim_anon_one_mm(mm, goal_pages - freed, true, 0, false, false);
             mutex_unlock(&mm->lock);
             mm_destroy(mm);
         }
