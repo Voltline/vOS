@@ -182,11 +182,16 @@ static uint32_t cache_clock;
 
 static int journal_checkpoint(void);
 
+// Blocks marked dirty since the last count, and the blocks that count found dirty: never fewer
+// than the blocks dirty now, since a block becomes dirty only through mark_dirty_tick().
+static uint32_t dirty_marks = 0;
+
 static void mark_dirty_tick(void)
 {
     if (first_dirty_tick == 0) {
         first_dirty_tick = timer_ticks();
     }
+    dirty_marks++;
 }
 
 static uint32_t count_dirty_data(void)
@@ -762,11 +767,18 @@ void vfs_disk_tx_end(void)
         tx_depth--;
     }
     if (tx_depth == 0 && journal_enabled) {
-        uint32_t dm = count_dirty_meta();
-        uint32_t dd = count_dirty_data();
+        // Counting the dirty blocks scans every cache entry and every bitmap and inode block, which
+        // cost more than the change being committed. dirty_marks bounds the count from above, so
+        // the scan runs only once it could reach a threshold.
         uint64_t age = first_dirty_tick ? timer_ticks() - first_dirty_tick : 0;
-        if (dm >= VFS_J_COMMIT_META_THRESH || dd >= VFS_J_COMMIT_DATA_THRESH ||
-            ((dm > 0 || dd > 0) && age >= VFS_J_COMMIT_TICKS)) {
+        bool due = age >= VFS_J_COMMIT_TICKS;
+        if (!due && dirty_marks >= VFS_J_COMMIT_META_THRESH) {
+            uint32_t dm = count_dirty_meta();
+            uint32_t dd = count_dirty_data();
+            dirty_marks = dm + dd;
+            due = dm >= VFS_J_COMMIT_META_THRESH || dd >= VFS_J_COMMIT_DATA_THRESH;
+        }
+        if (due) {
             vfs_disk_commit();
         }
     }
