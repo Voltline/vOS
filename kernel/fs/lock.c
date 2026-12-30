@@ -25,6 +25,16 @@ struct file_lock {
 
 static struct spinlock locks_lock = SPINLOCK_INIT("file_locks");
 
+// POSIX lock owners waiting in F_SETLKW, so that a wait that would close a cycle fails with
+// EDEADLK instead of sleeping forever. Each entry lives on its waiter's stack.
+struct lock_waiter {
+    struct lock_waiter *next;
+    struct vnode *vn;
+    const struct file_lock *want;
+};
+static struct lock_waiter *waiters = NULL;
+#define DEADLOCK_DEPTH 10 // As in Linux: longer chains are not followed
+
 static struct file_lock *find_conflict(struct vnode *vn, const struct file_lock *want)
 {
     for (struct file_lock *l = vn->locks; l; l = l->next) {
@@ -81,16 +91,56 @@ static void apply(struct vnode *vn, const struct file_lock *want)
     proc_wakeup(&locks_lock);
 }
 
+static bool is_posix(const struct file_lock *l)
+{
+    return !l->whole_file && l->pid != -1;
+}
+
+// Would `want`, blocked by `l`, wait for itself? Follows the owners of the blocking locks through
+// what they are waiting for. Only POSIX locks take part, as in Linux.
+static bool would_deadlock(const struct file_lock *want, const struct file_lock *l)
+{
+    for (int depth = 0; l && is_posix(l) && depth < DEADLOCK_DEPTH; depth++) {
+        if (l->owner == want->owner) {
+            return true;
+        }
+        const struct lock_waiter *w = waiters;
+        while (w && w->want->owner != l->owner) {
+            w = w->next;
+        }
+        if (!w) {
+            return false;
+        }
+        l = find_conflict(w->vn, w->want);
+    }
+    return false;
+}
+
 static long acquire(struct vnode *vn, const struct file_lock *want, bool wait)
 {
     long ret = 0;
+    struct lock_waiter self = {.vn = vn, .want = want};
     spin_lock(&locks_lock);
-    while (want->type != F_UNLCK && find_conflict(vn, want)) {
+    const struct file_lock *l;
+    while (want->type != F_UNLCK && (l = find_conflict(vn, want))) {
         if (!wait) {
             ret = -EAGAIN;
             break;
         }
-        if (proc_sleep(&locks_lock, &locks_lock, 0, true) != 0) {
+        if (is_posix(want) && would_deadlock(want, l)) {
+            ret = -EDEADLK;
+            break;
+        }
+        self.next = waiters;
+        waiters = &self;
+        int err = proc_sleep(&locks_lock, &locks_lock, 0, true);
+        for (struct lock_waiter **pp = &waiters; *pp; pp = &(*pp)->next) {
+            if (*pp == &self) {
+                *pp = self.next;
+                break;
+            }
+        }
+        if (err != 0) {
             ret = -ERESTARTSYS;
             break;
         }

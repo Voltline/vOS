@@ -1289,6 +1289,9 @@ static int execve_depth(struct trap_frame *tf, const char *path, int argc, const
             g->fds[fd] = NULL;
             g->fd_flags[fd] = 0;
             spin_unlock(&g->lock);
+            if (cf->vnode->locks) {
+                lock_release_process(cf->vnode, g); // Like any other close: POSIX locks go with it
+            }
             vfs_close(cf);
             spin_lock(&g->lock);
         }
