@@ -163,6 +163,16 @@ static void ns_write_unlock(void)
 {
     ns_read_unlock(); // Undoes whichever the outermost was
 }
+
+// Wait until every path walk that is running now has finished. A driver that takes a node out of
+// its directory calls this before dropping the reference that kept the node alive, because a walk
+// that found the node earlier takes its own reference only at its end.
+void vfs_lookup_barrier(void)
+{
+    ns_write_lock();
+    ns_write_unlock();
+}
+
 static struct spinlock page_cache_lock = SPINLOCK_INIT("vfs_pcache");
 static struct vnode *root_vnode = NULL;
 

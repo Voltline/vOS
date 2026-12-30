@@ -321,6 +321,7 @@ void vnode_init(struct vnode *vn, uint32_t mode);
 struct vnode *vnode_get(struct vnode *vn);
 void vnode_put(struct vnode *vn);
 void vnode_put_locked(struct vnode *vn); // From file system operations
+void vfs_lookup_barrier(void);           // Wait for the path walks running now
 uint64_t realtime_ns(void);
 
 // Path operations. `at` is the directory relative paths start from (NULL: current directory).
