@@ -20,6 +20,11 @@
 #include "trace.h"
 
 #define SYS_IO_BUF_MAX 4096
+// read() and write() bounce data through a kernel buffer: small transfers (a pipe's byte, a
+// terminal line) use one on the stack instead of the heap, and regular files take up to
+// SYS_FILE_IO_BUF_MAX per call into the file system instead of 4 KiB.
+#define SYS_IO_SMALL 256
+#define SYS_FILE_IO_BUF_MAX (64 * 1024)
 #define MAX_RW_COUNT_SYS 0x7ffff000UL // Most one read or write transfers, as on Linux
 
 // ===== Files and directories =====
@@ -1044,6 +1049,12 @@ static long sys_lseek(int fd, int64_t offset, int whence)
 
 // Read into user memory. Files are read until `count` is satisfied; pipes, terminals, and
 // sockets return whatever a single operation yields.
+static size_t io_buf_size(const struct file *f, size_t count)
+{
+    size_t cap = f->vnode->type == VNODE_FILE ? SYS_FILE_IO_BUF_MAX : SYS_IO_BUF_MAX;
+    return count < cap ? count : cap;
+}
+
 static long read_common(int fd, vaddr_t buf_va, size_t count, bool positioned, size_t offset)
 {
     struct process *p = proc_current();
@@ -1061,8 +1072,9 @@ static long read_common(int fd, vaddr_t buf_va, size_t count, bool positioned, s
     if (count == 0) {
         return 0;
     }
-    size_t buf_size = count < SYS_IO_BUF_MAX ? count : SYS_IO_BUF_MAX;
-    uint8_t *kbuf = (uint8_t *)kmalloc(buf_size);
+    uint8_t small[SYS_IO_SMALL];
+    size_t buf_size = io_buf_size(f, count);
+    uint8_t *kbuf = buf_size <= sizeof(small) ? small : (uint8_t *)kmalloc(buf_size);
     size_t total = 0;
     long err = 0;
     do {
@@ -1081,7 +1093,9 @@ static long read_common(int fd, vaddr_t buf_va, size_t count, bool positioned, s
             break;
         }
     } while (total < count && f->vnode->type == VNODE_FILE);
-    kfree(kbuf);
+    if (kbuf != small) {
+        kfree(kbuf);
+    }
     return total > 0 ? (long)total : err;
 }
 
@@ -1102,8 +1116,9 @@ static long write_common(int fd, vaddr_t buf_va, size_t count, bool positioned, 
     if (count == 0) {
         return 0;
     }
-    size_t buf_size = count < SYS_IO_BUF_MAX ? count : SYS_IO_BUF_MAX;
-    uint8_t *kbuf = (uint8_t *)kmalloc(buf_size);
+    uint8_t small[SYS_IO_SMALL];
+    size_t buf_size = io_buf_size(f, count);
+    uint8_t *kbuf = buf_size <= sizeof(small) ? small : (uint8_t *)kmalloc(buf_size);
     size_t total = 0;
     long err = 0;
     while (total < count) {
@@ -1122,7 +1137,9 @@ static long write_common(int fd, vaddr_t buf_va, size_t count, bool positioned, 
             break;
         }
     }
-    kfree(kbuf);
+    if (kbuf != small) {
+        kfree(kbuf);
+    }
     if (err == -EPIPE) {
         proc_send_thread_signal(p->tgid, p->pid, SIGPIPE);
     }
