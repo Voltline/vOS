@@ -5,10 +5,20 @@ import os;
 pub class Options {
     let program: string;
     let flags: string;                  // letters of the options given, in order
-    let values: map<string, string>;    // argument of each option that takes one
+    let values: map<string, string>;    // argument of each option that takes one (the last given)
+    let given: vector<string>;          // every option argument, as "letter" + argument, in order
     let args: vector<string>;           // operands
 
     func has(flag: string) -> bool { return this.flags.contains(flag); }
+
+    // Every argument given to the option, in order, for options that may repeat (sort -k)
+    func all(flag: string) -> vector<string> {
+        let out: vector<string> = [];
+        for entry in this.given {
+            if (entry.substr(0, 1) == flag) { out.push(entry.substr(1, entry.len() - 1)); }
+        }
+        return out;
+    }
 
     // Of the given letters, the one that appears last on the command line, or ""
     func last(letters: string) -> string {
@@ -92,6 +102,7 @@ pub func parse_long(program: string, usage: string, spec: string, names: vector<
                     value = args[i];
                 }
                 result.values[flag] = value;
+                result.given.push(flag + value);
                 break;
             }
         }
