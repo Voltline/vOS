@@ -16,3 +16,9 @@ if [ ! -f /etc/dropbear/dropbear_ed25519_host_key ]; then
     chmod 0700 /etc/dropbear
     dropbearkey -t ed25519 -f /etc/dropbear/dropbear_ed25519_host_key > /dev/null 2>&1
 fi
+
+# The directories of syslogd (logger), crond (crontab), atd (at and batch), and the mailboxes that
+# at delivers a job's output to.
+mkdir -p /var/log /var/spool/cron/crontabs /var/spool/at /var/mail
+chmod 0700 /var/spool/at
+chmod 1777 /var/mail

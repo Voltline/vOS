@@ -110,6 +110,12 @@ USER_DRV_TEST_ELF   := $(BUILD_DIR)/user_drv_test.elf
 USER_LAUNCHD_ELF    := $(BUILD_DIR)/user_launchd.elf
 USER_LAUNCHD_TEST_ELF := $(BUILD_DIR)/user_launchd_test.elf
 USER_GENCAT_ELF     := $(BUILD_DIR)/user_gencat.elf
+# POSIX utilities written for vOS (user/apps/posix), installed in /usr/bin, and those taken from
+# other projects (toolchain/build_posix_tools.sh), installed under /usr
+POSIX_C_TOOLS       := asa at compress csplit ctags getconf gettext iconv join locale localedef msgfmt \
+                       newgrp pathchk pax pr what who write xgettext
+POSIX_C_ELFS        := $(POSIX_C_TOOLS:%=$(BUILD_DIR)/posix/%.elf)
+POSIX_TOOLS_STAMP   := $(BUILD_DIR)/posix-tools/bin/m4
 USER_WQ_TEST_ELF    := $(BUILD_DIR)/user_wq_test.elf
 USER_POOL_TEST_ELF  := $(BUILD_DIR)/user_pool_test.elf
 USER_GPU3D_TEST_ELF := $(BUILD_DIR)/user_gpu3d_test.elf
@@ -441,6 +447,8 @@ USER_ELFS := \
 	$(USER_DROPBEAR_ELF) \
 	$(TERMINFO_STAMP) \
 	$(USER_BASH_ELF) \
+	$(POSIX_C_ELFS) \
+	$(POSIX_TOOLS_STAMP) \
 	$(USER_VLANG_HELLO_ELF) \
 	$(USER_VLANG_TOOL_ELF) \
 	$(USER_TOUCH_ELF) \
@@ -725,6 +733,16 @@ $(USER_LAUNCHD_ELF): $(USER_DIR)/apps/launchd.c $(USER_DIR)/include/vos_port.h $
 $(USER_GENCAT_ELF): $(USER_DIR)/apps/gencat.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -o $@
+
+$(BUILD_DIR)/posix/%.elf: $(USER_DIR)/apps/posix/%.c $(MUSL_LIBC) $(BUILTINS_LIB)
+	@mkdir -p $(dir $@)
+	$(VOS_CC) -std=gnu11 -O2 -Wall -Wextra -Werror $< -o $@
+
+# m4, yacc, lex, file, the SCCS commands, cflow, tput, and tabs; tput and tabs build from the
+# ncurses that build_bash.sh downloads
+$(POSIX_TOOLS_STAMP): toolchain/build_posix_tools.sh $(USER_DIR)/apps/posix/liby.c $(USER_BASH_ELF) $(LIBCXX_LIB) \
+		$(MUSL_LIBC) $(BUILTINS_LIB)
+	./toolchain/build_posix_tools.sh
 
 $(USER_LAUNCHD_TEST_ELF): $(USER_DIR)/apps/launchd_test.c $(USER_DIR)/include/vos_port.h $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
@@ -1282,6 +1300,17 @@ $(DISK_STAMP): $(USER_ELFS) $(USER_BF2_CLIENT_ELF) $(EXTRA_APP_DEPS) $(USER_ETC)
 		--file /sbin/launchd=$(USER_LAUNCHD_ELF) \
 		--symlink /usr/bin/launchctl=/sbin/launchd \
 		--file /usr/bin/gencat=$(USER_GENCAT_ELF) \
+		$(foreach c,$(POSIX_C_TOOLS),--file /usr/bin/$(c)=$(BUILD_DIR)/posix/$(c).elf) \
+		--symlink /usr/bin/ngettext=gettext \
+		--symlink /usr/bin/uncompress=compress \
+		--symlink /usr/bin/batch=at \
+		--symlink /usr/sbin/atd=/usr/bin/at \
+		--file /usr/bin/c17=$(USER_DIR)/apps/posix/c17 \
+		--file /usr/bin/file=$(USER_DIR)/apps/posix/file \
+		--tree /usr=$(BUILD_DIR)/posix-tools \
+		--symlink /usr/bin/lex=flex \
+		$(foreach c,admin cdc delta get prs prt rmdel sact unget val,--symlink /usr/libexec/cssc/$(c)=/usr/bin/$(c)) \
+		--symlink /usr/bin/ex=/bin/vim \
 		--file /bin/bash=$(USER_BASH_ELF) \
 		--symlink /bin/sh=bash \
 		--file /bin/fish=$(USER_FISH_ELF) \
@@ -1305,6 +1334,8 @@ $(DISK_STAMP): $(USER_ELFS) $(USER_BF2_CLIENT_ELF) $(EXTRA_APP_DEPS) $(USER_ETC)
 		--symlink /usr/bin/clang++=clang \
 		--symlink /usr/bin/cc=clang \
 		--symlink /usr/bin/c++=clang \
+		--symlink /usr/bin/ranlib=ar \
+		--symlink /usr/bin/objcopy=strip \
 		--tree /usr/include=$(SYSROOT)/usr/include \
 		--file /usr/include/c++/v1/vos_std.hpp=$(BUILD_DIR)/clang-pch/vos_std.hpp \
 		--file /usr/include/c++/v1/vos_std.hpp.pch=$(BUILD_DIR)/clang-pch/vos_std.hpp.pch \
@@ -1498,6 +1529,10 @@ $(DISK_STAMP): $(USER_ELFS) $(USER_BF2_CLIENT_ELF) $(EXTRA_APP_DEPS) $(USER_ETC)
 		--mode /etc/gshadow=0600 \
 		--mode /etc/doas.conf=0600 \
 		--mode /bin/busybox=4755 \
+		--mode /usr/bin/at=4755 \
+		--mode /usr/bin/newgrp=4755 \
+		--mode /usr/bin/write=2755 \
+		--owner /usr/bin/write=0:5 \
 		--symlink /etc/mtab=/proc/mounts \
 		--tree /root=$(USER_DIR)/root \
 		--file /home/calc.vl=$(USER_DIR)/apps/calc.vl
