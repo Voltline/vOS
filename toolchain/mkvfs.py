@@ -330,6 +330,8 @@ def main() -> int:
                              "(for builds that change a default, such as an app's own Dock entry)")
     parser.add_argument("--mode", action="append", default=[], metavar="PATH=OCTAL",
                         help="set the permission bits of a file added earlier (e.g. 4755 for set-user-ID)")
+    parser.add_argument("--owner", action="append", default=[], metavar="PATH=UID:GID",
+                        help="set the owner and group of a file added earlier (e.g. 0:5 for the tty group)")
     args = parser.parse_args()
 
     builder = VfsImageBuilder(args.size_mb * 1024 * 1024 // BLOCK_SIZE, args.inodes, version=args.version)
@@ -393,6 +395,14 @@ def main() -> int:
             ino = builder.inodes[ino].entries[part]
         node = builder.inodes[ino]
         node.mode = (node.mode & 0o170000) | int(bits, 8)
+    for spec in args.owner:
+        path, _, ids = spec.partition("=")
+        ino = ROOT_INO
+        for part in filter(None, path.split("/")):
+            ino = builder.inodes[ino].entries[part]
+        uid, _, gid = ids.partition(":")
+        builder.inodes[ino].uid = int(uid)
+        builder.inodes[ino].gid = int(gid)
 
     builder.finalize(args.output)
     used_mb = builder.next_block * BLOCK_SIZE / (1024 * 1024)
