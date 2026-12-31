@@ -2,7 +2,7 @@
 import os;
 import cli;
 
-extern "C" func link(oldpath: string, newpath: string) -> i32;
+extern "C" func linkat(olddirfd: i32, oldpath: string, newdirfd: i32, newpath: string, flags: i32) -> i32;
 extern "C" func symlink(target: string, linkpath: string) -> i32;
 extern "C" func unlink(path: string) -> i32;
 extern "C" func __errno_location() -> rawptr<i32>;
@@ -33,7 +33,11 @@ func is_real_dir(path: string, no_deref: bool) -> bool {
     return os.is_dir(path);
 }
 
-func make_link(target: string, dest: string, sym: bool, force: bool, verbose: bool) -> error {
+const AT_FDCWD: i32 = -100;
+const AT_SYMLINK_FOLLOW: i32 = 1024;
+
+// follow: a hard link to a symbolic link links to the file it points to (-L), not the link (-P)
+func make_link(target: string, dest: string, sym: bool, force: bool, verbose: bool, follow: bool) -> error {
     if (force) {
         let info, err = os.lstat(dest);
         if (err == nil && !info.is_dir()) {
@@ -44,7 +48,9 @@ func make_link(target: string, dest: string, sym: bool, force: bool, verbose: bo
     if (sym) {
         unsafe { rc = symlink(target, dest); }
     } else {
-        unsafe { rc = link(target, dest); }
+        let flags: i32 = 0;
+        if (follow) { flags = AT_SYMLINK_FOLLOW; }
+        unsafe { rc = linkat(AT_FDCWD, target, AT_FDCWD, dest, flags); }
     }
     if (rc != 0) {
         let code = c_errno();
@@ -58,7 +64,8 @@ func make_link(target: string, dest: string, sym: bool, force: bool, verbose: bo
 }
 
 func main() -> int {
-    let options = cli.parse("ln", "[-sfnv] target [link_name] | target... dir", "sfnv");
+    let options = cli.parse("ln", "[-sfnvLP] target [link_name] | target... dir", "sfnvLP");
+    let follow = options.last("LP") == "L";
     let sym = options.has("s");
     let force = options.has("f");
     let no_deref = options.has("n");
@@ -70,7 +77,7 @@ func main() -> int {
     if (n == 1) {
         let target = options.args[0];
         let dest = cli.base_name(target);
-        let err = make_link(target, dest, sym, force, verbose);
+        let err = make_link(target, dest, sym, force, verbose, follow);
         if (err != nil) {
             eprintln(f"ln: {err}");
             status = 1;
@@ -80,7 +87,7 @@ func main() -> int {
 
     let last = options.args[n - 1];
     if (n == 2 && !is_real_dir(last, no_deref)) {
-        let err = make_link(options.args[0], last, sym, force, verbose);
+        let err = make_link(options.args[0], last, sym, force, verbose, follow);
         if (err != nil) {
             eprintln(f"ln: {err}");
             status = 1;
@@ -95,7 +102,7 @@ func main() -> int {
     for (let i = 0; i + 1 < n; i += 1) {
         let target = options.args[i];
         let dest = cli.join(last, cli.base_name(target));
-        let err = make_link(target, dest, sym, force, verbose);
+        let err = make_link(target, dest, sym, force, verbose, follow);
         if (err != nil) {
             eprintln(f"ln: {err}");
             status = 1;

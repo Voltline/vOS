@@ -97,7 +97,8 @@ func pad_left(s: string, width: int) -> string {
     return s;
 }
 
-func print_entry(dev: string, target: string, human: bool, inodes: bool) -> error {
+// unit: bytes per block in the default output (1024, or 512 for -P without -k)
+func print_entry(dev: string, target: string, human: bool, inodes: bool, unit: u64) -> error {
     let p_raw = calloc(14, 8);
     if (p_raw == nil) { return error("out of memory"); }
     defer { unsafe { free(p_raw); } }
@@ -155,9 +156,9 @@ func print_entry(dev: string, target: string, human: bool, inodes: bool) -> erro
         let s_avail = pad_left(format_human_bytes(avail_b), 9);
         println(f"{dev_col} {s_total} {s_used} {s_avail} {s_pct} {target}");
     } else {
-        let tk = total_b / 1024;
-        let uk = used_b / 1024;
-        let ak = avail_b / 1024;
+        let tk = total_b / unit;
+        let uk = used_b / unit;
+        let ak = avail_b / unit;
         let s_total = pad_left(f"{tk}", 10);
         let s_used = pad_left(f"{uk}", 9);
         let s_avail = pad_left(f"{ak}", 9);
@@ -167,12 +168,19 @@ func print_entry(dev: string, target: string, human: bool, inodes: bool) -> erro
 }
 
 func main() -> int {
-    let options = cli.parse("df", "[-hkPi] [file...]", "hkPi");
+    // -t (XSI) asks for the total space, which every line shows already
+    let options = cli.parse("df", "[-hkPit] [file...]", "hkPit");
     let human = options.has("h");
     let inodes = options.has("i");
+    let posix = options.has("P") && !human && !inodes;
+    let unit: u64 = 1024;
+    if (posix && !options.has("k")) { unit = 512; }
     let mounts = read_mounts();
 
-    if (inodes) {
+    if (posix) {
+        // The heading POSIX gives for -P
+        println(f"Filesystem           {unit}-blocks      Used Available Capacity Mounted on");
+    } else if (inodes) {
         println("Filesystem              Inodes     IUsed     IFree IUse% Mounted on");
     } else if (human) {
         println("Filesystem                Size      Used Available Use% Mounted on");
@@ -183,7 +191,7 @@ func main() -> int {
     let status = 0;
     if (options.args.len() == 0) {
         for m in mounts {
-            let err = print_entry(m.dev, m.target, human, inodes);
+            let err = print_entry(m.dev, m.target, human, inodes, unit);
             if (err != nil) {
                 eprintln(f"df: {err}");
                 status = 1;
@@ -193,6 +201,12 @@ func main() -> int {
     }
 
     for path in options.args {
+        let _, serr = os.stat(path);
+        if (serr != nil) {
+            eprintln(f"df: {serr}");
+            status = 1;
+            continue;
+        }
         let m = find_mount(path, mounts);
         let dev = path;
         let target = path;
@@ -200,7 +214,7 @@ func main() -> int {
             dev = m.dev;
             target = m.target;
         }
-        let err = print_entry(dev, target, human, inodes);
+        let err = print_entry(dev, target, human, inodes, unit);
         if (err != nil) {
             eprintln(f"df: {err}");
             status = 1;
