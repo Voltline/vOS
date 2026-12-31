@@ -26,6 +26,8 @@ class GrepOpts {
     let only_matching: bool;
     let word: bool;
     let line_match: bool;
+    let no_messages: bool;   // -s: no messages about files that do not exist or cannot be read
+    let pattern_given: bool; // a pattern list came from -e or -f, so every operand is a file
     let patterns: vector<string>;
     let files: vector<string>;
 }
@@ -60,6 +62,42 @@ func to_lower_ascii(s: string) -> string {
     return out;
 }
 
+// A pattern list holds one pattern per line (POSIX): "-e 'a\nb'" is two patterns
+func add_patterns(opts: GrepOpts, list: string) -> void {
+    let start = 0;
+    for (let i = 0; i < list.len(); i += 1) {
+        if (list[i] == '\n') {
+            opts.patterns.push(list.substr(start, i - start));
+            start = i + 1;
+        }
+    }
+    opts.patterns.push(list.substr(start, list.len() - start));
+}
+
+// -f file: one pattern per line; an empty file gives no patterns, which match nothing
+func add_pattern_file(opts: GrepOpts, path: string) -> void {
+    let text = "";
+    if (path == "-") {
+        let data, err = os.stdin().read_all();
+        if (err != nil) {
+            eprintln(f"grep: {err}");
+            os.exit(2);
+        }
+        text = data;
+    } else {
+        let data, err = os.read_file(path);
+        if (err != nil) {
+            eprintln(f"grep: {err}");
+            os.exit(2);
+        }
+        text = data;
+    }
+    opts.pattern_given = true;
+    if (text.len() == 0) { return; }
+    if (text[text.len() - 1] == '\n') { text = text.substr(0, text.len() - 1); }
+    add_patterns(opts, text);
+}
+
 func parse_args() -> GrepOpts {
     let opts = new GrepOpts();
     let args = os.args();
@@ -92,8 +130,12 @@ func parse_args() -> GrepOpts {
             else if (arg == "--only-matching") { opts.only_matching = true; }
             else if (arg == "--word-regexp") { opts.word = true; }
             else if (arg == "--line-regexp") { opts.line_match = true; }
+            else if (arg == "--no-messages") { opts.no_messages = true; }
             else if (arg.find("--regexp=") == 0) {
-                opts.patterns.push(arg.substr(9, arg.len() - 9));
+                add_patterns(opts, arg.substr(9, arg.len() - 9));
+                opts.pattern_given = true;
+            } else if (arg.find("--file=") == 0) {
+                add_pattern_file(opts, arg.substr(7, arg.len() - 7));
             } else {
                 eprintln(f"grep: unknown option '{arg}'");
                 os.exit(2);
@@ -118,17 +160,23 @@ func parse_args() -> GrepOpts {
                 else if (c == 'o') { opts.only_matching = true; }
                 else if (c == 'w') { opts.word = true; }
                 else if (c == 'x') { opts.line_match = true; }
-                else if (c == 'e') {
-                    let pat = arg.substr(k + 1, arg.len() - k - 1);
-                    if (pat == "") {
+                else if (c == 's') { opts.no_messages = true; }
+                else if (c == 'e' || c == 'f') {
+                    let value = arg.substr(k + 1, arg.len() - k - 1);
+                    if (k + 1 >= arg.len()) {
                         i += 1;
                         if (i >= args.len()) {
-                            eprintln("grep: option '-e' requires an argument");
+                            eprintln(f"grep: option '-{c:c}' requires an argument");
                             os.exit(2);
                         }
-                        pat = args[i];
+                        value = args[i];
                     }
-                    opts.patterns.push(pat);
+                    if (c == 'e') {
+                        add_patterns(opts, value);
+                        opts.pattern_given = true;
+                    } else {
+                        add_pattern_file(opts, value);
+                    }
                     break;
                 } else {
                     eprintln(f"grep: unknown option '-{c:c}'");
@@ -139,15 +187,16 @@ func parse_args() -> GrepOpts {
             i += 1;
             continue;
         }
-        if (opts.patterns.len() == 0) {
-            opts.patterns.push(arg);
+        if (!opts.pattern_given) {
+            add_patterns(opts, arg);
+            opts.pattern_given = true;
         } else {
             opts.files.push(arg);
         }
         i += 1;
     }
-    if (opts.patterns.len() == 0) {
-        eprintln("grep: no pattern specified");
+    if (!opts.pattern_given) {
+        eprintln("usage: grep [-EFcilnqsvx] [-e pattern_list]... [-f pattern_file]... [pattern_list] [file...]");
         os.exit(2);
     }
     if (opts.files.len() == 0) {
@@ -274,16 +323,19 @@ func print_only_matches(line: string, hay: string, compiled: vector<CompiledPatt
 func process_file(path: string, compiled: vector<CompiledPattern>, opts: GrepOpts, show_name: bool, pmatch_raw: rawptr<void>) -> (bool, bool) {
     let file: os.File = nil;
     let err: error = nil;
+    // POSIX names standard input this way in what grep writes
+    let name = path;
+    if (path == "-") { name = "(standard input)"; }
     if (path == "-") {
         file = os.stdin();
     } else if (os.is_dir(path)) {
-        eprintln(f"grep: {path}: Is a directory");
+        if (!opts.no_messages) { eprintln(f"grep: {path}: Is a directory"); }
         return false, true;
     } else {
         file, err = os.open(path, "r");
     }
     if (err != nil) {
-        eprintln(f"grep: {err}");
+        if (!opts.no_messages) { eprintln(f"grep: {err}"); }
         return false, true;
     }
     defer {
@@ -320,12 +372,12 @@ func process_file(path: string, compiled: vector<CompiledPattern>, opts: GrepOpt
                     count += 1;
                     if (opts.quiet) { return true, false; }
                     if (opts.list_files) {
-                        println(path);
+                        println(name);
                         return true, false;
                     }
                     if (!opts.count_only) {
                         let prefix = "";
-                        if (show_name) { prefix += f"{path}:"; }
+                        if (show_name) { prefix += f"{name}:"; }
                         if (opts.line_num) { prefix += f"{lineno}:"; }
                         if (opts.only_matching && !opts.invert) {
                             print_only_matches(line, hay, compiled, opts, pmatch_raw, prefix);
@@ -349,12 +401,12 @@ func process_file(path: string, compiled: vector<CompiledPattern>, opts: GrepOpt
                     count += 1;
                     if (opts.quiet) { return true, false; }
                     if (opts.list_files) {
-                        println(path);
+                        println(name);
                         return true, false;
                     }
                     if (!opts.count_only) {
                         let prefix = "";
-                        if (show_name) { prefix += f"{path}:"; }
+                        if (show_name) { prefix += f"{name}:"; }
                         if (opts.line_num) { prefix += f"{lineno}:"; }
                         if (opts.only_matching && !opts.invert) {
                             print_only_matches(pending, hay, compiled, opts, pmatch_raw, prefix);
@@ -369,7 +421,7 @@ func process_file(path: string, compiled: vector<CompiledPattern>, opts: GrepOpt
     }
 
     if (opts.count_only && !opts.quiet && !opts.list_files) {
-        if (show_name) { println(f"{path}:{count}"); }
+        if (show_name) { println(f"{name}:{count}"); }
         else { println(f"{count}"); }
     }
     return any_match, false;
