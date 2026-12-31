@@ -28,6 +28,9 @@ class DuState {
     let max_depth: int;
     let status: int;
     let seen: map<string, bool>;
+    let follow: string;         // "P" (default), "H" for operands only, "L" for every link
+    let one_fs: bool;           // -x: stay on the operand's file system
+    let root_device: i64;
 }
 
 func entry_usage(info: os.Stat, bytes: bool) -> i64 {
@@ -40,6 +43,19 @@ func walk(path: string, depth: int, state: DuState) -> (i64, error) {
     let info, err = os.lstat(path);
     if (err != nil) {
         return 0, err;
+    }
+    let follow = state.follow == "L" || (depth == 0 && state.follow == "H");
+    if (follow && info.is_symlink()) {
+        let target, terr = os.stat(path);
+        if (terr == nil) { info = target; }
+    }
+    if (depth == 0) { state.root_device = info.device; }
+    if (state.one_fs && info.device != state.root_device) { return 0, nil; }
+    if (info.is_dir() && state.follow != "P") {
+        // Through links the same directory can turn up twice, or inside itself
+        let key = f"{info.device}:{info.inode}";
+        if (state.seen.contains(key)) { return 0, nil; }
+        state.seen[key] = true;
     }
     if (!info.is_dir()) {
         if (info.links > 1) {
@@ -55,7 +71,7 @@ func walk(path: string, depth: int, state: DuState) -> (i64, error) {
         }
         return usage, nil;
     }
-    let total: i64 = 0;
+    let total: i64 = entry_usage(info, state.bytes);
     let names, derr = os.list_dir(path);
     if (derr != nil) {
         return 0, derr;
@@ -77,13 +93,17 @@ func walk(path: string, depth: int, state: DuState) -> (i64, error) {
 }
 
 func main() -> int {
-    let options = cli.parse("du", "[-abchks] [-d depth] [file...]", "abchksd:");
+    let options = cli.parse("du", "[-abchksx] [-H|-L] [-d depth] [file...]", "abchksxHLd:");
     let state = new DuState();
     state.show_all = options.has("a");
     state.bytes = options.has("b");
     state.human = options.has("h");
     state.summarize = options.has("s");
     state.max_depth = -1;
+    state.one_fs = options.has("x");
+    state.follow = "P";
+    let links = options.last("HL");
+    if (links != "") { state.follow = links; }
     if (options.has("d")) {
         state.max_depth = int(options.number("d", -1));
         if (state.max_depth < 0) { cli.fail("du", "invalid max depth"); }
