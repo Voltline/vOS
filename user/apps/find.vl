@@ -2,8 +2,9 @@
 //
 // find [-H|-L|-P] [path...] [expression]. Options: -maxdepth N, -mindepth N, -depth, -xdev.
 // Tests: -name, -iname, -path, -ipath (shell patterns), -type [fdlcbps], -size [+-]N[ckMG],
-// -mtime/-mmin [+-]N, -newer file, -empty, -perm [-]mode, -user name, -true, -false.
-// Actions: -print, -print0, -exec cmd {} ; and {} +, -delete, -prune, -quit.
+// -atime/-ctime/-mtime/-mmin [+-]N, -newer file, -links [+-]N, -empty, -perm [-]mode,
+// -user name, -group name, -nouser, -nogroup, -true, -false.
+// Actions: -print, -print0, -exec cmd {} ; and {} +, -ok cmd {} ;, -delete, -prune, -quit.
 // Operators: ( ), !, -not, -a, -and, -o, -or. Without an action, -print.
 import os;
 import cli;
@@ -11,6 +12,10 @@ import cli;
 extern "C" func unlink(path: string) -> i32;
 extern "C" func rmdir(path: string) -> i32;
 extern "C" func time(out: u64) -> i64;
+extern "C" func stat(path: string, buf: rawptr<void>) -> i32;
+extern "C" func lstat(path: string, buf: rawptr<void>) -> i32;
+extern "C" func calloc(nmemb: u64, size: u64) -> rawptr<void>;
+extern "C" func free(ptr: rawptr<void>) -> void;
 
 const N_AND: int = 1;
 const N_OR: int = 2;
@@ -33,6 +38,13 @@ const N_EXEC_PLUS: int = 18;
 const N_DELETE: int = 19;
 const N_PRUNE: int = 20;
 const N_QUIT: int = 21;
+const N_ATIME: int = 22;
+const N_CTIME: int = 23;
+const N_LINKS: int = 24;
+const N_GROUP: int = 25;
+const N_NOUSER: int = 26;
+const N_NOGROUP: int = 27;
+const N_OK: int = 28;
 
 class Node {
     let kind: int;
@@ -52,6 +64,7 @@ class Entry {
     let name: string;
     let info: os.Stat;
     let depth: int;
+    let followed: bool;         // info describes the target of a symbolic link
 }
 
 class Finder {
@@ -69,6 +82,7 @@ class Finder {
     let quit: bool;
     let status: int;
     let root_device: i64;
+    let ancestors: vector<os.Stat>; // directories being walked, for -L loop checks
 
     func complain(message: string) {
         eprintln(f"find: {message}");
@@ -184,6 +198,29 @@ class Finder {
             else if (rest != "" && rest != "b") { cli.fail("find", f"invalid -size unit '{rest}'"); }
             return n;
         }
+        if (a == "-atime" || a == "-ctime") {
+            let n = this.leaf(N_ATIME);
+            if (a == "-ctime") { n.kind = N_CTIME; }
+            let _ = this.signed(n, this.next_arg(a), a);
+            n.unit = 86400;
+            return n;
+        }
+        if (a == "-links") {
+            let n = this.leaf(N_LINKS);
+            let rest = this.signed(n, this.next_arg(a), a);
+            if (rest != "") { cli.fail("find", f"invalid argument to '{a}'"); }
+            return n;
+        }
+        if (a == "-nouser") { return this.leaf(N_NOUSER); }
+        if (a == "-nogroup") { return this.leaf(N_NOGROUP); }
+        if (a == "-group") {
+            let n = this.leaf(N_GROUP);
+            n.text = this.next_arg(a);
+            let v, err = parse_int(n.text);
+            n.number = -1;
+            if (err == nil) { n.number = v; }
+            return n;
+        }
         if (a == "-mtime" || a == "-mmin") {
             let n = this.leaf(N_MTIME);
             let _ = this.signed(n, this.next_arg(a), a);
@@ -194,9 +231,13 @@ class Finder {
         if (a == "-newer") {
             let n = this.leaf(N_NEWER);
             let ref = this.next_arg(a);
-            let info, err = os.stat(ref);
-            if (err != nil) { cli.fail("find", f"{ref}: {err}"); }
-            n.number = info.mtime;
+            // With -H or -L the file a link points to; with -P the link itself
+            let ns, ok = mtime_ns(ref, this.follow != "P");
+            if (!ok) {
+                let _, err = os.lstat(ref);
+                cli.fail("find", f"{ref}: {err}");
+            }
+            n.number = ns;
             return n;
         }
         if (a == "-empty") { return this.leaf(N_EMPTY); }
@@ -231,12 +272,13 @@ class Finder {
         }
         if (a == "-prune") { return this.leaf(N_PRUNE); }
         if (a == "-quit") { return this.leaf(N_QUIT); }
-        if (a == "-exec") {
+        if (a == "-exec" || a == "-ok") {
             let n = this.leaf(N_EXEC);
+            if (a == "-ok") { n.kind = N_OK; }
             while (true) {
-                let w = this.next_arg("-exec");
+                let w = this.next_arg(a);
                 if (w == ";") { break; }
-                if (w == "+" && n.command.len() > 0 && n.command[n.command.len() - 1] == "{}") {
+                if (a == "-exec" && w == "+" && n.command.len() > 0 && n.command[n.command.len() - 1] == "{}") {
                     n.kind = N_EXEC_PLUS;
                     n.command.pop();
                     this.execs.push(n);
@@ -244,7 +286,7 @@ class Finder {
                 }
                 n.command.push(w);
             }
-            if (n.command.len() == 0) { cli.fail("find", "missing command for -exec"); }
+            if (n.command.len() == 0) { cli.fail("find", f"missing command for {a}"); }
             return n;
         }
         if (a == "-maxdepth" || a == "-mindepth") {
@@ -263,13 +305,34 @@ class Finder {
     func has_action(n: Node) -> bool {
         if (n == nil) { return false; }
         let k = n.kind;
-        if (k == N_PRINT || k == N_PRINT0 || k == N_EXEC || k == N_EXEC_PLUS || k == N_DELETE || k == N_QUIT) { return true; }
+        if (k == N_PRINT || k == N_PRINT0 || k == N_EXEC || k == N_EXEC_PLUS || k == N_OK || k == N_DELETE || k == N_QUIT) { return true; }
         return this.has_action(n.left) || this.has_action(n.right);
     }
 
     func run_exec(n: Node, path: string) -> bool {
         let cmd: vector<string> = [];
         for w in n.command { cmd.push(w.replace("{}", path)); }
+        let code, err = os.run(cmd);
+        if (err != nil) {
+            this.complain(f"{cmd[0]}: {err}");
+            return false;
+        }
+        return code == 0;
+    }
+
+    // -ok: ask on standard error, run only on an answer starting with y
+    func run_ok(n: Node, path: string) -> bool {
+        let cmd: vector<string> = [];
+        for w in n.command { cmd.push(w.replace("{}", path)); }
+        let _ = os.stdout().flush();
+        let shown = "";
+        for w in cmd {
+            if (shown != "") { shown += " "; }
+            shown += w;
+        }
+        eprint(f"< {shown} > ? ");
+        let answer, _ = os.stdin().readln();
+        if (answer.len() == 0 || (answer[0] != 'y' && answer[0] != 'Y')) { return false; }
         let code, err = os.run(cmd);
         if (err != nil) {
             this.complain(f"{cmd[0]}: {err}");
@@ -307,7 +370,14 @@ class Finder {
             let age = (this.now - e.info.mtime) / n.unit;
             return compare(age, n.cmp, n.number);
         }
-        if (k == N_NEWER) { return e.info.mtime > n.number; }
+        if (k == N_ATIME) { return compare((this.now - e.info.atime) / n.unit, n.cmp, n.number); }
+        if (k == N_CTIME) { return compare((this.now - e.info.ctime) / n.unit, n.cmp, n.number); }
+        if (k == N_LINKS) { return compare(i64(e.info.links), n.cmp, n.number); }
+        if (k == N_NEWER) {
+            let ns, ok = mtime_ns(e.path, e.followed);
+            if (!ok) { ns = e.info.mtime * 1000000000; }
+            return ns > n.number;
+        }
         if (k == N_EMPTY) {
             if (e.info.is_dir()) {
                 let names, err = os.list_dir(e.path);
@@ -325,6 +395,14 @@ class Finder {
             if (n.number >= 0) { return i64(e.info.uid) == n.number; }
             return os.user_name(e.info.uid) == n.text;
         }
+        if (k == N_GROUP) {
+            if (n.number >= 0) { return i64(e.info.gid) == n.number; }
+            return os.group_name(e.info.gid) == n.text;
+        }
+        // user_name and group_name give back the number when nobody has it
+        if (k == N_NOUSER) { return os.user_name(e.info.uid) == f"{e.info.uid}"; }
+        if (k == N_NOGROUP) { return os.group_name(e.info.gid) == f"{e.info.gid}"; }
+        if (k == N_OK) { return this.run_ok(n, e.path); }
         if (k == N_PRINT) { println(e.path); return true; }
         if (k == N_PRINT0) { print(e.path); print("\0"); return true; }
         if (k == N_EXEC) { return this.run_exec(n, e.path); }
@@ -360,9 +438,10 @@ class Finder {
         if (this.quit) { return; }
         let info, err = os.lstat(path);
         let follow = this.follow == "L" || (top && this.follow == "H");
+        let followed = false;
         if (err == nil && follow && info.is_symlink()) {
             let target, terr = os.stat(path);
-            if (terr == nil) { info = target; }
+            if (terr == nil) { info = target; followed = true; }
         }
         if (err != nil) {
             this.complain(f"{err}");
@@ -374,11 +453,23 @@ class Finder {
         e.name = name;
         e.info = info;
         e.depth = depth;
+        e.followed = followed;
         this.pruned = false;
         if (!this.depth_first) { this.visit(e); }
         let descend = info.is_dir() && !this.pruned && depth < this.max_depth &&
                       (!this.xdev || info.device == this.root_device);
+        if (descend && followed) {
+            // A link back to a directory above would walk forever
+            for up in this.ancestors {
+                if (up.device == info.device && up.inode == info.inode) {
+                    this.complain(f"File system loop detected; '{path}' is part of the same file system loop as an ancestor directory.");
+                    descend = false;
+                    break;
+                }
+            }
+        }
         if (descend) {
+            this.ancestors.push(info);
             let names, lerr = os.list_dir(path);
             if (lerr != nil) {
                 this.complain(f"{lerr}");
@@ -388,9 +479,28 @@ class Finder {
                     this.walk(cli.join(path, child), child, depth + 1, false);
                 }
             }
+            this.ancestors.pop();
         }
         if (this.depth_first && !this.quit) { this.visit(e); }
     }
+}
+
+// Modification time in nanoseconds; os.Stat only keeps whole seconds, and -newer has to tell
+// apart files made within the same second. The generic struct stat layout of AArch64 and
+// RISC-V has st_mtim at byte 88.
+func mtime_ns(path: string, follow: bool) -> (i64, bool) {
+    let buf = calloc(16, 8);
+    let rc: i32 = 0;
+    let ns: i64 = 0;
+    unsafe {
+        if (follow) { rc = stat(path, buf); } else { rc = lstat(path, buf); }
+        if (rc == 0) {
+            let words = rawptr<i64>(buf).as_span(16);
+            ns = words[11] * 1000000000 + words[12];
+        }
+        free(buf);
+    }
+    return ns, rc == 0;
 }
 
 func type_letter(info: os.Stat) -> string {
