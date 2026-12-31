@@ -1,0 +1,84 @@
+#!/bin/sh
+# FILE: user/apps/posix/file
+# file: determine file type (POSIX), on top of the file program from the file project
+#
+# The file project's own options mean other things for -d (debugging), -i (MIME types), and
+# -m (a magic list that replaces the system's), and it has no -M. This script takes POSIX's
+# file [-dh] [-M file] [-m file] file... and runs that program, which is in /usr/libexec/file:
+#   -d       the system's tests (the default, unless -M or -m is given)
+#   -h       a symbolic link is named as one, not followed
+#   -i       a regular file is named "regular file", without looking into it
+#   -M file  only the tests in file, without the system's tests (unless -d is given too)
+#   -m file  the tests in file, then the system's tests (unless -M is given too)
+# Any other option, or a long one such as --mime-type, gives all the arguments to that program
+# as they are, so its own options still work.
+
+real=/usr/libexec/file/file
+system_magic=/usr/share/misc/magic
+
+skip=
+for arg do
+    if [ -n "$skip" ]; then skip=; continue; fi
+    case $arg in
+    --) break ;;
+    --*) exec "$real" "$@" ;;
+    -) break ;;
+    -*) rest=${arg#-}
+        while [ -n "$rest" ]; do
+            c=${rest%"${rest#?}"}; rest=${rest#?}
+            case $c in
+            [dhi]) ;;
+            [Mm]) [ -z "$rest" ] && skip=1; break ;;
+            *) exec "$real" "$@" ;;
+            esac
+        done ;;
+    *) break ;;
+    esac
+done
+
+dflag= hflag= iflag= Mflag= mflag= list=
+add() {
+    if [ -n "$list" ]; then list=$list:$1; else list=$1; fi
+}
+while getopts dhiM:m: opt; do
+    case $opt in
+    d) dflag=1 ;;
+    h) hflag=1 ;;
+    i) iflag=1 ;;
+    M) Mflag=1; add "$OPTARG" ;;
+    m) mflag=1; add "$OPTARG" ;;
+    *) echo "usage: file [-dhi] [-M file] [-m file] file..." >&2; exit 2 ;;
+    esac
+done
+shift $((OPTIND - 1))
+if [ $# -eq 0 ]; then
+    echo "usage: file [-dhi] [-M file] [-m file] file..." >&2
+    exit 2
+fi
+
+opts=
+if [ -n "$hflag" ]; then opts=-h; else opts=-L; fi
+if [ -n "$Mflag" ] && [ -z "$dflag" ]; then
+    # only the tests named: none of the tests on the contents that the program makes itself
+    opts="$opts -e apptype -e ascii -e cdf -e compress -e csv -e elf -e encoding -e json -e simh -e tar -e tokens"
+elif [ -n "$list" ] || [ -n "$dflag" ]; then
+    add "$system_magic"
+fi
+
+status=0
+for f do
+    if [ -n "$iflag" ]; then
+        if [ -n "$hflag" ] && [ -L "$f" ]; then
+            :
+        elif [ -f "$f" ]; then
+            printf '%s: regular file\n' "$f"
+            continue
+        fi
+    fi
+    if [ -n "$list" ]; then
+        "$real" $opts -m "$list" -- "$f" || status=1
+    else
+        "$real" $opts -- "$f" || status=1
+    fi
+done
+exit $status

@@ -1,0 +1,31 @@
+#!/bin/sh
+# FILE: user/apps/posix/c17
+# c17: compile standard C programs (POSIX), with clang in C17 mode
+#
+# POSIX lets an option and its argument be separate words; clang takes them that way too, but
+# for -O, so "-O 1" becomes "-O1" here. Everything else goes to clang unchanged.
+# In C17 mode musl's headers declare only ISO C, so _POSIX_C_SOURCE is defined here, to make
+# POSIX's interfaces visible to the programs that c17 compiles (lex's scanners call fileno, for
+# one), unless the command line defines or undefines it itself.
+
+posix=-D_POSIX_C_SOURCE=202405L
+for arg do
+    shift
+    case $arg in
+    -D_POSIX_C_SOURCE|-D_POSIX_C_SOURCE=*|-U_POSIX_C_SOURCE) posix= ;;
+    esac
+    if [ -n "${pending_O+x}" ]; then
+        unset pending_O
+        case $arg in
+        [0-9s]) set -- "$@" "-O$arg"; continue ;;
+        *) set -- "$@" -O ;;
+        esac
+    fi
+    if [ "$arg" = -O ]; then
+        pending_O=1
+        continue
+    fi
+    set -- "$@" "$arg"
+done
+[ -n "${pending_O+x}" ] && set -- "$@" -O
+exec /usr/bin/clang -std=c17 ${posix:+"$posix"} "$@"

@@ -6,7 +6,8 @@
 #   - LLVM's headers and the static libraries the native vlangc links (<sysroot>/usr/llvm);
 #   - clang and clang++, laid out with what they need to compile and link C and C++ in
 #     <out>/clang-root, which the disk image takes as /usr: bin/clang with the clang++, cc, and c++
-#     names and the configuration files, the compiler's own headers and builtins in
+#     names and the configuration files, POSIX's ar, nm, and strip (llvm-ar, llvm-nm, and
+#     llvm-objcopy, which also answer to ranlib and objcopy), the compiler's own headers and builtins in
 #     lib/clang/19, and the libc++ libraries. The disk image adds the headers of musl and libc++
 #     and musl's libraries from the sysroot.
 # Everything is single-threaded (vOS runs each as one process) and has only the architecture's
@@ -141,9 +142,9 @@ echo "==> Configuring the ${VOS_ARCH} LLVM tree (llc, lld, clang: -O2, ThinLTO, 
     -DHAVE_MALLINFO=0 \
     -DHAVE_MALLINFO2=0
 
-echo "==> Building ${VOS_ARCH} llc, lld, clang, and vlangc's LLVM libraries"
+echo "==> Building ${VOS_ARCH} llc, lld, clang, ar, nm, strip, and vlangc's LLVM libraries"
 "${NINJA_BIN}" -C "${TARGET_BUILD}" -j "${JOBS}" llc lld clang clang-resource-headers \
-    "${VLANGC_LIBS[@]/#/LLVM}"
+    llvm-ar llvm-nm llvm-objcopy "${VLANGC_LIBS[@]/#/LLVM}"
 
 # 4. llc and ld.lld
 mkdir -p "$(dirname "${OUT_LLC}")"
@@ -166,6 +167,12 @@ RES="${OUT_ROOT}/lib/clang/${LLVM_MAJOR}"
 mkdir -p "${OUT_ROOT}/bin" "${OUT_ROOT}/lib" "${RES}/lib/${TRIPLE}"
 cp "${TARGET_BUILD}/bin/clang-${LLVM_MAJOR}" "${OUT_ROOT}/bin/clang"
 "${STRIP_BIN}" "${OUT_ROOT}/bin/clang"
+# POSIX's ar, nm, and strip; llvm-ar is also ranlib, and llvm-objcopy is strip or objcopy by its
+# name (the disk image adds ranlib and objcopy as links)
+cp "${TARGET_BUILD}/bin/llvm-ar" "${OUT_ROOT}/bin/ar"
+cp "${TARGET_BUILD}/bin/llvm-nm" "${OUT_ROOT}/bin/nm"
+cp "${TARGET_BUILD}/bin/llvm-objcopy" "${OUT_ROOT}/bin/strip"
+"${STRIP_BIN}" "${OUT_ROOT}/bin/ar" "${OUT_ROOT}/bin/nm" "${OUT_ROOT}/bin/strip"
 cp -R "${TARGET_BUILD}/lib/clang/${LLVM_MAJOR}/include" "${RES}/include"
 cp "${SYSROOT_USR}/lib/libclang_rt.builtins.a" "${RES}/lib/${TRIPLE}/libclang_rt.builtins.a"
 # Without these, the driver asks for GCC's crtbeginT.o and crtend.o.
@@ -193,4 +200,4 @@ done
 echo 'GROUP(libc++_static.a libc++abi.a)' > "${OUT_ROOT}/lib/libc++.a"
 
 echo "==> LLVM for vOS ${VOS_ARCH}:"
-ls -lh "${OUT_LLC}" "${OUT_LLD}" "${OUT_ROOT}/bin/clang"
+ls -lh "${OUT_LLC}" "${OUT_LLD}" "${OUT_ROOT}/bin/clang" "${OUT_ROOT}/bin/ar" "${OUT_ROOT}/bin/nm" "${OUT_ROOT}/bin/strip"
