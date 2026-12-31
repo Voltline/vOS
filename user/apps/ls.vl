@@ -19,6 +19,9 @@ class Lister {
     let options: cli.Options;
     let long: bool;
     let columns: bool;
+    let across: bool;                   // -x: fill the columns across, row by row
+    let stream: bool;                   // -m: names separated by ", "
+    let quote: bool;                    // -q, or a terminal: non-printable characters as '?'
     let color: bool;
     let width: int;
     let status: int;
@@ -61,9 +64,9 @@ class Lister {
         return order < 0 || (order == 0 && a.name < b.name);
     }
 
-    // Merge sort, so that large directories stay fast
+    // Merge sort, so that large directories stay fast. -f and -U keep the directory's order.
     func sort(list: vector<Entry>) -> vector<Entry> {
-        if (list.len() < 2 || this.has("U")) { return list; }
+        if (list.len() < 2 || this.has("U") || this.has("f")) { return list; }
         let left: vector<Entry> = [];
         let right: vector<Entry> = [];
         for (let i = 0; i < list.len(); i += 1) {
@@ -96,8 +99,25 @@ class Lister {
         return "";
     }
 
+    // The name as written: with -q, each control character becomes '?'
+    func shown(name: string) -> string {
+        if (!this.quote) { return name; }
+        let out = "";
+        let run = 0;
+        for (let i = 0; i < name.len(); i += 1) {
+            let c = name[i];
+            if (c < 32 || c == 127) {
+                out += name.substr(run, i - run) + "?";
+                run = i + 1;
+            }
+        }
+        if (run == 0) { return name; }
+        return out + name.substr(run, name.len() - run);
+    }
+
     func paint(entry: Entry) -> string {
-        if (!this.color) { return entry.name; }
+        let name = this.shown(entry.name);
+        if (!this.color) { return name; }
         let code = "";
         let info = entry.info;
         if (info.is_dir()) { code = "1;34"; }
@@ -106,8 +126,8 @@ class Lister {
         else if (info.type == 's') { code = "1;35"; }
         else if (!info.is_file()) { code = "1;33"; }
         else if ((info.mode & 73) != 0) { code = "1;32"; }
-        if (code == "") { return entry.name; }
-        return f"\x1b[{code}m{entry.name}\x1b[0m";
+        if (code == "") { return name; }
+        return f"\x1b[{code}m{name}\x1b[0m";
     }
 
     func size(value: i64) -> string {
@@ -158,7 +178,7 @@ class Lister {
         line += std.format_time(when, format) + " " + this.paint(entry);
         if (info.is_symlink()) {
             let target, err = os.readlink(entry.path);
-            return f"{line} -> {target}";
+            return f"{line} -> {this.shown(target)}";
         }
         return line + this.suffix(info);
     }
@@ -166,20 +186,35 @@ class Lister {
     func show_columns(list: vector<Entry>) -> void {
         let widest = 0;
         for entry in list {
-            let width = cli.text_width(this.prefix(entry) + entry.name + this.suffix(entry.info));
+            let width = cli.text_width(this.prefix(entry) + this.shown(entry.name) + this.suffix(entry.info));
             if (width > widest) { widest = width; }
         }
         widest += 2;
         let count = this.width / widest;
         if (count < 1) { count = 1; }
         let rows = (list.len() + count - 1) / count;
+        if (this.across) {
+            // -x: entries go left to right, then down
+            for (let i = 0; i < list.len(); i += 1) {
+                let entry = list[i];
+                let mark = this.suffix(entry.info);
+                print(this.prefix(entry) + this.paint(entry) + mark);
+                if ((i + 1) % count == 0 || i + 1 == list.len()) {
+                    println();
+                } else {
+                    let used = cli.text_width(this.prefix(entry) + this.shown(entry.name) + mark);
+                    print(cli.pad("", widest - used));
+                }
+            }
+            return;
+        }
         for (let row = 0; row < rows; row += 1) {
             for (let i = row; i < list.len(); i += rows) {
                 let entry = list[i];
                 let mark = this.suffix(entry.info);
                 print(this.prefix(entry) + this.paint(entry) + mark);
                 if (i + rows < list.len()) {
-                    let used = cli.text_width(this.prefix(entry) + entry.name + mark);
+                    let used = cli.text_width(this.prefix(entry) + this.shown(entry.name) + mark);
                     print(cli.pad("", widest - used));
                 }
             }
@@ -187,8 +222,31 @@ class Lister {
         }
     }
 
+    // -m: "a, b, c", starting a new line before an entry that would pass the width
+    func show_stream(list: vector<Entry>) -> void {
+        let used = 0;
+        for (let i = 0; i < list.len(); i += 1) {
+            let entry = list[i];
+            let text = this.prefix(entry) + this.shown(entry.name) + this.suffix(entry.info);
+            let width = cli.text_width(text);
+            if (i + 1 < list.len()) { width += 1; } // the comma
+            if (used > 0 && used + 1 + width > this.width) {
+                println();
+                used = 0;
+            } else if (used > 0) {
+                print(" ");
+                used += 1;
+            }
+            print(this.prefix(entry) + this.paint(entry) + this.suffix(entry.info));
+            if (i + 1 < list.len()) { print(","); }
+            used += width;
+        }
+        println();
+    }
+
     func show(list: vector<Entry>) -> void {
         if (list.len() == 0) { return; }
+        if (this.stream) { this.show_stream(list); return; }
         if (this.columns) { this.show_columns(list); return; }
         for entry in list {
             if (this.long) { println(this.long_line(entry)); }
@@ -199,11 +257,12 @@ class Lister {
     func list_dir(path: string, titles: bool) -> void {
         let names, err = os.list_dir(path);
         if (err != nil) { this.report(err); return; }
-        if (this.has("a")) { names = with_dots(names); }
+        let all = this.has("a") || this.has("f"); // -f turns on -a
+        if (all) { names = with_dots(names); }
         let list: vector<Entry> = [];
         let blocks: i64 = 0;
         for name in names {
-            if (name[0] == '.' && !this.has("a") && !this.has("A")) { continue; }
+            if (name[0] == '.' && !all && !this.has("A")) { continue; }
             let entry, failed = this.load(name, cli.join(path, name), this.has("L"));
             if (failed != nil) {
                 if (failed.kind() != os.Kind.NOT_FOUND) { this.report(failed); } // removed in the meantime
@@ -285,7 +344,7 @@ func mode_text(info: os.Stat) -> string {
 func main() -> int {
     // --color[=always|auto|never] is the only long option
     let color = "never";
-    let options = cli.parse_long("ls", "[-1AaCcdFgHhiLlnopRrSstUux] [--color[=when]] [file...]", "1AaCcdFgHhiLlnopRrSstUux", ["color"]);
+    let options = cli.parse_long("ls", "[-1AaCcdFfgHhikLlmnopqRrSstUux] [--color[=when]] [file...]", "1AaCcdFfgHhikLlmnopqRrSstUux", ["color"]);
     if (options.values.contains("color")) { color = options.values["color"]; }
     let terminal = os.stdout().is_terminal();
 
@@ -293,8 +352,12 @@ func main() -> int {
     lister.options = options;
     lister.long = options.has("l") || options.has("n") || options.has("g") || options.has("o");
     lister.color = color == "always" || color == "" || (color == "auto" && terminal);
-    let layout = options.last("1Cx");
+    let layout = options.last("1Cxm");
+    lister.stream = !lister.long && layout == "m";
     lister.columns = !lister.long && (layout == "C" || layout == "x" || (terminal && layout == ""));
+    lister.across = layout == "x";
+    // -k: -s and "total" count 1024-byte blocks, which they do already
+    lister.quote = options.has("q") || terminal;
     lister.width = 80;
     let width, height, err = os.terminal_size();
     if (err == nil) { lister.width = width; }
