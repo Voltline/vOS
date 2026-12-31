@@ -29,6 +29,7 @@ void trap_exit(struct trap_frame *f, bool from_user)
             smp_cpu()->resched = false;
             proc_yield();
         }
+        proc_cpu_limit_check();
         signal_deliver(f);
         proc_account(TIME_SYS);
         smp_cpu()->in_user = true;
