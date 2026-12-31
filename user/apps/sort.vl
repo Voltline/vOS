@@ -1,8 +1,10 @@
 // sort - Sort lines of text
 //
-// sort [-bcfhnrsu] [-k start[,end]] [-t sep] [-o output] [file...]. Lines that compare equal
-// keep their input order with -s; otherwise the whole line breaks ties. -u keeps the first of
-// each run of equal lines (equal keys, with -k). -c only checks that the input is sorted.
+// sort [-bCcdfhimnrsu] [-k start[,end]]... [-t sep] [-o output] [file...]. Keys compare in
+// order; a key with ordering letters of its own ignores the global ones (POSIX). Lines whose keys
+// compare equal keep their input order with -s; otherwise the whole line breaks ties, in the
+// global direction. -u keeps the first of each run of equal keys. -c and -C only check that the
+// input is sorted; -m takes inputs that are already sorted.
 import os;
 import cli;
 
@@ -15,17 +17,16 @@ class Key {
     let human: bool;
     let fold: bool;
     let blanks: bool;
+    let dict: bool;         // -d: only blanks and alphanumerics count
+    let printable: bool;    // -i: non-printable characters do not count
     let reverse: bool;
+    let modified: bool;     // has ordering letters of its own, so the global options do not apply
 }
 
 class Sorter {
-    let key: Key;           // nil: the whole line
+    let keys: vector<Key>;  // empty: the whole line is the key
     let sep: string;        // "" : runs of blanks separate fields
-    let numeric: bool;
-    let human: bool;
-    let fold: bool;
-    let blanks: bool;
-    let reverse: bool;
+    let global: Key;        // the ordering options given outside -k
     let stable: bool;
 
     // Where field `n` (1-based) of `line` starts, or line.len()
@@ -57,11 +58,16 @@ class Sorter {
         return i;
     }
 
-    func key_of(line: string) -> string {
-        let k = this.key;
-        if (k == nil) { return line; }
+    // The options that order by key k: its own letters, or else the global ones (POSIX)
+    func flags_of(k: Key) -> Key {
+        if (k.modified) { return k; }
+        return this.global;
+    }
+
+    func key_of(line: string, k: Key) -> string {
+        let f = this.flags_of(k);
         let s = this.field_start(line, k.start_field);
-        if (k.blanks || this.blanks) {
+        if (f.blanks) {
             while (s < line.len() && is_blank(line[s])) { s += 1; }
         }
         if (k.start_char > 0) { s = min(line.len(), s + k.start_char - 1); }
@@ -69,7 +75,7 @@ class Sorter {
         if (k.end_field > 0) {
             let fs = this.field_start(line, k.end_field);
             if (k.end_char > 0) {
-                if (this.sep.len() == 0) {
+                if (this.sep.len() == 0 || f.blanks) {
                     while (fs < line.len() && is_blank(line[fs])) { fs += 1; }
                 }
                 e = min(line.len(), fs + k.end_char);
@@ -77,37 +83,28 @@ class Sorter {
                 e = this.field_end(line, fs);
             }
         }
-        if (e <= s) { return ""; }
+        if (e <= s) { return ""; } // A key past the end of the line is empty
         return line.substr(s, e - s);
     }
 
-    // < 0, 0 or > 0 as a sorts before, with or after b, by the key alone
-    func compare_keys(a: string, b: string) -> int {
-        let numeric = this.numeric;
-        let human = this.human;
-        let fold = this.fold;
-        let blanks = this.blanks;
-        if (this.key != nil) {
-            let k = this.key;
-            numeric = numeric || k.numeric;
-            human = human || k.human;
-            fold = fold || k.fold;
-            blanks = blanks || k.blanks;
-        }
-        let ka = this.key_of(a);
-        let kb = this.key_of(b);
-        if (numeric || human) {
-            let na = number_of(ka, human);
-            let nb = number_of(kb, human);
+    // < 0, 0 or > 0 as key text a sorts before, with or after b under the options f
+    func compare_text(ka: string, kb: string, f: Key) -> int {
+        if (f.numeric || f.human) {
+            let na = number_of(ka, f.human);
+            let nb = number_of(kb, f.human);
             if (na < nb) { return -1; }
             if (na > nb) { return 1; }
             return 0;
         }
-        if (blanks) {
+        if (f.blanks) {
             ka = skip_blanks(ka);
             kb = skip_blanks(kb);
         }
-        if (fold) {
+        if (f.dict || f.printable) {
+            ka = keep_chars(ka, f.dict, f.printable);
+            kb = keep_chars(kb, f.dict, f.printable);
+        }
+        if (f.fold) {
             ka = ka.to_upper();
             kb = kb.to_upper();
         }
@@ -116,16 +113,31 @@ class Sorter {
         return 0;
     }
 
-    func reversed() -> bool {
-        return this.reverse != (this.key != nil && this.key.reverse);
+    // By the keys alone, each in its own direction
+    func compare_keys(a: string, b: string) -> int {
+        if (this.keys.len() == 0) {
+            let c = this.compare_text(a, b, this.global);
+            if (this.global.reverse) { return -c; }
+            return c;
+        }
+        for k in this.keys {
+            let f = this.flags_of(k);
+            let c = this.compare_text(this.key_of(a, k), this.key_of(b, k), f);
+            if (c != 0) {
+                if (f.reverse) { return -c; }
+                return c;
+            }
+        }
+        return 0;
     }
 
+    // Lines whose keys are equal fall back to the whole line, in the global direction, unless -s
     func compare(a: string, b: string) -> int {
         let c = this.compare_keys(a, b);
         if (c == 0 && !this.stable) {
             if (a < b) { c = -1; } else if (a > b) { c = 1; }
+            if (this.global.reverse) { c = -c; }
         }
-        if (this.reversed()) { return -c; }
         return c;
     }
 
@@ -160,6 +172,27 @@ class Sorter {
         }
         return from;
     }
+}
+
+// -d keeps blanks and alphanumerics; -i keeps printable characters
+func keep_chars(text: string, dict: bool, printable: bool) -> string {
+    let out = "";
+    let run = 0;
+    for (let i = 0; i < text.len(); i += 1) {
+        let c = text[i];
+        let keep = true;
+        if (dict) {
+            keep = is_blank(c) || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 128;
+        }
+        if (printable && (c < 32 || c == 127)) { keep = false; }
+        if (!keep) {
+            if (i > run) { out += text.substr(run, i - run); }
+            run = i + 1;
+        }
+    }
+    if (run == 0) { return text; }
+    if (run < text.len()) { out += text.substr(run, text.len() - run); }
+    return out;
 }
 
 func is_blank(c: byte) -> bool { return c == ' ' || c == '\t'; }
@@ -250,23 +283,31 @@ func parse_pos(text: string, k: Key) -> vector<int> {
         else if (c == 'f') { k.fold = true; }
         else if (c == 'b') { k.blanks = true; }
         else if (c == 'r') { k.reverse = true; }
+        else if (c == 'd') { k.dict = true; }
+        else if (c == 'i') { k.printable = true; }
         else { cli.fail("sort", f"invalid key '{text}'"); }
+        k.modified = true;
         i += 1;
     }
     return [field, ch];
 }
 
 func main() -> int {
-    let options = cli.parse("sort", "[-bcfhnrsu] [-k start[,end]] [-t sep] [-o output] [file...]", "bcfhnrsuk:t:o:");
+    let usage = "[-bCcdfhimnrsu] [-k start[,end]]... [-t sep] [-o output] [file...]";
+    let options = cli.parse("sort", usage, "bCcdfhimnrsuk:t:o:");
     let s = new Sorter();
-    s.numeric = options.has("n");
-    s.human = options.has("h");
-    s.fold = options.has("f");
-    s.blanks = options.has("b");
-    s.reverse = options.has("r");
+    let g = new Key();
+    g.numeric = options.has("n");
+    g.human = options.has("h");
+    g.fold = options.has("f");
+    g.blanks = options.has("b");
+    g.dict = options.has("d");
+    g.printable = options.has("i");
+    g.reverse = options.has("r");
+    s.global = g;
     s.stable = options.has("s");
     let unique = options.has("u");
-    if (options.has("k")) { s.key = parse_key(options.values["k"]); }
+    for spec in options.all("k") { s.keys.push(parse_key(spec)); }
     if (options.has("t")) {
         s.sep = options.values["t"];
         if (s.sep.len() != 1) { cli.fail("sort", "the separator must be one character"); }
@@ -284,17 +325,23 @@ func main() -> int {
         }
     }
 
-    if (options.has("c")) {
+    // -c reports the first line out of order; -C only sets the exit status
+    let check = options.last("cC");
+    if (check != "") {
         for (let i = 1; i < lines.len(); i += 1) {
             let c = s.compare(lines[i - 1], lines[i]);
+            if (unique) { c = s.compare_keys(lines[i - 1], lines[i]); }
             if (c > 0 || (unique && c == 0)) {
-                eprintln(f"sort: {cli.title(options.args[0])}:{i + 1}: disorder: {lines[i]}");
+                if (check == "c") {
+                    eprintln(f"sort: {cli.title(options.args[0])}:{i + 1}: disorder: {lines[i]}");
+                }
                 return 1;
             }
         }
         return 0;
     }
 
+    // -m merges files that are already sorted; sorting them all gives the same order
     let sorted = s.sort(lines);
     // Read everything first: -o may name one of the inputs
     let out = os.stdout();
