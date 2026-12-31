@@ -331,6 +331,9 @@ int proc_rlimit(struct proc_group *g, int resource, const uint64_t *new_lim, uin
         } else {
             g->rlim[resource][0] = new_lim[0];
             g->rlim[resource][1] = new_lim[1];
+            if (resource == RLIMIT_CPU) {
+                g->xcpu_next = 0;
+            }
         }
     }
     spin_unlock(&g->lock);
@@ -340,6 +343,34 @@ int proc_rlimit(struct proc_group *g, int resource, const uint64_t *new_lim, uin
 uint64_t proc_rlimit_cur(const struct proc_group *g, int resource)
 {
     return __atomic_load_n(&g->rlim[resource][0], __ATOMIC_RELAXED);
+}
+
+void proc_cpu_limit_check(void)
+{
+    struct process *p = proc_current();
+    struct proc_group *g = p ? p->group : NULL;
+    if (!g) {
+        return;
+    }
+    uint64_t soft = __atomic_load_n(&g->rlim[RLIMIT_CPU][0], __ATOMIC_RELAXED);
+    if (soft == PROC_RLIM_INFINITY) {
+        return;
+    }
+    uint64_t hard = __atomic_load_n(&g->rlim[RLIMIT_CPU][1], __ATOMIC_RELAXED);
+    uint64_t ticks = __atomic_load_n(&g->utime, __ATOMIC_RELAXED) + __atomic_load_n(&g->stime, __ATOMIC_RELAXED);
+    uint64_t secs = arch_ticks_to_ns(ticks) / 1000000000UL;
+    if (secs < soft && secs < hard) {
+        return;
+    }
+    struct ksiginfo info = {.code = SI_KERNEL};
+    spin_lock(&proc_lock);
+    if (secs >= hard) {
+        signal_send_group_locked(g, SIGKILL, &info);
+    } else if (secs >= g->xcpu_next) {
+        g->xcpu_next = secs + 1;
+        signal_send_group_locked(g, SIGXCPU, &info);
+    }
+    spin_unlock(&proc_lock);
 }
 
 // RLIMIT_NPROC: whether a process of real user `uid`, with limit `lim`, may make one more task.

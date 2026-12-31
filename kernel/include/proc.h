@@ -265,8 +265,9 @@ struct proc_group {
     uint64_t nofile_cur, nofile_max; // RLIMIT_NOFILE
     // getrlimit()/setrlimit() for the other resources ([0] soft, [1] hard), except RLIMIT_DATA and
     // RLIMIT_AS, which the address space keeps. Inherited by fork() and kept across execve().
-    // Enforced: RLIMIT_FSIZE and RLIMIT_NPROC; the rest are kept only.
+    // Enforced: RLIMIT_CPU, RLIMIT_FSIZE and RLIMIT_NPROC; the rest are kept only.
     uint64_t rlim[PROC_RLIMITS][2];
+    uint64_t xcpu_next; // RLIMIT_CPU: CPU seconds at which the next SIGXCPU is due (0: at the limit)
     struct proc_sigaction sigactions[NSIG];
 };
 
@@ -599,6 +600,9 @@ int proc_nofile_limit(const uint64_t *new_lim, uint64_t *old_lim);
 // getrlimit()/setrlimit() of process group `g` for a resource in its rlim table; either may be NULL
 int proc_rlimit(struct proc_group *g, int resource, const uint64_t *new_lim, uint64_t *old_lim);
 uint64_t proc_rlimit_cur(const struct proc_group *g, int resource); // The soft limit
+// RLIMIT_CPU for the current process, on its way back to user mode: SIGXCPU at the soft limit and
+// once a second after it, SIGKILL at the hard limit
+void proc_cpu_limit_check(void);
 // Read or replace the 16-byte process name (comm) under the process lock.
 void proc_get_comm(struct process *p, char name[16]);
 void proc_set_comm(struct process *p, const char name[16]);
