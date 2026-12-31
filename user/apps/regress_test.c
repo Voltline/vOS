@@ -1,7 +1,8 @@
 // FILE: user/apps/regress_test.c
 // Regression checks for bugs found by the 2026-12-26 syscall fuzzing and stress tests, and the
 // 2026-12-28 network stress tests and the 2026-12-30 Unix socket, terminal and file lock tests, and
-// the performance and low-memory work after them: each case is the report's reproducer, shrunk.
+// the performance and low-memory work after them, and the 2026-12-31 shell and utility tests: each
+// case is the report's reproducer, shrunk.
 // Run as root (for the real-time cases).
 
 #define _GNU_SOURCE
@@ -1133,6 +1134,94 @@ static void test_suspend_background(void)
     munmap((void *)counter, 4096);
 }
 
+// Shell tests: a pipe held 16 KiB, but bash writes a here-document of up to 64 KiB (the capacity
+// it measured on the build machine) into a pipe before it starts the reader, and hung forever.
+static void test_pipe_capacity(void)
+{
+    static char buf[4096];
+    int pp[2];
+    CHECK(pipe(pp) == 0);
+    fcntl(pp[1], F_SETFL, O_NONBLOCK);
+    long total = 0;
+    ssize_t n;
+    while ((n = write(pp[1], buf, sizeof(buf))) > 0) {
+        total += n;
+    }
+    CHECK(n == -1 && errno == EAGAIN);
+    printf("  pipe holds %ld bytes\n", total);
+    CHECK(total == 65536);
+    // Reading some makes room again, and the data comes back in order
+    char got[100];
+    CHECK(read(pp[0], got, sizeof(got)) == (ssize_t)sizeof(got));
+    CHECK(write(pp[1], "x", 1) == 1);
+    close(pp[0]);
+    close(pp[1]);
+    // A blocking write of 60000 bytes with nobody reading yet completes
+    CHECK(pipe(pp) == 0);
+    static char big[60000];
+    for (size_t i = 0; i < sizeof(big); i++) {
+        big[i] = (char)(i * 7);
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        alarm(20);
+        _exit(write(pp[1], big, sizeof(big)) == (ssize_t)sizeof(big) ? 0 : 1);
+    }
+    int st = 0;
+    CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    static char back[60000];
+    size_t off = 0;
+    close(pp[1]);
+    while ((n = read(pp[0], back + off, sizeof(back) - off)) > 0) {
+        off += (size_t)n;
+    }
+    CHECK(off == sizeof(big) && memcmp(big, back, sizeof(big)) == 0);
+    close(pp[0]);
+}
+
+static volatile sig_atomic_t xcpu_count;
+static void on_xcpu(int sig)
+{
+    (void)sig;
+    xcpu_count++;
+}
+
+// Shell tests: RLIMIT_CPU was kept but never enforced, so `ulimit -t` had no effect.
+static void test_rlimit_cpu(void)
+{
+    // SIGXCPU at the soft limit and again a second later
+    pid_t pid = fork();
+    if (pid == 0) {
+        alarm(60);
+        signal(SIGXCPU, on_xcpu);
+        struct rlimit r = {1, 10};
+        setrlimit(RLIMIT_CPU, &r);
+        volatile unsigned long spin = 0;
+        while (xcpu_count < 2) {
+            spin++;
+        }
+        _exit(42);
+    }
+    int st = 0;
+    CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 42);
+    // SIGKILL at the hard limit, even with SIGXCPU ignored
+    pid = fork();
+    if (pid == 0) {
+        alarm(60);
+        signal(SIGXCPU, SIG_IGN);
+        struct rlimit r = {1, 2};
+        setrlimit(RLIMIT_CPU, &r);
+        volatile unsigned long spin = 0;
+        for (;;) {
+            spin++;
+        }
+    }
+    CHECK(waitpid(pid, &st, 0) == pid && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL);
+    // Without a limit, nothing happens
+    struct rlimit r;
+    CHECK(getrlimit(RLIMIT_CPU, &r) == 0 && r.rlim_cur == RLIM_INFINITY);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -1151,6 +1240,7 @@ int main(int argc, char **argv)
         {"lock_deadlock", test_lock_deadlock, false}, {"unix_gc_cost", test_unix_gc_cost, false},
         {"heap_return", test_heap_return, false}, {"lock_herd", test_lock_herd, false},
         {"suspend_background", test_suspend_background, false},
+        {"pipe_capacity", test_pipe_capacity, false}, {"rlimit_cpu", test_rlimit_cpu, false},
         {"pty_reserve", test_pty_reserve, true}, {"unix_limits", test_unix_limits, true},
         {"inversion", test_inversion, true},     {"rt_throttle", test_rt_throttle, true},
     };
