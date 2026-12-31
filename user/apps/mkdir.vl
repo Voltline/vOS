@@ -2,17 +2,32 @@
 import os;
 import cli;
 
-func make(path: string, parents: bool, verbose: bool) -> error {
+extern "C" func umask(mask: u32) -> u32;
+
+// The file mode creation mask, left as it was
+func current_umask() -> int {
+    let mask = int(umask(u32(0)));
+    let _ = umask(u32(mask));
+    return mask;
+}
+
+// intermediate: a directory that -p creates on the way to an operand. POSIX gives it the mode
+// (S_IWUSR|S_IXUSR|~umask)&0777, so that the user can always go on into it.
+func make(path: string, parents: bool, verbose: bool, intermediate: bool) -> error {
     if (parents) {
         if (os.is_dir(path)) { return nil; }
         let end = path.len();
         while (end > 0 && path[end - 1] == '/') { end -= 1; }
         while (end > 0 && path[end - 1] != '/') { end -= 1; }
         while (end > 1 && path[end - 1] == '/') { end -= 1; }
-        if (end > 0) { try make(path.substr(0, end), true, verbose); }
+        if (end > 0) { try make(path.substr(0, end), true, verbose, true); }
     }
     let err = os.mkdir(path);
     if (err != nil && parents && err.kind() == os.Kind.EXISTS && os.is_dir(path)) { return nil; }
+    if (err == nil && intermediate) {
+        let mask = current_umask();
+        if ((mask & 0o300) != 0) { err = os.chmod(path, (0o777 & ~mask) | 0o300); }
+    }
     if (err == nil && verbose) { println(f"created directory: '{path}'"); }
     return err;
 }
@@ -37,7 +52,7 @@ func main() -> int {
     }
     let status = 0;
     for path in options.args {
-        let err = make(path, options.has("p"), options.has("v"));
+        let err = make(path, options.has("p"), options.has("v"), false);
         if (err == nil && mode >= 0) { err = os.chmod(path, mode); }
         if (err != nil) {
             eprintln(f"mkdir: {err}");
