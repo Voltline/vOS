@@ -8,7 +8,12 @@
 #include "syscall.h"
 #include "vfs.h"
 
-#define PIPE_SIZE       16384U
+// A pipe holds up to PIPE_MAX bytes, as on Linux: programs such as bash write a here-document
+// of up to the capacity they measured on the build machine (64 KiB on Linux and macOS) into a
+// pipe before they start its reader. The buffer starts at PIPE_MIN and doubles as data piles
+// up, so an idle pipe costs 4 KiB of kernel memory, not 64.
+#define PIPE_MAX        65536U
+#define PIPE_MIN        4096U
 #define PIPE_BUF_ATOMIC 4096U // POSIX PIPE_BUF: writes up to this size are atomic
 
 struct pipe_buf {
@@ -20,7 +25,8 @@ struct pipe_buf {
     uint32_t writer_opens;
     size_t read_pos;
     size_t count;
-    uint8_t data[PIPE_SIZE];
+    size_t cap; // Size of data, a power of two from PIPE_MIN to PIPE_MAX
+    uint8_t *data;
 };
 
 static struct spinlock pipe_attach_lock = SPINLOCK_INIT("pipe_attach");
@@ -40,6 +46,8 @@ static void attach(struct vnode *vn)
 {
     struct pipe_buf *fresh = (struct pipe_buf *)kzalloc(sizeof(struct pipe_buf));
     spin_init(&fresh->lock, "pipe");
+    fresh->cap = PIPE_MIN;
+    fresh->data = (uint8_t *)kmalloc(PIPE_MIN);
     spin_lock(&pipe_attach_lock);
     if (!vn->pipe) {
         vn->pipe = fresh;
@@ -47,7 +55,10 @@ static void attach(struct vnode *vn)
     }
     vn->pipe->users++;
     spin_unlock(&pipe_attach_lock);
-    kfree(fresh);
+    if (fresh) {
+        kfree(fresh->data);
+        kfree(fresh);
+    }
 }
 
 static void detach(struct vnode *vn)
@@ -60,6 +71,7 @@ static void detach(struct vnode *vn)
     }
     spin_unlock(&pipe_attach_lock);
     if (last) {
+        kfree(pb->data);
         kfree(pb);
     }
 }
@@ -154,14 +166,46 @@ ssize_t pipe_read(struct vnode *vn, size_t offset, void *buf, size_t len, int fl
         }
     }
     size_t n = len < pb->count ? len : pb->count;
-    size_t first = PIPE_SIZE - pb->read_pos < n ? PIPE_SIZE - pb->read_pos : n;
+    size_t first = pb->cap - pb->read_pos < n ? pb->cap - pb->read_pos : n;
     memcpy(buf, pb->data + pb->read_pos, first);
     memcpy((uint8_t *)buf + first, pb->data, n - first);
-    pb->read_pos = (pb->read_pos + n) % PIPE_SIZE;
+    pb->read_pos = (pb->read_pos + n) & (pb->cap - 1);
     pb->count -= n;
     proc_wakeup_io(pb);
     spin_unlock(&pb->lock);
     return (ssize_t)n;
+}
+
+// Grow the buffer so that it can take want more bytes, up to PIPE_MAX. Called and returns with
+// pb->lock held, but drops it to allocate.
+static void grow(struct pipe_buf *pb, size_t want)
+{
+    size_t cap = pb->cap;
+    while (cap < PIPE_MAX && cap - pb->count < want) {
+        cap *= 2;
+    }
+    if (cap == pb->cap) {
+        return;
+    }
+    spin_unlock(&pb->lock);
+    uint8_t *fresh = (uint8_t *)kmalloc(cap);
+    spin_lock(&pb->lock);
+    if (cap <= pb->cap) { // Another writer grew it meanwhile
+        spin_unlock(&pb->lock);
+        kfree(fresh);
+        spin_lock(&pb->lock);
+        return;
+    }
+    size_t first = pb->cap - pb->read_pos < pb->count ? pb->cap - pb->read_pos : pb->count;
+    memcpy(fresh, pb->data + pb->read_pos, first);
+    memcpy(fresh + first, pb->data, pb->count - first);
+    uint8_t *old = pb->data;
+    pb->data = fresh;
+    pb->cap = cap;
+    pb->read_pos = 0;
+    spin_unlock(&pb->lock);
+    kfree(old);
+    spin_lock(&pb->lock);
 }
 
 ssize_t pipe_write(struct vnode *vn, size_t offset, const void *buf, size_t len, int flags)
@@ -177,7 +221,11 @@ ssize_t pipe_write(struct vnode *vn, size_t offset, const void *buf, size_t len,
             err = -EPIPE;
             break;
         }
-        size_t space = PIPE_SIZE - pb->count;
+        if (pb->cap - pb->count < len - written && pb->cap < PIPE_MAX) {
+            grow(pb, len - written);
+            continue; // The lock was dropped: look at the pipe again
+        }
+        size_t space = pb->cap - pb->count;
         if (space < need) {
             if (flags & O_NONBLOCK) {
                 err = -EAGAIN;
@@ -193,8 +241,8 @@ ssize_t pipe_write(struct vnode *vn, size_t offset, const void *buf, size_t len,
             continue;
         }
         size_t n = len - written < space ? len - written : space;
-        size_t pos = (pb->read_pos + pb->count) % PIPE_SIZE;
-        size_t first = PIPE_SIZE - pos < n ? PIPE_SIZE - pos : n;
+        size_t pos = (pb->read_pos + pb->count) & (pb->cap - 1);
+        size_t first = pb->cap - pos < n ? pb->cap - pos : n;
         memcpy(pb->data + pos, (const uint8_t *)buf + written, first);
         memcpy(pb->data, (const uint8_t *)buf + written + first, n - first);
         pb->count += n;
@@ -225,7 +273,7 @@ short pipe_poll(struct vnode *vn, int flags, short events)
     if (can_write(flags)) {
         if (pb->readers == 0) {
             revents |= POLLERR;
-        } else if (pb->count < PIPE_SIZE) {
+        } else if (pb->count < PIPE_MAX) {
             revents |= (short)(events & POLLOUT);
         }
     }
