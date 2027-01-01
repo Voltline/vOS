@@ -170,6 +170,17 @@ USER_FISH_ELF       := $(BUILD_DIR)/fish-bin/fish
 # Rust: the targets that toolchain/vos-cargo builds for, and std's checks (user/apps/rust_test)
 RUST_TARGET_DEPS     = toolchain/vos-cargo $(wildcard toolchain/rust/*.json) $(LIBCXX_LIB) $(LIBATOMIC_LIB)
 USER_RUST_TEST_ELF  := $(BUILD_DIR)/user_rust_test.elf
+# rustc, cargo, and std that run on vOS, with the vOS target as the host (toolchain/build_rustc.sh,
+# an hour or two the first time). RUST_NATIVE=0 leaves them out of the image.
+RUST_NATIVE ?= 1
+RUSTC_STAMP         := $(BUILD_DIR)/rust-root/bin/rustc
+ifeq ($(RUST_NATIVE),1)
+RUST_NATIVE_DEPS    := $(RUSTC_STAMP)
+RUST_NATIVE_FILES   := --tree /usr=$(BUILD_DIR)/rust-root --tree /usr/share/vos/rust_demo=$(USER_DIR)/apps/rust_demo
+DISK_SIZE_MB        ?= 1536
+else
+DISK_SIZE_MB        ?= 768
+endif
 USER_VIM_ELF        := $(BUILD_DIR)/vim-bin/vim
 USER_TOOLS_STAMP    := $(BUILD_DIR)/tools-bin/htop
 USER_DEBUG_STAMP    := $(BUILD_DIR)/debug-bin/gdb
@@ -1264,6 +1275,11 @@ $(USER_VIM_ELF): toolchain/build_vim.sh user/vim/vimrc $(wildcard $(VLANG_DIR)/e
 $(USER_FISH_ELF): toolchain/build_fish.sh $(RUST_TARGET_DEPS)
 	./toolchain/build_fish.sh
 
+# rustc and cargo for vOS itself
+$(RUSTC_STAMP): toolchain/build_rustc.sh toolchain/rust/vos-host-cc $(wildcard toolchain/rust/rustc-patches/*.patch) \
+		$(LIBCXX_LIB) $(SHARED_STAMP) $(PYLIBS_STAMP)
+	./toolchain/build_rustc.sh
+
 # std compiled for the vOS Rust target, and a program that checks it
 $(USER_RUST_TEST_ELF): $(USER_DIR)/apps/rust_test/Cargo.toml $(USER_DIR)/apps/rust_test/Cargo.lock \
 		$(wildcard $(USER_DIR)/apps/rust_test/src/*.rs) $(RUST_TARGET_DEPS)
@@ -1311,8 +1327,8 @@ DISK_STAMP := $(DISK_IMG).built
 $(DISK_IMG): $(DISK_STAMP)
 	@if [ ! -f $@ ]; then rm -f $(DISK_STAMP); $(MAKE) --no-print-directory $@; fi
 
-$(DISK_STAMP): $(USER_ELFS) $(USER_BF2_CLIENT_ELF) $(EXTRA_APP_DEPS) $(USER_ETC) $(USER_DIR)/bundles/Lens.app/Info toolchain/mkvfs.py $(MIMALLOC_A) $(MIMALLOC_SO) $(ICON_FILES) $(LOCALE_FILES) $(KEYMAPS_SRC) $(PYTHON_STAMP) $(CA_CERTS_STAMP) $(CJK_FONT_STAMP) $(TEST_TLS_STAMP) $(FCITX5_STAMP)
-	python3 toolchain/mkvfs.py -o $(DISK_IMG) --size-mb 768 --inodes 16384 \
+$(DISK_STAMP): $(USER_ELFS) $(USER_BF2_CLIENT_ELF) $(EXTRA_APP_DEPS) $(RUST_NATIVE_DEPS) $(USER_ETC) $(USER_DIR)/bundles/Lens.app/Info toolchain/mkvfs.py $(MIMALLOC_A) $(MIMALLOC_SO) $(ICON_FILES) $(LOCALE_FILES) $(KEYMAPS_SRC) $(PYTHON_STAMP) $(CA_CERTS_STAMP) $(CJK_FONT_STAMP) $(TEST_TLS_STAMP) $(FCITX5_STAMP)
+	python3 toolchain/mkvfs.py -o $(DISK_IMG) --size-mb $(DISK_SIZE_MB) --inodes 16384 \
 		--file /usr/bin/fcitx5=$(FCITX5_STAMP) \
 		--tree /usr/share/fcitx5=$(FCITX5_ROOT)/usr/share/fcitx5 \
 		--tree /usr/share/locale=$(FCITX5_ROOT)/usr/share/locale \
@@ -1352,6 +1368,7 @@ $(DISK_STAMP): $(USER_ELFS) $(USER_BF2_CLIENT_ELF) $(EXTRA_APP_DEPS) $(USER_ETC)
 		--file /usr/bin/gdb=$(BUILD_DIR)/debug-bin/gdb \
 		--file /usr/bin/gdbserver=$(BUILD_DIR)/debug-bin/gdbserver \
 		--tree /usr=$(BUILD_DIR)/clang-root \
+		$(RUST_NATIVE_FILES) \
 		--symlink /usr/bin/clang++=clang \
 		--symlink /usr/bin/cc=clang \
 		--symlink /usr/bin/c++=clang \

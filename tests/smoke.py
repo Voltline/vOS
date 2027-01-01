@@ -398,6 +398,21 @@ UNIX_REQUIRED = ["[TEST] unix_test: PASS"]
 RUST_COMMANDS = ["rust_test", "exit"]
 RUST_REQUIRED = ["[TEST] rust_test: PASS (9 checks)"]
 
+# rustc and cargo on vOS itself (make RUST_NATIVE=1, the default): rustc compiles a file, then
+# cargo builds and tests /usr/share/vos/rust_demo (a build script, a procedural macro that rustc
+# loads as a shared library, threads) offline. Markers are split with "" so that the echoed
+# command lines cannot match them.
+RUST_HOST = f"{ARCH}-vos-linux-musl"
+RUSTC_COMMANDS = [
+    (PROMPT, "rustc -vV | grep -q 'host: " + RUST_HOST + "' && echo RC1=ho\"\"st\n"),
+    (PROMPT, "printf 'fn main() { println!(\"RC2={}\", 6 * 7); }\\n' > /tmp/h.rs && rustc -O /tmp/h.rs -o /tmp/h && /tmp/h\n"),
+    (PROMPT, "cp -r /usr/share/vos/rust_demo /tmp/rd && cd /tmp/rd && cargo build --offline --release -q && ./target/release/rust_demo\n"),
+    (PROMPT, "cargo test --offline -q 2>&1 | grep -q 'test result: ok. 1 passed' && echo RC3=te\"\"sted; cd /\n"),
+    (PROMPT, "exit\n"),
+]
+RUSTC_REQUIRED = ["RC1=host", "RC2=42", "hello from rust_demo, built on vOS", f"target {RUST_HOST} vendor vos",
+                  "sum 500500", "rust_demo: OK", "RC3=tested"]
+
 # fish 3.7 as an interactive shell: its prompt is "F> " so every step can wait for it.
 FISH_PROMPT = "F> "
 FISH_COMMANDS = [
@@ -475,7 +490,7 @@ CLANG_COMMANDS = [
     (PROMPT, "exit\n"),
 ]
 CLANG_REQUIRED = ["K1=42", "K2=22", "K3=42", "K4=gdb", "K5=42", "K6=pch0", "K7=pch2"]
-SLOW_GROUPS = {"clang": (300.0, 120.0), "gui": (300.0, 120.0), "betterfly": (300.0, 120.0), "gpu-desktop": (300.0, 120.0), "conform": (300.0, 120.0)}  # Boot and idle limits in seconds
+SLOW_GROUPS = {"rustc": (300.0, 900.0), "clang": (300.0, 120.0), "gui": (300.0, 120.0), "betterfly": (300.0, 120.0), "gpu-desktop": (300.0, 120.0), "conform": (300.0, 120.0)}  # Boot and idle limits in seconds
 
 # Everyday tools; markers are split with "" so the echoed command line cannot match them. Vim edits a vLang file on the console: the plugin indents it and highlights it.
 TOOLS_COMMANDS = [
@@ -1729,7 +1744,10 @@ BETTERFLY_COMMANDS = [
 BETTERFLY_REQUIRED = ["[TEST] bf2_client: PASS", "[TEST] betterfly session: PASS", "[TEST] betterfly app: PASS",
                       "BFSHOT_CHAT=ok", "BFSHOT_LOGIN=ok"]
 
+# Memory for the groups that need more than the default (VOS_MEM still wins)
+GROUP_MEM = {"rustc": "2G"}
 OPT_GROUPS = {
+    "rustc": [(RUSTC_COMMANDS, RUSTC_REQUIRED)],
     "betterfly": [(BETTERFLY_COMMANDS, BETTERFLY_REQUIRED)],
     "refault": [(in_vsh(["swap_test refault", "exit"]), ["[TEST] refault: PASS"])],
     "sanitize": [(SANITIZE_COMMANDS, SANITIZE_REQUIRED), (SANITIZE_SSP_COMMANDS, SANITIZE_SSP_REQUIRED)],
@@ -1929,8 +1947,9 @@ def answer_queries(proc, output: str, answered: int) -> int:
 
 
 def run_boot(kernel_elf: str, disk_img: str, commands: list, timeouts: tuple = (BOOT_TIMEOUT, IDLE_TIMEOUT),
-             gui: bool = False, gpu_3d: bool = False, sound_wav: str = "", record: str = "") -> str:
-    """Boots once and drives the console. With `record` (a path prefix), QEMU records the run
+             gui: bool = False, gpu_3d: bool = False, sound_wav: str = "", record: str = "",
+             mem: str = "") -> str:
+    """Boots once and drives the console (with `mem` of memory unless VOS_MEM is set). With `record` (a path prefix), QEMU records the run
     (record/replay): PREFIX.rr is the event log, PREFIX.img the disk as it was at power-on,
     PREFIX.kernel the kernel, PREFIX.json the command line, and PREFIX.log the console;
     tests/replay.py PREFIX runs it again exactly."""
@@ -1976,7 +1995,7 @@ def run_boot(kernel_elf: str, disk_img: str, commands: list, timeouts: tuple = (
                   "-icount", f"shift=auto,rr=record,rrfile={record}.rr", "-seed", "1"]
     argv = qemu_machine(bool(record)) + [
         "-smp", os.environ.get("VOS_SMP", "2"),  # Harts and memory can be varied per run
-        "-m", os.environ.get("VOS_MEM", "512M"),
+        "-m", os.environ.get("VOS_MEM") or mem or "512M",
         *([] if gpu_3d else ["-nographic"]),
         "--no-reboot",
     ] + drive + [
@@ -2194,7 +2213,7 @@ def run_group(name: str, kernel_elf: str, disk_img: str) -> tuple[bool, str]:
             output = run_boot(kernel_elf, disk, commands, timeouts,
                               gui=name in GUI_GROUPS or name == "gpu-desktop",
                               gpu_3d=name in ("vitra-gpu", "gpu-desktop"),
-                              sound_wav=wav_path, record=record)
+                              sound_wav=wav_path, record=record, mem=GROUP_MEM.get(name, ""))
             bad = [] if expect_panic else [m for m in FORBIDDEN_MARKERS if m in output]
             base_req = [] if expect_panic else BOOT_REQUIRED
             missing = [m for m in base_req + required if m not in output]

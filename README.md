@@ -19,6 +19,8 @@ make run     # Boot with persistent build/disk.img and log in on the console (`e
 make run-gui # The same with a display window, a keyboard, and a tablet. The desktop starts at boot: log in at the greeter, then try the Dock, `vterm`, and `vitra_obj`
 ```
 
+The image carries rustc and cargo for vOS itself ([docs/rust.md](docs/rust.md)); building them takes an hour or two the first time, and `make RUST_NATIVE=0` leaves them out.
+
 `ARCH=aarch64` builds and runs the AArch64 port instead, under `build/aarch64/` (`make ARCH=aarch64`, `make ARCH=aarch64 test`, `make ARCH=aarch64 run`); on an Apple Silicon Mac it runs under HVF at native speed. Both architectures have the same userland.
 
 Log in as `root` or `vos`; both passwords start as `vos` (change them with `passwd`). While `make run` is running, `ssh -p 2222 root@localhost` or `telnet localhost 2323` on the host opens another session. `make run SMP=4 MEM=2G` boots with more harts and memory (up to 8 and 4 GiB).

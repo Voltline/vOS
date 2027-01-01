@@ -72,6 +72,43 @@ VOS_ARCH=aarch64 /path/to/vOS/toolchain/vos-cargo build --release
   seeded hash maps, a 64 MiB allocation, panics caught with `catch_unwind` and across threads,
   and 128-bit arithmetic. The `rust` smoke group runs it.
 
+## rustc and cargo on vOS
+
+The image carries Rust 1.100.1 itself, in `/usr`: `rustc` and `cargo`, with std for the
+vOS target (`toolchain/build_rustc.sh`, `make RUST_NATIVE=0` leaves them out). Their host is the
+vOS target, so `rustc hello.rs` and `cargo build` on vOS make the same static programs that
+`vos-cargo` cross-compiles, with `target_vendor = "vos"`.
+
+- **The targets are built into rustc.** `toolchain/rust/rustc-patches` adds
+  `riscv64-vos-linux-musl` and `aarch64-vos-linux-musl` to rustc as built-in targets, the same as
+  the JSON files, so rustc needs no target file on vOS.
+- **Linking** is the system's `cc` (clang), as on Linux: musl's `crt1.o` and `libc.a` and
+  compiler-rt from `/usr/lib`. std carries LLVM's libunwind (`llvm-libunwind = "in-tree"`), so no
+  `libunwind` is needed apart from it.
+- **rustc and cargo themselves** are dynamically linked: rustc loads procedural macros as shared
+  libraries, so `librustc_driver` (with LLVM 23 inside) is one, and they use musl's `libc.so` and
+  `libc++.so.1`. cargo has the sysroot's OpenSSL and zlib linked in.
+- **Building them.** `build_rustc.sh` runs Rust's own build (`x.py dist rustc rust-std cargo`)
+  for `VOS_ARCH`'s target as the host: it builds LLVM and a compiler for the machine it runs on,
+  then LLVM, rustc, std, and cargo for vOS with them, and installs the release tarballs into
+  `build/<arch>/rust-root`, which the image takes as `/usr`. The build directory
+  (`build/third_party/rust-1.100.1-build`) is shared between the architectures, so the second one
+  reuses the first's compiler. The source comes from static.rust-lang.org, as does the stage 0
+  compiler that `x.py` downloads (`RUSTUP_DIST_SERVER` names a mirror for both); its crates are in
+  the source archive.
+- **Offline.** vOS has no crates.io index of its own: `cargo build --offline` builds crates whose
+  dependencies are path dependencies or already in `~/.cargo`. With the network, cargo fetches
+  crates as anywhere else.
+
+```bash
+rustc -O hello.rs && ./hello
+cp -r /usr/share/vos/rust_demo /tmp/rd && cd /tmp/rd && cargo run --offline --release
+```
+
+`/usr/share/vos/rust_demo` (`user/apps/rust_demo`) has a build script, a procedural macro, threads,
+and a test; the `rustc` smoke group (`python3 tests/smoke.py KERNEL DISK rustc`, with 2 GiB of
+memory) builds and tests it.
+
 ## fish 4 and terminals
 
 fish 4 asks the terminal for its Primary Device Attributes (`CSI c`) when it starts and at each
