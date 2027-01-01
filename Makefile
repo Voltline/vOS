@@ -167,6 +167,9 @@ USER_DROPBEAR_ELF   := $(BUILD_DIR)/user_dropbear.elf
 TERMINFO_STAMP      := build/terminfo/x/xterm-256color
 USER_BASH_ELF       := $(BUILD_DIR)/user_bash.elf
 USER_FISH_ELF       := $(BUILD_DIR)/fish-bin/fish
+# Rust: the targets that toolchain/vos-cargo builds for, and std's checks (user/apps/rust_test)
+RUST_TARGET_DEPS     = toolchain/vos-cargo $(wildcard toolchain/rust/*.json) $(LIBCXX_LIB) $(LIBATOMIC_LIB)
+USER_RUST_TEST_ELF  := $(BUILD_DIR)/user_rust_test.elf
 USER_VIM_ELF        := $(BUILD_DIR)/vim-bin/vim
 USER_TOOLS_STAMP    := $(BUILD_DIR)/tools-bin/htop
 USER_DEBUG_STAMP    := $(BUILD_DIR)/debug-bin/gdb
@@ -195,6 +198,7 @@ USER_ETC            := $(shell find $(USER_DIR)/etc $(USER_DIR)/root -type f -no
 MUSL_LIBC    := $(SYSROOT)/usr/lib/libc.a
 BUILTINS_LIB := $(SYSROOT)/usr/lib/libclang_rt.builtins.a
 LIBCXX_LIB   := $(SYSROOT)/usr/lib/libc++.a
+LIBATOMIC_LIB := $(SYSROOT)/usr/lib/libatomic.a
 MIMALLOC_OBJ := $(SYSROOT)/usr/lib/mimalloc.o
 LLVM_CORE_LIB := $(SYSROOT)/usr/llvm/lib/libLLVMCore.a
 VLANGRT_LIB  := $(SYSROOT)/usr/lib/libvlangrt.a
@@ -344,6 +348,7 @@ USER_ELFS := \
 	$(VITRA_KNOT_OBJ) \
 	$(VITRA_KNOT_GLB) \
 	$(USER_FISH_ELF) \
+	$(USER_RUST_TEST_ELF) \
 	$(USER_VIM_ELF) \
 	$(USER_TOOLS_STAMP) \
 	$(USER_DEBUG_STAMP) \
@@ -566,6 +571,9 @@ $(BUILTINS_LIB): $(MUSL_LIBC) toolchain/build_builtins.sh
 
 $(LIBCXX_LIB): $(MUSL_LIBC) $(BUILTINS_LIB) toolchain/build_libcxx.sh
 	./toolchain/build_libcxx.sh
+
+$(LIBATOMIC_LIB): $(BUILTINS_LIB) toolchain/build_libatomic.sh
+	./toolchain/build_libatomic.sh
 
 $(MIMALLOC_OBJ): $(MUSL_LIBC) toolchain/build_mimalloc.sh
 	./toolchain/build_mimalloc.sh
@@ -1249,6 +1257,13 @@ $(USER_VIM_ELF): toolchain/build_vim.sh user/vim/vimrc $(wildcard $(VLANG_DIR)/e
 $(USER_FISH_ELF): toolchain/build_fish.sh $(LIBCXX_LIB) $(USER_BASH_ELF)
 	./toolchain/build_fish.sh
 
+# std compiled for the vOS Rust target, and a program that checks it
+$(USER_RUST_TEST_ELF): $(USER_DIR)/apps/rust_test/Cargo.toml $(USER_DIR)/apps/rust_test/Cargo.lock \
+		$(wildcard $(USER_DIR)/apps/rust_test/src/*.rs) $(RUST_TARGET_DEPS)
+	CARGO_TARGET_DIR=$(abspath $(BUILD_DIR)/rust) ./toolchain/vos-cargo build --release --locked \
+		--manifest-path $(USER_DIR)/apps/rust_test/Cargo.toml
+	cp $(BUILD_DIR)/rust/$$(./toolchain/vos-cargo print-target)/release/rust_test $@
+
 $(USER_VSH_ELF): $(USER_DIR)/apps/vsh.c $(MUSL_LIBC) $(BUILTINS_LIB)
 	@mkdir -p $(dir $@)
 	$(VOS_CC) -std=c11 -O2 -Wall -Wextra -Werror $< -o $@
@@ -1434,6 +1449,7 @@ $(DISK_STAMP): $(USER_ELFS) $(USER_BF2_CLIENT_ELF) $(EXTRA_APP_DEPS) $(USER_ETC)
 		--file /usr/lib/libSDL2.a=$(SYSROOT)/usr/lib/libSDL2.a \
 		--file /usr/lib/libSDL2main.a=$(SYSROOT)/usr/lib/libSDL2main.a \
 		--file /usr/vos/bin/unix_test=$(USER_UNIX_TEST_ELF) \
+		--file /usr/vos/bin/rust_test=$(USER_RUST_TEST_ELF) \
 		$(CONFORM_VFS_ARGS) \
 		--file /usr/vos/bin/dns_test=$(USER_DNS_TEST_ELF) \
 		--file /usr/vos/bin/vprof=$(USER_VPROF_ELF) \

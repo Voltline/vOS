@@ -393,6 +393,9 @@ TIMER_COMMANDS = ["timer_test", "exit"]
 TIMER_REQUIRED = ["[TEST] timer_test: PASS"]
 UNIX_COMMANDS = ["unix_test", "exit"]
 UNIX_REQUIRED = ["[TEST] unix_test: PASS"]
+# Rust's std on vOS (user/apps/rust_test): files, threads, processes, sockets, unwinding
+RUST_COMMANDS = ["rust_test", "exit"]
+RUST_REQUIRED = ["[TEST] rust_test: PASS (9 checks)"]
 
 # fish 3.7 as an interactive shell: its prompt is "F> " so every step can wait for it.
 FISH_PROMPT = "F> "
@@ -1872,6 +1875,7 @@ GROUPS = {
     "pty": [(in_vsh(PTY_COMMANDS), PTY_REQUIRED)],
     "timers": [(in_vsh(TIMER_COMMANDS), TIMER_REQUIRED)],
     "unix": [(in_vsh(UNIX_COMMANDS), UNIX_REQUIRED)],
+    "rust": [(in_vsh(RUST_COMMANDS), RUST_REQUIRED)],
     "kernel": [(in_vsh(KERNEL_COMMANDS), KERNEL_REQUIRED)],
     "vitra": [(in_vsh(VITRA_COMMANDS), VITRA_REQUIRED)],
     "bash": [(BASH_COMMANDS, BASH_REQUIRED)],
