@@ -84,12 +84,10 @@ Under QEMU (TCG), on both RISC-V 64 and AArch64:
 - In `vterm`, an interactive fish 4 shows its prompt without the 10 s wait and runs what is typed.
 - A panic with `RUST_BACKTRACE=1` prints a symbolized backtrace.
 - ripgrep 16.0.0, cross-compiled with `vos-cargo`, searches files and directories with several
-  threads; on AArch64 with PCRE2 and its JIT too.
+  threads, and with PCRE2 and its JIT on both architectures: `build_builtins.sh` compiles
+  compiler-rt's `__clear_cache()` for RISC-V too (since 2027-01-01), which asks the kernel with
+  the `riscv_flush_icache` system call.
 
 ## Not done yet
 
-- **PCRE2's JIT on RISC-V.** It calls `__clear_cache()`, which `build_builtins.sh` compiles only
-  for AArch64, so ripgrep links with `--features pcre2` on AArch64 but not on RISC-V. The kernel
-  has the `riscv_flush_icache` system call that compiler-rt's `clear_cache.c` uses there.
-- **Rust on vOS itself.** Only cross-compiling: there is no `rustc` or `cargo` in the image.
 - **Dynamic linking.** The targets allow it, but only static executables have been built.

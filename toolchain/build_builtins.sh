@@ -54,9 +54,16 @@ SRCS=(
     clzdi2.c ctzdi2.c popcountdi2.c bswapdi2.c bswapsi2.c
     mulsc3.c muldc3.c multc3.c divsc3.c divdc3.c divtc3.c
 )
-# __clear_cache(), for code written at run time: AArch64 does the cache maintenance in user mode
-if [ "${VOS_ARCH}" = "aarch64" ]; then
-    SRCS+=(clear_cache.c)
+# __clear_cache(), for code written at run time (PCRE2's JIT, for one): AArch64 does the cache
+# maintenance in user mode, RISC-V asks the kernel with the riscv_flush_icache system call
+SRCS+=(clear_cache.c)
+# On RISC-V, clear_cache.c takes the system call's number from <linux/unistd.h>. The sysroot has no
+# Linux headers, so a header of its own gives it vOS's number (kernel/include/syscall.h), which is
+# Linux's.
+if [ "${VOS_ARCH}" = "riscv64" ]; then
+    mkdir -p "${OBJ_DIR}/include/linux"
+    echo '#define __NR_riscv_flush_icache 259' > "${OBJ_DIR}/include/linux/unistd.h"
+    CFLAGS+=(-I"${OBJ_DIR}/include")
 fi
 
 echo "==> Compiling ${#SRCS[@]} compiler-rt builtins for ${VOS_ARCH}"
