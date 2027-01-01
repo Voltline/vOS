@@ -2082,6 +2082,9 @@ def run_boot_and_kill(kernel_elf: str, disk_img: str, commands: list, marker: st
     with socket.socket() as probe2:
         probe2.bind(("127.0.0.1", 0))
         ssh_port = probe2.getsockname()[1]
+    with socket.socket() as probe3:  # The guest's python3 -m http.server, as in run_qemu
+        probe3.bind(("127.0.0.1", 0))
+        py_http_port = probe3.getsockname()[1]
     argv = qemu_machine(False) + [
         "-smp", os.environ.get("VOS_SMP", "2"),
         "-m", os.environ.get("VOS_MEM", "512M"),
