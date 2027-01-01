@@ -30,10 +30,9 @@ mkdir -p "${THIRD_PARTY}"
 fetch() { # url file sha256
     if [ ! -f "$2" ]; then
         echo "==> Downloading $(basename "$2")"
-        curl -fL --retry 4 --retry-delay 2 --retry-all-errors "$1" -o "$2.part"
-        mv "$2.part" "$2"
+        vos_download "$1" "$2"
     fi
-    echo "$3  $2" | shasum -a 256 -c - > /dev/null
+    vos_sha256_check "$3" "$2"
 }
 
 fetch "https://download.savannah.gnu.org/releases/freetype/freetype-${FT_VER}.tar.xz" \

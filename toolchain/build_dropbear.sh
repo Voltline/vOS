@@ -30,8 +30,7 @@ mkdir -p "${THIRD_PARTY}" "$(dirname "${OUT_ELF}")"
 
 if [ ! -f "${THIRD_PARTY}/${DROPBEAR_TARBALL}" ]; then
     echo "==> Downloading ${DROPBEAR_URL}"
-    curl -fL --retry 2 -o "${THIRD_PARTY}/${DROPBEAR_TARBALL}.tmp" "${DROPBEAR_URL}"
-    mv "${THIRD_PARTY}/${DROPBEAR_TARBALL}.tmp" "${THIRD_PARTY}/${DROPBEAR_TARBALL}"
+    vos_download "${DROPBEAR_URL}" "${THIRD_PARTY}/${DROPBEAR_TARBALL}"
 fi
 
 actual_sha="$(vos_sha256_of "${THIRD_PARTY}/${DROPBEAR_TARBALL}")"

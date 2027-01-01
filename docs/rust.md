@@ -38,8 +38,17 @@ VOS_ARCH=aarch64 /path/to/vOS/toolchain/vos-cargo build --release
 ```
 
 - **Toolchain.** `vos-cargo` pins Rust 1.100.1 (`VOS_RUST_TOOLCHAIN` overrides it) and installs it
-  with rustup on first use, with the `rust-src` component. It needs rustup; the Rust release
-  itself comes from the pin.
+  with rustup on first use, with the `rust-src` component. It needs rustup, on `PATH` or
+  Homebrew's (`brew install rustup`, which is keg-only and puts no `rustc` on `PATH`): it runs the
+  toolchain's own `cargo` and `rustc` by their paths (`rustup which`), not through the proxies.
+- **Downloads.** Cargo fetches crates from crates.io and git dependencies with the git program.
+  `VOS_CRATES_MIRROR` in `vos.conf` (see `vos.conf.example`) takes crates from a mirror of
+  crates.io's sparse index, such as `sparse+https://rsproxy.cn/index/`; the crates are the same,
+  so `Cargo.lock` holds. `VOS_MIRRORS` applies to git dependencies too, as git's
+  `url.insteadOf` for that run. fish's one dependency on Codeberg (`fluent-ftl-tools`) comes from
+  its GitHub copy, which has the same commit, since Codeberg cannot be reached from some networks.
+  rustup itself takes `RUSTUP_DIST_SERVER` and `RUSTUP_UPDATE_ROOT`, which `vos.conf` can set.
+  When cargo fails, `vos-cargo` says in one line which setting to look at.
 - **std.** It is compiled from `rust-src` for the target on each build (cargo's `build-std`,
   about 30 s the first time). Custom targets and `build-std` are unstable cargo features, so
   `vos-cargo` sets `RUSTC_BOOTSTRAP=1` for the pinned stable release.

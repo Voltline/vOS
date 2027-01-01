@@ -15,8 +15,7 @@ SRC="${THIRD_PARTY}/${NAME}"
 
 mkdir -p "${THIRD_PARTY}" "${OUT_DIR}"
 if [ ! -f "${SRC}" ]; then
-    curl -fSL --retry 3 "https://curl.se/ca/${NAME}" -o "${SRC}.part"
-    mv "${SRC}.part" "${SRC}"
+    vos_download "https://curl.se/ca/${NAME}" "${SRC}"
 fi
 vos_sha256_check "${SHA256}" "${SRC}"
 cp "${SRC}" "${OUT_DIR}/ca-certificates.crt"

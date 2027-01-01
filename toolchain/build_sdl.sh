@@ -28,9 +28,8 @@ unset CPPFLAGS LDFLAGS CFLAGS CXXFLAGS PKG_CONFIG_PATH
 
 if [ ! -f "${SDL_SRC}.tar.gz" ]; then
     echo "==> Downloading SDL2 ${SDL_VER}"
-    curl -fL --retry 4 --retry-delay 2 --retry-all-errors "https://github.com/libsdl-org/SDL/releases/download/release-${SDL_VER}/SDL2-${SDL_VER}.tar.gz" \
-        -o "${SDL_SRC}.tar.gz.part"
-    mv "${SDL_SRC}.tar.gz.part" "${SDL_SRC}.tar.gz"
+    vos_download "https://github.com/libsdl-org/SDL/releases/download/release-${SDL_VER}/SDL2-${SDL_VER}.tar.gz" \
+        "${SDL_SRC}.tar.gz"
 fi
 echo "${SDL_SHA256}  ${SDL_SRC}.tar.gz" | shasum -a 256 -c - > /dev/null
 [ -d "${SDL_SRC}" ] || tar -xzf "${SDL_SRC}.tar.gz" -C "${THIRD_PARTY}"

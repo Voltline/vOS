@@ -52,7 +52,7 @@ if [ ! -d "${LLVM_REPO}/.git" ]; then
     echo "==> Sparse-cloning ${LLVM_TAG}"
     rm -rf "${LLVM_REPO}"
     "${GIT_BIN}" clone --depth 1 --filter=blob:none --sparse --branch "${LLVM_TAG}" \
-        https://github.com/llvm/llvm-project.git "${LLVM_REPO}"
+        "$(vos_mirror_url https://github.com/llvm/llvm-project.git)" "${LLVM_REPO}"
 fi
 for dir in llvm cmake lld clang; do
     if [ ! -d "${LLVM_REPO}/${dir}" ]; then

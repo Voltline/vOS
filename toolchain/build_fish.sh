@@ -6,8 +6,8 @@
 # PCRE2 is the copy in the pcre2 crate. The program goes to <out>/fish-bin and the system-wide
 # configuration to <out>/fish-root/etc/fish, which the disk image takes as /etc/fish.
 #
-# Cargo downloads fish's dependencies (crates.io, and git repositories on GitHub and Codeberg)
-# into CARGO_HOME on the first build.
+# Cargo downloads fish's dependencies (crates.io, and git repositories on GitHub) into CARGO_HOME
+# on the first build; VOS_CRATES_MIRROR can name a crates.io mirror (toolchain/vos-cargo).
 
 set -euo pipefail
 unset CPPFLAGS LDFLAGS CFLAGS CXXFLAGS PKG_CONFIG_PATH
@@ -26,8 +26,7 @@ FISH_SHA256="20998a25f73217ddcc19f499055fd587e9912d1ad6e7109120fbcf2871f0b98c"
 fetch() {
     if [ ! -f "$2" ]; then
         echo "==> Downloading $1"
-        curl -fL --retry 4 --retry-delay 2 --retry-all-errors "$1" -o "$2.part"
-        mv "$2.part" "$2"
+        vos_download "$1" "$2"
     fi
     vos_sha256_check "$3" "$2"
 }
@@ -42,9 +41,15 @@ fetch "https://github.com/fish-shell/fish-shell/releases/download/${FISH_VER}/fi
 # Without the default features: no man pages (they need Sphinx, and vOS has no man) and no
 # translations, as fish 3 was built (WITH_GETTEXT=OFF). PREFIX and SYSCONFDIR set the compiled-in
 # paths (/etc/fish); without DATADIR fish uses the files inside it instead of /usr/share/fish.
-# cargo's git fetches go through the git program, so they use the user's git configuration.
+# vos-cargo has cargo fetch git dependencies with the git program, so they use the user's git
+# configuration and VOS_MIRRORS. One more setting for this build only: fluent-ftl-tools comes from
+# its GitHub copy, which has the commit in Cargo.lock, because Codeberg cannot be reached from some
+# networks. Cargo.lock keeps the Codeberg address.
+GIT_CONFIG_N="${GIT_CONFIG_COUNT:-0}"
+export "GIT_CONFIG_KEY_${GIT_CONFIG_N}=url.$(vos_mirror_url https://github.com/danielrainer/fluent-ftl-tools).insteadOf"
+export "GIT_CONFIG_VALUE_${GIT_CONFIG_N}=https://codeberg.org/danielrainer/fluent-ftl-tools"
+export GIT_CONFIG_COUNT=$((GIT_CONFIG_N + 1))
 (cd "${FISH_SRC}" && PREFIX=/usr SYSCONFDIR=/etc CARGO_TARGET_DIR="${FISH_BLD}" \
-    CARGO_NET_GIT_FETCH_WITH_CLI=true \
     "${ROOT_DIR}/toolchain/vos-cargo" build --release --locked --no-default-features --bin fish)
 
 RUST_TARGET="$("${ROOT_DIR}/toolchain/vos-cargo" print-target)"

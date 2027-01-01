@@ -6,11 +6,11 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+source "${ROOT_DIR}/toolchain/arch.sh"
 NCURSES_VER="6.5"
 NCURSES_TAR="${ROOT_DIR}/build/third_party/ncurses-${NCURSES_VER}.tar.gz"
 NCURSES_SRC="${ROOT_DIR}/build/third_party/ncurses-${NCURSES_VER}"
 OUT_DIR="${ROOT_DIR}/build/terminfo"
-GNU_MIRROR="${GNU_MIRROR:-https://ftp.gnu.org/gnu}"
 
 TIC_BIN="$(command -v tic || true)"
 if [ -z "${TIC_BIN}" ]; then
@@ -22,7 +22,7 @@ if [ ! -f "${NCURSES_SRC}/misc/terminfo.src" ]; then
     mkdir -p "${ROOT_DIR}/build/third_party"
     if [ ! -f "${NCURSES_TAR}" ]; then
         echo "==> Downloading ncurses ${NCURSES_VER}"
-        curl -fL --retry 4 --retry-delay 2 --retry-all-errors "${GNU_MIRROR}/ncurses/ncurses-${NCURSES_VER}.tar.gz" -o "${NCURSES_TAR}"
+        vos_download "${GNU_MIRROR}/ncurses/ncurses-${NCURSES_VER}.tar.gz" "${NCURSES_TAR}"
     fi
     tar -xzf "${NCURSES_TAR}" -C "${ROOT_DIR}/build/third_party"
 fi

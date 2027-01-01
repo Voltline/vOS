@@ -38,8 +38,7 @@ if [ ! -d "${SRC_DIR}" ]; then
         url="${entry% *}"; sha="${entry##* }"
         if [ ! -f "${WORK_DIR}/${LIBC_TEST_TARBALL}" ]; then
             echo "==> Downloading ${url}"
-            curl -fL --retry 2 -o "${WORK_DIR}/${LIBC_TEST_TARBALL}.tmp" "${url}" || { rm -f "${WORK_DIR}/${LIBC_TEST_TARBALL}.tmp"; continue; }
-            mv "${WORK_DIR}/${LIBC_TEST_TARBALL}.tmp" "${WORK_DIR}/${LIBC_TEST_TARBALL}"
+            vos_download "${url}" "${WORK_DIR}/${LIBC_TEST_TARBALL}" || continue
         fi
         if [ "$(vos_sha256_of "${WORK_DIR}/${LIBC_TEST_TARBALL}")" = "${sha}" ]; then got=1; break; fi
         echo "==> ${LIBC_TEST_TARBALL} does not match ${url}'s checksum" >&2

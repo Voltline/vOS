@@ -37,8 +37,7 @@ unset CPPFLAGS LDFLAGS CFLAGS CXXFLAGS PKG_CONFIG_PATH
 mkdir -p "${THIRD_PARTY}"
 
 if [ ! -f "${TAR}" ]; then
-    curl -fSL --retry 3 "https://www.python.org/ftp/python/${VER}/Python-${VER}.tar.xz" -o "${TAR}.part"
-    mv "${TAR}.part" "${TAR}"
+    vos_download "https://www.python.org/ftp/python/${VER}/Python-${VER}.tar.xz" "${TAR}"
 fi
 vos_sha256_check "${SHA256}" "${TAR}"
 [ -d "${SRC}" ] || tar -xJf "${TAR}" -C "${THIRD_PARTY}"

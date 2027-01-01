@@ -20,8 +20,7 @@ mkdir -p "${WORK_DIR}" "$(dirname "${OUT_OBJ}")"
 
 if [ ! -f "${TARBALL}" ]; then
     echo "==> Downloading mimalloc ${MI_VER}"
-    curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors -o "${TARBALL}.tmp" "${MI_URL}"
-    mv "${TARBALL}.tmp" "${TARBALL}"
+    vos_download "${MI_URL}" "${TARBALL}"
 fi
 
 ACTUAL_SHA="$(vos_sha256_of "${TARBALL}")"

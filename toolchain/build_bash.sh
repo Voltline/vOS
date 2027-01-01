@@ -15,7 +15,6 @@ THIRD_PARTY="${ROOT_DIR}/build/third_party"
 SYSROOT_USR="${VOS_SYSROOT}/usr"
 VOS_CC="${ROOT_DIR}/toolchain/vos-cc"
 OUT_ELF="${1:-${VOS_OUT}/user_bash.elf}"
-GNU_MIRROR="${GNU_MIRROR:-https://ftp.gnu.org/gnu}"
 JOBS="${JOBS:-8}"
 
 AR="${VOS_AR}"
@@ -35,7 +34,7 @@ NCURSES_STAMP="${SYSROOT_USR}/lib/.ncurses-terminfo-v2"
 if [ ! -f "${SYSROOT_USR}/lib/libncurses.a" ] || [ ! -f "${NCURSES_STAMP}" ]; then
     if [ ! -f "${NCURSES_TAR}" ]; then
         echo "==> Downloading ncurses ${NCURSES_VER}"
-        curl -fL --retry 4 --retry-delay 2 --retry-all-errors "${GNU_MIRROR}/ncurses/ncurses-${NCURSES_VER}.tar.gz" -o "${NCURSES_TAR}"
+        vos_download "${GNU_MIRROR}/ncurses/ncurses-${NCURSES_VER}.tar.gz" "${NCURSES_TAR}"
     fi
     if [ ! -d "${NCURSES_SRC}" ]; then
         tar -xzf "${NCURSES_TAR}" -C "${THIRD_PARTY}"
@@ -90,7 +89,7 @@ BASH_BLD="${THIRD_PARTY}/bash-${VOS_TAG}-build"
 
 if [ ! -f "${BASH_TAR}" ]; then
     echo "==> Downloading GNU Bash ${BASH_VER}"
-    curl -fL --retry 4 --retry-delay 2 --retry-all-errors "${GNU_MIRROR}/bash/bash-${BASH_VER}.tar.gz" -o "${BASH_TAR}"
+    vos_download "${GNU_MIRROR}/bash/bash-${BASH_VER}.tar.gz" "${BASH_TAR}"
 fi
 if [ ! -d "${BASH_SRC}" ]; then
     tar -xzf "${BASH_TAR}" -C "${THIRD_PARTY}"

@@ -20,8 +20,7 @@ unset CPPFLAGS LDFLAGS CFLAGS CXXFLAGS PKG_CONFIG_PATH
 mkdir -p "${THIRD_PARTY}" "${SYSROOT_USR}/lib" "${SYSROOT_USR}/include"
 
 if [ ! -f "${TAR}" ]; then
-    curl -fSL --retry 4 --retry-delay 2 --retry-all-errors "https://github.com/libffi/libffi/releases/download/v${VER}/libffi-${VER}.tar.gz" -o "${TAR}.part"
-    mv "${TAR}.part" "${TAR}"
+    vos_download "https://github.com/libffi/libffi/releases/download/v${VER}/libffi-${VER}.tar.gz" "${TAR}"
 fi
 vos_sha256_check "${SHA256}" "${TAR}"
 [ -d "${SRC}" ] || tar -xzf "${TAR}" -C "${THIRD_PARTY}"

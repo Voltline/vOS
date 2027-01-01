@@ -1,7 +1,11 @@
+# This machine's build settings (vos.conf.example)
+vos.conf
+
 # Build and toolchain outputs
 build/
 sysroot/
 user/apps/rust_test/target/
+user/apps/rust_demo/target/
 
 # Prerequisites
 *.d

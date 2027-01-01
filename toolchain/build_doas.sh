@@ -31,8 +31,7 @@ mkdir -p "${THIRD_PARTY}" "$(dirname "${OUT_ELF}")"
 
 if [ ! -f "${THIRD_PARTY}/${DOAS_TARBALL}" ]; then
     echo "==> Downloading ${DOAS_URL}"
-    curl -fL --retry 2 -o "${THIRD_PARTY}/${DOAS_TARBALL}.tmp" "${DOAS_URL}"
-    mv "${THIRD_PARTY}/${DOAS_TARBALL}.tmp" "${THIRD_PARTY}/${DOAS_TARBALL}"
+    vos_download "${DOAS_URL}" "${THIRD_PARTY}/${DOAS_TARBALL}"
 fi
 
 actual_sha="$(vos_sha256_of "${THIRD_PARTY}/${DOAS_TARBALL}")"

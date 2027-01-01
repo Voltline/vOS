@@ -53,8 +53,7 @@ fetch() { # url file sha256
     if [ ! -f "$2" ]; then
         echo "==> Downloading $(basename "$2")"
         # Retried: a TLS handshake to GitHub can fail once and work the next time
-        curl -fL --retry 4 --retry-delay 2 --retry-all-errors "$1" -o "$2.part"
-        mv "$2.part" "$2"
+        vos_download "$1" "$2"
     fi
     vos_sha256_check "$3" "$2"
 }
@@ -65,7 +64,7 @@ for f in "${MI_FILES[@]}"; do
 done
 if [ "${#need[@]}" -gt 0 ]; then
     echo "==> Downloading MiSans"
-    python3 -I "${ROOT_DIR}/toolchain/zip_fetch.py" "${MI_URL}" "${MI_CACHE}" "${need[@]}"
+    python3 -I "${ROOT_DIR}/toolchain/zip_fetch.py" "$(vos_mirror_url "${MI_URL}")" "${MI_CACHE}" "${need[@]}"
 fi
 for i in "${!MI_FILES[@]}"; do
     vos_sha256_check "${MI_SHA256[$i]}" "${MI_CACHE}/${MI_FILES[$i]}"
@@ -87,7 +86,7 @@ for f in "${HOS_FILES[@]}"; do
 done
 if [ "${#need[@]}" -gt 0 ]; then
     echo "==> Downloading HarmonyOS Sans SC"
-    python3 -I "${ROOT_DIR}/toolchain/zip_fetch.py" "${HOS_URL}" "${HOS_CACHE}" "${need[@]}"
+    python3 -I "${ROOT_DIR}/toolchain/zip_fetch.py" "$(vos_mirror_url "${HOS_URL}")" "${HOS_CACHE}" "${need[@]}"
 fi
 for i in "${!HOS_FILES[@]}"; do
     vos_sha256_check "${HOS_SHA256[$i]}" "${HOS_CACHE}/${HOS_FILES[$i]}"

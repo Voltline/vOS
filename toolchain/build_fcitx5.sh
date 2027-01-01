@@ -28,8 +28,7 @@ fetch() {
     local file="${THIRD_PARTY}/$1"
     if [ ! -f "${file}" ]; then
         # Retried: a TLS handshake can fail once and work the next time
-        curl -fSL --retry 4 --retry-delay 2 --retry-all-errors "$2" -o "${file}.part"
-        mv "${file}.part" "${file}"
+        vos_download "$2" "${file}"
     fi
     vos_sha256_check "$3" "${file}"
 }
