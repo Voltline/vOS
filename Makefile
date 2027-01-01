@@ -1240,8 +1240,6 @@ $(USER_UNIX_TEST_ELF): $(USER_DIR)/apps/unix_test.c $(MUSL_LIBC) $(BUILTINS_LIB)
 $(USER_BASH_ELF): toolchain/build_bash.sh $(MUSL_LIBC) $(BUILTINS_LIB)
 	./toolchain/build_bash.sh $@
 
-# Also builds fish_indent and fish_key_reader, and stages the runtime files in build/fish-root.
-# Needs the ncurses that the Bash build installs.
 # GNU make, tmux, and htop
 $(USER_TOOLS_STAMP): toolchain/build_tools.sh $(USER_BASH_ELF)
 	./toolchain/build_tools.sh
@@ -1254,7 +1252,8 @@ $(USER_DEBUG_STAMP): toolchain/build_debug.sh toolchain/install_linux_headers.py
 $(USER_VIM_ELF): toolchain/build_vim.sh user/vim/vimrc $(wildcard $(VLANG_DIR)/editors/vim/*/*.vim) $(USER_BASH_ELF)
 	./toolchain/build_vim.sh
 
-$(USER_FISH_ELF): toolchain/build_fish.sh $(LIBCXX_LIB) $(USER_BASH_ELF)
+# fish 4, in Rust; also stages /etc/fish in build/fish-root.
+$(USER_FISH_ELF): toolchain/build_fish.sh $(RUST_TARGET_DEPS)
 	./toolchain/build_fish.sh
 
 # std compiled for the vOS Rust target, and a program that checks it
@@ -1329,9 +1328,8 @@ $(DISK_STAMP): $(USER_ELFS) $(USER_BF2_CLIENT_ELF) $(EXTRA_APP_DEPS) $(USER_ETC)
 		--file /bin/bash=$(USER_BASH_ELF) \
 		--symlink /bin/sh=bash \
 		--file /bin/fish=$(USER_FISH_ELF) \
-		--file /bin/fish_indent=$(dir $(USER_FISH_ELF))fish_indent \
-		--file /bin/fish_key_reader=$(dir $(USER_FISH_ELF))fish_key_reader \
-		--tree /usr/share/fish=$(BUILD_DIR)/fish-root/fish \
+		--symlink /bin/fish_indent=fish \
+		--symlink /bin/fish_key_reader=fish \
 		--tree /etc/fish=$(BUILD_DIR)/fish-root/etc/fish \
 		--file /bin/vim=$(USER_VIM_ELF) \
 		--symlink /bin/vi=vim \

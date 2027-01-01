@@ -53,7 +53,8 @@ BOOT_REQUIRED = [
 # steps should wait for command output where possible.
 PROMPT = "\x1b[0m# "
 # fish is the login shell (root@vos ~# ); every boot replaces it with bash, which the steps are written for.
-FISH_LOGIN_PROMPT = "\x1b(B\x1b[m# \x1b[K"
+FISH_LOGIN_PROMPT = "\x1b[m# \x1b]133;B\x1b\\"
+USER_PROMPT = "\x1b[m> \x1b]133;B\x1b\\"  # fish for a user other than root
 # Every boot logs in as root; when the steps end the session, init starts login again, and the
 # boot logs in once more to power off. Those last steps are skipped if the steps power off themselves.
 LOGIN_STEPS = [("login: ", "root\n"), ("Password: ", "vos\n")]
@@ -297,7 +298,7 @@ JOBS_COMMANDS = [
     ("echoed\r\nechoed", "\x03"),
     (PROMPT, "echo cat=$?; su - vos\n"),
     ("cat=130", ""),
-    ("\x1b(B\x1b[m> ", "echo me=(id -un):$PWD; echo x > /etc/passwd; echo denied=$status\n"),  # vos logs in to fish
+    (USER_PROMPT, "echo me=(id -un):$PWD; echo x > /etc/passwd; echo denied=$status\n"),  # vos logs in to fish
     ("me=vos:/home/vos", ""),
     ("denied=1", "exit\n"),
     (PROMPT, "poweroff\n"),
@@ -575,7 +576,6 @@ EXTRAS_REQUIRED = [
 
 # Accounts: adduser and chpasswd, who may read and signal what, su with passwords, passwd, and
 # telnet logins from the host, which reach telnetd through QEMU's port forwarding.
-USER_PROMPT = "\x1b(B\x1b[m> "  # fish for a user other than root
 
 
 def telnet_login(port: int, user: str, password: str) -> bool:
@@ -1913,6 +1913,21 @@ def qemu_machine(record: bool = False) -> list:
     return ["qemu-system-riscv64", "-machine", "virt", "-cpu", "rv64,v=true", "-bios", "default"]
 
 
+# fish 4 asks the terminal for its Primary Device Attributes (CSI c) each time it starts and waits
+# up to 10 s for the answer. vterm answers as a VT220; on the serial console the harness does.
+DA1_QUERY = "\x1b[0c"
+DA1_REPLY = b"\x1b[?62;22c"
+
+
+def answer_queries(proc, output: str, answered: int) -> int:
+    """Answers the DA1 queries in `output` after offset `answered`; returns the new offset."""
+    while proc.stdin and (at := output.find(DA1_QUERY, answered)) >= 0:
+        answered = at + len(DA1_QUERY)
+        proc.stdin.write(DA1_REPLY)
+        proc.stdin.flush()
+    return answered
+
+
 def run_boot(kernel_elf: str, disk_img: str, commands: list, timeouts: tuple = (BOOT_TIMEOUT, IDLE_TIMEOUT),
              gui: bool = False, gpu_3d: bool = False, sound_wav: str = "", record: str = "") -> str:
     """Boots once and drives the console. With `record` (a path prefix), QEMU records the run
@@ -1989,6 +2004,7 @@ def run_boot(kernel_elf: str, disk_img: str, commands: list, timeouts: tuple = (
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")  # Characters may span reads
     steps = [c if isinstance(c, tuple) else ("", c + "\n") for c in commands]
     seen = 0  # Output before this offset has been matched already
+    answered = 0  # and the terminal queries before this one answered
     boot_timeout, idle_timeout = timeouts
     deadline = time.monotonic() + boot_timeout
     last_output = time.monotonic()
@@ -2003,6 +2019,7 @@ def run_boot(kernel_elf: str, disk_img: str, commands: list, timeouts: tuple = (
                 break  # Powered off
             last_output = time.monotonic()
             output += decoder.decode(data)
+            answered = answer_queries(proc, output, answered)
             while steps and (at := output.find(steps[0][0], seen)) >= 0:
                 marker, text = steps.pop(0)
                 seen = at + len(marker)
@@ -2082,6 +2099,7 @@ def run_boot_and_kill(kernel_elf: str, disk_img: str, commands: list, marker: st
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     steps = [c if isinstance(c, tuple) else ("", c + "\n") for c in commands]
     seen = 0
+    answered = 0
     deadline = time.monotonic() + timeout
     fd = proc.stdout.fileno()
     try:
@@ -2092,6 +2110,7 @@ def run_boot_and_kill(kernel_elf: str, disk_img: str, commands: list, marker: st
                 if not chunk:
                     break
                 output += decoder.decode(chunk)
+                answered = answer_queries(proc, output, answered)
             if steps and (not steps[0][0] or steps[0][0] in output[seen:]):
                 prompt, text = steps.pop(0)
                 if prompt:

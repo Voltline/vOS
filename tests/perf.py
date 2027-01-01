@@ -381,6 +381,14 @@ class SerialConsole:
         self.proc = proc
         self.buf = ""
 
+    def feed(self, ch):
+        self.buf += ch.decode("utf-8", errors="replace")
+        # fish 4, the login shell, asks the terminal for its Primary Device Attributes and waits
+        # up to 10 s for the answer: answer as vterm does.
+        if self.buf.endswith("\x1b[0c"):
+            self.proc.stdin.write(b"\x1b[?62;22c")
+            self.proc.stdin.flush()
+
     def wait_for(self, needle, timeout=60.0):
         deadline = time.time() + timeout
         while time.time() < deadline:
@@ -390,7 +398,7 @@ class SerialConsole:
                 return False
             ch = self.proc.stdout.read(1)
             if ch:
-                self.buf += ch.decode("utf-8", errors="replace")
+                self.feed(ch)
             else:
                 time.sleep(0.01)
         return False
@@ -410,7 +418,7 @@ class SerialConsole:
                 return False
             ch = self.proc.stdout.read(1)
             if ch:
-                self.buf += ch.decode("utf-8", errors="replace")
+                self.feed(ch)
             else:
                 time.sleep(0.01)
         return False

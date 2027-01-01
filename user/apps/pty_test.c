@@ -56,6 +56,18 @@ static short poll_one(int fd, short events, int timeout)
 
 static char pending[8192]; // What expect() has read but not matched yet
 
+// fish 4 asks the terminal for its Primary Device Attributes at start and at each prompt, and
+// waits up to 10 s for the answer. expect() answers as vterm does (a VT220) and drops the query.
+static void answer_da1(int fd)
+{
+    static const char query[] = "\x1b[0c", reply[] = "\x1b[?62;22c";
+    char *at;
+    while ((at = strstr(pending, query))) {
+        memmove(at, at + strlen(query), strlen(at + strlen(query)) + 1);
+        (void)!write(fd, reply, strlen(reply));
+    }
+}
+
 // Read until `text` appears, and drop everything up to its end. Gives up at end-of-file or after
 // five seconds of silence.
 static int expect(int fd, const char *text)
@@ -73,6 +85,8 @@ static int expect(int fd, const char *text)
         }
         n += (size_t)r;
         pending[n] = '\0';
+        answer_da1(fd);
+        n = strlen(pending);
     }
     at += strlen(text);
     memmove(pending, at, strlen(at) + 1);

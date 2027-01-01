@@ -10,6 +10,6 @@ end
 set -g fish_greeting # login prints /etc/motd
 # vOS has no man pages. Without this folder, fish's first interactive start runs a Python script
 # in the background to make completions from them, finds none, and tries again every time.
-if status is-interactive; and set -q __fish_user_data_dir; and not test -d $__fish_user_data_dir/generated_completions
-    mkdir -p $__fish_user_data_dir/generated_completions
+if status is-interactive; and set -q __fish_cache_dir; and not test -d $__fish_cache_dir/generated_completions
+    mkdir -p $__fish_cache_dir/generated_completions
 end
