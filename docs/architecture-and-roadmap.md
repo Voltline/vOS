@@ -34,7 +34,7 @@ The historical ADRs and phase sections below are preserved for reference alongsi
 | **Observability & Sanitizers** | `kernel/core/trace.c`, `kernel/mm/` | Lock-free per-hart tracepoints (`/dev/trace`, `vtrace` Chrome JSON), QEMU record/replay (`tests/replay.py`), `kernel-san` (KFENCE + UBSAN + stack canary + `kcov`), `kernel-kasan` (1:8 shadow + quarantine). |
 | **Graphics, Audio & 3D** | `kernel/drivers/virtio_gpu*.c`, `user/vitra/` | VirtIO-GPU 2D (`VOSFB_FLUSH` damage rects) and 3D Virgl (`/dev/vosgpu`), VirtIO-sound (`/dev/dsp`, `vplay`, SDL2 `vosdsp`), Vitra software + Virgl backends, 4× MSAA, `.vsl` shader compiler (`vslc` C11 + TGSI), OBJ/glTF 2.0 viewer. |
 | **Desktop & First-Party Apps** | `user/display/`, `user/apps/` | `vdisplay` window server (HiDPI `1x`/`2x` live reload, G2 cubic superellipse corners, 4-tier crystal-clear Liquid Glass with bilinear bevel refraction, `WINDOW_SET_ANCHOR`, `ROLE_LENS`), `vshell` (menu bar, macOS-proportioned resizable Dock), `vterm`, `vfiles`, `vedit`, `vprefs`, `vclock`, `vview`, `vmon`, `vlens`, `vgreeter`/`vsession`, `anim.vl`. |
-| **Toolchains & Conformance** | `toolchain/`, `user/apps/` | Static `musl`, `libunwind`/`libc++abi`/`libc++`, native `-O2`/ThinLTO/mimalloc `clang`/`lld`/`llc` with PCH, self-hosting `vlangc`, `fish`, `bash`, `vim`, `htop`, `tmux`, `strace`, `gdb`, vLang coreutils replacements, musl 1.2.6 with vOS's patches, all 485 musl `libc-test` tests passing, and the Open POSIX Test Suite (LTP 20260930) with no unexpected results. |
+| **Toolchains & Conformance** | `toolchain/`, `user/apps/` | Static `musl`, `libunwind`/`libc++abi`/`libc++`, native `-O2`/ThinLTO/mimalloc `clang`/`lld`/`llc` with PCH, self-hosting `vlangc`, Rust targets (`riscv64-vos-linux-musl`, `aarch64-vos-linux-musl`) through `toolchain/vos-cargo`, `fish` 4, `bash`, `vim`, `htop`, `tmux`, `strace`, `gdb`, vLang coreutils replacements, musl 1.2.6 with vOS's patches, all 485 musl `libc-test` tests passing, and the Open POSIX Test Suite (LTP 20260930) with no unexpected results. |
 
 ### 2.3 Ongoing Work
 
@@ -276,6 +276,7 @@ vOS/
 - No kernel changes were needed: phase 13's terminals, sessions, and `/proc/PID/fd` were enough. fish runs interactively on the console and on pseudo-terminals with job control (`^Z`, `bg`, `fg`, `^C`), universal variables shared between instances, history, completion, abbreviations, and `SIGWINCH`.
 - Two fish 3.7 build files are patched for CMake 4, and two configure checks that need a link step are given their results.
 - The `fish` smoke group drives an interactive fish on the console; `pty_test fish` does the same on a pseudo-terminal. The smoke harness now decodes UTF-8 across reads.
+- fish 4.9.3, built with vOS's Rust target, replaced fish 3.7.1 on 2027-01-01 (Phase 29, item 1).
 
 ### Phase 15: Closing the Known Gaps (Completed)
 
@@ -859,7 +860,7 @@ Status (2026-12-27): done.
 
 Everything Phase 28 and the Next Horizons leave open, all on Claude's side (planned 2026-12-27). Resumed 2026-12-30 with item 7, conformance, first.
 
-1. **Rust for vOS, then fish 4.** A `riscv64gc-unknown-vos` and an `aarch64-unknown-vos` target (musl-based, like the C toolchain), `std` building against vOS's libc, cross-compiled first, then fish 4 in place of fish 3.
+1. **Rust for vOS, then fish 4 (Done, 2027-01-01).** A Rust target for each architecture (musl-based, like the C toolchain), `std` building against vOS's libc, cross-compiled first, then fish 4 in place of fish 3. Results are below.
 2. **vLang SIMD, second tier.** `@target_feature(...)` with runtime CPU dispatch, RISC-V V and AArch64 SVE (scalable lanes) where `simd<T, N>` lowers to scalar code today, and per-architecture intrinsics modules. Syntax proposed first.
 3. **vLang concurrency, second tier.** A work-stealing executor behind `std.parallel_*` that programs can replace, and lightweight async tasks on pluggable executors (Next Horizons item 6, L1 and L2). Syntax proposed first.
 4. **vLang memory model leftovers.** Moving locals at their last use, not only temporaries, and the vOS latency figures that [memory-model](https://github.com/Voltline/vLang/blob/main/docs/memory-model.md) still lacks.
@@ -867,6 +868,13 @@ Everything Phase 28 and the Next Horizons leave open, all on Claude's side (plan
 6. **Measurements before defaults.** The refault protection window under longer mixed workloads, and `--lifetime-placement` on real programs (`vlangc`, `vdisplay`, `vterm`), before either becomes the default.
 7. **Conformance (Done, 2026-12-30).** Rerun musl `libc-test` and the Open POSIX Test Suite against POSIX.1-2024 and fix what fails. Results and the reasons are below.
 8. **Small items.** Parameter names for built-in std/net/os functions in completion and signature help, and telnet left only as a loopback convenience now that SSH exists.
+
+**Item 1 results (2027-01-01).** Details in [rust.md](rust.md).
+- **Targets:** `riscv64-vos-linux-musl` and `aarch64-vos-linux-musl` (`toolchain/rust/*.json`): Linux system calls and musl, `target_os = "linux"`, `target_env = "musl"`, `target_vendor = "vos"`, static executables linked by `vos-cc`. They are named like the C triples rather than `riscv64gc-unknown-vos`/`aarch64-unknown-vos`, because autoconf's `config.sub`, which some crates' build scripts run, rejects `riscv64gc` and reads an OS field `vos` as Stratus VOS.
+- **Building:** `toolchain/vos-cargo` runs cargo for `VOS_ARCH`'s target with Rust 1.100.1 (pinned, installed by rustup with `rust-src`), compiles `std` from source against the sysroot's musl (`build-std`), and points the `cc` crate at `vos-cc`. `toolchain/build_libatomic.sh` adds a `libatomic.a` to the sysroot for crates that link it by name.
+- **fish 4.9.3** replaces fish 3.7.1 (`toolchain/build_fish.sh`): one program with its functions and completions inside, so `/usr/share/fish` is gone, and `fish_indent` and `fish_key_reader` are links to it. fish 4 asks the terminal for its device attributes and waits up to 10 s for the answer; `vterm` and tmux answer, and the smoke harness, `perf.py` and `pty_test` now answer too.
+- **Checks:** `/usr/vos/bin/rust_test` (files, threads and their locks, thread-local storage, time, processes and pipes, TCP, UDP and Unix sockets, randomness, unwinding, 128-bit arithmetic) and a new `rust` smoke group, which passes on both architectures. The other smoke groups give the same results with fish 4 as with fish 3, fish 4 runs interactively in `vterm`, and ripgrep 16.0.0 cross-compiles and runs.
+- **Still open:** PCRE2's JIT on RISC-V needs `__clear_cache()`, which compiler-rt's builtins in the sysroot have only on AArch64, so ripgrep's `pcre2` feature links on AArch64 only. There is no `rustc` on vOS itself yet.
 
 **Item 7 results (2026-12-30).** Both suites are built in full now: all 485 tests of musl `libc-test` (`63e36e9`) with the suite's own makefile, and the Open POSIX Test Suite from LTP `20260930` (2002 tests: 1750 that run, each from its own directory with a 300 s timeout as the suite's runner does, and 252 that only have to compile; 5 more do not compile because they need glibc's `pthread_rwlockattr_setkind_np` or the Sporadic Server option). `toolchain/posix-test-expected.txt` lists every result expected not to pass, with the reason, and `run-posix-test.sh` prints `OPTS_UNEXPECTED` for the rest.
 - **Baseline (musl 1.2.5):** `libc-test` 452 / 483 passed on both architectures; Open POSIX 1831 / 1995 on both.
@@ -916,7 +924,7 @@ The target is the mandatory part of **POSIX.1-2024** plus threads, `mmap`, and j
    - Keep clang's pages in the page cache between runs (they are shared already, Phase 18, Step 5, but the cache may drop them), so starting the 49 MiB clang does not fault it all in from disk again.
    - `make -j` over more harts (Phase 18, Step 1), and threads in clang.
    - A terminfo database.
-3. **fish 4:** it is written in Rust and needs a Rust target for vOS first.
+3. **fish 4 (Done, 2027-01-01):** built with vOS's Rust target ([rust.md](rust.md)).
 4. **Later:** an SSH server (it needs Step 3's TCP), `sudo` or OpenDoas, and DNS configuration from DHCP.
 5. **`Visor` (first-party vOS-only dual-layer UI framework in vLang; scheduled in Phase 27):** shipped exclusively in vOS's sysroot (not in cross-platform vLang), pairing a UIKit-style imperative/low-level control layer (`visor.kit`: explicit `View`/`Layer` tree, manual `frame` and constraint layout, dirty-rect rendering, full event/focus chain, direct 2D/`Vitra` canvas hooks over `vdisplay` + FreeType) with a SwiftUI-style declarative reactive MVVM layer (`visor`: `State`/`Binding`/`Observable` ViewModel + incremental reconciler mapping directly onto the same `View` tree with seamless escape hatches). Phased: **V1** (`visor.core`: window, runloop, events, dirty-rect backend) → **V2** (`visor.kit`: layout and core widgets) → **V3** (`visor`: declarative reactive MVVM) → **V4** (`Vitra` backend, animations, and desktop apps). Supported via general-purpose vLang proposals (user generics/traits, named/default arguments, trailing/receiver closures, property wrappers/decorators) rather than UI-specific compiler syntax.
 6. **High-performance computing in vLang (layered concurrency + SIMD):**
