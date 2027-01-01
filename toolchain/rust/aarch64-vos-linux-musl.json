@@ -1,0 +1,39 @@
+{
+  "arch": "aarch64",
+  "cpu": "generic",
+  "crt-static-default": true,
+  "crt-static-respected": true,
+  "data-layout": "e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32",
+  "default-uwtable": true,
+  "dynamic-linking": true,
+  "env": "musl",
+  "features": "+v8a,-outline-atomics",
+  "frame-pointer": "non-leaf",
+  "has-thread-local": true,
+  "linker-flavor": "gnu-cc",
+  "llvm-target": "aarch64-unknown-linux-musl",
+  "max-atomic-width": 128,
+  "metadata": {
+    "description": "AArch64 vOS (Linux system calls, musl 1.2.6)",
+    "host_tools": false,
+    "std": true,
+    "tier": 3
+  },
+  "os": "linux",
+  "position-independent-executables": false,
+  "pre-link-args": {
+    "gnu-cc": [
+      "-Wl,--fix-cortex-a53-843419"
+    ]
+  },
+  "relro-level": "full",
+  "stack-probes": {
+    "kind": "inline"
+  },
+  "static-position-independent-executables": false,
+  "target-family": [
+    "unix"
+  ],
+  "target-pointer-width": 64,
+  "vendor": "vos"
+}

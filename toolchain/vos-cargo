@@ -1,0 +1,66 @@
+#!/bin/bash
+# FILE: toolchain/vos-cargo
+# cargo for vOS programs written in Rust. VOS_ARCH selects the target: riscv64-vos-linux-musl
+# (riscv64, the default) or aarch64-vos-linux-musl. Both are described in toolchain/rust/*.json:
+# Linux system calls and musl like the C toolchain (target_os "linux", target_env "musl", and
+# target_vendor "vos" for code that needs to tell vOS apart), statically linked by vos-cc against
+# the sysroot's musl, libunwind, and compiler-rt. std is compiled from source for the target on
+# each build (cargo's build-std).
+#
+# The names have the shape of the C triples, so the configure scripts that some crates' build
+# scripts run take them as they are: config.sub rejects "riscv64gc", and reads an OS field "vos"
+# as Stratus VOS.
+#
+# Usage:
+#   vos-cargo build --release [cargo args...]    programs go to target/<triple>/release/
+#   vos-cargo print-target                       prints the target's name
+#
+# The Rust release is pinned (VOS_RUST_TOOLCHAIN overrides it) and installed with rustup on first
+# use, with the rust-src component. Custom targets and build-std are unstable cargo features;
+# RUSTC_BOOTSTRAP lets the pinned stable release use them.
+
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+source "${ROOT_DIR}/toolchain/arch.sh"
+export VOS_ARCH VOS_SYSROOT
+
+RUST_TOOLCHAIN="${VOS_RUST_TOOLCHAIN:-1.100.1}"
+case "${VOS_ARCH}" in
+    riscv64) RUST_TARGET=riscv64-vos-linux-musl ;;
+    aarch64) RUST_TARGET=aarch64-vos-linux-musl ;;
+esac
+if [ "${1:-}" = print-target ]; then
+    echo "${RUST_TARGET}"
+    exit 0
+fi
+
+if ! command -v rustup > /dev/null 2>&1; then
+    echo "vos-cargo: rustup is needed (https://rustup.rs)" >&2
+    exit 1
+fi
+if ! rustup run "${RUST_TOOLCHAIN}" rustc --version > /dev/null 2>&1 \
+    || [ ! -d "$(rustup run "${RUST_TOOLCHAIN}" rustc --print sysroot)/lib/rustlib/src/rust/library" ]; then
+    echo "==> Installing Rust ${RUST_TOOLCHAIN} with rust-src"
+    rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal --component rust-src
+fi
+
+# The variables cargo, rustc, and the cc crate read for this target.
+UPPER="$(echo "${RUST_TARGET}" | tr 'a-z-' 'A-Z_')"
+LOWER="${RUST_TARGET//-/_}"
+export RUSTC_BOOTSTRAP=1
+export CARGO_BUILD_TARGET="${ROOT_DIR}/toolchain/rust/${RUST_TARGET}.json"
+export CARGO_UNSTABLE_BUILD_STD="std,panic_abort"
+export CARGO_UNSTABLE_JSON_TARGET_SPEC=true
+export "CARGO_TARGET_${UPPER}_LINKER=${ROOT_DIR}/toolchain/vos-cc"
+export "CARGO_TARGET_${UPPER}_RUSTFLAGS=${VOS_RUSTFLAGS:-}"
+export "CC_${LOWER}=${ROOT_DIR}/toolchain/vos-cc"
+export "CXX_${LOWER}=${ROOT_DIR}/toolchain/vos-cxx"
+export "AR_${LOWER}=${VOS_LLVM_BIN:+${VOS_LLVM_BIN}/}llvm-ar"
+export "CFLAGS_${LOWER}=-O2 ${VOS_RUST_CFLAGS:-}"
+export "CXXFLAGS_${LOWER}=-O2 ${VOS_RUST_CFLAGS:-}"
+# pkg-config, for crates that look for C libraries, finds the sysroot's.
+export "PKG_CONFIG_SYSROOT_DIR_${LOWER}=${VOS_SYSROOT}"
+export "PKG_CONFIG_LIBDIR_${LOWER}=${VOS_SYSROOT}/usr/lib/pkgconfig"
+
+exec rustup run "${RUST_TOOLCHAIN}" cargo "$@"

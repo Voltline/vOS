@@ -1,0 +1,32 @@
+{
+  "arch": "riscv64",
+  "code-model": "medium",
+  "cpu": "generic-rv64",
+  "crt-static-default": true,
+  "crt-static-respected": true,
+  "data-layout": "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128",
+  "default-uwtable": true,
+  "dynamic-linking": true,
+  "env": "musl",
+  "features": "+m,+a,+f,+d,+c,+zicsr,+zifencei",
+  "has-thread-local": true,
+  "linker-flavor": "gnu-cc",
+  "llvm-abiname": "lp64d",
+  "llvm-target": "riscv64-unknown-linux-musl",
+  "max-atomic-width": 64,
+  "metadata": {
+    "description": "RISC-V 64 vOS (Linux system calls, musl 1.2.6)",
+    "host_tools": false,
+    "std": true,
+    "tier": 3
+  },
+  "os": "linux",
+  "position-independent-executables": false,
+  "relro-level": "full",
+  "static-position-independent-executables": false,
+  "target-family": [
+    "unix"
+  ],
+  "target-pointer-width": 64,
+  "vendor": "vos"
+}

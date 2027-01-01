@@ -1,6 +1,7 @@
 # Build and toolchain outputs
 build/
 sysroot/
+user/apps/rust_test/target/
 
 # Prerequisites
 *.d
