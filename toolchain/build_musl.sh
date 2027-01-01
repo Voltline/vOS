@@ -37,12 +37,10 @@ if [ ! -f "${WORK_DIR}/${MUSL_TARBALL}" ]; then
     downloaded=0
     for url in "${MUSL_URLS[@]}"; do
         echo "==> Downloading ${url}"
-        if curl -fL --retry 2 -o "${WORK_DIR}/${MUSL_TARBALL}.tmp" "${url}"; then
-            mv "${WORK_DIR}/${MUSL_TARBALL}.tmp" "${WORK_DIR}/${MUSL_TARBALL}"
+        if vos_download "${url}" "${WORK_DIR}/${MUSL_TARBALL}"; then
             downloaded=1
             break
         fi
-        rm -f "${WORK_DIR}/${MUSL_TARBALL}.tmp"
     done
     if [ "${downloaded}" -ne 1 ]; then
         echo "Error: failed to download ${MUSL_TARBALL} from all mirrors" >&2

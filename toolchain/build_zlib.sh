@@ -21,8 +21,7 @@ unset CPPFLAGS LDFLAGS CFLAGS CXXFLAGS PKG_CONFIG_PATH
 mkdir -p "${THIRD_PARTY}" "${SYSROOT_USR}/lib/pkgconfig" "${SYSROOT_USR}/include"
 
 if [ ! -f "${TAR}" ]; then
-    curl -fSL --retry 4 --retry-delay 2 --retry-all-errors "https://github.com/madler/zlib/releases/download/v${VER}/zlib-${VER}.tar.xz" -o "${TAR}.part"
-    mv "${TAR}.part" "${TAR}"
+    vos_download "https://github.com/madler/zlib/releases/download/v${VER}/zlib-${VER}.tar.xz" "${TAR}"
 fi
 vos_sha256_check "${SHA256}" "${TAR}"
 [ -d "${SRC}" ] || tar -xJf "${TAR}" -C "${THIRD_PARTY}"

@@ -21,8 +21,7 @@ unset CPPFLAGS LDFLAGS CFLAGS CXXFLAGS PKG_CONFIG_PATH
 mkdir -p "${THIRD_PARTY}" "${SYSROOT_USR}/lib/pkgconfig" "${SYSROOT_USR}/include"
 
 if [ ! -f "${ZIP}" ]; then
-    curl -fSL --retry 3 "https://www.sqlite.org/2024/${AMAL}.zip" -o "${ZIP}.part"
-    mv "${ZIP}.part" "${ZIP}"
+    vos_download "https://www.sqlite.org/2024/${AMAL}.zip" "${ZIP}"
 fi
 vos_sha256_check "${SHA256}" "${ZIP}"
 [ -d "${SRC}" ] || unzip -q -o "${ZIP}" -d "${THIRD_PARTY}"

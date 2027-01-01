@@ -33,8 +33,7 @@ mkdir -p "${WORK_DIR}"
 if [ ! -d "${SRC_DIR}" ]; then
     if [ ! -f "${WORK_DIR}/${LTP_TARBALL}" ]; then
         echo "==> Downloading ${LTP_URL}"
-        curl -fL --retry 2 -o "${WORK_DIR}/${LTP_TARBALL}.tmp" "${LTP_URL}"
-        mv "${WORK_DIR}/${LTP_TARBALL}.tmp" "${WORK_DIR}/${LTP_TARBALL}"
+        vos_download "${LTP_URL}" "${WORK_DIR}/${LTP_TARBALL}"
     fi
     actual_sha="$(vos_sha256_of "${WORK_DIR}/${LTP_TARBALL}")"
     if [ "${actual_sha}" != "${LTP_SHA256}" ]; then

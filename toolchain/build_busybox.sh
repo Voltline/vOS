@@ -32,7 +32,7 @@ mkdir -p "${THIRD_PARTY}" "$(dirname "${OUT_ELF}")"
 OUT_ELF="$(cd "$(dirname "${OUT_ELF}")" && pwd)/$(basename "${OUT_ELF}")"
 if [ ! -f "${TAR}" ]; then
     echo "==> Downloading BusyBox ${VER}"
-    curl -fL --retry 4 --retry-delay 2 --retry-all-errors "https://busybox.net/downloads/busybox-${VER}.tar.bz2" -o "${TAR}"
+    vos_download "https://busybox.net/downloads/busybox-${VER}.tar.bz2" "${TAR}"
 fi
 if ! vos_sha256_check "${SHA256}" "${TAR}"; then
     echo "Error: checksum mismatch for ${TAR}" >&2

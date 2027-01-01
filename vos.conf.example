@@ -1,0 +1,25 @@
+# vos.conf: settings for this machine's build. Copy this file to vos.conf (which git ignores) and
+# uncomment what you need: one NAME=value per line, no spaces around =. A variable set in the
+# environment wins over the file. Every download still has its SHA-256 checked, so a mirror can
+# only serve the same files.
+
+# ftp.gnu.org (Bash, ncurses, m4, gdb, make, ...)
+#GNU_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/gnu
+#GNU_MIRROR=https://mirrors.ustc.edu.cn/gnu
+
+# Other hosts, as FROM=TO prefixes separated by spaces: an address that starts with FROM is fetched
+# from TO plus the rest of it. This covers archive downloads, git clones of llvm-project, and the
+# git dependencies of Rust crates. For example:
+#VOS_MIRRORS=https://download.savannah.gnu.org/releases/=https://mirrors.tuna.tsinghua.edu.cn/nongnu/ https://github.com/=https://your-github-proxy.example/https://github.com/
+
+# crates.io, for fish 4 and the other Rust programs (the sparse index of a mirror)
+#VOS_CRATES_MIRROR=sparse+https://rsproxy.cn/index/
+#VOS_CRATES_MIRROR=sparse+https://mirrors.ustc.edu.cn/crates.io-index/
+
+# rustup, for installing the pinned Rust release
+#RUSTUP_DIST_SERVER=https://rsproxy.cn
+#RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup
+
+# LLVM on the host, if it is not Homebrew's or the one on PATH
+#LLVM_BIN=/opt/homebrew/opt/llvm/bin
+#LLD_BIN=/opt/homebrew/opt/lld/bin/ld.lld

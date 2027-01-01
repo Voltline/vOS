@@ -41,8 +41,7 @@ fetch() { # url file sha256
     if [ ! -f "$2" ]; then
         echo "==> Downloading $(basename "$2")"
         # Retried: a TLS handshake to GitHub can fail once and work the next time
-        curl -fL --retry 4 --retry-delay 2 --retry-all-errors "$1" -o "$2.part"
-        mv "$2.part" "$2"
+        vos_download "$1" "$2"
     fi
     vos_sha256_check "$3" "$2"
 }

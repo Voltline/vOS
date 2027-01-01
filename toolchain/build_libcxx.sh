@@ -47,7 +47,7 @@ if [ ! -d "${RT_REPO}/libcxx" ]; then
     echo "==> Sparse-cloning libunwind, libcxxabi, libcxx (${LLVM_TAG})"
     rm -rf "${RT_REPO}"
     "${GIT_BIN}" clone --depth 1 --filter=blob:none --sparse --branch "${LLVM_TAG}" \
-        https://github.com/llvm/llvm-project.git "${RT_REPO}"
+        "$(vos_mirror_url https://github.com/llvm/llvm-project.git)" "${RT_REPO}"
     "${GIT_BIN}" -C "${RT_REPO}" sparse-checkout set libunwind libcxxabi libcxx
 fi
 

@@ -18,7 +18,6 @@ VOS_CC="${ROOT_DIR}/toolchain/vos-cc"
 VOS_CXX="${ROOT_DIR}/toolchain/vos-cxx"
 OUT_ROOT="${VOS_OUT}/posix-tools"
 JOBS="${JOBS:-8}"
-GNU_MIRROR="${GNU_MIRROR:-https://ftp.gnu.org/gnu}"
 AR="${VOS_AR}"
 RANLIB="${VOS_RANLIB}"
 STRIP="${VOS_STRIP}"
@@ -44,8 +43,7 @@ unset CPPFLAGS LDFLAGS CFLAGS CXXFLAGS PKG_CONFIG_PATH
 fetch() {
     if [ ! -f "$2" ]; then
         echo "==> Downloading $1"
-        curl -fL --retry 4 --retry-delay 2 --retry-all-errors "$1" -o "$2.part"
-        mv "$2.part" "$2"
+        vos_download "$1" "$2"
     fi
     vos_sha256_check "$3" "$2"
 }

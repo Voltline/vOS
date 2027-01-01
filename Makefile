@@ -215,14 +215,17 @@ VLANG_VOS := ./toolchain/vlang-vos
 
 # Override GNU Make's built-in default `CC = cc` (Apple Clang lacks RISC-V target),
 # while still allowing explicit `make CC=...` overrides from the command line or environment.
+# This machine's settings (vos.conf.example): LLVM_BIN and LLD_BIN here, the mirrors in the build
+# scripts, which read the file themselves (toolchain/arch.sh).
+-include vos.conf
 ifeq ($(origin CC),default)
-CC := $(shell if [ -x /opt/homebrew/opt/llvm/bin/clang ]; then echo /opt/homebrew/opt/llvm/bin/clang; else echo clang; fi)
+CC := $(shell if [ -n "$(LLVM_BIN)" ]; then echo $(LLVM_BIN)/clang; elif [ -x /opt/homebrew/opt/llvm/bin/clang ]; then echo /opt/homebrew/opt/llvm/bin/clang; else echo clang; fi)
 endif
 
 # Set SKIP_CONFORMANCE=1 to omit external musl libc-test and Open POSIX Test Suite downloads.
 SKIP_CONFORMANCE ?= 0
 LLVM_BIN_DIR := $(if $(findstring /,$(CC)),$(dir $(CC)),)
-LD_LLD ?= $(shell if [ -x /opt/homebrew/opt/lld/bin/ld.lld ]; then echo /opt/homebrew/opt/lld/bin/ld.lld; elif [ -x /opt/homebrew/opt/llvm/bin/ld.lld ]; then echo /opt/homebrew/opt/llvm/bin/ld.lld; else echo ld.lld; fi)
+LD_LLD ?= $(shell if [ -n "$(LLD_BIN)" ]; then echo $(LLD_BIN); elif [ -x /opt/homebrew/opt/lld/bin/ld.lld ]; then echo /opt/homebrew/opt/lld/bin/ld.lld; elif [ -x /opt/homebrew/opt/llvm/bin/ld.lld ]; then echo /opt/homebrew/opt/llvm/bin/ld.lld; else echo ld.lld; fi)
 OBJCOPY ?= $(shell if [ -n "$(LLVM_BIN_DIR)" ] && [ -x "$(LLVM_BIN_DIR)llvm-objcopy" ]; then echo "$(LLVM_BIN_DIR)llvm-objcopy"; else echo llvm-objcopy; fi)
 LLVM_AR ?= $(shell if [ -n "$(LLVM_BIN_DIR)" ] && [ -x "$(LLVM_BIN_DIR)llvm-ar" ]; then echo "$(LLVM_BIN_DIR)llvm-ar"; else echo llvm-ar; fi)
 ifneq ($(SKIP_CONFORMANCE),1)
@@ -495,9 +498,14 @@ QEMU_FLAGS := -machine virt -cpu rv64,v=true -smp $(SMP) -m $(MEM) -bios default
 QEMU_KERNEL := $(KERNEL_ELF)
 endif
 
-.PHONY: all kernel kernel-san kernel-kasan disk bringup musl libcxx llvm vlangrt objs run run-gui test clean distclean
+.PHONY: all kernel kernel-san kernel-kasan disk bringup musl libcxx llvm vlangrt objs run run-gui test clean distclean doctor
 
 all: kernel disk
+
+# The host programs the build runs, one line for each that is missing, and the networks it
+# downloads from (toolchain/check_prereqs.sh)
+doctor:
+	@./toolchain/check_prereqs.sh
 
 kernel: $(QEMU_KERNEL)
 

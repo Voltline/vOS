@@ -20,8 +20,7 @@ unset CPPFLAGS LDFLAGS CFLAGS CXXFLAGS PKG_CONFIG_PATH
 mkdir -p "${THIRD_PARTY}" "${SYSROOT_USR}/lib" "${SYSROOT_USR}/include"
 
 if [ ! -f "${TAR}" ]; then
-    curl -fSL --retry 3 "https://sourceware.org/pub/bzip2/bzip2-${VER}.tar.gz" -o "${TAR}.part"
-    mv "${TAR}.part" "${TAR}"
+    vos_download "https://sourceware.org/pub/bzip2/bzip2-${VER}.tar.gz" "${TAR}"
 fi
 vos_sha256_check "${SHA256}" "${TAR}"
 [ -d "${SRC}" ] || tar -xzf "${TAR}" -C "${THIRD_PARTY}"

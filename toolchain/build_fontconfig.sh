@@ -20,8 +20,7 @@ unset CPPFLAGS LDFLAGS CFLAGS CXXFLAGS PKG_CONFIG_PATH
 mkdir -p "${THIRD_PARTY}" "${SYSROOT_USR}/lib/pkgconfig" "${SYSROOT_USR}/include"
 
 if [ ! -f "${TAR}" ]; then
-    curl -fSL --retry 4 --retry-delay 2 --retry-all-errors "https://www.freedesktop.org/software/fontconfig/release/fontconfig-${VER}.tar.xz" -o "${TAR}.part"
-    mv "${TAR}.part" "${TAR}"
+    vos_download "https://www.freedesktop.org/software/fontconfig/release/fontconfig-${VER}.tar.xz" "${TAR}"
 fi
 vos_sha256_check "${SHA256}" "${TAR}"
 [ -d "${SRC}" ] || tar -xJf "${TAR}" -C "${THIRD_PARTY}"

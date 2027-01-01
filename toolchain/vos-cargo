@@ -35,15 +35,39 @@ if [ "${1:-}" = print-target ]; then
     exit 0
 fi
 
-if ! command -v rustup > /dev/null 2>&1; then
-    echo "vos-cargo: rustup is needed (https://rustup.rs)" >&2
+# rustup: on PATH, or Homebrew's, which is keg-only (not linked into PATH) and puts no rustc or
+# cargo proxies on PATH either.
+RUSTUP="$(command -v rustup || true)"
+if [ -z "${RUSTUP}" ]; then
+    for candidate in "$(brew --prefix rustup 2> /dev/null || true)/bin/rustup" \
+        /opt/homebrew/opt/rustup/bin/rustup /usr/local/opt/rustup/bin/rustup "${HOME}/.cargo/bin/rustup"; do
+        if [ -x "${candidate}" ]; then
+            RUSTUP="${candidate}"
+            break
+        fi
+    done
+fi
+if [ -z "${RUSTUP}" ]; then
+    echo "vos-cargo: rustup is needed: brew install rustup, or see https://rustup.rs" >&2
     exit 1
 fi
-if ! rustup run "${RUST_TOOLCHAIN}" rustc --version > /dev/null 2>&1 \
-    || [ ! -d "$(rustup run "${RUST_TOOLCHAIN}" rustc --print sysroot)/lib/rustlib/src/rust/library" ]; then
+if ! "${RUSTUP}" run "${RUST_TOOLCHAIN}" rustc --version > /dev/null 2>&1 \
+    || [ ! -d "$("${RUSTUP}" run "${RUST_TOOLCHAIN}" rustc --print sysroot)/lib/rustlib/src/rust/library" ]; then
     echo "==> Installing Rust ${RUST_TOOLCHAIN} with rust-src"
-    rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal --component rust-src
+    if ! "${RUSTUP}" toolchain install "${RUST_TOOLCHAIN}" --profile minimal --component rust-src; then
+        echo "vos-cargo: could not install Rust ${RUST_TOOLCHAIN}; RUSTUP_DIST_SERVER can name a mirror (docs/rust.md)" >&2
+        exit 1
+    fi
 fi
+
+# The toolchain's own programs, not the proxies: cargo runs rustc (and build scripts run cargo and
+# rustc) by name, and with Homebrew's rustup no name on PATH leads to them.
+CARGO_BIN="$("${RUSTUP}" which --toolchain "${RUST_TOOLCHAIN}" cargo)"
+TOOLCHAIN_BIN="$(dirname "${CARGO_BIN}")"
+export PATH="${TOOLCHAIN_BIN}:${PATH}"
+export RUSTC="${TOOLCHAIN_BIN}/rustc"
+export RUSTDOC="${TOOLCHAIN_BIN}/rustdoc"
+unset RUSTUP_TOOLCHAIN RUSTC_WRAPPER
 
 # The variables cargo, rustc, and the cc crate read for this target.
 UPPER="$(echo "${RUST_TARGET}" | tr 'a-z-' 'A-Z_')"
@@ -63,4 +87,28 @@ export "CXXFLAGS_${LOWER}=-O2 ${VOS_RUST_CFLAGS:-}"
 export "PKG_CONFIG_SYSROOT_DIR_${LOWER}=${VOS_SYSROOT}"
 export "PKG_CONFIG_LIBDIR_${LOWER}=${VOS_SYSROOT}/usr/lib/pkgconfig"
 
-exec rustup run "${RUST_TOOLCHAIN}" cargo "$@"
+# VOS_CRATES_MIRROR takes crates.io's crates from a mirror of its sparse index, for networks that
+# reach crates.io badly: for example sparse+https://rsproxy.cn/index/ or
+# sparse+https://mirrors.ustc.edu.cn/crates.io-index/. The crates are the same, so Cargo.lock's
+# checksums still hold.
+MIRROR_ARGS=()
+if [ -n "${VOS_CRATES_MIRROR:-}" ]; then
+    MIRROR_ARGS=(--config "source.crates-io.replace-with='vos-mirror'"
+                 --config "source.vos-mirror.registry='${VOS_CRATES_MIRROR}'")
+fi
+
+# Git dependencies go through the git program, with VOS_MIRRORS as git's url.insteadOf for this
+# run only (git takes the longest match, so a build's own settings for one repository still win).
+export CARGO_NET_GIT_FETCH_WITH_CLI=true
+for pair in ${VOS_MIRRORS:-}; do
+    n="${GIT_CONFIG_COUNT:-0}"
+    export "GIT_CONFIG_KEY_${n}=url.${pair#*=}.insteadOf" "GIT_CONFIG_VALUE_${n}=${pair%%=*}"
+    export GIT_CONFIG_COUNT=$((n + 1))
+done
+
+status=0
+"${CARGO_BIN}" ${MIRROR_ARGS[@]+"${MIRROR_ARGS[@]}"} "$@" || status=$?
+if [ "${status}" -ne 0 ]; then
+    echo "vos-cargo: cargo failed (exit ${status}); if it could not download crates, VOS_CRATES_MIRROR can name a crates.io mirror (docs/rust.md)" >&2
+fi
+exit "${status}"

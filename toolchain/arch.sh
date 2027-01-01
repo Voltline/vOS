@@ -12,6 +12,30 @@
 #   VOS_CMAKE_TOOLCHAIN  the CMake toolchain file
 #   VOS_LLVM_TARGET   the LLVM back end that programs running on vOS need (RISCV, AArch64)
 
+# ===== This machine's settings, downloads, and mirrors =====
+# Settings for this machine go in vos.conf at the top of the tree (not in git; vos.conf.example
+# lists them), one NAME=value per line; a variable already set in the environment wins. The
+# build scripts, vos-cargo, and rustup read them from here (LLVM_BIN and LLD_BIN too):
+#   GNU_MIRROR          a mirror of ftp.gnu.org/gnu
+#   VOS_MIRRORS         more mirrors, as FROM=TO prefixes separated by spaces; a download whose
+#                       address starts with FROM comes from TO plus the rest of the address
+#   VOS_CRATES_MIRROR   a mirror of crates.io's sparse index (toolchain/vos-cargo)
+#   RUSTUP_DIST_SERVER, RUSTUP_UPDATE_ROOT   rustup's own mirror settings
+# Every download still has its SHA-256 checked, so a mirror can only serve the same files.
+if [ -f "${ROOT_DIR}/vos.conf" ]; then
+    while IFS= read -r vos_conf_line || [ -n "${vos_conf_line}" ]; do
+        case "${vos_conf_line}" in ''|'#'*) continue ;; esac
+        vos_conf_key="${vos_conf_line%%=*}"
+        vos_conf_val="${vos_conf_line#*=}"
+        vos_conf_val="${vos_conf_val#[\"\']}"
+        vos_conf_val="${vos_conf_val%[\"\']}"
+        case "${vos_conf_key}" in *[!A-Za-z0-9_]*|'') continue ;; esac
+        if [ -z "${!vos_conf_key:-}" ]; then
+            export "${vos_conf_key}=${vos_conf_val}"
+        fi
+    done < "${ROOT_DIR}/vos.conf"
+    unset vos_conf_line vos_conf_key vos_conf_val
+fi
 VOS_ARCH="${VOS_ARCH:-riscv64}"
 case "${VOS_ARCH}" in
     riscv64)
@@ -121,10 +145,12 @@ vos_sha256_check() {
     local expected="$1"
     local file="$2"
     if command -v sha256sum >/dev/null 2>&1; then
-        printf '%s  %s\n' "${expected}" "${file}" | sha256sum -c - >/dev/null
+        printf '%s  %s\n' "${expected}" "${file}" | sha256sum -c - >/dev/null 2>&1 && return 0
     else
-        printf '%s  %s\n' "${expected}" "${file}" | shasum -a 256 -c - >/dev/null
+        printf '%s  %s\n' "${expected}" "${file}" | shasum -a 256 -c - >/dev/null 2>&1 && return 0
     fi
+    echo "vos: ${file} does not have the expected SHA-256; delete it and build again" >&2
+    return 1
 }
 
 vos_sha256_of() {
@@ -137,3 +163,46 @@ vos_sha256_of() {
 }
 
 export VOS_ARCH VOS_SYSROOT
+
+# ===== Downloads, through the mirrors that vos.conf names (above) =====
+GNU_MIRROR="${GNU_MIRROR:-https://ftp.gnu.org/gnu}"
+GNU_MIRROR="${GNU_MIRROR%/}"
+export GNU_MIRROR
+
+# vos_mirror_url URL: the address to download URL from, after GNU_MIRROR and VOS_MIRRORS
+vos_mirror_url() {
+    local url="$1" pair from to
+    case "${url}" in
+        https://ftp.gnu.org/gnu/*) url="${GNU_MIRROR}/${url#https://ftp.gnu.org/gnu/}" ;;
+    esac
+    for pair in ${VOS_MIRRORS:-}; do
+        from="${pair%%=*}"
+        to="${pair#*=}"
+        case "${url}" in
+            "${from}"*) url="${to}${url#"${from}"}"; break ;;
+        esac
+    done
+    printf '%s\n' "${url}"
+}
+
+# vos_download URL FILE: download URL (through the mirrors) to FILE, or say which setting would
+# help and fail
+vos_download() {
+    local url file host
+    url="$(vos_mirror_url "$1")"
+    file="$2"
+    mkdir -p "$(dirname "${file}")"
+    if curl -fL --retry 4 --retry-delay 2 --retry-all-errors "${url}" -o "${file}.part"; then
+        mv "${file}.part" "${file}"
+        return 0
+    fi
+    rm -f "${file}.part"
+    host="${url#*://}"
+    host="${host%%/*}"
+    case "${host}" in
+        ftp.gnu.org) echo "vos: could not download ${url}; set GNU_MIRROR in vos.conf (see vos.conf.example)" >&2 ;;
+        static.rust-lang.org) echo "vos: could not download ${url}; set RUSTUP_DIST_SERVER in vos.conf (see vos.conf.example)" >&2 ;;
+        *) echo "vos: could not download ${url}; a mirror for ${host} can go in VOS_MIRRORS in vos.conf (see vos.conf.example)" >&2 ;;
+    esac
+    return 1
+}

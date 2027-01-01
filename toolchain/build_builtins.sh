@@ -34,7 +34,7 @@ if [ ! -d "${CRT_REPO}/compiler-rt/lib/builtins" ]; then
     echo "==> Sparse-cloning compiler-rt/lib/builtins (${LLVM_TAG})"
     rm -rf "${CRT_REPO}"
     git clone --depth 1 --filter=blob:none --sparse --branch "${LLVM_TAG}" \
-        https://github.com/llvm/llvm-project.git "${CRT_REPO}"
+        "$(vos_mirror_url https://github.com/llvm/llvm-project.git)" "${CRT_REPO}"
     git -C "${CRT_REPO}" sparse-checkout set compiler-rt/lib/builtins
 fi
 
