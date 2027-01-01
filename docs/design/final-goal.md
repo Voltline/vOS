@@ -156,7 +156,7 @@ Phase 31 (graphics performance, [graphics-performance.md](graphics-performance.m
 - **Ports:**
   - Node.js (libuv already maps onto epoll and the other Linux interfaces we have).
   - Electron on top of the Phase 37 to 39 Chromium.
-  - VSCodium's native modules: node-pty, and ripgrep. ripgrep needs a Rust target for vOS, which is Phase 29's first item, done here.
+  - VSCodium's native modules: node-pty, and ripgrep. ripgrep needs a Rust target for vOS; Phase 29's first item added one, and ripgrep 16 cross-compiles and runs (its PCRE2 JIT on AArch64 only so far).
 - **Acceptance:**
   - Open a folder, edit, search across files, use the integrated terminal and git.
   - Install extensions from Open VSX.
