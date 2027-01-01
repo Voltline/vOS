@@ -1,0 +1,42 @@
+#!/bin/bash
+# FILE: toolchain/rust/vos-host-cc
+# The C and C++ compiler and the linker that toolchain/build_rustc.sh gives Rust's build for vOS
+# (VOS_ARCH), through the <triple>-cc and <triple>-c++ that it makes (the latter sets
+# VOS_HOST_CXX=1): compiling goes to vos-cc or vos-cxx. rustc and cargo run on vOS as dynamically
+# linked programs, with librustc_driver and libstd as shared libraries, so shared objects and
+# executables link against musl's libc.so and libc++.so.1 (vos-cc-dyn); a static link goes to
+# vos-cc or vos-cxx.
+
+set -euo pipefail
+
+TOOLCHAIN="$(cd "$(dirname "$0")/.." && pwd)"
+CXX="${VOS_HOST_CXX:-0}"
+
+for arg in "$@"; do
+    case "${arg}" in
+        -c|-S|-E)
+            if [ "${CXX}" = 1 ]; then exec "${TOOLCHAIN}/vos-cxx" "$@"; fi
+            exec "${TOOLCHAIN}/vos-cc" "$@"
+            ;;
+        -static|-r)
+            if [ "${CXX}" = 1 ]; then exec "${TOOLCHAIN}/vos-cxx" "$@"; fi
+            exec "${TOOLCHAIN}/vos-cc" "$@"
+            ;;
+    esac
+done
+
+# vos-cc-dyn makes position-independent executables and adds musl's start files and libc.so.
+# The C++ runtime is LLVM's libc++.so.1, with libc++abi and libunwind inside, also where a build
+# asks for libstdc++ (rustc_llvm does on Linux targets); libgcc has no part.
+ARGS=()
+for arg in "$@"; do
+    case "${arg}" in
+        -lc++|-lstdc++) ARGS+=("-l:libc++.so.1") ;;
+        -lgcc_s|-lgcc|-lgcc_eh|-no-pie|-pie|-fPIE|-nodefaultlibs) ;;
+        *) ARGS+=("${arg}") ;;
+    esac
+done
+if [ "${CXX}" = 1 ]; then
+    ARGS+=("-l:libc++.so.1")
+fi
+exec "${TOOLCHAIN}/vos-cc-dyn" ${ARGS[@]+"${ARGS[@]}"}

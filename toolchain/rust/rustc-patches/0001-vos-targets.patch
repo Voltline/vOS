@@ -1,0 +1,135 @@
+rustc: riscv64-vos-linux-musl and aarch64-vos-linux-musl as built-in targets, the same as
+toolchain/rust/*.json, so that rustc and cargo can run on vOS with them as the host; bootstrap
+lists them as targets its stage 0 compiler does not know.
+
+diff -ruN a/compiler/rustc_target/src/spec/mod.rs b/compiler/rustc_target/src/spec/mod.rs
+--- a/compiler/rustc_target/src/spec/mod.rs
++++ b/compiler/rustc_target/src/spec/mod.rs
+@@ -1356,6 +1356,7 @@
+     ("armv7-unknown-linux-musleabihf", armv7_unknown_linux_musleabihf),
+     ("aarch64-unknown-linux-gnu", aarch64_unknown_linux_gnu),
+     ("aarch64-unknown-linux-musl", aarch64_unknown_linux_musl),
++    ("aarch64-vos-linux-musl", aarch64_vos_linux_musl),
+     ("aarch64-unknown-linux-pauthtest", aarch64_unknown_linux_pauthtest),
+     ("aarch64_be-unknown-linux-musl", aarch64_be_unknown_linux_musl),
+     ("x86_64-unknown-linux-musl", x86_64_unknown_linux_musl),
+@@ -1575,6 +1576,7 @@
+     ("riscv64gc-unknown-none-elf", riscv64gc_unknown_none_elf),
+     ("riscv64gc-unknown-linux-gnu", riscv64gc_unknown_linux_gnu),
+     ("riscv64gc-unknown-linux-musl", riscv64gc_unknown_linux_musl),
++    ("riscv64-vos-linux-musl", riscv64_vos_linux_musl),
+     ("riscv64a23-unknown-linux-gnu", riscv64a23_unknown_linux_gnu),
+ 
+     ("sparc-unknown-none-elf", sparc_unknown_none_elf),
+diff -ruN a/compiler/rustc_target/src/spec/targets/aarch64_vos_linux_musl.rs b/compiler/rustc_target/src/spec/targets/aarch64_vos_linux_musl.rs
+--- a/compiler/rustc_target/src/spec/targets/aarch64_vos_linux_musl.rs
++++ b/compiler/rustc_target/src/spec/targets/aarch64_vos_linux_musl.rs
+@@ -0,0 +1,46 @@
++//! AArch64 vOS: Linux system calls and musl, like `aarch64-unknown-linux-musl`, with
++//! `target_vendor = "vos"` and no outline atomics (vOS's compiler-rt has no helpers for them).
++//! The same target as vOS's `toolchain/rust/aarch64-vos-linux-musl.json`, built in so that rustc
++//! can run on vOS with it as the host. Executables are static and not position-independent; the
++//! system's `cc` links them against its musl, libunwind, and compiler-rt.
++
++use crate::spec::{
++    Arch, Cc, FramePointer, LinkSelfContainedDefault, LinkerFlavor, Lld, StackProbeType, Target,
++    TargetMetadata, TargetOptions, base,
++};
++
++pub(crate) fn target() -> Target {
++    let mut base = base::linux_musl::opts();
++    base.max_atomic_width = Some(128);
++    base.features = "+v8a,-outline-atomics".into();
++    base.stack_probes = StackProbeType::Inline;
++    base.crt_static_default = true;
++    base.position_independent_executables = false;
++    base.static_position_independent_executables = false;
++    base.link_self_contained = LinkSelfContainedDefault::False;
++
++    Target {
++        llvm_target: "aarch64-unknown-linux-musl".into(),
++        metadata: TargetMetadata {
++            description: Some("AArch64 vOS (Linux system calls, musl 1.2.6)".into()),
++            tier: Some(3),
++            host_tools: Some(true),
++            std: Some(true),
++        },
++        pointer_width: 64,
++        data_layout: "e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32".into(),
++        arch: Arch::AArch64,
++        options: TargetOptions {
++            vendor: "vos".into(),
++            // The Cortex-A53 erratum 843419 mitigation, as aarch64-unknown-linux-musl; and
++            // -Qunused-arguments, since vOS's cc is clang, which warns that -no-pie is unused in a
++            // static link, as vos-cc does not let it
++            pre_link_args: TargetOptions::link_args(
++                LinkerFlavor::Gnu(Cc::Yes, Lld::No),
++                &["-Wl,--fix-cortex-a53-843419", "-Qunused-arguments"],
++            ),
++            frame_pointer: FramePointer::NonLeaf,
++            ..base
++        },
++    }
++}
+diff -ruN a/compiler/rustc_target/src/spec/targets/riscv64_vos_linux_musl.rs b/compiler/rustc_target/src/spec/targets/riscv64_vos_linux_musl.rs
+--- a/compiler/rustc_target/src/spec/targets/riscv64_vos_linux_musl.rs
++++ b/compiler/rustc_target/src/spec/targets/riscv64_vos_linux_musl.rs
+@@ -0,0 +1,46 @@
++//! RISC-V 64 vOS: Linux system calls and musl, like `riscv64gc-unknown-linux-musl`, with
++//! `target_vendor = "vos"`. The same target as vOS's `toolchain/rust/riscv64-vos-linux-musl.json`,
++//! built in so that rustc can run on vOS with it as the host. Executables are static and not
++//! position-independent; the system's `cc` links them against its musl, libunwind, and compiler-rt.
++
++use std::borrow::Cow;
++
++use crate::spec::{
++    Arch, Cc, CodeModel, LinkSelfContainedDefault, LinkerFlavor, LlvmAbi, Lld, SplitDebuginfo,
++    Target, TargetMetadata, TargetOptions, base,
++};
++
++pub(crate) fn target() -> Target {
++    Target {
++        llvm_target: "riscv64-unknown-linux-musl".into(),
++        metadata: TargetMetadata {
++            description: Some("RISC-V 64 vOS (Linux system calls, musl 1.2.6)".into()),
++            tier: Some(3),
++            host_tools: Some(true),
++            std: Some(true),
++        },
++        pointer_width: 64,
++        data_layout: "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128".into(),
++        arch: Arch::RiscV64,
++        options: TargetOptions {
++            vendor: "vos".into(),
++            // vOS's cc is clang, which warns that -no-pie is unused in a static link, as vos-cc
++            // does not let it
++            pre_link_args: TargetOptions::link_args(
++                LinkerFlavor::Gnu(Cc::Yes, Lld::No),
++                &["-Qunused-arguments"],
++            ),
++            code_model: Some(CodeModel::Medium),
++            cpu: "generic-rv64".into(),
++            features: "+m,+a,+f,+d,+c,+zicsr,+zifencei".into(),
++            llvm_abiname: LlvmAbi::Lp64d,
++            max_atomic_width: Some(64),
++            crt_static_default: true,
++            position_independent_executables: false,
++            static_position_independent_executables: false,
++            link_self_contained: LinkSelfContainedDefault::False,
++            supported_split_debuginfo: Cow::Borrowed(&[SplitDebuginfo::Off]),
++            ..base::linux_musl::opts()
++        },
++    }
++}
+diff -ruN a/src/bootstrap/src/core/sanity.rs b/src/bootstrap/src/core/sanity.rs
+--- a/src/bootstrap/src/core/sanity.rs
++++ b/src/bootstrap/src/core/sanity.rs
+@@ -36,6 +36,8 @@
+ /// when the newly-bumped stage 0 compiler now knows about the formerly-missing targets.
+ const STAGE0_MISSING_TARGETS: &[&str] = &[
+     // just a dummy comment so the list doesn't get onelined
++    "aarch64-vos-linux-musl",
++    "riscv64-vos-linux-musl",
+ ];
+ 
+ /// Minimum version threshold for libstdc++ required when using prebuilt LLVM
