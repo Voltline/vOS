@@ -2,6 +2,8 @@
 """Check a vFS v4 (or legacy v3) disk image for consistency (read-only). Exits non-zero on problems."""
 
 import argparse
+import mmap
+import os
 import struct
 import sys
 import zlib
@@ -97,10 +99,12 @@ def replay_v4_journal(img: bytearray, j_start: int, j_blocks: int) -> tuple[list
 
 def check(path: str, replay_journal: bool = False) -> list[str]:
     errors = []
-    with open(path, "rb") as f:
-        img = bytearray(f.read())
-    if len(img) < BLOCK:
+    if os.path.getsize(path) < BLOCK:
         return ["image smaller than one block"]
+    # A private mapping rather than a copy in memory: a journal replay changes only this view, and
+    # the image's size does not become the checker's memory
+    with open(path, "rb") as f:
+        img = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_COPY)
     magic, version, bs, total, inode_count, bm_start, bm_blocks, ino_start, ino_blocks, data_start = struct.unpack_from("<10I", img)
     csum_start = 0
     csum_blocks = 0
