@@ -14,6 +14,7 @@
 #include "vfs.h"
 #include "vfs_disk.h"
 #include "socket.h"
+#include "vlang_kernel.h"
 
 // ===== Text output =====
 
@@ -157,21 +158,11 @@ static void show_loadavg(struct text *t)
     put_field(t, "", (uint64_t)info.last_pid, "\n");
 }
 
+// Written in freestanding vLang (kernel/vl/cpuinfo.vl): what the CPU offers, from the same bits
+// as AT_HWCAP
 static void show_cpuinfo(struct text *t)
 {
-    // What the CPU offers, from the same bits as AT_HWCAP
-    uint64_t hwcap = ARCH_HWCAP;
-    for (int i = 0; i < smp_online_count(); i++) {
-#if defined(__riscv)
-        put_field(t, "processor\t: ", (uint64_t)i, "\nisa\t\t: rv64imafdc");
-        put_str(t, (hwcap & (1UL << 21)) ? "v\nmmu\t\t: sv39\n\n" : "\nmmu\t\t: sv39\n\n");
-#else
-        put_field(t, "processor\t: ", (uint64_t)i, "\nFeatures\t:");
-        put_str(t, (hwcap & 1) ? " fp" : "");
-        put_str(t, (hwcap & 2) ? " asimd" : "");
-        put_str(t, "\nCPU architecture: 8\n\n");
-#endif
-    }
+    t->len += vl_proc_cpuinfo((uint8_t *)t->buf + t->len, TEXT_MAX - t->len, ARCH_HWCAP, smp_online_count());
 }
 
 static void show_version(struct text *t)

@@ -1,0 +1,37 @@
+// /proc/cpuinfo, in freestanding vLang: a kernel piece off the hot path (Phase 29 item 5).
+// vlangc compiles it to LLVM IR for the kernel's target and clang builds that with the kernel's
+// flags; strings and the f-string buffer come from the vLang core runtime, which allocates from
+// the kernel heap (kernel/core/vlang_glue.c).
+
+// Writes the file for `harts` online harts into buf (at most cap bytes) and returns its length.
+// hwcap has the bits of AT_HWCAP.
+export "C" func vl_proc_cpuinfo(buf: rawptr<u8>, cap: u64, hwcap: u64, harts: i32) -> u64 {
+    let text = "";
+    for (let i = 0; i < harts; i += 1) {
+        @if (arch == "riscv64") {
+            let vector = (hwcap & (u64(1) << 21)) != 0; // V, as the letter 'V' - 'A'
+            text += f"processor\t: {i}\nisa\t\t: rv64imafdc";
+            if (vector) { text += "v"; }
+            text += "\nmmu\t\t: sv39\n\n";
+        } else {
+            text += f"processor\t: {i}\nFeatures\t:";
+            if ((hwcap & 1) != 0) { text += " fp"; }
+            if ((hwcap & 2) != 0) { text += " asimd"; }
+            text += "\nCPU architecture: 8\n\n";
+        }
+    }
+    return copy_out(text, buf, cap);
+}
+
+func copy_out(text: string, buf: rawptr<u8>, cap: u64) -> u64 {
+    let len = u64(text.len());
+    if (len > cap) { len = cap; }
+    unsafe {
+        let i: u64 = 0;
+        while (i < len) {
+            buf.offset(i64(i)).write(u8(text[int(i)]));
+            i += 1;
+        }
+    }
+    return len;
+}

@@ -21,6 +21,7 @@
 #include "vfs_disk.h"
 #include "virtio.h"
 #include "virtio_mmio.h"
+#include "vlang_kernel.h"
 
 extern char __bss[], __bss_end[], __stack_top[];
 
@@ -119,6 +120,7 @@ void kernel_main(uint64_t boot_hartid, const uint8_t *dtb)
 
     kasan_init();
     kheap_init();
+    vlang_kernel_init();
     kfence_init();
     kcov_init();
 #if defined(CONFIG_KFENCE) || defined(CONFIG_UBSAN) || defined(CONFIG_SSP) || defined(CONFIG_KASAN) || defined(CONFIG_KCOV)
