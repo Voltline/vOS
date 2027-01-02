@@ -107,7 +107,7 @@ fi
 # The vOS frontend, fcitx5-hangul, and fcitx5-rime when librime is there, as addons of the tree
 SRC="${THIRD_PARTY}/fcitx5-5.1.12"
 rm -rf "${SRC}/src/frontend/vos"
-cp -R "${ROOT_DIR}/user/fcitx5/vos" "${SRC}/src/frontend/vos"
+cp -R "${USER_DIR:-${ROOT_DIR}/user}/fcitx5/vos" "${SRC}/src/frontend/vos"   # USER_DIR: make's, for a worktree
 grep -q 'add_subdirectory(vos)' "${SRC}/src/frontend/CMakeLists.txt" || echo 'add_subdirectory(vos)' >> "${SRC}/src/frontend/CMakeLists.txt"
 RIME=OFF
 if [ -f "${SYSROOT_USR}/lib/librime.a" ]; then

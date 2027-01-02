@@ -1361,7 +1361,7 @@ $(RIME_LIB): toolchain/build_rime.sh $(LIBCXX_LIB)
 	./toolchain/build_rime.sh
 
 $(FCITX5_STAMP): toolchain/build_fcitx5.sh $(wildcard $(USER_DIR)/fcitx5/vos/*) $(DISPLAY_LIB) $(DISPLAY_HEADER) $(LIBCXX_LIB) $(TEXTLIBS_STAMP) $(RIME_LIB)
-	./toolchain/build_fcitx5.sh
+	USER_DIR=$(abspath $(USER_DIR)) ./toolchain/build_fcitx5.sh
 
 # The image is judged by a stamp written when it is built, not by its own time: QEMU writes to
 # the image while it runs, and a VM left running would make it look newer than what changed
