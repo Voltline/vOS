@@ -63,7 +63,11 @@ PIDS=()
 for src in "${SRCS[@]}"; do
     obj="${OBJ_DIR}/$(basename "${src%.cpp}").o"
     OBJS+=("${obj}")
-    "${VOS_CXX}" "${CXXFLAGS[@]}" -c "${VLANG_DIR}/${src}" -o "${obj}" &
+    extra=()
+    # llvm_clone.cpp instantiates llvm::ValueMap, whose CallbackVH needs typeinfo that an LLVM built
+    # without RTTI does not have; it uses no RTTI itself
+    [ "$(basename "${src}")" = llvm_clone.cpp ] && extra=(-fno-rtti)
+    "${VOS_CXX}" "${CXXFLAGS[@]}" ${extra[@]+"${extra[@]}"} -c "${VLANG_DIR}/${src}" -o "${obj}" &
     PIDS+=($!)
     if [ "${#PIDS[@]}" -ge "${JOBS}" ]; then
         wait "${PIDS[0]}"

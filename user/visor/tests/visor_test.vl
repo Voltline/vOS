@@ -98,6 +98,35 @@ func test_loop() {
     check(ms >= 55 && ms < 2000, f"loop time ({ms} ms)");
 }
 
+extern "C" func gettid() -> i32;
+
+async func slow_add(x: int, ms: int) -> int {
+    let t = spawn -> int { std.sleep_ms(ms); return x + 1; };
+    return await t;
+}
+
+// async code on the loop's thread: every resumption runs there, between the loop's events
+func test_main_executor() {
+    let loop = vc.new_loop();
+    let m, err = loop.main();
+    check(err == nil, "main executor");
+    let me = gettid();
+    // The result, plus 1000 for each resumption on another thread
+    let t = async(on: m) -> int {
+        let wrong = 0;
+        let a = await slow_add(1, 10);
+        if (gettid() != me) { wrong += 1; }
+        let b = await slow_add(a, 10);
+        if (gettid() != me) { wrong += 1; }
+        return b + wrong * 1000;
+    };
+    loop.after(200, func() { loop.quit(); });
+    loop.every(2, func() { if (t.done()) { loop.quit(); } });
+    let rerr = loop.run();
+    check(rerr == nil && t.done(), "main executor runs the task");
+    check(t.wait() == 3, f"async on the main executor, resumed on the loop's thread ({t.wait()})");
+}
+
 // A callback that cancels another watch or timer: the rest still get their own events, and a
 // cancelled timer due in the same round does not run
 func test_cancel_in_callback() {
@@ -296,9 +325,10 @@ func main() {
     test_region();
     test_loop();
     test_cancel_in_callback();
+    test_main_executor();
     check(test_frame_callbacks() == nil, "frame callbacks");
     check(test_buffers() == nil, "display buffers");
     check(test_event_batches() == nil, "event batches");
     check(test_menu_batch() == nil, "menu batch");
-    println("[TEST] visor_test: PASS (rects, regions, timers, watches, cancelling in callbacks, frames)");
+    println("[TEST] visor_test: PASS (rects, regions, timers, watches, cancelling in callbacks, main executor, frames)");
 }

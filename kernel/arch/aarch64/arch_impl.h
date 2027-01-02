@@ -60,7 +60,14 @@ struct cpu_context {
 
 // q0..q31, then FPSR | FPCR << 32, then a reserved word: struct user_fpsimd_state
 #define ARCH_FP_WORDS 66
-#define ARCH_REGSET_WORDS 66 // Largest ptrace register set (NT_PRFPREG), in 8-byte words
+// Largest ptrace register set, in 8-byte words: NT_ARM_SVE at the 512-bit vector length
+#define ARCH_REGSET_WORDS 277
+
+// SVE (cpu.c): vector length in bytes (0 without SVE), and the size of a saved register set
+extern size_t sve_vl;
+size_t sve_regs_size(void);
+struct process;
+bool arch_sve_trap(struct process *p);
 
 static inline void arch_context_init(struct cpu_context *c, void (*entry)(void), uintptr_t stack)
 {

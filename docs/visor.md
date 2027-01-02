@@ -75,6 +75,20 @@ the top strip does.
 its context menu and releases the menu callback. The same `Loop` works without a window
 server (`vc.new_loop()`, `loop.run()`) for tools and tests.
 
+**async code on the UI thread.** `app.main()` (or `loop.main()`, which also returns an error) is
+an `Executor` that runs jobs on the loop's thread, between its events. Any thread may submit to
+it: a byte on a pipe wakes the loop, which then runs all the jobs that are queued. Async code
+started on it is resumed there after every `await`, so it may touch windows and views:
+
+```vlang
+async(on: app.main()) {
+    let text = await load(path);   // load runs elsewhere; the window is not blocked
+    view.set_text(text);           // back on the UI thread
+}
+```
+
+The main executor alone does not keep `loop.run()` going; `app.run()` runs while windows are open.
+
 The example `visor_hello` (on the image as `/usr/bin/visor_hello`) shows a full-size content window
 with a sidebar, a button, and a clock that redraws only its own corner.
 

@@ -157,6 +157,7 @@ PROTOC_GEN_VLANG     = $(VLANG_DIR)/protoc-gen-vlang
 CHAT_PB             := $(BUILD_DIR)/gen/chat_pb.vl
 TEST_TLS_STAMP      := build/test-tls/cert.pem
 USER_VECTOR_TEST_ELF := $(BUILD_DIR)/user_vector_test.elf
+USER_VLANG_SIMD_TEST_ELF := $(BUILD_DIR)/user_vlang_simd_test.elf
 USER_VEDIT_ELF      := $(BUILD_DIR)/user_vedit.elf
 USER_VMON_ELF       := $(BUILD_DIR)/user_vmon.elf
 USER_VSESSION_ELF   := $(BUILD_DIR)/user_vsession.elf
@@ -475,6 +476,7 @@ USER_ELFS := \
 	$(USER_HTTPS_TEST_ELF) \
 	$(USER_WS_TEST_ELF) \
 	$(USER_VECTOR_TEST_ELF) \
+	$(USER_VLANG_SIMD_TEST_ELF) \
 	$(USER_VEDIT_ELF) \
 	$(USER_VMON_ELF) \
 	$(USER_VSESSION_ELF) \
@@ -936,6 +938,10 @@ $(USER_PREFS_BACKEND_TEST_ELF): $(USER_DIR)/apps/prefs_backend_test.vl $(USER_DI
 $(USER_PREFS_SMOKE_TEST_ELF): $(USER_DIR)/apps/prefs_smoke_test.vl $(USER_DIR)/apps/prefs/backend.vl $(USER_DIR)/display/proto.vl $(USER_DIR)/display/settings.vl $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
 	$(VLANG_VOS) -I $(USER_DIR)/apps/prefs -I $(USER_DIR)/display $(USER_DIR)/apps/prefs_smoke_test.vl -o $@
+
+$(USER_VLANG_SIMD_TEST_ELF): $(USER_DIR)/apps/vlang_simd_test.vl $(VLANGRT_LIB) $(VLANGC)
+	@mkdir -p $(dir $@)
+	$(VLANG_VOS) $< -o $@
 
 $(USER_VECTOR_TEST_ELF): $(USER_DIR)/apps/vector_test.vl $(DISPLAY_SRC) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
@@ -1563,6 +1569,7 @@ $(DISK_STAMP): $(USER_ELFS) $(USER_BF2_CLIENT_ELF) $(EXTRA_APP_DEPS) $(RUST_NATI
 		--tree /usr/share/vos/test-tls=build/test-tls \
 		--file /usr/share/vos/test-tls/serve.py=$(USER_DIR)/share/test-tls/serve.py \
 		--file /usr/vos/bin/vector_test=$(USER_VECTOR_TEST_ELF) \
+		--file /usr/vos/bin/vlang_simd_test=$(USER_VLANG_SIMD_TEST_ELF) \
 		--file /usr/include/vos_anim.h=$(USER_DIR)/include/vos_anim.h \
 		$(APP_BUNDLE_ARGS) \
 		--tree /usr/share/zoneinfo=build/zoneinfo \
@@ -1612,7 +1619,8 @@ $(DISK_STAMP): $(USER_ELFS) $(USER_BF2_CLIENT_ELF) $(EXTRA_APP_DEPS) $(RUST_NATI
 		--owner /usr/bin/write=0:5 \
 		--symlink /etc/mtab=/proc/mounts \
 		--tree /root=$(USER_DIR)/root \
-		--file /home/calc.vl=$(USER_DIR)/apps/calc.vl
+		--file /home/calc.vl=$(USER_DIR)/apps/calc.vl \
+		--file /home/async_basic.vl=$(VLANG_DIR)/test/async_basic.vl
 	@touch $@
 
 # A bring-up image for a new architecture (`make bringup`): only the C test programs, which

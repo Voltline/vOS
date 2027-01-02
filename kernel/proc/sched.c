@@ -884,9 +884,7 @@ void sched_switch_locked(void)
     }
     if (next != c->idle) {
         arch_fp_restore(next->fp);
-        if (next->vec) {
-            arch_vec_restore(next->vec);
-        }
+        arch_vec_restore(next->vec); // NULL: the vector unit traps until first use
     }
     vmm_switch(next->root_pt);
     arch_switch_context(&prev->ctx, &next->ctx);

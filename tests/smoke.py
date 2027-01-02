@@ -217,6 +217,9 @@ TOOLCHAIN_COMMANDS = [
     "/tmp/my_calc 100 + 234",
     "vlangc /home/calc.vl -o /tmp/my_calc_1cmd",
     "/tmp/my_calc_1cmd 500 + 277",
+    # async functions are coroutines, which the native vlangc lowers with clang instead of llc
+    "vlangc /home/async_basic.vl -o /tmp/async_basic",
+    "/tmp/async_basic",
     "exit",
 ]
 
@@ -225,6 +228,9 @@ TOOLCHAIN_REQUIRED = [
     "define i32 @__vlang_user_main()",
     "334",
     "777",
+    "42 43 3 w2",
+    "3 true",
+    "1275",
 ]
 
 # Second boot of the core group's disk: verifies persistence across reboots.
@@ -247,8 +253,8 @@ PERSIST_REQUIRED = [
     "[TEST] kernel: PASS",
 ]
 
-KERNEL_COMMANDS = ["kernel_test", "simd_test", "cap_test", "port_test", "drv_test service", "drv_test device", "launchd_test", "wq_test", "pool_test", "uring_test", "regress_test", "exit"]
-KERNEL_REQUIRED = ["[TEST] kernel_test: PASS", "[TEST] simd_test: PASS", "[TEST] cap_test: PASS",
+KERNEL_COMMANDS = ["kernel_test", "simd_test", "vlang_simd_test", "cap_test", "port_test", "drv_test service", "drv_test device", "launchd_test", "wq_test", "pool_test", "uring_test", "regress_test", "exit"]
+KERNEL_REQUIRED = ["[TEST] kernel_test: PASS", "[TEST] simd_test: PASS", "[TEST] vlang_simd_test: PASS", "[TEST] cap_test: PASS",
                    "[TEST] port_test: PASS", "[TEST] drv_test service: PASS", "[TEST] drv_test device: PASS", "[TEST] launchd_test: PASS", "[TEST] wq_test: PASS", "[TEST] pool_test: PASS",
                    "[TEST] uring_test: PASS", "io_uring:", "[TEST] regress_test: PASS"]
 
@@ -1870,7 +1876,9 @@ BETTERFLY_REQUIRED = ["[TEST] bf2_client: PASS", "[TEST] betterfly session: PASS
 
 # Memory for the groups that need more than the default (VOS_MEM still wins)
 # The groups that use memory up keep 512M: with more they take longer for nothing
-GROUP_MEM = {"rustc": "2G", "mm": "512M", "refault": "512M"}
+# kernel: regress_test's reclaim_mapped fills memory to 85% and expects mapped file pages to be
+# reclaimed, which 1 GiB holds without.
+GROUP_MEM = {"rustc": "2G", "mm": "512M", "refault": "512M", "kernel": "512M"}
 OPT_GROUPS = {
     "rustc": [(RUSTC_COMMANDS, RUSTC_REQUIRED)],
     "betterfly": [(BETTERFLY_COMMANDS, BETTERFLY_REQUIRED)],
@@ -2052,6 +2060,7 @@ def qemu_machine(record: bool = False) -> list:
         native = os.uname().sysname == "Darwin" and os.uname().machine == "arm64"
         accel = "tcg" if record else os.environ.get("VOS_ACCEL", "hvf" if native else "tcg")
         cpu = "host" if accel in ("hvf", "kvm") else "cortex-a76"
+        cpu = os.environ.get("VOS_CPU", cpu)   # VOS_CPU=max (with VOS_ACCEL=tcg): SVE
         return ["qemu-system-aarch64", "-machine", "virt,gic-version=3", "-accel", accel, "-cpu", cpu]
     return ["qemu-system-riscv64", "-machine", "virt", "-cpu", "rv64,v=true", "-bios", "default"]
 

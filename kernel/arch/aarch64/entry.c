@@ -145,6 +145,7 @@ void arch_timer_init(void)
 
 // Exception classes (ESR_EL1.EC)
 #define EC_UNKNOWN     0x00
+#define EC_SVE         0x19
 #define EC_SVC64       0x15
 #define EC_IABT_LOWER  0x20
 #define EC_PC_ALIGN    0x22
@@ -175,6 +176,11 @@ static void user_sync(struct trap_frame *f, uint64_t esr, uint64_t far)
     switch (esr >> 26) {
     case EC_SVC64: // ELR_EL1 is already past the svc
         trap_syscall(f);
+        break;
+    case EC_SVE: // First SVE instruction: give the thread its registers and run it again
+        if (!arch_sve_trap(proc_current())) {
+            trap_user_fault(f, FAULT_ILLEGAL, f->pc);
+        }
         break;
     case EC_DABT_LOWER:
         trap_user_fault(f, abort_kind(esr, false), far);

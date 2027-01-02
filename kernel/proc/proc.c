@@ -1409,6 +1409,7 @@ static int execve_depth(struct trap_frame *tf, const char *path, int argc, const
     arch_fp_restore(p->fp);
     arch_vec_free(p->vec);
     p->vec = NULL;
+    arch_vec_restore(NULL);
     spin_unlock(&g->lock);
 
     spin_lock(&proc_lock);

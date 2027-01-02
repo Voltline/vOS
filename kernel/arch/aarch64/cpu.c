@@ -2,6 +2,7 @@
 // Boot (the Linux arm64 Image header, the early MMU), CPU setup, context switch, and FP state
 
 #include "kernel.h"
+#include "mm.h"
 #include "proc.h"
 
 // MAIR_EL1: attribute 0 is normal write-back memory, attribute 1 device nGnRE.
@@ -134,6 +135,7 @@ void arch_cpu_init(void)
     if (arch_timebase_hz == 0) {
         time_init();
     }
+    arch_vec_init();
 }
 
 void arch_code_written(paddr_t pa, size_t len)
@@ -144,6 +146,11 @@ void arch_code_written(paddr_t pa, size_t len)
     }
     __asm__ __volatile__("dsb ish" ::: "memory");
 }
+
+// SVE vector length in bytes, 0 without SVE. Capped at 512 bits so the registers fit in the
+// 4 KiB record area of a signal frame, as Linux does without its extra_context records.
+size_t sve_vl;
+#define SVE_MAX_VL 64
 
 uint64_t arch_hwcap(void)
 {
@@ -166,6 +173,9 @@ uint64_t arch_hwcap(void)
     }
     if (((isar0 >> 20) & 0xf) >= 2) {
         hwcap |= 1UL << 8; // ATOMICS (LSE)
+    }
+    if (sve_vl != 0) {
+        hwcap |= 1UL << 22; // SVE
     }
     return hwcap;
 }
@@ -235,9 +245,159 @@ void arch_fp_restore(const uint64_t *fp)
     );
 }
 
-// AArch64 NEON (q0..q31, fpsr, fpcr) is saved and restored in arch_fp_save/arch_fp_restore.
-void arch_vec_init(void) {}
-void *arch_vec_alloc(void) { return NULL; }
-void arch_vec_free(void *vec) { (void)vec; }
-void arch_vec_save(void *vec) { (void)vec; }
-void arch_vec_restore(const void *vec) { (void)vec; }
+// ===== SVE =====
+// NEON (q0..q31, fpsr, fpcr) is saved and restored in arch_fp_save/arch_fp_restore. SVE is
+// the Z registers' upper bits, the P registers and FFR: a process gets room for them the
+// first time it runs an SVE instruction (CPACR_EL1.ZEN traps EL0 until then), like RVV on
+// RISC-V. The kernel itself may always touch them (ZEN = 01 or 11).
+#define CPACR_ZEN_EL1 (1UL << 16)
+#define CPACR_ZEN_EL0 (1UL << 17)
+#define ZCR_EL1 "S3_0_C1_C2_0"
+
+// Each CPU: let EL1 use SVE and pick the vector length. Every CPU must get the same length.
+void arch_vec_init(void)
+{
+    if (((READ_SYSREG(id_aa64pfr0_el1) >> 32) & 0xf) == 0) {
+        return;
+    }
+    WRITE_SYSREG(cpacr_el1, READ_SYSREG(cpacr_el1) | CPACR_ZEN_EL1);
+    arch_isb();
+    __asm__ __volatile__("msr " ZCR_EL1 ", %0\n" ::"r"((uint64_t)(SVE_MAX_VL / 16 - 1)));
+    arch_isb();
+    uint64_t vl;
+    __asm__ __volatile__(".arch_extension sve\nrdvl %0, #1" : "=r"(vl));
+    if (sve_vl == 0) {
+        sve_vl = (size_t)vl;
+        printf("[INIT] SVE enabled: VL=%lu bits\n", (unsigned long)(vl * 8));
+    } else if (vl != sve_vl) {
+        PANIC("SVE vector length %lu differs from the boot CPU's %lu", (unsigned long)vl,
+              (unsigned long)sve_vl);
+    }
+}
+
+static void sve_el0(bool on)
+{
+    uint64_t c = READ_SYSREG(cpacr_el1);
+    uint64_t want = on ? (c | CPACR_ZEN_EL0) : (c & ~CPACR_ZEN_EL0);
+    if (want != c) {
+        WRITE_SYSREG(cpacr_el1, want);
+        arch_isb();
+    }
+}
+
+// The registers, laid out as in Linux's SVE signal record: z0..z31 (VL bytes each), p0..p15
+// (VL/8 each), then FFR (VL/8)
+size_t sve_regs_size(void)
+{
+    return 32 * sve_vl + 17 * (sve_vl / 8);
+}
+
+void *arch_vec_alloc(void)
+{
+    if (sve_vl == 0) {
+        return NULL;
+    }
+    void *v = kmalloc(sve_regs_size());
+    if (v) {
+        memset(v, 0, sve_regs_size());
+    }
+    return v;
+}
+
+size_t arch_sve_vl(void)
+{
+    return sve_vl;
+}
+
+void arch_vec_free(void *vec)
+{
+    kfree(vec);
+}
+
+#define Z_OP(op, n) op " z" #n ", [x0, #" #n ", mul vl]\n"
+#define Z_ALL(op)                                                                              \
+    Z_OP(op, 0) Z_OP(op, 1) Z_OP(op, 2) Z_OP(op, 3) Z_OP(op, 4) Z_OP(op, 5) Z_OP(op, 6)         \
+    Z_OP(op, 7) Z_OP(op, 8) Z_OP(op, 9) Z_OP(op, 10) Z_OP(op, 11) Z_OP(op, 12) Z_OP(op, 13)    \
+    Z_OP(op, 14) Z_OP(op, 15) Z_OP(op, 16) Z_OP(op, 17) Z_OP(op, 18) Z_OP(op, 19)              \
+    Z_OP(op, 20) Z_OP(op, 21) Z_OP(op, 22) Z_OP(op, 23) Z_OP(op, 24) Z_OP(op, 25)              \
+    Z_OP(op, 26) Z_OP(op, 27) Z_OP(op, 28) Z_OP(op, 29) Z_OP(op, 30) Z_OP(op, 31)
+#define P_OP(op, n) op " p" #n ", [x1, #" #n ", mul vl]\n"
+#define P_ALL(op)                                                                              \
+    P_OP(op, 0) P_OP(op, 1) P_OP(op, 2) P_OP(op, 3) P_OP(op, 4) P_OP(op, 5) P_OP(op, 6)         \
+    P_OP(op, 7) P_OP(op, 8) P_OP(op, 9) P_OP(op, 10) P_OP(op, 11) P_OP(op, 12) P_OP(op, 13)    \
+    P_OP(op, 14) P_OP(op, 15)
+
+// The live registers stay as they are (fork saves the parent's and goes on running it).
+__attribute__((naked))
+static void sve_save_regs(void *regs)
+{
+    __asm__ __volatile__(
+        ".arch_extension sve\n"
+        Z_ALL("str")
+        "addvl x1, x0, #31\n" // x1 = the P registers, 32 vector lengths on
+        "addvl x1, x1, #1\n"
+        P_ALL("str")
+        "rdffr p0.b\n"
+        "str p0, [x1, #16, mul vl]\n"
+        "ldr p0, [x1, #0, mul vl]\n"
+        "ret\n"
+    );
+}
+
+__attribute__((naked))
+static void sve_restore_regs(const void *regs)
+{
+    __asm__ __volatile__(
+        ".arch_extension sve\n"
+        "addvl x1, x0, #31\n" // x1 = the P registers, 32 vector lengths on
+        "addvl x1, x1, #1\n"
+        "ldr p0, [x1, #16, mul vl]\n"
+        "wrffr p0.b\n"
+        P_ALL("ldr")
+        Z_ALL("ldr")
+        "ret\n"
+    );
+}
+
+void arch_vec_save(void *vec)
+{
+    if (vec && sve_vl != 0) {
+        sve_save_regs(vec);
+    }
+}
+
+// Also called with NULL when switching to a thread without SVE state: it traps again.
+void arch_vec_restore(const void *vec)
+{
+    if (sve_vl == 0) {
+        return;
+    }
+    if (!vec) {
+        sve_el0(false);
+        return;
+    }
+    sve_restore_regs(vec);
+    sve_el0(true);
+}
+
+// The first SVE instruction of a thread (ESR EC 0x19). Its Z registers start as the NEON
+// registers it has, with the upper bits, P and FFR zero.
+bool arch_sve_trap(struct process *p)
+{
+    if (sve_vl == 0 || !p) {
+        return false;
+    }
+    if (!p->vec) {
+        uint64_t fp[ARCH_FP_WORDS] __attribute__((aligned(16)));
+        arch_fp_save(fp);
+        p->vec = arch_vec_alloc();
+        if (!p->vec) {
+            return false;
+        }
+        for (int i = 0; i < 32; i++) {
+            memcpy((uint8_t *)p->vec + (size_t)i * sve_vl, &fp[2 * i], 16);
+        }
+    }
+    arch_vec_restore(p->vec);
+    return true;
+}

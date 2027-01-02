@@ -6,6 +6,10 @@
 #include "sigframe.h"
 #include "syscall.h"
 
+_Static_assert(sizeof(struct fpsimd_context) + sizeof(struct sve_context) + 32 * 64 + 17 * 8 + 16 + 8 <=
+                   sizeof(((struct rt_ucontext *)0)->reserved),
+               "the SVE record at the 512-bit vector length fits after the NEON one");
+
 void arch_sigframe_save(struct rt_sigframe *sf, const struct trap_frame *f)
 {
     for (int i = 0; i < 31; i++) {
@@ -25,7 +29,16 @@ void arch_sigframe_save(struct rt_sigframe *sf, const struct trap_frame *f)
     ctx->fpsr = (uint32_t)fp[64];
     ctx->fpcr = (uint32_t)(fp[64] >> 32);
     memcpy(ctx->vregs, fp, sizeof(ctx->vregs));
-    // The terminator record after it is already zero.
+    // Then the SVE registers, for a thread that has them; the terminator after is already zero.
+    struct process *p = proc_current();
+    if (p->vec && sve_vl != 0) {
+        arch_vec_save(p->vec);
+        struct sve_context *sve = (struct sve_context *)(void *)(ctx + 1);
+        sve->magic = SVE_MAGIC;
+        sve->size = (uint32_t)((sizeof(*sve) + sve_regs_size() + 15) & ~15UL);
+        sve->vl = (uint16_t)sve_vl;
+        memcpy(sve + 1, p->vec, sve_regs_size());
+    }
 }
 
 void arch_sigframe_restore(struct trap_frame *f, const struct rt_sigframe *sf)
@@ -44,6 +57,14 @@ void arch_sigframe_restore(struct trap_frame *f, const struct rt_sigframe *sf)
         fp[64] = ctx->fpsr | (uint64_t)ctx->fpcr << 32;
         fp[65] = 0;
         arch_fp_restore(fp);
+        // The SVE record's Z registers include the NEON ones, so they win when present.
+        const struct sve_context *sve = (const struct sve_context *)(const void *)(ctx + 1);
+        struct process *p = proc_current();
+        if (p->vec && sve->magic == SVE_MAGIC && sve->vl == sve_vl &&
+            sve->size >= sizeof(*sve) + sve_regs_size()) {
+            memcpy(p->vec, sve + 1, sve_regs_size());
+            arch_vec_restore(p->vec);
+        }
     }
 }
 

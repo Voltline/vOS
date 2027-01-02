@@ -133,12 +133,71 @@ class Watch {
     let f: func(int);   // gets the poll events that happened
 }
 
+// Runs jobs on the thread of a Loop, between its events: the executor for async code that works
+// with windows and views. Any thread may submit; a byte on a pipe wakes the loop.
+//
+//     async(on: app.main()) { let data = await load(path); view.show(data); }
+pub class MainExecutor implements Executor {
+    let jobs: readonly mutex<vector<job>>;
+    let rd: readonly int;
+    let wr: readonly int;
+
+    MainExecutor(rd: int, wr: int) { this.rd = rd; this.wr = wr; }
+
+    func submit(j: job, q: qos) {
+        this.jobs.lock();
+        let first = this.jobs.get().len() == 0;
+        this.jobs.get().push(j);
+        this.jobs.unlock();
+        // Only the first job of a batch wakes the loop: it takes all that are queued
+        if (first) {
+            let b: vector<u8> = [u8(1)];
+            let _, _ = sys.write(this.wr, b.span());
+        }
+    }
+
+    func workers() -> int { return 1; }
+
+    // On the loop's thread: run what is queued, including jobs those jobs queue
+    func drain() {
+        let buf = vector<u8>(64);
+        let _, _ = sys.read(this.rd, buf.span());
+        while (true) {
+            this.jobs.lock();
+            let run = vector<job>();
+            for j in this.jobs.get() { run.push(j); }
+            this.jobs.get().clear();
+            this.jobs.unlock();
+            if (run.len() == 0) { break; }
+            for j in run { j.run(); }
+        }
+    }
+}
+
 // Timers and descriptors: what the program waits for besides the window server
 pub class Loop {
     let timers: vector<Timer>;
     let watches: vector<Watch>;
     let next_id: int;
     let stopping: bool;
+    let main_ex: MainExecutor;
+    let main_watch: int;
+    let main_rd: os.File;   // the wake pipe, kept open for as long as the loop
+    let main_wr: os.File;
+
+    // The executor that runs on this loop's thread (made on first use)
+    func main() -> (MainExecutor, error) {
+        if (this.main_ex == nil) {
+            let rd, wr, err = os.pipe();
+            if (err != nil) { return nil, err; }
+            this.main_rd = rd;
+            this.main_wr = wr;
+            let m = new MainExecutor(rd.fd(), wr.fd());
+            this.main_ex = m;
+            this.main_watch = this.watch(rd.fd(), sys.POLLIN, func(ev: int) { m.drain(); });
+        }
+        return this.main_ex, nil;
+    }
 
     // Run f once after ms milliseconds; returns an id for cancel()
     func after(ms: int, f: func()) -> int { return this.add_timer(ms, 0, f); }
@@ -249,9 +308,17 @@ pub class Loop {
         return extra_ready, nil;
     }
 
-    // Runs until quit(), with no window server: for tools and tests
+    // Whether anything besides the main executor is waited for
+    func busy() -> bool {
+        if (this.timers.len() > 0) { return true; }
+        for w in this.watches { if (w.id != this.main_watch) { return true; } }
+        return false;
+    }
+
+    // Runs until quit(), with no window server: for tools and tests. The main executor alone
+    // does not keep it running.
     func run() -> error {
-        while (!this.stopping && (this.timers.len() > 0 || this.watches.len() > 0)) {
+        while (!this.stopping && this.busy()) {
             let _ = try this.wait(-1, -1);
         }
         return nil;
@@ -475,6 +542,17 @@ pub class App {
     let ctx_chosen: func(int);
     let tickers: vector<func() -> bool>;   // animations, stepped once a frame until they return false
     let last_tick_ns: i64;
+
+    // The executor on the UI thread: async code that touches windows runs on it
+    // (async(on: app.main()) { ... }). Exits if the wake pipe cannot be made.
+    func main() -> MainExecutor {
+        let m, err = this.loop.main();
+        if (err != nil) {
+            eprintln(f"visor: main executor: {err}");
+            os.exit(70);
+        }
+        return m;
+    }
 
     // Step `f` once for each frame of the window server until it returns false (for animations:
     // read frame_time_ms() inside it for the time the frame is shown at)

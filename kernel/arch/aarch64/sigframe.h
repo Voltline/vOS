@@ -6,6 +6,7 @@
 #include "common.h"
 
 #define FPSIMD_MAGIC 0x46508001U
+#define SVE_MAGIC    0x53564501U
 
 struct rt_ucontext {
     uint64_t uc_flags;
@@ -36,6 +37,15 @@ struct fpsimd_context {
     uint32_t fpsr;
     uint32_t fpcr;
     uint64_t vregs[64]; // q0..q31
+};
+
+// After fpsimd_context when the thread has SVE state: z0..z31, p0..p15, FFR follow (16-aligned)
+struct sve_context {
+    uint32_t magic;
+    uint32_t size;
+    uint16_t vl;
+    uint16_t flags;
+    uint16_t reserved[2];
 };
 
 struct rt_sigframe {

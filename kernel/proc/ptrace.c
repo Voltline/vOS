@@ -314,29 +314,34 @@ static long regset(int pid, int type, vaddr_t iov_va, bool set)
         return -EINVAL; // Whole 8-byte slots only, which is how gdb learns the FP register width
     }
     size = iov[1] < size ? iov[1] : size;
-    uint64_t regs[ARCH_REGSET_WORDS] = {0};
+    // Vector register sets are a few KiB: not on the kernel stack
+    uint64_t *regs = kzalloc(ARCH_REGSET_WORDS * 8);
+    if (!regs) {
+        return -ENOMEM;
+    }
     if (set && !copy_from_user(cur->root_pt, regs, iov[0], size)) {
+        kfree(regs);
         return -EFAULT;
     }
     spin_lock(&proc_lock);
     struct process *t = stopped_tracee_locked(pid);
     if (!t) {
         spin_unlock(&proc_lock);
+        kfree(regs);
         return -ESRCH;
     }
     struct trap_frame *f = user_frame(t);
     if (set) {
-        arch_regset_set(type, f, t->fp, regs, size);
+        arch_regset_set(type, f, t->fp, t->vec, regs, size);
     } else {
-        arch_regset_get(type, f, t->fp, regs);
+        arch_regset_get(type, f, t->fp, t->vec, regs);
     }
     spin_unlock(&proc_lock);
     iov[1] = size;
-    if ((!set && !copy_to_user(cur->root_pt, iov[0], regs, size)) ||
-        !copy_to_user(cur->root_pt, iov_va, iov, sizeof(iov))) {
-        return -EFAULT;
-    }
-    return 0;
+    bool ok = (set || copy_to_user(cur->root_pt, iov[0], regs, size)) &&
+              copy_to_user(cur->root_pt, iov_va, iov, sizeof(iov));
+    kfree(regs);
+    return ok ? 0 : -EFAULT;
 }
 
 static long siginfo(int pid, vaddr_t va, bool set)

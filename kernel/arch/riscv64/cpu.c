@@ -145,6 +145,11 @@ void *arch_vec_alloc(void)
     return s;
 }
 
+size_t arch_sve_vl(void)
+{
+    return 0;
+}
+
 void arch_vec_free(void *vec)
 {
     kfree(vec);

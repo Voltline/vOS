@@ -1,0 +1,105 @@
+// vlang_simd_test.vl - vLang's Phase 29 language features on vOS itself: CPU detection, scalable
+// simd<T> and the strip-mined steps loop (RVV with the vector length, AArch64 SVE), @dispatch,
+// arch intrinsics, and async functions on executors.
+import cpu;
+import std;
+
+extern "C" func exit(code: i32) -> void;
+
+func fail(msg: string) {
+    println("[TEST] vlang_simd_test: FAIL (" + msg + ")");
+    exit(1);
+}
+
+func axpy_scalar(a: f32, x: vector<f32>, y: vector<f32>) {
+    for (let i = 0; i < x.len(); i += 1) { y[i] = a * x[i] + y[i]; }
+}
+
+@if (arch == "riscv64") {
+    @target_feature("v")
+    func axpy_vec(a: f32, x: vector<f32>, y: vector<f32>) {
+        let av = simd<f32>.splat(a);
+        for (i, m) in simd<f32>.steps(x.len()) {
+            let xv = simd<f32>.load(x, i, m);
+            let yv = simd<f32>.load(y, i, m);
+            (av * xv + yv).store(y, i, m);
+        }
+    }
+    func vec_name() -> string { return "v"; }
+    func axpy_best(a: f32, x: vector<f32>, y: vector<f32>) -> bool {
+        if (cpu.has("v")) { axpy_vec(a, x, y); return true; }
+        axpy_scalar(a, x, y);
+        return false;
+    }
+}
+@if (arch == "aarch64") {
+    @target_feature("sve")
+    func axpy_vec(a: f32, x: vector<f32>, y: vector<f32>) {
+        let av = simd<f32>.splat(a);
+        for (i, m) in simd<f32>.steps(x.len()) {
+            let xv = simd<f32>.load(x, i, m);
+            let yv = simd<f32>.load(y, i, m);
+            (av * xv + yv).store(y, i, m);
+        }
+    }
+    func vec_name() -> string { return "sve"; }
+    func axpy_best(a: f32, x: vector<f32>, y: vector<f32>) -> bool {
+        if (cpu.has("sve")) { axpy_vec(a, x, y); return true; }
+        axpy_scalar(a, x, y);
+        return false;
+    }
+}
+
+// One body, compiled for the scalable extension and for the base ISA; picked on the first call
+@dispatch("v", "sve")
+func sum_sq(v: vector<i32>) -> i64 {
+    let s: i64 = 0;
+    for (let i = 0; i < v.len(); i += 1) { s += i64(v[i]) * i64(v[i]); }
+    return s;
+}
+
+async func square_later(x: int) -> int {
+    let t = spawn -> int { std.sleep_ms(1); return x * x; };
+    return await t;
+}
+
+async func total(n: int) -> int {
+    let s = 0;
+    for (let i = 1; i <= n; i += 1) { s += await square_later(i); }
+    return s;
+}
+
+func main() {
+    // 1. The scalable path when the CPU has it, always the same result as scalar code
+    let vec = false;
+    for (let n = 0; n < 300; n += 37) {
+        let x = vector<f32>(n, 0.0);
+        let y1 = vector<f32>(n, 0.0);
+        let y2 = vector<f32>(n, 0.0);
+        for (let i = 0; i < n; i += 1) { x[i] = f32(i); y1[i] = f32(2 * i); y2[i] = f32(2 * i); }
+        axpy_scalar(f32(3.0), x, y1);
+        vec = axpy_best(f32(3.0), x, y2);
+        for (let i = 0; i < n; i += 1) {
+            if (y1[i] != y2[i]) { fail(f"axpy n={n} i={i}: {y1[i]} vs {y2[i]}"); }
+        }
+    }
+
+    // 2. @dispatch
+    let v = vector<i32>(1000, 0);
+    for (let i = 0; i < 1000; i += 1) { v[i] = i32(i - 500); }
+    if (sum_sq(v) != 83333500) { fail(f"sum_sq {sum_sq(v)}"); }
+
+    // 3. async on the default pool, and a group of async tasks
+    let t = async -> int { return await total(10); };
+    if (t.wait() != 385) { fail(f"async total {t.wait()}"); }
+    let g = new task_group<int>();
+    for (let k = 0; k < 16; k += 1) { g.add(async -> int { return await square_later(k); }); }
+    let s = 0;
+    for r in g.all() { s += r; }
+    if (s != 1240) { fail(f"async group {s}"); }
+
+    let width = 0;
+    if (vec) { width = cpu.vector_bytes() * 8; }
+    println(f"  {vec_name()}: {vec}, vector bits {width}");
+    println("[TEST] vlang_simd_test: PASS");
+}

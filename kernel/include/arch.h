@@ -42,13 +42,16 @@ void arch_switch_context(struct cpu_context *prev, struct cpu_context *next);
 // only need saving when switching threads or building signal frames.
 void arch_fp_save(uint64_t *fp);
 void arch_fp_restore(const uint64_t *fp);
-// Optional vector register state (RVV on RISC-V, allocated lazily on first vector instruction;
-// AArch64 NEON lives in arch_fp_save/arch_fp_restore so these are no-ops there).
+// Optional vector register state, allocated lazily on the first vector instruction: RVV on
+// RISC-V, SVE on AArch64 (NEON lives in arch_fp_save/arch_fp_restore). arch_vec_restore(NULL)
+// means the thread has none, so its first vector instruction traps.
 void arch_vec_init(void);
 void *arch_vec_alloc(void);
 void arch_vec_free(void *vec);
 void arch_vec_save(void *vec);
 void arch_vec_restore(const void *vec);
+// SVE vector length in bytes, for prctl(PR_SVE_GET_VL); 0 without SVE (and on RISC-V)
+size_t arch_sve_vl(void);
 
 // ===== Traps: the architecture decodes them and calls these (kernel/core/trap.c) =====
 
@@ -84,9 +87,11 @@ void arch_signal_enter(struct trap_frame *f, vaddr_t frame_va, vaddr_t handler, 
 
 // ===== ptrace =====
 
-size_t arch_regset_size(int type);      // NT_PRSTATUS or NT_PRFPREG; 0 if unknown
-void arch_regset_get(int type, const struct trap_frame *f, const uint64_t *fp, uint64_t *out);
-void arch_regset_set(int type, struct trap_frame *f, uint64_t *fp, const uint64_t *in, size_t size);
+// NT_PRSTATUS, NT_PRFPREG, and the architecture's own sets (NT_ARM_SVE); 0 if unknown.
+// `vec` is the tracee's saved vector state (arch_vec_alloc), or NULL.
+size_t arch_regset_size(int type);
+void arch_regset_get(int type, const struct trap_frame *f, const uint64_t *fp, const void *vec, uint64_t *out);
+void arch_regset_set(int type, struct trap_frame *f, uint64_t *fp, void *vec, const uint64_t *in, size_t size);
 // PTRACE_SINGLESTEP: arrange for the tracee to stop after one instruction. Negative on error.
 int arch_step_prepare(struct process *t, struct mm *mm, const struct trap_frame *f);
 void arch_step_cancel(struct process *t, struct mm *mm); // Undo a step that did not happen

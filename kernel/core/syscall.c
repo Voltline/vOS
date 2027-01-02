@@ -2646,6 +2646,8 @@ static long sys_prlimit64(int pid, int resource, vaddr_t new_va, vaddr_t old_va)
 #define PR_SET_DUMPABLE 4
 #define PR_SET_NAME 15
 #define PR_GET_NAME 16
+#define PR_SVE_SET_VL 50 // Every thread has the one vector length the kernel picked at boot
+#define PR_SVE_GET_VL 51
 #define PR_VOS_SET_OOM_PROTECTED 0x564f0001 // vOS: never choose this process as an OOM victim (root)
 #define PR_VOS_GET_OOM_PROTECTED 0x564f0002
 
@@ -2668,6 +2670,10 @@ static long sys_prctl(int option, uint64_t arg2)
         return arg2 < NSIG ? 0 : -EINVAL;
     case PR_GET_DUMPABLE:
         return 1;
+    case PR_SVE_GET_VL:
+        return arch_sve_vl() != 0 ? (long)arch_sve_vl() : -EINVAL;
+    case PR_SVE_SET_VL:
+        return arch_sve_vl() != 0 && (arg2 & 0xffff) == arch_sve_vl() ? (long)arch_sve_vl() : -EINVAL;
     case PR_SET_DUMPABLE: // There are no core dumps
         return arg2 <= 1 ? 0 : -EINVAL;
     case PR_VOS_SET_OOM_PROTECTED:

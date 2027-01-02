@@ -134,8 +134,9 @@ size_t arch_regset_size(int type)
     return type == NT_PRSTATUS ? REGS_SIZE : type == NT_PRFPREG ? FPREGS_SIZE : 0;
 }
 
-void arch_regset_get(int type, const struct trap_frame *f, const uint64_t *fp, uint64_t *out)
+void arch_regset_get(int type, const struct trap_frame *f, const uint64_t *fp, const void *vec, uint64_t *out)
 {
+    (void)vec;
     if (type == NT_PRFPREG) {
         memcpy(out, fp, FPREGS_SIZE);
         return;
@@ -147,14 +148,14 @@ void arch_regset_get(int type, const struct trap_frame *f, const uint64_t *fp, u
     }
 }
 
-void arch_regset_set(int type, struct trap_frame *f, uint64_t *fp, const uint64_t *in, size_t size)
+void arch_regset_set(int type, struct trap_frame *f, uint64_t *fp, void *vec, const uint64_t *in, size_t size)
 {
     if (type == NT_PRFPREG) {
         memcpy(fp, in, size);
         return;
     }
     uint64_t all[32];
-    arch_regset_get(type, f, fp, all);
+    arch_regset_get(type, f, fp, vec, all);
     memcpy(all, in, size);
     uint64_t *slots = (uint64_t *)(void *)f;
     f->sepc = all[0];
