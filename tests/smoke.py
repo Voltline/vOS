@@ -590,42 +590,28 @@ EXTRAS_REQUIRED = [
     HTTP_SHA, "X13=dhcp", "X14=mount", "X15=ipc", "X1=1-clang", "X2=uptodate", "X3=tmux", "X4=list", "X5=killed", "X6=version", "X7=htop", "X8=rc0", "X9=42", "X10=2", "[detached (from session a)]", "X11=1", "[exited]", "X12=rc0"]
 
 # Accounts: adduser and chpasswd, who may read and signal what, su with passwords, passwd, and
-# telnet logins from the host, which reach telnetd through QEMU's port forwarding.
+# telnet logins. telnetd listens on the guest's loopback address only: logins go through
+# `telnet 127.0.0.1` inside the guest, and the host, through QEMU's port forwarding, gets no prompt.
 
 
-def telnet_login(port: int, user: str, password: str) -> bool:
-    """Log in through telnetd and check who the session runs as; False if login is refused."""
-    want = f"R={user}@/dev/pts".encode()
-    steps = [(b"login: ", user), (b"Password: ", password), (b"> ", "echo R=(id -un)@(tty); exit"), (want, None)]
+def telnet_refused(port: int) -> bool:
+    """True if telnetd gives the host no login prompt through the forwarded port."""
     got = b""
     try:
-        with socket.create_connection(("127.0.0.1", port), timeout=1) as conn:
-            deadline = time.monotonic() + 30
-            while steps and time.monotonic() < deadline:
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as conn:
+            conn.settimeout(1)
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and b"login: " not in got:
                 try:
                     data = conn.recv(4096)
                 except socket.timeout:
                     continue
                 if not data:
-                    break
-                i = 0
-                while i < len(data):  # Refuse every telnet option
-                    if data[i] == 255 and i + 2 < len(data) and data[i + 1] in (251, 252, 253, 254):
-                        conn.send(bytes([255, 254 if data[i + 1] in (251, 252) else 252, data[i + 2]]))
-                        i += 3
-                    else:
-                        got += data[i:i + 1]
-                        i += 1
-                if b"Login incorrect" in got:
-                    return False
-                while steps and steps[0][0] in got:
-                    marker, text = steps.pop(0)
-                    got = got[got.index(marker) + len(marker):]
-                    if text is not None:
-                        conn.send(text.encode() + b"\r\n")
+                    break  # The guest refused the connection, and QEMU closed it
+                got += data
     except OSError:
-        return False
-    return not steps
+        return True
+    return b"login: " not in got
 
 
 USERS_COMMANDS = [
@@ -651,10 +637,20 @@ USERS_COMMANDS = [
     ("New password: ", "Sunny-Day-42\n"),
     ("Retype password: ", "Sunny-Day-42\n"),
     ("changed by alice", "exit\n"),
-    (PROMPT, lambda port: "echo U12=" + ('o""k' if telnet_login(port, "alice", "Sunny-Day-42") else "failed") + "\n"),
-    ("U12=", ""),
-    (PROMPT, lambda port: "echo U13=" + ("accepted" if telnet_login(port, "alice", "secret") else 'refu""sed') + "\n"),
-    ("U13=", ""),
+    (PROMPT, "telnet 127.0.0.1\n"),
+    ("login: ", "alice\n"),
+    ("Password: ", "Sunny-Day-42\n"),
+    (USER_PROMPT, "echo U12=o\"\"k:(id -un)@(tty); exit\n"),
+    ("U12=ok:alice@/dev/pts", ""),
+    # The old password is refused; ^] and e leave the telnet client.
+    (PROMPT, "telnet 127.0.0.1\n"),
+    ("login: ", "alice\n"),
+    ("Password: ", "secret\n"),
+    ("Login incorrect", "\x1d"),
+    ("Console escape", "e"),
+    (PROMPT, "echo U13=refu\"\"sed\n"),
+    (PROMPT, lambda port: "echo U18=" + ('clo""sed' if telnet_refused(port) else "open") + "\n"),
+    ("U18=", ""),
     # OpenDoas: config check, root nopass, vos (:users) allowed with password, alice denied.
     (PROMPT, "doas -C /etc/doas.conf && doas id -un | sed s/^/U15=/\n"),
     (PROMPT, "su -s /bin/sh -c 'doas id -un 2>/dev/null || echo U16=de\"\"nied' alice\n"),
@@ -669,7 +665,7 @@ USERS_COMMANDS = [
 ]
 USERS_REQUIRED = ["U1=/home/alice:/bin/fish", "U2=alice", "U3=-rw------- root -rwsr-xr-x root ", "U4=noshadow",
                   "U5=nowrite", "U6=nokill", "U7=noexe", "U8=/bin/busybox", "U9=alice", "su: incorrect password",
-                  "U12=ok", "U13=refused", "U10=0", "U11=calc.vl vos ",
+                  "U12=ok:alice@/dev/pts", "U13=refused", "U18=closed", "U10=0", "U11=calc.vl vos ",
                   "U14=uid=1001(alice) gid=1001(alice) groups=1001(alice)",
                   "U15=root", "U16=denied", "U17=root", "[TEST] session_test: PASS"]
 
@@ -2042,7 +2038,7 @@ def run_boot(kernel_elf: str, disk_img: str, commands: list, timeouts: tuple = (
             while steps and (at := output.find(steps[0][0], seen)) >= 0:
                 marker, text = steps.pop(0)
                 seen = at + len(marker)
-                if callable(text):  # Work on the host, e.g. a telnet login, that yields the next input
+                if callable(text):  # Work on the host, e.g. a telnet connection, that yields the next input
                     text = text(telnet_port)
                 proc.stdin.write(text.encode())
                 proc.stdin.flush()
