@@ -1737,6 +1737,7 @@ BETTERFLY_COMMANDS = [
     (PROMPT, "vdisplay & sleep 2; vshell & sleep 4; HOME=/tmp/bfh /Applications/Betterfly.app/bin/betterfly --test vostest1 vostest-pass-1 vostest2 &\n"),
     ("BFSHOT chat", betterfly_shot("chat", _bf_own_bubble)),
     ("BFSHOT contacts", betterfly_shot("contacts")),
+    ("BFSHOT group", betterfly_shot("group")),
     ("BFSHOT dark", betterfly_shot("dark")),
     ("BFSHOT login", betterfly_shot("login", then="kill %3 %2 %1; wait; echo BFEND\n")),
     ("BFEND", "exit\n"),
