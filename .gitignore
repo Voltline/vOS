@@ -42,8 +42,8 @@ user/apps/rust_demo/target/
 *.exe
 *.out
 *.app
-!user/bundles/Lens.app/
-user/bundles/Lens.app/*
+# The system's bundles, built from their Info files
+!user/bundles/*.app
 !user/bundles/Lens.app/Info
 *.i*86
 *.x86_64

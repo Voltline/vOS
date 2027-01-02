@@ -143,6 +143,7 @@ USER_KEYMAP_TEST_ELF := $(BUILD_DIR)/user_keymap_test.elf
 KEYMAPS_SRC := $(wildcard $(USER_DIR)/display/keymaps/*.map)
 USER_VFILES_ELF     := $(BUILD_DIR)/user_vfiles.elf
 USER_VPREFS_ELF     := $(BUILD_DIR)/user_vprefs.elf
+USER_VLAUNCHPAD_ELF := $(BUILD_DIR)/user_vlaunchpad.elf
 USER_PREFS_BACKEND_TEST_ELF := $(BUILD_DIR)/user_prefs_backend_test.elf
 USER_PREFS_SMOKE_TEST_ELF := $(BUILD_DIR)/user_prefs_smoke_test.elf
 USER_ANIM_TEST_ELF  := $(BUILD_DIR)/user_anim_test.elf
@@ -463,6 +464,7 @@ USER_ELFS := \
 	$(USER_KEYMAP_TEST_ELF) \
 	$(USER_VFILES_ELF) \
 	$(USER_VPREFS_ELF) \
+	$(USER_VLAUNCHPAD_ELF) \
 	$(USER_PREFS_BACKEND_TEST_ELF) \
 	$(USER_PREFS_SMOKE_TEST_ELF) \
 	$(USER_ANIM_TEST_ELF) \
@@ -899,6 +901,30 @@ $(USER_VFILES_ELF): $(USER_DIR)/apps/vfiles.vl $(VOS_CAP_FFI_OBJ) $(DISPLAY_SRC)
 $(USER_VPREFS_ELF): $(USER_DIR)/apps/vprefs.vl $(PREFS_SRC) $(VISOR_SRC) $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
 	$(VLANG_VOS) -I $(USER_DIR)/apps/prefs -I $(USER_DIR)/visor -I $(USER_DIR)/display $(USER_DIR)/apps/vprefs.vl -o $@ -lvosdisplay $(TEXT_LIBS) $(IMG_LIBS)
+
+$(USER_VLAUNCHPAD_ELF): $(USER_DIR)/apps/vlaunchpad.vl $(VISOR_SRC) $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
+	@mkdir -p $(dir $@)
+	$(VLANG_VOS) -I $(USER_DIR)/visor -I $(USER_DIR)/display $(USER_DIR)/apps/vlaunchpad.vl -o $@ -lvosdisplay $(TEXT_LIBS) $(IMG_LIBS)
+
+# Desktop programs ship as bundles in /Applications (docs/bundles.md): Name.app/Info from
+# user/bundles, the program in bin/ with a link to it in /usr/bin so it stays a command, and its
+# icon in Resources/. Name:program:ELF
+APP_BUNDLES := Files:vfiles:$(USER_VFILES_ELF) Terminal:vterm:$(USER_VTERM_ELF) \
+	Clock:vclock:$(USER_VCLOCK_ELF) Preview:vview:$(USER_VVIEW_ELF) TextEdit:vedit:$(USER_VEDIT_ELF) \
+	Settings:vprefs:$(USER_VPREFS_ELF) Monitor:vmon:$(USER_VMON_ELF) Lens:vlens:$(USER_VLENS_ELF) \
+	Launchpad:vlaunchpad:$(USER_VLAUNCHPAD_ELF)
+# Bundles of programs that stay where they are: bin/ holds a link to it. Name:program:path
+LINKED_BUNDLES := SDLDemo:sdl_demo:/usr/vos/bin/sdl_demo Sprites:testsprite2:/usr/lib/sdl2-examples/testsprite2 \
+	VitraCube:vitra_cube_vl:/usr/bin/vitra_cube_vl
+bundle_part = $(word $(2),$(subst :, ,$(1)))
+bundle_common = --file /Applications/$(1).app/Info=$(USER_DIR)/bundles/$(1).app/Info \
+	--file /Applications/$(1).app/Resources/icon.vicon=$(USER_DIR)/share/icons/$(2).vicon
+APP_BUNDLE_ARGS := $(foreach b,$(APP_BUNDLES),$(call bundle_common,$(call bundle_part,$(b),1),$(call bundle_part,$(b),2)) \
+	--file /Applications/$(call bundle_part,$(b),1).app/bin/$(call bundle_part,$(b),2)=$(call bundle_part,$(b),3) \
+	--symlink /usr/bin/$(call bundle_part,$(b),2)=/Applications/$(call bundle_part,$(b),1).app/bin/$(call bundle_part,$(b),2)) \
+	$(foreach b,$(LINKED_BUNDLES),$(call bundle_common,$(call bundle_part,$(b),1),$(call bundle_part,$(b),2)) \
+	--symlink /Applications/$(call bundle_part,$(b),1).app/bin/$(call bundle_part,$(b),2)=$(call bundle_part,$(b),3))
+APP_BUNDLE_DEPS := $(foreach b,$(APP_BUNDLES) $(LINKED_BUNDLES),$(USER_DIR)/bundles/$(call bundle_part,$(b),1).app/Info)
 
 $(USER_PREFS_BACKEND_TEST_ELF): $(USER_DIR)/apps/prefs_backend_test.vl $(USER_DIR)/apps/prefs/backend.vl $(USER_DIR)/display/proto.vl $(USER_DIR)/display/settings.vl $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
@@ -1343,7 +1369,7 @@ DISK_STAMP := $(DISK_IMG).built
 $(DISK_IMG): $(DISK_STAMP)
 	@if [ ! -f $@ ]; then rm -f $(DISK_STAMP); $(MAKE) --no-print-directory $@; fi
 
-$(DISK_STAMP): $(USER_ELFS) $(USER_BF2_CLIENT_ELF) $(EXTRA_APP_DEPS) $(RUST_NATIVE_DEPS) $(USER_ETC) $(USER_DIR)/bundles/Lens.app/Info toolchain/mkvfs.py $(MIMALLOC_A) $(MIMALLOC_SO) $(ICON_FILES) $(LOCALE_FILES) $(KEYMAPS_SRC) $(PYTHON_STAMP) $(CA_CERTS_STAMP) $(CJK_FONT_STAMP) $(TEST_TLS_STAMP) $(FCITX5_STAMP)
+$(DISK_STAMP): $(USER_ELFS) $(USER_BF2_CLIENT_ELF) $(EXTRA_APP_DEPS) $(RUST_NATIVE_DEPS) $(USER_ETC) $(APP_BUNDLE_DEPS) toolchain/mkvfs.py $(MIMALLOC_A) $(MIMALLOC_SO) $(ICON_FILES) $(LOCALE_FILES) $(KEYMAPS_SRC) $(PYTHON_STAMP) $(CA_CERTS_STAMP) $(CJK_FONT_STAMP) $(TEST_TLS_STAMP) $(FCITX5_STAMP)
 	python3 toolchain/mkvfs.py -o $(DISK_IMG) --size-mb $(DISK_SIZE_MB) --inodes 16384 \
 		--file /usr/bin/fcitx5=$(FCITX5_STAMP) \
 		--tree /usr/share/fcitx5=$(FCITX5_ROOT)/usr/share/fcitx5 \
@@ -1428,11 +1454,7 @@ $(DISK_STAMP): $(USER_ELFS) $(USER_BF2_CLIENT_ELF) $(EXTRA_APP_DEPS) $(RUST_NATI
 		--file /usr/vos/bin/fbtest=$(USER_FBTEST_ELF) \
 		--file /usr/vos/bin/sdl_demo=$(USER_SDL_DEMO_ELF) \
 		--file /usr/bin/vdisplay=$(USER_VDISPLAY_ELF) \
-		--file /usr/bin/vterm=$(USER_VTERM_ELF) \
 		--file /usr/bin/vshell=$(USER_VSHELL_ELF) \
-		--file /usr/bin/vclock=$(USER_VCLOCK_ELF) \
-		--file /Applications/Lens.app/Info=$(USER_DIR)/bundles/Lens.app/Info \
-		--file /Applications/Lens.app/bin/vlens=$(USER_VLENS_ELF) \
 		--file /usr/bin/vopen=$(USER_VOPEN_ELF) \
 		--file /usr/bin/vnotify=$(USER_VNOTIFY_ELF) \
 		--file /usr/vos/bin/visor_test=$(USER_VISOR_TEST_ELF) \
@@ -1443,7 +1465,6 @@ $(DISK_STAMP): $(USER_ELFS) $(USER_BF2_CLIENT_ELF) $(EXTRA_APP_DEPS) $(RUST_NATI
 		--file /usr/bin/visor_kitdemo=$(USER_KITDEMO_ELF) \
 		--file /usr/bin/visor_todo=$(USER_TODO_ELF) \
 		--file /usr/bin/vgreeter=$(USER_VGREETER_ELF) \
-		--file /usr/bin/vview=$(USER_VVIEW_ELF) \
 		--file /usr/bin/desktop=$(USER_DIR)/display/desktop \
 		--mode /usr/bin/desktop=0755 \
 		--tree /usr/share/vos/keymaps=$(USER_DIR)/display/keymaps \
@@ -1526,8 +1547,6 @@ $(DISK_STAMP): $(USER_ELFS) $(USER_BF2_CLIENT_ELF) $(EXTRA_APP_DEPS) $(RUST_NATI
 		--file /usr/vos/bin/sysctl_test=$(USER_SYSCTL_TEST_ELF) \
 		--file /usr/vos/bin/settings_test=$(USER_SETTINGS_TEST_ELF) \
 		--file /usr/vos/bin/keymap_test=$(USER_KEYMAP_TEST_ELF) \
-		--file /usr/bin/vfiles=$(USER_VFILES_ELF) \
-		--file /usr/bin/vprefs=$(USER_VPREFS_ELF) \
 		--file /usr/vos/bin/prefs_backend_test=$(USER_PREFS_BACKEND_TEST_ELF) \
 		--file /usr/vos/bin/prefs_smoke_test=$(USER_PREFS_SMOKE_TEST_ELF) \
 		--file /usr/vos/bin/anim_test=$(USER_ANIM_TEST_ELF) \
@@ -1541,8 +1560,7 @@ $(DISK_STAMP): $(USER_ELFS) $(USER_BF2_CLIENT_ELF) $(EXTRA_APP_DEPS) $(RUST_NATI
 		--file /usr/share/vos/test-tls/serve.py=$(USER_DIR)/share/test-tls/serve.py \
 		--file /usr/vos/bin/vector_test=$(USER_VECTOR_TEST_ELF) \
 		--file /usr/include/vos_anim.h=$(USER_DIR)/include/vos_anim.h \
-		--file /usr/bin/vedit=$(USER_VEDIT_ELF) \
-		--file /usr/bin/vmon=$(USER_VMON_ELF) \
+		$(APP_BUNDLE_ARGS) \
 		--tree /usr/share/zoneinfo=build/zoneinfo \
 		--symlink /etc/localtime=/usr/share/zoneinfo/UTC \
 		--tree /usr/share/vos/wallpapers=build/wallpapers \

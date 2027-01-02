@@ -1,0 +1,5 @@
+name = Files
+id = org.vos.files
+exec = vfiles
+icon = Resources/icon.vicon
+version = 1.0

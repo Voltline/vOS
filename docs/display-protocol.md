@@ -290,6 +290,8 @@ A client sends `NOTIFY` (display request 19: app name, title, body) to show a no
 
 `vshell` shows each as a banner at the top right, under the menu bar: a window with `ROLE_NOTIFICATION = 6`, which goes over the normal windows and lenses but under menus and the greeter, is placed with `MOVE` (it may stand out past the right edge, so it can slide in), is frosted like a menu with 14-point corners, and never takes the keyboard. A banner slides in from the right, stays 5 seconds (while the pointer is over it, until two seconds after it leaves), and slides out; a click dismisses it. Up to three show at once, newest at the bottom; a fourth sends the oldest away, and the rest move up. Under Reduce Motion they appear and go without sliding.
 
+`ROLE_LAUNCHPAD = 8` covers the whole screen for the Launchpad (`vlaunchpad`, in `/Applications/Launchpad.app`): the server places it at the top left, over the normal windows and the menu bar but under the Dock, lenses, banners, menus and the greeter, frosts what is behind it (never clearer than frosted, as it carries text), and gives it the keyboard when it is shown. The program makes it as large as the screen and closes it when it loses the keyboard.
+
 `ROLE_LENS = 5` is a draggable, borderless floating panel that uses the same Liquid Glass material pipeline as the Dock. Left-button drags move it smoothly across the desktop, right-button presses are delivered to the client (for context menus), transparent corner pixels pass clicks through, and it takes keyboard focus when clicked so `Esc` or `q` can close it.
 
 ## Input methods

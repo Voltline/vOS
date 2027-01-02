@@ -1,0 +1,5 @@
+name = Terminal
+id = org.vos.terminal
+exec = vterm
+icon = Resources/icon.vicon
+version = 1.0

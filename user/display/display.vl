@@ -75,6 +75,10 @@ pub enum Event {
     InputSources(current: string, sources: string),
 }
 
+// A drag of application bundles offers this type too (its data: the paths, one per line), so a
+// target knows before the drop that applications come: the Dock opens a gap for them
+pub const BUNDLE_MIME = "application/x-vos-bundle";
+
 // What a drag carries: start one with Connection.start_drag()
 pub class Drag {
     let mimes: vector<string>;

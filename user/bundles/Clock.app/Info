@@ -1,0 +1,5 @@
+name = Clock
+id = org.vos.clock
+exec = vclock
+icon = Resources/icon.vicon
+version = 1.0

@@ -1,0 +1,5 @@
+name = Settings
+id = org.vos.settings
+exec = vprefs
+icon = Resources/icon.vicon
+version = 1.0

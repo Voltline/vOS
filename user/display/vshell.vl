@@ -29,6 +29,7 @@ import i18n;
 import menu;
 import vicon;
 import theme;
+import bundle;
 
 extern "C" func waitpid(pid: i32, status: rawptr<i32>, options: i32) -> i32;
 extern "C" func sin(x: f64) -> f64;
@@ -335,6 +336,9 @@ class Shell {
     // A drag and drop over the Dock
     let drop_ok: bool;              // it offers text/uri-list
     let drop_idx: int;              // the icon it would open in, -1 for none
+    let drop_app: bool;             // it brings applications (display.BUNDLE_MIME)
+    let gap: Item;                  // the room made for them among the pinned icons, nil if none
+    let bundle_icons: map<string, string>;  // app id: the icon of the bundle a pinned item opens
     // Icons drawn once at the Dock's size and at the magnified size, by app id
     let icon_base: map<string, IconBitmap>;
     let font_cache: map<string, text.Font>;    // by face and pixel size: a Dock resize revisits sizes
@@ -488,7 +492,11 @@ class Shell {
             for word in parts[2].trim().split(" ") {
                 if (word.len() > 0) { command.push(word); }
             }
-            if (command.len() > 0) { this.pinned.push(this.new_item(parts[0].trim(), parts[1].trim(), command, true)); }
+            if (command.len() > 0) {
+                let item = this.new_item(parts[0].trim(), parts[1].trim(), command, true);
+                this.note_bundle(item);
+                this.pinned.push(item);
+            }
         }
     }
 
@@ -516,6 +524,13 @@ class Shell {
         let err = os.write_file(path, out);
         if (err != nil) { eprintln("vshell:", err); return; }
         if (settings.load(home)["dock"] != path) { run_vsettings(["vsettings", "set", "dock", path]); }
+    }
+
+    // An item that opens an application bundle (vopen Name.app) shows the bundle's own icon
+    func note_bundle(item: Item) {
+        if (item.command.len() != 2 || item.command[0] != "vopen" || !bundle.is_bundle(item.command[1])) { return; }
+        let b, err = bundle.load(item.command[1]);
+        if (err == nil && b.icon.len() > 0) { this.bundle_icons[item.app_id] = b.icon; }
     }
 
     func label_of(app: string) -> string {
@@ -683,7 +698,7 @@ class Shell {
         let bottom = f64(this.d_headroom() + this.d_plate_h());
         for (let i = 0; i < this.items.len(); i += 1) {
             let it = this.items[i];
-            if (it.removing || (this.dragging && it == this.drag_item)) { continue; }
+            if (it.removing || it == this.gap || (this.dragging && it == this.drag_item)) { continue; }
             if (x >= it.lx && x < it.lx + it.ls && y >= base - it.ls && y < bottom) { return i; }
         }
         return -1;
@@ -1169,6 +1184,10 @@ class Shell {
         this.dock_hover_c = c;
         this.dock_hover_y = fy;
         this.update_dock_targets();
+        if (this.drop_app) {
+            this.move_gap(c + f64(this.win_w) * 0.5);
+            return proto.DND_COPY;
+        }
         let i = -1;
         if (this.drop_ok) { i = this.item_at(c + f64(this.win_w) * 0.5, fy); }
         if (i != this.drop_idx) { this.drop_idx = i; this.dock_dirty = true; }
@@ -1176,7 +1195,84 @@ class Shell {
         return 0;
     }
 
+    // Applications dragged over the Dock: the pinned icons part where they would go, at x (the
+    // window's points), as the room for an icon grows there
+    func move_gap(x: f64) {
+        let others: vector<Item> = [];
+        for it in this.pinned { if (it != this.gap) { others.push(it); } }
+        let at = 0;
+        for (let i = 0; i < others.len(); i += 1) {
+            let it = others[i];
+            if (it.removing) { continue; }
+            if (it.lx + it.ls * 0.5 < x) { at = i + 1; }
+        }
+        if (this.gap == nil) {
+            this.gap = this.new_item(" gap", "", [], true);
+            this.gap.presence.value = 0.0;
+            this.gap.presence.settled = false;
+            this.gap.presence.set_target(1.0);
+            this.gap.fade.value = 0.0;
+            this.gap.fade.set_target(0.0);
+        } else if (this.pinned_index(this.gap) == at) {
+            return;
+        }
+        others.insert(at, this.gap);
+        this.pinned = others;
+        let _ = this.update_items();
+        this.update_dock_targets();
+        this.dock_dirty = true;
+    }
+
+    // The room closes again (the drag went away)
+    func close_gap() {
+        if (this.gap == nil) { return; }
+        this.gap.removing = true;
+        this.gap.presence.set_target(0.0);
+        this.gap = nil;
+        this.dock_dirty = true;
+    }
+
+    // Applications let go over the Dock take the room made for them, each pinned once
+    func drop_apps(data: string) -> bool {
+        let added = false;
+        for line in data.split("\n") {
+            let path = line.trim();
+            if (path.len() == 0 || !bundle.is_bundle(path)) { continue; }
+            let b, err = bundle.load(path);
+            if (err != nil) { eprintln("vshell:", err); continue; }
+            let app = bundle.app_id(b);
+            let known = false;
+            for it in this.pinned { if (!it.removing && it != this.gap && it.app_id == app) { known = true; } }
+            if (known) { continue; }
+            let item = this.gap;
+            if (item == nil) {
+                item = this.new_item(app, b.name, [], true);
+                this.pinned.push(item);
+            }
+            this.gap = nil;
+            item.app_id = app;
+            item.label = b.name;
+            item.command = ["vopen", b.path];
+            item.fade.set_target(1.0);
+            item.presence.set_target(1.0);
+            this.note_bundle(item);
+            this.icon_base.erase(app);
+            this.icon_mag.erase(app);
+            added = true;
+        }
+        this.close_gap();
+        let _ = this.update_items();
+        if (added) { this.save_dock(); }
+        return added;
+    }
+
+    func drop_mime() -> string {
+        if (this.drop_app) { return display.BUNDLE_MIME; }
+        return "text/uri-list";
+    }
+
     func drop_leave() {
+        this.close_gap();
         this.drop_idx = -1;
         this.dock_hovering = false;
         this.update_dock_targets();
@@ -1184,6 +1280,12 @@ class Shell {
     }
 
     func drop(x: int, y: int, mime: string, data: string) -> bool {
+        if (this.drop_app && mime == display.BUNDLE_MIME) {
+            let _ = this.drop_over(x, y);
+            let ok = this.drop_apps(data);
+            this.drop_leave();
+            return ok;
+        }
         let a = this.drop_over(x, y);
         let i = this.drop_idx;
         this.drop_leave();
@@ -1873,7 +1975,9 @@ class Shell {
         // A .vicon when there is one (the program's own, else the generic app icon), drawn a
         // little larger than the square so its tile, which leaves room for a shadow, fills
         // about as much of it as the old artwork did
-        let path = vicon.find(app, "");
+        let own = "";
+        if (this.bundle_icons.contains(app)) { own = this.bundle_icons[app]; }
+        let path = vicon.find(app, own);
         let ic: vicon.Icon = nil;
         if (path.len() > 0) { ic = this.vicons.icon(path); }
         if (ic != nil) {
@@ -2197,14 +2301,16 @@ class Shell {
                     case DragEnter(w, x, y, _, _, _, mimes) {
                         if (w != this.dock.id) { continue; }
                         this.drop_ok = false;
+                        this.drop_app = false;
                         for m in mimes.split("\n") {
                             if (m.trim() == "text/uri-list") { this.drop_ok = true; }
+                            if (m.trim() == display.BUNDLE_MIME) { this.drop_app = true; }
                         }
-                        let _ = this.conn.drag_accept(w, "text/uri-list", this.drop_over(x, y));
+                        let _ = this.conn.drag_accept(w, this.drop_mime(), this.drop_over(x, y));
                     }
                     case DragMotion(w, x, y, _) {
                         if (w != this.dock.id) { continue; }
-                        let _ = this.conn.drag_accept(w, "text/uri-list", this.drop_over(x, y));
+                        let _ = this.conn.drag_accept(w, this.drop_mime(), this.drop_over(x, y));
                     }
                     case DragLeave(w) {
                         if (w == this.dock.id) { this.drop_leave(); }

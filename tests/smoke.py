@@ -1116,6 +1116,59 @@ def sdl_window_input(_port: int) -> str:
     return ""
 
 
+def dock_icons() -> int:
+    """The icons in the default Dock: /etc/vos/dock.conf's eleven, and Betterfly's when the image
+    has it (built for the betterfly group); VOS_DOCK_ICONS says otherwise."""
+    if os.environ.get("VOS_DOCK_ICONS"):
+        return int(os.environ["VOS_DOCK_ICONS"])
+    return 11 + ("betterfly" in sys.argv[3:])
+
+
+def dock_icon(i: int) -> tuple:
+    """The centre of the Dock's icon i, counted from 0, in screen pixels."""
+    n = dock_icons()
+    width = 2 * 16 + n * 52 + (n - 1) * 13
+    return ((1280 - width) // 2 + 16 + i * 65 + 26, 800 - 84 + 11 + 26)
+
+
+def launchpad_check(_port: int) -> str:
+    """The Launchpad: over the whole screen it dims the desktop and shows the applications with
+    white names; Activity Monitor, the first, dragged onto the Dock between Files and Launchpad is
+    pinned there; Escape closes it. With VOS_SMOKE_SHOTS set, kept as launchpad.ppm."""
+    def names(at):
+        # The first row's names, right of where vclock's window (white dial) stands
+        return sum(at(x, y) == "ffffff" for x in range(280, 1160) for y in range(286, 306))
+    at = _screen_until(lambda at: names(at) > 100)
+    shown = names(at)
+    keep = os.environ.get("VOS_SMOKE_SHOTS")
+    if keep and shown > 100:
+        shutil.copy(os.path.join(os.path.dirname(QMP_PATH), "ws.ppm"), os.path.join(keep, "launchpad.ppm"))
+    # Its first icon: the grid of 146-point cells starts at 129, 187 on a 1280x800 screen
+    first = (129 + 73, 187 + 4 + 45)
+    fx, fy = dock_icon(0)
+    target = (fx + 33, fy)
+    moves = [_pointer(first[0] + (target[0] - first[0]) * i // 24, first[1] + (target[1] - first[1]) * i // 24)
+             for i in range(1, 25)]
+    for cmd in [_pointer(*first), _button(True), *moves]:
+        qmp(cmd)
+        time.sleep(0.05)
+    time.sleep(0.8)     # the Dock makes room
+    if keep:
+        _screen_until(lambda at: True)
+        shutil.copy(os.path.join(os.path.dirname(QMP_PATH), "ws.ppm"), os.path.join(keep, "dockgap.ppm"))
+    qmp(_button(False))
+    time.sleep(1.5)
+    if keep:
+        _screen_until(lambda at: True)
+        shutil.copy(os.path.join(os.path.dirname(QMP_PATH), "ws.ppm"), os.path.join(keep, "dockadded.ppm"))
+    _chord("esc")
+    at = _screen_until(lambda at: names(at) < 10)
+    state = ("shown" if shown > 100 else f"none:{shown}") + "," + ("closed" if names(at) < 10 else f"open:{names(at)}")
+    return (f"echo LAUNCHPAD={state}; echo DOCKADD=$(grep -c '^vmon|Activity Monitor|vopen /Applications/Monitor.app$' "
+            f"$HOME/.config/vos/dock.conf)$(grep -v '^#' $HOME/.config/vos/dock.conf | head -2 | cut -d'|' -f1 | tr '\\n' ,); "
+            f"rm -f $HOME/.config/vos/dock.conf; vsettings set dock /etc/vos/dock.conf >/dev/null; kill %1; wait; echo WSEND\n")
+
+
 def dock_check(_port: int) -> str:
     """The desktop shell: the Dock's Clock icon starts vclock; the yellow title bar button minimizes
     its window, and the Dock shows it again."""
@@ -1123,9 +1176,9 @@ def dock_check(_port: int) -> str:
 
     def count(at):
         return sum(at(x, y) == face for x in range(0, 1280, 4) for y in range(26, 720, 4))
-    # Ten pinned icons of 52 pt with gaps of 13 and side padding of 16, centred in 1280x800:
-    # dock_w = 2*16 + 10*52 + 9*13 = 669, dock_x = 305, visible_h = 84, pad_top = 11; Clock is #3
-    icon = (305 + 16 + 2 * 65 + 26, 800 - 84 + 11 + 26)
+    # The pinned icons of 52 pt with gaps of 13 and side padding of 16, centred in 1280x800;
+    # visible_h = 84, pad_top = 11; Clock is the fourth (after Files, Launchpad and Terminal)
+    icon = dock_icon(3)
     time.sleep(1)           # The Dock's first frame reaches the screen
     qmp(_pointer(*icon))
     time.sleep(0.2)
@@ -1236,7 +1289,7 @@ def notification_check(_port: int) -> str:
     at = _screen_until(lambda at: tile(at) == 0)
     state += ",centre" if listed else ",nocentre"
     state += ",closed" if tile(at) == 0 else ",open"
-    return f"echo BANNER={state}; kill %1; wait; echo WSEND\n"
+    return f"echo BANNER={state}; vlaunchpad &\n"
 
 
 def im_check(_port: int) -> str:
@@ -1372,6 +1425,7 @@ GUI_COMMANDS = [
     ("vshell: ready", dock_check),
     ("WS MEMORY-LOW sent", memory_alert),
     ("NOTESENT", notification_check),
+    ("vlaunchpad: ready", launchpad_check),
     # dock_check stopped the window server: a fresh one for Visor's example
     (PROMPT, "vdisplay & sleep 2; visor_hello --test; echo VISOR=$((42+$?)); visor_kitdemo --test; visor_todo --test; vprefs --test; kill %1; wait\n"),
     ("visor_kitdemo: ready", kit_shot),
@@ -1407,7 +1461,7 @@ GUI_REQUIRED = ["DISPLAY_TRACED", "[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[T
                 "SDL driver=vosdisplay window=400x300 display=1280x800", "SDLWIN=42",
                 "INFO: Video driver: vosdisplay", "GREETER=2vos", "SESSION_IM=4", "SESSION_IM_LEFT=0", "vshell: ready", "vclock: ready", "DOCK=minimized,restored", "MENU=opened,closed",
                 "vshell: memory alert 2 sleep", "MEMALERT=closed,gone",
-                "vshell: notification from Smoke: Build finished", "BANNER=shown,gone,centre,closed",
+                "vshell: notification from Smoke: Build finished", "BANNER=shown,gone,centre,closed", "LAUNCHPAD=shown,closed", "DOCKADD=1vfiles,vmon,",
                 "visor_hello: ready", "VISOR=42", "visor_kitdemo: vos, Wi-Fi off, volume 60%, saved 0", "KITSHOT=ok", "visor_todo: 2 items (milk, eggs), 1 done, draft ''", "TODOSHOT=ok", "vprefs: 14 panes, built true, 'scroll' finds 2, current password 'abc'", "PREFSSHOT=ok",
                 "imdemo: bound", "IMTEST READY", "imdemo: activate imtest purpose 0", "imdemo: cursor", "IMTEST PREEDIT nihao",
                 "imdemo: candidates", "IMTEST COMMIT U+4F60 U+597D", "IMTEST COMMIT U+65F6", "IMTEST KEY 28",
@@ -1738,7 +1792,8 @@ BETTERFLY_COMMANDS = [
     ("BFSHOT dark", betterfly_shot("dark")),
     ("BFSHOT sheet", betterfly_shot("sheet")),
     ("BFSHOT settings", betterfly_shot("settings")),
-    ("BFSHOT login", betterfly_shot("login", then="kill %3 %2 %1; wait; echo BFEND\n")),
+    ("BFSHOT login", betterfly_shot("login")),
+    ("BFSHOT signup", betterfly_shot("signup", then="kill %3 %2 %1; wait; echo BFEND\n")),
     ("BFEND", "exit\n"),
 ]
 BETTERFLY_REQUIRED = ["[TEST] bf2_client: PASS", "[TEST] betterfly session: PASS", "[TEST] betterfly channels: PASS",

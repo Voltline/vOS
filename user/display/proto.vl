@@ -135,6 +135,8 @@ pub const ROLE_NOTIFICATION = 6; // a notification banner over the windows, plac
                                  // stand out past the right edge, to slide in); never takes the keyboard
 pub const ROLE_CANDIDATE = 7;   // the input method's candidates, over everything, placed with WINDOW_MOVE by
                                 // the text cursor; never takes the keyboard
+pub const ROLE_LAUNCHPAD = 8;   // the whole screen, over the windows and the menu bar but under the Dock
+                                // and menus; blurred behind like the Dock, takes the keyboard
 
 // Cursor shapes
 pub const CURSOR_ARROW = 0;

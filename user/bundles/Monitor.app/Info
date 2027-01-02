@@ -1,0 +1,5 @@
+name = Activity Monitor
+id = org.vos.monitor
+exec = vmon
+icon = Resources/icon.vicon
+version = 1.0

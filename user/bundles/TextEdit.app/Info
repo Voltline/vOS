@@ -1,0 +1,5 @@
+name = TextEdit
+id = org.vos.textedit
+exec = vedit
+icon = Resources/icon.vicon
+version = 1.0

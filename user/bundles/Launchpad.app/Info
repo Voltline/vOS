@@ -1,0 +1,5 @@
+name = Launchpad
+id = org.vos.launchpad
+exec = vlaunchpad
+icon = Resources/icon.vicon
+version = 1.0

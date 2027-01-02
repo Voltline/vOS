@@ -1,0 +1,5 @@
+name = Preview
+id = org.vos.preview
+exec = vview
+icon = Resources/icon.vicon
+version = 1.0

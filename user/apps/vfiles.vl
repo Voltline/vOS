@@ -265,6 +265,14 @@ func free_name(dir: string, name: string) -> string {
     return dest;
 }
 
+// The name an item shows: an application bundle goes by its name without ".app", as on macOS
+func shown_name(e: Entry) -> string {
+    if (e.is_dir && e.name.len() > 4 && e.name.substr(e.name.len() - 4, 4) == ".app" && bundle.is_bundle(e.path)) {
+        return e.name.substr(0, e.name.len() - 4);
+    }
+    return e.name;
+}
+
 class Favorite {
     let label: string;
     let path: string;
@@ -873,7 +881,7 @@ class FileManager {
         let c = new paint.Canvas(w * k, h * k);
         c.scale = k;
         this.draw_entry_icon(c, e, (w - 44) / 2, 4, 44, 38, 6.0);
-        let lbl = trunc_text(c, this.small, e.name, w - 14);
+        let lbl = trunc_text(c, this.small, shown_name(e), w - 14);
         let tw = c.text_width(this.small, lbl);
         let tx = (w - tw) / 2;
         c.round_rect(tx - 5, 50, tw + 10, 18, theme.CAPSULE, COL_ACCENT, 255);
@@ -882,6 +890,8 @@ class FileManager {
             .offer("text/uri-list", display.uri_list([e.path]))
             .offer("text/plain;charset=utf-8", e.path)
             .with_icon(c.px, w * k, h * k, w * k / 2, 24 * k);
+        // An application: the Dock makes room for it (the type says so before the drop does)
+        if (e.is_dir && bundle.is_bundle(e.path)) { let _ = drag.offer(display.BUNDLE_MIME, e.path); }
         // Sandboxed targets cannot open paths: the first file goes along as a descriptor
         let file: os.File = nil;
         if (!e.is_dir) {
@@ -1205,7 +1215,7 @@ class FileManager {
                 this.draw_entry_icon(c, e, cx + 14, row_y + 5, 16, 15, 2.5);
                 let ty = row_y + (ROW_H - c.line_height(this.sans)) / 2;
                 let name_max = imax(40, size_x - (cx + 38) - 8);
-                let nm = trunc_text(c, this.sans, e.name, name_max);
+                let nm = trunc_text(c, this.sans, shown_name(e), name_max);
                 let _ = c.text(this.sans, cx + 38, ty, fg, 255, nm);
                 let sz_txt = "--";
                 if (!e.is_dir) { sz_txt = fmt_size(e.size); }
@@ -1259,7 +1269,7 @@ class FileManager {
                 c.round_rect(cell_x + 4, cell_y + 2, ICON_CELL_W - 8, ICON_CELL_H - 6, theme.CORNER_INNER, COL_ACCENT_SOFT, 255);
             }
             this.draw_entry_icon(c, e, cell_x + (ICON_CELL_W - 44) / 2, cell_y + 10, 44, 38, 6.0);
-            let lbl = trunc_text(c, this.small, e.name, ICON_CELL_W - 12);
+            let lbl = trunc_text(c, this.small, shown_name(e), ICON_CELL_W - 12);
             let tw = c.text_width(this.small, lbl);
             let tx = cell_x + (ICON_CELL_W - tw) / 2;
             let fg = COL_TEXT;
@@ -1351,7 +1361,7 @@ class FileManager {
         } else if (this.selected >= 0 && this.selected < this.entries.len()) {
             let e = this.entries[this.selected];
             this.draw_entry_icon(c, e, cx + (cw - 88) / 2, body_y + (body_h - 88) / 2 - 12, 88, 76, 10.0);
-            let nm = trunc_text(c, this.bold, e.name, body_w);
+            let nm = trunc_text(c, this.bold, shown_name(e), body_w);
             let nw = c.text_width(this.bold, nm);
             let _ = c.text(this.bold, cx + (cw - nw) / 2, body_y + (body_h - 88) / 2 + 80, COL_TEXT, 255, nm);
         }
@@ -1660,6 +1670,7 @@ func start() -> error {
     fm.mono = try text.open(text.MONO, 12 * k);
     fm.favorites = [
         new Favorite(tr.t("Home"), home),
+        new Favorite(tr.t("Applications"), "/Applications"),
         new Favorite(tr.t("Root"), "/"),
         new Favorite(tr.t("Temp"), "/tmp"),
         new Favorite(tr.t("Config"), "/etc"),

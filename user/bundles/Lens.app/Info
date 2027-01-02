@@ -1,4 +1,5 @@
 name = Glass Lens
 id = org.vos.lens
 exec = vlens
+icon = Resources/icon.vicon
 version = 1.0

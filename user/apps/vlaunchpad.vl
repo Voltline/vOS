@@ -1,0 +1,532 @@
+// vlaunchpad: every application at a glance, over the whole screen.
+//
+// A ROLE_LAUNCHPAD window: the window server blurs what is behind it and keeps the Dock over
+// it. The applications of /Applications and ~/Applications (bundle.scan()) stand in a grid of
+// pages; typing searches them. A click starts one, a click on the bare background, Escape or
+// another window taking the keyboard closes the Launchpad, and an icon dragged out goes to the
+// Dock like one dragged from Files. Started again while it is open, it closes the open one.
+//
+//     vlaunchpad
+
+import os;
+import sys;
+import std;
+import display;
+import proto;
+import text;
+import paint;
+import vicon;
+import vector;
+import bundle;
+import settings;
+import i18n;
+import visor.core as vc;
+
+extern "C" func exp(x: f64) -> f64;
+extern "C" func fabs(x: f64) -> f64;
+
+const COLS = 7;
+const MAX_ROWS = 5;
+const FIELD_W = 240;
+const FIELD_H = 30;
+const DOCK_ROOM = 118;      // points kept clear above the bottom for the Dock
+const DIM = u32(0x50000000);    // the shade over the blurred backdrop (premultiplied)
+const LABEL = u32(0xffffff);
+
+const KEY_ESCAPE = 1;
+const KEY_BACKSPACE = 14;
+const KEY_ENTER = 28;
+const KEY_LEFT = 105;
+const KEY_RIGHT = 106;
+const KEY_PAGE_UP = 104;
+const KEY_PAGE_DOWN = 109;
+
+func imax(a: int, b: int) -> int { if (a > b) { return a; } return b; }
+func imin(a: int, b: int) -> int { if (a < b) { return a; } return b; }
+func iabs(a: int) -> int { if (a < 0) { return -a; } return a; }
+func fmin(a: f64, b: f64) -> f64 { if (a < b) { return a; } return b; }
+
+class App {
+    let b: bundle.Bundle;
+    let name: string;       // as shown, in the user's language
+    let icon: string;       // the .vicon file, "" for none
+}
+
+class Launchpad implements vc.Content {
+    let app: vc.App;
+    let win: vc.Window;
+    let tr: i18n.Catalog;
+    let apps: vector<App>;
+    let shown: vector<App>;     // the apps the search leaves
+    let query: string;
+    let preedit: string;
+    let vicons: vicon.Cache;
+    let icons: map<string, vector<u32>>;    // by icon file, at icon_px
+    let icon_px: int;
+    let label_font: text.Font;
+    let field_font: text.Font;
+    // The grid, in points
+    let rows: int;
+    let cell_w: int;
+    let cell_h: int;
+    let icon: int;
+    let grid_x: int;
+    let grid_y: int;
+    let dots_y: int;
+    let field_x: int;
+    let field_y: int;
+    // Pages: the one chosen, and where the grid is drawn (slides between pages)
+    let page: int;
+    let pos: f64;
+    let appear: f64;        // 0 .. 1 as the grid fades in
+    let ticking: bool;
+    let last_ns: int;
+    // The pointer
+    let pressed: int;       // the icon pressed, -1 for none, -2 for the background
+    let press_x: int;
+    let press_y: int;
+    let dragged: bool;      // the press became a drag (out of the window, or a swipe)
+    let hover: int;
+    let scroll_ns: int;     // when the last scroll turned the page
+    let was_focused: bool;
+    let ready: bool;        // said so once the grid has faded in
+
+    func per_page() -> int { return COLS * this.rows; }
+
+    func pages() -> int {
+        let n = this.shown.len();
+        if (n == 0) { return 1; }
+        return (n + this.per_page() - 1) / this.per_page();
+    }
+
+    func load_apps() {
+        this.apps = [];
+        for b in bundle.scan() {
+            if (bundle.app_id(b) == "vlaunchpad") { continue; }
+            let a = new App();
+            a.b = b;
+            a.name = this.tr.t(b.name);
+            a.icon = vicon.find(bundle.app_id(b), b.icon);
+            this.apps.push(a);
+        }
+        // By name, as the user reads them
+        for (let i = 1; i < this.apps.len(); i += 1) {
+            let j = i;
+            while (j > 0 && this.apps[j - 1].name.to_lower() > this.apps[j].name.to_lower()) {
+                let t = this.apps[j];
+                this.apps[j] = this.apps[j - 1];
+                this.apps[j - 1] = t;
+                j -= 1;
+            }
+        }
+        this.filter();
+    }
+
+    func filter() {
+        this.shown = [];
+        let q = this.query.to_lower();
+        for a in this.apps {
+            if (q.len() == 0 || a.name.to_lower().contains(q) || a.b.name.to_lower().contains(q)) { this.shown.push(a); }
+        }
+        this.page = 0;
+        this.pos = 0.0;
+        this.win.invalidate_all();
+    }
+
+    func place() {
+        let w = this.win.width;
+        let h = this.win.height;
+        this.field_x = (w - FIELD_W) / 2;
+        this.field_y = imax(36, h / 14);
+        let top = this.field_y + FIELD_H + 36;
+        let bottom = h - DOCK_ROOM - 28;
+        this.cell_w = imin(150, w * 80 / 100 / COLS);
+        this.icon = imax(48, imin(96, this.cell_w * 62 / 100));
+        this.cell_h = this.icon + 44;
+        this.rows = imax(1, imin(MAX_ROWS, (bottom - top) / this.cell_h));
+        this.icon = imax(40, imin(this.icon, (bottom - top) / this.rows - 44));
+        this.cell_h = this.icon + 44;
+        this.grid_x = (w - this.cell_w * COLS) / 2;
+        this.grid_y = top + imax(0, (bottom - top - this.cell_h * this.rows) / 2);
+        this.dots_y = bottom + 14;
+        let k = this.win.scale;
+        if (this.icon * k != this.icon_px) {
+            this.icon_px = this.icon * k;
+            this.icons = map<string, vector<u32>>();
+        }
+    }
+
+    // The icon's pixels at the grid's size, drawn once
+    func icon_pixels(path: string) -> vector<u32> {
+        if (this.icons.contains(path)) { return this.icons[path]; }
+        let s = this.icon_px;
+        let px = vector<u32>(s * s, u32(0));
+        let ic: vicon.Icon = nil;
+        if (path.len() > 0) { ic = this.vicons.icon(path); }
+        if (ic != nil) {
+            // As the Dock draws them: the tile leaves room for its shadow
+            let side = f64(s) / 0.88;
+            let off = (side - f64(s)) / 2.0;
+            ic.draw(px, s, s, -off, -off * 0.6, side, false);
+        }
+        this.icons[path] = px;
+        return px;
+    }
+
+    // The top left of slot i of a page, in points, with the page at `page`
+    func slot(i: int, page: int) -> (int, int) {
+        let at = i % this.per_page();
+        let x = this.grid_x + (at % COLS) * this.cell_w + int((f64(page) - this.pos) * f64(this.win.width));
+        let y = this.grid_y + (at / COLS) * this.cell_h;
+        return x, y;
+    }
+
+    // The app whose icon or name is at x, y on the page shown, -1 for none
+    func app_at(x: int, y: int) -> int {
+        let first = this.page * this.per_page();
+        for (let i = first; i < imin(this.shown.len(), first + this.per_page()); i += 1) {
+            let sx, sy = this.slot(i, this.page);
+            let ix = sx + (this.cell_w - this.icon) / 2;
+            if (x >= ix - 6 && x < ix + this.icon + 6 && y >= sy && y < sy + this.cell_h - 8) { return i; }
+        }
+        return -1;
+    }
+
+    func go(page: int) {
+        let p = imax(0, imin(this.pages() - 1, page));
+        if (p == this.page) { return; }
+        this.page = p;
+        this.animate();
+    }
+
+    func animate() {
+        if (this.ticking) { return; }
+        this.ticking = true;
+        this.last_ns = sys.monotonic_ns();
+        let lp = this;
+        this.app.on_frame(func() -> bool { return lp.tick(); });
+    }
+
+    func tick() -> bool {
+        let now = sys.monotonic_ns();
+        let dt = f64(now - this.last_ns) / 1000000000.0;
+        this.last_ns = now;
+        if (dt > 0.05) { dt = 0.05; }
+        // A critically damped glide to the page, and the fade in
+        let t = f64(this.page);
+        let a = 1.0 - exp(-dt * 14.0);
+        this.pos += (t - this.pos) * a;
+        if (fabs(t - this.pos) < 0.002) { this.pos = t; }
+        this.appear = fmin(1.0, this.appear + dt / 0.18);
+        this.win.invalidate_all();
+        let more = this.pos != t || this.appear < 1.0;
+        if (!more && !this.ready) {
+            this.ready = true;
+            println("vlaunchpad: ready,", this.shown.len(), "apps");
+        }
+        if (!more) { this.ticking = false; }
+        return more;
+    }
+
+    func launch(i: int) {
+        if (i < 0 || i >= this.shown.len()) { return; }
+        let err = bundle.launch(this.shown[i].b, vector<string>());
+        if (err != nil) { eprintln("vlaunchpad:", err); }
+        this.close();
+    }
+
+    func close() { this.app.quit(); }
+
+    // An icon pulled away: it goes along as an application bundle, for the Dock
+    func start_drag(i: int) {
+        let a = this.shown[i];
+        let k = this.win.scale;
+        let s = this.icon_px;
+        let drag = new display.Drag(proto.DND_COPY)
+            .offer(display.BUNDLE_MIME, a.b.path)
+            .offer("text/uri-list", display.uri_list([a.b.path]))
+            .with_icon(this.icon_pixels(a.icon), s, s, s / 2, s / 2);
+        let err = this.app.conn.start_drag(this.win.dw, drag);
+        if (err != nil) { eprintln("vlaunchpad:", err); }
+    }
+
+    // ---- vc.Content ----
+
+    func prepare() { }
+
+    func draw(c: paint.Canvas, dirty: vc.Rect) {
+        let k = c.scale;
+        // The shade over the server's blur, in the dirty part only
+        let x0 = imax(0, dirty.x * k);
+        let y0 = imax(0, dirty.y * k);
+        let x1 = imin(c.w, (dirty.x + dirty.w) * k);
+        let y1 = imin(c.h, (dirty.y + dirty.h) * k);
+        for (let y = y0; y < y1; y += 1) {
+            let row = y * c.w;
+            for (let x = x0; x < x1; x += 1) { c.px[row + x] = DIM; }
+        }
+        let fade = int(this.appear * 256.0);
+        // The search field: a capsule, the glass a little lighter
+        let fx = this.field_x;
+        let fy = this.field_y;
+        c.round_rect(fx, fy, FIELD_W, FIELD_H, f64(FIELD_H) / 2.0, u32(0xffffff), 46);
+        let sym = this.vicons.symbol("search", 14 * k, u32(0xe0ffffff));
+        let text_x = fx + 12;
+        if (sym.len() > 0) {
+            vector.compose(c.px, c.w, c.h, sym, 14 * k, 14 * k, (fx + 11) * k, (fy + (FIELD_H - 14) / 2) * k, 256);
+            text_x = fx + 31;
+        }
+        let ty = fy + (FIELD_H - c.line_height(this.field_font)) / 2;
+        if (this.query.len() == 0 && this.preedit.len() == 0) {
+            let _ = c.text(this.field_font, text_x, ty, LABEL, 150, this.tr.t("Search"));
+        } else {
+            let end = c.text(this.field_font, text_x, ty, LABEL, 255, this.query);
+            if (this.preedit.len() > 0) {
+                let pe = c.text(this.field_font, end, ty, LABEL, 190, this.preedit);
+                c.fill(end, ty + c.line_height(this.field_font), pe - end, 1, u32(0xffffffff));
+                end = pe;
+            }
+            c.fill(end + 1, fy + 7, 1, FIELD_H - 14, u32(0xffffffff));
+        }
+        if (this.shown.len() == 0) {
+            let msg = this.tr.t("No Results");
+            let mw = c.text_width(this.label_font, msg);
+            let _ = c.text(this.label_font, (this.win.width - mw) / 2, this.grid_y + this.cell_h, LABEL, 200, msg);
+        }
+        // The grid: the pages next to the one shown may slide in
+        let pp = this.per_page();
+        for (let i = 0; i < this.shown.len(); i += 1) {
+            let pg = i / pp;
+            if (fabs(f64(pg) - this.pos) >= 1.0) { continue; }
+            let a = this.shown[i];
+            let sx, sy = this.slot(i, pg);
+            let ix = sx + (this.cell_w - this.icon) / 2;
+            let iy = sy + 4 + int((1.0 - this.appear) * 16.0);
+            let dim = fade;
+            if (i == this.pressed && !this.dragged) { dim = fade * 160 / 256; }
+            vector.compose(c.px, c.w, c.h, this.icon_pixels(a.icon), this.icon_px, this.icon_px, ix * k, iy * k, dim);
+            let name = this.fit(c, a.name, this.cell_w - 10);
+            let nw = c.text_width(this.label_font, name);
+            let _ = c.text(this.label_font, sx + (this.cell_w - nw) / 2, iy + this.icon + 7, LABEL, imin(255, fade), name);
+        }
+        // The page dots
+        let n = this.pages();
+        if (n > 1) {
+            let span = (n - 1) * 16;
+            let dx = (this.win.width - span) / 2;
+            for (let p = 0; p < n; p += 1) {
+                let al = 90;
+                if (p == this.page) { al = 240; }
+                c.disc(f64(dx + p * 16), f64(this.dots_y), 3.5, u32(0xffffff), al);
+            }
+        }
+    }
+
+    // s cut to fit w points, with an ellipsis
+    func fit(c: paint.Canvas, s: string, w: int) -> string {
+        if (c.text_width(this.label_font, s) <= w) { return s; }
+        let t = s;
+        while (t.len() > 0) {
+            // Drop one UTF-8 character
+            let n = t.len() - 1;
+            while (n > 0 && (int(t[n]) & 0xc0) == 0x80) { n -= 1; }
+            t = t.substr(0, n);
+            if (c.text_width(this.label_font, t + "…") <= w) { return t + "…"; }
+        }
+        return "…";
+    }
+
+    func handle(e: vc.Event) -> bool {
+        match e {
+            case Focus(f) {
+                // Another window took the keyboard (a program starting, a click elsewhere)
+                if (f) { this.was_focused = true; }
+                else if (this.was_focused) { this.close(); }
+            }
+            case PointerMove(x, y) {
+                if (this.pressed == -1) { return true; }
+                let dx = x - this.press_x;
+                let dy = y - this.press_y;
+                if (!this.dragged && dx * dx + dy * dy >= 36) {
+                    this.dragged = true;
+                    if (this.pressed >= 0) {
+                        this.start_drag(this.pressed);
+                        this.pressed = -1;
+                    }
+                    this.win.invalidate_all();
+                }
+                if (this.dragged && this.pressed == -2) {
+                    // A swipe on the background drags the pages along
+                    this.pos = f64(this.page) - f64(dx) / f64(this.win.width);
+                    this.win.invalidate_all();
+                }
+            }
+            case PointerDown(b, x, y) {
+                if (b != 1) { return true; }
+                this.pressed = this.app_at(x, y);
+                if (this.pressed < 0) { this.pressed = -2; }
+                // The dots turn the page
+                if (this.pressed == -2 && iabs(y - this.dots_y) <= 8 && this.pages() > 1) {
+                    let span = (this.pages() - 1) * 16;
+                    let p = (x - (this.win.width - span) / 2 + 8) / 16;
+                    if (p >= 0 && p < this.pages()) { this.go(p); this.pressed = -1; return true; }
+                }
+                // Presses on the search field stay there
+                if (x >= this.field_x && x < this.field_x + FIELD_W && y >= this.field_y && y < this.field_y + FIELD_H) {
+                    this.pressed = -1;
+                    return true;
+                }
+                this.press_x = x;
+                this.press_y = y;
+                this.dragged = false;
+                this.win.invalidate_all();
+            }
+            case PointerUp(b, x, y) {
+                if (b != 1) { return true; }
+                let p = this.pressed;
+                this.pressed = -1;
+                if (p == -2 && this.dragged) {
+                    let dx = x - this.press_x;
+                    let to = this.page;
+                    if (dx < -this.win.width / 10) { to += 1; }
+                    else if (dx > this.win.width / 10) { to -= 1; }
+                    this.page = imax(0, imin(this.pages() - 1, to));
+                    this.animate();
+                } else if (p == -2) {
+                    this.close();
+                } else if (p >= 0 && !this.dragged && this.app_at(x, y) == p) {
+                    this.launch(p);
+                }
+                this.win.invalidate_all();
+            }
+            case Scroll(dx, dy) {
+                let now = sys.monotonic_ns();
+                if (now - this.scroll_ns < 300000000) { return true; }
+                let d = dy;
+                if (d == 0) { d = dx; }
+                if (d > 0) { this.go(this.page + 1); this.scroll_ns = now; }
+                else if (d < 0) { this.go(this.page - 1); this.scroll_ns = now; }
+            }
+            case KeyDown(code, ch, mods) {
+                if (code == KEY_ESCAPE) {
+                    if (this.query.len() > 0) { this.query = ""; this.filter(); }
+                    else { this.close(); }
+                } else if (code == KEY_ENTER) {
+                    if (this.shown.len() > 0 && this.query.len() > 0) { this.launch(0); }
+                } else if (code == KEY_BACKSPACE) {
+                    if (this.query.len() > 0) {
+                        let n = this.query.len() - 1;
+                        while (n > 0 && (int(this.query[n]) & 0xc0) == 0x80) { n -= 1; }
+                        this.query = this.query.substr(0, n);
+                        this.filter();
+                    }
+                } else if (code == KEY_LEFT || code == KEY_PAGE_UP) {
+                    this.go(this.page - 1);
+                } else if (code == KEY_RIGHT || code == KEY_PAGE_DOWN) {
+                    this.go(this.page + 1);
+                } else if (ch >= 32 && ch != 127 && (mods & (vc.MOD_CTRL | vc.MOD_ALT)) == 0) {
+                    this.query += utf8(ch);
+                    this.filter();
+                }
+            }
+            case Preedit(t, _, _) {
+                this.preedit = t;
+                this.win.invalidate_all();
+            }
+            case CommitText(t) {
+                this.preedit = "";
+                this.query += t;
+                this.filter();
+            }
+            case Resize(_, _) {
+                this.place();
+                this.win.invalidate_all();
+            }
+            default { return false; }
+        }
+        return true;
+    }
+}
+
+func utf8(cp: int) -> string {
+    let b = vector<byte>();
+    if (cp < 0x80) { b.push(byte(cp)); }
+    else if (cp < 0x800) {
+        b.push(byte(0xc0 | (cp >> 6)));
+        b.push(byte(0x80 | (cp & 0x3f)));
+    } else if (cp < 0x10000) {
+        b.push(byte(0xe0 | (cp >> 12)));
+        b.push(byte(0x80 | ((cp >> 6) & 0x3f)));
+        b.push(byte(0x80 | (cp & 0x3f)));
+    } else {
+        b.push(byte(0xf0 | (cp >> 18)));
+        b.push(byte(0x80 | ((cp >> 12) & 0x3f)));
+        b.push(byte(0x80 | ((cp >> 6) & 0x3f)));
+        b.push(byte(0x80 | (cp & 0x3f)));
+    }
+    return string(b.span());
+}
+
+// One Launchpad at a time: started while one is open, it closes that one instead
+func toggle() -> bool {
+    let path = f"/tmp/.vlaunchpad-{os.uid()}";
+    let old, err = os.read_file(path);
+    if (err == nil) {
+        let pid, perr = parse_int(old.trim());
+        if (perr == nil && pid > 0 && pid != os.pid() && os.kill(pid, 0) == nil) {
+            let _ = os.kill(pid, 15);
+            let _ = os.remove(path);
+            return true;
+        }
+    }
+    let _ = os.write_file(path, f"{os.pid()}\n");
+    return false;
+}
+
+func main() -> int {
+    if (toggle()) { return 0; }
+    let app, err = vc.open();
+    if (err != nil) {
+        eprintln("vlaunchpad:", err);
+        return 1;
+    }
+    let conf = settings.load(os.env("HOME"));
+    let lp = new Launchpad();
+    lp.app = app;
+    lp.tr = i18n.for_language(i18n.language_of(conf));
+    lp.vicons = new vicon.Cache();
+    lp.pressed = -1;
+    lp.hover = -1;
+    let k = app.conn.scale;
+    let w = app.conn.width / k;
+    let h = app.conn.height / k;
+    let win, werr = app.window(w, h, "Launchpad", 0, lp);
+    if (werr != nil) {
+        eprintln("vlaunchpad:", werr);
+        return 1;
+    }
+    lp.win = win;
+    let _ = win.dw.set_role(proto.ROLE_LAUNCHPAD);
+    let _ = win.dw.set_app_id("vlaunchpad");
+    let _ = win.dw.set_alpha(true);
+    win.make_canvas();
+    let _ = win.dw.set_text_input(true, proto.TEXT_NORMAL);
+    let lf, le = app.font(text.SANS_MEDIUM, 12, k);
+    let ff, fe = app.font(text.SANS, 14, k);
+    if (le != nil || fe != nil) {
+        eprintln("vlaunchpad: no font");
+        return 1;
+    }
+    lp.label_font = lf;
+    lp.field_font = ff;
+    lp.place();
+    lp.load_apps();
+    lp.animate();
+    let rerr = app.run();
+    let _ = os.remove(f"/tmp/.vlaunchpad-{os.uid()}");
+    if (rerr != nil) {
+        eprintln("vlaunchpad:", rerr);
+        return 1;
+    }
+    return 0;
+}

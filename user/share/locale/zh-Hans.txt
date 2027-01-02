@@ -138,6 +138,17 @@ Calculator
 System Settings
 系统设置
 
+# Applications and the Launchpad
+
+Applications
+应用程序
+
+Launchpad
+启动台
+
+TextEdit
+文本编辑
+
 # The login window
 
 Logging in…

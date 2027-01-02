@@ -1617,7 +1617,7 @@ class Server {
             this.announce(win);
         } else if (r.opcode == proto.WINDOW_SET_ROLE) {
             let role = r.next_int();
-            if (r.bad || role < proto.ROLE_NORMAL || role > proto.ROLE_CANDIDATE) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad role"); return; }
+            if (r.bad || role < proto.ROLE_NORMAL || role > proto.ROLE_LAUNCHPAD) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad role"); return; }
             if (role == proto.ROLE_GREETER && c.uid != 0) { c.error(obj, proto.ERR_INVALID_REQUEST, "only root shows a greeter"); return; }
             if (win.mapped) { c.error(obj, proto.ERR_INVALID_REQUEST, "the role must be set before the window is shown"); return; }
             win.role = role;
@@ -1979,6 +1979,16 @@ class Server {
                         }
                     }
                     d.panels.insert(pos, win);
+                } else if (win.role == proto.ROLE_LAUNCHPAD) {
+                    // Over the menu bar, under the Dock, lenses, menus and the greeter
+                    let pos = d.panels.len();
+                    for (let i = 0; i < d.panels.len(); i += 1) {
+                        if (d.panels[i].role != proto.ROLE_MENU_BAR) {
+                            pos = i;
+                            break;
+                        }
+                    }
+                    d.panels.insert(pos, win);
                 } else {
                     d.panels.push(win);
                 }
@@ -1986,7 +1996,7 @@ class Server {
                 if (d == this.desk) {
                     this.update_work();
                     this.add_damage(win.bounds());
-                    if (win.role == proto.ROLE_GREETER || win.role == proto.ROLE_LENS) { this.set_focus(win); }
+                    if (win.role == proto.ROLE_GREETER || win.role == proto.ROLE_LENS || win.role == proto.ROLE_LAUNCHPAD) { this.set_focus(win); }
                 } else if (win.role == proto.ROLE_GREETER) {
                     d.focus = win;
                 }
@@ -2011,7 +2021,7 @@ class Server {
             // It may stand out past the right edge while it slides in or out
             win.x = max(0, min(win.x, this.width));
             win.y = max(0, min(win.y, max(0, this.height - win.height)));
-        } else if (win.role == proto.ROLE_MENU_BAR || win.role == proto.ROLE_GREETER) {
+        } else if (win.role == proto.ROLE_MENU_BAR || win.role == proto.ROLE_GREETER || win.role == proto.ROLE_LAUNCHPAD) {
             win.x = 0;
             win.y = 0;
         } else {
@@ -4518,7 +4528,8 @@ class Server {
     // through it.
     func panel_glass(p: Window) -> int {
         let lvl = this.glass_level;
-        if ((p.role == proto.ROLE_MENU || p.role == proto.ROLE_NOTIFICATION || p.role == proto.ROLE_CANDIDATE) && lvl > GLASS_FROSTED) {
+        if ((p.role == proto.ROLE_MENU || p.role == proto.ROLE_NOTIFICATION || p.role == proto.ROLE_CANDIDATE ||
+             p.role == proto.ROLE_LAUNCHPAD) && lvl > GLASS_FROSTED) {
             return GLASS_FROSTED;
         }
         return lvl;

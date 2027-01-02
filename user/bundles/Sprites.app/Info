@@ -1,0 +1,6 @@
+name = Sprites
+id = org.libsdl.testsprite2
+exec = testsprite2
+icon = Resources/icon.vicon
+version = 1.0
+args = --geometry 640x480

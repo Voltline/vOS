@@ -24,6 +24,7 @@ pub class Bundle {
     let exec: string;       // absolute path of the program
     let icon: string;       // absolute path of the icon image, or ""
     let version: string;
+    let args: vector<string>;   // the program always starts with these first (Info's args key)
 }
 
 pub func is_bundle(path: string) -> bool {
@@ -37,6 +38,7 @@ pub func load(path: string) -> (Bundle, error) {
     let text, err = os.read_file(p + "/Info");
     if (err != nil) { return nil, err; }
     let b = new Bundle();
+    b.args = vector<string>();
     b.path = p;
     for line in text.split("\n") {
         let l = line.trim();
@@ -50,6 +52,9 @@ pub func load(path: string) -> (Bundle, error) {
         else if (key == "exec") { b.exec = value; }
         else if (key == "icon") { b.icon = value; }
         else if (key == "version") { b.version = value; }
+        else if (key == "args") {
+            for w in value.split(" ") { if (w.len() > 0) { b.args.push(w); } }
+        }
     }
     if (b.exec.len() == 0 || b.exec.contains("/") || begins(b.exec, ".")) {
         return nil, error(f"{p}: Info names no program in bin/");
@@ -66,6 +71,12 @@ pub func load(path: string) -> (Bundle, error) {
         b.name = base.substr(0, base.len() - 4);
     }
     return b, nil;
+}
+
+// The program's name, which its windows' app id is: what the Dock matches them by
+pub func app_id(b: Bundle) -> string {
+    let parts = b.exec.split("/");
+    return parts[parts.len() - 1];
 }
 
 // Bundles in /Applications and ~/Applications, by name
@@ -89,6 +100,7 @@ pub func scan() -> vector<Bundle> {
 // Start the bundle's program with `args`, telling it where its bundle is
 pub func launch(b: Bundle, args: vector<string>) -> error {
     let command: vector<string> = [b.exec];
+    for a in b.args { command.push(a); }
     for a in args { command.push(a); }
     let err = os.set_env("VOS_BUNDLE", b.path);
     if (err != nil) { return err; }

@@ -1,0 +1,30 @@
+vicon 1
+# Launchpad: a grid of nine coloured dots, all of the apps at a glance
+tile #3a3f4a #1c1f26
+circle 312 312 74
+  fill linear 0 238 0 386 #ff6b5e #e0453a
+  shadow 0 6 10 #00000055
+circle 512 312 74
+  fill linear 0 238 0 386 #ffb340 #f08a1c
+  shadow 0 6 10 #00000055
+circle 712 312 74
+  fill linear 0 238 0 386 #ffd84a #f0b90f
+  shadow 0 6 10 #00000055
+circle 312 512 74
+  fill linear 0 438 0 586 #5bd46e #2fb04a
+  shadow 0 6 10 #00000055
+circle 512 512 74
+  fill linear 0 438 0 586 #3fc6d8 #1a9fb8
+  shadow 0 6 10 #00000055
+circle 712 512 74
+  fill linear 0 438 0 586 #4f8cff #2f66e0
+  shadow 0 6 10 #00000055
+circle 312 712 74
+  fill linear 0 638 0 786 #8f6bff #6a45e6
+  shadow 0 6 10 #00000055
+circle 512 712 74
+  fill linear 0 638 0 786 #ff6fb5 #e6468f
+  shadow 0 6 10 #00000055
+circle 712 712 74
+  fill linear 0 638 0 786 #b0b6c0 #8a919c
+  shadow 0 6 10 #00000055

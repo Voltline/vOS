@@ -1,0 +1,6 @@
+name = SDL Demo
+id = org.libsdl.demo
+exec = sdl_demo
+icon = Resources/icon.vicon
+version = 1.0
+args = --window 640x480
