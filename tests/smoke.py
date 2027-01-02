@@ -1137,14 +1137,14 @@ def launchpad_check(_port: int) -> str:
     pinned there; Escape closes it. With VOS_SMOKE_SHOTS set, kept as launchpad.ppm."""
     def names(at):
         # The first row's names, right of where vclock's window (white dial) stands
-        return sum(at(x, y) == "ffffff" for x in range(280, 1160) for y in range(286, 306))
+        return sum(at(x, y) == "ffffff" for x in range(280, 1160) for y in range(201, 221))
     at = _screen_until(lambda at: names(at) > 100)
     shown = names(at)
     keep = os.environ.get("VOS_SMOKE_SHOTS")
     if keep and shown > 100:
         shutil.copy(os.path.join(os.path.dirname(QMP_PATH), "ws.ppm"), os.path.join(keep, "launchpad.ppm"))
-    # Its first icon: the grid of 146-point cells starts at 129, 187 on a 1280x800 screen
-    first = (129 + 73, 187 + 4 + 45)
+    # Its first icon (80 points): the grid of 136-point cells starts at 164, 112 on a 1280x800 screen
+    first = (164 + 68, 112 + 4 + 40)
     fx, fy = dock_icon(0)
     target = (fx + 33, fy)
     moves = [_pointer(first[0] + (target[0] - first[0]) * i // 24, first[1] + (target[1] - first[1]) * i // 24)
@@ -1801,7 +1801,8 @@ BETTERFLY_REQUIRED = ["[TEST] bf2_client: PASS", "[TEST] betterfly session: PASS
                       "BFSHOT_CHAT=ok", "BFSHOT_LOGIN=ok"]
 
 # Memory for the groups that need more than the default (VOS_MEM still wins)
-GROUP_MEM = {"rustc": "2G"}
+# The groups that use memory up keep 512M: with more they take longer for nothing
+GROUP_MEM = {"rustc": "2G", "mm": "512M", "refault": "512M"}
 OPT_GROUPS = {
     "rustc": [(RUSTC_COMMANDS, RUSTC_REQUIRED)],
     "betterfly": [(BETTERFLY_COMMANDS, BETTERFLY_REQUIRED)],
@@ -2051,7 +2052,7 @@ def run_boot(kernel_elf: str, disk_img: str, commands: list, timeouts: tuple = (
                   "-icount", f"shift=auto,rr=record,rrfile={record}.rr", "-seed", "1"]
     argv = qemu_machine(bool(record)) + [
         "-smp", os.environ.get("VOS_SMP", "2"),  # Harts and memory can be varied per run
-        "-m", os.environ.get("VOS_MEM") or mem or "512M",
+        "-m", os.environ.get("VOS_MEM") or mem or "1G",
         *([] if gpu_3d else ["-nographic"]),
         "--no-reboot",
     ] + drive + [
@@ -2162,7 +2163,7 @@ def run_boot_and_kill(kernel_elf: str, disk_img: str, commands: list, marker: st
         py_http_port = probe3.getsockname()[1]
     argv = qemu_machine(False) + [
         "-smp", os.environ.get("VOS_SMP", "2"),
-        "-m", os.environ.get("VOS_MEM", "512M"),
+        "-m", os.environ.get("VOS_MEM", "1G"),
         "-nographic",
         "--no-reboot",
         "-drive", f"file={disk_img},format=raw,if=none,id=hd0",

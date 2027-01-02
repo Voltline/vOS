@@ -27,8 +27,8 @@ extern "C" func fabs(x: f64) -> f64;
 
 const COLS = 7;
 const MAX_ROWS = 5;
-const FIELD_W = 240;
-const FIELD_H = 30;
+const FIELD_W = 220;
+const FIELD_H = 28;
 const DOCK_ROOM = 118;      // points kept clear above the bottom for the Dock
 const DIM = u32(0x50000000);    // the shade over the blurred backdrop (premultiplied)
 const LABEL = u32(0xffffff);
@@ -133,22 +133,28 @@ class Launchpad implements vc.Content {
         this.win.invalidate_all();
     }
 
+    // The grid hangs from under the search field (it is not centred: a few apps stay near the
+    // top), in rows of 7, as many rows (at most 5) as fit above the page dots and the Dock. The
+    // icons follow the screen: a sixteenth of its width or a tenth of its height in points,
+    // whichever is less, so a HiDPI screen gets the same layout, drawn sharper; the names grow
+    // with them.
     func place() {
         let w = this.win.width;
         let h = this.win.height;
         this.field_x = (w - FIELD_W) / 2;
-        this.field_y = imax(36, h / 14);
-        let top = this.field_y + FIELD_H + 36;
-        let bottom = h - DOCK_ROOM - 28;
-        this.cell_w = imin(150, w * 80 / 100 / COLS);
-        this.icon = imax(48, imin(96, this.cell_w * 62 / 100));
-        this.cell_h = this.icon + 44;
+        this.field_y = imax(28, h * 44 / 800);
+        this.icon = imax(56, imin(128, imin(w / 16, h / 10)));
+        this.cell_w = imin(this.icon * 17 / 10, w / COLS);
+        let label = imax(12, imin(16, this.icon / 6));
+        let lf, le = this.app.font(text.SANS_MEDIUM, label, this.win.scale);
+        if (le == nil) { this.label_font = lf; }
+        this.cell_h = this.icon + 30 + label;
+        let top = this.field_y + FIELD_H + 40;
+        let bottom = h - DOCK_ROOM - 16;
         this.rows = imax(1, imin(MAX_ROWS, (bottom - top) / this.cell_h));
-        this.icon = imax(40, imin(this.icon, (bottom - top) / this.rows - 44));
-        this.cell_h = this.icon + 44;
         this.grid_x = (w - this.cell_w * COLS) / 2;
-        this.grid_y = top + imax(0, (bottom - top - this.cell_h * this.rows) / 2);
-        this.dots_y = bottom + 14;
+        this.grid_y = top;
+        this.dots_y = top + this.rows * this.cell_h + 12;
         let k = this.win.scale;
         if (this.icon * k != this.icon_px) {
             this.icon_px = this.icon * k;
@@ -511,15 +517,17 @@ func main() -> int {
     let _ = win.dw.set_alpha(true);
     win.make_canvas();
     let _ = win.dw.set_text_input(true, proto.TEXT_NORMAL);
-    let lf, le = app.font(text.SANS_MEDIUM, 12, k);
     let ff, fe = app.font(text.SANS, 14, k);
-    if (le != nil || fe != nil) {
+    if (fe != nil) {
         eprintln("vlaunchpad: no font");
         return 1;
     }
-    lp.label_font = lf;
     lp.field_font = ff;
     lp.place();
+    if (lp.label_font == nil) {
+        eprintln("vlaunchpad: no font");
+        return 1;
+    }
     lp.load_apps();
     lp.animate();
     let rerr = app.run();

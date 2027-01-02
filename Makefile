@@ -508,7 +508,8 @@ USER_ELFS := \
 SSH_PORT ?= 2222
 # Harts and memory for `make run`; the kernel supports up to 8 harts and uses up to 4 GiB.
 SMP ?= 2
-MEM ?= 512M
+# The desktop (frosted panels, full-screen Launchpad, fonts) wants more than 512M
+MEM ?= 1G
 QEMU_DEVICES := -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
                 -device virtio-blk-device,drive=hd0 \
                 -netdev user,id=net0,hostfwd=tcp:127.0.0.1:$(SSH_PORT)-:22 \
