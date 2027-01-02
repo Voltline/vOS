@@ -269,7 +269,12 @@ static void show_pid_status(struct text *t, struct process *p)
     size_t mapped;
     size_t resident;
     memory_usage(g, &mapped, &resident);
+    uint64_t minflt = 0, peak = 0;
+    if (g->mm) {
+        mm_fault_stats(g->mm, &minflt, &peak);
+    }
     put_field(t, "VmSize:\t", mapped * (PAGE_SIZE / 1024), " kB\n");
+    put_field(t, "VmHWM:\t", peak * (PAGE_SIZE / 1024), " kB\n"); // Peak of VmRSS, as getrusage's ru_maxrss
     put_field(t, "VmRSS:\t", resident * (PAGE_SIZE / 1024), " kB\n");
     put_field(t, "Threads:\t", (uint64_t)g->live, "\n");
     // This thread's (the main thread's under /proc/PID): see docs/qos.md

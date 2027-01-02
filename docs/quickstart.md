@@ -139,9 +139,17 @@ full sweep. Each address space tracks 16 regions of 64 pages for up to 250 ms.
 Short probes can inspect up to 512 extra entries to find alternatives. Full sweeps
 and explicit disk reclaim ignore protection.
 
+`echo refault_window_ms 1000 > /proc/vos/mm` changes how long a restored region stays
+protected (0 turns protection off, 10000 ms at most); `/proc/vos/mm` shows the current
+value. `swap_test mixed SECONDS [WINDOW_MS [FILE_PERCENT [BATCH_PERCENT]]]` runs a hot
+working set of a quarter of RAM beside a batch job and a file reader, with a swap file of
+half of RAM, and prints the hot set's round times and the swap-in counters for comparing
+windows. Measurements behind the 250 ms default are in Phase 29's item 6 results.
+
 ### Experimental object placement
 
 With a matching vLang compiler and runtime, build a program with
 `toolchain/vlang-vos --lifetime-placement app.vl -o app`. The native compiler
 accepts the same option. Compare against a build without the flag before enabling
 it for a workload. The hint can increase slack when object lifetimes are similar.
+`VmHWM` in `/proc/PID/status` is a process's peak resident memory, for such comparisons.
