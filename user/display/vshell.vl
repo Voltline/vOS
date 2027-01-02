@@ -30,6 +30,7 @@ import menu;
 import vicon;
 import theme;
 import bundle;
+import trash;
 
 extern "C" func waitpid(pid: i32, status: rawptr<i32>, options: i32) -> i32;
 extern "C" func sin(x: f64) -> f64;
@@ -52,6 +53,8 @@ const CTX_SHOW = 102;
 const CTX_KEEP = 103;
 const CTX_REMOVE = 104;
 const CTX_QUIT = 105;
+const CTX_EMPTY_TRASH = 130;
+const TRASH_ID = " trash";      // the Trash's Dock item (no program has a space in its id)
 const CTX_NEW_FOLDER = 201;
 const CTX_WALLPAPER = 202;
 const CTX_DISPLAY = 203;
@@ -122,6 +125,8 @@ const ALERT_BTN_H = 26;
 const ALERT_NONE = -1;
 const ALERT_CLOSE = 0;          // closes the program using the most memory
 const ALERT_DISMISS = 1;
+const ALERT_MEMORY = 0;         // the alert's kinds: memory runs low
+const ALERT_EMPTY_TRASH = 1;    // Empty Trash asks first
 const KEY_ESC = 1;              // evdev codes
 const KEY_ENTER = 28;
 
@@ -344,6 +349,11 @@ class Shell {
     let drop_idx: int;              // the icon it would open in, -1 for none
     let drop_app: bool;             // it brings applications (display.BUNDLE_MIME)
     let gap: Item;                  // the room made for them among the pinned icons, nil if none
+    let trash_item: Item;           // the Trash, last in the Dock after the separator
+    let trash_full: bool;
+    let trash_ms: i64;              // when the Trash was last looked at
+    let drop_trash: bool;           // a drag of files is over the Trash
+    let alert_kind: int;            // ALERT_MEMORY or ALERT_EMPTY_TRASH
     let bundle_icons: map<string, string>;  // app id: the icon of the bundle a pinned item opens
     // Icons drawn once at the Dock's size and at the magnified size, by app id
     let icon_base: map<string, IconBitmap>;
@@ -570,6 +580,11 @@ class Shell {
                 next.push(found);
             }
         }
+        if (this.trash_item == nil) {
+            this.trash_item = this.new_item(TRASH_ID, "Trash", ["vfiles", trash.dir(os.env("HOME"))], false);
+            this.trash_full = !trash.is_empty(os.env("HOME"));
+        }
+        next.push(this.trash_item);
         let same = next.len() == this.items.len();
         if (same) {
             for (let i = 0; i < next.len(); i += 1) {
@@ -729,7 +744,7 @@ class Shell {
     // Starts `command` for an item, bouncing its icon until a window shows
     func launch(item: Item, command: vector<string>) {
         if (command.len() == 0) { return; }
-        if (!this.reduce_motion && !this.running(item.app_id)) {
+        if (!this.reduce_motion && !this.running(item.app_id) && item != this.trash_item) {
             this.dock_bounce_app = item.app_id;
             this.dock_bounce_t = 0.0;
         }
@@ -879,6 +894,14 @@ class Shell {
     func open_dock_menu(i: int, x: int, y: int) {
         this.close_popup();
         let item = this.items[i];
+        if (item == this.trash_item) {
+            let items: vector<menu.MenuItem> = [menu.item(this.tr.t("Open"), CTX_NEW_WINDOW), menu.separator()];
+            if (this.trash_full) { items.push(menu.item(this.tr.t("Empty Trash\xe2\x80\xa6"), CTX_EMPTY_TRASH)); }
+            else { items.push(menu.item_disabled(this.tr.t("Empty Trash\xe2\x80\xa6"), CTX_EMPTY_TRASH)); }
+            this.ctx_item = item;
+            this.ctx.open(this.dock, x, y, items);
+            return;
+        }
         let mine = this.windows_of(item.app_id);
         let items: vector<menu.MenuItem> = [];
         if (item.command.len() > 0) { items.push(menu.item(this.tr.t("New Window"), CTX_NEW_WINDOW)); }
@@ -924,7 +947,10 @@ class Shell {
         else if (id == CTX_DISPLAY) { start_program(["vprefs", "--pane", "display"]); }
         else if (id == CTX_TERMINAL) { start_program(["vterm"]); }
         if (item == nil) { return; }
-        if (id == CTX_NEW_WINDOW) {
+        if (id == CTX_EMPTY_TRASH) {
+            let err = this.show_empty_trash_alert();
+            if (err != nil) { eprintln("vshell:", err); }
+        } else if (id == CTX_NEW_WINDOW) {
             this.launch(item, item.command);
         } else if (id == CTX_SHOW) {
             let mine = this.windows_of(item.app_id);
@@ -1190,6 +1216,14 @@ class Shell {
         this.dock_hover_c = c;
         this.dock_hover_y = fy;
         this.update_dock_targets();
+        // Over the Trash: files (bundles too) go into it
+        let t = this.item_at(c + f64(this.win_w) * 0.5, fy);
+        this.drop_trash = this.drop_ok && t >= 0 && this.items[t] == this.trash_item;
+        if (this.drop_trash) {
+            this.close_gap();
+            if (t != this.drop_idx) { this.drop_idx = t; this.dock_dirty = true; }
+            return proto.DND_MOVE;
+        }
         if (this.drop_app) {
             this.move_gap(c + f64(this.win_w) * 0.5);
             return proto.DND_COPY;
@@ -1273,12 +1307,13 @@ class Shell {
     }
 
     func drop_mime() -> string {
-        if (this.drop_app) { return display.BUNDLE_MIME; }
+        if (this.drop_app && !this.drop_trash) { return display.BUNDLE_MIME; }
         return "text/uri-list";
     }
 
     func drop_leave() {
         this.close_gap();
+        this.drop_trash = false;
         this.drop_idx = -1;
         this.dock_hovering = false;
         this.update_dock_targets();
@@ -1286,6 +1321,20 @@ class Shell {
     }
 
     func drop(x: int, y: int, mime: string, data: string) -> bool {
+        let _ = this.drop_over(x, y);
+        if (this.drop_trash) {
+            this.drop_leave();
+            if (mime != "text/uri-list") { return false; }
+            let home = os.env("HOME");
+            let any = false;
+            for p in display.uri_list_paths(data) {
+                let _, err = trash.put(home, p);
+                if (err != nil) { eprintln("vshell: the Trash:", err); } else { any = true; }
+            }
+            this.check_trash(true);
+            println("vshell: moved to the Trash");
+            return any;
+        }
         if (this.drop_app && mime == display.BUNDLE_MIME) {
             let _ = this.drop_over(x, y);
             let ok = this.drop_apps(data);
@@ -1372,6 +1421,8 @@ class Shell {
 
     // vsession found memory running low: say so, and offer to close the program using the most
     func show_memory_alert(level: int, avail_kb: int, total_kb: int, pid: int, rss_kb: int, name: string) -> error {
+        if (this.alert != nil && this.alert_kind != ALERT_MEMORY) { this.close_memory_alert(); }
+        this.alert_kind = ALERT_MEMORY;
         this.alert_level = level;
         this.alert_avail_kb = avail_kb;
         this.alert_total_kb = total_kb;
@@ -1390,15 +1441,52 @@ class Shell {
         return this.draw_memory_alert();
     }
 
-    // Whether the alert offers to close a program
-    func alert_offers_close() -> bool { return this.alert_pid > 1 && this.alert_name != ""; }
+    // Looks whether the Trash has anything in it, at most every two seconds unless `now`;
+    // its icon follows
+    func check_trash(now: bool) {
+        let t = std.clock_ms();
+        if (!now && t - this.trash_ms < 2000) { return; }
+        this.trash_ms = t;
+        let full = !trash.is_empty(os.env("HOME"));
+        if (full != this.trash_full) {
+            this.trash_full = full;
+            this.dock_dirty = true;
+        }
+    }
+
+    // Empty Trash asks first: the items go for good
+    func show_empty_trash_alert() -> error {
+        if (this.alert != nil && this.alert_kind != ALERT_EMPTY_TRASH) { this.close_memory_alert(); }
+        this.alert_kind = ALERT_EMPTY_TRASH;
+        if (this.alert == nil) {
+            let k = this.conn.scale;
+            let win = try this.conn.create_window(ALERT_W * k, ALERT_H * k, this.tr.t("Trash"));
+            try win.set_scale(k);
+            this.alert = win;
+            this.alert_hot = ALERT_NONE;
+            this.alert_down = ALERT_NONE;
+        }
+        println("vshell: empty trash asked");
+        return this.draw_memory_alert();
+    }
+
+    // Whether the alert has a button that acts (Close the program, Empty Trash)
+    func alert_offers_close() -> bool {
+        if (this.alert_kind == ALERT_EMPTY_TRASH) { return true; }
+        return this.alert_pid > 1 && this.alert_name != "";
+    }
+
+    func alert_action_label() -> string {
+        if (this.alert_kind == ALERT_EMPTY_TRASH) { return this.tr.t("Empty Trash"); }
+        return this.tr.f("Close %1", [this.alert_name]);
+    }
 
     // The buttons, right-aligned at the bottom: the default (Close, or OK) rightmost
     func alert_button(i: int) -> (int, int, int, int) {
         let y = ALERT_H - 16 - ALERT_BTN_H;
         let close_w = 0;
         if (this.alert_offers_close()) {
-            close_w = this.bold.width(this.tr.f("Close %1", [this.alert_name])) / this.conn.scale + 28;
+            close_w = this.bold.width(this.alert_action_label()) / this.conn.scale + 28;
         }
         let other_w = this.sans.width(this.alert_dismiss_label()) / this.conn.scale + 28;
         if (other_w < 84) { other_w = 84; }
@@ -1409,6 +1497,7 @@ class Shell {
     }
 
     func alert_dismiss_label() -> string {
+        if (this.alert_kind == ALERT_EMPTY_TRASH) { return this.tr.t("Cancel"); }
         if (this.alert_offers_close()) { return this.tr.t("Not Now"); }
         return this.tr.t("OK");
     }
@@ -1427,23 +1516,38 @@ class Shell {
         let h = ALERT_H;
         let c = this.canvas(w, h);
         c.clear(u32(0xfff3f3f5));
-        // A memory chip with its pins, amber
-        let amber = u32(0xf5a524);
-        c.round_rect(26, 26, 44, 44, theme.icon_corner(44.0), amber, 255);
-        c.round_rect(36, 36, 24, 24, theme.concentric(theme.icon_corner(44.0), 10.0), u32(0xffffff), 235);
-        for (let i = 0; i < 3; i += 1) {
-            c.fill(39 + i * 8, 31, 3, 5, u32(0xffffffff));
-            c.fill(39 + i * 8, 60, 3, 5, u32(0xffffffff));
-        }
-        let title = this.tr.t("Your system is running low on memory");
-        if (this.alert_level >= 2) { title = this.tr.t("Your system is out of memory"); }
-        let _ = c.text(this.bold, 88, 24, INK, 255, title);
+        let title = "";
+        let body = "";
         let grey = u32(0x5c5c66);
-        let free = this.tr.f("%1 MB of %2 MB is free.", [f"{this.alert_avail_kb / 1024}", f"{this.alert_total_kb / 1024}"]);
-        let body = this.tr.f("Close programs you do not need. %1", [free]);
-        if (this.alert_offers_close()) {
-            body = this.tr.f("%1 is using %2 MB. Closing it frees that memory; anything it has not saved is lost. %3", [this.alert_name, f"{this.alert_rss_kb / 1024}", free]);
+        if (this.alert_kind == ALERT_EMPTY_TRASH) {
+            // The full Trash's icon
+            let ic: vicon.Icon = nil;
+            let path = vicon.find("trash-full", "");
+            if (path.len() > 0) { ic = this.vicons.icon(path); }
+            if (ic != nil) {
+                let k = f64(this.conn.scale);
+                ic.draw(c.px, c.w, c.h, 20.0 * k, 20.0 * k, 56.0 * k, false);
+            }
+            title = this.tr.t("Erase the items in the Trash for good?");
+            body = this.tr.t("You cannot undo this.");
+        } else {
+            // A memory chip with its pins, amber
+            let amber = u32(0xf5a524);
+            c.round_rect(26, 26, 44, 44, theme.icon_corner(44.0), amber, 255);
+            c.round_rect(36, 36, 24, 24, theme.concentric(theme.icon_corner(44.0), 10.0), u32(0xffffff), 235);
+            for (let i = 0; i < 3; i += 1) {
+                c.fill(39 + i * 8, 31, 3, 5, u32(0xffffffff));
+                c.fill(39 + i * 8, 60, 3, 5, u32(0xffffffff));
+            }
+            title = this.tr.t("Your system is running low on memory");
+            if (this.alert_level >= 2) { title = this.tr.t("Your system is out of memory"); }
+            let free = this.tr.f("%1 MB of %2 MB is free.", [f"{this.alert_avail_kb / 1024}", f"{this.alert_total_kb / 1024}"]);
+            body = this.tr.f("Close programs you do not need. %1", [free]);
+            if (this.alert_offers_close()) {
+                body = this.tr.f("%1 is using %2 MB. Closing it frees that memory; anything it has not saved is lost. %3", [this.alert_name, f"{this.alert_rss_kb / 1024}", free]);
+            }
         }
+        let _ = c.text(this.bold, 88, 24, INK, 255, title);
         let y = 46;
         for l in this.wrap(c, this.sans, body, w - 88 - 20) {
             let _ = c.text(this.sans, 88, y, grey, 255, l);
@@ -1455,7 +1559,7 @@ class Shell {
             let primary = (i == ALERT_CLOSE) || !this.alert_offers_close();
             let label = this.alert_dismiss_label();
             let font = this.sans;
-            if (i == ALERT_CLOSE) { label = this.tr.f("Close %1", [this.alert_name]); font = this.bold; }
+            if (i == ALERT_CLOSE) { label = this.alert_action_label(); font = this.bold; }
             let fill = u32(0xffffff);
             let ink = INK;
             if (primary) { fill = ACCENT; ink = u32(0xffffff); }
@@ -1852,7 +1956,12 @@ class Shell {
     // The alert's choice: Close asks vsession to end the program (as the user, so only their own
     // programs); without vsession, the shell ends it itself
     func alert_choose(i: int) {
-        if (i == ALERT_CLOSE && this.alert_offers_close()) {
+        if (i == ALERT_CLOSE && this.alert_kind == ALERT_EMPTY_TRASH) {
+            let err = trash.empty(os.env("HOME"));
+            if (err != nil) { eprintln("vshell: the Trash:", err); }
+            this.check_trash(true);
+            println("vshell: emptied the Trash");
+        } else if (i == ALERT_CLOSE && this.alert_offers_close()) {
             let pid = this.alert_pid;
             let fd, err = sys.unix_connect("/run/vos-session", sys.SOCK_SEQPACKET);
             if (err == nil) {
@@ -1969,7 +2078,13 @@ class Shell {
     }
 
     // The icon of `app`, drawn once at the Dock's size (mag false) or the magnified size
-    func icon_bitmap(app: string, mag: bool) -> IconBitmap {
+    func icon_bitmap(app_in: string, mag: bool) -> IconBitmap {
+        // The Trash: empty or full
+        let app = app_in;
+        if (app == TRASH_ID) {
+            app = "trash";
+            if (this.trash_full) { app = "trash-full"; }
+        }
         if (!mag && this.icon_base.contains(app)) { return this.icon_base[app]; }
         if (mag && this.icon_mag.contains(app)) { return this.icon_mag[app]; }
         let sz = this.dock_size;
@@ -2348,6 +2463,7 @@ class Shell {
                 this.update_dock_targets();
                 this.dock_dirty = true;
             }
+            this.check_trash(false);
             if (this.step_dock_anims(dt)) { this.dock_dirty = true; }
             try this.step_banners(dt);
             if (bar_dirty) { try this.draw_bar(); }

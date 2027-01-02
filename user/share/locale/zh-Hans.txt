@@ -1648,3 +1648,45 @@ Remove from Folder
 Move to Trash
 移到废纸篓
 
+
+Trash
+废纸篓
+
+Put Back
+放回原处
+
+Empty Trash
+清倒废纸篓
+
+Empty Trash…
+清倒废纸篓…
+
+Cancel
+取消
+
+Erase the items in the Trash for good?
+要永久抹掉废纸篓中的项目吗？
+
+This cannot be undone.
+此操作无法撤销。
+
+You cannot undo this.
+此操作无法撤销。
+
+Cannot move %1 to the Trash: %2
+无法将“%1”移到废纸篓：%2
+
+Moved %1 to the Trash
+已将“%1”移到废纸篓
+
+Cannot put %1 back: %2
+无法放回“%1”：%2
+
+Put back in %1
+已放回 %1
+
+Cannot empty the Trash: %1
+无法清倒废纸篓：%1
+
+The Trash is empty
+废纸篓已清空

@@ -868,8 +868,8 @@ def _pointer(x: int, y: int) -> dict:
                    {"type": "abs", "data": {"axis": "y", "value": y * 32767 // 799}})
 
 
-def _button(down: bool) -> dict:
-    return _events({"type": "btn", "data": {"down": down, "button": "left"}})
+def _button(down: bool, button: str = "left") -> dict:
+    return _events({"type": "btn", "data": {"down": down, "button": button}})
 
 
 def _drag(start: tuple, end: tuple, steps: int = 8) -> None:
@@ -1124,11 +1124,18 @@ def dock_icons() -> int:
     return 11 + ("betterfly" in sys.argv[3:])
 
 
-def dock_icon(i: int) -> tuple:
-    """The centre of the Dock's icon i, counted from 0, in screen pixels."""
-    n = dock_icons()
-    width = 2 * 16 + n * 52 + (n - 1) * 13
-    return ((1280 - width) // 2 + 16 + i * 65 + 26, 800 - 84 + 11 + 26)
+def dock_icon(i: int, pinned: int = 0) -> tuple:
+    """The centre of the Dock's icon i, counted from 0, in screen pixels, with `pinned` icons
+    (dock_icons() when 0); i = pinned is the Trash, after the separator (15 points) that follows
+    the pinned icons."""
+    if pinned == 0:
+        pinned = dock_icons()
+    n = pinned + 1
+    width = 2 * 16 + n * 52 + (n - 1) * 13 + 15
+    x = (1280 - width) // 2 + 16 + i * 65 + 26
+    if i >= pinned:
+        x += 15
+    return (x, 800 - 84 + 11 + 26)
 
 
 def launchpad_check(_port: int) -> str:
@@ -1189,7 +1196,44 @@ def launchpad_check(_port: int) -> str:
     return (f"echo LAUNCHPAD={state}; echo DOCKADD=$(grep -c '^vmon|Activity Monitor|vopen /Applications/Monitor.app$' "
             f"$HOME/.config/vos/dock.conf)$(grep -v '^#' $HOME/.config/vos/dock.conf | head -2 | cut -d'|' -f1 | tr '\\n' ,); "
             f"echo LPFOLDER=$(grep -c '^folder|' {conf}),$(grep -v '^#' {conf} | wc -l); echo CTRLW=$(busybox pidof vclock | wc -w); "
-            f"rm -f $HOME/.config/vos/dock.conf {conf}; vsettings set dock /etc/vos/dock.conf >/dev/null; kill %1; wait; echo WSEND\n")
+            f"rm -f $HOME/.config/vos/dock.conf {conf}; vsettings set dock /etc/vos/dock.conf >/dev/null; "
+            f"echo junk > /tmp/junk.txt; vtrash /tmp/junk.txt; echo TRASH\"\"PREP\n")
+
+
+def trash_check(_port: int) -> str:
+    """The Trash: vtrash moves files in (a second of the same name gets " 2"), lists where they
+    came from, puts one back and empties it; the Dock's Trash, full with /tmp/junk.txt, empties
+    through its menu's Empty Trash and the alert's default button. With VOS_SMOKE_SHOTS set,
+    kept as trashmenu.ppm and trashalert.ppm."""
+    keep = os.environ.get("VOS_SMOKE_SHOTS")
+
+    def shot(name):
+        if keep:
+            _screen_until(lambda at: True)
+            shutil.copy(os.path.join(os.path.dirname(QMP_PATH), "ws.ppm"), os.path.join(keep, name))
+    time.sleep(2.5)     # the shell looks at the Trash every two seconds
+    # The Dock still has Activity Monitor, which launchpad_check pinned
+    x, y = dock_icon(dock_icons() + 1, dock_icons() + 1)
+    qmp(_pointer(x, y))
+    time.sleep(0.3)
+    qmp(_button(True, "right"), _button(False, "right"))
+    time.sleep(0.8)
+    shot("trashmenu.ppm")
+    # Empty Trash...: the menu (5 + 22 + 9 + 22 + 5 points) has no room under the pointer and opens
+    # above it, so its last row is centred 16 points above the pointer
+    qmp(_pointer(x + 30, y - 16))
+    time.sleep(0.2)
+    qmp(_button(True), _button(False))
+    time.sleep(1.0)
+    shot("trashalert.ppm")
+    _chord("ret")
+    time.sleep(1.0)
+    h = "HOME=/tmp/th"
+    return (f"echo TRASHDOCK=$(vtrash --list | wc -l); mkdir -p /tmp/th; cd /tmp; echo a > tr1; echo b > tr2; "
+            f"{h} vtrash tr1 /tmp/tr2; echo a2 > tr1; {h} vtrash tr1; N=$({h} vtrash --list | wc -l); "
+            f"O=$({h} vtrash --list | grep -c '/tmp/tr1$'); {h} vtrash --put-back tr2 > /dev/null; B=$(cat /tmp/tr2); "
+            f"{h} vtrash --empty; E=$(ls -A /tmp/th/.Trash | wc -l); cd /; echo TRASH=$((N)),$((O)),$B,$((E)); "
+            f"kill %1; wait; echo WSEND\n")
 
 
 def dock_check(_port: int) -> str:
@@ -1449,6 +1493,7 @@ GUI_COMMANDS = [
     ("WS MEMORY-LOW sent", memory_alert),
     ("NOTESENT", notification_check),
     ("vlaunchpad: ready", launchpad_check),
+    ("TRASHPREP\r\n", trash_check),
     # dock_check stopped the window server: a fresh one for Visor's example
     (PROMPT, "vdisplay & sleep 2; visor_hello --test; echo VISOR=$((42+$?)); visor_kitdemo --test; visor_todo --test; vprefs --test; kill %1; wait\n"),
     ("visor_kitdemo: ready", kit_shot),
@@ -1484,7 +1529,7 @@ GUI_REQUIRED = ["DISPLAY_TRACED", "[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[T
                 "SDL driver=vosdisplay window=400x300 display=1280x800", "SDLWIN=42",
                 "INFO: Video driver: vosdisplay", "GREETER=2vos", "SESSION_IM=4", "SESSION_IM_LEFT=0", "vshell: ready", "vclock: ready", "DOCK=minimized,restored", "MENU=opened,closed",
                 "vshell: memory alert 2 sleep", "MEMALERT=closed,gone",
-                "vshell: notification from Smoke: Build finished", "BANNER=shown,gone,centre,closed", "LAUNCHPAD=shown,closed", "DOCKADD=1vfiles,vmon,", "CTRLW=0", "LPFOLDER=1,",
+                "vshell: notification from Smoke: Build finished", "BANNER=shown,gone,centre,closed", "LAUNCHPAD=shown,closed", "DOCKADD=1vfiles,vmon,", "CTRLW=0", "LPFOLDER=1,", "TRASHDOCK=0", "TRASH=3,2,b,0", "vshell: empty trash asked", "vshell: emptied the Trash",
                 "visor_hello: ready", "VISOR=42", "visor_kitdemo: vos, Wi-Fi off, volume 60%, saved 0", "KITSHOT=ok", "visor_todo: 2 items (milk, eggs), 1 done, draft ''", "TODOSHOT=ok", "vprefs: 14 panes, built true, 'scroll' finds 2, current password 'abc'", "PREFSSHOT=ok",
                 "imdemo: bound", "IMTEST READY", "imdemo: activate imtest purpose 0", "imdemo: cursor", "IMTEST PREEDIT nihao",
                 "imdemo: candidates", "IMTEST COMMIT U+4F60 U+597D", "IMTEST COMMIT U+65F6", "IMTEST KEY 28",

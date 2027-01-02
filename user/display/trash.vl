@@ -1,0 +1,168 @@
+// The Trash: ~/.Trash, where Files, the Dock and the Launchpad put what is thrown away.
+//
+// An item moved there keeps its name, or gets " 2", " 3", ... when that is taken, and a line in
+// ~/.Trash/.origins (name TAB the path it came from) so that Put Back can return it. Emptying
+// the Trash removes everything in it for good. docs/trash.md has the details.
+
+import os;
+
+pub const ORIGINS = ".origins";
+
+pub func dir(home: string) -> string { return home + "/.Trash"; }
+
+// The items in the Trash, by name (the origins file left out)
+pub func items(home: string) -> vector<string> {
+    let out: vector<string> = [];
+    let names, err = os.list_dir(dir(home));
+    if (err != nil) { return out; }
+    for n in names {
+        if (n == "." || n == ".." || n == ORIGINS) { continue; }
+        out.push(n);
+    }
+    return out;
+}
+
+pub func is_empty(home: string) -> bool { return items(home).len() == 0; }
+
+// Whether path is in the Trash itself (what Put Back and Empty act on)
+pub func holds(home: string, path: string) -> bool {
+    let d = dir(home) + "/";
+    return path.len() > d.len() && path.substr(0, d.len()) == d && path.substr(d.len(), -1).find("/") < 0;
+}
+
+func base_name(path: string) -> string {
+    let p = path;
+    while (p.len() > 1 && p.substr(p.len() - 1, 1) == "/") { p = p.substr(0, p.len() - 1); }
+    for (let i = p.len() - 1; i >= 0; i -= 1) {
+        if (p.substr(i, 1) == "/") { return p.substr(i + 1, -1); }
+    }
+    return p;
+}
+
+// name in dir, or "stem 2.ext", "stem 3.ext", ... when that is taken (a bundle keeps ".app")
+func free_name(d: string, name: string) -> string {
+    if (!os.exists(d + "/" + name)) { return name; }
+    let stem = name;
+    let ext = "";
+    for (let i = name.len() - 1; i > 0; i -= 1) {
+        if (name.substr(i, 1) == ".") {
+            stem = name.substr(0, i);
+            ext = name.substr(i, -1);
+            break;
+        }
+    }
+    let n = 2;
+    while (os.exists(f"{d}/{stem} {n}{ext}")) { n += 1; }
+    return f"{stem} {n}{ext}";
+}
+
+func copy_tree(src: string, dest: string) -> error {
+    let st = try os.lstat(src);
+    if (st.type == 'd') {
+        try os.mkdir(dest);
+        let names = try os.list_dir(src);
+        for n in names {
+            if (n == "." || n == "..") { continue; }
+            try copy_tree(src + "/" + n, dest + "/" + n);
+        }
+        return nil;
+    }
+    let data = try os.read_file(src);
+    return os.write_file(dest, data);
+}
+
+pub func remove_tree(path: string) -> error {
+    let st = try os.lstat(path);
+    if (st.type == 'd') {
+        let names = try os.list_dir(path);
+        for n in names {
+            if (n == "." || n == "..") { continue; }
+            try remove_tree(path + "/" + n);
+        }
+    }
+    return os.remove(path);
+}
+
+// rename() when it can, else a copy and a removal (another filesystem, such as /tmp)
+func move_tree(src: string, dest: string) -> error {
+    if (os.rename(src, dest) == nil) { return nil; }
+    try copy_tree(src, dest);
+    return remove_tree(src);
+}
+
+func read_origins(home: string) -> map<string, string> {
+    let m = map<string, string>();
+    let text, err = os.read_file(dir(home) + "/" + ORIGINS);
+    if (err != nil) { return m; }
+    for line in text.split("\n") {
+        let tab = line.find("\t");
+        if (tab > 0) { m[line.substr(0, tab)] = line.substr(tab + 1, -1); }
+    }
+    return m;
+}
+
+func write_origins(home: string, m: map<string, string>) -> error {
+    let out = "";
+    for name in m.keys() {
+        if (os.exists(dir(home) + "/" + name)) { out += name + "\t" + m[name] + "\n"; }
+    }
+    return os.write_file(dir(home) + "/" + ORIGINS, out);
+}
+
+// Moves path into the Trash; returns the name it has there
+pub func put(home: string, path: string) -> (string, error) {
+    if (home.len() < 2) { return "", error("no home folder"); }
+    let d = dir(home);
+    if (!os.is_dir(d)) {
+        let err = os.mkdir(d);
+        if (err != nil) { return "", err; }
+    }
+    if (holds(home, path)) { return "", error("already in the Trash"); }
+    let name = free_name(d, base_name(path));
+    let err = move_tree(path, d + "/" + name);
+    if (err != nil) { return "", err; }
+    let m = read_origins(home);
+    m[name] = path;
+    let _ = write_origins(home, m);
+    return name, nil;
+}
+
+// Where the item came from, "" if that is not known
+pub func origin(home: string, name: string) -> string {
+    let m = read_origins(home);
+    if (m.contains(name)) { return m[name]; }
+    return "";
+}
+
+// Returns the item to where it came from (under a free name if one has taken its place there);
+// returns the path it went back to
+pub func put_back(home: string, name: string) -> (string, error) {
+    let m = read_origins(home);
+    if (!m.contains(name)) { return "", error("where it came from is not known"); }
+    let from = m[name];
+    let parent = from;
+    let slash = -1;
+    for (let i = from.len() - 1; i >= 0; i -= 1) {
+        if (from.substr(i, 1) == "/") { slash = i; break; }
+    }
+    if (slash > 0) { parent = from.substr(0, slash); } else { parent = "/"; }
+    if (!os.is_dir(parent)) { return "", error(f"{parent} is gone"); }
+    let dest = parent + "/" + free_name(parent, base_name(from));
+    if (parent == "/") { dest = "/" + free_name(parent, base_name(from)); }
+    let err = move_tree(dir(home) + "/" + name, dest);
+    if (err != nil) { return "", err; }
+    m.erase(name);
+    let _ = write_origins(home, m);
+    return dest, nil;
+}
+
+// Removes everything in the Trash for good
+pub func empty(home: string) -> error {
+    let first: error = nil;
+    for n in items(home) {
+        let err = remove_tree(dir(home) + "/" + n);
+        if (err != nil && first == nil) { first = err; }
+    }
+    let _ = os.remove(dir(home) + "/" + ORIGINS);
+    return first;
+}

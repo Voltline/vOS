@@ -69,6 +69,7 @@ USER_VSHELL_ELF     := $(BUILD_DIR)/user_vshell.elf
 USER_VCLOCK_ELF     := $(BUILD_DIR)/user_vclock.elf
 USER_VLENS_ELF      := $(BUILD_DIR)/user_vlens.elf
 USER_VOPEN_ELF      := $(BUILD_DIR)/user_vopen.elf
+USER_VTRASH_ELF     := $(BUILD_DIR)/user_vtrash.elf
 USER_VNOTIFY_ELF    := $(BUILD_DIR)/user_vnotify.elf
 VISOR_SRC           := $(wildcard $(USER_DIR)/visor/visor/*.vl)
 PREFS_SRC           := $(wildcard $(USER_DIR)/apps/prefs/*.vl)
@@ -411,6 +412,7 @@ USER_ELFS := \
 	$(USER_VCLOCK_ELF) \
 	$(USER_VLENS_ELF) \
 	$(USER_VOPEN_ELF) \
+	$(USER_VTRASH_ELF) \
 	$(USER_VNOTIFY_ELF) \
 	$(USER_VISOR_TEST_ELF) \
 	$(USER_KIT_TEST_ELF) \
@@ -1130,7 +1132,7 @@ $(USER_VTERM_ELF): $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 
 # The desktop: the menu bar and Dock, a clock, an image viewer, and the login screen
 $(BUILD_DIR)/user_vshell.elf $(BUILD_DIR)/user_vlens.elf $(BUILD_DIR)/user_vgreeter.elf $(BUILD_DIR)/user_vopen.elf \
-		$(BUILD_DIR)/user_vnotify.elf: \
+		$(BUILD_DIR)/user_vnotify.elf $(BUILD_DIR)/user_vtrash.elf: \
 		$(BUILD_DIR)/user_%.elf: $(USER_DIR)/display/%.vl $(DISPLAY_SRC) $(DISPLAY_LIB) $(VLANGRT_LIB) $(VLANGC)
 	@mkdir -p $(dir $@)
 	$(VLANG_VOS) $< -o $@ -lvosdisplay $(TEXT_LIBS) $(IMG_LIBS)
@@ -1457,6 +1459,7 @@ $(DISK_STAMP): $(USER_ELFS) $(USER_BF2_CLIENT_ELF) $(EXTRA_APP_DEPS) $(RUST_NATI
 		--file /usr/bin/vdisplay=$(USER_VDISPLAY_ELF) \
 		--file /usr/bin/vshell=$(USER_VSHELL_ELF) \
 		--file /usr/bin/vopen=$(USER_VOPEN_ELF) \
+		--file /usr/bin/vtrash=$(USER_VTRASH_ELF) \
 		--file /usr/bin/vnotify=$(USER_VNOTIFY_ELF) \
 		--file /usr/vos/bin/visor_test=$(USER_VISOR_TEST_ELF) \
 		--file /usr/vos/bin/kit_test=$(USER_KIT_TEST_ELF) \

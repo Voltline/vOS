@@ -28,6 +28,7 @@ import bundle;
 import settings;
 import i18n;
 import menu;
+import trash;
 import visor.core as vc;
 
 extern "C" func exp(x: f64) -> f64;
@@ -144,6 +145,7 @@ class Launchpad implements vc.Content {
     let want_ns: int;       // there once the pointer has stayed a moment (GAP_NS)
     let merge: Entry;
     let edge_ns: int;       // since when the pointer is at a side of the screen, 0 for not
+    let dragged_out: bool;  // an app went out in a drag and drop since the pointer was here
     // The folder open over the grid, nil for none
     let folder: Entry;
     let folder_t: f64;      // 0 .. 1 as it opens
@@ -561,12 +563,27 @@ class Launchpad implements vc.Content {
     // An app dragged out: it goes along as an application bundle, for the Dock
     func start_drag(a: App) {
         let s = this.icon_px;
-        let drag = new display.Drag(proto.DND_COPY)
+        // Copied onto the Dock, moved into its Trash
+        let drag = new display.Drag(proto.DND_COPY | proto.DND_MOVE)
             .offer(display.BUNDLE_MIME, a.b.path)
             .offer("text/uri-list", display.uri_list([a.b.path]))
             .with_icon(this.icon_pixels(a.icon, s), s, s, s / 2, s / 2);
         let err = this.app.conn.start_drag(this.win.dw, drag);
         if (err != nil) { eprintln("vlaunchpad:", err); }
+        this.dragged_out = true;
+    }
+
+    // After a drag out: an app dropped on the Trash is gone from here too
+    func check_gone() {
+        if (!this.dragged_out) { return; }
+        this.dragged_out = false;
+        for a in this.apps {
+            if (!os.exists(a.b.path)) {
+                this.load_apps();
+                this.save();
+                return;
+            }
+        }
     }
 
     // ---- folders ----
@@ -713,29 +730,16 @@ class Launchpad implements vc.Content {
                 }
             }
         } else if (id == CTX_TRASH && a != nil) {
-            this.trash(a);
+            this.move_to_trash(a);
         } else if (id == CTX_RENAME && target != nil) {
             this.open_folder(target);
             this.renaming = true;
         }
     }
 
-    // Moves the bundle into ~/.Trash, under a name not taken there
-    func trash(a: App) {
-        let bin = this.home + "/.Trash";
-        if (!os.is_dir(bin)) { let _ = os.mkdir(bin); }
-        let base = a.b.path;
-        let slash = last_slash(base);
-        if (slash >= 0) { base = base.substr(slash + 1, -1); }
-        let stem = base;
-        if (stem.len() > 4 && stem.substr(stem.len() - 4, -1) == ".app") { stem = stem.substr(0, stem.len() - 4); }
-        let dest = bin + "/" + base;
-        let n = 2;
-        while (os.exists(dest)) {
-            dest = f"{bin}/{stem} {n}.app";
-            n += 1;
-        }
-        let err = os.rename(a.b.path, dest);
+    // Moves the bundle into the Trash (Files can put it back)
+    func move_to_trash(a: App) {
+        let _, err = trash.put(this.home, a.b.path);
         if (err != nil) {
             eprintln("vlaunchpad:", err);
             return;
@@ -1065,7 +1069,11 @@ class Launchpad implements vc.Content {
                 if (f) { this.was_focused = true; }
                 else if (this.was_focused) { this.close(); }
             }
-            case PointerMove(x, y) { this.pointer_move(x, y); }
+            case PointerEnter(_, _) { this.check_gone(); }
+            case PointerMove(x, y) {
+                this.check_gone();
+                this.pointer_move(x, y);
+            }
             case PointerDown(b, x, y) { this.pointer_down(b, x, y); }
             case PointerUp(b, x, y) { this.pointer_up(b, x, y); }
             case Scroll(dx, dy) {

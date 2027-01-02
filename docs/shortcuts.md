@@ -51,3 +51,5 @@ ones:
 | Ctrl+F | Find |
 | Ctrl+, | Settings |
 | Ctrl+1, Ctrl+2, … | The views of a window, in order |
+
+Files also has Ctrl+Backspace, which moves the selected item to the Trash ([trash.md](trash.md)).

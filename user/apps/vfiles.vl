@@ -18,6 +18,7 @@ import image;
 import settings;
 import theme;
 import i18n;
+import trash;
 
 const CTX_OPEN      = 1;
 const CTX_OPEN_EDIT = 2;
@@ -26,6 +27,10 @@ const CTX_COPY_PATH = 4;
 const CTX_TOGGLE_VIEW   = 10;
 const CTX_TOGGLE_HIDDEN = 11;
 const CTX_OPEN_TERM     = 12;
+const CTX_TRASH         = 20;   // Move to Trash
+const CTX_PUT_BACK      = 21;
+const CTX_EMPTY         = 22;   // Empty Trash..., which asks again
+const CTX_EMPTY_YES     = 23;
 
 extern "C" func waitpid(pid: i32, status: rawptr<i32>, options: i32) -> i32;
 extern "C" func malloc(n: u64) -> rawptr<byte>;
@@ -1514,6 +1519,40 @@ class FileManager {
         return true;
     }
 
+    func in_trash() -> bool { return this.cwd == trash.dir(this.home); }
+
+    // Moves the selected item into the Trash
+    func trash_selected() {
+        if (this.cap_mode || this.in_trash() || this.selected < 0 || this.selected >= this.entries.len()) { return; }
+        let e = this.entries[this.selected];
+        let _, err = trash.put(this.home, e.path);
+        if (err != nil) { this.status_note = this.tr.f("Cannot move %1 to the Trash: %2", [shown_name(e), f"{err}"]); }
+        else { this.status_note = this.tr.f("Moved %1 to the Trash", [shown_name(e)]); }
+        this.reload();
+        if (this.selected >= this.entries.len()) { this.selected = this.entries.len() - 1; }
+    }
+
+    // The Trash's own items of the context menu; true if id was one
+    func trash_action(id: int) -> bool {
+        if (id == CTX_TRASH) {
+            this.trash_selected();
+        } else if (id == CTX_PUT_BACK && this.selected >= 0 && this.selected < this.entries.len()) {
+            let e = this.entries[this.selected];
+            let back, err = trash.put_back(this.home, e.name);
+            if (err != nil) { this.status_note = this.tr.f("Cannot put %1 back: %2", [e.name, f"{err}"]); }
+            else { this.status_note = this.tr.f("Put back in %1", [back]); }
+            this.reload();
+        } else if (id == CTX_EMPTY_YES) {
+            let err = trash.empty(this.home);
+            if (err != nil) { this.status_note = this.tr.f("Cannot empty the Trash: %1", [f"{err}"]); }
+            else { this.status_note = this.tr.t("The Trash is empty"); }
+            this.reload();
+        } else {
+            return false;
+        }
+        return true;
+    }
+
     func handle_key(code: int, ch: i64, mods: int) -> bool {
         if (this.ql_open) {
             if (code == KEY_ESC || code == KEY_SPACE) { this.close_quick_look(); return true; }
@@ -1576,6 +1615,7 @@ class FileManager {
             this.open_quick_look(this.selected);
             return true;
         }
+        if (code == KEY_BACKSPACE && (mods & proto.MOD_CTRL) != 0) { this.trash_selected(); return true; }
         if (code == KEY_BACKSPACE) { this.go_up(); return true; }
         if (code == KEY_ENTER) {
             if (this.selected >= 0) { this.open_entry(this.selected); return true; }
@@ -1671,6 +1711,7 @@ func start() -> error {
     fm.favorites = [
         new Favorite(tr.t("Home"), home),
         new Favorite(tr.t("Applications"), "/Applications"),
+        new Favorite(tr.t("Trash"), trash.dir(home)),
         new Favorite(tr.t("Root"), "/"),
         new Favorite(tr.t("Temp"), "/tmp"),
         new Favorite(tr.t("Config"), "/etc"),
@@ -1751,6 +1792,9 @@ func start() -> error {
     scroll_anim.set_eps(0.5, 1.0);
     let clock = new display.FrameClock();
     let ctx = new menu.ContextMenu(conn, fm.sans);
+    let ctx_x = 0;      // where the context menu opened, for the question Empty Trash asks
+    let ctx_y = 0;
+    if (!fm.cap_mode && !os.is_dir(trash.dir(fm.home))) { let _ = os.mkdir(trash.dir(fm.home)); }
     let dirty = false;
 
     while (limit < 0 || std.time() - began < limit) {
@@ -1841,6 +1885,16 @@ func start() -> error {
                             fm.show_hidden = !fm.show_hidden; fm.load_dir(fm.cwd, false); dirty = true;
                         } else if (cid == CTX_OPEN_TERM && !fm.cap_mode) {
                             let _, _ = os.start(["vterm"], nil, nil);
+                        } else if (cid == CTX_EMPTY) {
+                            // Asked again where the menu was: it cannot be undone
+                            ctx.open(win, ctx_x, ctx_y, [
+                                menu.item_disabled(fm.tr.t("Erase the items in the Trash for good?"), -1),
+                                menu.item_disabled(fm.tr.t("This cannot be undone."), -1),
+                                menu.separator(),
+                                menu.item(fm.tr.t("Empty Trash"), CTX_EMPTY_YES),
+                                menu.item(fm.tr.t("Cancel"), -1)]);
+                        } else if (fm.trash_action(cid)) {
+                            dirty = true;
                         }
                         continue;
                     }
@@ -1858,12 +1912,25 @@ func start() -> error {
                             }
                             items.push(menu.separator());
                             items.push(menu.item(fm.tr.t("Copy Path"), CTX_COPY_PATH));
+                            items.push(menu.separator());
+                            if (fm.in_trash()) {
+                                if (trash.origin(fm.home, fm.entries[idx].name).len() > 0) { items.push(menu.item(fm.tr.t("Put Back"), CTX_PUT_BACK)); }
+                            } else {
+                                items.push(menu.item_key(fm.tr.t("Move to Trash"), "Ctrl+Backspace", CTX_TRASH));
+                            }
+                        } else if (fm.in_trash()) {
+                            items.push(menu.item(fm.tr.t("Toggle Icon / List View"), CTX_TOGGLE_VIEW));
+                            items.push(menu.separator());
+                            if (trash.is_empty(fm.home)) { items.push(menu.item_disabled(fm.tr.t("Empty Trash\xe2\x80\xa6"), CTX_EMPTY)); }
+                            else { items.push(menu.item(fm.tr.t("Empty Trash\xe2\x80\xa6"), CTX_EMPTY)); }
                         } else {
                             items.push(menu.item(fm.tr.t("Toggle Icon / List View"), CTX_TOGGLE_VIEW));
                             items.push(menu.item(fm.tr.t("Show / Hide Hidden Files"), CTX_TOGGLE_HIDDEN));
                             items.push(menu.separator());
                             items.push(menu.item(fm.tr.t("Open Terminal"), CTX_OPEN_TERM));
                         }
+                        ctx_x = x;
+                        ctx_y = y;
                         ctx.open(win, x, y, items);
                     } else if (button == proto.BTN_LEFT && pressed) {
                         if (ctx.is_open()) { ctx.close(); }
@@ -1901,6 +1968,15 @@ func start() -> error {
                         if (cid == CTX_OPEN && fm.selected >= 0) { fm.open_entry(fm.selected); dirty = true; }
                         else if (cid == CTX_COPY_PATH && fm.selected >= 0) {
                             let _ = conn.set_clipboard(fm.entries[fm.selected].path);
+                        } else if (cid == CTX_EMPTY) {
+                            ctx.open(win, ctx_x, ctx_y, [
+                                menu.item_disabled(fm.tr.t("Erase the items in the Trash for good?"), -1),
+                                menu.item_disabled(fm.tr.t("This cannot be undone."), -1),
+                                menu.separator(),
+                                menu.item(fm.tr.t("Empty Trash"), CTX_EMPTY_YES),
+                                menu.item(fm.tr.t("Cancel"), -1)]);
+                        } else if (fm.trash_action(cid)) {
+                            dirty = true;
                         }
                         continue;
                     }

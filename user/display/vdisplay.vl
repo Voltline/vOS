@@ -3959,7 +3959,9 @@ class Server {
             if (this.gpu) {
                 // On the GPU a panel's content is in the top layer: the scene and its blur stay
                 this.top_damage.push(r);
-            } else if (this.backdrop_unchanged(p) && p.fr_rect.covers(r)) {
+            } else if (this.backdrop_unchanged(p) && p.fr_rect.covers(r) && this.nothing_over(p, r)) {
+                // (a panel over it, such as a menu on the Dock, must be drawn again over it: the
+                // long way draws them in order)
                 quick.push(r);
                 quick_win.push(p);
             } else {
