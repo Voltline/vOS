@@ -72,6 +72,8 @@ static uint64_t committed_pages;
 static uint32_t next_mm_id;
 static paddr_t sigtramp_page;
 static uint64_t stat_anon_refaults, stat_anon_skipped, stat_anon_fallbacks;
+// How long a page restored from swap is passed over by short reclaim probes
+static uint64_t refault_window_ns = REFAULT_WINDOW_MS * 1000000ULL;
 static uint64_t stat_anon_scanned, stat_anon_aged, stat_anon_freed, stat_reclaim_ns;
 static uint64_t stat_reclaim_unmapped; // File pages unmapped so that reclaim could free them
 static uint64_t stat_anon_batch_faults;
@@ -1008,7 +1010,7 @@ static int fault_locked(struct mm *mm, vaddr_t va, int access, int *code)
         if (mm->resident_pages > mm->peak_resident) {
             mm->peak_resident = mm->resident_pages;
         }
-        refault_record(&mm->recent, va, monotonic_ns());
+        refault_record(&mm->recent, va, monotonic_ns(), __atomic_load_n(&refault_window_ns, __ATOMIC_RELAXED));
         __atomic_add_fetch(&stat_anon_refaults, 1, __ATOMIC_RELAXED);
         swap_put(stype, sslot);
         if (is_current(mm)) {
@@ -2513,6 +2515,8 @@ size_t mm_proc_status(char *buf, size_t cap)
     put_u(buf, cap, &len, __atomic_load_n(&stat_anon_skipped, __ATOMIC_RELAXED), 10, 1);
     put_s(buf, cap, &len, "\nanon_fallbacks ");
     put_u(buf, cap, &len, __atomic_load_n(&stat_anon_fallbacks, __ATOMIC_RELAXED), 10, 1);
+    put_s(buf, cap, &len, "\nrefault_window_ms ");
+    put_u(buf, cap, &len, __atomic_load_n(&refault_window_ns, __ATOMIC_RELAXED) / 1000000ULL, 10, 1);
     put_s(buf, cap, &len, "\nanon_scanned ");
     put_u(buf, cap, &len, __atomic_load_n(&stat_anon_scanned, __ATOMIC_RELAXED), 10, 1);
     put_s(buf, cap, &len, "\nanon_aged ");
@@ -2835,6 +2839,24 @@ ssize_t mm_proc_control(const char *buf, size_t len)
     }
     cmd[n] = '\0';
 
+    if (cmd_prefix(cmd, "refault_window_ms ")) {
+        const char *p = cmd + 18;
+        uint64_t ms = 0;
+        while (*p == ' ') {
+            p++;
+        }
+        if (*p < '0' || *p > '9') {
+            return -EINVAL;
+        }
+        while (*p >= '0' && *p <= '9' && ms <= REFAULT_WINDOW_MAX_MS) {
+            ms = ms * 10 + (uint64_t)(*p++ - '0');
+        }
+        if (*p != '\0' || ms > REFAULT_WINDOW_MAX_MS) {
+            return -EINVAL;
+        }
+        __atomic_store_n(&refault_window_ns, ms * 1000000ULL, __ATOMIC_RELAXED);
+        return (ssize_t)len;
+    }
     bool prefer_disk = false;
     const char *num = NULL;
     if (cmd_prefix(cmd, "reclaim_disk ")) {

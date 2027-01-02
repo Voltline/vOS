@@ -4,7 +4,8 @@
 #pragma once
 
 #define REFAULT_BUCKETS 16U
-#define REFAULT_WINDOW_NS 250000000ULL
+#define REFAULT_WINDOW_MS 250U       // Default; `refault_window_ms N` in /proc/vos/mm changes it (0: off)
+#define REFAULT_WINDOW_MAX_MS 10000U
 #define REFAULT_SPAN (64UL * PAGE_SIZE)
 
 struct refault_bucket {
@@ -17,13 +18,14 @@ struct refault_cache {
     struct refault_bucket buckets[REFAULT_BUCKETS];
 };
 
-static inline void refault_record(struct refault_cache *cache, vaddr_t va, uint64_t now)
+static inline void refault_record(struct refault_cache *cache, vaddr_t va, uint64_t now, uint64_t window_ns)
 {
+    if (window_ns == 0) return;
     uint64_t region = va / REFAULT_SPAN;
     struct refault_bucket *b = &cache->buckets[region % REFAULT_BUCKETS];
     // Do not renew older neighbours every time the region faults.
     if (b->region != region || now >= b->until) {
-        *b = (struct refault_bucket){.region = region, .until = now + REFAULT_WINDOW_NS};
+        *b = (struct refault_bucket){.region = region, .until = now + window_ns};
     }
     b->bits |= 1ULL << ((va / PAGE_SIZE) % 64);
 }

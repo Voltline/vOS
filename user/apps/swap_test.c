@@ -13,6 +13,8 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/stat.h>
+#include <time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -427,9 +429,177 @@ static int test_refault(void)
     return 0;
 }
 
+// ===== A mixed workload for choosing the refault protection window =====
+// `swap_test mixed SECONDS [WINDOW_MS [FILE_PERCENT [BATCH_PERCENT]]]` runs, side by side until
+// SECONDS have passed:
+//   hot    a working set of a quarter of RAM, all of it touched every round, 10 ms apart: the
+//          program the user is looking at, whose pages should not go out and come straight back
+//   batch  a fresh allocation of BATCH_PERCENT of RAM (75 unless given), filled, read back, and
+//          freed, over and over; with 75 and the hot set as much anonymous memory is live as RAM
+//          holds. A swap file of half of RAM is turned on for the run, since commitments
+//          cannot pass RAM plus swap
+//   file   a file of FILE_PERCENT of RAM (10 unless given), read from start to end, over and over
+//          (page cache)
+// It prints one line with the hot set's round times and the system's swap-in counters, so runs
+// with different windows (refault_window_ms in /proc/vos/mm, 0 turns protection off) compare.
+
+static double now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+}
+
+static int cmp_double(const void *a, const void *b)
+{
+    double x = *(const double *)a, y = *(const double *)b;
+    return x < y ? -1 : x > y;
+}
+
+static void mixed_hot(int out, size_t bytes, double until)
+{
+    uint8_t *buf = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (buf == MAP_FAILED) _exit(1);
+    size_t pages = bytes / PAGE_SZ, cap = 1 << 16, n = 0;
+    for (size_t i = 0; i < pages; i++) fill_compressible_page(buf + i * PAGE_SZ, (uint32_t)i);
+    double *t = malloc(cap * sizeof(double));
+    while (now_ms() < until && n < cap) {
+        double t0 = now_ms();
+        for (size_t i = 0; i < pages; i++) {
+            if (check_compressible_page(buf + i * PAGE_SZ, (uint32_t)i) != 0) _exit(2);
+            buf[i * PAGE_SZ + 8] ^= 1;
+            buf[i * PAGE_SZ + 8] ^= 1;
+        }
+        t[n++] = now_ms() - t0;
+        usleep(10000);
+    }
+    qsort(t, n, sizeof(double), cmp_double);
+    char line[160];
+    int len = snprintf(line, sizeof(line), "hot_rounds=%zu hot_p50_ms=%.1f hot_p99_ms=%.1f hot_max_ms=%.1f ", n,
+                       n ? t[n / 2] : 0.0, n ? t[n * 99 / 100] : 0.0, n ? t[n - 1] : 0.0);
+    if (write(out, line, (size_t)len) != len) _exit(3);
+    _exit(0);
+}
+
+static void mixed_batch(int out, size_t bytes, double until)
+{
+    size_t pages = bytes / PAGE_SZ, rounds = 0;
+    while (now_ms() < until) {
+        uint8_t *buf = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (buf == MAP_FAILED) {
+            fprintf(stderr, "swap_test: batch mmap of %zu MiB failed (errno=%d)\n", bytes >> 20, errno);
+            _exit(1);
+        }
+        for (size_t i = 0; i < pages; i++) fill_compressible_page(buf + i * PAGE_SZ, (uint32_t)(i + rounds));
+        for (size_t i = 0; i < pages; i++) {
+            if (check_compressible_page(buf + i * PAGE_SZ, (uint32_t)(i + rounds)) != 0) _exit(2);
+        }
+        munmap(buf, bytes);
+        rounds++;
+    }
+    char line[64];
+    int len = snprintf(line, sizeof(line), "batch_rounds=%zu ", rounds);
+    if (write(out, line, (size_t)len) != len) _exit(3);
+    _exit(0);
+}
+
+static void mixed_file(int out, size_t bytes, double until)
+{
+    const char *path = "/root/mixed.dat";
+    static uint8_t chunk[65536];
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) _exit(1);
+    for (size_t i = 0; i < sizeof(chunk); i++) chunk[i] = (uint8_t)(i * 31);
+    for (size_t done = 0; done < bytes; done += sizeof(chunk)) {
+        if (write(fd, chunk, sizeof(chunk)) != (ssize_t)sizeof(chunk)) _exit(2);
+    }
+    size_t passes = 0;
+    while (now_ms() < until) {
+        lseek(fd, 0, SEEK_SET);
+        while (read(fd, chunk, sizeof(chunk)) > 0) {
+        }
+        passes++;
+    }
+    close(fd);
+    unlink(path);
+    char line[64];
+    int len = snprintf(line, sizeof(line), "file_passes=%zu ", passes);
+    if (write(out, line, (size_t)len) != len) _exit(3);
+    _exit(0);
+}
+
+static int test_mixed(int seconds, long window_ms, long file_percent, long batch_percent)
+{
+    if (window_ms >= 0) {
+        char cmd[48];
+        snprintf(cmd, sizeof(cmd), "refault_window_ms %ld\n", window_ms);
+        CHECK(write_cmd(cmd) == 0);
+    }
+    long ram_kb = read_kv("/proc/meminfo", "MemTotal");
+    CHECK(ram_kb > 0);
+    size_t ram = (size_t)ram_kb * 1024;
+    // Swap raises the commit limit past RAM; most pages still go to the compressed pool first.
+    unlink(SWAP_FILE);
+    int sfd = open(SWAP_FILE, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    CHECK(sfd >= 0);
+    static uint8_t zeros[65536];
+    for (size_t done = 0; done < ram / 2; done += sizeof(zeros)) {
+        CHECK(write(sfd, zeros, sizeof(zeros)) == (ssize_t)sizeof(zeros));
+    }
+    close(sfd);
+    CHECK(syscall(SYS_swapon, SWAP_FILE, 0) == 0);
+    static const char *keys[] = {"anon_refaults", "zpool_decompresses", "anon_skipped", "anon_fallbacks",
+                                 "anon_freed", "zpool_compresses", "swap_outs", "swap_ins"};
+    enum { NKEYS = sizeof(keys) / sizeof(keys[0]) };
+    long before[NKEYS];
+    for (int i = 0; i < NKEYS; i++) before[i] = read_kv("/proc/vos/mm", keys[i]);
+    int pipes[3][2];
+    pid_t kids[3];
+    double until = now_ms() + seconds * 1000.0;
+    void (*work[3])(int, size_t, double) = {mixed_hot, mixed_batch, mixed_file};
+    size_t sizes[3] = {ram / 4 / PAGE_SZ * PAGE_SZ, ram / 100 * (size_t)batch_percent / PAGE_SZ * PAGE_SZ, ram / 100 * (size_t)file_percent / 65536 * 65536};
+    for (int k = 0; k < 3; k++) {
+        CHECK(pipe(pipes[k]) == 0);
+        kids[k] = fork();
+        CHECK(kids[k] >= 0);
+        if (kids[k] == 0) {
+            close(pipes[k][0]);
+            work[k](pipes[k][1], sizes[k], until);
+        }
+        close(pipes[k][1]);
+    }
+    char line[768];
+    size_t len = (size_t)snprintf(line, sizeof(line), "mixed: window_ms=%ld ram_mb=%zu ",
+                                  read_kv("/proc/vos/mm", "refault_window_ms"), ram >> 20);
+    int failed = 0;
+    for (int k = 0; k < 3; k++) {
+        ssize_t n = read(pipes[k][0], line + len, sizeof(line) - len - 1);
+        if (n > 0) len += (size_t)n;
+        close(pipes[k][0]);
+        int status;
+        waitpid(kids[k], &status, 0);
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            failed++;
+            len += (size_t)snprintf(line + len, sizeof(line) - len, "%s=died(%d) ", k == 0 ? "hot" : k == 1 ? "batch" : "file", status);
+        }
+    }
+    for (int i = 0; i < NKEYS; i++) {
+        len += (size_t)snprintf(line + len, sizeof(line) - len, "%s=%ld ", keys[i],
+                                read_kv("/proc/vos/mm", keys[i]) - before[i]);
+    }
+    puts(line);
+    CHECK(syscall(SYS_swapoff, SWAP_FILE) == 0);
+    unlink(SWAP_FILE);
+    return failed != 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "refault") == 0) return test_refault();
+    if (argc >= 3 && strcmp(argv[1], "mixed") == 0) {
+        return test_mixed(atoi(argv[2]), argc > 3 ? atol(argv[3]) : -1, argc > 4 ? atol(argv[4]) : 10,
+                          argc > 5 ? atol(argv[5]) : 75);
+    }
     if (test_zero_pages() != 0 || test_zpool_basic() != 0) {
         return 1;
     }
