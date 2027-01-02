@@ -77,6 +77,12 @@ const GREETER = -1;     // the login and lock screen's desk
 const KEY_ESC = 1;
 const KEY_TAB = 15;
 const KEY_F4 = 62;
+const KEY_Q = 16;
+const KEY_W = 17;
+const KEY_H = 35;
+const KEY_L = 38;
+const KEY_GRAVE = 41;
+const KEY_M = 50;
 const EVENT_SIZE = 24;
 
 // Decorations: a light title bar with three round buttons on the left (close, minimize, zoom)
@@ -1402,6 +1408,10 @@ class Server {
                     let win = this.handles[handle];
                     win.client.send(new proto.Message(win.id, proto.CLOSE));
                 }
+            } else if (r.opcode == proto.MINIMIZE_TOPLEVEL) {
+                let handle = r.next_int();
+                if (r.bad) { c.error(obj, proto.ERR_INVALID_REQUEST, "bad minimize toplevel"); return; }
+                if (this.handles.contains(handle) && this.sees(c, this.handles[handle])) { this.minimize(this.handles[handle]); }
             } else if (r.opcode == proto.MENU_ACTION) {
                 let handle = r.next_int();
                 let item = r.next_int();
@@ -1953,6 +1963,8 @@ class Server {
             win.mapped = true;
             if (this.splash && (win.role == proto.ROLE_GREETER || win.normal())) { this.end_splash(); }
             win.open_t = 0.08;     // a fade, also under Reduce Motion
+            // The input method's candidates come and go with each key: they appear at once
+            if (win.role == proto.ROLE_CANDIDATE) { win.open_t = 1.0; }
             let d = this.desk_for(win);
             if (win.normal()) {
                 d.stack.push(win);
@@ -2119,6 +2131,16 @@ class Server {
         } else {
             this.desks[this.active] = this.desk;
             this.active = uid;
+        }
+        // The panels left behind are not drawn: their blurred backdrops (the login screen's
+        // fill the screen, twice over) go, and are made again when they are shown
+        for du in this.desks.keys() {
+            for p in this.desks[du].panels {
+                p.fr_cache = [];
+                p.fr_raw = [];
+                p.fr_level = -1;
+                p.fr_raw_level = -1;
+            }
         }
         if (this.desks.contains(uid)) {
             this.desk = this.desks[uid];
@@ -2954,6 +2976,7 @@ class Server {
                 return;
             }
         }
+        if (pressed && !is_mod && this.shortcut(code)) { return; }
         if (this.focus == nil) { return; }
         let ch = 0;
         if (pressed && !is_mod) { ch = this.keys.translate(code); }
@@ -2964,6 +2987,77 @@ class Server {
             this.repeat_code = code;
             let _ = sys.timerfd_set(this.repeat_timer, this.repeat_delay_ns, this.repeat_ns);
         }
+    }
+
+    // The shortcuts every program has (docs/shortcuts.md), taken before the window sees the key;
+    // true if the key was one. In a terminal the window's own ones take Shift as well, so that
+    // Ctrl+W, Ctrl+Q and the rest reach the programs in it.
+    func shortcut(code: int) -> bool {
+        let mods = this.keys.mods & (proto.MOD_SHIFT | proto.MOD_CTRL | proto.MOD_ALT);
+        let greeter = false;
+        for p in this.desk.panels { if (p.mapped && p.role == proto.ROLE_GREETER) { greeter = true; } }
+        if (greeter) { return false; }
+        // The shell's: passed to the menu bar's program
+        let shell = -1;
+        if (code == KEY_F4 && mods == 0) { shell = proto.SHORTCUT_LAUNCHPAD; }
+        if (code == KEY_L && mods == (proto.MOD_CTRL | proto.MOD_ALT)) { shell = proto.SHORTCUT_LOCK; }
+        if (shell > 0) {
+            let sent = false;
+            for p in this.desk.panels {
+                if (p.mapped && p.role == proto.ROLE_MENU_BAR) {
+                    p.client.send(new proto.Message(proto.DISPLAY, proto.SHORTCUT).arg(shell));
+                    sent = true;
+                }
+            }
+            return sent;
+        }
+        let win = this.focus;
+        if (win == nil || win.client.dead) { return false; }
+        // Alt+`: the program's next window
+        if (code == KEY_GRAVE && (mods == proto.MOD_ALT || mods == (proto.MOD_ALT | proto.MOD_SHIFT)) && win.normal()) {
+            let mine: vector<Window> = [];
+            for w in this.desk.stack {
+                if (w.client == win.client && w.app_id == win.app_id && w.mapped && !w.minimized) { mine.push(w); }
+            }
+            if (mine.len() < 2) { return true; }
+            // The stack's top is the focused one: the one under it (or the bottom one, backwards)
+            let next = mine[mine.len() - 2];
+            if ((mods & proto.MOD_SHIFT) != 0) { next = mine[0]; }
+            this.raise(next);
+            this.set_focus(next);
+            return true;
+        }
+        if (!win.normal() && win.role != proto.ROLE_LAUNCHPAD) { return false; }
+        let want = proto.MOD_CTRL;
+        if (win.text_on && win.text_purpose == proto.TEXT_TERMINAL) { want = proto.MOD_CTRL | proto.MOD_SHIFT; }
+        if (mods != want) { return false; }
+        if (code == KEY_W) {
+            win.client.send(new proto.Message(win.id, proto.CLOSE));
+            return true;
+        }
+        if (code == KEY_Q) {
+            // Every window of the program, as its Quit in the Dock does
+            let targets: vector<Window> = [];
+            for id in win.client.windows.keys() { targets.push(win.client.windows[id]); }
+            for w in targets {
+                if (w.mapped && (w.normal() || w.role == proto.ROLE_LAUNCHPAD) && w.app_id == win.app_id) {
+                    w.client.send(new proto.Message(w.id, proto.CLOSE));
+                }
+            }
+            return true;
+        }
+        if (!win.normal()) { return false; }
+        if (code == KEY_M) {
+            this.minimize(win);
+            return true;
+        }
+        if (code == KEY_H) {
+            let all: vector<Window> = [];
+            for w in this.desk.stack { if (w.client == win.client && w.app_id == win.app_id) { all.push(w); } }
+            for w in all { this.minimize(w); }
+            return true;
+        }
+        return false;
     }
 
     // The held key again, as a press with pressed = 2
@@ -3855,6 +3949,9 @@ class Server {
         quick.clear();
         let quick_win = this.rv_quick_win;   // kept between frames: no allocation
         quick_win.clear();
+        this.rv_over_quick.clear();     // quick_near() reads them from here on
+        this.rv_over_win.clear();
+        this.rv_part_win.clear();
         for (let i = 0; i < this.panel_damage.len(); i += 1) {
             let p = this.panel_damage_win[i];
             let r = this.panel_damage[i].intersect(p.outer());
@@ -3871,13 +3968,19 @@ class Server {
         }
         this.panel_damage.clear();
         this.panel_damage_win.clear();
-        // The long way may have come to pass for a panel after all
-        let qi = 0;
-        while (qi < quick.len()) {
-            if (this.backdrop_unchanged(quick_win[qi])) { qi += 1; continue; }
-            this.add_damage(quick[qi]);
-            quick.erase(qi);
-            quick_win.erase(qi);
+        // The long way may have come to pass for a panel after all (which may take another
+        // panel's cache away in turn: until nothing changes)
+        let again = true;
+        while (again) {
+            again = false;
+            let qi = 0;
+            while (qi < quick.len()) {
+                if (this.backdrop_unchanged(quick_win[qi])) { qi += 1; continue; }
+                this.add_damage(quick[qi]);
+                quick.erase(qi);
+                quick_win.erase(qi);
+                again = true;
+            }
         }
         if (this.gpu || this.overlay_damage.len() > 0 && this.no_frosted_panels()) {
             for r in this.overlay_damage { this.add_damage(r); }
@@ -4351,10 +4454,13 @@ class Server {
         if (o.empty() || p.fr_raw_level != this.panel_glass(p) || p.fr_level != this.panel_glass(p)) { return none; }
         if (p.fr_rect.x != o.x || p.fr_rect.y != o.y || p.fr_rect.w != o.w || p.fr_rect.h != o.h) { return none; }
         if (p.fr_raw.len() != p.fr_raw_rect.w * p.fr_raw_rect.h || !p.fr_raw_rect.covers(o)) { return none; }
-        // Panels below it are part of what it blurs: those must not have changed
+        // Panels below it are part of what it blurs: those must not change this frame (the
+        // long way draws all of such a panel, which a part of p would not cover)
         for q in this.desk.panels {
             if (q == p) { break; }
-            if (q.frosted() && !q.outer().intersect(p.fr_raw_rect).empty()) { return none; }
+            if (!q.frosted() || q.outer().intersect(p.fr_raw_rect).empty()) { continue; }
+            if (win_index(this.rv_part_win, q) >= 0 || this.quick_near(q, p.fr_raw_rect)) { return none; }
+            for d in this.damage { if (!d.intersect(q.outer()).empty()) { return none; } }
         }
         let k = this.m.scale;
         let reach = 18 * k;
@@ -4427,10 +4533,22 @@ class Server {
         for d in this.damage {
             if (!d.intersect(around).empty()) { return false; }
         }
-        // Panels below it are part of what it blurs; one of another desk is not shown at all
+        // Panels below it are part of what it blurs: their own new content from their cache
+        // changes it too (their long way is in the damage). One of another desk is not shown.
         for q in this.desk.panels {
             if (q == p) { return true; }
-            if (q.frosted() && !q.outer().intersect(around).empty()) { return false; }
+            if (q.frosted() && !q.outer().intersect(around).empty() && this.quick_near(q, around)) { return false; }
+        }
+        return false;
+    }
+
+    // Whether panel q's content drawn over its cached backdrop this frame reaches r
+    func quick_near(q: Window, r: Rect) -> bool {
+        for (let i = 0; i < this.rv_quick.len(); i += 1) {
+            if (this.rv_quick_win[i] == q && !this.rv_quick[i].intersect(r).empty()) { return true; }
+        }
+        for (let i = 0; i < this.rv_over_quick.len(); i += 1) {
+            if (this.rv_over_win[i] == q && !this.rv_over_quick[i].intersect(r).empty()) { return true; }
         }
         return false;
     }

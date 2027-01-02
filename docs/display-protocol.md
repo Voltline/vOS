@@ -92,6 +92,7 @@ The arguments follow:
 | 24 | `IM_DELETE_SURROUNDING` | context, bytes before, bytes after the window's cursor to delete |
 | 25 | `IM_STATUS` | current, sources: the input method's sources, one per line as id, tab, short label, tab, name, and the current one's id; passed on to its user's menu bar as `IM_STATUS` |
 | 26 | `IM_SELECT` | id: switch the user's input method to that source, passed on to it as `IM_SELECT` |
+| 27 | `MINIMIZE_TOPLEVEL` | toplevel handle: minimize that window, for the shell's Hide |
 
 The formats are `XRGB8888` (1) and `ARGB8888` (2, premultiplied alpha, blended over what is behind). The descriptor of `CREATE_BUFFER` must be a memfd sealed with `F_SEAL_SHRINK` and at least `stride * height` bytes long. The seal keeps the server's mapping from losing pages while it reads them.
 
@@ -121,6 +122,7 @@ The formats are `XRGB8888` (1) and `ARGB8888` (2, premultiplied alpha, blended o
 | 14 | `IM_SURROUNDING` | context, text, cursor, anchor: the text around the window's cursor (offsets in bytes); not for terminals |
 | 15 | `IM_STATUS` | current, sources: as the request, to the clients with a menu bar window in the input method's user's session, when it changes and when a menu bar appears; both empty when the input method goes |
 | 16 | `IM_SELECT` | id: to the input method, a menu bar's `IM_SELECT` |
+| 17 | `SHORTCUT` | id (`SHORTCUT_LAUNCHPAD` 1, `SHORTCUT_LOCK` 2): a desktop shortcut was pressed, to the clients with a menu bar window |
 
 The error codes are:
 
@@ -348,6 +350,7 @@ A client that sends `SET_SCALE` with the screen's scale draws pixel for pixel, a
 The server reads every evdev device:
 
 - Keys go to the focused window, translated by the keymap.
+- The server takes the desktop's shortcuts first, as [shortcuts.md](shortcuts.md) lists them.
 - Absolute tablet coordinates are scaled through `EVIOCGABS`, and relative mice move the pointer too.
 - The cursor is the GPU's hardware cursor (`VOSFB_CURSOR_IMAGE`, `VOSFB_CURSOR_MOVE`).
 - A button press grabs the pointer for its window until the release.

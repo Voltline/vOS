@@ -44,10 +44,19 @@ Managing them, as on macOS:
   the app id is the program's name, as its windows report it). The drag carries the type
   `application/x-vos-bundle` (`display.BUNDLE_MIME`, the paths one per line) besides
   `text/uri-list`, so the Dock knows before the drop. A pinned bundle shows the bundle's icon.
-- The Launchpad (`vlaunchpad`, the Dock's Launchpad icon) fills the screen with the
-  applications in pages of seven columns, in name order; typing searches them by name, in the
-  user's language or English. A click starts one; a click on the background, Escape, or another
-  window taking the keyboard closes it. Starting it again while it is open closes it.
+- The Launchpad (`vlaunchpad`, the Dock's Launchpad icon, or F4) fills the screen with the
+  applications in pages of seven columns; typing searches them by name, in the user's language
+  or English. A click starts one; a click on the background, Escape, or another window taking
+  the keyboard closes it. Starting it again while it is open (F4 again) closes it.
+- Dragging an icon in the Launchpad moves it: the others make room once the pointer rests
+  between two icons, and the sides of the screen turn the page. Dropped on the middle of
+  another icon, the two become a folder; a click opens it, a click on its name renames it, and
+  an icon dragged out of it leaves it (one left alone ends the folder). The order and the
+  folders are kept in `~/.config/vos/launchpad.conf`, a line per place: an application's id,
+  or `folder|name|id,id,...`; applications not named there follow in name order.
+- A right click on an icon offers Open, Show in Files, and Move to Trash for bundles in the
+  home folder (the system's own bundles cannot be removed); a bundle moved to `~/.Trash` is
+  gone from the Launchpad.
 
 vLang programs read bundles with the `bundle` module (`user/display/bundle.vl`): `load(path)`,
 `scan()`, and `launch(bundle, args)`.

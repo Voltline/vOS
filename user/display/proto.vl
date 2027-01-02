@@ -51,6 +51,7 @@ pub const IM_DELETE_SURROUNDING = 24;   // context, bytes before, bytes after th
 pub const IM_STATUS = 25;       // current, sources: the input sources (one per line: id TAB label TAB name)
                                 // and the current one's id, passed on to the user's menu bar as IM_STATUS_EVENT
 pub const IM_SELECT = 26;       // id: switch the user's input method to that source (from the menu bar)
+pub const MINIMIZE_TOPLEVEL = 27;   // toplevel handle: minimize that window (for the shell's Hide)
 
 // Display events
 pub const WELCOME = 0;          // version, screen width, screen height, scale (screen pixels per point)
@@ -77,6 +78,12 @@ pub const IM_SURROUNDING = 14;  // context, text, cursor, anchor: the text aroun
 pub const IM_KEY_TIMEOUT_MS = 300;  // keys not answered by then go to the window
 pub const IM_STATUS_EVENT = 15; // current, sources: as IM_STATUS, to the menu bar of the input method's user
 pub const IM_SELECT_EVENT = 16; // id: to the input method, from IM_SELECT
+pub const SHORTCUT = 17;        // id (SHORTCUT_*): a desktop shortcut was pressed, to the clients that show
+                                // a menu bar in the shown session
+
+// The desktop's shortcuts the server passes to the shell (docs/shortcuts.md)
+pub const SHORTCUT_LAUNCHPAD = 1;   // F4
+pub const SHORTCUT_LOCK = 2;        // Ctrl+Alt+L
 
 // What a window's text is for (WINDOW_TEXT_INPUT)
 pub const TEXT_NORMAL = 0;

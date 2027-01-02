@@ -1134,39 +1134,62 @@ def dock_icon(i: int) -> tuple:
 def launchpad_check(_port: int) -> str:
     """The Launchpad: over the whole screen it dims the desktop and shows the applications with
     white names; Activity Monitor, the first, dragged onto the Dock between Files and Launchpad is
-    pinned there; Escape closes it. With VOS_SMOKE_SHOTS set, kept as launchpad.ppm."""
+    pinned there; the second icon dropped on the middle of the third makes a folder, which opens
+    with a click and closes with Escape; F4 (the shell's shortcut) closes the Launchpad; Ctrl+W
+    then closes vclock's window. With VOS_SMOKE_SHOTS set, kept as launchpad.ppm, dockgap.ppm,
+    dockadded.ppm, folder.ppm and folderopen.ppm."""
     def names(at):
         # The first row's names, right of where vclock's window (white dial) stands
-        return sum(at(x, y) == "ffffff" for x in range(280, 1160) for y in range(201, 221))
+        return sum(at(x, y) == "ffffff" for x in range(280, 1160) for y in range(192, 214))
+    keep = os.environ.get("VOS_SMOKE_SHOTS")
+
+    def shot(name):
+        if keep:
+            _screen_until(lambda at: True)
+            shutil.copy(os.path.join(os.path.dirname(QMP_PATH), "ws.ppm"), os.path.join(keep, name))
+
+    def drag(a, b, steps):
+        moves = [_pointer(a[0] + (b[0] - a[0]) * i // steps, a[1] + (b[1] - a[1]) * i // steps) for i in range(1, steps + 1)]
+        for cmd in [_pointer(*a), _button(True), *moves]:
+            qmp(cmd)
+            time.sleep(0.05)
     at = _screen_until(lambda at: names(at) > 100)
     shown = names(at)
-    keep = os.environ.get("VOS_SMOKE_SHOTS")
     if keep and shown > 100:
         shutil.copy(os.path.join(os.path.dirname(QMP_PATH), "ws.ppm"), os.path.join(keep, "launchpad.ppm"))
-    # Its first icon (80 points): the grid of 136-point cells starts at 164, 112 on a 1280x800 screen
-    first = (164 + 68, 112 + 4 + 40)
+    # Icons of 71 points in cells of 120 x 113 from 220, 112 on a 1280x800 screen
+    def icon(i):
+        return (220 + 60 + 120 * i, 112 + 4 + 35)
     fx, fy = dock_icon(0)
-    target = (fx + 33, fy)
-    moves = [_pointer(first[0] + (target[0] - first[0]) * i // 24, first[1] + (target[1] - first[1]) * i // 24)
-             for i in range(1, 25)]
-    for cmd in [_pointer(*first), _button(True), *moves]:
-        qmp(cmd)
-        time.sleep(0.05)
+    drag(icon(0), (fx + 33, fy), 24)
     time.sleep(0.8)     # the Dock makes room
-    if keep:
-        _screen_until(lambda at: True)
-        shutil.copy(os.path.join(os.path.dirname(QMP_PATH), "ws.ppm"), os.path.join(keep, "dockgap.ppm"))
+    shot("dockgap.ppm")
     qmp(_button(False))
     time.sleep(1.5)
-    if keep:
-        _screen_until(lambda at: True)
-        shutil.copy(os.path.join(os.path.dirname(QMP_PATH), "ws.ppm"), os.path.join(keep, "dockadded.ppm"))
+    shot("dockadded.ppm")
+    drag(icon(1), icon(2), 12)
+    time.sleep(0.5)
+    qmp(_button(False))
+    time.sleep(1.0)
+    shot("folder.ppm")
+    qmp(_pointer(*icon(1)))
+    time.sleep(0.2)
+    qmp(_button(True), _button(False))
+    time.sleep(1.0)
+    shot("folderopen.ppm")
     _chord("esc")
+    time.sleep(0.5)
+    _chord("f4")
     at = _screen_until(lambda at: names(at) < 10)
     state = ("shown" if shown > 100 else f"none:{shown}") + "," + ("closed" if names(at) < 10 else f"open:{names(at)}")
+    time.sleep(1.0)
+    _chord("ctrl", "w")
+    time.sleep(1.5)
+    conf = "$HOME/.config/vos/launchpad.conf"
     return (f"echo LAUNCHPAD={state}; echo DOCKADD=$(grep -c '^vmon|Activity Monitor|vopen /Applications/Monitor.app$' "
             f"$HOME/.config/vos/dock.conf)$(grep -v '^#' $HOME/.config/vos/dock.conf | head -2 | cut -d'|' -f1 | tr '\\n' ,); "
-            f"rm -f $HOME/.config/vos/dock.conf; vsettings set dock /etc/vos/dock.conf >/dev/null; kill %1; wait; echo WSEND\n")
+            f"echo LPFOLDER=$(grep -c '^folder|' {conf}),$(grep -v '^#' {conf} | wc -l); echo CTRLW=$(busybox pidof vclock | wc -w); "
+            f"rm -f $HOME/.config/vos/dock.conf {conf}; vsettings set dock /etc/vos/dock.conf >/dev/null; kill %1; wait; echo WSEND\n")
 
 
 def dock_check(_port: int) -> str:
@@ -1461,7 +1484,7 @@ GUI_REQUIRED = ["DISPLAY_TRACED", "[INIT] VirtIO-GPU ready", "virtio-gpu: ", "[T
                 "SDL driver=vosdisplay window=400x300 display=1280x800", "SDLWIN=42",
                 "INFO: Video driver: vosdisplay", "GREETER=2vos", "SESSION_IM=4", "SESSION_IM_LEFT=0", "vshell: ready", "vclock: ready", "DOCK=minimized,restored", "MENU=opened,closed",
                 "vshell: memory alert 2 sleep", "MEMALERT=closed,gone",
-                "vshell: notification from Smoke: Build finished", "BANNER=shown,gone,centre,closed", "LAUNCHPAD=shown,closed", "DOCKADD=1vfiles,vmon,",
+                "vshell: notification from Smoke: Build finished", "BANNER=shown,gone,centre,closed", "LAUNCHPAD=shown,closed", "DOCKADD=1vfiles,vmon,", "CTRLW=0", "LPFOLDER=1,",
                 "visor_hello: ready", "VISOR=42", "visor_kitdemo: vos, Wi-Fi off, volume 60%, saved 0", "KITSHOT=ok", "visor_todo: 2 items (milk, eggs), 1 done, draft ''", "TODOSHOT=ok", "vprefs: 14 panes, built true, 'scroll' finds 2, current password 'abc'", "PREFSSHOT=ok",
                 "imdemo: bound", "IMTEST READY", "imdemo: activate imtest purpose 0", "imdemo: cursor", "IMTEST PREEDIT nihao",
                 "imdemo: candidates", "IMTEST COMMIT U+4F60 U+597D", "IMTEST COMMIT U+65F6", "IMTEST KEY 28",

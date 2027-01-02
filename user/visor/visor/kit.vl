@@ -64,6 +64,7 @@ pub const KEY_A = 30;
 pub const KEY_C = 46;
 pub const KEY_V = 47;
 pub const KEY_X = 45;
+pub const KEY_Z = 44;
 
 pub struct Size {
     let w: int;
@@ -1718,6 +1719,9 @@ pub class TextField extends View {
     let secure: bool;       // a password: shown as one * per byte, not copied
     let pre: string;        // the input method's text being composed, shown at the caret
     let pre_at: int;        // its cursor, in bytes of pre
+    let undo_text: vector<string>;  // Ctrl+Z: the text before each edit, and the caret then
+    let undo_caret: vector<int>;
+    let typing: bool;       // the last edit typed a character (typing goes back in one step)
 
     // What is drawn and measured: the text with the preedit at the caret, or as many *s as the
     // text has bytes (so offsets match)
@@ -1764,10 +1768,37 @@ pub class TextField extends View {
 
     // `s` in place of the selection, or at the caret
     func insert(s: string) {
+        this.remember(s.len() > 0 && s.len() <= 4 && this.anchor == this.caret);
         let from = this.sel_from();
         this.text = this.text.substr(0, from) + s + this.text.substr(this.sel_to(), -1);
         this.caret = from + s.len();
         this.anchor = this.caret;
+        this.changed();
+    }
+
+    // Keeps the text for Ctrl+Z before an edit; a run of typed characters keeps it once
+    func remember(typed: bool) {
+        if (!(typed && this.typing && this.undo_text.len() > 0)) {
+            this.undo_text.push(this.text);
+            this.undo_caret.push(this.caret);
+            if (this.undo_text.len() > 50) {
+                this.undo_text.erase(0);
+                this.undo_caret.erase(0);
+            }
+        }
+        this.typing = typed;
+    }
+
+    func undo() {
+        let n = this.undo_text.len();
+        if (n == 0) { return; }
+        this.text = this.undo_text[n - 1];
+        this.caret = this.undo_caret[n - 1];
+        if (this.caret > this.text.len()) { this.caret = this.text.len(); }
+        this.anchor = this.caret;
+        this.undo_text.pop();
+        this.undo_caret.pop();
+        this.typing = false;
         this.changed();
     }
 
@@ -1899,6 +1930,7 @@ pub class TextField extends View {
         if (ctrl) {
             let h = this.host.get();
             if (code == KEY_A) { this.select_all(); return true; }
+            if (code == KEY_Z) { this.undo(); return true; }
             if (code == KEY_C || code == KEY_X) {
                 if (this.has_selection() && h != nil && !this.secure) {
                     h.copy(this.selected());

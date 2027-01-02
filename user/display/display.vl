@@ -50,6 +50,8 @@ pub enum Event {
     DragDrop(window: int, x: int, y: int, action: int, mime: string, data: string, file_fd: int),  // file_fd: the
                                                         // first file, opened by the source, or -1; the program closes it
     DragEnded(window: int, accepted: bool, action: int),    // to the source: how its drag ended
+    Shortcut(id: int),                                  // a desktop shortcut (proto.SHORTCUT_*), to programs
+                                                        // with a menu bar window
     DesktopButton(button: int, x: int, y: int),         // a press on the bare desktop (screen pixels), to
                                                         // programs with a menu bar window
     MemoryLow(level: int, avail_kb: int, total_kb: int, pid: int, rss_kb: int, name: string),
@@ -336,6 +338,11 @@ pub class Connection {
         return this.send(new proto.Message(proto.DISPLAY, proto.IM_DELETE_SURROUNDING).arg(ctx).arg(before).arg(after));
     }
 
+    // Minimizes another program's window (for the shell's Hide)
+    func minimize_toplevel(handle: int) -> error {
+        return this.send(new proto.Message(proto.DISPLAY, proto.MINIMIZE_TOPLEVEL).arg(handle));
+    }
+
     // Asks another program's window to close, as its close button would (for docks)
     func close_toplevel(handle: int) -> error {
         return this.send(new proto.Message(proto.DISPLAY, proto.CLOSE_TOPLEVEL).arg(handle));
@@ -502,6 +509,8 @@ pub class Connection {
                 let _ = r.next_int();
                 let x = r.next_int();
                 this.pending.push(Event.DesktopButton(button: button, x: x, y: r.next_int()));
+            } else if (r.opcode == proto.SHORTCUT) {
+                this.pending.push(Event.Shortcut(id: r.next_int()));
             } else if (r.opcode == proto.MEMORY_LOW) {
                 let level = r.next_int();
                 let avail = r.next_int();

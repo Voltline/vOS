@@ -145,6 +145,12 @@ func menu_item(label: string, id: int) -> MenuItem {
     return m;
 }
 
+func menu_item_key(label: string, keys: string, id: int) -> MenuItem {
+    let m = menu_item(label, id);
+    m.shortcut = keys;
+    return m;
+}
+
 // Menus from WINDOW_SET_MENUS text, in the order their titles first appear
 func parse_menus(spec: string) -> vector<Menu> {
     let out: vector<Menu> = [];
@@ -1901,7 +1907,7 @@ class Shell {
         this.menu_owner = this.focused_handle();
         let system = new Menu();
         system.title = "";
-        system.items = [menu_item(this.tr.t("About vOS"), SYS_ABOUT), menu_item("", -1), menu_item(this.tr.t("Lock Screen"), SYS_LOCK),
+        system.items = [menu_item(this.tr.t("About vOS"), SYS_ABOUT), menu_item("", -1), menu_item_key(this.tr.t("Lock Screen"), "Ctrl+Alt+L", SYS_LOCK),
                         menu_item(this.tr.t("Switch User\xe2\x80\xa6"), SYS_SWITCH), menu_item(this.tr.t("Log Out"), SYS_LOG_OUT), menu_item("", -1),
                         menu_item(this.tr.t("Restart"), SYS_RESTART), menu_item(this.tr.t("Shut Down"), SYS_SHUT_DOWN)];
         system.x = 6;
@@ -2265,6 +2271,16 @@ class Shell {
                             try this.choose(this.popup_item(x / k, y / k));
                         }
                         if (win == this.dock.id) { this.dock_button(button, pressed, x, y); }
+                    }
+                    case Shortcut(id) {
+                        // The desktop's shortcuts (docs/shortcuts.md): F4 the Launchpad (it closes
+                        // itself when already open), Ctrl+Alt+L locks
+                        if (id == proto.SHORTCUT_LAUNCHPAD) {
+                            let _, err = os.start(["vlaunchpad"], nil, nil);
+                            if (err != nil) { eprintln("vshell:", err); }
+                        } else if (id == proto.SHORTCUT_LOCK) {
+                            this.session(SESSION_LOCK, []);
+                        }
                     }
                     case DesktopButton(button, x, y) {
                         if (button == proto.BTN_RIGHT) {

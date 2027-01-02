@@ -1638,3 +1638,13 @@ Could not restart the input method
 
 Hangul
 韩语
+
+Show in Files
+在“文件”中显示
+
+Remove from Folder
+从文件夹中移除
+
+Move to Trash
+移到废纸篓
+
