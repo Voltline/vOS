@@ -145,6 +145,9 @@ void mm_destroy(struct mm *mm);     // Drops a reference
 // lock is free, up to `max` pages, so that reclaim can free them; caller holds vn->lock.
 size_t mm_unmap_file_pages(struct vnode *vn, size_t max);
 size_t mm_reclaim_anon(size_t goal_pages, bool prefer_disk);
+// Like mm_reclaim_anon() without prefer_disk, but only into the compressed pool: never takes a
+// vnode lock, so a caller may hold one.
+size_t mm_compress_anon(size_t goal_pages);
 int mm_swapoff_disk(void);
 ssize_t mm_proc_control(const char *buf, size_t len);
 void mm_get(struct mm *mm);

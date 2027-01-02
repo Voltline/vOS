@@ -480,6 +480,9 @@ struct page_cache {
     size_t slots;
     size_t used;
     uint64_t last_used; // Monotonic touch counter for LRU eviction
+    // Set when a page is handed out for a mapping, cleared when a scan for mapped pages found
+    // none: a large file that is only read then costs that scan once, not on every reclaim.
+    bool maybe_mapped;
 };
 
 static struct page_cache *caches = NULL;
@@ -594,9 +597,21 @@ static struct vnode *reclaim_candidate(bool (*want)(const struct page_cache *, s
             for (int k = 0; k < nskip && !skipped; k++) {
                 skipped = skip[k] == c->vn;
             }
+            bool mapped_only = want == unmappable;
+            if (mapped_only && !__atomic_load_n(&c->maybe_mapped, __ATOMIC_RELAXED)) {
+                continue;
+            }
+            // Stop at the last cached page: a large file may have few of its slots filled.
             bool has = false;
-            for (size_t i = 0; !skipped && i < c->slots && !has; i++) {
-                has = want(c, i);
+            size_t seen = 0;
+            for (size_t i = 0; !skipped && i < c->slots && !has && seen < __atomic_load_n(&c->used, __ATOMIC_RELAXED); i++) {
+                if (__atomic_load_n(&c->pages[i], __ATOMIC_RELAXED)) {
+                    seen++;
+                    has = want(c, i);
+                }
+            }
+            if (mapped_only && !skipped && !has) {
+                __atomic_store_n(&c->maybe_mapped, false, __ATOMIC_RELAXED);
             }
             if (has) {
                 best_lru = c->last_used;
@@ -628,8 +643,12 @@ static struct vnode *reclaim_candidate(bool (*want)(const struct page_cache *, s
 static size_t reclaim_from_locked(struct vnode *vn, size_t target, size_t avoid)
 {
     struct page_cache *c = vn->cache;
-    size_t freed = 0;
-    for (size_t i = 0; c && i < c->slots && freed < target; i++) {
+    size_t freed = 0, left = c ? c->used : 0; // Cached pages not yet looked at
+    for (size_t i = 0; c && i < c->slots && freed < target && left > 0; i++) {
+        if (!c->pages[i]) {
+            continue;
+        }
+        left--;
         bool near = avoid != RECLAIM_ANYWHERE && i + RECLAIM_SELF_WINDOW > avoid && i < avoid + RECLAIM_SELF_WINDOW;
         if (!near && reclaimable(c, i)) {
             cache_remove_locked(c, i);
@@ -644,7 +663,7 @@ static size_t reclaim_from_locked(struct vnode *vn, size_t target, size_t avoid)
 // skipped for the next: one busy file no longer stops reclaim. Other files' locks are only
 // tried, so that no caller's lock is held while waiting for another's. Last, `self` (whose lock
 // the caller holds) gives up pages away from `self_index`.
-static size_t shrink_reclaim(size_t target, struct vnode *self, size_t self_index)
+static size_t shrink_reclaim(size_t target, struct vnode *self, size_t self_index, bool anon_first)
 {
     const struct vnode *skip[RECLAIM_SKIP];
     int nskip = 0;
@@ -691,6 +710,14 @@ static size_t shrink_reclaim(size_t target, struct vnode *self, size_t self_inde
         total += reclaim_from_locked(self, target - total, self_index); // Its cache stays
     }
 
+    // A file page being loaded can take a cold anonymous page's place before the pages programs
+    // run from do: taking those down under memory pressure only has every program fault its code
+    // back in, and the system stops answering. Compressed only, since writing to the swap file
+    // would take its lock under this one.
+    if (anon_first && total < target && smp_cpu()->noff == 0) {
+        total += mm_compress_anon(target - total);
+    }
+
     // Then clean pages that are mapped: their mappings go first, and they are faulted in again
     // when used. That needs a TLB shootdown, so not while this hart holds a spinlock. Files whose
     // lock is busy are passed over.
@@ -729,7 +756,7 @@ static int cache_load(struct vnode *vn, size_t index, uint8_t **out)
         *out = page;
         return 0;
     }
-    while (pmm_free_pages() < 2048 && shrink_reclaim(256, vn, index) > 0) {
+    while (pmm_free_pages() < 2048 && shrink_reclaim(256, vn, index, true) > 0) {
     }
     if (pmm_free_pages() < 1024) {
         return -ENOMEM;
@@ -804,6 +831,7 @@ int vfs_get_pages(struct vnode *vn, size_t index, size_t count, paddr_t *out)
                 if (err == 0) {
                     out[i] = (paddr_t)(uintptr_t)page;
                     page_get(out[i]);
+                    __atomic_store_n(&vn->cache->maybe_mapped, true, __ATOMIC_RELAXED);
                 }
             }
         }
@@ -902,7 +930,7 @@ void vfs_sync_all(void)
 
 size_t vfs_shrink_page_cache(size_t target)
 {
-    return shrink_reclaim(target, NULL, RECLAIM_ANYWHERE);
+    return shrink_reclaim(target, NULL, RECLAIM_ANYWHERE, false);
 }
 
 size_t vfs_page_cache_reclaimable(void)
@@ -910,8 +938,15 @@ size_t vfs_page_cache_reclaimable(void)
     size_t n = 0;
     spin_lock(&page_cache_lock);
     for (struct page_cache *c = caches; c; c = c->next) {
-        for (size_t i = 0; i < c->slots; i++) {
-            n += (reclaimable(c, i) || unmappable(c, i));
+        // A large file may have few pages cached: stop at the last one rather than walk every slot,
+        // since this runs under page_cache_lock and the other harts' faults wait for it. The count
+        // changes under the file's lock, so like the references it is only an estimate here.
+        size_t seen = 0;
+        for (size_t i = 0; i < c->slots && seen < __atomic_load_n(&c->used, __ATOMIC_RELAXED); i++) {
+            if (__atomic_load_n(&c->pages[i], __ATOMIC_RELAXED)) {
+                seen++;
+                n += (reclaimable(c, i) || unmappable(c, i));
+            }
         }
     }
     spin_unlock(&page_cache_lock);
