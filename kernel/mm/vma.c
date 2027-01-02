@@ -1036,7 +1036,7 @@ static int fault_locked(struct mm *mm, vaddr_t va, int access, int *code)
 }
 
 static uint64_t stat_suspend_freed;
-static size_t reclaim_anon_one_mm(struct mm *, size_t, bool, size_t, bool, bool);
+static size_t reclaim_anon_one_mm(struct mm *, size_t, bool, size_t, bool, bool, bool);
 
 // Suspend the background programs (proc_pressure_suspend) and page out their anonymous memory, in
 // use or not, since they will not run until memory is back: up to SUSPEND_PAGEOUT_MAX pages a
@@ -1051,7 +1051,7 @@ static size_t suspend_background(struct mm *faulting)
         struct mm *m = mms[i];
         mutex_lock(&m->lock);
         if (freed < SUSPEND_PAGEOUT_MAX && __atomic_load_n(&m->users, __ATOMIC_ACQUIRE) > 1) {
-            freed += reclaim_anon_one_mm(m, SUSPEND_PAGEOUT_MAX - freed, swap_disk_active(), 0, false, true);
+            freed += reclaim_anon_one_mm(m, SUSPEND_PAGEOUT_MAX - freed, swap_disk_active(), 0, false, true, false);
         }
         mutex_unlock(&m->lock);
         mm_destroy(m);
@@ -2369,8 +2369,13 @@ int mm_mempressure_level(void)
 {
     size_t total = pmm_total_pages();
     size_t free = pmm_free_pages();
+    // Decide the acute case before counting the reclaimable page cache: mm_mempressure_check()
+    // asks on every fault while free memory is this low.
+    if (free < 2 * USER_RESERVE_PAGES) {
+        return 2;
+    }
     size_t avail = mm_mem_available_pages();
-    if (avail <= total / 32 || free < 2 * USER_RESERVE_PAGES) {
+    if (avail <= total / 32) {
         return 2;
     }
     if (avail <= total / 8) {
@@ -2379,7 +2384,7 @@ int mm_mempressure_level(void)
     return 0;
 }
 
-static size_t reclaim_anon_one_mm(struct mm *, size_t, bool, size_t, bool, bool);
+static size_t reclaim_anon_one_mm(struct mm *, size_t, bool, size_t, bool, bool, bool);
 
 void mm_mempressure_check(void)
 {
@@ -2402,7 +2407,7 @@ void mm_mempressure_check(void)
     if (lvl == 1 && free >= 2 * USER_RESERVE_PAGES && cur && cur->group && cur->group->mm) {
         struct mm *mm = cur->group->mm;
         if (mutex_trylock(&mm->lock)) {
-            reclaim_anon_one_mm(mm, 1, false, 64, true, false);
+            reclaim_anon_one_mm(mm, 1, false, 64, true, false, false);
             mutex_unlock(&mm->lock);
         }
     }
@@ -2566,7 +2571,7 @@ size_t mm_proc_status(char *buf, size_t cap)
 // sparse mapping should not consume an entire fault's latency budget. The
 // pressure sampler only ages entries, never writes to the swap device.
 static size_t reclaim_anon_one_mm(struct mm *mm, size_t max, bool prefer_disk,
-                                  size_t budget, bool age_only, bool take_young)
+                                  size_t budget, bool age_only, bool take_young, bool no_disk)
 {
     paddr_t batch[64];
     size_t n = 0;
@@ -2668,7 +2673,7 @@ static size_t reclaim_anon_one_mm(struct mm *mm, size_t max, bool prefer_disk,
                 } else {
                     err = swap_zpool_store(pa, &sslot);
                     stype = PTE_SWAP_TYPE_ZPOOL;
-                    if (err != 0 && swap_disk_active()) {
+                    if (err != 0 && !no_disk && swap_disk_active()) {
                         err = swap_disk_store(pa, &sslot);
                         stype = PTE_SWAP_TYPE_DISK;
                     }
@@ -2703,7 +2708,7 @@ finish:
     return done;
 }
 
-size_t mm_reclaim_anon(size_t goal_pages, bool prefer_disk)
+static size_t reclaim_anon(size_t goal_pages, bool prefer_disk, bool no_disk)
 {
     uint64_t start = monotonic_ns();
     size_t freed = 0;
@@ -2717,7 +2722,7 @@ size_t mm_reclaim_anon(size_t goal_pages, bool prefer_disk)
             size_t want = goal_pages - freed;
             size_t budget = pass < 2 ? (want < 256 ? 512 : want * 2) : 0;
             vaddr_t start_va = mm->reclaim_cursor;
-            size_t n = reclaim_anon_one_mm(mm, want, prefer_disk, budget, false, false);
+            size_t n = reclaim_anon_one_mm(mm, want, prefer_disk, budget, false, false, no_disk);
             if (!pass && !n) mm->reclaim_cursor = start_va;
             freed += n;
             mutex_unlock(&mm->lock);
@@ -2730,7 +2735,7 @@ size_t mm_reclaim_anon(size_t goal_pages, bool prefer_disk)
         uint32_t after = 0;
         struct mm *mm;
         while (freed < goal_pages && (mm = next_mm_waiting(&after)) != NULL) {
-            freed += reclaim_anon_one_mm(mm, goal_pages - freed, true, 0, false, false);
+            freed += reclaim_anon_one_mm(mm, goal_pages - freed, true, 0, false, false, false);
             mutex_unlock(&mm->lock);
             mm_destroy(mm);
         }
@@ -2738,6 +2743,16 @@ size_t mm_reclaim_anon(size_t goal_pages, bool prefer_disk)
     __atomic_add_fetch(&stat_anon_freed, freed, __ATOMIC_RELAXED);
     __atomic_add_fetch(&stat_reclaim_ns, monotonic_ns() - start, __ATOMIC_RELAXED);
     return freed;
+}
+
+size_t mm_reclaim_anon(size_t goal_pages, bool prefer_disk)
+{
+    return reclaim_anon(goal_pages, prefer_disk, false);
+}
+
+size_t mm_compress_anon(size_t goal_pages)
+{
+    return reclaim_anon(goal_pages, false, true);
 }
 
 int mm_swapoff_disk(void)
