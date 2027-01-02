@@ -1,0 +1,5 @@
+vicon 1
+# Symbol: reply, answer a message (drawn in one colour, chosen when it is drawn)
+grid 24
+path M9.5 6 L4 11.5 L9.5 17 M4 11.5 L14 11.5 Q20 11.5 20 17.5 L20 19
+  stroke 1.75 #000

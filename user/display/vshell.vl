@@ -127,6 +127,7 @@ const KEY_ENTER = 28;
 class MenuItem {
     let label: string;
     let id: int;        // -1 for a separator
+    let shortcut: string;   // the keys, as the program names them ("Ctrl+N"), shown on the right
 }
 
 class Menu {
@@ -162,7 +163,11 @@ func parse_menus(spec: string) -> vector<Menu> {
             out.push(menu);
         }
         if (parts[1] == "-") { menu.items.push(menu_item("", -1)); }
-        else { menu.items.push(menu_item(parts[1], int(id))); }
+        else {
+            let it = menu_item(parts[1], int(id));
+            if (parts.len() > 3) { it.shortcut = parts[3].trim(); }
+            menu.items.push(it);
+        }
     }
     return out;
 }
@@ -950,7 +955,9 @@ class Shell {
             if (item.id < 0) { h += SEP_H; }
             else {
                 h += ITEM_H;
-                w = max(w, this.sans.width(item.label) / k + 44);
+                let sw = 0;
+                if (item.shortcut != "") { sw = this.sans.width(item.shortcut) / k + 28; }
+                w = max(w, this.sans.width(item.label) / k + sw + 44);
             }
         }
         this.popup_w = w;
@@ -1013,6 +1020,10 @@ class Shell {
                 color = u32(0xffffff);
             }
             let _ = c.text(this.sans, 14, y + (ITEM_H - c.line_height(this.sans)) / 2, color, 255, item.label);
+            if (item.shortcut != "") {
+                let sx = w - 14 - c.text_width(this.sans, item.shortcut);
+                let _ = c.text(this.sans, sx, y + (ITEM_H - c.line_height(this.sans)) / 2, color, 140, item.shortcut);
+            }
             y += ITEM_H;
         }
         if (!c.borrowed) { this.popup.pixels().span().copy_from(c.px.span()); }

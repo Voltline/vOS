@@ -31,6 +31,8 @@ const SPACER = 9;
 const SEPARATOR = 10;
 const BOX = 11;
 const CUSTOM = 12;
+const SWITCH = 13;
+const DIVIDER = 14;
 
 // Which root is describing itself: what reads state then is recorded
 pub class Context {
@@ -156,6 +158,8 @@ pub class Node {
     let secure: bool;
     let changed: func();
     let key: string;        // id(): what it is matched by among its stack's children
+    let drag: func(int);
+    let small: bool;
 
     // Who it is among its stack's children: a node with an id is matched with the view of the
     // same id the last time, wherever it was, so a view (and its focus) follows its item when
@@ -220,12 +224,52 @@ pub func text(s: string, size: int = 0, bold: bool = false, secondary: bool = fa
 // Large bold text
 pub func title(s: string, size: int = 22) -> Node { return text(s, size: size, bold: true); }
 
-pub func button(s: string, primary: bool = false, action: func()) -> Node {
+// small: 22 high with smaller text, for rows, toolbars and inspectors
+pub func button(s: string, primary: bool = false, small: bool = false, action: func()) -> Node {
     let n = node(BUTTON);
     n.text = s;
     n.primary = primary;
+    n.small = small;
     n.action = action;
     return n;
+}
+
+// An on/off switch showing `on`, and setting it
+pub func switch(on: State<bool>, changed: func() = nil) -> Node {
+    let n = node(SWITCH);
+    n.flag = on;
+    n.changed = changed;
+    let _ = on.get();
+    return n;
+}
+
+// A line between two panes of an hstack, dragged to resize them: `moved` gets each step, in
+// points (positive: to the right). line_at: where in its 7 points the line is drawn
+pub func divider(moved: func(int), line_at: int = 3) -> Node {
+    let n = node(DIVIDER);
+    n.drag = moved;
+    n.size = line_at;
+    return n;
+}
+
+// Children over one another, each over the whole of it; the last is on top
+pub func layers(children: vector<Node>) -> Node { return stack(kit.Z, children, 0, 0, kit.FILL); }
+
+// `content` in a sheet of the given width over `base`: base dimmed and out of reach, the sheet
+// at the top in the middle, as a window's sheet drops from its title bar
+pub func sheet(base: Node, content: Node, width: int = 420, top: int = 40) -> Node {
+    return layers([
+        base,
+        view(func() -> kit.View { return new kit.Scrim(); }).id("scrim"),
+        vstack([
+            space(height: top),
+            hstack([spacer(), layers([
+                view(func() -> kit.View { return new kit.SheetBack(); }),
+                vstack([content], padding: 20),
+            ]).frame(width: width).id("sheet card"), spacer()], align: kit.START),
+            spacer(),
+        ], spacing: 0).id("sheet"),
+    ]);
 }
 
 // A checkbox showing `on`, and setting it. `changed` (optional) runs after the user changed it,
@@ -326,6 +370,8 @@ class Mounted {
     let list: kit.ListView;
     let stack: kit.Stack;
     let scroll: kit.ScrollView;
+    let sw: kit.Switch;
+    let div: kit.Divider;
     let children: vector<Mounted>;
     let key: string;
 }
@@ -362,6 +408,12 @@ func create(n: Node) -> Mounted {
         m.view = kit.separator();
     } else if (n.kind == CUSTOM) {
         m.view = n.make();
+    } else if (n.kind == SWITCH) {
+        m.sw = kit.switch_view(n.flag.peek(), nil);
+        m.view = m.sw;
+    } else if (n.kind == DIVIDER) {
+        m.div = new kit.Divider();
+        m.view = m.div;
     } else {
         m.view = new kit.View();
     }
@@ -416,7 +468,29 @@ func update(m: Mounted, n: Node) {
             b.invalidate();
         }
         if (b.enabled == n.disabled_) { b.set_enabled(!n.disabled_); }
+        if (b.small != n.small) {
+            b.small = n.small;
+            b.needs_layout();
+            b.invalidate();
+        }
         b.on_click = n.action;
+    } else if (n.kind == SWITCH) {
+        let sw = m.sw;
+        sw.on_change = nil;
+        sw.set_on(n.flag.peek());
+        let st = n.flag;
+        let then = n.changed;
+        sw.on_change = func(on: bool) {
+            st.set(on);
+            if (then != nil) { then(); }
+        };
+    } else if (n.kind == DIVIDER) {
+        let d = m.div;
+        d.on_drag = n.drag;
+        if (d.line_at != n.size) {
+            d.line_at = n.size;
+            d.invalidate();
+        }
     } else if (n.kind == TOGGLE) {
         let c = m.check;
         if (c.title != n.text) {

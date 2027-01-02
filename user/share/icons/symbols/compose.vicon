@@ -1,0 +1,5 @@
+vicon 1
+# Symbol: compose, a new conversation (drawn in one colour, chosen when it is drawn)
+grid 24
+path M11 5 L6 5 Q4 5 4 7 L4 18 Q4 20 6 20 L17 20 Q19 20 19 18 L19 13 M10 14 L10.6 11.2 L17.5 4.3 Q18.5 3.3 19.5 4.3 L19.7 4.5 Q20.7 5.5 19.7 6.5 L12.8 13.4 Z
+  stroke 1.75 #000

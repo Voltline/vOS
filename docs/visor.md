@@ -169,6 +169,21 @@ plain:)`; `hstack` and `vstack` (`spacing`, `padding`, `align`), `scroll`, `spac
 
 `visor_todo` is a to-do list written this way; `ui_test` checks it without a window server.
 
+**Desktop pieces (2027-01).** `button(..., small: true)` is 22 high with 12 pt text, for rows,
+toolbars and inspectors. `switch(State<bool>)` is an on/off switch. `divider(moved)` goes between
+two panes of an hstack: dragging it calls `moved` with each step in points, and the program widens
+one pane by it. `layers(children)` puts its children over one another (a stack on the new axis
+`kit.Z`); `sheet(base, content, width:)` is a sheet over a window's content: the content dimmed
+and out of reach under a `kit.Scrim`, the card at the top in the middle. `Host.on_key` gets the
+keys no view took, for a program's shortcuts; a menu's shortcut is shown by giving its keys as a
+fourth field to `set_menus` ("File\tNew Chat\t1\tCtrl+N").
+
+**visor.panel** gives the Open and Save panels, in a sheet: `panel.open(cx, dir, kinds) func(paths)
+{...}` lists a folder (folders first, then the files whose extension is in `kinds`), and
+`panel.save(cx, dir, name)` adds a name field. Show `p.node()` with `ui.sheet(base, p.node(),
+width: panel.WIDTH)` while it is open; `done` gets the chosen paths, none when cancelled.
+`panel.Labels` carries the words in the program's language.
+
 ## V4: animation, editing, themes, Vitra
 
 **Animation.** A `kit.Animator` steps running animations once a frame (16 ms) on the application's

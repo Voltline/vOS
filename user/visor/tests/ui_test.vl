@@ -4,6 +4,7 @@ import os;
 import visor.core as vc;
 import visor.kit as kit;
 import visor.ui as ui;
+import visor.panel as panel;
 
 func fail(what: string) {
     eprintln(f"ui_test: FAIL {what}");
@@ -240,7 +241,88 @@ func test_ids() {
     check(done[1].peek() && !done[2].peek(), "space checks eggs, not bread");
 }
 
+// Switches, dragged dividers, layers and sheets
+func test_desktop() {
+    let cx = ui.context();
+    let on = ui.state(cx, false);
+    let width = ui.state(cx, 100);
+    let sheet = ui.state(cx, false);
+    let pressed = ui.state(cx, 0);
+    let host, root = ui.headless(cx, 400, 300) func() -> ui.Node {
+        let base = ui.hstack([
+            ui.vstack([ui.switch(on), ui.spacer()], padding: 4).frame(width: width.get()),
+            ui.divider(func(dx: int) { width.set(width.peek() + dx); }),
+            ui.vstack([ui.button("Base", small: true) func() { pressed.set(pressed.peek() + 1); }, ui.spacer()]).grow(),
+        ], spacing: 0, align: kit.FILL);
+        if (!sheet.get()) { return base; }
+        return ui.sheet(base, ui.button("Close") func() { sheet.set(false); }, width: 200);
+    };
+    host.prepare();
+    press(host, 14, 14);
+    check(on.peek(), "the switch turns on");
+    host.prepare();
+    let sw = at(host, 14, 14);
+    press(host, 14, 14);
+    check(!on.peek(), "and off again");
+    host.prepare();
+    check(at(host, 14, 14) == sw, "the switch view is kept");
+    // The divider sits at x 100..107; dragging it 30 to the right widens the left pane
+    let _ = host.handle(vc.Event.PointerMove(x: 103, y: 150));
+    let _ = host.handle(vc.Event.PointerDown(button: 1, x: 103, y: 150));
+    let _ = host.handle(vc.Event.PointerMove(x: 133, y: 150));
+    let _ = host.handle(vc.Event.PointerUp(button: 1, x: 133, y: 150));
+    check(width.peek() == 130, f"dragged to {width.peek()}");
+    host.prepare();
+    let b = at(host, 150, 10);
+    check(b != nil && b.focusable(), "the small button is to the right of the divider");
+    check(b.frame.h == 22, f"a small button is 22 high: {b.frame.h}");
+    press(host, 150, 10);
+    check(pressed.peek() == 1, "the base button works without a sheet");
+    sheet.set(true);
+    host.prepare();
+    press(host, 150, 10);
+    check(pressed.peek() == 1, "a sheet keeps clicks from the window under it");
+    press(host, 200, 80);
+    host.prepare();
+    check(!sheet.peek(), "the sheet's button closes it");
+    press(host, 150, 10);
+    check(pressed.peek() == 2, "the window works again");
+    check(root.builds > 3, "described again");
+}
+
+// The Open panel lists folders first, then the allowed files, and chooses a path
+func test_panel() {
+    let dir = "/tmp/ui_test_panel";
+    let _ = os.mkdir(dir);
+    let _ = os.mkdir(dir + "/sub");
+    let _ = os.write_file(dir + "/a.png", "x");
+    let _ = os.write_file(dir + "/b.txt", "x");
+    let _ = os.write_file(dir + "/sub/c.PNG", "x");
+    let cx = ui.context();
+    let chosen = vector<string>();
+    let p = panel.open(cx, dir, ["png"]) func(paths: vector<string>) { for q in paths { chosen.push(q); } };
+    let host, root = ui.headless(cx, 520, 420) func() -> ui.Node { return p.node(); };
+    host.prepare();
+    check(p.shown.len() == 2 && p.shown[0] == "sub/" && p.shown[1] == "a.png", f"rows: {p.shown.len()}");
+    p.pick.set(0);
+    p.open_row();
+    host.prepare();
+    check(p.dir.peek() == dir + "/sub" && p.shown.len() == 1, "into the folder");
+    p.pick.set(0);
+    p.open_row();
+    check(chosen.len() == 1 && chosen[0] == dir + "/sub/c.PNG", "the file is chosen");
+    p.up();
+    check(p.dir.peek() == dir, "up again");
+    check(panel.extension("x.tar.GZ") == "gz" && panel.extension("README") == "", "extensions");
+    let saved = vector<string>();
+    let s = panel.save(cx, dir, "notes.txt") func(paths: vector<string>) { for q in paths { saved.push(q); } };
+    s.save();
+    check(saved.len() == 1 && saved[0] == dir + "/notes.txt", "the save panel's path");
+}
+
 func main() {
+    test_panel();
+    test_desktop();
     test_rebinding();
     test_ids();
     test_nodes();
@@ -248,5 +330,5 @@ func main() {
     test_bindings();
     test_structure();
     test_animate();
-    println("[TEST] ui_test: PASS (state, descriptions, kept views, bindings, structure, animation, rebinding, ids)");
+    println("[TEST] ui_test: PASS (state, descriptions, kept views, bindings, structure, animation, rebinding, ids, switches, dividers, sheets, panels)");
 }

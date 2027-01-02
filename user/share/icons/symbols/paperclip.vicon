@@ -1,0 +1,5 @@
+vicon 1
+# Symbol: paperclip, attach a file (drawn in one colour, chosen when it is drawn)
+grid 24
+path M16.5 7.5 L9 15 Q7.5 16.5 9 18 Q10.5 19.5 12 18 L19 11 Q21.5 8.5 19 6 Q16.5 3.5 14 6 L6.5 13.5 Q3 17 6.5 20.5
+  stroke 1.75 #000

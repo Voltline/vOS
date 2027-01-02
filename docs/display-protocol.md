@@ -155,7 +155,7 @@ The error codes are:
 | 9 | `MINIMIZE` | |
 | 10 | `SET_SCALE` | pixels per point the buffers are drawn at, 1 to 4 (1 at first) |
 | 11 | `MOVE` | x, y on the screen, in pixels: places a menu, lens, notification or candidate window (roles 4, 5, 6 and 7) |
-| 12 | `SET_MENUS` | the program's menus for the menu bar: one item per line, "menu title TAB item label TAB item id"; the label "-" is a separator |
+| 12 | `SET_MENUS` | the program's menus for the menu bar: one item per line, "menu title TAB item label TAB item id", and optionally TAB and the item's keys as the menu shows them ("Ctrl+N"); the label "-" is a separator. The program handles the keys itself |
 | 13 | `SET_ANCHOR` | parent window id, rel_x, rel_y (pixels relative to parent content origin): anchors a menu (role 4 only), flipping/clamping away from screen edges and bars |
 | 14 | `SET_STYLE` | flags, before the window is first shown. Full-size content 1: the content fills the whole frame, title bar included; the server draws only the close, minimize, and zoom buttons over its top strip, and no title. Configure sizes are then the frame's size. |
 | 15 | `SET_DRAG_REGIONS` | count (at most 16), then x, y, width, height of each, in buffer pixels: where a press moves the window and a double click zooms it, for full-size content. With none (the default) it is the strip as high as a title bar along the top; presses elsewhere go to the program. |

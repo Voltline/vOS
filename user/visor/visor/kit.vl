@@ -32,6 +32,7 @@ func min(a: int, b: int) -> int { if (a < b) { return a; } return b; }
 
 pub const H = 0;        // stack axes
 pub const V = 1;
+pub const Z = 2;        // layers: every child over the whole stack, the last on top
 
 pub const START = 0;    // alignment across a stack, and of text
 pub const CENTER = 1;
@@ -624,6 +625,8 @@ pub class Host implements vc.Content {
     let pending: vc.Region;     // what to draw, without a window (tests)
     let shape: int;             // the pointer shape last set
     let on_menu: func(int);     // a menu item was chosen
+    // A key no view took, such as a menu's shortcut (Ctrl+N): true if it was used
+    let on_key: func(int, int, int) -> bool;
     let on_close: func() -> bool;   // the close button: true keeps the window open
     let animator: Animator;
     let clipboard: string;      // without a window server (tests)
@@ -1002,6 +1005,8 @@ pub class Host implements vc.Content {
             if (v.key_down(code, ch, mods)) { return true; }
             v = v.parent.get();
         }
+        let k = this.on_key;
+        if (k != nil && k(code, ch, mods)) { return true; }
         if (code == KEY_TAB) {
             this.focus_next((mods & vc.MOD_SHIFT) != 0);
             return true;
@@ -1124,6 +1129,17 @@ pub class Stack extends View {
         let main = 0;
         let cross = 0;
         let n = 0;
+        if (this.axis == Z) {
+            let w = 0;
+            let h = 0;
+            for c in this.children {
+                if (c.hidden) { continue; }
+                let s = c.preferred();
+                w = max(w, s.w);
+                h = max(h, s.h);
+            }
+            return Size(w: w + this.padding * 2, h: h + this.padding * 2);
+        }
         for c in this.children {
             if (c.hidden) { continue; }
             let s = c.preferred();
@@ -1144,6 +1160,12 @@ pub class Stack extends View {
 
     override func layout() {
         let pad = this.padding;
+        if (this.axis == Z) {
+            for c in this.children {
+                if (!c.hidden) { c.set_frame(vc.rect(pad, pad, this.frame.w - 2 * pad, this.frame.h - 2 * pad)); }
+            }
+            return;
+        }
         let avail_main = this.frame.h - 2 * pad;
         let avail_cross = this.frame.w - 2 * pad;
         if (this.axis == H) {
@@ -1298,6 +1320,7 @@ pub class Button extends View {
     let title: string;
     let on_click: func();
     let primary: bool;      // filled with the accent colour
+    let small: bool;        // 22 high, smaller text
     let enabled: bool;
     let pressed: bool;
     let hovering: bool;
@@ -1320,6 +1343,10 @@ pub class Button extends View {
     }
 
     override func measure() -> Size {
+        if (this.small) {
+            let fs = this.font(12, false);
+            return Size(w: max(44, this.text_width(fs, this.title) + 22), h: 22);
+        }
         let f = this.font(0, false);
         return Size(w: max(64, this.text_width(f, this.title) + 36), h: 28);
     }
@@ -1345,6 +1372,7 @@ pub class Button extends View {
         if (!this.enabled) { fg = t.secondary; }
         if (this.is_focused()) { p.round_rect(0, 0, w, h, theme.CAPSULE, t.accent, 70); }
         let f = this.font(0, this.primary);
+        if (this.small) { f = this.font(12, this.primary); }
         let tw = this.text_width(f, this.title);
         p.text(f, (w - tw) / 2, (h - this.line_height(f)) / 2, fg, this.title);
     }
@@ -1461,6 +1489,113 @@ pub func checkbox(s: string, checked: bool, on_change: func(bool)) -> Checkbox {
     c.checked = checked;
     c.on_change = on_change;
     return c;
+}
+
+// An on/off switch: a capsule track with a round knob 2 inside it on every side
+pub class Switch extends View {
+    let on: bool;
+    let on_change: func(bool);
+    let pressed: bool;
+
+    func set_on(v: bool) {
+        if (v == this.on) { return; }
+        this.on = v;
+        this.invalidate();
+    }
+
+    func flip() {
+        this.set_on(!this.on);
+        let f = this.on_change;
+        if (f != nil) { f(this.on); }
+    }
+
+    override func measure() -> Size { return Size(w: 38, h: 22); }
+
+    override func draw(p: Painter) {
+        let t = p.theme;
+        let h = min(this.frame.h, 22);
+        let w = min(this.frame.w, 38);
+        let y = (this.frame.h - h) / 2;
+        let r = theme.capsule(f64(h));
+        if (this.on) { p.round_rect(0, y, w, h, r, t.accent, 255); }
+        else { p.round_rect(0, y, w, h, r, t.border, 255); }
+        let k = h - 4;
+        let kx = 2;
+        if (this.on) { kx = w - 2 - k; }
+        let kc = f64(kx) + f64(k) / 2.0;
+        p.disc(kc, f64(y) + f64(h) / 2.0 + 0.7, f64(k) / 2.0, u32(0x000000), 34);
+        p.disc(kc, f64(y) + f64(h) / 2.0, f64(k) / 2.0, u32(0xffffff), 255);
+        if (this.is_focused()) { p.round_rect(-2, y - 2, w + 4, h + 4, theme.capsule(f64(h + 4)), t.accent, 60); }
+    }
+
+    override func pointer_down(button: int, x: int, y: int) -> bool {
+        if (button != 1) { return false; }
+        this.pressed = true;
+        return true;
+    }
+
+    override func pointer_up(button: int, x: int, y: int) {
+        if (this.pressed && this.bounds().contains(x, y)) { this.flip(); }
+        this.pressed = false;
+    }
+
+    override func focusable() -> bool { return true; }
+    override func focus_on_click() -> bool { return false; }
+
+    override func key_down(code: int, ch: int, mods: int) -> bool {
+        if (code == KEY_SPACE || code == KEY_ENTER) {
+            this.flip();
+            return true;
+        }
+        return false;
+    }
+}
+
+pub func switch_view(on: bool, on_change: func(bool)) -> Switch {
+    let s = new Switch();
+    s.on = on;
+    s.on_change = on_change;
+    return s;
+}
+
+// A line between two panes that is dragged to resize them: 7 wide to grab, drawn 1 wide
+pub class Divider extends View {
+    // How far the pointer is from where it was pressed, in points: the panes resize by that much,
+    // which moves the divider under the pointer again, so each call is the step since the last
+    let on_drag: func(int);
+    let line_at: int;           // where the line is drawn: 0 left edge, 3 centre, 6 right edge
+    let start_x: int;
+
+    override func measure() -> Size { return Size(w: 7, h: 0); }
+
+    override func draw(p: Painter) { p.fill(this.line_at, 0, 1, this.frame.h, p.theme.border); }
+
+    override func pointer_down(button: int, x: int, y: int) -> bool {
+        if (button != 1) { return false; }
+        this.start_x = x;
+        return true;
+    }
+
+    override func pointer_drag(x: int, y: int) {
+        let f = this.on_drag;
+        if (f != nil) { f(x - this.start_x); }
+    }
+}
+
+// A sheet's card: the window's colour with Lucid's outer corner and a hairline
+pub class SheetBack extends View {
+    override func draw(p: Painter) {
+        let t = p.theme;
+        p.bordered(0, 0, this.frame.w, this.frame.h, theme.CORNER_OUTER, t.window, t.border);
+    }
+    override func pointer_down(button: int, x: int, y: int) -> bool { return true; }
+}
+
+// What covers a window under a sheet: a dimming that takes the clicks
+pub class Scrim extends View {
+    override func draw(p: Painter) { p.round_rect(0, 0, this.frame.w, this.frame.h, 0.0, u32(0x000000), 70); }
+    override func pointer_down(button: int, x: int, y: int) -> bool { return true; }
+    override func scroll(dx: int, dy: int) -> bool { return true; }
 }
 
 pub class Slider extends View {

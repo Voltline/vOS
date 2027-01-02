@@ -1736,6 +1736,8 @@ BETTERFLY_COMMANDS = [
     ("BFSHOT contacts", betterfly_shot("contacts")),
     ("BFSHOT group", betterfly_shot("group")),
     ("BFSHOT dark", betterfly_shot("dark")),
+    ("BFSHOT sheet", betterfly_shot("sheet")),
+    ("BFSHOT settings", betterfly_shot("settings")),
     ("BFSHOT login", betterfly_shot("login", then="kill %3 %2 %1; wait; echo BFEND\n")),
     ("BFEND", "exit\n"),
 ]
