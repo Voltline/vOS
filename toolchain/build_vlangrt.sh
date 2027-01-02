@@ -30,7 +30,7 @@ mkdir -p "${OBJ_DIR}" "${SYSROOT_LIB}"
 # vLang runtime modules for vOS RV64 musl: the freestanding core (reference counting, strings,
 # containers), then the hosted part (cycle collector, formatting, threads, channels, locks and
 # timers, OS, networking, and TLS over the sysroot's OpenSSL for the tls and http modules: programs
-# that import them link -lssl -lcrypto)
+# that import them link -lssl -lcrypto), and CPU feature checks where the vLang tree has them
 SRCS=(
     vlang_rc.c
     vlang_string.c
@@ -48,6 +48,10 @@ SRCS=(
     vlang_os.c
     vlang_tls.c
 )
+# cpu.has and cpu.vector_bytes (vLang's @target_feature and scalable simd<T>); older vLang trees lack it
+if [ -f "${RUNTIME_DIR}/vlang_cpu.c" ]; then
+    SRCS+=(vlang_cpu.c)
+fi
 
 echo "==> Cross-compiling ${#SRCS[@]} vLang runtime modules for vOS RV64"
 OBJS=()
