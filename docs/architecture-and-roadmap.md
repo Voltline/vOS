@@ -300,7 +300,7 @@ vOS/
 - **Accounts:** `/etc/shadow` and `/etc/gshadow` (mode 0600) hold SHA-512 (`$6$`) hashes; root and `vos` start with the password `vos`. BusyBox adds `login`, `passwd`, `chpasswd`, `cryptpw`/`mkpasswd`, `adduser`/`deluser`, and `addgroup`/`delgroup`. New users inherit fish as their shell.
 - **Set-user-ID BusyBox:** `/bin/busybox` is mode 4755 (mkvfs gained `--mode`); applets that need root, such as `su`, `passwd`, and `login`, keep it, and every other applet drops it as it starts.
 - **Login:** init runs `/etc/rc`, prints `/etc/issue`, and runs `login` on the console; when a session ends, the prompt comes back, and `poweroff` turns the machine off. init powers off by exiting, so the kernel's final report covers every shutdown. `login` hands the terminal to the user (`crw------- vos vos /dev/console`) and sets the supplementary groups.
-- **Remote logins:** `/etc/rc` starts `telnetd`, and `make run` forwards the host's `127.0.0.1:2323` (`TELNET_PORT`) to it, so several users can be logged in at once.
+- **Remote logins:** `/etc/rc` starts `telnetd`, and `make run` forwards the host's `127.0.0.1:2323` (`TELNET_PORT`) to it, so several users can be logged in at once. (Since 2027-01-02 telnetd listens on 127.0.0.1 only and logins from the host go through SSH; see Phase 29 item 8.)
 - **TCP passive open over VirtIO-net:** a SYN for a listening socket gets a SYN|ACK from a new connection in `SYN_RCVD`, which joins the accept queue on the peer's ACK; a lost SYN|ACK is sent again when the SYN is. Segments for no connection get a RST, so connections to closed ports are refused at once. A closing listener now frees the connections it never accepted, which leaked before. Half-open connections have a queue of their own (64 a listener), where a new SYN takes the place of the oldest, so SYNs that are never completed cannot lock out peers that do complete; a full accept queue drops the SYN, and the peer sends it again.
 - **Kernel checks:** `/proc/PID/exe` and `/proc/PID/cwd` can be read only by root and by the user a process runs as, as with its `fd` directory. Device nodes cannot be created by anyone, so `mknodat` needs no new check.
 - **Smoke tests** log in as root on every boot and power off at the end. The new `users` group adds a user, checks what she may not read, write, or signal, uses `su` with right and wrong passwords from an ordinary user, changes her password with `passwd`, logs in through telnet from the host with the new password and is refused with the old one, and removes her.
@@ -938,7 +938,7 @@ The target is the mandatory part of **POSIX.1-2024** plus threads, `mmap`, and j
 
 In parallel, first-party vLang tools keep replacing BusyBox applets: `cat`, `cp`, `df`, `du`, `find`, `grep`, `head`, `ls`, `ln`, `mkdir`, `mv`, `rm`, `sort`, `tail`, `tee`, `tree`, `uniq`, and `wc` are vLang now.
 
-Known simplifications that remain: telnet sends passwords in the clear (it is forwarded only from the host's loopback address), and the `*_ALARM` clocks do not wake a suspended system (vOS does not suspend).
+Known simplifications that remain: telnet sends passwords in the clear (telnetd listens on 127.0.0.1 only, so it takes logins from inside vOS, and SSH is the way in from outside), and the `*_ALARM` clocks do not wake a suspended system (vOS does not suspend).
 
 ### Status Snapshot (2026-12-26)
 

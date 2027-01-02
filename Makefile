@@ -485,15 +485,15 @@ USER_ELFS := \
 	$(USER_VSH_ELF) \
 	$(USER_BUSYBOX_ELF)
 
-# `telnet localhost 2323` and `ssh -p 2222 root@localhost` reach telnetd/dropbear while `make run` is running.
-TELNET_PORT ?= 2323
+# `ssh -p 2222 root@localhost` reaches dropbear while `make run` is running. telnetd listens on the
+# guest's loopback address only (`telnet 127.0.0.1` inside vOS), so it is not forwarded.
 SSH_PORT ?= 2222
 # Harts and memory for `make run`; the kernel supports up to 8 harts and uses up to 4 GiB.
 SMP ?= 2
 MEM ?= 512M
 QEMU_DEVICES := -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
                 -device virtio-blk-device,drive=hd0 \
-                -netdev user,id=net0,hostfwd=tcp:127.0.0.1:$(TELNET_PORT)-:23,hostfwd=tcp:127.0.0.1:$(SSH_PORT)-:22 \
+                -netdev user,id=net0,hostfwd=tcp:127.0.0.1:$(SSH_PORT)-:22 \
                 -device virtio-net-device,netdev=net0 \
                 -device virtio-rng-device
 ifeq ($(ARCH),aarch64)

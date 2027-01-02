@@ -344,6 +344,13 @@ static bool is_local_ip(uint32_t ip_h)
            ((ip_h & 0xff000000U) == 0x7f000000U);
 }
 
+// Whether a listener bound to its address takes a local connect() to `dst_ip_h`: one bound to
+// 127.0.0.1 is not reachable through the guest's own address, as on Linux.
+static bool listener_takes(const struct net_socket *l, uint32_t dst_ip_h)
+{
+    return l->local_ip == 0 || l->local_ip == dst_ip_h || (dst_ip_h == 0 && l->local_ip == NET_LOOPBACK);
+}
+
 static void arp_update_locked(uint32_t ip_h, const uint8_t mac[6])
 {
     proc_wakeup(arp_table);
@@ -2594,7 +2601,7 @@ static void loopback_admit_locked(struct net_socket *srv)
         for (int i = 0; i < net_high_water; i++) {
             struct net_socket *o = &sockets[i];
             if (o->in_use && o->is_loopback && o->order && o->state == SOCK_ST_SYN_SENT && o->peer_port == srv->local_port &&
-                (!next || o->order < next->order)) {
+                listener_takes(srv, o->peer_ip) && (!next || o->order < next->order)) {
                 next = o;
             }
         }
@@ -2907,7 +2914,7 @@ static int net_connect(struct socket *so, const struct socket_addr *addr, int fl
             for (int i = 0; i < net_high_water; i++) {
                 if (sockets[i].in_use && sockets[i].type == SOCK_STREAM &&
                     sockets[i].state == SOCK_ST_LISTENING &&
-                    sockets[i].local_port == dst_port) {
+                    sockets[i].local_port == dst_port && listener_takes(&sockets[i], dst_ip_h)) {
                     srv_idx = i;
                     break;
                 }

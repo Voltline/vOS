@@ -1767,6 +1767,40 @@ static int t_clone_args(void)
     return 0;
 }
 
+// A listener bound to 127.0.0.1 (as telnetd is) takes connections to 127.0.0.1 only: not through
+// the guest's own address, nor from the network (the smoke tests check that from the host).
+static int t_bindaddr(void)
+{
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(19170)};
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(bind(srv, (struct sockaddr *)&a, sizeof(a)) == 0 && listen(srv, 4) == 0);
+    struct sockaddr_in own = a;
+    own.sin_addr.s_addr = inet_addr("10.0.2.15");
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(connect(c, (struct sockaddr *)&own, sizeof(own)) < 0 && errno == ECONNREFUSED);
+    close(c);
+    c = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(connect(c, (struct sockaddr *)&a, sizeof(a)) == 0);
+    int s = accept(srv, NULL, NULL);
+    CHECK(s >= 0);
+    close(s);
+    close(c);
+    close(srv);
+    // A listener on every address still takes both
+    srv = socket(AF_INET, SOCK_STREAM, 0);
+    a.sin_addr.s_addr = htonl(INADDR_ANY);
+    CHECK(bind(srv, (struct sockaddr *)&a, sizeof(a)) == 0 && listen(srv, 4) == 0);
+    c = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(connect(c, (struct sockaddr *)&own, sizeof(own)) == 0);
+    s = accept(srv, NULL, NULL);
+    CHECK(s >= 0);
+    close(s);
+    close(c);
+    close(srv);
+    return 0;
+}
+
 static const struct { const char *name; int (*fn)(void); } tests[] = {
     {"mask", t_mask}, {"fpu", t_fpu}, {"fault", t_fault}, {"status", t_status},
     {"interrupt", t_interrupt}, {"pipe", t_pipe}, {"jobs", t_jobs}, {"threads", t_threads},
@@ -1776,6 +1810,7 @@ static const struct { const char *name; int (*fn)(void); } tests[] = {
     {"inotify", t_inotify}, {"splice", t_splice}, {"affinity", t_affinity}, {"sched", t_sched},
     {"rusage", t_rusage}, {"shm", t_shm}, {"msg", t_msg}, {"sem", t_sem}, {"mqueue", t_mqueue},
     {"netbacklog", t_net_backlog}, {"sockrace", t_sock_race}, {"cloneargs", t_clone_args},
+    {"bindaddr", t_bindaddr},
 };
 
 // For job-control checks: wait a minute, and say "foreground" once the process, continued
