@@ -11,6 +11,7 @@
 #include <cmath>
 #include <fcitx/candidatelist.h>
 #include <fcitx/inputpanel.h>
+#include <fcitx/instance.h>
 #include "vosfrontend.h"
 
 namespace fcitx {
@@ -127,9 +128,10 @@ void VosPanel::update(InputContext *ic) {
         aux_ = aux_.empty() ? down : aux_ + "  " + down;
     }
     if (items_.empty() && aux_.empty()) {
-        hide();
+        hide_soon();
         return;
     }
+    hide_timer_.reset();
     moved(ic);
 }
 
@@ -154,7 +156,28 @@ void VosPanel::forget(InputContext *ic) {
     }
 }
 
+void VosPanel::hide_soon() {
+    if (!win_) {
+        hide();
+        return;
+    }
+    if (hide_timer_) {
+        return;
+    }
+    hide_timer_ = frontend_->instance()->eventLoop().addTimeEvent(
+        CLOCK_MONOTONIC, now(CLOCK_MONOTONIC) + 80000, 0,
+        [this](EventSourceTime *, uint64_t) {
+            // The timer is reset inside hide(): take it out first, it is running
+            auto keep = std::move(hide_timer_);
+            if (items_.empty() && aux_.empty()) {
+                hide();
+            }
+            return true;
+        });
+}
+
 void VosPanel::hide() {
+    hide_timer_.reset();
     if (win_) {
         vd_destroy_window(win_);
         win_ = nullptr;
@@ -204,7 +227,8 @@ void VosPanel::layout_and_draw() {
         h = pad + 22 * k + pad;
     }
 
-    if (win_ && (w != width_ || h != height_)) {
+    // A new size keeps the window (a new one would appear, fading in, on every key)
+    if (win_ && (w != width_ || h != height_) && vd_resize(win_, w, h) != 0) {
         vd_destroy_window(win_);
         win_ = nullptr;
     }
