@@ -1730,6 +1730,7 @@ BETTERFLY_COMMANDS = [
     ("GREETER_UP=1", greeter_login),
     (PROMPT, f"bf2_client {BF2_URL} {BF2_ACCOUNT} {BF2_PASSWORD}\n"),
     (PROMPT, f"HOME=/tmp/bft betterfly_session_test {BF2_URL}\n"),
+    (PROMPT, f"HOME=/tmp/bfc betterfly_channel_test {BF2_URL}\n"),
     (PROMPT, "vdisplay & sleep 2; vshell & sleep 4; HOME=/tmp/bfh /Applications/Betterfly.app/bin/betterfly --test vostest1 vostest-pass-1 vostest2 &\n"),
     ("BFSHOT chat", betterfly_shot("chat", _bf_own_bubble)),
     ("BFSHOT contacts", betterfly_shot("contacts")),
@@ -1738,7 +1739,8 @@ BETTERFLY_COMMANDS = [
     ("BFSHOT login", betterfly_shot("login", then="kill %3 %2 %1; wait; echo BFEND\n")),
     ("BFEND", "exit\n"),
 ]
-BETTERFLY_REQUIRED = ["[TEST] bf2_client: PASS", "[TEST] betterfly session: PASS", "[TEST] betterfly app: PASS",
+BETTERFLY_REQUIRED = ["[TEST] bf2_client: PASS", "[TEST] betterfly session: PASS", "[TEST] betterfly channels: PASS",
+                      "[TEST] betterfly app: PASS",
                       "BFSHOT_CHAT=ok", "BFSHOT_LOGIN=ok"]
 
 # Memory for the groups that need more than the default (VOS_MEM still wins)
