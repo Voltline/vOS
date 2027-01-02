@@ -298,6 +298,7 @@ KERNEL_C_SRCS := \
 	$(KERNEL_DIR)/core/random.c \
 	$(KERNEL_DIR)/core/syscall.c \
 	$(KERNEL_DIR)/core/trace.c \
+	$(KERNEL_DIR)/core/vlang_glue.c \
 	$(KERNEL_DIR)/mm/pmm.c \
 	$(KERNEL_DIR)/mm/vmm.c \
 	$(KERNEL_DIR)/mm/asid.c \
@@ -347,6 +348,21 @@ KERNEL_C_SRCS := \
 	$(KERNEL_DIR)/net/unix.c
 
 KERNEL_OBJS := $(patsubst $(KERNEL_DIR)/%.c,$(BUILD_DIR)/kernel/%.o,$(KERNEL_C_SRCS))
+
+# Kernel code in freestanding vLang (kernel/vl, Phase 29 item 5): the host vlangc turns each file
+# into LLVM IR for the kernel's target, and clang compiles that with the kernel's target flags. The
+# vLang core runtime (reference counting, strings, containers, f-strings) is built from the vLang
+# repository with the same flags and no thread-local storage. Every kernel variant links the same
+# objects: vLang code checks its own indexes and nil accesses, so it is not instrumented.
+ifeq ($(ARCH),aarch64)
+KERNEL_VL_TRIPLE := aarch64-unknown-none-elf
+else
+KERNEL_VL_TRIPLE := riscv64-unknown-unknown
+endif
+KERNEL_VL_SRCS    := $(wildcard $(KERNEL_DIR)/vl/*.vl)
+KERNEL_VL_OBJS    := $(patsubst $(KERNEL_DIR)/vl/%.vl,$(BUILD_DIR)/kernel/vl/%.o,$(KERNEL_VL_SRCS))
+KERNEL_VLRT_OBJS  := $(patsubst %,$(BUILD_DIR)/kernel/vlrt/vlang_%.o,rc string vector deque map)
+KERNEL_VLANG_OBJS := $(KERNEL_VL_OBJS) $(KERNEL_VLRT_OBJS)
 
 USER_ELFS := \
 	$(USER_INIT_ELF) \
@@ -1612,23 +1628,34 @@ $(BUILD_DIR)/kernel-kasan/%.o: $(KERNEL_DIR)/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(KERNEL_CFLAGS) $(KERNEL_KASAN_DEFS) $(if $(filter $<,$(KERNEL_KASAN_NOINSTR)),$(KERNEL_KASAN_NOINSTR_FLAGS),$(KERNEL_KASAN_INSTR_FLAGS)) -c $< -o $@
 
-$(KERNEL_ELF): $(KERNEL_OBJS) $(LINKER_LD)
+$(BUILD_DIR)/kernel/vl/%.ll: $(KERNEL_DIR)/vl/%.vl $(VLANGC)
 	@mkdir -p $(dir $@)
-	$(LD_LLD) $(LDFLAGS) -o $@ $(KERNEL_OBJS)
+	$(VLANGC) --freestanding --target $(KERNEL_VL_TRIPLE) -Werror -emit-ir $< -o $@
+
+$(BUILD_DIR)/kernel/vl/%.o: $(BUILD_DIR)/kernel/vl/%.ll
+	$(CC) $(TARGET_FLAGS) -O2 -Werror -c $< -o $@
+
+$(BUILD_DIR)/kernel/vlrt/vlang_%.o: $(VLANG_DIR)/runtime/vlang_%.c $(VLANG_RUNTIME_SRC)
+	@mkdir -p $(dir $@)
+	$(CC) $(COMMON_FLAGS) -DVLANG_FREESTANDING_NO_TLS -I$(VLANG_DIR)/runtime -c $< -o $@
+
+$(KERNEL_ELF): $(KERNEL_OBJS) $(KERNEL_VLANG_OBJS) $(LINKER_LD)
+	@mkdir -p $(dir $@)
+	$(LD_LLD) $(LDFLAGS) -o $@ $(KERNEL_OBJS) $(KERNEL_VLANG_OBJS)
 
 $(KERNEL_IMG): $(KERNEL_ELF)
 	$(OBJCOPY) -O binary $< $@
 
-$(KERNEL_SAN_ELF): $(KERNEL_SAN_OBJS) $(LINKER_LD)
+$(KERNEL_SAN_ELF): $(KERNEL_SAN_OBJS) $(KERNEL_VLANG_OBJS) $(LINKER_LD)
 	@mkdir -p $(dir $@)
-	$(LD_LLD) -T $(LINKER_LD) -Map=$(KERNEL_SAN_MAP) -o $@ $(KERNEL_SAN_OBJS)
+	$(LD_LLD) -T $(LINKER_LD) -Map=$(KERNEL_SAN_MAP) -o $@ $(KERNEL_SAN_OBJS) $(KERNEL_VLANG_OBJS)
 
 $(KERNEL_SAN_IMG): $(KERNEL_SAN_ELF)
 	$(OBJCOPY) -O binary $< $@
 
-$(KERNEL_KASAN_ELF): $(KERNEL_KASAN_OBJS) $(LINKER_LD)
+$(KERNEL_KASAN_ELF): $(KERNEL_KASAN_OBJS) $(KERNEL_VLANG_OBJS) $(LINKER_LD)
 	@mkdir -p $(dir $@)
-	$(LD_LLD) -T $(LINKER_LD) -Map=$(KERNEL_KASAN_MAP) -o $@ $(KERNEL_KASAN_OBJS)
+	$(LD_LLD) -T $(LINKER_LD) -Map=$(KERNEL_KASAN_MAP) -o $@ $(KERNEL_KASAN_OBJS) $(KERNEL_VLANG_OBJS)
 
 $(KERNEL_KASAN_IMG): $(KERNEL_KASAN_ELF)
 	$(OBJCOPY) -O binary $< $@
